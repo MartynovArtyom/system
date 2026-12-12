@@ -55,3 +55,4 @@ test('Т01.18: /health отвечает 200', async ({ request }) => {
   const response = await request.get('/health', { maxRedirects: 0 });
   expect(response.status(), 'статус ответа /health').toBe(200);
 });
+// проба робота 0.3

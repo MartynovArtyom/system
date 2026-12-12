@@ -86,3 +86,4 @@ export function startServer(env: NodeJS.ProcessEnv = process.env): { server: Ser
   server.listen(port, env['HOST']);
   return { server, version };
 }
+// проба робота 0.3: этот PR не должен слиться
