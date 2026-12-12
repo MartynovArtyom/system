@@ -19,6 +19,10 @@ import {
 import { CABINET_SETTINGS, SYSTEM_PEOPLE } from './support/paths';
 import { linkFrom, startReceiver, type Receiver } from './support/smtp';
 
+// Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
+// а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
+test.use({ actionTimeout: 5_000, navigationTimeout: 15_000 });
+
 // Карточка 1.0, пункт 3: приёмочные тесты карточки 1.4 «Приглашения, люди, почта» (#39).
 // Строки ТЗ: Т03.04, Т03.07, Т03.09, Т01.13, Т01.14, Т01.15 (рев. 524), Т03.13 (рев. 527, п. 8 карточки)
 // и Т01.19 (рев. 533: сертификат сервера почты, имя и ключ только по шифрованному соединению).
@@ -77,8 +81,8 @@ test('Т01.13: письмо Системы (приглашение) доходи
 
 /** Ждёт, что Система подключилась к приёмнику после попытки отправки, и даёт ей время на повторы. */
 async function expectAttempt(rx: Receiver, connectionsBefore: number, what: string): Promise<void> {
-  await expect.poll(() => rx.connections, { message: `Система не пыталась отправить письмо (${what})`, timeout: 30_000 }).toBeGreaterThan(connectionsBefore);
-  await new Promise((resolve) => setTimeout(resolve, 5_000));
+  await expect.poll(() => rx.connections, { message: `Система не пыталась отправить письмо (${what})`, timeout: 15_000 }).toBeGreaterThan(connectionsBefore);
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
 }
 
 function expectNoKey(rx: Receiver, key: string, email: string, what: string): void {

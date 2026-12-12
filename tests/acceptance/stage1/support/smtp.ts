@@ -320,7 +320,7 @@ export async function startReceiver(options: ReceiverOptions = {}): Promise<Rece
     get connections() {
       return connections;
     },
-    async waitFor(toAddr: string, since = 0, timeoutMs = 30_000): Promise<Mail> {
+    async waitFor(toAddr: string, since = 0, timeoutMs = 15_000): Promise<Mail> {
       const target = toAddr.toLowerCase();
       const find = () => mails.slice(since).find((m) => m.to.includes(target));
       const deadline = Date.now() + timeoutMs;
