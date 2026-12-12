@@ -6,8 +6,10 @@ import { transpileDeploy } from '../scripts/transpile.mjs';
 import {
   KEY_ALARM,
   KEY_APPROVED,
+  KEY_FOREIGN,
   KEY_MANUAL,
   SUBREQUEST_LIMIT,
+  parseRobotMerged,
   handleFetch,
   isProtected,
   matchProtected,
@@ -16,7 +18,7 @@ import {
   runOnce,
   type Env,
 } from './worker.js';
-import { MemoryKV, MemoryMail, REPO, SITE, World, fakeSha } from './testing/world.js';
+import { MemoryKV, MemoryMail, REPO, SITE, World, fakeSha, type MergeOptions } from './testing/world.js';
 
 const here = (p: string): string => fileURLToPath(new URL(p, import.meta.url));
 
@@ -130,7 +132,7 @@ describe('правки main', () => {
     w.merge({ mergePath: '.github/workflows/merge.yml@claude/evil' });
     await cron(w, env);
     expect(await approvedOf(kv)).toBe(w.root);
-    expect(w.issues.some((i) => i.body.includes('слит не успешным запуском'))).toBe(true);
+    expect(w.issues.some((i) => i.body.includes('нет запуска «merge PR #1'))).toBe(true);
   });
 
   it('слил не робот (нет запуска merge.yml) → не годно', async () => {
@@ -143,19 +145,39 @@ describe('правки main', () => {
     expect(w.issues).toHaveLength(1);
   });
 
-  it('запуск merge.yml без хеша правки в журнале или неуспешный → не годно', async () => {
-    const w = new World();
-    const { kv, env } = setup(w);
-    await cron(w, env);
-    w.merge({ mergeLogsSha: false });
-    await cron(w, env);
-    expect(await approvedOf(kv)).toBe(w.root);
-    const w2 = new World();
-    const s2 = setup(w2);
-    await cron(w2, s2.env);
-    w2.merge({ mergeConclusion: 'failure' });
-    await cron(w2, s2.env);
-    expect(await approvedOf(s2.kv)).toBe(w2.root);
+  it('строка ROBOT-MERGED разбирается строго; запуск merge.yml неуспешный или не от родителя → не годно', async () => {
+    const bad: MergeOptions[] = [
+      { mergeLog: () => 'слито\n' },
+      { mergeLog: (x) => `ROBOT-MERGED pr=${x.pr} head=${x.head} main=${x.main}\n` },
+      { mergeLog: (x) => `t ROBOT-MERGED pr=${x.pr} head=${x.head} base=${x.base} main=${x.main}\n` },
+      { mergeLog: (x) => `ROBOT-MERGED pr=${x.pr} head=${x.head} base=${x.base} main=${x.main}\nROBOT-MERGED pr=${x.pr} head=${x.head} base=${x.base} main=${x.main}\n` },
+      { mergeLog: (x) => `ROBOT-MERGED pr=${x.pr} head=${x.head} base=${x.head} main=${x.main}\n` },
+      { mergeLog: (x) => `ROBOT-MERGED pr=${x.pr} head=${x.head} base=${x.base} main=${x.base}\n` },
+      { mergeConclusion: 'failure' },
+      { mergeRunHeadSha: fakeSha('не родитель') },
+      { runPrBase: 'develop' },
+    ];
+    for (const opts of bad) {
+      const w = new World();
+      const { kv, env } = setup(w);
+      await cron(w, env);
+      w.merge(opts);
+      await cron(w, env);
+      expect(await approvedOf(kv), JSON.stringify(Object.keys(opts))).toBe(w.root);
+    }
+  });
+
+  it('parseRobotMerged: метка времени журнала допустима, иначе якорь в начале строки', () => {
+    const a = fakeSha('a');
+    const b = fakeSha('b');
+    const c = fakeSha('c');
+    expect(parseRobotMerged(`2026-12-12T09:00:01.1234567Z ROBOT-MERGED pr=5 head=${a} base=${b} main=${c}`)).toEqual({
+      pr: 5,
+      head: a,
+      base: b,
+      main: c,
+    });
+    expect(parseRobotMerged(`echo ROBOT-MERGED pr=5 head=${a} base=${b} main=${c}`)).toBeNull();
   });
 
   it('проверка «review» не из review.yml main на pull_request_target → не годно', async () => {
@@ -165,19 +187,20 @@ describe('правки main', () => {
     w.merge({ reviewPath: '.github/workflows/review.yml@claude/task-1' });
     await cron(w, env);
     expect(await approvedOf(kv)).toBe(w.root);
-    expect(w.issues[0]?.body).toContain('не из .github/workflows/review.yml main');
+    expect(w.issues.some((i) => i.body.includes('вердикт «review» не найден'))).toBe(true);
   });
 
   it('красная CI или «вернуть» ревьюера до слияния → не годно', async () => {
-    for (const checks of [
-      { ci: 'failure', review: 'success' },
-      { ci: 'success', review: 'failure' },
-      { review: 'success' },
-    ]) {
+    for (const opts of [
+      { checks: { ci: 'failure' } },
+      { reviews: { review: 'failure' } },
+      { checks: {} },
+      { reviews: {} },
+    ] as MergeOptions[]) {
       const w = new World();
       const { kv, env } = setup(w);
       await cron(w, env);
-      w.merge({ checks });
+      w.merge(opts);
       await cron(w, env);
       expect(await approvedOf(kv)).toBe(w.root);
     }
@@ -197,7 +220,7 @@ describe('правки main', () => {
     await cron(w2, s2.env);
     const sha = w2.merge({
       files,
-      checks: { ci: 'success', review: 'success', 'security-review': 'success', 'independent-review': 'success' },
+      reviews: { review: 'success', 'security-review': 'success', 'independent-review': 'success' },
     });
     await cron(w2, s2.env);
     expect(await approvedOf(s2.kv)).toBe(sha);
@@ -211,7 +234,7 @@ describe('правки main', () => {
     const gh = w.merge({
       files: [{ filename: '.github/workflows/ci.yml', status: 'modified', sha: fakeSha('ci2') }],
       mergePath: null,
-      checks: { ci: 'success', review: 'success', 'security-review': 'success', 'independent-review': 'success' },
+      reviews: { review: 'success', 'security-review': 'success', 'independent-review': 'success' },
     });
     await cron(w, env);
     const after = w.merge();
@@ -228,7 +251,7 @@ describe('правки main', () => {
     expect(await approvedOf(kv)).toBe(after);
   });
 
-  it('merge.yml поменяли прямым push: следующие слияния не годны (отпечаток не совпадает)', async () => {
+  it('merge.yml поменяли прямым push: следующие слияния не годны (дерево .github/ источника не из main)', async () => {
     const w = new World();
     const { kv, env } = setup(w);
     await cron(w, env);
@@ -236,7 +259,7 @@ describe('правки main', () => {
     w.merge();
     await cron(w, env);
     expect(await approvedOf(kv)).toBe(w.root);
-    expect(w.issues.some((i) => i.body.includes('не совпадает с проверенным отпечатком'))).toBe(true);
+    expect(w.issues.some((i) => i.body.includes('дерево .github/ источника не из main'))).toBe(true);
   });
 
   it('история main переписана → тревога и issue', async () => {
@@ -280,7 +303,7 @@ describe('правки main', () => {
     for (let i = 0; i < 300; i++) last = w.merge();
     let runs = 0;
     let max = 0;
-    while (runs < 200) {
+    while (runs < 300) {
       const r = await cron(w, env);
       runs++;
       max = Math.max(max, r.outside);
@@ -288,8 +311,8 @@ describe('правки main', () => {
     }
     expect(await approvedOf(kv)).toBe(last);
     expect(max).toBeLessThanOrEqual(SUBREQUEST_LIMIT);
-    // Порядок величины для отчёта: ~7 обращений на правку при лимите 47 за запуск.
-    expect(runs).toBeLessThanOrEqual(80);
+    // Порядок величины для отчёта: ~11 обращений на правку при лимите 47 за запуск.
+    expect(runs).toBeLessThanOrEqual(130);
     console.log(`300 правок: ${runs} запусков сторожа, максимум ${max} обращений за запуск`);
   });
 });
@@ -297,7 +320,7 @@ describe('правки main', () => {
 describe('запуски робота во всех ветках', () => {
   it('запуск из чужого файла проверок в ветке → issue «сменить ключ ревьюеров» и письмо', async () => {
     const w = new World();
-    const { env, mail } = setup(w);
+    const { env, mail, kv } = setup(w);
     await cron(w, env);
     const branchHead = fakeSha('evil branch');
     w.commits.set(branchHead, {
@@ -311,6 +334,7 @@ describe('запуски робота во всех ветках', () => {
     w.run({ path: '.github/workflows/steal.yml@refs/heads/claude/evil', event: 'push', head_branch: 'claude/evil', head_sha: branchHead });
     await cron(w, env);
     expect(w.issues.map((i) => i.title)).toEqual(['Сменить ключ ревьюеров: запуск из чужого файла workflow (1)']);
+    expect(await kv.get(KEY_FOREIGN)).toBeNull();
     expect(mail.sent.some((m) => m.subject.includes('сменить ключ ревьюеров'))).toBe(true);
   });
 
@@ -334,6 +358,50 @@ describe('запуски робота во всех ветках', () => {
     await cron(w, env);
     expect(await approvedOf(kv)).toBe(w.root);
     expect(w.issues.some((i) => i.body.includes('из чужого файла'))).toBe(true);
+  });
+
+  it('pull_request_target с базой не main → тревога и issue «сменить ключ»', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    w.run({ path: '.github/workflows/review.yml@claude/base', event: 'pull_request_target', head_branch: 'claude/x' });
+    await cron(w, env);
+    expect(w.issues.some((i) => i.title.startsWith('Сменить ключ ревьюеров'))).toBe(true);
+    expect(JSON.parse((await kv.get(KEY_ALARM)) ?? '[]')).toHaveLength(1);
+    const good = w.merge();
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    expect(good).not.toBe(w.root);
+  });
+
+  it('pull_request от PR, который сам меняет .github/: в KV foreign-runs, не тревога и не портит чужие слияния', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    const ghHead = fakeSha('gh pr head');
+    w.commits.set(ghHead, {
+      sha: ghHead,
+      parents: [w.head],
+      date: new Date(w.now).toISOString(),
+      message: 'gh pr',
+      files: [{ filename: '.github/workflows/ci.yml', status: 'modified', sha: fakeSha('ci new') }],
+    });
+    const sha = w.merge({
+      extraRuns: [
+        {
+          path: '.github/workflows/ci.yml@refs/pull/77/merge',
+          event: 'pull_request',
+          head_sha: ghHead,
+          head_branch: 'claude/gh',
+          pull_requests: [{ number: 77, base: { ref: 'main' } }],
+        },
+      ],
+    });
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(sha);
+    expect(w.issues).toEqual([]);
+    const soft = JSON.parse((await kv.get(KEY_FOREIGN)) ?? '[]') as { pr: number }[];
+    expect(soft.map((x) => x.pr)).toEqual([77]);
   });
 
   it('свои запуски (из main, из PR без правки workflow) тревог не поднимают; простой запуск пишет KV не больше раза', async () => {
@@ -442,6 +510,7 @@ describe('записанные ответы настоящего GitHub (реп�
     [`/commits/${PR10}/pulls`]: read('commit-fffdf96-pulls.json'),
     [`/actions/runs?head_sha=20c2b7115832d53b3697bac13d930b3fac81ea6c&per_page=100`]: read('runs-head-pr10.json'),
     [`/commits/20c2b7115832d53b3697bac13d930b3fac81ea6c/check-runs?filter=latest&per_page=100`]: read('check-runs-pr10.json'),
+    [`/contents?ref=${START}`]: read('contents-root-dcb8084.json'),
   };
 
   it('слияния PR #8 и #10 человеком → обе правки не годны, годной остаётся START_SHA', async () => {
@@ -453,9 +522,12 @@ describe('записанные ответы настоящего GitHub (реп�
         issues.push((JSON.parse(String(init.body)) as { title: string }).title);
         return new Response(JSON.stringify({ number: issues.length }), { status: 201 });
       }
-      if (path.startsWith('/actions/runs?per_page=50')) return new Response('{"total_count":0,"workflow_runs":[]}');
       const body = routes[path];
       if (body !== undefined) return new Response(body, { status: 200 });
+      // Запусков в репозитории ещё нет (записанные ответы runs-head-*.json пусты): тот же вид ответа.
+      if (path.startsWith('/actions/runs?')) return new Response('{"total_count":0,"workflow_runs":[]}');
+      // Файлов workflow в main ещё нет: GitHub отвечает 404 на /actions/workflows/<файл>/runs.
+      if (path.startsWith('/actions/workflows/')) return new Response('{"message":"Not Found"}', { status: 404 });
       if (path.startsWith('/contents/')) return new Response('{"message":"Not Found"}', { status: 404 });
       return new Response(`{"message":"нет записи для ${path}"}`, { status: 501 });
     };
@@ -466,8 +538,8 @@ describe('записанные ответы настоящего GitHub (реп�
     expect(r.approved).toBe(START);
     expect(issues).toEqual([`Откатить правку ${PR8.slice(0, 7)}: негодная правка main`, `Откатить правку ${PR10.slice(0, 7)}: негодная правка main`]);
     const alarm = JSON.parse((await kv.get(KEY_ALARM)) ?? '[]') as { reason: string }[];
-    expect(alarm[0]?.reason).toContain('слит не успешным запуском .github/workflows/merge.yml');
-    expect(alarm[0]?.reason).toContain('проверка «review» не была успешной');
+    expect(alarm[0]?.reason).toContain('нет запуска «merge PR #8 @ 24c8a4d2d63255735dc325b844b78cb5d5170b0d»');
+    expect(alarm[0]?.reason).toContain('вердикт «review» не найден');
   });
 });
 

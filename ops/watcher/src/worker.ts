@@ -45,11 +45,6 @@ export interface Env {
   MAIL_TO?: string;
   /** Имена обязательных проверок CI через запятую. По умолчанию «ci». */
   CI_CHECKS?: string;
-  /**
-   * Откуда берётся вердикт ревьюера (уточнение 2 к стыку): «check-run» — проверка на голове PR,
-   * «run-summary» — сам запуск review.yml, голова и номер PR записаны в его вывод.
-   */
-  VERDICT_SOURCE?: string;
 }
 
 export const MAIN = 'main';
@@ -61,15 +56,16 @@ export const CHECK_SECURITY = 'security-review';
 export const CHECK_INDEPENDENT = 'independent-review';
 /** Пути, которые робот не сливает никогда: годными они становятся только через manual-approved. */
 export const MANUAL_ONLY = ['.github/', 'ops/watcher/', 'ops/server/'];
-/** Файлы workflow, чей отпечаток (blob) сторож отслеживает. */
-const TRACKED = [MERGE_WORKFLOW, REVIEW_WORKFLOW];
 
 /** Бесплатный тариф Workers: 50 обращений наружу за запуск. Берём с запасом. */
 export const SUBREQUEST_LIMIT = 47;
 /** Обращения, которые держим для issue в конце запуска. */
 const RESERVE = 3;
-/** Обращения на одну правку в обычном случае: правка, PR, проверки, запуски, задачи и журнал merge.yml. */
-export const PER_COMMIT = 7;
+/**
+ * Обращения на одну правку в обычном случае: правка, PR, запуски на голове PR, проверки CI, запуски merge.yml,
+ * задачи и журнал merge.yml (2), задачи review.yml, дерево .github у источников запусков (до 2).
+ */
+export const PER_COMMIT = 11;
 /** Обращения, оставляемые на просмотр запусков во всех ветках. */
 const SCAN_MIN = 4;
 const WALK_PER_PAGE = 50;
@@ -78,6 +74,8 @@ const RUNS_PER_PAGE = 50;
 const HEALTH_MISMATCH_MS = 15 * 60_000;
 const HEALTH_REMIND_MS = 24 * 3_600_000;
 const FOREIGN_KEEP_MS = 30 * 24 * 3_600_000;
+/** Если пуш головы PR неизвестен, ищем запуски ревью за столько до слияния. */
+const REVIEW_LOOKBACK_MS = 14 * 24 * 3_600_000;
 const SLACK_MS = 5_000;
 /** Запас на задержку списка запусков GitHub. */
 const LIST_LAG_MS = 60_000;
@@ -89,6 +87,9 @@ export const KEY_STATE = 'state';
 export const KEY_APPROVED = 'approved';
 export const KEY_ALARM = 'alarm';
 export const KEY_MANUAL = 'manual-approved';
+/** Чужие запуски от PR, которые сами меняют .github/: не тревога, но список для независимого проверяющего. */
+export const KEY_FOREIGN = 'foreign-runs';
+const FOREIGN_KV_MAX = 200;
 
 // ---------- Состояние в KV ----------
 
@@ -110,10 +111,11 @@ export interface State {
   cursor: string;
   /** Найденные, ещё не разобранные правки main по первому родителю, от старых к новым. */
   queue: QueueItem[];
-  /** Отпечатки отслеживаемых workflow в main на курсоре. */
-  mainBlobs: Record<string, string | null>;
-  /** Отпечатки, которым доверяем: менялись только годными или ручными правками. */
-  trustedBlobs: Record<string, string | null>;
+  /**
+   * Деревья .github/ (tree sha), которым доверяем: у START_SHA и у годных и ручных правок main.
+   * Запуск свой, только если дерево .github/ его источника — одно из них (правки PR #11, п. 1).
+   */
+  trustedTrees: string[];
   /** Список защищённых путей в main на курсоре (= у родителя следующей правки). */
   protectedList: string[];
   /** Последняя правка, которая годна (или ждёт ручного решения и годна при нём). */
@@ -121,10 +123,8 @@ export interface State {
   /** Правки, которые ждут ручного решения (manual-approved). */
   pendingManual: string[];
   runsCursor: { created: string; id: number };
-  /** Запуски из чужих файлов workflow: делают негодными слияния, в окно которых попали. */
+  /** Запуски из чужих файлов workflow (кроме мягких, см. KEY_FOREIGN): делают негодными слияния, в окно которых попали. */
   foreignRuns: ForeignRunNote[];
-  /** Отпечатки файлов workflow, которые были в main: путь → blob sha. */
-  knownMainBlobs: Record<string, string[]>;
   health: { fails: number; mismatchSince: string | null; mismatchMailedAt: string | null };
 }
 
@@ -262,7 +262,8 @@ export interface GhRun {
   run_started_at?: string;
   html_url: string;
   check_suite_id?: number;
-  pull_requests?: { number: number }[];
+  display_title?: string;
+  pull_requests?: { number: number; base?: { ref: string } }[];
 }
 
 export interface GhCheckRun {
@@ -462,13 +463,13 @@ export async function checkHealth(
 
 // ---------- 2. Запуски во всех ветках ----------
 
-async function refreshMainWorkflows(gh: GitHub, state: State): Promise<void> {
-  const r = await gh.get<{ path: string; sha: string; type: string }[]>(`/contents/.github/workflows?ref=${MAIN}`);
-  for (const f of r?.body ?? []) {
-    if (f.type !== 'file') continue;
-    const list = (state.knownMainBlobs[f.path] ??= []);
-    if (!list.includes(f.sha)) list.push(f.sha);
-  }
+/** Дерево .github/ (tree sha) на правке или ветке: строка «.github» в корневом списке. */
+export async function githubTreeAt(gh: GitHub, ref: string, cache: Map<string, string | null>): Promise<string | null> {
+  if (cache.has(ref)) return cache.get(ref) ?? null;
+  const r = await gh.get<{ name: string; sha: string; type: string }[]>(`/contents?ref=${enc(ref)}`);
+  const tree = (Array.isArray(r?.body) ? r.body : []).find((e) => e.name === '.github' && e.type === 'dir')?.sha ?? null;
+  cache.set(ref, tree);
+  return tree;
 }
 
 export interface ForeignRun {
@@ -476,13 +477,31 @@ export interface ForeignRun {
   file: string;
   ref: string;
   why: string;
+  /** Мягкий: pull_request от PR, который сам меняет .github/ (решение техлида, п. 2) — в KV foreign-runs, не тревога. */
+  soft: boolean;
+}
+
+export interface ForeignKvEntry {
+  run: number;
+  pr: number | null;
+  file: string;
+  time: string;
 }
 
 /**
- * Просматривает новые запуски с прошлого раза, от старых к новым. Запуск из файла основной ветки —
- * свой; из другой ссылки — сверяем отпечаток файла с теми, что были в main.
+ * Просматривает новые запуски с прошлого раза, от старых к новым. Запуск из файла основной ветки — свой.
+ * Из другой ссылки — свой, только если дерево .github/ его источника — доверенное дерево main.
+ * pull_request_target с базой не main — всегда тревога (правки PR #11, п. 2).
  */
-export async function scanRuns(gh: GitHub, env: Env, state: State, now: number): Promise<ForeignRun[]> {
+export async function scanRuns(
+  gh: GitHub,
+  env: Env,
+  state: State,
+  alarm: AlarmEntry[],
+  softOut: ForeignKvEntry[],
+  trees: Map<string, string | null>,
+  now: number,
+): Promise<ForeignRun[]> {
   const q = `/actions/runs?per_page=${RUNS_PER_PAGE}&created=${enc(`>=${state.runsCursor.created}`)}`;
   const first = await gh.mustGet<{ total_count: number; workflow_runs: GhRun[] }>(`${q}&page=1`);
   const pages = Math.ceil(first.body.total_count / RUNS_PER_PAGE);
@@ -498,28 +517,29 @@ export async function scanRuns(gh: GitHub, env: Env, state: State, now: number):
     fresh = runs.filter((r) => r.id > state.runsCursor.id).sort((a, b) => a.id - b.id);
     if (page > 1 && gh.budget.left() < 2 + PER_COMMIT + RESERVE) break;
   }
-  let mainListed = false;
-  const blobCache = new Map<string, string | null>();
   const foreign: ForeignRun[] = [];
   for (const run of fresh) {
     const { file, ref } = splitRunPath(run.path);
     if (file.startsWith('.github/workflows/') && !isMainRef(ref)) {
       // Просмотр запусков не съедает весь лимит: хотя бы одна правка main должна разобраться.
-      if (gh.budget.left() < 2 + PER_COMMIT + RESERVE) break;
-      if (!mainListed) {
-        await refreshMainWorkflows(gh, state);
-        mainListed = true;
-      }
-      // pull_request_target берёт файл из базовой ветки PR, остальные события — из правки запуска.
-      const at = run.event === 'pull_request_target' ? ref.replace(/^refs\/heads\//, '') : run.head_sha;
-      const key = `${file}@${at}`;
-      if (!blobCache.has(key)) {
-        const c = await gh.get<GhContent>(`/contents/${file}?ref=${enc(at)}`);
-        blobCache.set(key, c?.body.sha ?? null);
-      }
-      const blob = blobCache.get(key) ?? null;
-      if (blob === null || !(state.knownMainBlobs[file] ?? []).includes(blob)) {
-        foreign.push({ run, file, ref, why: blob === null ? 'файл не найден' : 'такого файла не было в main' });
+      if (gh.budget.left() < 1 + PER_COMMIT + RESERVE) break;
+      if (run.event === 'pull_request_target') {
+        // Файл берётся из базовой ветки PR, а база не main: такого быть не должно.
+        foreign.push({ run, file, ref, why: `pull_request_target с базой ${ref}, не ${MAIN}`, soft: false });
+        alarm.push({
+          sha: run.head_sha,
+          reason: `запуск ${run.id}: pull_request_target с базой ${ref}`,
+          time: isoNoMs(now),
+          issue: null,
+        });
+      } else {
+        const tree = await githubTreeAt(gh, run.head_sha, trees);
+        if (tree === null || !state.trustedTrees.includes(tree)) {
+          const prs = run.pull_requests ?? [];
+          const soft = run.event === 'pull_request' && prs.length > 0;
+          foreign.push({ run, file, ref, why: tree === null ? 'нет .github/ у источника' : 'дерево .github/ не из main', soft });
+          if (soft) softOut.push({ run: run.id, pr: prs[0]?.number ?? null, file, time: run.created_at });
+        }
       }
     }
     // dynamic/... и прочее не из .github/workflows — запуски самого GitHub, не из файлов репозитория.
@@ -530,20 +550,21 @@ export async function scanRuns(gh: GitHub, env: Env, state: State, now: number):
     state.runsCursor.created = isoNoMs(Math.max(ms(state.runsCursor.created), now - LIST_LAG_MS));
   }
   state.foreignRuns = state.foreignRuns.filter((f) => now - ms(f.created) < FOREIGN_KEEP_MS);
-  for (const f of foreign) state.foreignRuns.push({ id: f.run.id, created: f.run.created_at, file: f.file, ref: f.ref });
-  if (foreign.length > 0) {
+  const hard = foreign.filter((f) => !f.soft);
+  for (const f of hard) state.foreignRuns.push({ id: f.run.id, created: f.run.created_at, file: f.file, ref: f.ref });
+  if (hard.length > 0) {
     const text = [
-      'Запуски GitHub Actions из файлов workflow, которых не было в main.',
+      'Запуски GitHub Actions из файлов workflow не из main.',
       'Такой файл мог прочитать ключ ревьюеров (CLAUDE_CODE_OAUTH_TOKEN): ключ нужно сменить.',
       '',
-      ...foreign.map(
+      ...hard.map(
         (f) =>
           `- запуск ${f.run.id} (${f.run.event}, ветка ${f.run.head_branch ?? '?'}): ${f.file}@${f.ref} — ${f.why}; ${f.run.html_url}`,
       ),
       '',
       'Что делать: выполнить готовый текст «сменить ключ ревьюеров», затем закрыть этот issue.',
     ].join('\n');
-    await createIssue(gh, `Сменить ключ ревьюеров: запуск из чужого файла workflow (${foreign.length})`, text);
+    await createIssue(gh, `Сменить ключ ревьюеров: запуск из чужого файла workflow (${hard.length})`, text);
     await sendMail(env, 'сменить ключ ревьюеров', text);
   }
   return foreign;
@@ -598,6 +619,8 @@ interface Ctx {
   state: State;
   manual: Set<string>;
   now: number;
+  /** Деревья .github/ по правкам и веткам, в пределах запуска. */
+  trees: Map<string, string | null>;
 }
 
 export type Kind = 'good' | 'manual' | 'bad';
@@ -607,94 +630,145 @@ export interface Verdict {
   kind: Kind;
   reasons: string[];
   protectedTouched: string[];
-  newBlobs: Record<string, string | null>;
+  /** Дерево .github/ этой правки, если она годная или ручная и меняла .github/. */
+  newTrustedTree: string | null;
   /** Список защищённых путей после этой правки, если она его меняла. */
   newProtectedList: string[] | null;
   pr: number | null;
 }
 
-/** Проверка-вердикт ревьюера, опознанная по цепочке check-run → check_suite → запуск. */
-async function verdictFromCheckRun(
-  ctx: Ctx,
-  name: string,
-  checks: GhCheckRun[],
-  headRuns: GhRun[],
-  pull: GhPull,
-  mergedAt: number,
-): Promise<string | null> {
-  const c = checks
-    .filter((x) => x.name === name && x.app?.slug === 'github-actions')
-    .sort((a, b) => ms(b.started_at) - ms(a.started_at))[0];
-  if (!c || c.status !== 'completed' || c.conclusion !== 'success' || !(ms(c.completed_at) <= mergedAt)) {
-    return `проверка «${name}» не была успешной до слияния`;
-  }
-  const suite = c.check_suite?.id;
-  let run = headRuns.find((r) => r.check_suite_id === suite);
-  if (!run && suite !== undefined) {
-    const r = await ctx.gh.get<{ workflow_runs: GhRun[] }>(`/actions/runs?check_suite_id=${suite}`);
-    run = r?.body.workflow_runs[0];
-  }
-  if (!run || !isMainTargetRun(run, REVIEW_WORKFLOW)) return `проверка «${name}» не из ${REVIEW_WORKFLOW} main (pull_request_target)`;
-  if (run.head_sha !== pull.head.sha) return `проверка «${name}» не для головы PR ${short(pull.head.sha)}`;
-  return null;
+/** Запуск привязан к этому PR с базой main (правки PR #11, п. 3). */
+export function runForPr(run: GhRun, pr: number): boolean {
+  return (run.pull_requests ?? []).some((p) => p.number === pr && p.base?.ref === MAIN);
 }
 
-/** Вердикт по самому запуску review.yml: успешная задача с этим именем, голова и номер PR в выводе. */
-async function verdictFromRunSummary(
+const LOG_TS = String.raw`(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z )?`;
+const ROBOT_MERGED_RE = new RegExp(
+  String.raw`^${LOG_TS}ROBOT-MERGED pr=(\d+) head=([0-9a-f]{40}) base=([0-9a-f]{40}) main=([0-9a-f]{40})\s*$`,
+);
+const ROBOT_MERGED_ANY = /ROBOT-MERGED/;
+
+export interface RobotMerged {
+  pr: number;
+  head: string;
+  base: string;
+  main: string;
+}
+
+/**
+ * Строка ROBOT-MERGED в журнале merge.yml (правки PR #11, п. 4): якорь в начале строки (после метки времени
+ * журнала Actions), ровно одно упоминание на весь журнал запуска. Иначе — null.
+ */
+export function parseRobotMerged(log: string): RobotMerged | null {
+  const lines = log.split(/\r?\n/).filter((l) => ROBOT_MERGED_ANY.test(l));
+  if (lines.length !== 1) return null;
+  const m = ROBOT_MERGED_RE.exec(lines[0] ?? '');
+  if (!m) return null;
+  return { pr: Number(m[1]), head: m[2] ?? '', base: m[3] ?? '', main: m[4] ?? '' };
+}
+
+/** Источник запуска из main должен иметь доверенное дерево .github/ (файл workflow = main). */
+async function trustedSource(ctx: Ctx, run: GhRun): Promise<boolean> {
+  const tree = await githubTreeAt(ctx.gh, run.head_sha, ctx.trees);
+  return tree !== null && ctx.state.trustedTrees.includes(tree);
+}
+
+/** Запуски review.yml на pull_request_target, созданные в окне [from, to]. */
+async function listReviewRuns(ctx: Ctx, fromIso: string, toIso: string): Promise<GhRun[]> {
+  const name = REVIEW_WORKFLOW.slice(REVIEW_WORKFLOW.lastIndexOf('/') + 1);
+  const r = await ctx.gh.get<{ workflow_runs: GhRun[] }>(
+    `/actions/workflows/${name}/runs?event=pull_request_target&per_page=100&created=${enc(`${fromIso}..${toIso}`)}`,
+  );
+  return r?.body.workflow_runs ?? [];
+}
+
+/**
+ * Вердикт ревьюера (решение техлида, п. 5): последний законченный до слияния запуск review.yml
+ * с display_title «review PR #N @ <голова>», из main, на pull_request_target, привязанный к PR с базой main,
+ * с доверенным деревом .github/ источника; в нём успешная задача с именем вердикта.
+ * Единственное место, где опознаётся вердикт: если источник поменяется, менять только здесь.
+ */
+async function reviewVerdicts(
   ctx: Ctx,
-  name: string,
-  headRuns: GhRun[],
+  names: string[],
   pull: GhPull,
+  headPushed: number,
   mergedAt: number,
-): Promise<string | null> {
-  const runs = headRuns
-    .filter((r) => isMainTargetRun(r, REVIEW_WORKFLOW) && r.status === 'completed' && ms(r.updated_at) <= mergedAt)
+): Promise<string[]> {
+  // Ревью этой головы запускается только после её пуша: окно поиска — от пуша до слияния.
+  const from = isoNoMs(Number.isFinite(headPushed) ? headPushed - 60_000 : mergedAt - REVIEW_LOOKBACK_MS);
+  const to = isoNoMs(mergedAt + SLACK_MS);
+  const title = `review PR #${pull.number} @ ${pull.head.sha}`;
+  const runs = (await listReviewRuns(ctx, from, to))
+    .filter(
+      (r) =>
+        r.display_title === title &&
+        isMainTargetRun(r, REVIEW_WORKFLOW) &&
+        runForPr(r, pull.number) &&
+        r.status === 'completed' &&
+        r.conclusion !== 'cancelled' &&
+        ms(r.updated_at) <= mergedAt,
+    )
     .sort((a, b) => runStart(b) - runStart(a));
-  for (const run of runs) {
-    const jobs = (await ctx.gh.mustGet<{ jobs: GhJob[] }>(`/actions/runs/${run.id}/jobs?per_page=30`)).body.jobs;
-    const job = jobs.find((j) => j.name === name && j.status === 'completed' && j.conclusion === 'success');
-    if (!job) continue;
-    const log = await ctx.gh.jobLog(job.id);
-    if (log?.includes(pull.head.sha) && log.includes(`#${pull.number}`)) return null;
+  const run = runs[0];
+  if (!run) return names.map((n) => `вердикт «${n}» не найден: нет законченного запуска «${title}» из main`);
+  if (!(await trustedSource(ctx, run))) return [`запуск ревью ${run.id}: дерево .github/ источника не из main`];
+  const jobs = (await ctx.gh.mustGet<{ jobs: GhJob[] }>(`/actions/runs/${run.id}/jobs?per_page=30`)).body.jobs;
+  const out: string[] = [];
+  for (const n of names) {
+    const job = jobs.find((j) => j.name === n);
+    if (!job || job.status !== 'completed' || job.conclusion !== 'success') {
+      out.push(`вердикт «${n}» в запуске ${run.id}: ${job ? (job.conclusion ?? job.status) : 'задачи нет'}`);
+    }
   }
-  return `вердикт «${name}» не найден в запусках ${REVIEW_WORKFLOW} main для головы PR`;
+  return out;
 }
 
-/** Единственное место, где выбирается источник вердикта (уточнение 2 к стыку). */
-async function reviewVerdict(
-  ctx: Ctx,
-  name: string,
-  checks: GhCheckRun[],
-  headRuns: GhRun[],
-  pull: GhPull,
-  mergedAt: number,
-): Promise<string | null> {
-  return ctx.env.VERDICT_SOURCE === 'run-summary'
-    ? verdictFromRunSummary(ctx, name, headRuns, pull, mergedAt)
-    : verdictFromCheckRun(ctx, name, checks, headRuns, pull, mergedAt);
-}
-
-/** Слил ли PR успешный запуск merge.yml из main: время слияния внутри запуска, хеш правки в журнале. */
-async function mergedByRobot(ctx: Ctx, headRuns: GhRun[], pull: GhPull, sha: string, mergedAt: number): Promise<boolean> {
-  const candidates = headRuns.filter(
+/**
+ * Слил ли PR робот (решение техлида, п. 5; правки PR #11, п. 3–4): успешный запуск merge.yml из main на
+ * pull_request_target с display_title «merge PR #N @ <голова>», привязанный к PR с базой main, head_sha запуска =
+ * родитель squash-коммита, время слияния внутри запуска, дерево .github/ источника доверенное, и в журнале ровно
+ * одна строка ROBOT-MERGED, где pr, head, base (= родитель) и main (= merge_commit_sha) совпадают.
+ */
+async function robotMergeProblem(ctx: Ctx, pull: GhPull, sha: string, parent: string, mergedAt: number): Promise<string | null> {
+  const title = `merge PR #${pull.number} @ ${pull.head.sha}`;
+  const list =
+    (await ctx.gh.mustGet<{ workflow_runs: GhRun[] }>(`/actions/runs?head_sha=${parent}&event=pull_request_target&per_page=100`))
+      .body.workflow_runs ?? [];
+  const candidates = list.filter(
     (r) =>
+      r.display_title === title &&
       isMainTargetRun(r, MERGE_WORKFLOW) &&
-      ((r.pull_requests ?? []).length === 0 || (r.pull_requests ?? []).some((p) => p.number === pull.number)) &&
+      r.head_sha === parent &&
+      runForPr(r, pull.number) &&
       runStart(r) - SLACK_MS <= mergedAt,
   );
+  if (candidates.length === 0) return `нет запуска «${title}» из main с источником ${short(parent)} (родитель правки)`;
+  let why = `запуск «${title}» не подтвердил слияние`;
   for (const run of candidates) {
     if (run.status !== 'completed') {
       if (ctx.now - runStart(run) < STUCK_MS) throw new Defer(`запуск merge.yml ${run.id} ещё идёт`);
       continue;
     }
     if (run.conclusion !== 'success' || !insideRun(run, mergedAt)) continue;
-    const jobs = (await ctx.gh.mustGet<{ jobs: GhJob[] }>(`/actions/runs/${run.id}/jobs?per_page=30`)).body.jobs;
-    for (const job of jobs) {
-      const log = await ctx.gh.jobLog(job.id);
-      if (log?.includes(sha)) return true;
+    if (!(await trustedSource(ctx, run))) {
+      why = `запуск слияния ${run.id}: дерево .github/ источника не из main`;
+      continue;
     }
+    const jobs = (await ctx.gh.mustGet<{ jobs: GhJob[] }>(`/actions/runs/${run.id}/jobs?per_page=30`)).body.jobs;
+    let log = '';
+    for (const job of jobs) log += `${(await ctx.gh.jobLog(job.id)) ?? ''}\n`;
+    const rm = parseRobotMerged(log);
+    if (!rm) {
+      why = `журнал запуска ${run.id}: нет ровно одной верной строки ROBOT-MERGED`;
+      continue;
+    }
+    if (rm.pr === pull.number && rm.head === pull.head.sha && rm.main === sha && rm.main === pull.merge_commit_sha && rm.base === parent) {
+      return null;
+    }
+    why = `журнал запуска ${run.id}: ROBOT-MERGED не совпадает с PR и правкой`;
   }
-  return false;
+  return why;
 }
 
 /** Разбор одной правки main. Состояние не меняет: только читает GitHub. */
@@ -714,15 +788,10 @@ export async function judge(ctx: Ctx, item: QueueItem): Promise<Verdict> {
   const protectedTouched = names.filter((p) => isProtected(p, state.protectedList));
   if (truncated) protectedTouched.push('(больше 300 файлов, список неполный)');
   const manualOnly = truncated || names.some((p) => MANUAL_ONLY.some((m) => p.startsWith(m)));
-  const newBlobs: Record<string, string | null> = {};
-  for (const f of files) {
-    if (TRACKED.includes(f.filename)) newBlobs[f.filename] = f.status === 'removed' ? null : f.sha;
-    if (f.previous_filename && TRACKED.includes(f.previous_filename) && f.previous_filename !== f.filename) {
-      newBlobs[f.previous_filename] = null;
-    }
-  }
+  const githubTouched = truncated || names.some((p) => p.startsWith('.github/'));
   const newProtectedList = truncated || names.includes(PROTECTED_LIST) ? await readProtectedAt(gh, item.sha) : null;
-  const base = { sha: item.sha, protectedTouched, newBlobs, newProtectedList };
+  const parent = item.parents[0] ?? '';
+  const base = { sha: item.sha, protectedTouched, newProtectedList, newTrustedTree: null as string | null };
 
   if (item.parents.length !== 1) reasons.push('правка не squash (у неё не один родитель)');
 
@@ -735,15 +804,13 @@ export async function judge(ctx: Ctx, item: QueueItem): Promise<Verdict> {
   if (pull.base.ref !== MAIN) reasons.push(`PR #${pull.number} слит не в ${MAIN}`);
   const mergedAt = ms(pull.merged_at);
 
-  const headRuns =
-    (await gh.mustGet<{ workflow_runs: GhRun[] }>(`/actions/runs?head_sha=${pull.head.sha}&per_page=100`)).body
-      .workflow_runs ?? [];
-
   if (manualOnly) {
     // Робот такие PR не сливает; годной правку делает только ручной список (п. 5 стыка).
-    if (ctx.manual.has(item.sha)) return { ...base, kind: 'good', reasons: [], pr: pull.number };
+    const newTrustedTree = githubTouched ? await githubTreeAt(gh, item.sha, ctx.trees) : null;
+    if (ctx.manual.has(item.sha)) return { ...base, newTrustedTree, kind: 'good', reasons: [], pr: pull.number };
     return {
       ...base,
+      newTrustedTree,
       kind: 'manual',
       reasons: [`PR #${pull.number} задевает ${MANUAL_ONLY.join(', ')}: годной станет только через ${KEY_MANUAL}`],
       pr: pull.number,
@@ -753,6 +820,9 @@ export async function judge(ctx: Ctx, item: QueueItem): Promise<Verdict> {
   // Окно чужого workflow по всему репозиторию: от последнего пуша в голову PR до слияния (уточнение 3).
   // Запуски на голове PR появляются только после пуша этой головы: самый ранний из них — граница окна.
   // Нет ни одного запуска — окно без начала (строже).
+  const headRuns =
+    (await gh.mustGet<{ workflow_runs: GhRun[] }>(`/actions/runs?head_sha=${pull.head.sha}&per_page=100`)).body
+      .workflow_runs ?? [];
   const windowStart = Math.min(...headRuns.map((r) => ms(r.created_at)));
   const scanned = ms(state.runsCursor.created);
   if (!(scanned >= mergedAt)) throw new Defer('запуски на момент слияния ещё не просмотрены');
@@ -769,7 +839,6 @@ export async function judge(ctx: Ctx, item: QueueItem): Promise<Verdict> {
         `/commits/${pull.head.sha}/check-runs?filter=latest&per_page=100`,
       )
     ).body.check_runs ?? [];
-
   for (const name of ciChecks) {
     const c = checks
       .filter((x) => x.name === name && x.app?.slug === 'github-actions')
@@ -784,21 +853,12 @@ export async function judge(ctx: Ctx, item: QueueItem): Promise<Verdict> {
       reasons.push(`проверка «${c.name}» была красной (${c.conclusion ?? '?'}) до слияния`);
     }
   }
+
   const required = [CHECK_REVIEW, ...(protectedTouched.length > 0 ? [CHECK_SECURITY, CHECK_INDEPENDENT] : [])];
-  for (const name of required) {
-    const why = await reviewVerdict(ctx, name, checks, headRuns, pull, mergedAt);
-    if (why) reasons.push(why);
-  }
+  reasons.push(...(await reviewVerdicts(ctx, required, pull, windowStart, mergedAt)));
 
-  for (const f of TRACKED) {
-    if (state.mainBlobs[f] === undefined || state.mainBlobs[f] === null || state.mainBlobs[f] !== state.trustedBlobs[f]) {
-      reasons.push(`${f} в main не совпадает с проверенным отпечатком (менялся вне робота)`);
-    }
-  }
-
-  if (!(await mergedByRobot(ctx, headRuns, pull, item.sha, mergedAt))) {
-    reasons.push(`PR #${pull.number} слит не успешным запуском ${MERGE_WORKFLOW} из main с этим хешем в журнале`);
-  }
+  const robot = await robotMergeProblem(ctx, pull, item.sha, parent, mergedAt);
+  if (robot) reasons.push(robot);
 
   return { ...base, kind: reasons.length === 0 ? 'good' : 'bad', reasons, pr: pull.number };
 }
@@ -826,12 +886,11 @@ export async function apply(ctx: Ctx, v: Verdict, alarm: AlarmEntry[], now: numb
     alarm.push({ sha: v.sha, reason: v.reasons.join('; '), time: isoNoMs(now), issue });
     await sendMail(env, `негодная правка main ${short(v.sha)}`, text);
   } else {
-    // Отпечатки, которым доверяем, меняют только годные и ручные правки.
-    Object.assign(state.trustedBlobs, v.newBlobs);
+    // Деревья .github/, которым доверяем, добавляют только годные и ручные правки.
+    if (v.newTrustedTree && !state.trustedTrees.includes(v.newTrustedTree)) state.trustedTrees.push(v.newTrustedTree);
     state.lastOk = v.sha;
     if (v.kind === 'manual') state.pendingManual.push(v.sha);
   }
-  Object.assign(state.mainBlobs, v.newBlobs);
   if (v.protectedTouched.length > 0 || v.kind === 'manual') {
     await sendMail(env, `правка защищённых файлов в main ${short(v.sha)}`, verdictText(v, env.REPO));
   }
@@ -884,9 +943,6 @@ async function handleRewrite(gh: GitHub, env: Env, state: State, alarm: AlarmEnt
   state.queue = [];
   state.pendingManual = [];
   state.lastOk = null;
-  // Отпечатки на новой голове не проверены: следующее слияние робота не будет годным,
-  // пока Артём не впишет проверенную правку в manual-approved.
-  for (const f of TRACKED) state.mainBlobs[f] = null;
 }
 
 export async function processMain(ctx: Ctx, alarm: AlarmEntry[], now: number): Promise<void> {
@@ -920,14 +976,12 @@ function initialState(env: Env, now: number): State {
     v: 1,
     cursor: env.START_SHA,
     queue: [],
-    mainBlobs: {},
-    trustedBlobs: {},
+    trustedTrees: [],
     protectedList: ['.github/'],
     lastOk: env.START_SHA,
     pendingManual: [],
     runsCursor: { created: isoNoMs(now - 24 * 3_600_000), id: 0 },
     foreignRuns: [],
-    knownMainBlobs: {},
     health: { fails: 0, mismatchSince: null, mismatchMailedAt: null },
   };
 }
@@ -955,11 +1009,8 @@ export async function runOnce(env: Env, fetchFn: FetchFn, now: number): Promise<
     state = initialState(env, now);
     approved = env.START_SHA;
     await env.STATE.put(KEY_APPROVED, approved);
-    for (const f of TRACKED) {
-      const c = await gh.get<GhContent>(`/contents/${f}?ref=${env.START_SHA}`);
-      state.mainBlobs[f] = c?.body.sha ?? null;
-      state.trustedBlobs[f] = state.mainBlobs[f] ?? null;
-    }
+    const tree = await githubTreeAt(gh, env.START_SHA, new Map());
+    if (tree) state.trustedTrees.push(tree);
     state.protectedList = await readProtectedAt(gh, env.START_SHA);
   } else {
     state = JSON.parse(rawState) as State;
@@ -967,7 +1018,9 @@ export async function runOnce(env: Env, fetchFn: FetchFn, now: number): Promise<
   const before = JSON.stringify(state);
   const { raw: alarmRaw, list: alarm } = await readAlarm(env);
   const manual = parseManualList(await env.STATE.get(KEY_MANUAL));
-  const ctx: Ctx = { env, gh, state, manual, now };
+  const trees = new Map<string, string | null>();
+  const ctx: Ctx = { env, gh, state, manual, now, trees };
+  const soft: ForeignKvEntry[] = [];
 
   try {
     await checkHealth(env, fetchFn, budget, state, approved, now);
@@ -981,7 +1034,7 @@ export async function runOnce(env: Env, fetchFn: FetchFn, now: number): Promise<
   }
   // Сначала запуски: решение по слиянию требует, чтобы окно до него было просмотрено.
   try {
-    await scanRuns(gh, env, state, now);
+    await scanRuns(gh, env, state, alarm, soft, trees, now);
   } catch (e) {
     if (!(e instanceof BudgetExhausted)) errors.push(`runs: ${String(e)}`);
   }
@@ -996,6 +1049,18 @@ export async function runOnce(env: Env, fetchFn: FetchFn, now: number): Promise<
 
   const alarmText = alarm.length > 0 ? JSON.stringify(alarm) : null;
   if (alarmText !== null && alarmText !== alarmRaw) await env.STATE.put(KEY_ALARM, alarmText);
+
+  if (soft.length > 0) {
+    // Список для независимого проверяющего и ежедневного списка: последние FOREIGN_KV_MAX записей.
+    const raw = await env.STATE.get(KEY_FOREIGN);
+    let old: ForeignKvEntry[];
+    try {
+      old = JSON.parse(raw ?? '[]') as ForeignKvEntry[];
+    } catch {
+      old = [];
+    }
+    await env.STATE.put(KEY_FOREIGN, JSON.stringify([...old, ...soft].slice(-FOREIGN_KV_MAX)));
+  }
 
   if (alarm.length === 0 && state.pendingManual.length === 0 && state.lastOk !== null && state.lastOk !== approved) {
     approved = state.lastOk;

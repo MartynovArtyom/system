@@ -48,6 +48,17 @@ export function fakeSha(seed: string): string {
   return out.slice(0, 40);
 }
 
+/** Чистый хеш строки → 40 hex (для деревьев .github/: одно содержимое — один хеш). */
+export function pureSha(text: string): string {
+  let out = '';
+  for (let round = 0; out.length < 40; round++) {
+    let h = 2166136261 ^ round;
+    for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619) >>> 0;
+    out += h.toString(16).padStart(8, '0');
+  }
+  return out.slice(0, 40);
+}
+
 const iso = (t: number): string => new Date(t).toISOString().replace(/\.\d{3}Z$/, 'Z');
 
 export class MemoryKV implements KV {
@@ -72,7 +83,15 @@ export class MemoryMail implements Mailer {
 
 export interface MergeOptions {
   files?: FileChange[];
-  /** Какие проверки и с каким итогом стоят на голове PR. */
+  /** Итог задач ревью в запуске review.yml (по умолчанию review: success). */
+  reviews?: Record<string, string>;
+  /** База PR в pull_requests запусков ревью и слияния (по умолчанию main). */
+  runPrBase?: string;
+  /** head_sha запуска merge.yml (по умолчанию — родитель squash-коммита). */
+  mergeRunHeadSha?: string;
+  /** Журнал merge.yml целиком (по умолчанию — верная строка ROBOT-MERGED). */
+  mergeLog?: (x: { pr: number; head: string; base: string; main: string }) => string;
+  /** Проверки CI на голове PR и их итог (по умолчанию ci: success). */
   checks?: Record<string, string>;
   /** Откуда запуск ревью: путь в API (по умолчанию из main). */
   reviewPath?: string;
@@ -80,8 +99,6 @@ export interface MergeOptions {
   mergePath?: string | null;
   /** Итог запуска merge.yml. */
   mergeConclusion?: string;
-  /** Пишет ли merge.yml хеш правки в журнал. */
-  mergeLogsSha?: boolean;
   /** Лишние запуски на голове PR (например, из чужого файла). */
   extraRuns?: Partial<GhRun>[];
 }
@@ -136,6 +153,18 @@ export class World {
       at = c.parents[0];
     }
     return null;
+  }
+
+  /** Дерево .github/ на правке: хеш от всех файлов .github/ на ней. null — папки нет. */
+  githubTree(sha: string): string | null {
+    const paths = new Set<string>([...this.baseFiles.keys()]);
+    for (const c of this.commits.values()) for (const f of c.files) paths.add(f.filename);
+    const parts = [...paths]
+      .filter((p) => p.startsWith('.github/'))
+      .sort()
+      .map((p) => `${p}=${this.fileAt(sha, p) ?? ''}`)
+      .filter((x) => !x.endsWith('='));
+    return parts.length ? pureSha(parts.join('\n')) : null;
   }
 
   private addCommit(parents: string[], files: FileChange[], message: string): string {
@@ -197,10 +226,11 @@ export class World {
     const headSha = fakeSha(`pr${n} head`);
     this.commits.set(headSha, { sha: headSha, parents: [this.head], date: iso(this.now), message: `pr ${n}`, files });
     this.branches.set(branch, headSha);
-    const pr = [{ number: n }];
 
-    const checks = opts.checks ?? { ci: 'success', review: 'success' };
-    // CI на pull_request (файл из PR), ревью на pull_request_target (файл из main).
+    const prBase = opts.runPrBase ?? 'main';
+    const pr = [{ number: n, base: { ref: prBase } }];
+    const checks = opts.checks ?? { ci: 'success' };
+    // CI на pull_request (файл из PR): проверки на голове PR.
     this.tick(30_000);
     const ci = this.run({
       path: `.github/workflows/ci.yml@refs/pull/${n}/merge`,
@@ -208,30 +238,33 @@ export class World {
       head_branch: branch,
       head_sha: headSha,
       pull_requests: pr,
+      display_title: `PR ${n}`,
       updated_at: iso(this.now + 120_000),
     });
-    for (const [name, concl] of Object.entries(checks)) {
-      if (['review', 'security-review', 'independent-review'].includes(name)) continue;
-      this.check(headSha, ci, name, concl);
-    }
+    for (const [name, concl] of Object.entries(checks)) this.check(headSha, ci, name, concl);
+    // Ревью на pull_request_target (файл из main): источник — голова main в момент события.
     const review = this.run({
       path: opts.reviewPath ?? '.github/workflows/review.yml@main',
       event: 'pull_request_target',
       head_branch: branch,
-      head_sha: headSha,
+      head_sha: this.head,
       pull_requests: pr,
+      display_title: `review PR #${n} @ ${headSha}`,
       updated_at: iso(this.now + 180_000),
     });
-    for (const [name, concl] of Object.entries(checks)) {
-      if (['review', 'security-review', 'independent-review'].includes(name)) this.check(headSha, review, name, concl);
-    }
+    const reviews = opts.reviews ?? { review: 'success' };
+    this.jobs.set(review.id, [
+      { id: this.nextId++, name: 'classify', status: 'completed', conclusion: 'success' },
+      ...Object.entries(reviews).map(([name, c]) => ({ id: this.nextId++, name, status: 'completed', conclusion: c })),
+    ]);
     for (const extra of opts.extraRuns ?? []) this.run({ head_sha: headSha, head_branch: branch, ...extra });
 
     this.tick(240_000);
     const mergeStart = this.now;
     this.tick(20_000);
+    const parent = this.head;
     const sha = fakeSha(`squash pr${n}`);
-    this.commits.set(sha, { sha, parents: [this.head], date: iso(this.now), message: `PR (#${n})`, files });
+    this.commits.set(sha, { sha, parents: [parent], date: iso(this.now), message: `PR (#${n})`, files });
     this.head = sha;
     const mergedAt = iso(this.now);
     this.pulls.push({ number: n, merged_at: mergedAt, merge_commit_sha: sha, head: { sha: headSha, ref: branch }, base: { ref: 'main' } });
@@ -240,8 +273,9 @@ export class World {
         path: opts.mergePath ?? '.github/workflows/merge.yml@main',
         event: 'pull_request_target',
         head_branch: branch,
-        head_sha: headSha,
+        head_sha: opts.mergeRunHeadSha ?? parent,
         pull_requests: pr,
+        display_title: `merge PR #${n} @ ${headSha}`,
         conclusion: opts.mergeConclusion ?? 'success',
         created_at: iso(mergeStart),
         run_started_at: iso(mergeStart),
@@ -249,7 +283,14 @@ export class World {
       });
       const jobId = this.nextId++;
       this.jobs.set(run.id, [{ id: jobId, name: 'merge', status: 'completed', conclusion: run.conclusion }]);
-      this.logs.set(jobId, opts.mergeLogsSha === false ? 'слито\n' : `слито: PR #${n} → ${sha}\n`);
+      const fields = { pr: n, head: headSha, base: parent, main: sha };
+      const line = `ROBOT-MERGED pr=${n} head=${headSha} base=${parent} main=${sha}`;
+      this.logs.set(
+        jobId,
+        opts.mergeLog
+          ? opts.mergeLog(fields)
+          : `2026-12-12T09:00:00.0000000Z ##[group]Run node .github/scripts/merge.mjs\n2026-12-12T09:00:01.1234567Z ${line}\n`,
+      );
     }
     this.tick(60_000);
     return sha;
@@ -348,10 +389,35 @@ export class World {
     if (p === '/actions/runs') {
       let list = [...this.runs];
       if (q.get('head_sha')) list = list.filter((r) => r.head_sha === q.get('head_sha'));
+      if (q.get('event')) list = list.filter((r) => r.event === q.get('event'));
       if (q.get('check_suite_id')) list = list.filter((r) => String(r.check_suite_id) === q.get('check_suite_id'));
       const created = q.get('created');
       if (created?.startsWith('>=')) list = list.filter((r) => Date.parse(r.created_at) >= Date.parse(created.slice(2)));
       list.sort((a, b) => b.id - a.id);
+      const per = Number(q.get('per_page') ?? 30);
+      const page = Number(q.get('page') ?? 1);
+      return this.json({ total_count: list.length, workflow_runs: list.slice((page - 1) * per, page * per) });
+    }
+    if (p === '/contents') {
+      let ref = q.get('ref') ?? 'main';
+      if (ref === 'main') ref = this.head;
+      else if (this.branches.has(ref)) ref = this.branches.get(ref) ?? ref;
+      if (!this.commits.has(ref)) return this.json({ message: 'No commit found for the ref' }, 404);
+      const tree = this.githubTree(ref);
+      const entries: unknown[] = [{ name: 'apps', path: 'apps', sha: fakeSha('apps'), type: 'dir' }];
+      if (tree) entries.unshift({ name: '.github', path: '.github', sha: tree, type: 'dir' });
+      return this.json(entries);
+    }
+    if ((m = p.match(/^\/actions\/workflows\/([^/]+)\/runs$/))) {
+      const file = `.github/workflows/${m[1] ?? ''}`;
+      let list = this.runs.filter((r) => r.path.split('@')[0] === file);
+      if (q.get('event')) list = list.filter((r) => r.event === q.get('event'));
+      const created = q.get('created') ?? '';
+      if (created.includes('..')) {
+        const [a, b] = created.split('..');
+        list = list.filter((r) => Date.parse(r.created_at) >= Date.parse(a ?? '') && Date.parse(r.created_at) <= Date.parse(b ?? ''));
+      }
+      list.sort((x, y) => y.id - x.id);
       const per = Number(q.get('per_page') ?? 30);
       const page = Number(q.get('page') ?? 1);
       return this.json({ total_count: list.length, workflow_runs: list.slice((page - 1) * per, page * per) });
