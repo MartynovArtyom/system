@@ -18,7 +18,10 @@ export function parseVerdict(raw) {
   return { ok: v.verdict === 'принято', verdict: v.verdict, text };
 }
 
-/** Допустимые инструменты Claude: только служебный инструмент ответа по схеме. */
+/**
+ * Допустимые инструменты Claude: только служебный инструмент ответа по схеме.
+ * Лишние инструменты закрываются запретом в claude_args (review.yml), а не расширением этого списка.
+ */
 export const ALLOWED_TOOLS = new Set(['StructuredOutput']);
 
 /** Инструменты и MCP-серверы из init-сообщения журнала claude-code-action (execution_file). */

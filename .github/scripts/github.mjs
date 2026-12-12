@@ -115,20 +115,22 @@ export const CHECK_SOURCES = {
 export const reviewRunTitle = (number, headSha) => `review PR #${number} @ ${headSha}`;
 
 /**
- * Запуск относится к этому PR и к этой main: в run.pull_requests есть запись с номером PR,
- * базой mainBranch и base.sha = mainSha. Пусто или иначе — запуск не считается
+ * Запуск относится к этому PR и к этой main: в run.pull_requests есть запись с номером PR, и у ВСЕХ
+ * записей база mainBranch и base.sha = mainSha. Пусто или иначе — запуск не считается
  * (подмена базы PR, второй PR с той же головой и другой базой).
  */
 export function linkedToMain(run, number, mainBranch, mainSha) {
-  return (run.pull_requests ?? []).some((p) => p.number === number && p.base?.ref === mainBranch && p.base?.sha === mainSha);
+  const prs = run.pull_requests ?? [];
+  return prs.some((p) => p.number === number) && prs.every((p) => p.base?.ref === mainBranch && p.base?.sha === mainSha);
 }
 
 /**
  * Состояние обязательных проверок PR. Проверка опознаётся не по имени check-run, а по самому запуску
  * workflow: путь .github/workflows/<file>; событие; запуск связан с этим PR, с базой main и с base.sha = mainSha
  * (linkedToMain); для ci — head_sha запуска = голова PR; для review.yml — имя запуска с номером PR и
- * головой PR, а head_sha запуска — голова PR или сама mainSha. Так файлы робота в запуске review.yml —
- * ровно из mainSha (вся .github/ как в main), а не только тот же blob одного файла.
+ * головой PR, а head_sha запуска строго = mainSha: это единственное доказательство, что файлы робота
+ * в запуске — ровно из main. Если GitHub ставит туда голову PR, ни одно ревью не засчитается
+ * (безопасный отказ; решается на первом живом запуске).
  * Затем — успешная job с нужным именем в последней попытке запуска.
  * Возвращает {state: 'success' | 'pending' | 'failure', lines: [...]}.
  */
@@ -151,7 +153,7 @@ export async function requiredChecksState(api, { number, headSha, mainSha, mainB
     const title = reviewRunTitle(number, headSha);
     const mine = runs
       .filter((r) => r.path === path && r.event === src.event)
-      .filter((r) => (src.titled ? r.display_title === title && (r.head_sha === headSha || r.head_sha === mainSha) : r.head_sha === headSha))
+      .filter((r) => (src.titled ? r.display_title === title : r.head_sha === headSha))
       .sort((a, b) => b.id - a.id);
     if (mine.length === 0) {
       lines.push(`${name}: запуска нет (ждём)`);
@@ -159,6 +161,11 @@ export async function requiredChecksState(api, { number, headSha, mainSha, mainB
       continue;
     }
     const run = mine[0];
+    if (src.titled && run.head_sha !== mainSha) {
+      lines.push(`${name}: запуск ${run.id} — head_sha ${run.head_sha}, а не проверенная main ${mainSha}: не доказать, что файлы робота из main`);
+      bump('failure');
+      continue;
+    }
     if (!linkedToMain(run, number, mainBranch, mainSha)) {
       lines.push(`${name}: запуск ${run.id} не связан с этим PR на базе ${mainBranch}@${mainSha} — не считается, перезапустите проверку`);
       bump('failure');

@@ -10,7 +10,7 @@ const HEAD = 'a'.repeat(40);
 const MAIN = 'b'.repeat(40);
 const raw = (p) => readFileSync(new URL(p, import.meta.url), 'utf8');
 
-function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', behind = 0, baseLater = null, ciJob = 'success', reviewJobs = { review: 'success' }, expected = null } = {}) {
+function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', behind = 0, baseLater = null, twins = [], ciJob = 'success', reviewJobs = { review: 'success' }, expected = null } = {}) {
   const calls = [];
   const contents = {
     [`.github/robot-protected.json@${MAIN}`]: raw('../robot-protected.json'),
@@ -20,13 +20,14 @@ function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', 
     contents[`tests/expected-fail.json@${MAIN}`] = JSON.stringify(expected.base);
     contents[`tests/expected-fail.json@${HEAD}`] = JSON.stringify(expected.head);
   }
-  const pr = { number: 7, title, state: 'open', draft: false, head: { sha: HEAD, repo: { full_name: 'o/r' } }, base: { ref: 'main', sha: MAIN } };
+  const pr = { number: 7, title, state: 'open', draft: false, head: { sha: HEAD, ref: 'b', repo: { full_name: 'o/r' } }, base: { ref: 'main', sha: MAIN } };
   const routes = (method, path, accept) => {
     if (method === 'GET' && path === '') return { default_branch: 'main' };
     if (method === 'GET' && path === '/pulls/7') {
       const n = calls.filter((c) => c.path === '/pulls/7').length;
       return baseLater && n > 1 ? { ...pr, base: { ...pr.base, ref: baseLater } } : pr;
     }
+    if (method === 'GET' && path.startsWith('/pulls?state=open')) return path.includes('page=1') ? [pr, ...twins] : [];
     if (method === 'GET' && path.startsWith('/compare/')) return { behind_by: behind, base_commit: { sha: MAIN } };
     if (method === 'GET' && path.startsWith('/pulls/7/files')) return path.includes('page=1') ? files.map((filename) => ({ filename })) : [];
     if (method === 'GET' && path.startsWith('/issues/7/comments')) return [];
@@ -46,7 +47,7 @@ function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', 
             id: 20,
             path: '.github/workflows/review.yml',
             event: 'pull_request_target',
-            head_sha: HEAD,
+            head_sha: MAIN,
             display_title: `review PR #7 @ ${HEAD}`,
             pull_requests: [{ number: 7, base: { ref: 'main', sha: MAIN } }],
             status: 'completed',
@@ -153,4 +154,11 @@ test('строка ROBOT-MERGED несёт base = проверенная main', 
     console.log = orig;
   }
   assert.ok(logs.some((l) => l === `ROBOT-MERGED pr=7 head=${HEAD} base=${MAIN} main=${'f'.repeat(40)}`), logs.join('\n'));
+});
+
+test('другой открытый PR с той же головой или веткой — не сливается', async () => {
+  const sameSha = world({ twins: [{ number: 8, head: { sha: HEAD, ref: 'other', repo: { full_name: 'o/r' } } }] });
+  assert.equal(await runMerge(sameSha.api, event, opts), 'refused:twin');
+  const sameRef = world({ twins: [{ number: 9, head: { sha: 'e'.repeat(40), ref: 'b', repo: { full_name: 'o/r' } } }] });
+  assert.equal(await runMerge(sameRef.api, event, opts), 'refused:twin');
 });

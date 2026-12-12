@@ -17,6 +17,15 @@ function summary(text) {
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n`);
 }
 
+/** Другие открытые PR с той же головной веткой или той же головой (обход ci вторым PR). */
+export async function otherOpenPrs(api, pr) {
+  const open = await api.all('/pulls?state=open');
+  return open
+    .filter((p) => p.number !== pr.number)
+    .filter((p) => p.head?.sha === pr.head.sha || (p.head?.ref === pr.head.ref && p.head?.repo?.full_name === pr.head.repo?.full_name))
+    .map((p) => `PR #${p.number} (ветка ${p.head?.ref}, голова ${p.head?.sha})`);
+}
+
 /**
  * Решение по одному PR. Возвращает 'merged', 'refused:<причина>' или 'skipped'.
  * opts: { sleep, pollSeconds, waitMinutes } — подменяются в тестах.
@@ -79,6 +88,11 @@ export async function runMerge(api, event, opts = {}) {
     );
   }
 
+  const twins = await otherOpenPrs(api, pr);
+  if (twins.length > 0) {
+    return refuse('twin', 'Есть другой открытый PR с той же веткой или той же головой: проверки нельзя однозначно отнести к этому PR.', twins);
+  }
+
   summary(`Обязательные проверки: ${verdict.requiredChecks.join(', ')}.`);
   const deadline = Date.now() + waitMinutes * 60_000;
   const cache = new Map();
@@ -101,6 +115,10 @@ export async function runMerge(api, event, opts = {}) {
   if (last.state !== 'success') return refuse('checks', 'Не все обязательные проверки зелёные.', last.lines);
 
   summary(`Все проверки зелёные:\n${last.lines.map((l) => `- ${l}`).join('\n')}`);
+  const twinsLate = await otherOpenPrs(api, pr);
+  if (twinsLate.length > 0) {
+    return refuse('twin', 'Пока шли проверки, появился другой открытый PR с той же веткой или той же головой.', twinsLate);
+  }
   const again = await api.get(`/compare/${encodeURIComponent(mainBranch)}...${pr.head.sha}`);
   if (again.behind_by > 0 || again.base_commit.sha !== mainSha) {
     return refuse('moved', `Пока шли проверки, ${mainBranch} ушла вперёд: обновите ветку, проверки пройдут заново.`, [

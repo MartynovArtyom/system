@@ -24,7 +24,7 @@ const reviewRun = (over = {}) => ({
   id: 20,
   path: '.github/workflows/review.yml',
   event: 'pull_request_target',
-  head_sha: HEAD,
+  head_sha: MAIN,
   display_title: `review PR #7 @ ${HEAD}`,
   pull_requests: link(),
   status: 'completed',
@@ -80,11 +80,19 @@ test('запуск review на старой main (base.sha ≠ mainSha) не с�
   assert.equal(st.state, 'failure');
 });
 
-test('запуск review, привязанный к самой базе (head_sha = mainSha), считается; к другой правке — нет', async () => {
+test('запуск review считается только с head_sha = mainSha; голова PR или другая правка — отказ', async () => {
   const atMain = [reviewRun({ head_sha: MAIN })];
   assert.equal((await requiredChecksState(fakeApi(routes({ review: atMain, jobs: okJobs })), pr, ['review'])).state, 'success');
-  const atX = [reviewRun({ head_sha: OLD_MAIN })];
-  assert.equal((await requiredChecksState(fakeApi(routes({ review: atX, jobs: okJobs })), pr, ['review'])).state, 'pending');
+  for (const sha of [HEAD, OLD_MAIN]) {
+    const st = await requiredChecksState(fakeApi(routes({ review: [reviewRun({ head_sha: sha })], jobs: okJobs })), pr, ['review']);
+    assert.equal(st.state, 'failure', sha);
+  }
+});
+
+test('ci: если хоть одна запись run.pull_requests с другой базой — не считается', async () => {
+  const mixed = [ciRun({ pull_requests: [...link(), ...link(OLD_MAIN, 'fake', 8)] })];
+  const st = await requiredChecksState(fakeApi(routes({ ci: mixed, jobs: okJobs })), pr, ['ci']);
+  assert.equal(st.state, 'failure');
 });
 
 test('пустой run.pull_requests — не считается (и ci, и review)', async () => {
@@ -105,6 +113,7 @@ test('linkedToMain: номер, ветка и правка — все три', (
   assert.equal(linkedToMain({ pull_requests: link(MAIN, 'main', 8) }, 7, 'main', MAIN), false);
   assert.equal(linkedToMain({ pull_requests: link(MAIN, 'dev') }, 7, 'main', MAIN), false);
   assert.equal(linkedToMain({}, 7, 'main', MAIN), false);
+  assert.equal(linkedToMain({ pull_requests: [...link(), ...link(OLD_MAIN, 'x', 8)] }, 7, 'main', MAIN), false);
 });
 
 test('нужен security-review, а job нет — failure', async () => {

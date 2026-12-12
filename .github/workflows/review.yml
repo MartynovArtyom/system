@@ -111,6 +111,8 @@ jobs:
             --json-schema '{"type":"object","properties":{"verdict":{"type":"string","enum":["принято","вернуть"]},"comment":{"type":"string"}},"required":["verdict","comment"],"additionalProperties":false}'
       # Какие инструменты получил Claude (init-сообщение): допустим только StructuredOutput.
       # Любой другой, в том числе MCP-инструмент действия, — вердикт не засчитывается.
+      # Если у Claude окажутся лишние инструменты, чинить запретом в claude_args, а не расширением
+      # ALLOWED_TOOLS в review-verdict.mjs.
       - name: Вердикт
         env:
           GITHUB_TOKEN: ${{ github.token }}
