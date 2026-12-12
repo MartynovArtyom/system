@@ -1,14 +1,19 @@
 import type { ReactNode } from 'react';
 import { useApp } from './app-context';
 import type { Key } from './i18n';
-import { goBack, navigate } from './router';
+import { goBack, navigate, usePath } from './router';
 import { TILE_TARGET } from './tiles';
 
-/** Ссылка внутри Системы: настоящий <a href>, клик без перезагрузки страницы. */
+/**
+ * Ссылка внутри Системы: настоящий <a href>, клик без перезагрузки страницы.
+ * Ссылка на страницу, где человек уже стоит, помечена aria-current="page": это отметка «вы здесь», а не действие.
+ */
 export function Link(props: { to: string; className?: string; testId?: string; children: ReactNode }): ReactNode {
+  const current = usePath() === props.to;
   return (
     <a
       href={props.to}
+      aria-current={current ? 'page' : undefined}
       className={props.className}
       data-testid={props.testId}
       onClick={(e) => {

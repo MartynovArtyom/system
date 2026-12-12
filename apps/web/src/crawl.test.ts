@@ -33,7 +33,8 @@ beforeAll(async () => {
   server = createServer(createHandler(SHA, { webDir: outDir, whoAmI: stubWhoAmI }));
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  browser = await chromium.launch();
+  // В CI модульные тесты идут до установки браузера Playwright; тогда берётся Chrome, который уже стоит на машине.
+  browser = await chromium.launch().catch(() => chromium.launch({ channel: 'chrome' }));
 }, 60_000);
 
 afterAll(async () => {
@@ -53,8 +54,14 @@ async function controls(page: Page): Promise<Control[]> {
       .filter((el) => {
         const r = el.getBoundingClientRect();
         const style = window.getComputedStyle(el);
-        // Уже выбранный вариант переключателя (aria-pressed=true) — состояние, а не действие.
-        return r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && el.getAttribute('aria-pressed') !== 'true';
+        // Уже выбранный вариант переключателя (aria-pressed=true) и ссылка «вы здесь» (aria-current=page) — отметки, а не действия.
+        return (
+          r.width > 0 &&
+          r.height > 0 &&
+          style.visibility !== 'hidden' &&
+          el.getAttribute('aria-pressed') !== 'true' &&
+          el.getAttribute('aria-current') !== 'page'
+        );
       })
       .map((el, i) => ({
         key: el.getAttribute('data-testid') ?? `#${i}:${(el.textContent ?? '').trim()}`,
@@ -62,6 +69,12 @@ async function controls(page: Page): Promise<Control[]> {
       })),
   );
 }
+
+/** Вид элемента без конкретной плитки: «tile-menu-desk» и «tile-menu-comp» — один вид. Так обход не перебирает все сочетания плиток. */
+const kind = (key: string): string =>
+  key.startsWith('#')
+    ? key.slice(key.indexOf(':'))
+    : key.replace(/-(cabinet|knowledge|system|desk|comp|shelf|projects|chats|processes)$/, '-*');
 
 async function snapshot(page: Page): Promise<string> {
   return `${page.url()}\n${await page.locator('#root').innerHTML()}`;
@@ -101,30 +114,51 @@ async function clickByKey(page: Page, key: string): Promise<void> {
 async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicked: number }> {
   const context = await browser.newContext();
   const page = await context.newPage();
+  page.setDefaultTimeout(5_000);
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
   const dead: string[] = [];
   let clicked = 0;
+  // Состояние = адрес + набор видимых элементов. Глубже идём, только если клик открыл новые элементы (меню, строка «Повернути»).
   const seen = new Set<string>();
+  const queued = new Set<string>(START);
   const queue: { url: string; path: string[] }[] = START.map((url) => ({ url, path: [] }));
 
-  while (queue.length > 0) {
-    const item = queue.shift()!;
-    const stateKey = `${item.url}|${item.path.join('>')}`;
-    if (seen.has(stateKey)) continue;
-    seen.add(stateKey);
+  for (let item = queue.shift(); item !== undefined; item = queue.shift()) {
     await open(page, role, seed, item.url, item.path);
     const list = await controls(page);
+    const keys = new Set(list.map((c) => kind(c.key)));
+    const stateKey = `${item.url}|${[...keys].sort().join(',')}`;
+    if (seen.has(stateKey)) continue;
+    seen.add(stateKey);
+    if (process.env['CRAWL_LOG']) console.error(`[crawl] ${role}/${seed} ${item.url} ${item.path.join('>')} · ${list.length} элементов · очередь ${queue.length}`);
     for (const c of list) {
       await open(page, role, seed, item.url, item.path);
       const before = await snapshot(page);
-      await clickByKey(page, c.key);
       clicked++;
+      try {
+        await clickByKey(page, c.key);
+      } catch (err) {
+        dead.push(`${role}/${seed} ${item.url} [${item.path.join(' > ')}]: «${c.label}» не нажимается: ${String(err).split('\n')[0]}`);
+        continue;
+      }
       const after = await snapshot(page);
       const newUrl = new URL(page.url()).pathname;
-      if (after === before) dead.push(`${role}/${seed} ${stateKey}: «${c.label}» (${c.key})`);
-      else if (newUrl !== item.url) queue.push({ url: newUrl, path: [] });
-      else if (item.path.length < 2) queue.push({ url: item.url, path: [...item.path, c.key] });
+      if (after === before) {
+        dead.push(`${role}/${seed} ${item.url} [${item.path.join(' > ')}]: «${c.label}» (${c.key})`);
+      } else if (newUrl !== item.url) {
+        if (!queued.has(newUrl)) {
+          queued.add(newUrl);
+          queue.push({ url: newUrl, path: [] });
+        }
+      } else if (item.path.length < 2) {
+        const revealed = (await controls(page)).some((x) => !keys.has(kind(x.key)));
+        const pathKey = `${item.url}|${[...item.path, c.key].join('>')}`;
+        if (revealed && !queued.has(pathKey)) {
+          queued.add(pathKey);
+          queue.push({ url: item.url, path: [...item.path, c.key] });
+        }
+      }
     }
   }
   await context.close();
