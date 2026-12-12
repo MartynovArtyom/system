@@ -10,7 +10,7 @@ const HEAD = 'a'.repeat(40);
 const MAIN = 'b'.repeat(40);
 const raw = (p) => readFileSync(new URL(p, import.meta.url), 'utf8');
 
-function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', behind = 0, baseLater = null, twins = [], ciJob = 'success', reviewJobs = { review: 'success' }, expected = null } = {}) {
+function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', behind = 0, baseLater = null, twins = [], closed = [], ciJob = 'success', reviewJobs = { review: 'success' }, expected = null } = {}) {
   const calls = [];
   const contents = {
     [`.github/robot-protected.json@${MAIN}`]: raw('../robot-protected.json'),
@@ -28,6 +28,9 @@ function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', 
       return baseLater && n > 1 ? { ...pr, base: { ...pr.base, ref: baseLater } } : pr;
     }
     if (method === 'GET' && path.startsWith('/pulls?state=open')) return path.includes('page=1') ? [pr, ...twins] : [];
+    if (method === 'GET' && path.startsWith(`/commits/${HEAD}/pulls`)) return path.includes('page=1') ? [pr, ...twins, ...closed].filter((p) => p.head.sha === HEAD) : [];
+    if (method === 'GET' && path.startsWith('/pulls?state=all&head=o%3Ab'))
+      return path.includes('page=1') ? [pr, ...twins, ...closed].filter((p) => p.head.ref === 'b') : [];
     if (method === 'GET' && path.startsWith('/compare/')) return { behind_by: behind, base_commit: { sha: MAIN } };
     if (method === 'GET' && path.startsWith('/pulls/7/files')) return path.includes('page=1') ? files.map((filename) => ({ filename })) : [];
     if (method === 'GET' && path.startsWith('/issues/7/comments')) return [];
@@ -161,4 +164,14 @@ test('другой открытый PR с той же головой или ве
   assert.equal(await runMerge(sameSha.api, event, opts), 'refused:twin');
   const sameRef = world({ twins: [{ number: 9, head: { sha: 'e'.repeat(40), ref: 'b', repo: { full_name: 'o/r' } } }] });
   assert.equal(await runMerge(sameRef.api, event, opts), 'refused:twin');
+});
+
+test('закрытый двойник с базой-подделкой — не сливается; закрытый двойник с базой main — не мешает', async () => {
+  const fakeBase = { state: 'closed', base: { ref: 'fake', sha: 'c'.repeat(40) } };
+  const closedSha = world({ closed: [{ number: 10, ...fakeBase, head: { sha: HEAD, ref: 'other', repo: { full_name: 'o/r' } } }] });
+  assert.equal(await runMerge(closedSha.api, event, opts), 'refused:twin');
+  const closedRef = world({ closed: [{ number: 11, ...fakeBase, head: { sha: 'e'.repeat(40), ref: 'b', repo: { full_name: 'o/r' } } }] });
+  assert.equal(await runMerge(closedRef.api, event, opts), 'refused:twin');
+  const closedMain = world({ closed: [{ number: 12, state: 'closed', base: { ref: 'main', sha: MAIN }, head: { sha: HEAD, ref: 'other', repo: { full_name: 'o/r' } } }] });
+  assert.equal(await runMerge(closedMain.api, event, opts), 'merged');
 });
