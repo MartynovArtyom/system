@@ -93,6 +93,22 @@ async function main() {
     env: { PATH: '/usr/bin:/bin', HOME: home, CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? '' },
   });
   console.log(`claude: код выхода ${r.code}, сообщений ${r.messages.length}`);
+  // Без вердикта — тип ошибки из итогового сообщения: subtype, признак ошибки, код ответа API, признак предела.
+  // Текст задания и ключ в журнал не пишутся; текст ответа — только при ошибке и коротко.
+  const result = [...r.messages].reverse().find((m) => m.type === 'result');
+  if (!result?.structured_output) {
+    const text = String(result?.result ?? '');
+    const parts = result
+      ? [
+          `subtype=${result.subtype ?? '?'}`,
+          `is_error=${Boolean(result.is_error)}`,
+          `api_error_status=${result.api_error_status ?? '—'}`,
+          `предел=${/limit|quota|rate|usage|429/i.test(`${text} ${result.api_error_status ?? ''}`) ? 'похоже' : 'нет признаков'}`,
+          result.is_error ? `текст=${JSON.stringify(text.slice(0, 200))}` : '',
+        ].filter(Boolean)
+      : ['итогового сообщения нет'];
+    console.log(`claude: вердикта нет — ${parts.join(', ')}`);
+  }
   appendFileSync(process.env.GITHUB_OUTPUT, `execution_file=${r.executionFile}\nverdict_file=${r.verdictFile}\n`);
 }
 
