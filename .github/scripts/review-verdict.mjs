@@ -1,6 +1,6 @@
 // review.yml: вердикт ревьюера → комментарий в PR и итог job (успех = «принято», провал = «вернуть»).
 // Комментарий пишет этот скрипт ключом задачи; у самого Claude инструментов нет.
-// Вход: VERDICT_JSON (structured_output claude-code-action), REVIEW_KIND, PR_NUMBER, HEAD_SHA.
+// Вход: VERDICT_FILE (structured_output из review-run.mjs), EXECUTION_FILE, REVIEW_KIND, PR_NUMBER, HEAD_SHA.
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { apiFromEnv } from './github.mjs';
 
@@ -13,18 +13,18 @@ export function parseVerdict(raw) {
   } catch {
     return { ok: false, text: 'ревьюер вернул не JSON' };
   }
-  if (v.verdict !== 'принято' && v.verdict !== 'вернуть') return { ok: false, text: 'ревьюер не дал вердикт «принято» или «вернуть»' };
+  if (v === null || typeof v !== 'object' || (v.verdict !== 'принято' && v.verdict !== 'вернуть')) return { ok: false, text: 'ревьюер не дал вердикт «принято» или «вернуть»' };
   const text = typeof v.comment === 'string' && v.comment.trim() ? v.comment.trim() : '(без комментария)';
   return { ok: v.verdict === 'принято', verdict: v.verdict, text };
 }
 
 /**
  * Допустимые инструменты Claude: только служебный инструмент ответа по схеме.
- * Лишние инструменты закрываются запретом в claude_args (review.yml), а не расширением этого списка.
+ * Лишние инструменты закрываются в ARGS review-run.mjs (--tools "", запрет списком), а не расширением этого списка.
  */
 export const ALLOWED_TOOLS = new Set(['StructuredOutput']);
 
-/** Инструменты и MCP-серверы из init-сообщения журнала claude-code-action (execution_file). */
+/** Инструменты и MCP-серверы из init-сообщения журнала Claude (execution_file из review-run.mjs). */
 export function toolsFromExecution(text) {
   let messages;
   try {
@@ -50,7 +50,8 @@ async function main() {
   const kind = process.env.REVIEW_KIND;
   const number = Number(process.env.PR_NUMBER);
   const head = process.env.HEAD_SHA;
-  let v = parseVerdict(process.env.VERDICT_JSON);
+  const vf = process.env.VERDICT_FILE;
+  let v = parseVerdict(vf && existsSync(vf) ? readFileSync(vf, 'utf8') : undefined);
   // Список инструментов, полученных Claude: в журнал и в итог; лишний инструмент — не «принято».
   const execFile = process.env.EXECUTION_FILE;
   const seen = execFile && existsSync(execFile) ? toolsFromExecution(readFileSync(execFile, 'utf8')) : null;

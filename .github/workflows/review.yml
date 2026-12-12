@@ -97,27 +97,37 @@ jobs:
         run: |
           echo "::error::diff больше 300 КБ или не получен: ревьюер его не прочтёт целиком, разбейте PR"
           exit 1
+      # Claude Code ставится сам, закреплённой версией с проверкой sha512 (как integrity в реестре npm),
+      # а не через claude-code-action: та передаёт задание через переменную окружения, а в Linux одна
+      # строка env ≤ 128 КБ — PR больше ~128 КБ падал с «Argument list too long» (PR #12, 12.12).
+      # Обновлять версию и хеш только отдельным PR (сверка: npm view @anthropic-ai/claude-code-linux-x64@<версия> dist.integrity).
+      - name: Claude Code 2.1.346
+        env:
+          CC_URL: https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.346.tgz
+          CC_SHA512: 43aac5c418512f8b27175884b005640d719841b4840e38246c39a6b4206114762dd4ddefd24ec007447a31915baa4501bd17255f9443f650cd7d832aacfaccf3
+        run: |
+          mkdir -p "$RUNNER_TEMP/cc"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cc.tgz" "$CC_URL"
+          echo "$CC_SHA512  $RUNNER_TEMP/cc.tgz" | sha512sum -c -
+          tar xzf "$RUNNER_TEMP/cc.tgz" -C "$RUNNER_TEMP/cc"
+          "$RUNNER_TEMP/cc/package/claude" --version
       - name: Claude читает PR
         id: claude
-        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
-        with:
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          github_token: ${{ github.token }}
-          prompt: ${{ steps.prompt.outputs.prompt }}
-          display_report: 'false'
-          claude_args: >-
-            --permission-mode dontAsk
-            --disallowedTools "Bash,BashOutput,KillShell,KillTask,TaskOutput,Read,Write,Edit,MultiEdit,NotebookEdit,Glob,Grep,LS,WebFetch,WebSearch,Task,Agent,TodoWrite,Skill,SlashCommand,ExitPlanMode,ListMcpResourcesTool,ReadMcpResourceTool"
-            --json-schema '{"type":"object","properties":{"verdict":{"type":"string","enum":["принято","вернуть"]},"comment":{"type":"string"}},"required":["verdict","comment"],"additionalProperties":false}'
+        timeout-minutes: 16
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          CLAUDE_BIN: ${{ runner.temp }}/cc/package/claude
+          PROMPT_FILE: ${{ steps.prompt.outputs.prompt_file }}
+        run: node .github/scripts/review-run.mjs
       # Какие инструменты получил Claude (init-сообщение): допустим только StructuredOutput.
       # Любой другой, в том числе MCP-инструмент действия, — вердикт не засчитывается.
-      # Если у Claude окажутся лишние инструменты, чинить запретом в claude_args, а не расширением
+      # Если у Claude окажутся лишние инструменты, чинить в ARGS review-run.mjs, а не расширением
       # ALLOWED_TOOLS в review-verdict.mjs.
       - name: Вердикт
         env:
           GITHUB_TOKEN: ${{ github.token }}
           EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
-          VERDICT_JSON: ${{ steps.claude.outputs.structured_output }}
+          VERDICT_FILE: ${{ steps.claude.outputs.verdict_file }}
           REVIEW_KIND: ${{ matrix.kind }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}

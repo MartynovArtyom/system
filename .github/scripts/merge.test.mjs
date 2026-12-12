@@ -10,7 +10,7 @@ const HEAD = 'a'.repeat(40);
 const MAIN = 'b'.repeat(40);
 const raw = (p) => readFileSync(new URL(p, import.meta.url), 'utf8');
 
-function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', behind = 0, baseLater = null, twins = [], closed = [], events = [], ciJob = 'success', reviewJobs = { review: 'success' }, expected = null } = {}) {
+function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', behind = 0, baseLater = null, twins = [], closed = [], events = [], foreignRuns = [], ciJob = 'success', reviewJobs = { review: 'success' }, expected = null } = {}) {
   const calls = [];
   const contents = {
     [`.github/robot-protected.json@${MAIN}`]: raw('../robot-protected.json'),
@@ -29,8 +29,12 @@ function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', 
     }
     if (method === 'GET' && path.startsWith('/pulls?state=open')) return path.includes('page=1') ? [pr, ...twins] : [];
     if (method === 'GET' && path.startsWith(`/commits/${HEAD}/pulls`)) return path.includes('page=1') ? [pr, ...twins, ...closed].filter((p) => p.head.sha === HEAD) : [];
-    if (method === 'GET' && path.startsWith('/pulls?state=all&head=o%3Ab'))
-      return path.includes('page=1') ? [pr, ...twins, ...closed].filter((p) => p.head.ref === 'b') : [];
+    if (method === 'GET' && path.startsWith('/pulls?state=all&head=o%3A')) {
+      const ref = decodeURIComponent(path.slice('/pulls?state=all&head=o%3A'.length).split('&')[0]);
+      return path.includes('page=1') ? [pr, ...twins, ...closed].filter((p) => p.head.ref === ref) : [];
+    }
+    if (method === 'GET' && path.startsWith(`/actions/runs?head_sha=${HEAD}`))
+      return { workflow_runs: [{ head_sha: HEAD, head_branch: 'b' }, ...foreignRuns] };
     if (method === 'GET' && path === `/commits/${MAIN}`) return { sha: MAIN, commit: { committer: { date: '2026-12-12T10:00:00Z' } } };
     if (method === 'GET' && path.startsWith('/issues/7/events')) return path.includes('page=1') ? events : [];
     if (method === 'GET' && path.startsWith('/compare/')) return { behind_by: behind, base_commit: { sha: MAIN } };
@@ -184,4 +188,15 @@ test('у PR менялась база (base_ref_changed в ленте) — не 
   assert.equal(await runMerge(w.api, event, opts), 'refused:base-changed');
   const clean = world({ events: [{ event: 'labeled' }] });
   assert.equal(await runMerge(clean.api, event, opts), 'merged');
+});
+
+test('вторая опора: запуск на этой голове из соседней ветки — двойник (закрытый PR или PR не найден)', async () => {
+  const hidden = { number: 13, state: 'closed', base: { ref: 'main', sha: MAIN }, head: { sha: 'f'.repeat(40), ref: 'side', repo: { full_name: 'o/r' } } };
+  // PR #13 сейчас на другой голове (его ветку перезаписали), но запуски на нашей голове из ветки side остались.
+  const w1 = world({ closed: [hidden], foreignRuns: [{ head_sha: HEAD, head_branch: 'side' }] });
+  assert.equal(await runMerge(w1.api, event, opts), 'refused:twin');
+  const w2 = world({ foreignRuns: [{ head_sha: HEAD, head_branch: 'ghost' }] });
+  assert.equal(await runMerge(w2.api, event, opts), 'refused:twin');
+  const w3 = world({ foreignRuns: [{ head_sha: HEAD, head_branch: 'b' }] });
+  assert.equal(await runMerge(w3.api, event, opts), 'merged');
 });

@@ -1,11 +1,20 @@
 // review.yml, job classify: что PR трогает → нужны ли ревьюер безопасности и независимый проверяющий;
-// и текст PR для ревьюеров (заголовок, описание, карточка, diff) — выводом шага prompt.
+// и текст PR для ревьюеров (заголовок, описание, карточка, diff) — ФАЙЛОМ (вывод шага prompt_file):
+// через переменную окружения или аргумент он не пройдёт — в Linux одна строка env/аргумента ≤ 128 КБ.
 // Код PR не скачивается и не запускается: всё через API, как текст.
-import { randomBytes } from 'node:crypto';
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { apiFromEnv, collectAndClassify, readEvent } from './github.mjs';
 
 const MAX_DIFF_BYTES = 300_000;
+
+/** Задание ревьюеру — в файл (только владельцу), путь — выводом шага. */
+export function writePromptFile(dir, kind, text) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = join(dir, `prompt-${kind}.txt`);
+  writeFileSync(file, text, { mode: 0o600 });
+  return file;
+}
 
 async function main() {
   const api = apiFromEnv();
@@ -75,12 +84,14 @@ async function main() {
   if (kind) {
     if (!/^(review|security-review|independent-review)$/.test(kind)) throw new Error(`неизвестный вид ревьюера ${kind}`);
     const instructions = readFileSync(`.github/prompts/${kind}.md`, 'utf8');
-    const delim = `ROBOT_${randomBytes(16).toString('hex')}`;
-    appendFileSync(process.env.GITHUB_OUTPUT, `prompt<<${delim}\n${instructions}\n\n${input}\n${delim}\n`);
+    const file = writePromptFile(join(process.env.RUNNER_TEMP ?? '/tmp', 'robot-review'), kind, `${instructions}\n\n${input}\n`);
+    appendFileSync(process.env.GITHUB_OUTPUT, `prompt_file=${file}\n`);
   }
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exitCode = 1;
-});
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main().catch((e) => {
+    console.error(e);
+    process.exitCode = 1;
+  });
+}

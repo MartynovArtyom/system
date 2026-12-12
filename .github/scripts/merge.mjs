@@ -21,21 +21,30 @@ function summary(text) {
  * Двойники: другие PR с той же головой или той же головной веткой (обход ci вторым PR).
  * Источники: открытые PR, GET /commits/{head}/pulls (любое состояние) и /pulls?state=all&head=owner:ref.
  * Отказ: любой другой PR с той же головой — в любом состоянии и с любой базой (базу двойника могли
- * сменить на main перед закрытием); по той же ветке с другой головой — только открытый.
+ * сменить на main перед закрытием); по той же ветке с другой головой — только открытый;
+ * любой запуск workflow на этой голове из другой ветки (вторая опора, через /actions/runs?head_sha=).
  */
 export async function twinPrs(api, pr) {
   const repoFull = pr.head.repo?.full_name ?? '';
   const owner = pr.head.repo?.owner?.login ?? repoFull.split('/')[0];
-  const lists = await Promise.all([
-    api.all('/pulls?state=open'),
-    api.all(`/commits/${pr.head.sha}/pulls`),
-    api.all(`/pulls?state=all&head=${encodeURIComponent(`${owner}:${pr.head.ref}`)}`),
-  ]);
+  const byHead = (ref) => api.all(`/pulls?state=all&head=${encodeURIComponent(`${owner}:${ref}`)}`);
+  const lists = await Promise.all([api.all('/pulls?state=open'), api.all(`/commits/${pr.head.sha}/pulls`), byHead(pr.head.ref)]);
   const seen = new Map();
   for (const p of lists.flat()) if (p && p.number !== pr.number && !seen.has(p.number)) seen.set(p.number, p);
-  return [...seen.values()]
+  const twins = [...seen.values()]
     .filter((p) => p.head?.sha === pr.head.sha || (p.state === 'open' && p.head?.ref === pr.head.ref && p.head?.repo?.full_name === repoFull))
     .map((p) => `PR #${p.number} (${p.state}, ветка ${p.head?.ref}, голова ${p.head?.sha}, база ${p.base?.ref})`);
+
+  // Вторая опора: запуски на этой голове из других веток. Каждая такая ветка — двойник,
+  // даже закрытый и даже если /commits/{голова}/pulls его не показал.
+  const runs = (await api.get(`/actions/runs?head_sha=${pr.head.sha}&per_page=100`)).workflow_runs ?? [];
+  const branches = [...new Set(runs.filter((r) => r.head_sha === pr.head.sha && r.head_branch && r.head_branch !== pr.head.ref).map((r) => r.head_branch))];
+  for (const branch of branches) {
+    const prs = (await byHead(branch)).filter((p) => p.number !== pr.number);
+    if (prs.length === 0) twins.push(`ветка ${branch}: на этой голове есть запуски, PR не найден`);
+    for (const p of prs) twins.push(`PR #${p.number} (${p.state}, ветка ${branch}: запуски на этой голове, база ${p.base?.ref})`);
+  }
+  return twins;
 }
 
 /**
