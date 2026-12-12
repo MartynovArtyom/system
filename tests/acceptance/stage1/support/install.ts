@@ -31,7 +31,7 @@ export type MasterState = {
    */
   pendingPassword?: string | undefined;
   /** Что было видно на свежей установке до создания Мастера (Т01.01). */
-  fresh: { installerOpen: boolean; emailPrefill: string; passwordPrefill: string };
+  fresh: { installerOpen: boolean; emailPrefill: string; passwordPrefill: string; rootPath: string };
 };
 
 export function baseUrl(): string {
@@ -133,6 +133,16 @@ export async function runInstaller(browser: Browser, base: string = baseUrl()): 
   const context = await browser.newContext({ baseURL: base });
   const page = await context.newPage();
   try {
+    // Куда ведёт адрес «/» на свежей установке (карточка 1.11: на установщик). Записывается до установки.
+    let rootPath = '';
+    try {
+      await page.goto('/');
+      await page.waitForLoadState('networkidle');
+      rootPath = new URL(page.url()).pathname;
+    } catch {
+      rootPath = '';
+    }
+
     await page.goto(INSTALL);
     const create = page.getByTestId('installer-create');
     const closed = page.getByTestId('installer-closed');
@@ -147,6 +157,7 @@ export async function runInstaller(browser: Browser, base: string = baseUrl()): 
       installerOpen: true,
       emailPrefill: await emailField.inputValue(),
       passwordPrefill: await passwordField.inputValue(),
+      rootPath,
     };
 
     // Шаг 1 Э04: «Создать Мастера» (почта, пароль).
