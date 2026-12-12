@@ -1,0 +1,147 @@
+// Шов к базе (карточка 1.1). Единственное место в репозитории, где есть клиент PostgreSQL и SQL.
+// Наружу — функции, а не соединение: остальной код к базе напрямую не ходит (проверка scripts/check-db-seam.mjs).
+import { readdir } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import pg from 'pg';
+import { runner } from 'node-pg-migrate';
+import { toPoolConfig, type DatabaseConfig } from './config.js';
+
+export { databaseConfigFromEnv, type DatabaseConfig } from './config.js';
+
+/** Таблица, где node-pg-migrate отмечает применённые миграции. */
+const MIGRATIONS_TABLE = 'pgmigrations';
+
+/** Миграции пакета: packages/db/migrations (из dist/ и из src/ — на уровень выше). */
+export const DEFAULT_MIGRATIONS_DIR = fileURLToPath(new URL('../migrations/', import.meta.url));
+
+/**
+ * Код ошибки «база недоступна» (нет соединения, база ещё стартует). Только с ним старт сервера повторяет попытку;
+ * ошибка самой миграции (SQL, порядок файлов) сразу завершает старт.
+ */
+export const DB_UNAVAILABLE = 'DB_UNAVAILABLE';
+
+const NETWORK_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE']);
+// Коды PostgreSQL: 57P03 — база запускается или останавливается; 08xxx — ошибки соединения.
+const PG_UNAVAILABLE = /^(?:57P03|08\d{3})$/;
+const DRIVER_MESSAGES = /Connection terminated|timeout exceeded when trying to connect|the database system is (?:starting up|shutting down)/i;
+
+/** Ошибка соединения с базой (а не ошибка запроса или миграции). */
+export function isConnectionError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const code = (err as { code?: unknown }).code;
+  if (typeof code === 'string' && (NETWORK_CODES.has(code) || PG_UNAVAILABLE.test(code))) return true;
+  if (err instanceof AggregateError && err.errors.some(isConnectionError)) return true;
+  return DRIVER_MESSAGES.test(err.message);
+}
+
+function unavailable(err: unknown): Error {
+  const message = err instanceof Error ? err.message : String(err);
+  return Object.assign(new Error(`база недоступна: ${message}`, { cause: err }), { code: DB_UNAVAILABLE });
+}
+
+export interface DatabaseOptions {
+  /** Папка миграций; по умолчанию миграции пакета. Другая — только для тестов. */
+  readonly migrationsDir?: string;
+  /** Куда писать сообщения; по умолчанию console. */
+  readonly log?: (message: string) => void;
+}
+
+/** Плитки главного экрана человека: порядок идентификаторов плиток (карточка 1.5). */
+export interface TileRepository {
+  /** Сохранённый порядок или undefined, если человек плитки ещё не менял. */
+  get(userId: string): Promise<string[] | undefined>;
+  /** Записать порядок целиком. */
+  set(userId: string, order: readonly string[]): Promise<void>;
+}
+
+export interface Database {
+  /** Плитки главного экрана (карточка 1.5). */
+  readonly tiles: TileRepository;
+  /**
+   * Применить новые миграции. Повторный запуск ничего не меняет. Возвращает имена применённых сейчас.
+   * Нет соединения с базой — ошибка с code = DB_UNAVAILABLE; ошибка миграции — как есть.
+   */
+  migrate(): Promise<string[]>;
+  /** База отвечает и все миграции из папки применены. Не бросает: при любой ошибке — false. */
+  isReady(): Promise<boolean>;
+  /** Закрыть соединения. */
+  close(): Promise<void>;
+}
+
+/** Имена миграций в папке — как их пишет node-pg-migrate в pgmigrations (имя файла без расширения). */
+export async function listMigrations(dir: string = DEFAULT_MIGRATIONS_DIR): Promise<string[]> {
+  const files = await readdir(dir);
+  return files
+    .filter((f) => f.endsWith('.sql') && !f.startsWith('.'))
+    .map((f) => f.slice(0, -'.sql'.length))
+    .sort();
+}
+
+export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = {}): Database {
+  const dir = options.migrationsDir ?? DEFAULT_MIGRATIONS_DIR;
+  const log = options.log ?? ((m: string) => console.log(m));
+  const pool = new pg.Pool(toPoolConfig(config));
+  // Обрыв простаивающего соединения (база перезапустилась) не должен ронять сервер.
+  pool.on('error', (err) => log(`база: соединение оборвалось: ${err.message}`));
+
+  return {
+    tiles: {
+      async get(userId) {
+        const r = await pool.query<{ tile_order: string[] }>('SELECT tile_order FROM user_tiles WHERE user_id = $1', [userId]);
+        return r.rows[0]?.tile_order;
+      },
+      async set(userId, order) {
+        await pool.query(
+          'INSERT INTO user_tiles (user_id, tile_order) VALUES ($1, $2) ON CONFLICT (user_id) DO UPDATE SET tile_order = EXCLUDED.tile_order, updated_at = now()',
+          [userId, [...order]],
+        );
+      },
+    },
+
+    async migrate() {
+      let client: pg.PoolClient;
+      try {
+        client = await pool.connect();
+      } catch (err) {
+        throw isConnectionError(err) ? unavailable(err) : err;
+      }
+      try {
+        const done = await runner({
+          dbClient: client,
+          dir,
+          direction: 'up',
+          migrationsTable: MIGRATIONS_TABLE,
+          checkOrder: true,
+          singleTransaction: true,
+          // Два экземпляра сервера при выкатке ждут друг друга, а не падают.
+          advisoryLockMode: 'wait',
+          log: () => undefined,
+        });
+        const names = done.map((m) => m.name);
+        log(names.length === 0 ? 'база: новых миграций нет' : `база: применены миграции ${names.join(', ')}`);
+        return names;
+      } catch (err) {
+        throw isConnectionError(err) ? unavailable(err) : err;
+      } finally {
+        client.release();
+      }
+    },
+
+    async isReady() {
+      try {
+        const expected = await listMigrations(dir);
+        const table = await pool.query<{ t: string | null }>('SELECT to_regclass($1) AS t', [MIGRATIONS_TABLE]);
+        if (table.rows[0]?.t == null) return false;
+        const applied = await pool.query<{ name: string }>(`SELECT name FROM ${MIGRATIONS_TABLE}`);
+        const have = new Set(applied.rows.map((r) => r.name));
+        return expected.every((name) => have.has(name));
+      } catch {
+        return false;
+      }
+    },
+
+    async close() {
+      await pool.end();
+    },
+  };
+}

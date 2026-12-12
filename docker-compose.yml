@@ -1,5 +1,7 @@
 # Запуск одной командой: SYSTEM_VERSION=$(git rev-parse HEAD) docker compose up --build
 # Без SYSTEM_VERSION compose не запустится: версия — полный хеш правки.
+# Пароль базы — в файле окружения /etc/system/db.env (одна строка POSTGRES_PASSWORD=…, root, 600);
+# на сервере его создаёт ops/server/setup.sh, локально — вручную. В репозитории пароля нет.
 services:
   system:
     build:
@@ -9,4 +11,23 @@ services:
     image: system:${SYSTEM_VERSION:?задайте SYSTEM_VERSION полным хешем правки (git rev-parse HEAD)}
     ports:
       - "127.0.0.1:3000:3000"
+    env_file:
+      - /etc/system/db.env
+    environment:
+      PGHOST: db
+    depends_on:
+      - db
     restart: unless-stopped
+
+  # База (карточка 1.1): официальный образ PostgreSQL 17, закреплён по digest; порт наружу не публикуется,
+  # сервер ходит к ней по внутренней сети compose. Данные — в именованном томе: выкатка его не удаляет.
+  db:
+    image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+    env_file:
+      - /etc/system/db.env
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+volumes:
+  db-data:

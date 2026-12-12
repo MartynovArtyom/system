@@ -30,7 +30,7 @@ beforeAll(async () => {
     logLevel: 'error',
     build: { outDir, emptyOutDir: true },
   });
-  server = createServer(createHandler(SHA, { webDir: outDir, whoAmI: stubWhoAmI }));
+  server = createServer(createHandler(SHA, async () => true, { webDir: outDir, whoAmI: stubWhoAmI }));
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   // В CI модульные тесты идут до установки браузера Playwright; тогда берётся Chrome, который уже стоит на машине.

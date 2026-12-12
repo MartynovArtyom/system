@@ -1,3 +1,4 @@
+import type { Database } from '@system/db';
 import { canOpenSystem, type CurrentUser } from './auth.js';
 
 /**
@@ -64,7 +65,7 @@ export function toTiles(order: readonly TileId[]): Tile[] {
   );
 }
 
-/** Хранилище набора и порядка плиток человека. Реализация в памяти — до шва к базе (карточка 1.1). */
+/** Хранилище набора и порядка плиток человека: на сервере — база через шов (dbTileStore), в тестах — память. */
 export interface TileStore {
   get(userId: string): Promise<readonly TileId[] | undefined>;
   set(userId: string, order: readonly TileId[]): Promise<void>;
@@ -77,6 +78,14 @@ export function memoryTileStore(): TileStore {
     set: async (userId, order) => {
       data.set(userId, [...order]);
     },
+  };
+}
+
+/** Плитки в базе через шов @system/db. Что пришло из базы, сервер ещё раз приводит к допустимому (normalizeOrder). */
+export function dbTileStore(db: Pick<Database, 'tiles'>): TileStore {
+  return {
+    get: async (userId) => (await db.tiles.get(userId))?.filter(isTileId),
+    set: (userId, order) => db.tiles.set(userId, order),
   };
 }
 

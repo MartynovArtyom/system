@@ -1,17 +1,21 @@
-# Сборка: компилируем сервер и собираем интерфейс (apps/web).
+# Сборка: компилируем шов к базе и сервер, собираем рабочие зависимости сервера и интерфейс (apps/web).
 FROM node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS build
 WORKDIR /app
 RUN npm install -g pnpm@10.28.0
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY apps/server/package.json apps/server/
+COPY packages/db/package.json packages/db/
 COPY apps/web/package.json apps/web/
 RUN pnpm install --frozen-lockfile
+COPY packages/db packages/db
 COPY apps/server apps/server
-RUN pnpm --filter @system/server build
+RUN pnpm --filter @system/db build && pnpm --filter @system/server build
+# Сервер с одними рабочими зависимостями (pg, node-pg-migrate, @system/db с миграциями), без dev и исходников.
+RUN pnpm --filter @system/server deploy --legacy --prod /out
 COPY apps/web apps/web
 RUN pnpm --filter @system/web build
 
-# Запуск: только скомпилированный код, без зависимостей сборки.
+# Запуск: только скомпилированный код и рабочие зависимости.
 FROM node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS runtime
 # Полный хеш правки, без значения по умолчанию: без него сервер не стартует.
 ARG SYSTEM_VERSION
@@ -20,10 +24,13 @@ ENV NODE_ENV=production \
     SYSTEM_VERSION=${SYSTEM_VERSION} \
     SYSTEM_WEB_DIR=/app/web
 WORKDIR /app
-COPY --from=build /app/apps/server/dist ./dist
+COPY --from=build /out/package.json ./package.json
+COPY --from=build /out/dist ./dist
+COPY --from=build /out/node_modules ./node_modules
 COPY --from=build /app/apps/web/dist ./web
 USER node
 EXPOSE 3000
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+# Готов — когда база доступна и миграции применены (/health отвечает 200 только тогда); миграции идут до приёма запросов.
+HEALTHCHECK --interval=30s --timeout=3s --start-period=60s --retries=3 \
   CMD wget -q -O /dev/null http://127.0.0.1:3000/health || exit 1
 CMD ["node", "dist/main.js"]

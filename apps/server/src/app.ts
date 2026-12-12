@@ -1,8 +1,11 @@
+import { once } from 'node:events';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { fileURLToPath } from 'node:url';
+// Только тип: клиент базы и SQL живут в @system/db (шов, карточка 1.1); здесь — функции, которые он отдаёт.
+import type { Database } from '@system/db';
 import { canOpenSystem, nobody, type WhoAmI } from './auth.js';
 import { isSpaPath, serveStatic, serveSpaIndex } from './static.js';
-import { memoryTileStore, saveTiles, tilesFor, type TileStore } from './tiles.js';
+import { dbTileStore, memoryTileStore, saveTiles, tilesFor, type TileStore } from './tiles.js';
 
 /** Полный хеш правки git: SHA-1 (40 знаков) или SHA-256 (64 знака), строчные hex. */
 export const FULL_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -50,12 +53,15 @@ export function renderVersionPage(version: string): string {
 
 export type Handler = (req: IncomingMessage, res: ServerResponse) => void;
 
+/** Готова ли Система принимать запросы: база отвечает и миграции применены. Не бросает. */
+export type Readiness = () => Promise<boolean>;
+
 export interface HandlerOptions {
   /** Папка собранного интерфейса (apps/web/dist). Без неё интерфейс не отдаётся (404). */
   webDir?: string | undefined;
   /** «Кто вошёл и какая у него роль» (карточка 1.3). Без неё никто не вошёл. */
   whoAmI?: WhoAmI;
-  /** Набор и порядок плиток (до карточки 1.1 — в памяти). */
+  /** Набор и порядок плиток: на сервере — в базе через шов; в модульных тестах — в памяти. */
   tileStore?: TileStore;
 }
 
@@ -142,7 +148,7 @@ async function handleApi(
   sendJson(res, 404, { error: 'not-found' }, head);
 }
 
-export function createHandler(version: string, options: HandlerOptions = {}): Handler {
+export function createHandler(version: string, isReady: Readiness, options: HandlerOptions = {}): Handler {
   const page = renderVersionPage(version);
   const whoAmI = options.whoAmI ?? nobody;
   const store = options.tileStore ?? memoryTileStore();
@@ -167,8 +173,13 @@ export function createHandler(version: string, options: HandlerOptions = {}): Ha
     }
 
     if (path === '/health') {
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(method === 'HEAD' ? undefined : JSON.stringify({ status: 'ok', version }));
+      // Готовность — только когда база доступна и миграции применены (карточка 1.1, п. 5).
+      void isReady()
+        .catch(() => false)
+        .then((ready) => {
+          res.writeHead(ready ? 200 : 503, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(method === 'HEAD' ? undefined : JSON.stringify({ status: ready ? 'ok' : 'unavailable', version }));
+        });
       return;
     }
 
@@ -197,16 +208,54 @@ function defaultWebDir(): string {
   return fileURLToPath(new URL('../../web/dist', import.meta.url));
 }
 
+export interface StartOptions {
+  /** Сколько ждать базу при старте, мс (по умолчанию 60 000). */
+  readonly dbWaitMs?: number;
+  /** Пауза между попытками, мс (по умолчанию 1000). */
+  readonly retryMs?: number;
+  readonly log?: (message: string) => void;
+}
+
+/** Код ошибки @system/db «база недоступна» (DB_UNAVAILABLE); здесь строкой, чтобы app.ts брал из шва только тип. */
+const DB_UNAVAILABLE = 'DB_UNAVAILABLE';
+
 /**
- * Старт сервера. Сначала проверяется версия: без полного хеша в SYSTEM_VERSION бросает ошибку
- * и порт не открывает.
+ * Применить миграции. Пока база недоступна (нет соединения, ещё стартует) — повторять до срока.
+ * Ошибка самой миграции (SQL, порядок файлов) повтором не лечится: старт завершается сразу.
  */
-export function startServer(env: NodeJS.ProcessEnv = process.env): { server: Server; version: string } {
+export async function migrateWithRetry(db: Database, options: StartOptions = {}): Promise<void> {
+  const deadline = Date.now() + (options.dbWaitMs ?? 60_000);
+  const log = options.log ?? ((m: string) => console.log(m));
+  for (;;) {
+    try {
+      await db.migrate();
+      return;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const retryable = (err as { code?: unknown } | null)?.code === DB_UNAVAILABLE;
+      if (!retryable || Date.now() >= deadline) throw new Error(`база: миграции не применены: ${message}`, { cause: err });
+      log(`база: ещё не готова (${message}), повторю`);
+      await new Promise((resolve) => setTimeout(resolve, options.retryMs ?? 1000));
+    }
+  }
+}
+
+/**
+ * Старт сервера. Сначала проверяется версия: без полного хеша в SYSTEM_VERSION бросает ошибку и порт не открывает.
+ * Затем миграции базы — до приёма запросов (карточка 1.1, п. 4); не применились — порт не открывается.
+ */
+export async function startServer(
+  env: NodeJS.ProcessEnv,
+  db: Database,
+  options: StartOptions = {},
+): Promise<{ server: Server; version: string }> {
   const version = resolveVersion(env);
+  await migrateWithRetry(db, options);
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
-    createHandler(version, { webDir: env['SYSTEM_WEB_DIR'] ?? defaultWebDir() }),
+    createHandler(version, () => db.isReady(), { webDir: env['SYSTEM_WEB_DIR'] ?? defaultWebDir(), tileStore: dbTileStore(db) }),
   );
   server.listen(port, env['HOST']);
+  await once(server, 'listening');
   return { server, version };
 }

@@ -2,13 +2,37 @@
   {
     "package": "minimatch",
     "license": "BlueOak-1.0.0",
-    "scope": "dev",
-    "reason": "разрешительная лицензия; транзитивная dev-зависимость ESLint, которого требует карточка 0.1; в сборку сервера не входит. Решение техлида 12.12: белый список не расширяем, исключение только для зависимостей разработки (проверяется скриптом)."
+    "scope": "prod",
+    "reason": "транзитивные зависимости node-pg-migrate (карточка 1.1, миграции базы); лицензия разрешительная, владелец Isaac Z. Schlueter, США. Решение тимлида: https://github.com/MartynovArtyom/system/issues/29#issuecomment-7656932407 — BlueOak-1.0.0 поимённо в рабочих зависимостях, белый список не расширяется."
   },
   {
     "package": "@isaacs/nonrecursive-glob-match",
     "license": "BlueOak-1.0.0",
-    "scope": "dev",
-    "reason": "разрешительная лицензия; транзитивная dev-зависимость ESLint через minimatch; в сборку сервера не входит. Решение техлида 12.12: исключение только для зависимостей разработки (проверяется скриптом)."
+    "scope": "prod",
+    "reason": "транзитивные зависимости node-pg-migrate (карточка 1.1, миграции базы); лицензия разрешительная, владелец Isaac Z. Schlueter, США. Решение тимлида: https://github.com/MartynovArtyom/system/issues/29#issuecomment-7656932407 — BlueOak-1.0.0 поимённо в рабочих зависимостях, белый список не расширяется."
+  },
+  {
+    "package": "glob",
+    "license": "BlueOak-1.0.0",
+    "scope": "prod",
+    "reason": "транзитивные зависимости node-pg-migrate (карточка 1.1, миграции базы); лицензия разрешительная, владелец Isaac Z. Schlueter, США. Решение тимлида: https://github.com/MartynovArtyom/system/issues/29#issuecomment-7656932407 — BlueOak-1.0.0 поимённо в рабочих зависимостях, белый список не расширяется."
+  },
+  {
+    "package": "minipass",
+    "license": "BlueOak-1.0.0",
+    "scope": "prod",
+    "reason": "транзитивные зависимости node-pg-migrate (карточка 1.1, миграции базы); лицензия разрешительная, владелец Isaac Z. Schlueter, США. Решение тимлида: https://github.com/MartynovArtyom/system/issues/29#issuecomment-7656932407 — BlueOak-1.0.0 поимённо в рабочих зависимостях, белый список не расширяется."
+  },
+  {
+    "package": "path-scurry",
+    "license": "BlueOak-1.0.0",
+    "scope": "prod",
+    "reason": "транзитивные зависимости node-pg-migrate (карточка 1.1, миграции базы); лицензия разрешительная, владелец Isaac Z. Schlueter, США. Решение тимлида: https://github.com/MartynovArtyom/system/issues/29#issuecomment-7656932407 — BlueOak-1.0.0 поимённо в рабочих зависимостях, белый список не расширяется."
+  },
+  {
+    "package": "lru-cache",
+    "license": "BlueOak-1.0.0",
+    "scope": "prod",
+    "reason": "транзитивные зависимости node-pg-migrate (карточка 1.1, миграции базы); лицензия разрешительная, владелец Isaac Z. Schlueter, США. Решение тимлида: https://github.com/MartynovArtyom/system/issues/29#issuecomment-7656932407 — BlueOak-1.0.0 поимённо в рабочих зависимостях, белый список не расширяется."
   }
 ]

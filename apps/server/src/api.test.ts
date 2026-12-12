@@ -17,7 +17,7 @@ beforeAll(async () => {
   writeFileSync(join(web, 'index.html'), '<!DOCTYPE html><div id="root"></div>');
   writeFileSync(join(web, 'assets', 'app.js'), 'console.log(1)');
   writeFileSync(join(web, 'secret.txt'), 'no');
-  server = createServer(createHandler(SHA, { webDir: web, whoAmI: stubWhoAmI }));
+  server = createServer(createHandler(SHA, async () => true, { webDir: web, whoAmI: stubWhoAmI }));
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
@@ -80,7 +80,7 @@ describe('статика интерфейса', () => {
 
 describe('сервер без входа', () => {
   it('по умолчанию никто не вошёл: API отвечает 401', async () => {
-    const s = createServer(createHandler(SHA));
+    const s = createServer(createHandler(SHA, async () => true));
     await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
     try {
       const res = await fetch(`http://127.0.0.1:${(s.address() as AddressInfo).port}/api/me`);
