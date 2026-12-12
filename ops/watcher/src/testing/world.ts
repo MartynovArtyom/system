@@ -26,6 +26,7 @@ interface Pull {
   merge_commit_sha: string | null;
   head: { sha: string; ref: string };
   base: { ref: string };
+  state?: string;
 }
 
 interface Job {
@@ -400,7 +401,17 @@ export class World {
     }
     if ((m = p.match(/^\/commits\/([0-9a-f]{40})\/pulls$/))) {
       const sha = m[1];
-      return this.json(this.pulls.filter((x) => x.merge_commit_sha === sha || x.head.sha === sha).map((x) => ({ ...x, state: 'closed', merged_by: undefined })));
+      // Как у GitHub для коммита вне main: только открытые и слитые PR; закрытый несмёрженный не виден.
+      return this.json(
+        this.pulls
+          .filter((x) => (x.merge_commit_sha === sha || x.head.sha === sha) && (x.merged_at !== null || x.state === 'open'))
+          .map((x) => ({ ...x, state: x.state ?? 'closed', merged_by: undefined })),
+      );
+    }
+    if (p === '/pulls' && q.get('state') === 'all' && q.get('head')) {
+      const [owner, branch] = (q.get('head') ?? '').split(':');
+      if (owner !== REPO.split('/')[0]) return this.json([]);
+      return this.json(this.pulls.filter((x) => x.head.ref === branch).map((x) => ({ ...x, state: x.state ?? 'closed' })));
     }
     if ((m = p.match(/^\/commits\/([0-9a-f]{40})\/check-runs$/))) {
       const list = this.checks.get(m[1] ?? '') ?? [];

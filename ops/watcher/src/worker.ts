@@ -66,7 +66,7 @@ const RESERVE = 3;
  * Обращения на одну правку в обычном случае: правка, PR, запуски на голове PR, проверки CI, запуски merge.yml,
  * задачи и журнал merge.yml (2), задачи review.yml, дерево .github у источников запусков (до 2).
  */
-export const PER_COMMIT = 11;
+export const PER_COMMIT = 12;
 /** Обращения, оставляемые на просмотр запусков во всех ветках. */
 const SCAN_MIN = 4;
 const WALK_PER_PAGE = 50;
@@ -180,6 +180,10 @@ export class Budget {
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
 export class GitHub {
+  get repo(): string {
+    return this.env.REPO;
+  }
+
   constructor(
     private readonly env: Env,
     private readonly fetchFn: FetchFn,
@@ -269,8 +273,9 @@ export interface GhPull {
   number: number;
   merged_at: string | null;
   merge_commit_sha: string | null;
-  head: { sha: string };
+  head: { sha: string; ref?: string };
   base: { ref: string };
+  state?: string;
 }
 
 export interface GhRun {
@@ -557,12 +562,21 @@ async function baseChanges(gh: GitHub, pr: number): Promise<string[]> {
 
 const TITLE_PR_RE = /^(?:review|merge) PR #(\d+) @ ([0-9a-f]{40})$/;
 
+/** PR из ветки репозитория в любом состоянии (/pulls?state=all&head=владелец:ветка). */
+async function pullsOfBranch(gh: GitHub, branch: string): Promise<GhPull[]> {
+  const owner = gh.repo.split('/')[0] ?? '';
+  return (await gh.mustGet<GhPull[]>(`/pulls?state=all&head=${enc(`${owner}:${branch}`)}&per_page=100`)).body ?? [];
+}
+
 /**
  * PR запуска: все PR с его головой (GET /commits/<голова>/pulls — любые, и закрытые, и слитые) и все из
  * run.pull_requests. Годится, только если они есть, у всех база main и ни у одного нет base_ref_changed.
  */
 async function prsProblem(gh: GitHub, run: GhRun, mustInclude?: number): Promise<string | null> {
-  const byHead = (await gh.mustGet<GhPull[]>(`/commits/${run.head_sha}/pulls?per_page=100`)).body ?? [];
+  const byHead = [...((await gh.mustGet<GhPull[]>(`/commits/${run.head_sha}/pulls?per_page=100`)).body ?? [])];
+  // /commits/<sha>/pulls не видит закрытый несмёрженный PR (независимый проверяющий): добавляем PR из ветки
+  // запуска в любом состоянии.
+  if (run.head_branch) byHead.push(...(await pullsOfBranch(gh, run.head_branch)));
   const numbers = new Set<number>([...byHead.map((p) => p.number), ...(run.pull_requests ?? []).map((p) => p.number)]);
   if (numbers.size === 0) return 'нет PR с этой головой: базу не проверить';
   const notMain = byHead.filter((p) => p.base.ref !== MAIN).map((p) => `PR #${p.number} в ${p.base.ref}`);
@@ -813,7 +827,8 @@ async function ciProblems(ctx: Ctx, names: string[], headRuns: GhRun[], pull: Gh
       (r) =>
         splitRunPath(r.path).file === CI_WORKFLOW &&
         r.event === 'pull_request' &&
-        r.head_sha === pull.head.sha,
+        r.head_sha === pull.head.sha &&
+        r.head_branch === pull.head.ref,
     )
     .sort(newestFirst)[0];
   if (!run) return [`нет запуска ${CI_WORKFLOW} на голове PR #${pull.number} (${short(pull.head.sha)})`];
@@ -839,6 +854,7 @@ function ownTargetRuns(headRuns: GhRun[], file: string, title: string, pull: GhP
         r.display_title === title &&
         isMainTargetRun(r, file) &&
         r.head_sha === pull.head.sha &&
+        r.head_branch === pull.head.ref &&
         // Файлы робота берутся из main на момент запуска: запуск не раньше коммита проверенной main.
         ms(r.created_at) >= mainAt,
     )
@@ -987,9 +1003,18 @@ export async function judge(ctx: Ctx, item: QueueItem): Promise<Verdict> {
   // Двойники (правило merge.mjs): другой PR с той же головой — в любом состоянии и с любой базой. Робот такое
   // не сливает; запуски на этой голове нельзя однозначно отнести к PR. Открытый двойник по ветке задним числом
   // не проверить (состояние PR на момент слияния API не хранит) — это остаётся на роботе.
-  const twins = ((await gh.get<GhPull[]>(`/commits/${pull.head.sha}/pulls?per_page=100`))?.body ?? []).filter(
-    (p) => p.number !== pull.number && p.head.sha === pull.head.sha,
-  );
+  const twinList = [
+    ...((await gh.get<GhPull[]>(`/commits/${pull.head.sha}/pulls?per_page=100`))?.body ?? []),
+    ...(pull.head.ref ? await pullsOfBranch(gh, pull.head.ref) : []),
+  ];
+  const twins = [...new Map(twinList.filter((p) => p.number !== pull.number && p.head.sha === pull.head.sha).map((p) => [p.number, p])).values()];
+  // Запуски PR-событий на этой голове из другой ветки = двойник (независимый проверяющий): его закрытый PR
+  // не виден в /commits/<голова>/pulls, а поддельное ревью из его базы могло лечь на ту же голову.
+  for (const r of headRuns) {
+    if ((r.event === 'pull_request' || r.event === 'pull_request_target') && r.head_branch !== pull.head.ref) {
+      reasons.push(`двойник: запуск ${r.id} (${r.event}) на голове ${short(pull.head.sha)} из ветки ${r.head_branch ?? '?'}, а не ${pull.head.ref ?? '?'}`);
+    }
+  }
   if (twins.length > 0) reasons.push(`двойник: ${twins.map((p) => `PR #${p.number}`).join(', ')} с той же головой ${short(pull.head.sha)}`);
 
   reasons.push(...(await baseChanges(gh, pull.number)));

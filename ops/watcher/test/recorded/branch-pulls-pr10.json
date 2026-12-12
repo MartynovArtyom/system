@@ -1,0 +1,72 @@
+[
+ {
+  "number": 16,
+  "state": "closed",
+  "merged_at": null,
+  "merge_commit_sha": "ff024893a853886e45afb8bda8854b9f2a141130",
+  "head": {
+   "sha": "c89330fedd8351f2f7b1e7ff532e7c4085fbfeeb",
+   "ref": "claude/project-thread-sv5xrs"
+  },
+  "base": {
+   "ref": "main",
+   "sha": "98ec3a107908a6c22bb6ba61b5adaa91f41dac76"
+  }
+ },
+ {
+  "number": 15,
+  "state": "closed",
+  "merged_at": "2026-12-12T09:20:13Z",
+  "merge_commit_sha": "98ec3a107908a6c22bb6ba61b5adaa91f41dac76",
+  "head": {
+   "sha": "e86f35aeea45b1e1692c44466bb6a450d6706beb",
+   "ref": "claude/project-thread-sv5xrs"
+  },
+  "base": {
+   "ref": "main",
+   "sha": "f53afe4b51e77bb1d87ec2c391ae204110ce004a"
+  }
+ },
+ {
+  "number": 14,
+  "state": "closed",
+  "merged_at": null,
+  "merge_commit_sha": "68021ac61ffcaee07773c91b967bff8bf1e1862e",
+  "head": {
+   "sha": "4003fc284fb27f8a225d4dbb6468d2a5ae655564",
+   "ref": "claude/project-thread-sv5xrs"
+  },
+  "base": {
+   "ref": "main",
+   "sha": "f53afe4b51e77bb1d87ec2c391ae204110ce004a"
+  }
+ },
+ {
+  "number": 11,
+  "state": "closed",
+  "merged_at": "2026-12-12T09:12:39Z",
+  "merge_commit_sha": "f53afe4b51e77bb1d87ec2c391ae204110ce004a",
+  "head": {
+   "sha": "ac2d875cdb354cb9e2ed3956555c5833a41c8218",
+   "ref": "claude/project-thread-sv5xrs"
+  },
+  "base": {
+   "ref": "main",
+   "sha": "fffdf9617cd7d358026ede897c1f5557abe51a67"
+  }
+ },
+ {
+  "number": 10,
+  "state": "closed",
+  "merged_at": "2026-12-12T08:31:49Z",
+  "merge_commit_sha": "fffdf9617cd7d358026ede897c1f5557abe51a67",
+  "head": {
+   "sha": "20c2b7115832d53b3697bac13d930b3fac81ea6c",
+   "ref": "claude/project-thread-sv5xrs"
+  },
+  "base": {
+   "ref": "main",
+   "sha": "dbd83b28c6dd980c83deb812dc8d0c9c6acd9362"
+  }
+ }
+]

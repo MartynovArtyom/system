@@ -329,6 +329,30 @@ describe('правки main', () => {
     expect(w.issues.some((i) => i.title.startsWith('Сменить ключ ревьюеров') && i.body.includes('PR #99 в develop'))).toBe(true);
   });
 
+  it('закрытый двойник из другой ветки с той же головой и базой-подделкой: его ревью не засчитывается, правка негодна', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    const sha = w.merge({
+      extraRuns: [
+        {
+          path: '.github/workflows/review.yml',
+          event: 'pull_request_target',
+          head_branch: 'claude/twin',
+          display_title: 'review PR #1 @ ' + fakeSha('pr1 head'),
+          pull_requests: [],
+        },
+      ],
+    });
+    const pull = w.pulls.find((p) => p.merge_commit_sha === sha);
+    if (!pull) throw new Error('нет PR');
+    w.pulls.push({ number: 98, merged_at: null, merge_commit_sha: null, state: 'closed', head: { sha: pull.head.sha, ref: 'claude/twin' }, base: { ref: 'claude/fake-base' } });
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    expect(w.issues.some((i) => i.title.startsWith('Откатить правку') && i.body.includes('из ветки claude/twin'))).toBe(true);
+    expect(w.issues.some((i) => i.title.startsWith('Сменить ключ ревьюеров') && i.body.includes('ветка claude/twin'))).toBe(true);
+  });
+
   it('список защищённых путей в main испорчен → правки не годны (отказ)', async () => {
     const w = new World();
     w.protectedListText = '{oops';
@@ -400,8 +424,8 @@ describe('правки main', () => {
     }
     expect(await approvedOf(kv)).toBe(last);
     expect(max).toBeLessThanOrEqual(SUBREQUEST_LIMIT);
-    // Порядок величины для отчёта: ~11 обращений на правку при лимите 47 за запуск.
-    expect(runs).toBeLessThanOrEqual(130);
+    // Порядок величины для отчёта: ~12 обращений на правку при лимите 47 за запуск.
+    expect(runs).toBeLessThanOrEqual(160);
     console.log(`300 правок: ${runs} запусков сторожа, максимум ${max} обращений за запуск`);
   });
 });
@@ -631,11 +655,13 @@ describe('записанные ответы настоящего GitHub (реп�
     [`/actions/runs?head_sha=24c8a4d2d63255735dc325b844b78cb5d5170b0d&per_page=100`]: read('runs-head-24c8a4d.json'),
     [`/commits/24c8a4d2d63255735dc325b844b78cb5d5170b0d/pulls?per_page=100`]: read('head-24c8a4d-pulls.json'),
     [`/issues/8/events?per_page=100&page=1`]: read('events-pr8.json'),
+    [`/pulls?state=all&head=MartynovArtyom%3Aclaude%2Fproject-thread-w16ev9&per_page=100`]: read('branch-pulls-pr8.json'),
     [`/commits/${PR10}`]: read('commit-fffdf96.json'),
     [`/commits/${PR10}/pulls`]: read('commit-fffdf96-pulls.json'),
     [`/actions/runs?head_sha=20c2b7115832d53b3697bac13d930b3fac81ea6c&per_page=100`]: read('runs-head-pr10.json'),
     [`/commits/20c2b7115832d53b3697bac13d930b3fac81ea6c/pulls?per_page=100`]: read('head-pr10-pulls.json'),
     [`/issues/10/events?per_page=100&page=1`]: read('events-pr10.json'),
+    [`/pulls?state=all&head=MartynovArtyom%3Aclaude%2Fproject-thread-sv5xrs&per_page=100`]: read('branch-pulls-pr10.json'),
     [`/contents?ref=${START}`]: read('contents-root-dcb8084.json'),
     [`/contents?ref=${PR8}`]: read('contents-root-dbd83b2.json'),
   };
