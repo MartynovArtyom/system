@@ -160,18 +160,18 @@ test('строка ROBOT-MERGED несёт base = проверенная main', 
 });
 
 test('другой открытый PR с той же головой или веткой — не сливается', async () => {
-  const sameSha = world({ twins: [{ number: 8, head: { sha: HEAD, ref: 'other', repo: { full_name: 'o/r' } } }] });
+  const sameSha = world({ twins: [{ number: 8, state: 'open', head: { sha: HEAD, ref: 'other', repo: { full_name: 'o/r' } } }] });
   assert.equal(await runMerge(sameSha.api, event, opts), 'refused:twin');
-  const sameRef = world({ twins: [{ number: 9, head: { sha: 'e'.repeat(40), ref: 'b', repo: { full_name: 'o/r' } } }] });
+  const sameRef = world({ twins: [{ number: 9, state: 'open', head: { sha: 'e'.repeat(40), ref: 'b', repo: { full_name: 'o/r' } } }] });
   assert.equal(await runMerge(sameRef.api, event, opts), 'refused:twin');
 });
 
-test('закрытый двойник с базой-подделкой — не сливается; закрытый двойник с базой main — не мешает', async () => {
+test('закрытый двойник с той же головой — не сливается при любой базе; та же ветка с другой головой, закрыт — не мешает', async () => {
   const fakeBase = { state: 'closed', base: { ref: 'fake', sha: 'c'.repeat(40) } };
   const closedSha = world({ closed: [{ number: 10, ...fakeBase, head: { sha: HEAD, ref: 'other', repo: { full_name: 'o/r' } } }] });
   assert.equal(await runMerge(closedSha.api, event, opts), 'refused:twin');
-  const closedRef = world({ closed: [{ number: 11, ...fakeBase, head: { sha: 'e'.repeat(40), ref: 'b', repo: { full_name: 'o/r' } } }] });
-  assert.equal(await runMerge(closedRef.api, event, opts), 'refused:twin');
-  const closedMain = world({ closed: [{ number: 12, state: 'closed', base: { ref: 'main', sha: MAIN }, head: { sha: HEAD, ref: 'other', repo: { full_name: 'o/r' } } }] });
-  assert.equal(await runMerge(closedMain.api, event, opts), 'merged');
+  const closedShaMain = world({ closed: [{ number: 12, state: 'closed', base: { ref: 'main', sha: MAIN }, head: { sha: HEAD, ref: 'other', repo: { full_name: 'o/r' } } }] });
+  assert.equal(await runMerge(closedShaMain.api, event, opts), 'refused:twin');
+  const closedRefOther = world({ closed: [{ number: 11, ...fakeBase, head: { sha: 'e'.repeat(40), ref: 'b', repo: { full_name: 'o/r' } } }] });
+  assert.equal(await runMerge(closedRefOther.api, event, opts), 'merged');
 });

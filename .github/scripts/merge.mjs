@@ -20,10 +20,10 @@ function summary(text) {
 /**
  * Двойники: другие PR с той же головой или той же головной веткой (обход ci вторым PR).
  * Источники: открытые PR, GET /commits/{head}/pulls (любое состояние) и /pulls?state=all&head=owner:ref.
- * Отказ, если двойник открыт (база любая) или если у двойника, открытого или закрытого, база не main:
- * его прогоны ci на той же голове могли получить зелёный цвет от базы-подделки.
+ * Отказ: любой другой PR с той же головой — в любом состоянии и с любой базой (базу двойника могли
+ * сменить на main перед закрытием); по той же ветке с другой головой — только открытый.
  */
-export async function twinPrs(api, pr, mainBranch) {
+export async function twinPrs(api, pr) {
   const repoFull = pr.head.repo?.full_name ?? '';
   const owner = pr.head.repo?.owner?.login ?? repoFull.split('/')[0];
   const lists = await Promise.all([
@@ -34,8 +34,7 @@ export async function twinPrs(api, pr, mainBranch) {
   const seen = new Map();
   for (const p of lists.flat()) if (p && p.number !== pr.number && !seen.has(p.number)) seen.set(p.number, p);
   return [...seen.values()]
-    .filter((p) => p.head?.sha === pr.head.sha || (p.head?.ref === pr.head.ref && p.head?.repo?.full_name === repoFull))
-    .filter((p) => p.state === 'open' || p.base?.ref !== mainBranch)
+    .filter((p) => p.head?.sha === pr.head.sha || (p.state === 'open' && p.head?.ref === pr.head.ref && p.head?.repo?.full_name === repoFull))
     .map((p) => `PR #${p.number} (${p.state}, ветка ${p.head?.ref}, голова ${p.head?.sha}, база ${p.base?.ref})`);
 }
 
@@ -101,9 +100,9 @@ export async function runMerge(api, event, opts = {}) {
     );
   }
 
-  const twins = await twinPrs(api, pr, mainBranch);
+  const twins = await twinPrs(api, pr);
   if (twins.length > 0) {
-    return refuse('twin', 'Есть другой PR с той же веткой или той же головой (открытый, или закрытый с базой не main): проверки нельзя однозначно отнести к этому PR.', twins);
+    return refuse('twin', 'Есть другой PR с той же веткой или той же головой (с той же головой — в любом состоянии, с той же веткой — открытый): проверки нельзя однозначно отнести к этому PR.', twins);
   }
 
   summary(`Обязательные проверки: ${verdict.requiredChecks.join(', ')}.`);
@@ -128,9 +127,9 @@ export async function runMerge(api, event, opts = {}) {
   if (last.state !== 'success') return refuse('checks', 'Не все обязательные проверки зелёные.', last.lines);
 
   summary(`Все проверки зелёные:\n${last.lines.map((l) => `- ${l}`).join('\n')}`);
-  const twinsLate = await twinPrs(api, pr, mainBranch);
+  const twinsLate = await twinPrs(api, pr);
   if (twinsLate.length > 0) {
-    return refuse('twin', 'Пока шли проверки, появился другой PR с той же веткой или той же головой (открытый, или закрытый с базой не main).', twinsLate);
+    return refuse('twin', 'Пока шли проверки, появился другой PR с той же веткой или той же головой (с той же головой — в любом состоянии, с той же веткой — открытый).', twinsLate);
   }
   const again = await api.get(`/compare/${encodeURIComponent(mainBranch)}...${pr.head.sha}`);
   if (again.behind_by > 0 || again.base_commit.sha !== mainSha) {
