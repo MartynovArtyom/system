@@ -20,6 +20,7 @@
     "typecheck": "tsc -p tsconfig.build.json && tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "better-auth": "1.7.30",
     "node-pg-migrate": "9.0.1",
     "pg": "8.23.1"
   },

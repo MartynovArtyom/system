@@ -5,8 +5,20 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { runner } from 'node-pg-migrate';
 import { toPoolConfig, type DatabaseConfig } from './config.js';
+import { createAuth, type Auth } from './auth.js';
 
 export { databaseConfigFromEnv, type DatabaseConfig } from './config.js';
+export {
+  AUTH_BASE_PATH,
+  MAX_PASSWORD_LENGTH,
+  MIN_PASSWORD_LENGTH,
+  isValidEmail,
+  isValidPassword,
+  type Auth,
+  type CreateMasterResult,
+  type RedeemResult,
+  type SignedInUser,
+} from './auth.js';
 
 /** Таблица, где node-pg-migrate отмечает применённые миграции. */
 const MIGRATIONS_TABLE = 'pgmigrations';
@@ -54,6 +66,8 @@ export interface Database {
   migrate(): Promise<string[]>;
   /** База отвечает и все миграции из папки применены. Не бросает: при любой ошибке — false. */
   isReady(): Promise<boolean>;
+  /** Вход, установщик и запасной код (карточка 1.3). Вызывать после migrate(). */
+  openAuth(): Promise<Auth>;
   /** Закрыть соединения. */
   close(): Promise<void>;
 }
@@ -115,6 +129,10 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
       } catch {
         return false;
       }
+    },
+
+    openAuth() {
+      return createAuth(pool);
     },
 
     async close() {
