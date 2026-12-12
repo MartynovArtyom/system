@@ -11,7 +11,7 @@
 // повторный прогон на той же, уже установленной Системе честно падает «установка не свежая».
 
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Browser, Page } from '@playwright/test';
@@ -40,7 +40,7 @@ export function baseUrl(): string {
   return url as string;
 }
 
-function stateDir(): string {
+export function stateDir(): string {
   const key = createHash('sha256').update(`${baseUrl()}|${process.ppid}`).digest('hex').slice(0, 16);
   const dir = join(tmpdir(), `system-acceptance-${key}`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -60,6 +60,34 @@ export function writeState(state: MasterState): void {
   const tmp = `${STATE()}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
   renameSync(tmp, STATE());
+}
+
+/**
+ * Замок между процессами прогона по имени: выполняет fn, пока никто другой не держит замок с тем же именем.
+ * Замок — каталог; если держатель умер (замок старше 3 минут), замок снимается.
+ */
+export async function withLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
+  const lock = join(stateDir(), `${name}.lock`);
+  const deadline = Date.now() + 180_000;
+  for (;;) {
+    try {
+      mkdirSync(lock);
+      break;
+    } catch {
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > 180_000) rmSync(lock, { recursive: true, force: true });
+      } catch {
+        // замок уже сняли — пробуем снова
+      }
+      if (Date.now() > deadline) throw new Error(`замок «${name}» не освободился за 3 минуты`);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    rmSync(lock, { recursive: true, force: true });
+  }
 }
 
 /** Пароль по правилу карточки 1.3: не короче 12 знаков, без правил состава. */
