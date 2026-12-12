@@ -55,7 +55,7 @@ install -m 0644 "$here/daemon.json" /etc/docker/daemon.json
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
-  cloudflared git curl ufw >/dev/null
+  cloudflared git curl jq ufw >/dev/null
 systemctl enable --now docker.service >/dev/null
 
 step "пользователь deploy"
@@ -73,7 +73,7 @@ fi
 step "скрипты и службы"
 install -d -m 0755 /etc/system /usr/local/lib/system
 install -m 0644 "$here/github_known_hosts" /etc/system/github_known_hosts
-install -m 0755 "$here/deploy.sh" /usr/local/lib/system/deploy.sh
+install -m 0755 "$here/deploy.sh" "$here/check-compose.sh" /usr/local/lib/system/
 install -m 0644 "$here/system-deploy.service" "$here/system-deploy.timer" "$here/system-tunnel.service" /etc/systemd/system/
 systemctl daemon-reload
 

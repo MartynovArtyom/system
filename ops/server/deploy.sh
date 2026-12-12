@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Выкатка годной версии. Запускает systemd-таймер раз в 2 минуты от пользователя deploy.
 # Карточка 0.5, строка ТЗ Т01.18. Порядок:
-#   ответ сторожа -> git fetch -> сверка полного хеша -> сборка -> копия данных ->
+#   ответ сторожа -> git fetch -> сверка полного хеша -> проверка compose -> сборка -> копия данных ->
 #   проверка на боковом порту -> переключение -> проверка -> иначе назад.
 # Любая ошибка до переключения оставляет работать старую версию.
 set -Eeuo pipefail
 umask 027
 
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="${SYSTEM_ROOT:-/srv/system}"
 REPO_URL="${REPO_URL:-git@github.com:MartynovArtyom/system.git}"
 # Адрес сторожа приходит только из файла настроек на сервере (/etc/system/deploy.env).
@@ -92,9 +93,10 @@ cleanup_old() { # оставить текущую и предыдущую вер
 }
 
 main() {
-  local approved rc=0 current='' actual
+  local approved rc=0 current='' actual compose_model
 
   mkdir -p "$RELEASES"
+  cd "$ROOT" # docker compose требует доступный текущий каталог
   exec 9> "$ROOT/deploy.lock"
   flock --nonblock 9 || { log "предыдущая выкатка ещё идёт"; return 0; }
 
@@ -127,6 +129,12 @@ main() {
     || reject "$approved" "не удалось получить файлы версии"
   actual="$(git -C "$RELEASES/$approved" rev-parse HEAD)"
   [[ "$actual" == "$approved" ]] || die "хеш файлов $actual не равен годному $approved, стоп"
+
+  # Compose может дать права root, поэтому разрешено только известное. Скрипт проверки — с сервера, не из версии.
+  compose_model="$(compose "$approved" config --format json --no-env-resolution)" \
+    || reject "$approved" "docker-compose.yml не читается"
+  bash "$HERE/check-compose.sh" "$RELEASES/$approved" "$approved" <<<"$compose_model" \
+    || reject "$approved" "docker-compose.yml просит запрещённое"
 
   compose "$approved" build || reject "$approved" "сборка упала"
   backup_data || reject "$approved" "копия данных не снята"
