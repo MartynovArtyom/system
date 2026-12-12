@@ -1,0 +1,162 @@
+// Приглашения и почта для приёмочных тестов (карточка 1.0, пункт 3: карточки 1.4 и 1.6).
+//
+// Ссылку приглашения тест берёт одним из двух путей карточки 1.4:
+//  - пока почтовый сервис не подключён, Мастер после «Пригласить» видит ссылку (Т03.13);
+//  - когда подключён, ссылка приходит письмом на тестовый SMTP-приёмник (support/smtp.ts).
+// Почтовые настройки Системы одни на весь прогон, а приёмник живёт в своём процессе Playwright,
+// поэтому всё, что настраивает почту и ждёт письмо, идёт под замком «mail»: под ним процесс
+// направляет почту Системы на свой приёмник и только потом приглашает.
+
+import { randomBytes } from 'node:crypto';
+import type { Browser, BrowserContext, Page } from '@playwright/test';
+import { expect } from '../../../support/test';
+import { baseUrl, expectSignedIn, newPassword, submitLogin, withLock } from './install';
+import { SYSTEM, SYSTEM_PEOPLE, SYSTEM_SERVICES } from './paths';
+import { signInAsMaster } from './session';
+import { linkFrom, startReceiver, type Mail, type Receiver } from './smtp';
+
+let receiver: Receiver | undefined;
+
+export async function getReceiver(): Promise<Receiver> {
+  receiver ??= await startReceiver();
+  return receiver;
+}
+
+export type MailSettings = { user: string; key: string; from: string };
+
+export function newMailSettings(): MailSettings {
+  return { user: `mailer-${randomBytes(3).toString('hex')}`, key: `key-${randomBytes(12).toString('hex')}`, from: 'system@company.example.com' };
+}
+
+export function externalEmail(prefix: string): string {
+  // Внешний, не корпоративный адрес (Т03.04).
+  return `${prefix}-${randomBytes(4).toString('hex')}@outside.example.net`;
+}
+
+/** Э80 → «Сторонние сервисы» (Э84) → «Почтовый сервис». */
+export async function openMailService(page: Page): Promise<void> {
+  await page.goto(SYSTEM);
+  await page.getByTestId('system-room-services').click();
+  await expect.poll(() => new URL(page.url()).pathname, { message: 'комната «Сторонние сервисы» не открылась' }).toBe(SYSTEM_SERVICES);
+  await page.getByTestId('services-mail').click();
+  await expect(page.getByTestId('mail-host'), 'не открылась форма почтового сервиса').toBeVisible();
+}
+
+/** Направляет почту Системы на приёмник этого процесса. Вызывать под замком «mail». */
+export async function configureMail(page: Page, settings: MailSettings): Promise<void> {
+  const rx = await getReceiver();
+  await openMailService(page);
+  await page.getByTestId('mail-host').fill(rx.host);
+  await page.getByTestId('mail-port').fill(String(rx.port));
+  await page.getByTestId('mail-user').fill(settings.user);
+  await page.getByTestId('mail-key').fill(settings.key);
+  await page.getByTestId('mail-from').fill(settings.from);
+  await page.getByTestId('mail-save').click();
+  await expect(page.getByTestId('mail-saved'), 'настройки почты не сохранились').toBeVisible();
+}
+
+/** Э81: «Пригласить» на адрес. */
+export async function invite(page: Page, email: string): Promise<void> {
+  await page.goto(SYSTEM_PEOPLE);
+  await page.getByTestId('people-invite-email').fill(email);
+  await page.getByTestId('people-invite').click();
+}
+
+/** Ссылка, которую Мастер видит, пока почта не подключена; undefined, если её нет. */
+export async function shownInviteLink(page: Page, timeout = 3_000): Promise<string | undefined> {
+  const link = page.getByTestId('people-invite-link');
+  const sent = page.getByTestId('people-invite-sent');
+  const which = await Promise.race([
+    link.waitFor({ state: 'visible', timeout }).then(() => 'link' as const, () => 'none' as const),
+    sent.waitFor({ state: 'visible', timeout }).then(() => 'sent' as const, () => 'none' as const),
+  ]);
+  if (which !== 'link') return undefined;
+  const tag = await link.evaluate((el) => el.tagName.toLowerCase());
+  const text = tag === 'input' || tag === 'textarea' ? await link.inputValue() : await link.innerText();
+  return text.trim();
+}
+
+/** Приглашает по почте: под замком направляет почту на свой приёмник, приглашает, ждёт письмо. */
+export async function inviteByMail(page: Page, email: string, settings = newMailSettings()): Promise<Mail> {
+  return withLock('mail', async () => {
+    const rx = await getReceiver();
+    await configureMail(page, settings);
+    const since = rx.mails.length;
+    await invite(page, email);
+    await expect(page.getByTestId('people-invite-sent'), 'после «Пригласить» нет отметки «письмо отправлено»').toBeVisible();
+    return rx.waitFor(email, since);
+  });
+}
+
+/** Ссылка, переведённая на адрес проверяемой Системы (путь и запрос те же). */
+export function toBase(link: string): string {
+  const u = new URL(link, baseUrl());
+  return new URL(u.pathname + u.search + u.hash, baseUrl()).toString();
+}
+
+/** Ссылка приглашения любым из двух путей карточки 1.4 (см. начало файла). */
+export async function inviteLink(page: Page, email: string): Promise<string> {
+  return withLock('mail', async () => {
+    await invite(page, email);
+    const shown = await shownInviteLink(page);
+    if (shown) return toBase(shown);
+    const rx = await getReceiver();
+    await configureMail(page, newMailSettings());
+    const since = rx.mails.length;
+    await invite(page, email); // повторное приглашение гасит прежнюю ссылку, новая придёт письмом
+    return linkFrom(await rx.waitFor(email, since), baseUrl());
+  });
+}
+
+/** Страница Мастера в отдельном контексте браузера. */
+export async function masterPage(browser: Browser): Promise<{ context: BrowserContext; page: Page }> {
+  const context = await browser.newContext({ baseURL: baseUrl() });
+  const page = await context.newPage();
+  await signInAsMaster(page, browser);
+  return { context, page };
+}
+
+/** Э02: открывает ссылку в новом контексте, задаёт пароль и входит. Контекст закрывает вызывающий. */
+export async function acceptInvitation(
+  browser: Browser,
+  link: string,
+  onInvitePage?: (page: Page) => Promise<void>,
+): Promise<{ context: BrowserContext; page: Page; password: string }> {
+  const context = await browser.newContext({ baseURL: baseUrl() });
+  const page = await context.newPage();
+  await page.goto(link);
+  await expect(page.getByTestId('invite-password'), 'по ссылке приглашения нет поля пароля (Э02)').toBeVisible();
+  if (onInvitePage) await onInvitePage(page);
+  const password = newPassword();
+  await page.getByTestId('invite-password').fill(password);
+  await page.getByTestId('invite-submit').click();
+  await expectSignedIn(page);
+  return { context, page, password };
+}
+
+export type Person = { email: string; password: string };
+
+/** Новый приглашённый человек (не Мастер), уже задавший пароль. */
+export async function newInvitedPerson(browser: Browser, prefix = 'person'): Promise<Person> {
+  const email = externalEmail(prefix);
+  const master = await masterPage(browser);
+  let link: string;
+  try {
+    link = await inviteLink(master.page, email);
+  } finally {
+    await master.context.close();
+  }
+  const accepted = await acceptInvitation(browser, link);
+  await accepted.context.close();
+  return { email, password: accepted.password };
+}
+
+let invited: Person | undefined;
+
+/** Вход приглашённого человека без права на раздел «Система» (один на процесс). Страница — после входа. */
+export async function signInAsInvitedUser(page: Page, browser: Browser): Promise<Person> {
+  invited ??= await newInvitedPerson(browser, 'invited');
+  await submitLogin(page, invited.email, invited.password);
+  await expectSignedIn(page);
+  return invited;
+}

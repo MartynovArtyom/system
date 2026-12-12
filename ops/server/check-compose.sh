@@ -3,7 +3,9 @@
 # На вход подаётся вывод `docker compose config --format json --no-env-resolution`.
 #
 # Compose управляет Docker, а значит, может дать права root на сервере. Поэтому здесь список РАЗРЕШЁННОГО:
-# любой незнакомый ключ (privileged, volumes, devices, cap_add, network_mode, pid, env_file, post_start…) — отказ.
+# любой незнакомый ключ (privileged, devices, cap_add, network_mode, pid, post_start…) — отказ.
+# Сервисов два: system (обязателен) и db (PostgreSQL). У db всё задано точно: образ, том, файл окружения.
+# Имя тома закреплено: с другим именем база молча поднялась бы пустой.
 # Нужен новый ключ — он добавляется сюда отдельной правкой, и setup.sh запускают заново.
 # Скрипт ставится на сервер через setup.sh и из проверяемой версии не берётся.
 set -Eeuo pipefail
@@ -17,22 +19,38 @@ jq -es 'length == 1 and (.[0] | type == "object")' <<<"$model" >/dev/null 2>&1 \
 
 violations="$(jq -r --arg image "system:$sha" '
   def extra($allowed): (keys - $allowed)[];
+  def db_env_file: [{path: "/etc/system/db.env"}];
+  def other_networks: (.networks // {}) as $n | ($n | keys - ["default"]) != [] or ($n.default // {}) != {};
   [
-    (extra(["name", "services", "networks"]) | "раздел \(.)"),
-    (if (.services // {} | keys) != ["system"] then "нужен ровно один сервис, system" else empty end),
+    (extra(["name", "services", "networks", "volumes"]) | "раздел \(.)"),
+    (if (.services // {} | keys) as $k | $k != ["system"] and $k != ["db", "system"]
+      then "разрешены только сервисы system и db, system обязателен" else empty end),
+    (if (.volumes // {}) != (if (.services // {} | has("db")) then {"db-data": {name: "system_db-data"}} else {} end)
+      then "тома: разрешён только db-data сервиса db, без настроек" else empty end),
 
     ((.networks // {}) | to_entries[]
       | if .key != "default" then "сеть \(.key)"
         elif (.value // {}) as $n | ($n | keys - ["name", "ipam"]) != [] or ($n.name // "system_default") != "system_default" or ($n.ipam // {}) != {}
         then "настройки сети default" else empty end),
 
-    (.services // {} | to_entries[] | .key as $s | .value
+    (.services // {} | select(has("db")) | .db
+      | (extra(["image", "env_file", "volumes", "networks", "restart", "healthcheck", "command", "entrypoint"])
+          | "db: ключ \(.)"),
+        (if .command != null or .entrypoint != null then "db: своя команда запуска" else empty end),
+        (if .image | type == "string" and test("^postgres:17([.-][a-z0-9.-]+)?@sha256:[0-9a-f]{64}$") then empty
+          else "db: образ не postgres:17 с digest" end),
+        (if .env_file != db_env_file then "db: env_file не /etc/system/db.env" else empty end),
+        (if other_networks then "db: сеть" else empty end),
+        (if .volumes != [{type: "volume", source: "db-data", target: "/var/lib/postgresql/data", volume: {}}]
+          then "db: нужен ровно один том, db-data в /var/lib/postgresql/data" else empty end)),
+
+    (.services // {} | to_entries[] | select(.key != "db") | .key as $s | .value
       | (extra(["build", "image", "ports", "restart", "command", "entrypoint", "networks", "environment",
-          "healthcheck", "read_only", "cap_drop", "mem_limit", "init", "user",
+          "env_file", "healthcheck", "read_only", "cap_drop", "mem_limit", "init", "user",
           "working_dir", "expose", "stop_grace_period", "depends_on"]) | "\($s): ключ \(.)"),
         (if .image != $image then "\($s): образ не \($image)" else empty end),
-        (if (.networks // {}) as $n | ($n | keys - ["default"]) != [] or ($n.default // {}) != {}
-          then "\($s): сеть" else empty end),
+        (if has("env_file") and .env_file != db_env_file then "\($s): env_file не /etc/system/db.env" else empty end),
+        (if other_networks then "\($s): сеть" else empty end),
         ((.ports // [])[] | select(.host_ip != "127.0.0.1")
           | "\($s): порт \(.published // .target) слушает не 127.0.0.1"),
         (if (.build | type) != "object" then "\($s): нет сборки из каталога версии"
@@ -51,7 +69,7 @@ if [[ -z "$violations" ]]; then
       real="$(realpath -e "$path" 2>/dev/null)" || real=''
       [[ "$real" == "$release" || "$real" == "$release"/* ]] || violations+="путь сборки вне каталога версии: $path"$'\n'
     done
-  done < <(jq -r '.services[].build | [.context, (.dockerfile // "Dockerfile")] | @tsv' <<<"$model")
+  done < <(jq -r '.services.system.build | [.context, (.dockerfile // "Dockerfile")] | @tsv' <<<"$model")
 fi
 
 if [[ -n "$violations" ]]; then
