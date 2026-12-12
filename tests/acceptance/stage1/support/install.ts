@@ -1,0 +1,197 @@
+// Свежая установка и вход Мастера для приёмочных тестов этапа 1 (карточка 1.0).
+//
+// Правило карточки: общих «живых» учёток нет; Система поднимается с нуля (пустая база),
+// первого Мастера создаёт установщик (Э04) прямо в тесте.
+// База одна на весь прогон, а файлы тестов идут в нескольких процессах параллельно, поэтому
+// установщик проходит ровно один раз за прогон: первый, кому он нужен, берёт замок (каталог),
+// проходит Э04 в браузере и записывает почту, пароль и показанный код в файл состояния;
+// остальные ждут этот файл. Если установка упала, причина пишется в файл отказа, и все
+// зависящие тесты падают сразу с ней, а не по тайм-ауту.
+// Состояние живёт только в пределах одного прогона (ключ — адрес и процесс-раннер Playwright):
+// повторный прогон на той же, уже установленной Системе честно падает «установка не свежая».
+
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Browser, Page } from '@playwright/test';
+import { expect } from '../../../support/test';
+import { INSTALL, LOGIN } from './paths';
+
+export type MasterState = {
+  email: string;
+  password: string;
+  /** Код, который установщик показал при установке (Т03.05, Т03.08). */
+  installCode: string;
+  /** Действующий запасной код (после восстановления — новый, Э03). */
+  currentCode: string;
+  /**
+   * Пароль, который тест восстановления (Э03) вот-вот поставит: пишется ДО нажатия «Задать новый пароль»,
+   * чтобы вход в соседнем процессе в этот промежуток мог попробовать и его.
+   */
+  pendingPassword?: string | undefined;
+  /** Что было видно на свежей установке до создания Мастера (Т01.01). */
+  fresh: { installerOpen: boolean; emailPrefill: string; passwordPrefill: string };
+};
+
+export function baseUrl(): string {
+  const url = process.env.BASE_URL;
+  expect(url, 'переменная BASE_URL не задана').toBeTruthy();
+  return url as string;
+}
+
+function stateDir(): string {
+  const key = createHash('sha256').update(`${baseUrl()}|${process.ppid}`).digest('hex').slice(0, 16);
+  const dir = join(tmpdir(), `system-acceptance-${key}`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700); // mode в mkdirSync не меняет права уже существующего каталога
+  return dir;
+}
+
+const STATE = () => join(stateDir(), 'master.json');
+const FAILED = () => join(stateDir(), 'failed.txt');
+const LOCK = () => join(stateDir(), 'install.lock');
+
+export function readState(): MasterState {
+  return JSON.parse(readFileSync(STATE(), 'utf8')) as MasterState;
+}
+
+export function writeState(state: MasterState): void {
+  const tmp = `${STATE()}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
+  renameSync(tmp, STATE());
+}
+
+/** Пароль по правилу карточки 1.3: не короче 12 знаков, без правил состава. */
+export function newPassword(): string {
+  return randomBytes(18).toString('base64url');
+}
+
+/** Свежая установка с Мастером: проходит Э04 один раз за прогон, остальным отдаёт результат. */
+export async function ensureInstalled(browser: Browser): Promise<MasterState> {
+  if (existsSync(STATE())) return readState();
+  if (existsSync(FAILED())) throw new Error(readFileSync(FAILED(), 'utf8'));
+
+  let owner: boolean;
+  try {
+    mkdirSync(LOCK());
+    owner = true;
+  } catch {
+    owner = false;
+  }
+
+  if (owner) {
+    try {
+      const state = await runInstaller(browser);
+      writeState(state);
+      return state;
+    } catch (error) {
+      writeFileSync(FAILED(), `установка через Э04 не прошла: ${error instanceof Error ? error.message : String(error)}`);
+      throw error;
+    }
+  }
+
+  const deadline = Date.now() + 90_000;
+  while (Date.now() < deadline) {
+    if (existsSync(STATE())) return readState();
+    if (existsSync(FAILED())) throw new Error(readFileSync(FAILED(), 'utf8'));
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error('установщик в другом процессе не закончил за 90 с');
+}
+
+async function runInstaller(browser: Browser): Promise<MasterState> {
+  const context = await browser.newContext({ baseURL: baseUrl() });
+  const page = await context.newPage();
+  try {
+    await page.goto(INSTALL);
+    const create = page.getByTestId('installer-create');
+    const closed = page.getByTestId('installer-closed');
+    await expect(create.or(closed), 'на адресе установщика нет ни формы создания Мастера, ни отказа').toBeVisible();
+    if (await closed.isVisible()) {
+      throw new Error('установка не свежая: установщик отвечает отказом, Мастер уже есть, а этот прогон его не создавал');
+    }
+
+    const emailField = page.getByTestId('installer-email');
+    const passwordField = page.getByTestId('installer-password');
+    const fresh = {
+      installerOpen: true,
+      emailPrefill: await emailField.inputValue(),
+      passwordPrefill: await passwordField.inputValue(),
+    };
+
+    // Шаг 1 Э04: «Создать Мастера» (почта, пароль).
+    const email = `master-${randomBytes(4).toString('hex')}@example.com`;
+    const password = newPassword();
+    await emailField.fill(email);
+    await passwordField.fill(password);
+    await create.click();
+
+    // Шаг 2 Э04: запасной код показан один раз, с отметкой «я сохранил код».
+    const codeBox = page.getByTestId('recovery-code');
+    await expect(codeBox, 'после «Создать Мастера» установщик не показал запасной код').toBeVisible();
+    const installCode = (await codeBox.innerText()).trim();
+    expect(installCode, 'запасной код пустой').not.toBe('');
+    await page.getByTestId('recovery-code-saved').check();
+    await page.getByTestId('installer-next').click();
+
+    // Шаг 3 Э04: готово → «Перейти ко входу» → Э01.
+    await expect(page.getByTestId('installer-done'), 'нет шага «готово»').toBeVisible();
+    await page.getByTestId('installer-go-login').click();
+    await expect(page.getByTestId('login-form'), '«Перейти ко входу» не открыл вход').toBeVisible();
+
+    return { email, password, installCode, currentCode: installCode, fresh };
+  } finally {
+    await context.close();
+  }
+}
+
+/** Человек вошёл: формы входа нет, адрес ушёл со входа, и после перезагрузки вход не возвращается. */
+export async function expectSignedIn(page: Page): Promise<void> {
+  await expect(page.getByTestId('login-form'), 'после входа всё ещё видна форма входа').toBeHidden();
+  await expect.poll(() => new URL(page.url()).pathname, { message: 'после входа адрес остался на странице входа' }).not.toBe(LOGIN);
+  await page.reload();
+  await expect(page.getByTestId('login-form'), 'после перезагрузки снова форма входа: сессия не держится').toBeHidden();
+}
+
+/** Заполняет Э01 и жмёт «Войти». */
+export async function submitLogin(page: Page, email: string, password: string): Promise<void> {
+  await page.goto(LOGIN);
+  await expect(page.getByTestId('login-form'), 'нет формы входа').toBeVisible();
+  await page.getByTestId('login-email').fill(email);
+  await page.getByTestId('login-password').fill(password);
+  await page.getByTestId('login-submit').click();
+}
+
+/** Ждёт исхода «Войти»: сообщение о неверных данных или исчезнувшая форма входа. */
+async function loginOutcome(page: Page): Promise<'error' | 'ok' | 'none'> {
+  // У проигравшего ожидания ошибка гасится, чтобы она не всплыла после теста.
+  return Promise.race([
+    page.getByTestId('login-error').waitFor({ state: 'visible', timeout: 10_000 }).then(() => 'error' as const, () => 'none' as const),
+    page.getByTestId('login-form').waitFor({ state: 'hidden', timeout: 10_000 }).then(() => 'ok' as const, () => 'none' as const),
+  ]);
+}
+
+/**
+ * Вход Мастера по почте и паролю (Э01). Тест восстановления (Э03) в соседнем процессе может сменить
+ * пароль в любой момент: он записывает новый пароль в состояние как ожидаемый (pendingPassword) до того,
+ * как отправить его на сервер, и как действующий — после. Поэтому при отказе вход перебирает действующий
+ * и ожидаемый пароли из свежепрочитанного состояния, пока не войдёт или не выйдут 20 с.
+ */
+export async function loginAsMaster(page: Page, browser: Browser): Promise<MasterState> {
+  let state = await ensureInstalled(browser);
+  await submitLogin(page, state.email, state.password);
+  const deadline = Date.now() + 20_000;
+  while ((await loginOutcome(page)) !== 'ok' && Date.now() < deadline) {
+    state = readState();
+    for (const password of [state.password, state.pendingPassword]) {
+      if (password === undefined) continue;
+      await submitLogin(page, state.email, password);
+      if ((await loginOutcome(page)) === 'ok') break;
+    }
+    if (await page.getByTestId('login-form').isHidden()) break;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  await expectSignedIn(page);
+  return state;
+}
