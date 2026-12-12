@@ -132,7 +132,7 @@
     },
     {
       "path": "Dockerfile",
-      "protected": false
+      "protected": true
     },
     {
       "path": "vitest.workspace.ts",
@@ -188,6 +188,46 @@
     },
     {
       "path": "apps/server/src/eslint-rules.ts",
+      "protected": false
+    },
+    {
+      "path": "docker-compose.yml",
+      "protected": true
+    },
+    {
+      "path": "docker-compose.override.yml",
+      "protected": true
+    },
+    {
+      "path": "ops/docker-compose.yml",
+      "protected": false
+    },
+    {
+      "path": "apps/web/docker-compose.yml",
+      "protected": false
+    },
+    {
+      "path": "docker-compose.yaml",
+      "protected": false
+    },
+    {
+      "path": "apps/server/Dockerfile",
+      "protected": true
+    },
+    {
+      "path": "Dockerfile.dev",
+      "protected": true
+    },
+    {
+      "path": ".dockerignore",
+      "protected": true
+    },
+    {
+      "path": "apps/server/.dockerignore",
+      "protected": false
+    },
+    {
+      "path": "docs/dockerfile-notes.md",
       "protected": false
     }
   ]

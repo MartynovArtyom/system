@@ -107,7 +107,7 @@ jobs:
           display_report: 'false'
           claude_args: >-
             --permission-mode dontAsk
-            --disallowedTools "Bash,Read,Write,Edit,MultiEdit,NotebookEdit,Glob,Grep,LS,WebFetch,WebSearch,Task,Agent,TodoWrite,Skill"
+            --disallowedTools "Bash,BashOutput,KillShell,KillTask,TaskOutput,Read,Write,Edit,MultiEdit,NotebookEdit,Glob,Grep,LS,WebFetch,WebSearch,Task,Agent,TodoWrite,Skill,SlashCommand,ExitPlanMode,ListMcpResourcesTool,ReadMcpResourceTool"
             --json-schema '{"type":"object","properties":{"verdict":{"type":"string","enum":["принято","вернуть"]},"comment":{"type":"string"}},"required":["verdict","comment"],"additionalProperties":false}'
       # Какие инструменты получил Claude (init-сообщение): допустим только StructuredOutput.
       # Любой другой, в том числе MCP-инструмент действия, — вердикт не засчитывается.
