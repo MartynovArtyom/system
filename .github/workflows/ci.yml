@@ -1,0 +1,101 @@
+# Робот проверки (карточка 0.3, план ред. 9, раздел 3). Событие pull_request: GitHub берёт этот файл
+# из самого PR, поэтому здесь нет ни одного секрета и права только на чтение. PR, который меняет
+# .github/, робот не сливает никогда (merge.yml), так что ослабить этот файл через PR нельзя.
+# Проверка «ci» — одна job: так она одна в списке обязательных и минуты не дробятся.
+name: ci
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Проверяем ровно голову PR (не служебный merge-коммит): эту же правку сливает merge.yml,
+      # и только если ветка не отстаёт от main.
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - name: Код PR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Первым делом — сборка образа по Dockerfile как есть, SYSTEM_VERSION = полный хеш головы PR.
+      - name: Сборка образа по Dockerfile как есть
+        id: image
+        run: docker build --build-arg SYSTEM_VERSION="$HEAD_SHA" -t "system:$HEAD_SHA" .
+
+      - name: pnpm
+        if: ${{ !cancelled() }}
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Node по .nvmrc
+        if: ${{ !cancelled() }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Установка зависимостей
+        id: install
+        if: ${{ !cancelled() }}
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm lint
+      - name: Проверка типов
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm typecheck
+      - name: Модульные тесты
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          pnpm test
+          pnpm -r --if-present test
+      - name: Модульные тесты робота
+        if: ${{ !cancelled() }}
+        run: node --test ".github/scripts/*.test.mjs"
+      - name: Проверка лицензий
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm check:licenses
+      - name: Поиск ключей в коде и в истории ветки
+        if: ${{ !cancelled() }}
+        run: node .github/scripts/check-secrets.mjs "$BASE_SHA" "$HEAD_SHA"
+      - name: Аудит зависимостей
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm audit
+
+      - name: Подъём Системы через docker compose из PR
+        id: up
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        env:
+          SYSTEM_VERSION: ${{ github.event.pull_request.head.sha }}
+        # --no-build: compose берёт образ system:<хеш>, собранный выше, а не собирает свой.
+        run: docker compose up -d --no-build --wait --wait-timeout 60
+      - name: Браузер для приёмочных тестов
+        id: browser
+        if: ${{ !cancelled() && steps.up.outcome == 'success' && steps.install.outcome == 'success' }}
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Приёмочные тесты
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        env:
+          BASE_URL: http://127.0.0.1:3000
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: pnpm test:acceptance
+      - name: Журнал Системы при сбое
+        if: ${{ failure() && steps.up.outcome != 'skipped' }}
+        env:
+          SYSTEM_VERSION: ${{ github.event.pull_request.head.sha }}
+        run: docker compose logs --no-color --tail 200

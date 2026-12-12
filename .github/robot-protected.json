@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "paths": [
+    ".github/",
+    "tests/support/",
+    "playwright.config.ts",
+    "vitest.config.ts",
+    "**/tsconfig*.json",
+    "eslint.config.js",
+    "scripts/check-licenses.mjs",
+    "scripts/license-exceptions.json",
+    "ops/watcher/",
+    "ops/server/"
+  ]
+}
