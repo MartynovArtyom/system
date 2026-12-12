@@ -1,0 +1,177 @@
+// Решение merge.yml на подставных ответах GitHub API: сценарии «готово, когда» карточки 0.3.
+// Настоящие тестовые PR — после слияния робота в main (до этого pull_request_target его не запускает).
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { makeApi } from './github.mjs';
+import { runMerge } from './merge.mjs';
+
+const HEAD = 'a'.repeat(40);
+const MAIN = 'b'.repeat(40);
+const raw = (p) => readFileSync(new URL(p, import.meta.url), 'utf8');
+
+function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', behind = 0, baseLater = null, twins = [], closed = [], ciJob = 'success', reviewJobs = { review: 'success' }, expected = null } = {}) {
+  const calls = [];
+  const contents = {
+    [`.github/robot-protected.json@${MAIN}`]: raw('../robot-protected.json'),
+    [`.github/robot-protected.cases.json@${MAIN}`]: raw('../robot-protected.cases.json'),
+  };
+  if (expected) {
+    contents[`tests/expected-fail.json@${MAIN}`] = JSON.stringify(expected.base);
+    contents[`tests/expected-fail.json@${HEAD}`] = JSON.stringify(expected.head);
+  }
+  const pr = { number: 7, title, state: 'open', draft: false, head: { sha: HEAD, ref: 'b', repo: { full_name: 'o/r' } }, base: { ref: 'main', sha: MAIN } };
+  const routes = (method, path, accept) => {
+    if (method === 'GET' && path === '') return { default_branch: 'main' };
+    if (method === 'GET' && path === '/pulls/7') {
+      const n = calls.filter((c) => c.path === '/pulls/7').length;
+      return baseLater && n > 1 ? { ...pr, base: { ...pr.base, ref: baseLater } } : pr;
+    }
+    if (method === 'GET' && path.startsWith('/pulls?state=open')) return path.includes('page=1') ? [pr, ...twins] : [];
+    if (method === 'GET' && path.startsWith(`/commits/${HEAD}/pulls`)) return path.includes('page=1') ? [pr, ...twins, ...closed].filter((p) => p.head.sha === HEAD) : [];
+    if (method === 'GET' && path.startsWith('/pulls?state=all&head=o%3Ab'))
+      return path.includes('page=1') ? [pr, ...twins, ...closed].filter((p) => p.head.ref === 'b') : [];
+    if (method === 'GET' && path.startsWith('/compare/')) return { behind_by: behind, base_commit: { sha: MAIN } };
+    if (method === 'GET' && path.startsWith('/pulls/7/files')) return path.includes('page=1') ? files.map((filename) => ({ filename })) : [];
+    if (method === 'GET' && path.startsWith('/issues/7/comments')) return [];
+    if (method === 'POST' && path === '/issues/7/comments') return {};
+    if (method === 'GET' && path.startsWith('/contents/')) {
+      const [p, q] = path.slice('/contents/'.length).split('?ref=');
+      const key = `${decodeURIComponent(p)}@${q}`;
+      if (!(key in contents)) return 404;
+      return accept.includes('raw') ? contents[key] : { sha: 'x' };
+    }
+    if (method === 'GET' && path.startsWith('/actions/workflows/ci.yml/runs'))
+      return { workflow_runs: [{ id: 10, path: '.github/workflows/ci.yml', event: 'pull_request', head_sha: HEAD, pull_requests: [{ number: 7, base: { ref: 'main', sha: MAIN } }], status: 'completed', run_attempt: 1 }] };
+    if (method === 'GET' && path.startsWith('/actions/workflows/review.yml/runs'))
+      return {
+        workflow_runs: [
+          {
+            id: 20,
+            path: '.github/workflows/review.yml',
+            event: 'pull_request_target',
+            head_sha: MAIN,
+            display_title: `review PR #7 @ ${HEAD}`,
+            pull_requests: [{ number: 7, base: { ref: 'main', sha: MAIN } }],
+            status: 'completed',
+            run_attempt: 1,
+          },
+        ],
+      };
+    if (method === 'GET' && path.startsWith('/actions/runs/10/jobs')) return { jobs: [{ name: 'ci', conclusion: ciJob }] };
+    if (method === 'GET' && path.startsWith('/actions/runs/20/jobs'))
+      return { jobs: Object.entries(reviewJobs).map(([name, conclusion]) => ({ name, conclusion })) };
+    if (method === 'PUT' && path === '/pulls/7/merge') return { sha: 'f'.repeat(40) };
+    throw new Error(`нет ответа для ${method} ${path}`);
+  };
+  const fetchImpl = async (url, init) => {
+    const path = url.replace('https://api.github.com/repos/o/r', '');
+    calls.push({ method: init.method, path, body: init.body ? JSON.parse(init.body) : undefined });
+    const out = routes(init.method, path, init.headers.accept);
+    if (out === 404) return new Response('{"message":"Not Found"}', { status: 404 });
+    return new Response(typeof out === 'string' ? out : JSON.stringify(out), { status: 200 });
+  };
+  return { api: makeApi({ token: 't', repo: 'o/r', fetchImpl }), calls };
+}
+
+const event = { pull_request: { number: 7, head: { sha: HEAD } } };
+const opts = { sleep: async () => {}, pollSeconds: 0, waitMinutes: 0 };
+const merged = (calls) => calls.some((c) => c.method === 'PUT');
+
+test('зелёный PR с «принято» сливается squash-ем на проверенную голову', async () => {
+  const w = world();
+  assert.equal(await runMerge(w.api, event, opts), 'merged');
+  const put = w.calls.find((c) => c.method === 'PUT');
+  assert.equal(put.body.merge_method, 'squash');
+  assert.equal(put.body.sha, HEAD);
+});
+
+test('PR с красным тестом не сливается', async () => {
+  const w = world({ ciJob: 'failure' });
+  assert.equal(await runMerge(w.api, event, opts), 'refused:checks');
+  assert.equal(merged(w.calls), false);
+});
+
+test('ревьюер вернул — не сливается', async () => {
+  const w = world({ reviewJobs: { review: 'failure' } });
+  assert.equal(await runMerge(w.api, event, opts), 'refused:checks');
+});
+
+test('PR, ослабляющий ci.yml, не сливается сам даже при всех зелёных проверках', async () => {
+  const w = world({ files: ['.github/workflows/ci.yml'], reviewJobs: { review: 'success', 'security-review': 'success', 'independent-review': 'success' } });
+  assert.equal(await runMerge(w.api, event, opts), 'refused:never');
+  assert.equal(merged(w.calls), false);
+});
+
+test('PR «код + приёмочный тест» отклонён', async () => {
+  const w = world({ files: ['apps/server/src/app.ts', 'tests/acceptance/stage0/version-page.spec.ts'] });
+  assert.equal(await runMerge(w.api, event, opts), 'refused:rules');
+});
+
+test('PR с чужой пометкой в expected-fail отклонён', async () => {
+  const w = world({ files: ['apps/server/src/app.ts', 'tests/expected-fail.json'], expected: { base: { '0.4': ['t'] }, head: {} } });
+  assert.equal(await runMerge(w.api, event, opts), 'refused:rules');
+});
+
+test('снятие своих пометок проходит', async () => {
+  const w = world({ files: ['apps/server/src/app.ts', 'tests/expected-fail.json'], expected: { base: { '0.3': ['t'] }, head: {} } });
+  assert.equal(await runMerge(w.api, event, opts), 'merged');
+});
+
+test('PR тестировщика с новыми пометками сливается обычным порядком', async () => {
+  const w = world({ title: '0.2 [тестировщик] тесты', files: ['tests/acceptance/stage1/a.spec.ts', 'tests/expected-fail.json'], expected: { base: {}, head: { '0.8': ['t'] } } });
+  assert.equal(await runMerge(w.api, event, opts), 'merged');
+});
+
+test('код + новая пометка своей карточки — отказ', async () => {
+  const w = world({ files: ['apps/server/src/app.ts', 'tests/expected-fail.json'], expected: { base: {}, head: { '0.3': ['t'] } } });
+  assert.equal(await runMerge(w.api, event, opts), 'refused:rules');
+});
+
+test('защищённый, но не .github: нужны три проверки', async () => {
+  const two = world({ files: ['vitest.config.ts'], reviewJobs: { review: 'success' } });
+  assert.equal(await runMerge(two.api, event, opts), 'refused:checks');
+  const three = world({ files: ['vitest.config.ts'], reviewJobs: { review: 'success', 'security-review': 'success', 'independent-review': 'success' } });
+  assert.equal(await runMerge(three.api, event, opts), 'merged');
+});
+
+test('ветка отстаёт от main — не сливается', async () => {
+  const w = world({ behind: 2 });
+  assert.equal(await runMerge(w.api, event, opts), 'refused:behind');
+});
+
+test('базу PR сменили, пока шли проверки — не сливается', async () => {
+  const w = world({ baseLater: 'x' });
+  assert.equal(await runMerge(w.api, event, opts), 'refused:base');
+  assert.equal(merged(w.calls), false);
+});
+
+test('строка ROBOT-MERGED несёт base = проверенная main', async () => {
+  const w = world();
+  const logs = [];
+  const orig = console.log;
+  console.log = (m) => logs.push(String(m));
+  try {
+    assert.equal(await runMerge(w.api, event, opts), 'merged');
+  } finally {
+    console.log = orig;
+  }
+  assert.ok(logs.some((l) => l === `ROBOT-MERGED pr=7 head=${HEAD} base=${MAIN} main=${'f'.repeat(40)}`), logs.join('\n'));
+});
+
+test('другой открытый PR с той же головой или веткой — не сливается', async () => {
+  const sameSha = world({ twins: [{ number: 8, state: 'open', head: { sha: HEAD, ref: 'other', repo: { full_name: 'o/r' } } }] });
+  assert.equal(await runMerge(sameSha.api, event, opts), 'refused:twin');
+  const sameRef = world({ twins: [{ number: 9, state: 'open', head: { sha: 'e'.repeat(40), ref: 'b', repo: { full_name: 'o/r' } } }] });
+  assert.equal(await runMerge(sameRef.api, event, opts), 'refused:twin');
+});
+
+test('закрытый двойник с той же головой — не сливается при любой базе; та же ветка с другой головой, закрыт — не мешает', async () => {
+  const fakeBase = { state: 'closed', base: { ref: 'fake', sha: 'c'.repeat(40) } };
+  const closedSha = world({ closed: [{ number: 10, ...fakeBase, head: { sha: HEAD, ref: 'other', repo: { full_name: 'o/r' } } }] });
+  assert.equal(await runMerge(closedSha.api, event, opts), 'refused:twin');
+  const closedShaMain = world({ closed: [{ number: 12, state: 'closed', base: { ref: 'main', sha: MAIN }, head: { sha: HEAD, ref: 'other', repo: { full_name: 'o/r' } } }] });
+  assert.equal(await runMerge(closedShaMain.api, event, opts), 'refused:twin');
+  const closedRefOther = world({ closed: [{ number: 11, ...fakeBase, head: { sha: 'e'.repeat(40), ref: 'b', repo: { full_name: 'o/r' } } }] });
+  assert.equal(await runMerge(closedRefOther.api, event, opts), 'merged');
+});

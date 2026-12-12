@@ -1,0 +1,234 @@
+{
+  "version": 1,
+  "about": "Пары «путь — защищён ли» для .github/robot-protected.json. По ним проверяют свои сопоставители и merge.yml (.github/scripts/rules.test.mjs), и сторож (ops/watcher). Правило: запись с «/» на конце — папка со всем содержимым; иначе шаблон, где «*» — любые знаки, кроме «/», а «**/» в начале — любая глубина, включая корень.",
+  "cases": [
+    {
+      "path": ".github/workflows/ci.yml",
+      "protected": true
+    },
+    {
+      "path": ".github/robot-protected.json",
+      "protected": true
+    },
+    {
+      "path": ".github/scripts/merge.mjs",
+      "protected": true
+    },
+    {
+      "path": ".githubx/file",
+      "protected": false
+    },
+    {
+      "path": "docs/.github/x",
+      "protected": false
+    },
+    {
+      "path": "tests/support/test.ts",
+      "protected": true
+    },
+    {
+      "path": "tests/support/deep/helper.ts",
+      "protected": true
+    },
+    {
+      "path": "tests/supportive.ts",
+      "protected": false
+    },
+    {
+      "path": "tests/acceptance/stage0/version-page.spec.ts",
+      "protected": false
+    },
+    {
+      "path": "tests/expected-fail.json",
+      "protected": false
+    },
+    {
+      "path": "playwright.config.ts",
+      "protected": true
+    },
+    {
+      "path": "apps/web/playwright.config.ts",
+      "protected": true
+    },
+    {
+      "path": "vitest.config.ts",
+      "protected": true
+    },
+    {
+      "path": "vitest.config.ts.bak",
+      "protected": true
+    },
+    {
+      "path": "tsconfig.json",
+      "protected": true
+    },
+    {
+      "path": "tsconfig.base.json",
+      "protected": true
+    },
+    {
+      "path": "apps/server/tsconfig.json",
+      "protected": true
+    },
+    {
+      "path": "apps/server/tsconfig.build.json",
+      "protected": true
+    },
+    {
+      "path": "apps/server/tsconfig.yaml",
+      "protected": false
+    },
+    {
+      "path": "apps/server/src/tsconfig-helper.ts",
+      "protected": false
+    },
+    {
+      "path": "eslint.config.js",
+      "protected": true
+    },
+    {
+      "path": "apps/server/eslint.config.js",
+      "protected": true
+    },
+    {
+      "path": "scripts/check-licenses.mjs",
+      "protected": true
+    },
+    {
+      "path": "scripts/license-exceptions.json",
+      "protected": true
+    },
+    {
+      "path": "scripts/other.mjs",
+      "protected": false
+    },
+    {
+      "path": "ops/watcher/src/index.ts",
+      "protected": true
+    },
+    {
+      "path": "ops/watcher/wrangler.toml",
+      "protected": true
+    },
+    {
+      "path": "ops/server/deploy.sh",
+      "protected": true
+    },
+    {
+      "path": "ops/other/readme.md",
+      "protected": false
+    },
+    {
+      "path": "ops/watcherx/file",
+      "protected": false
+    },
+    {
+      "path": "apps/server/src/app.ts",
+      "protected": false
+    },
+    {
+      "path": "package.json",
+      "protected": false
+    },
+    {
+      "path": "Dockerfile",
+      "protected": true
+    },
+    {
+      "path": "vitest.workspace.ts",
+      "protected": false
+    },
+    {
+      "path": "apps/web/vitest.config.mts",
+      "protected": true
+    },
+    {
+      "path": "vite.config.ts",
+      "protected": true
+    },
+    {
+      "path": "apps/web/vite.config.mjs",
+      "protected": true
+    },
+    {
+      "path": "apps/web/src/vite.config.helper/x.ts",
+      "protected": false
+    },
+    {
+      "path": "playwright.config.mjs",
+      "protected": true
+    },
+    {
+      "path": ".npmrc",
+      "protected": true
+    },
+    {
+      "path": "apps/server/.npmrc",
+      "protected": true
+    },
+    {
+      "path": "pnpm-workspace.yaml",
+      "protected": true
+    },
+    {
+      "path": "apps/pnpm-workspace.yaml",
+      "protected": false
+    },
+    {
+      "path": "pnpm-lock.yaml",
+      "protected": false
+    },
+    {
+      "path": "eslint.config.mjs",
+      "protected": true
+    },
+    {
+      "path": "packages/x/eslint.config.ts",
+      "protected": true
+    },
+    {
+      "path": "apps/server/src/eslint-rules.ts",
+      "protected": false
+    },
+    {
+      "path": "docker-compose.yml",
+      "protected": true
+    },
+    {
+      "path": "docker-compose.override.yml",
+      "protected": true
+    },
+    {
+      "path": "ops/docker-compose.yml",
+      "protected": false
+    },
+    {
+      "path": "apps/web/docker-compose.yml",
+      "protected": false
+    },
+    {
+      "path": "docker-compose.yaml",
+      "protected": false
+    },
+    {
+      "path": "apps/server/Dockerfile",
+      "protected": true
+    },
+    {
+      "path": "Dockerfile.dev",
+      "protected": true
+    },
+    {
+      "path": ".dockerignore",
+      "protected": true
+    },
+    {
+      "path": "apps/server/.dockerignore",
+      "protected": false
+    },
+    {
+      "path": "docs/dockerfile-notes.md",
+      "protected": false
+    }
+  ]
+}

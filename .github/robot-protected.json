@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "paths": [
+    ".github/",
+    "tests/support/",
+    "**/playwright.config.*",
+    "**/vitest.config.*",
+    "**/vite.config.*",
+    "**/.npmrc",
+    "pnpm-workspace.yaml",
+    "docker-compose*.yml",
+    "**/Dockerfile*",
+    ".dockerignore",
+    "**/tsconfig*.json",
+    "**/eslint.config.*",
+    "scripts/check-licenses.mjs",
+    "scripts/license-exceptions.json",
+    "ops/watcher/",
+    "ops/server/"
+  ]
+}
