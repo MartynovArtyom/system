@@ -2,7 +2,8 @@ import type { Page } from '@playwright/test';
 import { expect, test } from '../../support/test';
 import { CABINET, CABINET_COMP, CABINET_SETTINGS, CABINET_SHELF, HOME, HOME_TILES, STUB_PREFIX, SYSTEM } from './support/paths';
 import { baseUrl } from './support/install';
-import { signInAsInvitedUser, signInAsMaster } from './support/session';
+import { signInAsInvitedUser } from './support/people';
+import { signInAsMaster } from './support/session';
 
 // Карточка 1.0, пункт 2: приёмочные тесты карточки 1.5 «Каркас интерфейса: главный экран, кабинет, раздел «Система»».
 // Строки ТЗ (рев. 524): Т04.01, Т04.02, Т04.06–Т04.11, Т04.15–Т04.17, Т04.24, Т04.26–Т04.29.

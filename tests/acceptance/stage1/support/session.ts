@@ -2,8 +2,7 @@
 //
 // Решение тимлида в #32 (комментарий 7653314880): заглушки входа нет; тесты 1.5 ходят через настоящий
 // вход — свежая установка, установщик создаёт Мастера, вход по почте и паролю (support/install.ts).
-// Человек без права на раздел «Система» появится с приглашениями (карточка 1.4): до тех пор
-// signInAsInvitedUser падает с причиной, а зависящий тест помечен «ждём падения» под карточкой 1.4.
+// Вход приглашённого человека (не Мастера) — signInAsInvitedUser в support/people.ts (карточка 1.4).
 
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 import { loginAsMaster } from './install';
@@ -18,15 +17,9 @@ export async function signInAsMaster(page: Page, browser: Browser, { fresh = fal
   if (masterCookies && !fresh) {
     await page.context().addCookies(masterCookies);
     await page.goto(HOME);
-    return;
+    // Сессию мог погасить тест выхода (Т04.23): тогда входим заново.
+    if (!(await page.getByTestId('login-form').isVisible())) return;
   }
   await loginAsMaster(page, browser);
   masterCookies = await page.context().cookies();
-}
-
-/** Вход приглашённого человека без права на раздел «Система». Появится с тестами карточки 1.4. */
-export async function signInAsInvitedUser(page: Page, browser: Browser): Promise<void> {
-  void page;
-  void browser;
-  throw new Error('второго человека пока нет: приглашения — карточка 1.4; вход приглашённого допишут тесты 1.4');
 }
