@@ -107,7 +107,13 @@ export function resolveWebRoot(env: NodeJS.ProcessEnv): string {
   return fromEnv ? fromEnv : fileURLToPath(new URL('../web/', import.meta.url));
 }
 
-/** Применить миграции; пока база не поднялась — повторять до срока, потом бросить последнюю ошибку. */
+/** Код ошибки @system/db «база недоступна» (DB_UNAVAILABLE); здесь строкой, чтобы app.ts брал из шва только тип. */
+const DB_UNAVAILABLE = 'DB_UNAVAILABLE';
+
+/**
+ * Применить миграции. Пока база недоступна (нет соединения, ещё стартует) — повторять до срока.
+ * Ошибка самой миграции (SQL, порядок файлов) повтором не лечится: старт завершается сразу.
+ */
 export async function migrateWithRetry(db: Database, options: StartOptions = {}): Promise<void> {
   const deadline = Date.now() + (options.dbWaitMs ?? 60_000);
   const log = options.log ?? ((m: string) => console.log(m));
@@ -117,7 +123,8 @@ export async function migrateWithRetry(db: Database, options: StartOptions = {})
       return;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      if (Date.now() >= deadline) throw new Error(`база: миграции не применены: ${message}`, { cause: err });
+      const retryable = (err as { code?: unknown } | null)?.code === DB_UNAVAILABLE;
+      if (!retryable || Date.now() >= deadline) throw new Error(`база: миграции не применены: ${message}`, { cause: err });
       log(`база: ещё не готова (${message}), повторю`);
       await new Promise((resolve) => setTimeout(resolve, options.retryMs ?? 1000));
     }

@@ -38,3 +38,18 @@ describe('toPoolConfig', () => {
     expect(toPoolConfig({ connectionString: 'postgres://x' })).toMatchObject({ connectionString: 'postgres://x', connectionTimeoutMillis: 3000 });
   });
 });
+
+describe('isConnectionError', () => {
+  it('узнаёт ошибки соединения и отличает их от ошибок запроса', async () => {
+    const { isConnectionError } = await import('./index.js');
+    const withCode = (code: string) => Object.assign(new Error('x'), { code });
+    expect(isConnectionError(withCode('ECONNREFUSED'))).toBe(true);
+    expect(isConnectionError(withCode('57P03'))).toBe(true);
+    expect(isConnectionError(withCode('08006'))).toBe(true);
+    expect(isConnectionError(new Error('Connection terminated unexpectedly'))).toBe(true);
+    expect(isConnectionError(new AggregateError([withCode('ECONNREFUSED')], ''))).toBe(true);
+    expect(isConnectionError(withCode('42601'))).toBe(false); // синтаксическая ошибка SQL
+    expect(isConnectionError(new Error('Not run migration 1000_x is preceding already run migration 2000_y'))).toBe(false);
+    expect(isConnectionError('строка')).toBe(false);
+  });
+});

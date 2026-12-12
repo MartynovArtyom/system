@@ -7,15 +7,16 @@ import { createHandler, migrateWithRetry, renderVersionPage, resolveVersion, sta
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 
 /** Подставная база для модульных тестов: настоящая проверяется в packages/db (интеграционные тесты). */
-function fakeDb(opts: { failMigrations?: number; ready?: boolean } = {}): Database & { migrations: number } {
+function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigration?: boolean } = {}): Database & { migrations: number } {
   let left = opts.failMigrations ?? 0;
   const db = {
     migrations: 0,
     async migrate() {
       db.migrations++;
+      if (opts.brokenMigration) throw new Error('syntax error at or near "nope"');
       if (left > 0) {
         left--;
-        throw new Error('connect ECONNREFUSED');
+        throw Object.assign(new Error('база недоступна: connect ECONNREFUSED'), { code: 'DB_UNAVAILABLE' });
       }
       return [];
     },
@@ -97,6 +98,12 @@ describe('migrateWithRetry', () => {
     const db = fakeDb({ failMigrations: 3 });
     await migrateWithRetry(db, { ...quiet, dbWaitMs: 5000 });
     expect(db.migrations).toBe(4);
+  });
+
+  it('сломанную миграцию не повторяет: старт завершается с первой попытки', async () => {
+    const db = fakeDb({ brokenMigration: true });
+    await expect(migrateWithRetry(db, { ...quiet, dbWaitMs: 60_000 })).rejects.toThrow(/миграции не применены: syntax error/);
+    expect(db.migrations).toBe(1);
   });
 });
 

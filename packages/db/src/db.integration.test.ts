@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { listMigrations, openDatabase, DEFAULT_MIGRATIONS_DIR } from './index.js';
+import { DB_UNAVAILABLE, DEFAULT_MIGRATIONS_DIR, listMigrations, openDatabase } from './index.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
 if (url === '' && process.env['CI']) {
@@ -111,7 +111,13 @@ describe.skipIf(url === '')('шов к базе на настоящем PostgreS
       await writeFile(join(dir, '3000_broken.sql'), '-- Up Migration\nCREATE TABLE probe_three (id integer);\nSELECT nope_no_such_fn();\n');
       const db = openDatabase({ connectionString: url }, { migrationsDir: dir, log: quiet });
       try {
-        await expect(db.migrate()).rejects.toThrow();
+        const err: unknown = await db.migrate().then(
+          () => null,
+          (e: unknown) => e,
+        );
+        expect(err).toBeInstanceOf(Error);
+        // Ошибка миграции — не «база недоступна»: сервер не будет её повторять.
+        expect((err as { code?: unknown }).code).not.toBe(DB_UNAVAILABLE);
         expect(await db.isReady()).toBe(false);
         expect(await tables()).not.toContain('probe_three');
       } finally {
@@ -120,10 +126,11 @@ describe.skipIf(url === '')('шов к базе на настоящем PostgreS
     });
   });
 
-  it('база недоступна: готовность false, без исключения', async () => {
+  it('база недоступна: готовность false без исключения, миграции — ошибка DB_UNAVAILABLE', async () => {
     const db = openDatabase({ host: '127.0.0.1', port: 1, user: 'x', password: 'x', database: 'x' }, { log: quiet });
     try {
       expect(await db.isReady()).toBe(false);
+      await expect(db.migrate()).rejects.toMatchObject({ code: DB_UNAVAILABLE });
     } finally {
       await db.close();
     }
