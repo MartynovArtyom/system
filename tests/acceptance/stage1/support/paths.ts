@@ -12,3 +12,17 @@ export const RECOVER = '/recover';
 
 /** Э10 Главный экран. */
 export const HOME = '/home';
+/** Э11 Настройка главного экрана. */
+export const HOME_TILES = '/home/tiles';
+/** Э20 Мой кабинет. */
+export const CABINET = '/cabinet';
+/** Комп в кабинете (заглушка с входами в общие чаты, проекты, создание процессов). */
+export const CABINET_COMP = '/cabinet/comp';
+/** Полка в кабинете (пустой список сохранённых скиллов). */
+export const CABINET_SHELF = '/cabinet/shelf';
+/** Э95 Настройки кабинета. */
+export const CABINET_SETTINGS = '/cabinet/settings';
+/** Э80 Раздел «Система». */
+export const SYSTEM = '/system';
+/** Страницы-заглушки разделов: /stub/<раздел>. */
+export const STUB_PREFIX = '/stub/';
