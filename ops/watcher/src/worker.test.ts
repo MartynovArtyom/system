@@ -1,0 +1,480 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+// @ts-expect-error -- .mjs без описания типов: та же функция, что собирает deploy/worker.js
+import { transpileDeploy } from '../scripts/transpile.mjs';
+import {
+  KEY_ALARM,
+  KEY_APPROVED,
+  KEY_MANUAL,
+  SUBREQUEST_LIMIT,
+  handleFetch,
+  isProtected,
+  matchProtected,
+  parseManualList,
+  parseProtectedList,
+  runOnce,
+  type Env,
+} from './worker.js';
+import { MemoryKV, MemoryMail, REPO, SITE, World, fakeSha } from './testing/world.js';
+
+const here = (p: string): string => fileURLToPath(new URL(p, import.meta.url));
+
+function setup(world: World, extra: Partial<Env> = {}) {
+  const kv = new MemoryKV();
+  const mail = new MemoryMail();
+  const env: Env = {
+    STATE: kv,
+    MAIL: mail,
+    GITHUB_TOKEN: 'test-token',
+    REPO,
+    START_SHA: world.head,
+    MAIL_FROM: 'watcher@site.example',
+    MAIL_TO: 'artem@site.example',
+    ...extra,
+  };
+  return { kv, mail, env };
+}
+
+/** Один запуск по расписанию через `minutes` минут. Считает настоящие обращения наружу. */
+async function cron(world: World, env: Env, minutes = 5) {
+  world.tick(minutes * 60_000);
+  const before = world.calls.length;
+  const report = await runOnce(env, world.fetch, world.now);
+  const outside = world.calls.length - before;
+  expect(outside).toBeLessThanOrEqual(50);
+  expect(report.errors).toEqual([]);
+  return { ...report, outside };
+}
+
+async function approvedOf(kv: MemoryKV): Promise<string | null> {
+  return kv.get(KEY_APPROVED);
+}
+
+describe('GET /approved (стык «сторож — сервер»)', () => {
+  it('200, text/plain, no-store, в теле только полный хеш', async () => {
+    const kv = new MemoryKV();
+    const sha = fakeSha('x');
+    await kv.put(KEY_APPROVED, sha);
+    const res = await handleFetch(new Request('https://w.example/approved'), { STATE: kv } as unknown as Env);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toMatch(/^text\/plain/);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(await res.text()).toBe(`${sha}\n`);
+  });
+
+  it('годной версии нет или запись испорчена — 404; другие адреса — 404', async () => {
+    const kv = new MemoryKV();
+    const env = { STATE: kv } as unknown as Env;
+    expect((await handleFetch(new Request('https://w.example/approved'), env)).status).toBe(404);
+    await kv.put(KEY_APPROVED, 'ABC');
+    expect((await handleFetch(new Request('https://w.example/approved'), env)).status).toBe(404);
+    expect((await handleFetch(new Request('https://w.example/'), env)).status).toBe(404);
+  });
+});
+
+describe('правки main', () => {
+  it('годное слияние роботом → полный хеш в KV', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    const sha = w.merge();
+    const r = await cron(w, env);
+    expect(r.approved).toBe(sha);
+    expect(await approvedOf(kv)).toBe(sha);
+    expect(w.issues).toEqual([]);
+  });
+
+  it('прямой push в main → не годно, тревога в KV, issue «откатить», письмо', async () => {
+    const w = new World();
+    const { kv, env, mail } = setup(w);
+    await cron(w, env);
+    const good = w.merge();
+    await cron(w, env);
+    const bad = w.push();
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(good);
+    expect(w.issues.map((i) => i.title)).toEqual([`Откатить правку ${bad.slice(0, 7)}: негодная правка main`]);
+    expect(w.issues[0]?.body).toContain('прямой push');
+    expect(JSON.parse((await kv.get(KEY_ALARM)) ?? '[]')).toHaveLength(1);
+    expect(mail.sent.some((m) => m.subject.includes('негодная правка main'))).toBe(true);
+  });
+
+  it('пока тревога в KV, годные версии не отмечаются; закрытый issue открывается заново; снять — только удалив запись', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    const good = w.merge();
+    await cron(w, env);
+    w.push();
+    await cron(w, env);
+    const later = w.merge();
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(good);
+    const issue = w.issues[0];
+    if (!issue) throw new Error('нет issue');
+    issue.state = 'closed';
+    await cron(w, env);
+    expect(issue.state).toBe('open');
+    expect(await approvedOf(kv)).toBe(good);
+    kv.data.delete(KEY_ALARM);
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(later);
+  });
+
+  it('слияние запуском merge.yml из ветки → не годно', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    w.merge({ mergePath: '.github/workflows/merge.yml@claude/evil' });
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    expect(w.issues.some((i) => i.body.includes('слит не успешным запуском'))).toBe(true);
+  });
+
+  it('слил не робот (нет запуска merge.yml) → не годно', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    w.merge({ mergePath: null });
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    expect(w.issues).toHaveLength(1);
+  });
+
+  it('запуск merge.yml без хеша правки в журнале или неуспешный → не годно', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    w.merge({ mergeLogsSha: false });
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    const w2 = new World();
+    const s2 = setup(w2);
+    await cron(w2, s2.env);
+    w2.merge({ mergeConclusion: 'failure' });
+    await cron(w2, s2.env);
+    expect(await approvedOf(s2.kv)).toBe(w2.root);
+  });
+
+  it('проверка «review» не из review.yml main на pull_request_target → не годно', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    w.merge({ reviewPath: '.github/workflows/review.yml@claude/task-1' });
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    expect(w.issues[0]?.body).toContain('не из .github/workflows/review.yml main');
+  });
+
+  it('красная CI или «вернуть» ревьюера до слияния → не годно', async () => {
+    for (const checks of [
+      { ci: 'failure', review: 'success' },
+      { ci: 'success', review: 'failure' },
+      { review: 'success' },
+    ]) {
+      const w = new World();
+      const { kv, env } = setup(w);
+      await cron(w, env);
+      w.merge({ checks });
+      await cron(w, env);
+      expect(await approvedOf(kv)).toBe(w.root);
+    }
+  });
+
+  it('защищённый путь (не .github и не ops): нужны ещё security-review и independent-review; письмо даже о годной', async () => {
+    const files = [{ filename: 'vitest.config.ts', status: 'modified' as const, sha: fakeSha('v') }];
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    w.merge({ files });
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+
+    const w2 = new World();
+    const s2 = setup(w2);
+    await cron(w2, s2.env);
+    const sha = w2.merge({
+      files,
+      checks: { ci: 'success', review: 'success', 'security-review': 'success', 'independent-review': 'success' },
+    });
+    await cron(w2, s2.env);
+    expect(await approvedOf(s2.kv)).toBe(sha);
+    expect(s2.mail.sent.some((m) => m.subject.includes('правка защищённых файлов'))).toBe(true);
+  });
+
+  it('правка .github/ или ops/watcher/: годной сама не становится, только через manual-approved; письмо', async () => {
+    const w = new World();
+    const { kv, env, mail } = setup(w);
+    await cron(w, env);
+    const gh = w.merge({
+      files: [{ filename: '.github/workflows/ci.yml', status: 'modified', sha: fakeSha('ci2') }],
+      mergePath: null,
+      checks: { ci: 'success', review: 'success', 'security-review': 'success', 'independent-review': 'success' },
+    });
+    await cron(w, env);
+    const after = w.merge();
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    expect(mail.sent.some((m) => m.subject.includes(gh.slice(0, 7)))).toBe(true);
+    expect(w.issues).toEqual([]);
+    // Неверная запись (не 40 строчных hex) не считается.
+    await kv.put(KEY_MANUAL, gh.toUpperCase());
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    await kv.put(KEY_MANUAL, `${gh}\n`);
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(after);
+  });
+
+  it('merge.yml поменяли прямым push: следующие слияния не годны (отпечаток не совпадает)', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    w.push([{ filename: '.github/workflows/merge.yml', status: 'modified', sha: fakeSha('evil merge') }]);
+    w.merge();
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    expect(w.issues.some((i) => i.body.includes('не совпадает с проверенным отпечатком'))).toBe(true);
+  });
+
+  it('история main переписана → тревога и issue', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    w.merge();
+    await cron(w, env);
+    // force-push: main указывает на правку, в истории которой нет курсора
+    const other = fakeSha('чужая история');
+    w.commits.set(other, { sha: other, parents: [], date: new Date(w.now).toISOString(), message: 'x', files: [] });
+    w.head = other;
+    await cron(w, env);
+    expect(w.issues.some((i) => i.title.startsWith('Откатить: история main переписана'))).toBe(true);
+    expect(await kv.get(KEY_ALARM)).not.toBeNull();
+  });
+
+  it('запуск merge.yml ещё идёт → правка ждёт следующего запуска сторожа, не объявляется негодной', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    const sha = w.merge();
+    const run = w.runs.find((r) => r.path.startsWith('.github/workflows/merge.yml'));
+    if (!run) throw new Error('нет запуска');
+    run.status = 'in_progress';
+    run.updated_at = new Date(w.now + 3_600_000).toISOString();
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    expect(w.issues).toEqual([]);
+    run.status = 'completed';
+    run.updated_at = new Date(Date.parse(run.created_at) + 40_000).toISOString();
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(sha);
+  });
+
+  it('300 правок разбираются за несколько запусков, каждый в лимите 50 обращений', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    let last = '';
+    for (let i = 0; i < 300; i++) last = w.merge();
+    let runs = 0;
+    let max = 0;
+    while (runs < 200) {
+      const r = await cron(w, env);
+      runs++;
+      max = Math.max(max, r.outside);
+      if (r.queueLeft === 0 && (await approvedOf(kv)) === last) break;
+    }
+    expect(await approvedOf(kv)).toBe(last);
+    expect(max).toBeLessThanOrEqual(SUBREQUEST_LIMIT);
+    // Порядок величины для отчёта: ~7 обращений на правку при лимите 47 за запуск.
+    expect(runs).toBeLessThanOrEqual(80);
+    console.log(`300 правок: ${runs} запусков сторожа, максимум ${max} обращений за запуск`);
+  });
+});
+
+describe('запуски робота во всех ветках', () => {
+  it('запуск из чужого файла проверок в ветке → issue «сменить ключ ревьюеров» и письмо', async () => {
+    const w = new World();
+    const { env, mail } = setup(w);
+    await cron(w, env);
+    const branchHead = fakeSha('evil branch');
+    w.commits.set(branchHead, {
+      sha: branchHead,
+      parents: [w.head],
+      date: new Date(w.now).toISOString(),
+      message: 'evil',
+      files: [{ filename: '.github/workflows/steal.yml', status: 'added', sha: fakeSha('steal') }],
+    });
+    w.branches.set('claude/evil', branchHead);
+    w.run({ path: '.github/workflows/steal.yml@refs/heads/claude/evil', event: 'push', head_branch: 'claude/evil', head_sha: branchHead });
+    await cron(w, env);
+    expect(w.issues.map((i) => i.title)).toEqual(['Сменить ключ ревьюеров: запуск из чужого файла workflow (1)']);
+    expect(mail.sent.some((m) => m.subject.includes('сменить ключ ревьюеров'))).toBe(true);
+  });
+
+  it('запуск из изменённого ci.yml между пушем и слиянием делает слияние негодным', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    const evil = fakeSha('evil head');
+    w.commits.set(evil, {
+      sha: evil,
+      parents: [w.head],
+      date: new Date(w.now).toISOString(),
+      message: 'x',
+      files: [{ filename: '.github/workflows/ci.yml', status: 'modified', sha: fakeSha('ci evil') }],
+    });
+    w.branches.set('claude/other', evil);
+    // Чужой запуск в другой ветке — после пуша головы PR и до слияния.
+    w.merge({
+      extraRuns: [{ path: '.github/workflows/ci.yml@refs/heads/claude/other', event: 'push', head_branch: 'claude/other', head_sha: evil }],
+    });
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    expect(w.issues.some((i) => i.body.includes('из чужого файла'))).toBe(true);
+  });
+
+  it('свои запуски (из main, из PR без правки workflow) тревог не поднимают; простой запуск пишет KV не больше раза', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    w.merge();
+    await cron(w, env);
+    const puts = kv.puts;
+    await cron(w, env);
+    expect(kv.puts - puts).toBeLessThanOrEqual(1);
+    expect(w.issues).toEqual([]);
+  });
+});
+
+describe('«жив ли»', () => {
+  it('два провала подряд → одно письмо', async () => {
+    const w = new World();
+    const { env, mail } = setup(w, { SITE_URL: SITE });
+    w.health = { status: 200, body: { status: 'ok', version: w.root } };
+    await cron(w, env);
+    w.health = 'down';
+    await cron(w, env);
+    expect(mail.sent).toHaveLength(0);
+    await cron(w, env);
+    await cron(w, env);
+    expect(mail.sent.filter((m) => m.subject.includes('сайт не отвечает'))).toHaveLength(1);
+  });
+
+  it('версия сайта расходится с годной дольше 15 минут → одно письмо, повтор не чаще раза в сутки', async () => {
+    const w = new World();
+    const { env, mail } = setup(w, { SITE_URL: SITE });
+    w.health = { status: 200, body: { status: 'ok', version: fakeSha('старая') } };
+    const count = () => mail.sent.filter((m) => m.subject.includes('не на годной версии')).length;
+    await cron(w, env);
+    await cron(w, env);
+    await cron(w, env);
+    expect(count()).toBe(0);
+    await cron(w, env);
+    expect(count()).toBe(1);
+    for (let i = 0; i < 12; i++) await cron(w, env, 60);
+    expect(count()).toBe(1);
+    for (let i = 0; i < 13; i++) await cron(w, env, 60);
+    expect(count()).toBe(2);
+    w.health = { status: 200, body: { status: 'ok', version: w.root } };
+    await cron(w, env);
+    expect(count()).toBe(2);
+  });
+});
+
+describe('список защищённых путей', () => {
+  it('папки, *, **/', () => {
+    expect(matchProtected('.github/workflows/ci.yml', '.github/')).toBe(true);
+    expect(matchProtected('github/x', '.github/')).toBe(false);
+    expect(matchProtected('vitest.config.ts', 'vitest.config.ts')).toBe(true);
+    expect(matchProtected('apps/vitest.config.ts', 'vitest.config.ts')).toBe(false);
+    expect(matchProtected('tsconfig.json', '**/tsconfig*.json')).toBe(true);
+    expect(matchProtected('apps/server/tsconfig.build.json', '**/tsconfig*.json')).toBe(true);
+    expect(matchProtected('apps/server/tsconfig.json.bak', '**/tsconfig*.json')).toBe(false);
+    expect(matchProtected('a/b.ts', '*.ts')).toBe(false);
+    expect(matchProtected('b.ts', '*.ts')).toBe(true);
+  });
+
+  it('нет файла или он испорчен → защищена только .github/', () => {
+    expect(parseProtectedList(null)).toEqual(['.github/']);
+    expect(parseProtectedList('{oops')).toEqual(['.github/']);
+    expect(parseProtectedList('{"version":1,"paths":["a/"]}')).toEqual(['a/']);
+  });
+
+  const casesPath = here('../../../.github/robot-protected.cases.json');
+  const listPath = here('../../../.github/robot-protected.json');
+  it.skipIf(!existsSync(casesPath) || !existsSync(listPath))('общие пары из .github/robot-protected.cases.json', () => {
+    const list = parseProtectedList(readFileSync(listPath, 'utf8'));
+    const raw = JSON.parse(readFileSync(casesPath, 'utf8')) as unknown;
+    const cases = (Array.isArray(raw) ? raw : ((raw as { cases?: unknown[] }).cases ?? [])) as unknown[];
+    expect(cases.length).toBeGreaterThan(0);
+    for (const c of cases) {
+      const [path, expected] = Array.isArray(c)
+        ? (c as [string, boolean])
+        : [(c as { path: string }).path, (c as { protected?: boolean; expected?: boolean }).protected ?? (c as { expected?: boolean }).expected];
+      expect(isProtected(path, list), path).toBe(expected);
+    }
+  });
+
+  it('ручной список: только 40 строчных hex', () => {
+    const a = fakeSha('a');
+    expect([...parseManualList(`${a}\n${a.toUpperCase()}\nabc`)]).toEqual([a]);
+    expect([...parseManualList(JSON.stringify([a]))]).toEqual([a]);
+  });
+});
+
+describe('записанные ответы настоящего GitHub (репозиторий Системы, 12.12)', () => {
+  // PR #8 и #10 слиты человеком, робота ещё нет: сторож обязан назвать обе правки негодными.
+  const dir = here('../test/recorded/');
+  const read = (f: string): string => readFileSync(`${dir}${f}`, 'utf8');
+  const START = 'dcb8084ee4819f9fc3fd672153637a5eb7fae7dc';
+  const PR8 = 'dbd83b28c6dd980c83deb812dc8d0c9c6acd9362';
+  const PR10 = 'fffdf9617cd7d358026ede897c1f5557abe51a67';
+  const routes: Record<string, string> = {
+    [`/commits?sha=main&per_page=50&page=1`]: read('commits-main.json'),
+    [`/commits/${PR8}`]: read('commit-dbd83b2.json'),
+    [`/commits/${PR8}/pulls`]: read('commit-dbd83b2-pulls.json'),
+    [`/actions/runs?head_sha=24c8a4d2d63255735dc325b844b78cb5d5170b0d&per_page=100`]: read('runs-head-24c8a4d.json'),
+    [`/commits/24c8a4d2d63255735dc325b844b78cb5d5170b0d/check-runs?filter=latest&per_page=100`]: read('check-runs-24c8a4d.json'),
+    [`/commits/${PR10}`]: read('commit-fffdf96.json'),
+    [`/commits/${PR10}/pulls`]: read('commit-fffdf96-pulls.json'),
+    [`/actions/runs?head_sha=20c2b7115832d53b3697bac13d930b3fac81ea6c&per_page=100`]: read('runs-head-pr10.json'),
+    [`/commits/20c2b7115832d53b3697bac13d930b3fac81ea6c/check-runs?filter=latest&per_page=100`]: read('check-runs-pr10.json'),
+  };
+
+  it('слияния PR #8 и #10 человеком → обе правки не годны, годной остаётся START_SHA', async () => {
+    const kv = new MemoryKV();
+    const issues: string[] = [];
+    const fetchFn = async (input: string, init?: RequestInit): Promise<Response> => {
+      const path = input.replace(`https://api.github.com/repos/${REPO}`, '');
+      if (init?.method === 'POST') {
+        issues.push((JSON.parse(String(init.body)) as { title: string }).title);
+        return new Response(JSON.stringify({ number: issues.length }), { status: 201 });
+      }
+      if (path.startsWith('/actions/runs?per_page=50')) return new Response('{"total_count":0,"workflow_runs":[]}');
+      const body = routes[path];
+      if (body !== undefined) return new Response(body, { status: 200 });
+      if (path.startsWith('/contents/')) return new Response('{"message":"Not Found"}', { status: 404 });
+      return new Response(`{"message":"нет записи для ${path}"}`, { status: 501 });
+    };
+    const env: Env = { STATE: kv, GITHUB_TOKEN: 'test-token', REPO, START_SHA: START };
+    const r = await runOnce(env, fetchFn, Date.parse('2026-12-12T09:00:00Z'));
+    expect(r.errors).toEqual([]);
+    expect(r.queueLeft).toBe(0);
+    expect(r.approved).toBe(START);
+    expect(issues).toEqual([`Откатить правку ${PR8.slice(0, 7)}: негодная правка main`, `Откатить правку ${PR10.slice(0, 7)}: негодная правка main`]);
+    const alarm = JSON.parse((await kv.get(KEY_ALARM)) ?? '[]') as { reason: string }[];
+    expect(alarm[0]?.reason).toContain('слит не успешным запуском .github/workflows/merge.yml');
+    expect(alarm[0]?.reason).toContain('проверка «review» не была успешной');
+  });
+});
+
+describe('выкладка', () => {
+  it('deploy/worker.js собран из src/worker.ts (pnpm --filter @system/watcher build:deploy)', () => {
+    const src = readFileSync(here('./worker.ts'), 'utf8');
+    const built = readFileSync(here('../deploy/worker.js'), 'utf8');
+    expect(built).toBe(transpileDeploy(src));
+  });
+});
