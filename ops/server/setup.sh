@@ -50,6 +50,8 @@ echo "deb [arch=$arch signed-by=/etc/apt/keyrings/cloudflare-main.gpg] https://p
 # Настройки Docker кладём до установки: опубликованные порты по умолчанию видны только самому серверу,
 # потому что Docker открывает порты в обход ufw.
 install -d -m 0755 /etc/docker
+docker_changed=no
+cmp -s "$here/daemon.json" /etc/docker/daemon.json || docker_changed=yes
 install -m 0644 "$here/daemon.json" /etc/docker/daemon.json
 
 export DEBIAN_FRONTEND=noninteractive
@@ -57,6 +59,7 @@ apt-get update -qq
 apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
   cloudflared git curl jq ufw >/dev/null
 systemctl enable --now docker.service >/dev/null
+if [[ "$docker_changed" == yes ]]; then systemctl restart docker.service; fi
 
 step "пользователь deploy"
 # Входа по SSH и пароля нет. Группа docker по силе равна root: это записано в README.
@@ -73,8 +76,9 @@ fi
 step "скрипты и службы"
 install -d -m 0755 /etc/system /usr/local/lib/system
 install -m 0644 "$here/github_known_hosts" /etc/system/github_known_hosts
-install -m 0755 "$here/deploy.sh" "$here/check-compose.sh" /usr/local/lib/system/
-install -m 0644 "$here/system-deploy.service" "$here/system-deploy.timer" "$here/system-tunnel.service" /etc/systemd/system/
+install -m 0755 "$here/deploy.sh" "$here/check-compose.sh" "$here/public-url.sh" /usr/local/lib/system/
+install -m 0644 "$here/system-deploy.service" "$here/system-deploy.timer" "$here/system-tunnel.service" \
+  "$here/system-quick-tunnel.service" /etc/systemd/system/
 systemctl daemon-reload
 
 step "файрвол: входящий только SSH"

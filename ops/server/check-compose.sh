@@ -19,7 +19,7 @@ violations="$(jq -r --arg image "system:$sha" '
   def extra($allowed): (keys - $allowed)[];
   [
     (extra(["name", "services", "networks"]) | "раздел \(.)"),
-    (if (.services // {} | length) == 0 then "нет сервисов" else empty end),
+    (if (.services // {} | keys) != ["system"] then "нужен ровно один сервис, system" else empty end),
 
     ((.networks // {}) | to_entries[]
       | if .key != "default" then "сеть \(.key)"
@@ -28,13 +28,11 @@ violations="$(jq -r --arg image "system:$sha" '
 
     (.services // {} | to_entries[] | .key as $s | .value
       | (extra(["build", "image", "ports", "restart", "command", "entrypoint", "networks", "environment",
-          "healthcheck", "read_only", "cap_drop", "security_opt", "mem_limit", "init", "user",
+          "healthcheck", "read_only", "cap_drop", "mem_limit", "init", "user",
           "working_dir", "expose", "stop_grace_period", "depends_on"]) | "\($s): ключ \(.)"),
         (if .image != $image then "\($s): образ не \($image)" else empty end),
         (if (.networks // {}) as $n | ($n | keys - ["default"]) != [] or ($n.default // {}) != {}
           then "\($s): сеть" else empty end),
-        ((.security_opt // [])[] | select(. != "no-new-privileges:true" and . != "no-new-privileges")
-          | "\($s): security_opt \(.)"),
         ((.ports // [])[] | select(.host_ip != "127.0.0.1")
           | "\($s): порт \(.published // .target) слушает не 127.0.0.1"),
         (if (.build | type) != "object" then "\($s): нет сборки из каталога версии"
