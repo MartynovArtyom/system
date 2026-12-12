@@ -14,6 +14,31 @@ const MIGRATIONS_TABLE = 'pgmigrations';
 /** Миграции пакета: packages/db/migrations (из dist/ и из src/ — на уровень выше). */
 export const DEFAULT_MIGRATIONS_DIR = fileURLToPath(new URL('../migrations/', import.meta.url));
 
+/**
+ * Код ошибки «база недоступна» (нет соединения, база ещё стартует). Только с ним старт сервера повторяет попытку;
+ * ошибка самой миграции (SQL, порядок файлов) сразу завершает старт.
+ */
+export const DB_UNAVAILABLE = 'DB_UNAVAILABLE';
+
+const NETWORK_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE']);
+// Коды PostgreSQL: 57P03 — база запускается или останавливается; 08xxx — ошибки соединения.
+const PG_UNAVAILABLE = /^(?:57P03|08\d{3})$/;
+const DRIVER_MESSAGES = /Connection terminated|timeout exceeded when trying to connect|the database system is (?:starting up|shutting down)/i;
+
+/** Ошибка соединения с базой (а не ошибка запроса или миграции). */
+export function isConnectionError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const code = (err as { code?: unknown }).code;
+  if (typeof code === 'string' && (NETWORK_CODES.has(code) || PG_UNAVAILABLE.test(code))) return true;
+  if (err instanceof AggregateError && err.errors.some(isConnectionError)) return true;
+  return DRIVER_MESSAGES.test(err.message);
+}
+
+function unavailable(err: unknown): Error {
+  const message = err instanceof Error ? err.message : String(err);
+  return Object.assign(new Error(`база недоступна: ${message}`, { cause: err }), { code: DB_UNAVAILABLE });
+}
+
 export interface DatabaseOptions {
   /** Папка миграций; по умолчанию миграции пакета. Другая — только для тестов. */
   readonly migrationsDir?: string;
@@ -22,7 +47,10 @@ export interface DatabaseOptions {
 }
 
 export interface Database {
-  /** Применить новые миграции. Повторный запуск ничего не меняет. Возвращает имена применённых сейчас. */
+  /**
+   * Применить новые миграции. Повторный запуск ничего не меняет. Возвращает имена применённых сейчас.
+   * Нет соединения с базой — ошибка с code = DB_UNAVAILABLE; ошибка миграции — как есть.
+   */
   migrate(): Promise<string[]>;
   /** База отвечает и все миграции из папки применены. Не бросает: при любой ошибке — false. */
   isReady(): Promise<boolean>;
@@ -48,7 +76,12 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
   return {
     async migrate() {
-      const client = await pool.connect();
+      let client: pg.PoolClient;
+      try {
+        client = await pool.connect();
+      } catch (err) {
+        throw isConnectionError(err) ? unavailable(err) : err;
+      }
       try {
         const done = await runner({
           dbClient: client,
@@ -64,6 +97,8 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
         const names = done.map((m) => m.name);
         log(names.length === 0 ? 'база: новых миграций нет' : `база: применены миграции ${names.join(', ')}`);
         return names;
+      } catch (err) {
+        throw isConnectionError(err) ? unavailable(err) : err;
       } finally {
         client.release();
       }
