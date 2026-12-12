@@ -25,6 +25,21 @@ jobs:
       # и только если ветка не отстаёт от main.
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    # Настоящий PostgreSQL для интеграционных тестов шва к базе (карточка 1.1, п. 6): тот же образ по digest,
+    # что сервис db в docker-compose.yml. Только на этой одноразовой машине и только на 127.0.0.1; пароля нет
+    # (trust), чтобы в репозитории не было ни одного пароля, даже тестового.
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
     steps:
       - name: Код PR
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,6 +76,9 @@ jobs:
         run: pnpm typecheck
       - name: Модульные тесты
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        env:
+          # Без этой переменной при CI=true интеграционные тесты базы падают, а не пропускаются.
+          TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres
         run: |
           pnpm test
           pnpm -r --if-present test
@@ -77,9 +95,20 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: pnpm audit
 
+      # Как /etc/system/db.env на сервере (его создаёт ops/server/setup.sh): одна строка POSTGRES_PASSWORD,
+      # случайный пароль на один запуск, права 600, в журнал не печатается. Читают оба сервиса compose.
+      - name: Файл пароля базы для compose
+        id: dbenv
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        run: |
+          umask 077
+          printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" > "$RUNNER_TEMP/db.env"
+          sudo install -d -m 755 /etc/system
+          sudo install -m 600 -o "$(id -u)" -g "$(id -g)" "$RUNNER_TEMP/db.env" /etc/system/db.env
+          rm -f "$RUNNER_TEMP/db.env"
       - name: Подъём Системы через docker compose из PR
         id: up
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.image.outcome == 'success' && steps.dbenv.outcome == 'success' }}
         env:
           SYSTEM_VERSION: ${{ github.event.pull_request.head.sha }}
         # --no-build: compose берёт образ system:<хеш>, собранный выше, а не собирает свой.
