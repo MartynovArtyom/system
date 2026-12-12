@@ -4,7 +4,7 @@
 # (см. .github/scripts/merge.mjs). После слияния пишет в итог и в журнал запуска номер PR и полный
 # хеш коммита main и правку main, поверх которой проверено (строка ROBOT-MERGED ... base=... main=...). Имя запуска «merge PR #<номер> @ <голова>».
 name: merge
-run-name: merge PR #${{ github.event.pull_request.number }} @ ${{ github.event.pull_request.head.sha }}
+run-name: 'merge PR #${{ github.event.pull_request.number }} @ ${{ github.event.pull_request.head.sha }}'
 
 on:
   pull_request_target:
