@@ -4,11 +4,14 @@
 #
 # Compose управляет Docker, а значит, может дать права root на сервере. Поэтому здесь список РАЗРЕШЁННОГО:
 # любой незнакомый ключ (privileged, devices, cap_add, network_mode, pid, post_start…) — отказ.
-# Сервисов два: system (обязателен) и db (PostgreSQL). У db всё задано точно: образ, том, файл окружения.
+# Сервисов два: system (обязателен) и db (PostgreSQL). У db всё задано точно: образ, том, файл окружения, проверка готовности.
 # Имя тома закреплено: с другим именем база молча поднялась бы пустой.
 # Нужен новый ключ — он добавляется сюда отдельной правкой, и setup.sh запускают заново.
 # Скрипт ставится на сервер через setup.sh и из проверяемой версии не берётся.
 set -Eeuo pipefail
+
+# Единственный разрешённый образ базы. Метку рядом с digest Docker не сверяет, поэтому закреплён сам digest.
+DB_IMAGE='postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67'
 
 release="$(realpath -e "${1:?каталог версии}")"
 sha="${2:?полный хеш версии}"
@@ -17,9 +20,12 @@ model="$(cat)"
 jq -es 'length == 1 and (.[0] | type == "object")' <<<"$model" >/dev/null 2>&1 \
   || { echo "compose: описание не разобрано" >&2; exit 1; }
 
-violations="$(jq -r --arg image "system:$sha" '
+violations="$(jq -r --arg image "system:$sha" --arg db_image "$DB_IMAGE" '
   def extra($allowed): (keys - $allowed)[];
   def db_env_file: [{path: "/etc/system/db.env"}];
+  # Только сам pg_isready, без оболочки. --dbname сюда нельзя: в нём можно передать чужой адрес.
+  def db_ready: (type == "array") and (.[0:2] == ["CMD", "pg_isready"])
+    and ((.[2:] - ["--quiet", "--host=127.0.0.1", "--username=postgres"]) == []);
   def other_networks: (.networks // {}) as $n | ($n | keys - ["default"]) != [] or ($n.default // {}) != {};
   [
     (extra(["name", "services", "networks", "volumes"]) | "раздел \(.)"),
@@ -37,8 +43,14 @@ violations="$(jq -r --arg image "system:$sha" '
       | (extra(["image", "env_file", "volumes", "networks", "restart", "healthcheck", "command", "entrypoint"])
           | "db: ключ \(.)"),
         (if .command != null or .entrypoint != null then "db: своя команда запуска" else empty end),
-        (if .image | type == "string" and test("^postgres:17([.-][a-z0-9.-]+)?@sha256:[0-9a-f]{64}$") then empty
-          else "db: образ не postgres:17 с digest" end),
+        (if .image != $db_image then "db: образ не \($db_image)" else empty end),
+        (if has("healthcheck") | not then empty
+          elif (.healthcheck | type) != "object" then "db: healthcheck"
+          else .healthcheck
+            | (extra(["test", "interval", "timeout", "retries", "start_period", "start_interval"])
+                | "db: ключ healthcheck.\(.)"),
+              (if .test | db_ready then empty else "db: healthcheck не pg_isready с известными параметрами" end)
+          end),
         (if .env_file != db_env_file then "db: env_file не /etc/system/db.env" else empty end),
         (if other_networks then "db: сеть" else empty end),
         (if .volumes != [{type: "volume", source: "db-data", target: "/var/lib/postgresql/data", volume: {}}]
