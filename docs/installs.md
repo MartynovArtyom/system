@@ -11,7 +11,7 @@
 | Сеть docker | имя проекта + `_default`, ставит compose | `system_default` |
 | Порт наружу (только 127.0.0.1) | `SYSTEM_PORT` | `3000` |
 | Адрес | свой туннель или прокси перед портом | временный адрес туннеля |
-| Ключ подписи сессий | создаёт сама установка при первом старте, хранит в своей базе | — |
+| Ключ подписи сессий | создаёт сама установка при первом старте, хранит в своей базе (таблица `system_secret`, `loadSecret` в `packages/db/src/auth.ts`, карточка 1.3) | — |
 | Мастер и запасной код | установщик Э04 своей установки | — |
 
 ## Что общее
@@ -29,4 +29,4 @@ umask 077; printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" > /etc/syst
 SYSTEM_VERSION=<хеш> SYSTEM_PORT=3102 SYSTEM_DB_ENV_FILE=/etc/system/db-b.env \
   docker compose -p system-b up -d --no-build --wait
 ```
-Переменные `SYSTEM_PORT` и `SYSTEM_DB_ENV_FILE` в `docker-compose.yml` добавляет отдельный PR правил карточки 1.9; без них compose берёт значения по умолчанию, как на сервере.
+Без `SYSTEM_PORT` и `SYSTEM_DB_ENV_FILE` compose берёт значения по умолчанию, как на сервере. Две установки проверяет приёмочный тест `tests/acceptance/stage1/two-installs.spec.ts` (запуск с `TWO_INSTALLS=1`).
