@@ -97,13 +97,13 @@ export interface StartOptions {
   /** Пауза между попытками, мс (по умолчанию 1000). */
   readonly retryMs?: number;
   readonly log?: (message: string) => void;
-  /** Папка собранного интерфейса; по умолчанию WEB_ROOT, иначе ../web рядом с dist сервера. */
+  /** Папка собранного интерфейса; по умолчанию SYSTEM_WEB_DIR, иначе ../web рядом с dist сервера. */
   readonly webRoot?: string;
 }
 
 /** Где лежит собранный интерфейс apps/web: в образе — /app/web, рядом с /app/dist. */
 export function resolveWebRoot(env: NodeJS.ProcessEnv): string {
-  const fromEnv = env['WEB_ROOT']?.trim();
+  const fromEnv = env['SYSTEM_WEB_DIR']?.trim();
   return fromEnv ? fromEnv : fileURLToPath(new URL('../web/', import.meta.url));
 }
 
