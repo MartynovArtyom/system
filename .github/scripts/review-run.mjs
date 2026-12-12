@@ -82,6 +82,44 @@ export function runClaude({ bin, promptFile, outDir, env, timeoutMs = 15 * 60_00
   });
 }
 
+/**
+ * Окружение процесса Claude: только PATH, пустой HOME, ключ и запрет автообновления и необязательного
+ * сетевого трафика (телеметрия и т. п.) — запускается всегда закреплённый бинарник.
+ */
+export function childEnv(home, token) {
+  return {
+    PATH: '/usr/bin:/bin',
+    HOME: home,
+    CLAUDE_CODE_OAUTH_TOKEN: token ?? '',
+    DISABLE_AUTOUPDATER: '1',
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+  };
+}
+
+/**
+ * Если вердикта нет — тип ошибки из итогового сообщения (для журнала); если вердикт есть — null.
+ * Пишутся subtype, is_error, api_error_status, признак предела; текст ответа — только при ошибке,
+ * до 200 символов, через JSON.stringify (переводы строк экранированы, команду раннеру не подать).
+ * Признак предела: api_error_status 429 или целые слова «rate limit», «usage limit», «quota» в тексте ошибки.
+ * Текст задания и ключ сюда не попадают.
+ */
+export function diagnose(messages) {
+  const result = [...messages].reverse().find((m) => m?.type === 'result');
+  if (result?.structured_output) return null;
+  if (!result) return 'итогового сообщения нет';
+  const text = result.is_error ? String(result.result ?? '') : '';
+  const limit = Number(result.api_error_status) === 429 || /\b(rate[ _-]?limit(ed)?|usage[ _-]?limit|quota)\b/i.test(text);
+  return [
+    `subtype=${result.subtype ?? '?'}`,
+    `is_error=${Boolean(result.is_error)}`,
+    `api_error_status=${result.api_error_status ?? '—'}`,
+    `предел=${limit ? 'похоже' : 'нет признаков'}`,
+    result.is_error ? `текст=${JSON.stringify(text.slice(0, 200))}` : '',
+  ]
+    .filter(Boolean)
+    .join(', ');
+}
+
 async function main() {
   const outDir = join(process.env.RUNNER_TEMP ?? '/tmp', 'robot-claude');
   mkdirSync(outDir, { recursive: true, mode: 0o700 });
@@ -90,25 +128,11 @@ async function main() {
     bin: process.env.CLAUDE_BIN,
     promptFile: process.env.PROMPT_FILE,
     outDir,
-    env: { PATH: '/usr/bin:/bin', HOME: home, CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? '' },
+    env: childEnv(home, process.env.CLAUDE_CODE_OAUTH_TOKEN),
   });
   console.log(`claude: код выхода ${r.code}, сообщений ${r.messages.length}`);
-  // Без вердикта — тип ошибки из итогового сообщения: subtype, признак ошибки, код ответа API, признак предела.
-  // Текст задания и ключ в журнал не пишутся; текст ответа — только при ошибке и коротко.
-  const result = [...r.messages].reverse().find((m) => m.type === 'result');
-  if (!result?.structured_output) {
-    const text = String(result?.result ?? '');
-    const parts = result
-      ? [
-          `subtype=${result.subtype ?? '?'}`,
-          `is_error=${Boolean(result.is_error)}`,
-          `api_error_status=${result.api_error_status ?? '—'}`,
-          `предел=${/limit|quota|rate|usage|429/i.test(`${text} ${result.api_error_status ?? ''}`) ? 'похоже' : 'нет признаков'}`,
-          result.is_error ? `текст=${JSON.stringify(text.slice(0, 200))}` : '',
-        ].filter(Boolean)
-      : ['итогового сообщения нет'];
-    console.log(`claude: вердикта нет — ${parts.join(', ')}`);
-  }
+  const why = diagnose(r.messages);
+  if (why) console.log(`claude: вердикта нет — ${why}`);
   appendFileSync(process.env.GITHUB_OUTPUT, `execution_file=${r.executionFile}\nverdict_file=${r.verdictFile}\n`);
 }
 

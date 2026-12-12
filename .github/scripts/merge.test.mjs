@@ -200,3 +200,11 @@ test('вторая опора: запуск на этой голове из со
   const w3 = world({ foreignRuns: [{ head_sha: HEAD, head_branch: 'b' }] });
   assert.equal(await runMerge(w3.api, event, opts), 'merged');
 });
+
+test('запуск на этой голове из другого репозитория (форк, то же имя ветки) — двойник', async () => {
+  const w = world({ foreignRuns: [{ id: 99, head_sha: HEAD, head_branch: 'b', head_repository: { full_name: 'evil/r' } }] });
+  assert.equal(await runMerge(w.api, event, opts), 'refused:twin');
+  const own = world({ foreignRuns: [{ id: 98, head_sha: HEAD, head_branch: 'b', head_repository: { full_name: 'o/r' } }] });
+  assert.equal(await runMerge(own.api, event, opts), 'merged');
+});
+

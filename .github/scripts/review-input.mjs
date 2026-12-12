@@ -7,6 +7,12 @@ import { join } from 'node:path';
 import { apiFromEnv, collectAndClassify, readEvent } from './github.mjs';
 
 const MAX_DIFF_BYTES = 300_000;
+// Карточка с комментариями: не больше этого, хвост обрезается с пометкой (длинная переписка не переполнит контекст).
+export const MAX_CARD_CHARS = 60_000;
+
+export function capCard(text, max = MAX_CARD_CHARS) {
+  return text.length <= max ? text : `${text.slice(0, max)}\n\n(карточка обрезана: ${text.length} символов, показаны первые ${max})`;
+}
 
 /** Задание ревьюеру — в файл (только владельцу), путь — выводом шага. */
 export function writePromptFile(dir, kind, text) {
@@ -41,12 +47,12 @@ async function main() {
       if (!issue.pull_request) {
         const comments = await api.all(`/issues/${ref[1]}/comments`);
         const same = verdict.card !== null && issue.title.trim().startsWith(verdict.card);
-        card = [
+        card = capCard([
           `#${issue.number} ${issue.title}`,
           `Номер карточки в заголовке PR: ${verdict.card ?? 'нет'} — ${same ? 'совпадает с карточкой по ссылке' : 'НЕ совпадает с карточкой по ссылке'}`,
           issue.body ?? '',
           ...comments.map((c) => `--- комментарий:\n${c.body}`),
-        ].join('\n\n');
+        ].join('\n\n'));
       }
     } catch (e) {
       console.log(`карточка #${ref[1]} не прочитана: ${e.message}`);
