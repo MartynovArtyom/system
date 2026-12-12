@@ -13,7 +13,8 @@
     "typecheck": "tsc -p tsconfig.json && pnpm -r typecheck",
     "test": "vitest run",
     "test:acceptance": "playwright test",
-    "check:licenses": "node scripts/check-licenses.mjs"
+    "check:licenses": "node scripts/check-licenses.mjs",
+    "check:stage-map": "node scripts/stage-map.mjs --check"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
