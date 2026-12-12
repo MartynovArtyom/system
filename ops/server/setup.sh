@@ -48,18 +48,16 @@ echo "deb [arch=$arch signed-by=/etc/apt/keyrings/cloudflare-main.gpg] https://p
   > /etc/apt/sources.list.d/cloudflared.list
 
 # Настройки Docker кладём до установки: опубликованные порты по умолчанию видны только самому серверу,
-# потому что Docker открывает порты в обход ufw.
+# потому что Docker открывает порты в обход ufw. Если Docker уже стоит, а настройки изменились,
+# скрипт снимает контейнеры Системы, перезапускает Docker и проверяет, что сирот не осталось.
 install -d -m 0755 /etc/docker
-docker_changed=no
-cmp -s "$here/daemon.json" /etc/docker/daemon.json || docker_changed=yes
-install -m 0644 "$here/daemon.json" /etc/docker/daemon.json
+bash "$here/docker-config.sh" "$here/daemon.json"
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
   cloudflared git curl jq ufw >/dev/null
 systemctl enable --now docker.service >/dev/null
-if [[ "$docker_changed" == yes ]]; then systemctl restart docker.service; fi
 
 step "пользователь deploy"
 # Входа по SSH и пароля нет. Группа docker по силе равна root: это записано в README.

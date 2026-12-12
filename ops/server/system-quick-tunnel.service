@@ -4,7 +4,10 @@ Wants=network-online.target
 After=network-online.target
 # Или временный туннель, или постоянный: запуск одного останавливает другой.
 Conflicts=system-tunnel.service
-# Cloudflare может временно отказать в адресе: пробуем без ограничения числа попыток, но всё реже.
+# Файл настроек cloudflared подхватил бы сам и мог бы направить туннель не на сайт: с ним служба не запускается.
+AssertPathExistsGlob=!/etc/cloudflared/config.y*ml
+AssertPathExistsGlob=!/usr/local/etc/cloudflared/config.y*ml
+# Cloudflare может временно отказать в адресе: попыток сколько угодно, пауза растёт с 10 секунд до 10 минут.
 StartLimitIntervalSec=0
 
 [Service]
