@@ -11,7 +11,7 @@
 // повторный прогон на той же, уже установленной Системе честно падает «установка не свежая».
 
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Browser, Page } from '@playwright/test';
@@ -44,6 +44,7 @@ function stateDir(): string {
   const key = createHash('sha256').update(`${baseUrl()}|${process.ppid}`).digest('hex').slice(0, 16);
   const dir = join(tmpdir(), `system-acceptance-${key}`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700); // mode в mkdirSync не меняет права уже существующего каталога
   return dir;
 }
 
