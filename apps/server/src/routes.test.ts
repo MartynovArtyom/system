@@ -1,0 +1,177 @@
+// Модульные тесты маршрутов входа (карточка 1.3) с подставным Auth: отказ регистрации, отказ повторного
+// установщика, частота попыток, чужой Origin, статика интерфейса.
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Auth, CreateMasterResult } from '@system/db';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { createHandler } from './app.js';
+import { RateLimiter, RULES } from './rate-limit.js';
+import { createRoutes } from './routes.js';
+
+const SHA = '0123456789abcdef0123456789abcdef01234567';
+
+/** Подставной вход: помнит, что его спрашивали. */
+function fakeAuth() {
+  const calls: string[] = [];
+  let master = false;
+  const auth: Auth = {
+    async handle(request) {
+      calls.push(`handle ${new URL(request.url).pathname}`);
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: [
+          ['content-type', 'application/json'],
+          ['set-cookie', 'a=1; HttpOnly'],
+          ['set-cookie', 'b=2; HttpOnly'],
+        ],
+      });
+    },
+    async hasMaster() {
+      return master;
+    },
+    async createMaster(): Promise<CreateMasterResult> {
+      calls.push('createMaster');
+      if (master) return { ok: false, error: 'installed' };
+      master = true;
+      return { ok: true, userId: '00000000-0000-4000-8000-000000000000', recoveryCode: 'AAAA-BBBB' };
+    },
+    async redeemRecoveryCode(code) {
+      calls.push('redeem');
+      return code === 'GOOD' ? { ok: true, newCode: 'NEW', resetToken: 'T' } : { ok: false };
+    },
+    async setPasswordWithResetToken(token, password) {
+      if (password.length < 12) return 'bad-password';
+      return token === 'T' ? new Response('{}', { status: 200, headers: { 'set-cookie': 's=1' } }) : null;
+    },
+    async currentUser() {
+      return null;
+    },
+  };
+  return { auth, calls };
+}
+
+describe('маршруты входа', () => {
+  let server: Server;
+  let base: string;
+  let webRoot: string;
+  let fake: ReturnType<typeof fakeAuth>;
+
+  beforeAll(async () => {
+    webRoot = await mkdtemp(join(tmpdir(), 'web-'));
+    await mkdir(join(webRoot, 'assets'));
+    await writeFile(join(webRoot, 'index.html'), '<!DOCTYPE html><div id="root"></div>');
+    await writeFile(join(webRoot, 'assets', 'app-1.js'), 'console.log(1)');
+  });
+  afterAll(async () => {
+    await rm(webRoot, { recursive: true, force: true });
+  });
+
+  beforeEach(async () => {
+    fake = fakeAuth();
+    server = createServer(createHandler(SHA, async () => true, createRoutes({ auth: fake.auth, webRoot })));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    return () => new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
+    fetch(`${base}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+
+  it('регистрации нет: адреса регистрации — 404, до Better Auth запрос не доходит (Т03.07)', async () => {
+    for (const path of ['/api/auth/sign-up/email', '/api/auth/signup', '/api/register', '/api/signup']) {
+      expect((await post(path, { email: 'x@example.com', password: 'p'.repeat(16) })).status, path).toBe(404);
+    }
+    // Вне /api таких адресов нет вовсе: POST туда — 405, GET — 404.
+    for (const path of ['/register', '/signup', '/sign-up']) {
+      expect((await post(path, {})).status, path).toBe(405);
+      expect((await fetch(`${base}${path}`)).status, path).toBe(404);
+    }
+    // Прочие адреса Better Auth (смена почты, удаление и т. п.) тоже закрыты.
+    expect((await post('/api/auth/change-email', {})).status).toBe(404);
+    expect((await post('/api/auth/request-password-reset', {})).status).toBe(404);
+    expect(fake.calls.filter((c) => c.startsWith('handle'))).toEqual([]);
+  });
+
+  it('вход, выход и сессия идут в Better Auth; все Set-Cookie доходят', async () => {
+    const res = await post('/api/auth/sign-in/email', { email: 'm@example.com', password: 'p'.repeat(16) });
+    expect(res.status).toBe(200);
+    expect(res.headers.getSetCookie()).toEqual(['a=1; HttpOnly', 'b=2; HttpOnly']);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect((await fetch(`${base}/api/auth/get-session`)).status).toBe(200);
+    expect((await post('/api/auth/sign-out', {})).status).toBe(200);
+    expect(fake.calls).toEqual(['handle /api/auth/sign-in/email', 'handle /api/auth/get-session', 'handle /api/auth/sign-out']);
+  });
+
+  it('установщик: открыт до первого Мастера, повторный — 409 (Т03.08)', async () => {
+    expect(await (await fetch(`${base}/api/install`)).json()).toEqual({ open: true });
+    const first = await post('/api/install', { email: 'm@example.com', password: 'p'.repeat(16) });
+    expect(first.status).toBe(201);
+    expect(await first.json()).toEqual({ recoveryCode: 'AAAA-BBBB' });
+    expect(await (await fetch(`${base}/api/install`)).json()).toEqual({ open: false });
+    const second = await post('/api/install', { email: 'other@example.com', password: 'p'.repeat(16) });
+    expect(second.status).toBe(409);
+    expect(JSON.stringify(await second.json())).not.toContain('AAAA');
+  });
+
+  it('свой API берёт только JSON и только со своего адреса', async () => {
+    const form = await fetch(`${base}/api/install`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: '{}' });
+    expect(form.status).toBe(415);
+    expect((await post('/api/install', { email: 'm@example.com', password: 'p'.repeat(16) }, { origin: 'https://evil.example' })).status).toBe(403);
+    expect(fake.calls).not.toContain('createMaster');
+    expect((await post('/api/install', { email: 'm@example.com', password: 'p'.repeat(16) }, { origin: base })).status).toBe(201);
+  });
+
+  it('запасной код: неверный — 400, верный — новый код и разрешение', async () => {
+    expect((await post('/api/recover/check', { code: 'BAD' })).status).toBe(400);
+    const ok = await post('/api/recover/check', { code: 'GOOD' });
+    expect(await ok.json()).toEqual({ newCode: 'NEW', resetToken: 'T' });
+    expect((await post('/api/recover/password', { resetToken: 'T', password: 'short' })).status).toBe(400);
+    expect((await post('/api/recover/password', { resetToken: 'X', password: 'p'.repeat(16) })).status).toBe(400);
+    const set = await post('/api/recover/password', { resetToken: 'T', password: 'p'.repeat(16) });
+    expect(set.status).toBe(200);
+    expect(set.headers.getSetCookie()).toEqual(['s=1']);
+  });
+
+  it('частота: ввод кода — 5 в минуту с адреса, дальше 429 без проверки кода', async () => {
+    for (let i = 0; i < RULES.recoverPerIp.max; i++) expect((await post('/api/recover/check', { code: 'BAD' })).status).toBe(400);
+    const limited = await post('/api/recover/check', { code: 'GOOD' });
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get('retry-after'))).toBeGreaterThan(0);
+    expect(fake.calls.filter((c) => c === 'redeem')).toHaveLength(RULES.recoverPerIp.max);
+  });
+
+  it('частота: вход — 20 в минуту с адреса; адрес человека берётся из CF-Connecting-IP', async () => {
+    const body = { email: 'm@example.com', password: 'p'.repeat(16) };
+    for (let i = 0; i < RULES.signIn.max; i++) expect((await post('/api/auth/sign-in/email', body)).status).toBe(200);
+    expect((await post('/api/auth/sign-in/email', body)).status).toBe(429);
+    expect((await post('/api/auth/sign-in/email', body, { 'cf-connecting-ip': '203.0.113.7' })).status).toBe(200);
+  });
+
+  it('экраны входа и статика интерфейса', async () => {
+    for (const path of ['/install', '/login', '/recover']) {
+      const res = await fetch(`${base}${path}`);
+      expect(res.status, path).toBe(200);
+      expect(await res.text()).toContain('id="root"');
+    }
+    const asset = await fetch(`${base}/assets/app-1.js`);
+    expect(asset.headers.get('content-type')).toContain('javascript');
+    expect((await fetch(`${base}/assets/..%2F..%2F..%2Fetc%2Fpasswd`)).status).toBe(404);
+    expect((await fetch(`${base}/assets/nope.js`)).status).toBe(404);
+    // Страница версии этапа 0 на месте.
+    expect(await (await fetch(`${base}/`)).text()).toContain(SHA);
+  });
+});
+
+describe('RateLimiter', () => {
+  it('окно: после срока счёт начинается заново', () => {
+    let now = 0;
+    const limiter = new RateLimiter({ max: 2, windowMs: 1000 }, () => now);
+    expect([limiter.take('a'), limiter.take('a'), limiter.take('a')]).toEqual([true, true, false]);
+    expect(limiter.take('b')).toBe(true);
+    now = 1000;
+    expect(limiter.take('a')).toBe(true);
+  });
+});

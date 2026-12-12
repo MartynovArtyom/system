@@ -1,0 +1,268 @@
+// Вход по почте и паролю, установщик, запасной код Мастера (карточка 1.3; Т03.01, Т03.05–Т03.08).
+// Better Auth получает соединение с базой, поэтому по правилу шва он собирается здесь, в packages/db;
+// наружу — только функции интерфейса Auth. SQL установщика и запасного кода — тоже здесь.
+import { createHash, randomBytes } from 'node:crypto';
+import type pg from 'pg';
+import { betterAuth } from 'better-auth';
+import { hashPassword } from 'better-auth/crypto';
+
+/** Пароль: не короче 12 знаков, без правил состава (ASVS 5.0, уровень 2; решение тимлида в 1.3). */
+export const MIN_PASSWORD_LENGTH = 12;
+/** Верхняя граница — как у Better Auth по умолчанию. */
+export const MAX_PASSWORD_LENGTH = 128;
+/** Сколько живёт разрешение задать новый пароль после верного запасного кода. */
+export const RESET_TTL_MS = 15 * 60 * 1000;
+/** Путь обработчика Better Auth. */
+export const AUTH_BASE_PATH = '/api/auth';
+
+/** Кто вошёл. Роли и права — позже (этап 10); пока Мастер — тот, кого создал установщик. */
+export interface SignedInUser {
+  readonly id: string;
+  readonly email: string;
+  readonly isMaster: boolean;
+}
+
+export type CreateMasterResult =
+  | { readonly ok: true; readonly userId: string; readonly recoveryCode: string }
+  | { readonly ok: false; readonly error: 'installed' | 'bad-email' | 'bad-password' };
+
+export type RedeemResult = { readonly ok: true; readonly resetToken: string; readonly newCode: string } | { readonly ok: false };
+
+export interface Auth {
+  /** Обработчик Better Auth для /api/auth/* (вход, выход, сессия). Регистрацию сервер отсекает до него. */
+  handle(request: Request): Promise<Response>;
+  /** Есть ли уже Мастер (установка пройдена). */
+  hasMaster(): Promise<boolean>;
+  /** Установщик: создать первого Мастера и выдать запасной код. Второй раз — отказ 'installed'. */
+  createMaster(email: string, password: string): Promise<CreateMasterResult>;
+  /**
+   * Запасной код: верный код гасится, сразу выдаётся новый (показывается один раз) и разрешение
+   * задать новый пароль. Неверный — { ok: false }.
+   */
+  redeemRecoveryCode(code: string): Promise<RedeemResult>;
+  /**
+   * Новый пароль по разрешению из redeemRecoveryCode: разрешение одноразовое, старые сессии гаснут,
+   * человек входит — ответ Better Auth на вход, с cookie сессии. null — разрешение неверное или истекло.
+   * 'bad-password' — пароль не подходит по длине (разрешение при этом не тратится).
+   */
+  setPasswordWithResetToken(token: string, password: string, headers: Headers): Promise<Response | null | 'bad-password'>;
+  /** Кто вошёл по cookie запроса; null — никто. */
+  currentUser(headers: Headers): Promise<SignedInUser | null>;
+}
+
+/** Код: 20 случайных байт (160 бит) в base32 Крокфорда, группами по 4 через дефис. */
+const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+
+export function generateRecoveryCode(): string {
+  const bytes = randomBytes(20);
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (const byte of bytes) {
+    value = ((value << 8) | byte) & 0xffff;
+    bits += 8;
+    while (bits >= 5) {
+      out += CROCKFORD[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  return (out.match(/.{4}/g) ?? []).join('-');
+}
+
+/** Код как его ввёл человек → каноническая форма: без пробелов и дефисов, заглавными, O→0, I/L→1. */
+export function normalizeRecoveryCode(input: string): string {
+  return input
+    .toUpperCase()
+    .replace(/[\s-]/g, '')
+    .replace(/O/g, '0')
+    .replace(/[IL]/g, '1');
+}
+
+/** В базе — только хеш. Код несёт 160 бит случайности, медленный хеш не нужен. */
+export function hashRecoveryCode(code: string): string {
+  return createHash('sha256').update(normalizeRecoveryCode(code)).digest('hex');
+}
+
+const hashToken = (token: string): string => createHash('sha256').update(token).digest('hex');
+
+export function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+/** Простая проверка вида почты: одна «@», есть точка в домене, без пробелов. */
+export function isValidEmail(email: string): boolean {
+  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+export function isValidPassword(password: string): boolean {
+  const length = [...password].length;
+  return length >= MIN_PASSWORD_LENGTH && length <= MAX_PASSWORD_LENGTH;
+}
+
+const SECRET_NAME = 'auth';
+const RESET_PREFIX = 'master-recovery-reset:';
+/** Замок установщика: два одновременных запроса не создают двух Мастеров. */
+const INSTALL_LOCK_KEY = 1_797_090_001;
+
+/** Ключ подписи сессий: создаётся при первом старте и хранится только в базе. */
+async function loadSecret(pool: pg.Pool): Promise<string> {
+  await pool.query('INSERT INTO "system_secret" ("name", "value") VALUES ($1, $2) ON CONFLICT ("name") DO NOTHING', [
+    SECRET_NAME,
+    randomBytes(32).toString('base64url'),
+  ]);
+  const r = await pool.query<{ value: string }>('SELECT "value" FROM "system_secret" WHERE "name" = $1', [SECRET_NAME]);
+  const value = r.rows[0]?.value;
+  if (value === undefined) throw new Error('вход: нет ключа подписи сессий в базе');
+  return value;
+}
+
+/** Настройки Better Auth. Отдельно — чтобы модульный тест проверял их без базы. */
+export function betterAuthOptions(pool: pg.Pool, secret: string) {
+  return {
+    database: pool,
+    secret,
+    basePath: AUTH_BASE_PATH,
+    // Адрес Системы берётся из запроса (временный адрес туннеля меняется); чужой Origin отсекается
+    // проверкой Better Auth: доверен только адрес самого запроса.
+    trustedOrigins: (request?: Request) => (request ? [new URL(request.url).origin] : []),
+    emailAndPassword: {
+      enabled: true,
+      // Свободной регистрации нет (Т03.07): учётку создаёт только установщик (и приглашение в 1.4).
+      disableSignUp: true,
+      minPasswordLength: MIN_PASSWORD_LENGTH,
+      maxPasswordLength: MAX_PASSWORD_LENGTH,
+      autoSignIn: false,
+      revokeSessionsOnPasswordReset: true,
+    },
+    // Частоту попыток ограничивает сервер (apps/server, свой учёт по адресу человека).
+    rateLimit: { enabled: false },
+    telemetry: { enabled: false },
+    advanced: {
+      // Идентификаторы записей — UUID (правило тимлида в #31): Better Auth отдаёт их выдачу базе.
+      database: { generateId: 'uuid' as const },
+      // Cookie сессии: httpOnly, Secure, SameSite=Lax (решение тимлида в 1.3).
+      useSecureCookies: true,
+      defaultCookieAttributes: { httpOnly: true, secure: true, sameSite: 'lax' as const },
+    },
+  };
+}
+
+/** Собрать вход поверх пула шва. Вызывается после миграций. */
+export async function createAuth(pool: pg.Pool): Promise<Auth> {
+  const secret = await loadSecret(pool);
+  const auth = betterAuth(betterAuthOptions(pool, secret));
+
+  async function masterUserId(): Promise<string | null> {
+    const r = await pool.query<{ masterUserId: string }>('SELECT "masterUserId" FROM "installation"');
+    return r.rows[0]?.masterUserId ?? null;
+  }
+
+  async function inTransaction<T>(work: (client: pg.PoolClient) => Promise<T | undefined>): Promise<T | undefined> {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await work(client);
+      await client.query(result === undefined ? 'ROLLBACK' : 'COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  return {
+    handle: (request) => auth.handler(request),
+
+    async hasMaster() {
+      return (await masterUserId()) !== null;
+    },
+
+    async createMaster(rawEmail, password) {
+      const email = normalizeEmail(rawEmail);
+      if (!isValidEmail(email)) return { ok: false, error: 'bad-email' };
+      if (!isValidPassword(password)) return { ok: false, error: 'bad-password' };
+      // Хеш — средствами Better Auth (тем же, которым он проверяет пароль при входе).
+      const passwordHash = await hashPassword(password);
+      const recoveryCode = generateRecoveryCode();
+      const userId = await inTransaction(async (client) => {
+        await client.query('SELECT pg_advisory_xact_lock($1)', [INSTALL_LOCK_KEY]);
+        const installed = await client.query('SELECT 1 FROM "installation"');
+        if (installed.rowCount !== 0) return undefined;
+        const u = await client.query<{ id: string }>(
+          'INSERT INTO "user" ("name", "email", "emailVerified") VALUES ($1, $1, false) RETURNING "id"',
+          [email],
+        );
+        const id = u.rows[0]?.id;
+        if (id === undefined) throw new Error('вход: база не вернула id нового человека');
+        // Учётка пароля — как её заводит Better Auth: accountId = id человека, провайдер credential.
+        await client.query(
+          'INSERT INTO "account" ("accountId", "providerId", "userId", "password", "updatedAt") VALUES ($1, $2, $3, $4, now())',
+          [id, 'credential', id, passwordHash],
+        );
+        await client.query('INSERT INTO "installation" ("masterUserId") VALUES ($1)', [id]);
+        await client.query('INSERT INTO "recovery_code" ("userId", "codeHash") VALUES ($1, $2)', [id, hashRecoveryCode(recoveryCode)]);
+        return id;
+      });
+      if (userId === undefined) return { ok: false, error: 'installed' };
+      return { ok: true, userId, recoveryCode };
+    },
+
+    async redeemRecoveryCode(code) {
+      if (normalizeRecoveryCode(code) === '') return { ok: false };
+      const newCode = generateRecoveryCode();
+      const resetToken = randomBytes(32).toString('base64url');
+      const userId = await inTransaction(async (client) => {
+        // Одним запросом: верный код Мастера гасится и заменяется новым — второй раз им не войти.
+        const r = await client.query<{ userId: string }>(
+          `UPDATE "recovery_code" AS rc SET "codeHash" = $2, "createdAt" = now()
+           FROM "installation" AS i WHERE rc."codeHash" = $1 AND rc."userId" = i."masterUserId" RETURNING rc."userId"`,
+          [hashRecoveryCode(code), hashRecoveryCode(newCode)],
+        );
+        const id = r.rows[0]?.userId;
+        if (id === undefined) return undefined;
+        await client.query('INSERT INTO "verification" ("identifier", "value", "expiresAt") VALUES ($1, $2, $3)', [
+          RESET_PREFIX + hashToken(resetToken),
+          id,
+          new Date(Date.now() + RESET_TTL_MS),
+        ]);
+        return id;
+      });
+      if (userId === undefined) return { ok: false };
+      return { ok: true, resetToken, newCode };
+    },
+
+    async setPasswordWithResetToken(token, password, headers) {
+      if (!isValidPassword(password)) return 'bad-password';
+      const passwordHash = await hashPassword(password);
+      const email = await inTransaction(async (client) => {
+        const r = await client.query<{ value: string }>(
+          'DELETE FROM "verification" WHERE "identifier" = $1 AND "expiresAt" > now() RETURNING "value"',
+          [RESET_PREFIX + hashToken(token)],
+        );
+        const userId = r.rows[0]?.value;
+        if (userId === undefined) return undefined;
+        await client.query('UPDATE "account" SET "password" = $1, "updatedAt" = now() WHERE "userId" = $2 AND "providerId" = $3', [
+          passwordHash,
+          userId,
+          'credential',
+        ]);
+        // Пароль утрачен — значит, все прежние сессии гаснут.
+        await client.query('DELETE FROM "session" WHERE "userId" = $1', [userId]);
+        const u = await client.query<{ email: string }>('SELECT "email" FROM "user" WHERE "id" = $1', [userId]);
+        return u.rows[0]?.email;
+      });
+      if (email === undefined) return null;
+      // Вход тем же путём, что и с формы: Better Auth проверяет пароль и ставит cookie сессии.
+      return auth.api.signInEmail({ body: { email, password }, headers, asResponse: true });
+    },
+
+    async currentUser(headers) {
+      const session = await auth.api.getSession({ headers });
+      if (!session) return null;
+      const master = await masterUserId();
+      return { id: session.user.id, email: session.user.email, isMaster: master === session.user.id };
+    },
+  };
+}
