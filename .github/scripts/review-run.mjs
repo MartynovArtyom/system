@@ -93,6 +93,12 @@ async function main() {
     env: { PATH: '/usr/bin:/bin', HOME: home, CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? '' },
   });
   console.log(`claude: код выхода ${r.code}, сообщений ${r.messages.length}`);
+  // Без вердикта — причина из итогового сообщения (ошибка API, предел подписки и т. п.), коротко.
+  const result = [...r.messages].reverse().find((m) => m.type === 'result');
+  if (!result?.structured_output) {
+    const why = result ? `${result.subtype ?? '?'}${result.is_error ? ', ошибка' : ''}: ${String(result.result ?? '').slice(0, 500)}` : 'итогового сообщения нет';
+    console.log(`claude: вердикта нет — ${why}`);
+  }
   appendFileSync(process.env.GITHUB_OUTPUT, `execution_file=${r.executionFile}\nverdict_file=${r.verdictFile}\n`);
 }
 
