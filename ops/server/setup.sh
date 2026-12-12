@@ -48,9 +48,10 @@ echo "deb [arch=$arch signed-by=/etc/apt/keyrings/cloudflare-main.gpg] https://p
   > /etc/apt/sources.list.d/cloudflared.list
 
 # Настройки Docker кладём до установки: опубликованные порты по умолчанию видны только самому серверу,
-# потому что Docker открывает порты в обход ufw.
+# потому что Docker открывает порты в обход ufw. Если Docker уже стоит, а настройки изменились,
+# скрипт снимает контейнеры Системы, перезапускает Docker и проверяет, что сирот не осталось.
 install -d -m 0755 /etc/docker
-install -m 0644 "$here/daemon.json" /etc/docker/daemon.json
+bash "$here/docker-config.sh" "$here/daemon.json"
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
@@ -73,8 +74,9 @@ fi
 step "скрипты и службы"
 install -d -m 0755 /etc/system /usr/local/lib/system
 install -m 0644 "$here/github_known_hosts" /etc/system/github_known_hosts
-install -m 0755 "$here/deploy.sh" "$here/check-compose.sh" /usr/local/lib/system/
-install -m 0644 "$here/system-deploy.service" "$here/system-deploy.timer" "$here/system-tunnel.service" /etc/systemd/system/
+install -m 0755 "$here/deploy.sh" "$here/check-compose.sh" "$here/public-url.sh" /usr/local/lib/system/
+install -m 0644 "$here/system-deploy.service" "$here/system-deploy.timer" "$here/system-tunnel.service" \
+  "$here/system-quick-tunnel.service" /etc/systemd/system/
 systemctl daemon-reload
 
 step "файрвол: входящий только SSH"

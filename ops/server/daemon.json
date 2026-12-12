@@ -5,5 +5,7 @@
   },
   "log-driver": "local",
   "log-opts": { "max-size": "10m", "max-file": "3" },
-  "live-restore": true
+  "live-restore": true,
+  "no-new-privileges": true,
+  "userns-remap": "default"
 }

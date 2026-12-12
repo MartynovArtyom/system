@@ -1,0 +1,31 @@
+[Unit]
+Description=Система: временный туннель Cloudflare без домена (этап 0)
+Wants=network-online.target
+After=network-online.target
+# Или временный туннель, или постоянный: запуск одного останавливает другой.
+Conflicts=system-tunnel.service
+# Файл настроек cloudflared подхватил бы сам и мог бы направить туннель не на сайт: с ним служба не запускается.
+AssertPathExistsGlob=!/etc/cloudflared/config.y*ml
+AssertPathExistsGlob=!/usr/local/etc/cloudflared/config.y*ml
+# Cloudflare может временно отказать в адресе: попыток сколько угодно, пауза растёт с 10 секунд до 10 минут.
+StartLimitIntervalSec=0
+
+[Service]
+DynamicUser=yes
+# Папка /run/system исчезает вместе со службой: старый адрес не остаётся.
+RuntimeDirectory=system
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel --metrics 127.0.0.1:20241 --url http://127.0.0.1:3000
+ExecStartPost=/usr/local/lib/system/public-url.sh /run/system/public-url
+TimeoutStartSec=90
+Restart=always
+RestartSec=10
+RestartSteps=5
+RestartMaxDelaySec=10min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
