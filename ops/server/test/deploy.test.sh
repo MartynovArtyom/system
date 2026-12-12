@@ -7,6 +7,9 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 export T REAL_GIT="$(command -v git)"
+# Образ базы берём из настоящего docker-compose.yml: если он разойдётся с check-compose.sh, тест упадёт.
+DB_IMAGE="$(sed -nE 's/^ +image: (postgres.*)$/\1/p' "$here/../../docker-compose.yml")"; export DB_IMAGE
+[[ -n "$DB_IMAGE" ]] || { echo 'НЕ ПРОШЛО: в docker-compose.yml не найден образ базы'; exit 1; }
 
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 git init --quiet --initial-branch=main "$T/src"
@@ -63,14 +66,14 @@ case "$*" in
         networks: {default: null},
         build: {context: $dir, dockerfile: "Dockerfile", args: {SYSTEM_VERSION: $v}},
         ports: [{mode: "ingress", host_ip: "127.0.0.1", target: 3000, published: "3000", protocol: "tcp"}]}}}' \
-      | if grep -qsx "$SYSTEM_VERSION" "$T/db-versions"; then jq --arg digest "$(printf '0%.0s' {1..64})" '
+      | if grep -qsx "$SYSTEM_VERSION" "$T/db-versions"; then jq --arg db_image "$DB_IMAGE" '
           .volumes = {"db-data": {name: "system_db-data"}}
           | .services.system += {environment: {PGHOST: "db"}, env_file: [{path: "/etc/system/db.env"}],
               depends_on: {db: {condition: "service_healthy", required: true}}}
           | .services.db = {restart: "unless-stopped", command: null, entrypoint: null, networks: {default: null},
-              image: "postgres:17-alpine@sha256:\($digest)", env_file: [{path: "/etc/system/db.env"}],
+              image: $db_image, env_file: [{path: "/etc/system/db.env"}],
               volumes: [{type: "volume", source: "db-data", target: "/var/lib/postgresql/data", volume: {}}],
-              healthcheck: {test: ["CMD-SHELL", "pg_isready -h 127.0.0.1"], interval: "5s"}}'; else cat; fi \
+              healthcheck: {test: ["CMD", "pg_isready", "--host=127.0.0.1", "--username=postgres"], interval: "5s"}}'; else cat; fi \
       | jq "$(cat "$T/compose-edit" 2>/dev/null || echo .)" ;;
   compose*' build') [[ -f "$T/bad-build" ]] && exit 1
     # Права файлов переходят в образ, процесс там не root: запоминаем то, что он не прочтёт.
@@ -251,6 +254,21 @@ forbid 'db: другой образ' '.services.db.image |= sub("postgres"; "evi
 forbid 'db: другая версия' '.services.db.image |= sub("17"; "18")'
 forbid 'db: версия 170' '.services.db.image |= sub("17-alpine"; "170")'
 forbid 'db: нет образа' 'del(.services.db.image)'
+forbid 'db: другой digest с той же меткой' '.services.db.image = "postgres:17-alpine@sha256:" + ("0" * 64)'
+forbid 'db: нужный digest с другим именем образа' '.services.db.image |= sub("^[^@]+"; "evil.invalid/postgres:17-alpine")'
+forbid 'db: healthcheck через оболочку' '.services.db.healthcheck.test = ["CMD-SHELL", "pg_isready --host=127.0.0.1"]'
+forbid 'db: healthcheck строкой' '.services.db.healthcheck.test = "pg_isready"'
+forbid 'db: healthcheck с sh -c' '.services.db.healthcheck.test = ["CMD", "sh", "-c", "pg_isready"]'
+forbid 'db: healthcheck другой командой' '.services.db.healthcheck.test = ["CMD", "psql", "--host=127.0.0.1"]'
+forbid 'db: healthcheck по чужому пути' '.services.db.healthcheck.test[1] = "/var/lib/postgresql/data/pg_isready"'
+forbid 'db: healthcheck с хвостом' '.services.db.healthcheck.test += ["; id"]'
+forbid 'db: healthcheck на чужой адрес' '.services.db.healthcheck.test += ["--host=evil.invalid"]'
+forbid 'db: healthcheck с --dbname' '.services.db.healthcheck.test += ["--dbname=host=evil.invalid"]'
+forbid 'db: healthcheck NONE' '.services.db.healthcheck.test = ["NONE"]'
+forbid 'db: healthcheck пустой' '.services.db.healthcheck.test = []'
+forbid 'db: healthcheck без test' '.services.db.healthcheck = {disable: true}'
+forbid 'db: healthcheck не объект' '.services.db.healthcheck = null'
+forbid 'db: healthcheck с незнакомым ключом' '.services.db.healthcheck.x = 1'
 forbid 'db: нет тома' 'del(.services.db.volumes)'
 forbid 'db: путь хоста' '.services.db.volumes = [{type: "bind", source: "/", target: "/var/lib/postgresql/data", bind: {}}]'
 forbid 'db: путь хоста вторым томом' '.services.db.volumes += [{type: "bind", source: "/", target: "/host", bind: {}}]'
@@ -273,6 +291,13 @@ done
 rm -f "$T/root/failed"; echo '{' > "$T/compose-edit"; : > "$T/docker.log"
 run; check 'compose не читается: отказ' 1 "$A"; rm "$T/compose-edit"
 rm -f "$T/root/failed"; run; check 'исправленный compose проходит' 0 "$B"
+
+permit() { # permit <название> <фильтр jq>: версия с базой проходит
+  with_db; printf '%s' "$2" > "$T/compose-edit"; run; check "compose: $1" 0 "$B"
+}
+permit 'db без healthcheck' 'del(.services.db.healthcheck)'
+permit 'db: healthcheck из одного pg_isready' '.services.db.healthcheck = {test: ["CMD", "pg_isready"]}'
+permit 'db: healthcheck со всеми разрешёнными ключами' '.services.db.healthcheck = {test: ["CMD", "pg_isready", "--quiet", "--host=127.0.0.1", "--username=postgres"], interval: "5s", timeout: "3s", retries: 5, start_period: "10s", start_interval: "1s"}'
 
 reset_env
 answer 200 "$A"; run
