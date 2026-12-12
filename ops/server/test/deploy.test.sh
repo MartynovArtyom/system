@@ -6,7 +6,7 @@ set -Eeuo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
-export T
+export T REAL_GIT="$(command -v git)"
 
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 git init --quiet --initial-branch=main "$T/src"
@@ -25,7 +25,7 @@ cat > "$T/bin/curl" <<'EOF'
 url="${!#}"; out=''
 while (( $# )); do [[ "$1" == --output ]] && out="$2"; shift; done
 case "$url" in
-  https://watcher.invalid/approved)
+  https://watcher.invalid/approved) touch "$T/watcher-asked"
     [[ -f "$T/net-down" ]] && exit 6
     cat "$T/body" > "$out"; cat "$T/code" ;;
   http://127.0.0.1:3001/*) [[ -f "$T/bad-candidate" ]] && exit 22
@@ -66,15 +66,25 @@ case "$*" in
   run*) cat > "$T/candidate-env"; last="${!#}"; echo "${last#system:}" > "$T/candidate" ;;
 esac
 EOF
+# git настоящий; ответ ls-remote можно подменить файлом $T/ls-remote или ошибкой $T/ls-remote-fails.
+cat > "$T/bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == ls-remote ]]; then
+  echo "$*" >> "$T/ls-remote.log"
+  [[ -f "$T/ls-remote-fails" ]] && exit 128
+  [[ -f "$T/ls-remote" ]] && { cat "$T/ls-remote"; exit 0; }
+fi
+exec "$REAL_GIT" "$@"
+EOF
 printf '#!/bin/sh\n' > "$T/bin/sleep"
 chmod +x "$T/bin/"*
 export PATH="$T/bin:$PATH" SYSTEM_ROOT="$T/root" REPO_URL="$T/src" APPROVED_URL=https://watcher.invalid/approved
 
 pass=0
 fail() { echo "НЕ ПРОШЛО: $1"; cat "$T/out"; exit 1; }
-reset_env() { rm -rf "$T/root" "$T"/bad-* "$T/compose-edit" "$T/net-down" "$T/db-versions" "$T/not-ready" "$T/site" "$T/candidate"; mkdir -p "$T/root"; : > "$T/docker.log"; }
+reset_env() { rm -rf "$T/root" "$T"/bad-* "$T/compose-edit" "$T/net-down" "$T/db-versions" "$T/not-ready" "$T/watcher-asked" "$T"/ls-remote* "$T/site" "$T/candidate"; mkdir -p "$T/root"; : > "$T/docker.log"; }
 answer() { printf '%s' "$1" > "$T/code"; printf "$2" > "$T/body"; }
-run() { local rc=0; bash "$here/deploy.sh" > "$T/out" 2>&1 || rc=$?; echo "$rc" > "$T/rc"; }
+run() { local rc=0; env "$@" bash "$here/deploy.sh" > "$T/out" 2>&1 || rc=$?; echo "$rc" > "$T/rc"; } # run [настройки env]
 current() { [[ -L "$T/root/current" ]] && basename "$(readlink "$T/root/current")" || echo none; }
 check() { # check <название> <код выхода> <текущая версия>
   [[ "$(cat "$T/rc")" == "$2" ]] || fail "$1: код $(cat "$T/rc"), ждали $2"
@@ -253,5 +263,56 @@ grep -E '^run ' "$T/docker.log" | grep -Eq -- '--volume|-v |--mount|--network|db
 [[ ! -s "$T/candidate-env" ]] || fail 'боковой запуск получил лишние переменные'
 grep -Eq '^run .*127\.0\.0\.1:3001:3000' "$T/docker.log" || fail 'боковой запуск слушает не только 127.0.0.1'
 pass=$((pass + 1)); echo 'ok: боковой запуск без томов и токена, только 127.0.0.1'
+
+# --- DEPLOY_SOURCE ---
+run_main() { run -u APPROVED_URL DEPLOY_SOURCE=main; }
+no_watcher() { [[ ! -e "$T/watcher-asked" ]] || fail "$1: сервер обратился к сторожу"; }
+
+reset_env; answer 200 "$A"
+run DEPLOY_SOURCE=watcher; check 'watcher: версия от сторожа, а не верх main' 0 "$A"
+[[ -e "$T/watcher-asked" && ! -e "$T/ls-remote.log" ]] || fail 'watcher: источник не сторож'
+run -u APPROVED_URL; check 'по умолчанию watcher: без адреса сторожа отказ' 1 "$A"
+grep -q 'APPROVED_URL не задан' "$T/out" || fail 'не та ошибка без APPROVED_URL'
+
+reset_env; answer 200 "$A"
+run_main; check 'main: разворачивается верх main, APPROVED_URL не нужен' 0 "$C"
+run DEPLOY_SOURCE=main; check 'main: адрес сторожа задан, но не используется' 0 "$C"; no_watcher 'main'
+: > "$T/docker.log"; run_main; check 'main: та же версия, ничего не делается' 0 "$C"; untouched 'main: та же версия'
+
+D="$(commit d)" # новый верх main: при любом негодном ответе сервер остаётся на C
+junk() { # junk <название> <ответ ls-remote> [код]
+  : > "$T/docker.log"; printf "$2" > "$T/ls-remote"; run_main; check "main: $1" "${3:-1}" "$C"
+  untouched "main: $1"; no_watcher "main: $1"; rm "$T/ls-remote"
+}
+junk 'пустой ответ' ''
+junk 'мусор вместо хеша' 'not a hash\trefs/heads/main\n'
+junk 'хеш без имени ветки' "$D\n"
+junk 'короткий хеш' "${D:0:7}\trefs/heads/main\n"
+junk 'заглавные буквы' "${D^^}\trefs/heads/main\n"
+junk 'хеш длиннее 40' "${D}a\trefs/heads/main\n"
+junk 'два хеша' "$D\trefs/heads/main\n$C\trefs/heads/main\n"
+junk 'два хеша, второй от похожей ветки' "$D\trefs/heads/main\n$SIDE\trefs/heads/x/refs/heads/main\n"
+junk 'хеш другой ветки' "$D\trefs/heads/side\n"
+junk 'строка перед хешем' "warning\n$D\trefs/heads/main\n"
+junk 'хеша нет в main' "$SIDE\trefs/heads/main\n"
+junk 'назад по истории не идём' "$A\trefs/heads/main\n" 0
+touch "$T/ls-remote-fails"; : > "$T/docker.log"; run_main; check 'main: git ls-remote не удался' 1 "$C"; untouched 'ls-remote не удался'; rm "$T/ls-remote-fails"
+
+for bad in '' Main MAIN 'main ' 'watcher main' none; do
+  : > "$T/docker.log"; rm -f "$T/ls-remote.log"; run DEPLOY_SOURCE="$bad"; check "DEPLOY_SOURCE='$bad': отказ" 1 "$C"
+  grep -q 'не годится, можно watcher или main' "$T/out" || fail "DEPLOY_SOURCE='$bad': непонятная ошибка"
+  untouched "DEPLOY_SOURCE='$bad'"; no_watcher "DEPLOY_SOURCE='$bad'"
+  [[ ! -e "$T/ls-remote.log" ]] || fail "DEPLOY_SOURCE='$bad': обращение к GitHub"
+done
+
+# Проверки выкатки в режиме main те же.
+touch "$T/bad-candidate"; run_main; check 'main: боковая проверка не прошла, старая версия остаётся' 1 "$C"; rm "$T/bad-candidate"
+echo "$D" > "$T/bad-site"; run_main; check 'main: сбой после переключения, откат' 1 "$C"; rm "$T/bad-site"
+[[ "$(cat "$T/site")" == "$C" ]] || fail 'main: после отката сайт не на старой версии'
+rm -f "$T/root/failed"; echo '.services.system.privileged = true' > "$T/compose-edit"; : > "$T/docker.log"
+run_main; check 'main: запрещённый compose, отказ' 1 "$C"; rm "$T/compose-edit"
+grep -q 'compose: запрещено' "$T/out" || fail 'main: отказ не от проверки compose'
+grep -Eq ' build$| up |^run ' "$T/docker.log" && fail 'main: сборка или запуск после отказа'
+run_main; check 'main: новый верх main разворачивается' 0 "$D"; no_watcher 'main: новый верх'
 
 echo "Прошло: $pass"
