@@ -1,0 +1,12 @@
+# Запуск одной командой: SYSTEM_VERSION=$(git rev-parse HEAD) docker compose up --build
+# Без SYSTEM_VERSION compose не запустится: версия — полный хеш правки.
+services:
+  system:
+    build:
+      context: .
+      args:
+        SYSTEM_VERSION: ${SYSTEM_VERSION:?задайте SYSTEM_VERSION полным хешем правки (git rev-parse HEAD)}
+    image: system:${SYSTEM_VERSION:?задайте SYSTEM_VERSION полным хешем правки (git rev-parse HEAD)}
+    ports:
+      - "127.0.0.1:3000:3000"
+    restart: unless-stopped
