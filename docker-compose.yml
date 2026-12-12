@@ -1,0 +1,11 @@
+# Запуск одной командой: SYSTEM_VERSION=$(git rev-parse HEAD) docker compose up --build
+services:
+  system:
+    build:
+      context: .
+      args:
+        SYSTEM_VERSION: ${SYSTEM_VERSION:-unknown}
+    image: system:${SYSTEM_VERSION:-unknown}
+    ports:
+      - "127.0.0.1:3000:3000"
+    restart: unless-stopped
