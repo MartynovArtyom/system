@@ -8,7 +8,7 @@ import type { Role, WhoAmI } from './auth.js';
 export const STUB_COOKIE = 'system-stub-user';
 const STUB_VALUE = /^(master|employee)(?::([A-Za-z0-9_-]{1,64}))?$/;
 
-export const stubWhoAmI: WhoAmI = (req: IncomingMessage) => {
+export const stubWhoAmI: WhoAmI = async (req: IncomingMessage) => {
   const m = /(?:^|;\s*)system-stub-user=([^;]*)/.exec(req.headers.cookie ?? '');
   if (!m) return { id: 'master', role: 'master' };
   const v = STUB_VALUE.exec(m[1] ?? '');

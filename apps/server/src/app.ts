@@ -106,7 +106,7 @@ async function handleApi(
   store: TileStore,
 ): Promise<void> {
   const head = method === 'HEAD';
-  const user = whoAmI(req);
+  const user = await whoAmI(req);
   if (!user) {
     sendJson(res, 401, { error: 'not-signed-in' }, head);
     return;
