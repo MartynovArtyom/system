@@ -7,19 +7,24 @@
 //   node scripts/stage-map.mjs --write            пересобрать поля tests и cards из tests/acceptance
 //                                                 и tests/expected-fail.json (этапы и check не трогает)
 //
-// Без зависимостей. Тесты находятся по заголовкам test('…') в tests/acceptance/**/*.spec.ts;
-// строка ТЗ в заголовке — по номеру вида Т01.18, Н.03, РЗ.04.
+// Без зависимостей. Тесты находятся по заголовкам test('…'), а также test.only/skip/fail/fixme/slow('…')
+// в tests/acceptance/**/*.spec.ts; строка ТЗ в заголовке — по номеру вида Т01.18, Н.03, РЗ.04.
+// Ограничение: заголовки test.describe('…') к названию теста не приклеиваются (сейчас describe не используется);
+// пометка «ждём падения» вида «describe › тест» сопоставляется по концу названия.
+// Модульные тесты: node --test "scripts/*.test.mjs" (pnpm test:scripts).
 
 import { readFileSync, readdirSync, writeFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const MAP_FILE = join(ROOT, 'docs', 'stage-map.json');
-const TESTS_DIR = join(ROOT, 'tests', 'acceptance');
-const EXPECTED_FAIL_FILE = join(ROOT, 'tests', 'expected-fail.json');
+const DEFAULT_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const paths = (root) => ({
+  map: join(root, 'docs', 'stage-map.json'),
+  tests: join(root, 'tests', 'acceptance'),
+  expectedFail: join(root, 'tests', 'expected-fail.json'),
+});
 const ROW_ID = /(?:Т\d{2}\.\d{2}|Н\.\d{2}|РЗ\.\d{2})/g;
-const TEST_TITLE = /\btest\(\s*(['"`])((?:\\.|(?!\1).)+)\1/g;
+const TEST_TITLE = /\btest(?:\.(?:only|skip|fail|fixme|slow))?\(\s*(['"`])((?:\\.|(?!\1|\\).)+)\1/g;
 
 function specFiles(dir) {
   const out = [];
@@ -32,21 +37,21 @@ function specFiles(dir) {
 }
 
 /** Все приёмочные тесты: { file, title, rows[] }. */
-function discoverTests() {
+export function discoverTests(root = DEFAULT_ROOT) {
   const tests = [];
-  for (const file of specFiles(TESTS_DIR)) {
+  for (const file of specFiles(paths(root).tests)) {
     const text = readFileSync(file, 'utf8');
     for (const m of text.matchAll(TEST_TITLE)) {
       const title = m[2];
-      tests.push({ file: relative(ROOT, file).split('\\').join('/'), title, rows: [...new Set(title.match(ROW_ID) ?? [])] });
+      tests.push({ file: relative(root, file).split('\\').join('/'), title, rows: [...new Set(title.match(ROW_ID) ?? [])] });
     }
   }
   return tests;
 }
 
 /** Пометки «ждём падения»: Map<заголовок теста, карточка>. */
-function expectedFail() {
-  const data = JSON.parse(readFileSync(EXPECTED_FAIL_FILE, 'utf8'));
+function expectedFail(root) {
+  const data = JSON.parse(readFileSync(paths(root).expectedFail, 'utf8'));
   const byTitle = new Map();
   for (const [card, titles] of Object.entries(data)) for (const t of titles) byTitle.set(t, card);
   return byTitle;
@@ -69,18 +74,20 @@ function derived(tests, marks, map) {
   return out;
 }
 
-function main(argv) {
+/** Запуск с аргументами командной строки; возвращает код выхода. */
+export function main(argv, root = DEFAULT_ROOT, log = console.log, err = console.error) {
+  const MAP_FILE = paths(root).map;
   const write = argv.includes('--write');
   const check = argv.includes('--check');
   const si = argv.indexOf('--stage');
   const stage = si >= 0 ? Number(argv[si + 1]) : null;
   if (!write && !check) {
-    console.error('нужен --check или --write');
+    err('нужен --check или --write');
     return 2;
   }
   const map = JSON.parse(readFileSync(MAP_FILE, 'utf8'));
-  const tests = discoverTests();
-  const marks = expectedFail();
+  const tests = discoverTests(root);
+  const marks = expectedFail(root);
   const d = derived(tests, marks, map);
 
   if (write) {
@@ -89,7 +96,7 @@ function main(argv) {
       row.cards = d[id]?.cards ?? [];
     }
     writeFileSync(MAP_FILE, JSON.stringify(map, null, 2) + '\n');
-    console.log(`записано: ${Object.keys(map.rows).length} строк`);
+    log(`записано: ${Object.keys(map.rows).length} строк`);
     return 0;
   }
 
@@ -116,21 +123,21 @@ function main(argv) {
 
   if (stage !== null) {
     const rows = ids.filter((id) => map.rows[id].stage === stage);
-    console.log(`этап ${stage}: строк ${rows.length}`);
+    log(`этап ${stage}: строк ${rows.length}`);
     for (const id of rows) {
       const r = map.rows[id];
       const how = r.tests.length ? `тестов: ${r.tests.length}` : r.check ? `запись: ${r.check}` : null;
       if (!how) errors.push(`${id} (этап ${stage}): нет ни теста, ни записи проверки`);
-      console.log(`  ${id}  ${how ?? '—'}`);
+      log(`  ${id}  ${how ?? '—'}`);
     }
     const left = [...marks].filter(([, card]) => card.split('.')[0] === String(stage));
     for (const [title, card] of left) errors.push(`осталась пометка «ждём падения» карточки ${card}: ${title}`);
-    if (!left.length) console.log(`  пометок «ждём падения» карточек ${stage}.x нет`);
+    if (!left.length) log(`  пометок «ждём падения» карточек ${stage}.x нет`);
   }
 
-  for (const w of warnings) console.log(`внимание: ${w}`);
-  for (const e of errors) console.error(`ошибка: ${e}`);
-  console.log(errors.length ? `НЕ СХОДИТСЯ: ${errors.length}` : 'сходится');
+  for (const w of warnings) log(`внимание: ${w}`);
+  for (const e of errors) err(`ошибка: ${e}`);
+  log(errors.length ? `НЕ СХОДИТСЯ: ${errors.length}` : 'сходится');
   return errors.length ? 1 : 0;
 }
 

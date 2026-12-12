@@ -14,7 +14,8 @@
     "test": "vitest run",
     "test:acceptance": "playwright test",
     "check:licenses": "node scripts/check-licenses.mjs",
-    "check:stage-map": "node scripts/stage-map.mjs --check"
+    "check:stage-map": "node scripts/stage-map.mjs --check",
+    "test:scripts": "node --test \"scripts/*.test.mjs\""
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
