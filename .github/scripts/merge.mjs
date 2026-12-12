@@ -6,7 +6,7 @@
 //    файлы или зону безопасности — ещё security-review и independent-review (см. rules.mjs).
 // Код PR здесь не запускается и не скачивается: только API.
 import { appendFileSync } from 'node:fs';
-import { apiFromEnv, collectAndClassify, commentOnce, readEvent, requiredChecksState } from './github.mjs';
+import { apiFromEnv, baseChanges, collectAndClassify, commentOnce, readEvent, requiredChecksState } from './github.mjs';
 
 const POLL_SECONDS = Number(process.env.ROBOT_POLL_SECONDS ?? 30);
 const WAIT_MINUTES = Number(process.env.ROBOT_WAIT_MINUTES ?? 40);
@@ -100,6 +100,11 @@ export async function runMerge(api, event, opts = {}) {
     );
   }
 
+  const changed = await baseChanges(api, number);
+  if (changed.length > 0) {
+    return refuse('base-changed', 'У PR менялась база: нельзя доказать, что проверки шли на файлах робота из main. Откройте новый PR сразу в main.', changed);
+  }
+
   const twins = await twinPrs(api, pr);
   if (twins.length > 0) {
     return refuse('twin', 'Есть другой PR с той же веткой или той же головой (с той же головой — в любом состоянии, с той же веткой — открытый): проверки нельзя однозначно отнести к этому PR.', twins);
@@ -127,6 +132,10 @@ export async function runMerge(api, event, opts = {}) {
   if (last.state !== 'success') return refuse('checks', 'Не все обязательные проверки зелёные.', last.lines);
 
   summary(`Все проверки зелёные:\n${last.lines.map((l) => `- ${l}`).join('\n')}`);
+  const changedLate = await baseChanges(api, number);
+  if (changedLate.length > 0) {
+    return refuse('base-changed', 'Пока шли проверки, у PR меняли базу.', changedLate);
+  }
   const twinsLate = await twinPrs(api, pr);
   if (twinsLate.length > 0) {
     return refuse('twin', 'Пока шли проверки, появился другой PR с той же веткой или той же головой (с той же головой — в любом состоянии, с той же веткой — открытый).', twinsLate);

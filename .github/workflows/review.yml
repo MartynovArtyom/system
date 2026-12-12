@@ -4,7 +4,7 @@
 # Вердикт = итог job с постоянным именем: review, security-review, independent-review (успех = «принято»).
 # Имя запуска «review PR #<номер> @ <голова>» — итог запуска для merge.yml и сторожа (виден через API).
 name: review
-run-name: review PR #${{ github.event.pull_request.number }} @ ${{ github.event.pull_request.head.sha }}
+run-name: 'review PR #${{ github.event.pull_request.number }} @ ${{ github.event.pull_request.head.sha }}'
 
 on:
   pull_request_target:

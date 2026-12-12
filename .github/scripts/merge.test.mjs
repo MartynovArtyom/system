@@ -10,7 +10,7 @@ const HEAD = 'a'.repeat(40);
 const MAIN = 'b'.repeat(40);
 const raw = (p) => readFileSync(new URL(p, import.meta.url), 'utf8');
 
-function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', behind = 0, baseLater = null, twins = [], closed = [], ciJob = 'success', reviewJobs = { review: 'success' }, expected = null } = {}) {
+function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', behind = 0, baseLater = null, twins = [], closed = [], events = [], ciJob = 'success', reviewJobs = { review: 'success' }, expected = null } = {}) {
   const calls = [];
   const contents = {
     [`.github/robot-protected.json@${MAIN}`]: raw('../robot-protected.json'),
@@ -31,6 +31,8 @@ function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', 
     if (method === 'GET' && path.startsWith(`/commits/${HEAD}/pulls`)) return path.includes('page=1') ? [pr, ...twins, ...closed].filter((p) => p.head.sha === HEAD) : [];
     if (method === 'GET' && path.startsWith('/pulls?state=all&head=o%3Ab'))
       return path.includes('page=1') ? [pr, ...twins, ...closed].filter((p) => p.head.ref === 'b') : [];
+    if (method === 'GET' && path === `/commits/${MAIN}`) return { sha: MAIN, commit: { committer: { date: '2026-12-12T10:00:00Z' } } };
+    if (method === 'GET' && path.startsWith('/issues/7/events')) return path.includes('page=1') ? events : [];
     if (method === 'GET' && path.startsWith('/compare/')) return { behind_by: behind, base_commit: { sha: MAIN } };
     if (method === 'GET' && path.startsWith('/pulls/7/files')) return path.includes('page=1') ? files.map((filename) => ({ filename })) : [];
     if (method === 'GET' && path.startsWith('/issues/7/comments')) return [];
@@ -50,7 +52,8 @@ function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', 
             id: 20,
             path: '.github/workflows/review.yml',
             event: 'pull_request_target',
-            head_sha: MAIN,
+            head_sha: HEAD,
+            created_at: '2026-12-12T10:00:05Z',
             display_title: `review PR #7 @ ${HEAD}`,
             pull_requests: [{ number: 7, base: { ref: 'main', sha: MAIN } }],
             status: 'completed',
@@ -174,4 +177,11 @@ test('закрытый двойник с той же головой — не с�
   assert.equal(await runMerge(closedShaMain.api, event, opts), 'refused:twin');
   const closedRefOther = world({ closed: [{ number: 11, ...fakeBase, head: { sha: 'e'.repeat(40), ref: 'b', repo: { full_name: 'o/r' } } }] });
   assert.equal(await runMerge(closedRefOther.api, event, opts), 'merged');
+});
+
+test('у PR менялась база (base_ref_changed в ленте) — не сливается', async () => {
+  const w = world({ events: [{ event: 'labeled' }, { event: 'base_ref_changed', created_at: '2026-12-12T09:15:16Z', actor: { login: 'x' } }] });
+  assert.equal(await runMerge(w.api, event, opts), 'refused:base-changed');
+  const clean = world({ events: [{ event: 'labeled' }] });
+  assert.equal(await runMerge(clean.api, event, opts), 'merged');
 });
