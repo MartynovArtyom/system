@@ -13,6 +13,8 @@ git init --quiet --initial-branch=main "$T/src"
 mkdir -p "$T/src/ops/server" "$T/bin"
 cp "$here/smoke.sh" "$T/src/ops/server/smoke.sh"
 echo 'services: {}' > "$T/src/docker-compose.yml"
+echo 'FROM scratch' > "$T/src/Dockerfile"
+ln -s /etc "$T/src/outside"
 commit() { echo "$1" > "$T/src/n"; git -C "$T/src" add -A; git -C "$T/src" commit --quiet -m "$1"; git -C "$T/src" rev-parse HEAD; }
 A="$(commit a)"; B="$(commit b)"; C="$(commit c)"
 git -C "$T/src" checkout --quiet -b side; SIDE="$(commit side)"; git -C "$T/src" checkout --quiet main
@@ -37,6 +39,15 @@ cat > "$T/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$T/docker.log"
 case "$*" in
+  compose*' config '*) # вид вывода снят с Docker Compose 5.8.1; правка $T/compose-edit — фильтр jq
+    dir="$(sed -E 's/.*--project-directory ([^ ]+).*/\1/' <<<"$*")"
+    jq -n --arg dir "$dir" --arg v "$SYSTEM_VERSION" '{name: "system",
+      networks: {default: {name: "system_default", ipam: {}}},
+      services: {system: {restart: "unless-stopped", command: null, entrypoint: null, image: "system:\($v)",
+        networks: {default: null},
+        build: {context: $dir, dockerfile: "Dockerfile", args: {SYSTEM_VERSION: $v}},
+        ports: [{mode: "ingress", host_ip: "127.0.0.1", target: 3000, published: "3000", protocol: "tcp"}]}}}' \
+      | jq "$(cat "$T/compose-edit" 2>/dev/null || echo .)" ;;
   compose*' build') [[ ! -f "$T/bad-build" ]] ;;
   compose*' up '*) echo "$SYSTEM_VERSION" > "$T/site" ;;
   'volume ls'*) cat "$T/volumes" 2>/dev/null || true ;;
@@ -49,7 +60,7 @@ export PATH="$T/bin:$PATH" SYSTEM_ROOT="$T/root" REPO_URL="$T/src" APPROVED_URL=
 
 pass=0
 fail() { echo "НЕ ПРОШЛО: $1"; cat "$T/out"; exit 1; }
-reset_env() { rm -rf "$T/root" "$T"/bad-* "$T/net-down" "$T/volumes" "$T/site" "$T/candidate"; mkdir -p "$T/root"; : > "$T/docker.log"; }
+reset_env() { rm -rf "$T/root" "$T"/bad-* "$T/compose-edit""$T/net-down" "$T/volumes" "$T/site" "$T/candidate"; mkdir -p "$T/root"; : > "$T/docker.log"; }
 answer() { printf '%s' "$1" > "$T/code"; printf "$2" > "$T/body"; }
 run() { local rc=0; bash "$here/deploy.sh" > "$T/out" 2>&1 || rc=$?; echo "$rc" > "$T/rc"; }
 current() { [[ -L "$T/root/current" ]] && basename "$(readlink "$T/root/current")" || echo none; }
@@ -99,6 +110,55 @@ run; check 'сбой после переключения: откат' 1 "$A"
 reset_env
 answer 200 "$A"; run; answer 200 "$B"; echo system_data > "$T/volumes"
 run; check 'есть данные, а копии нет: выкатка встаёт' 1 "$A"
+
+# Compose годной версии просит лишнее: отказ до сборки, старая версия остаётся.
+reset_env
+answer 200 "$A"; run; check 'обычный compose проходит' 0 "$A"
+answer 200 "$B"
+forbid() { # forbid <название> <фильтр jq, который портит описание>
+  rm -f "$T/root/failed"; : > "$T/docker.log"; printf '%s' "$2" > "$T/compose-edit"
+  run; check "compose: $1" 1 "$A"
+  grep -q 'compose: запрещено' "$T/out" || fail "$1: отказ не от проверки compose"
+  grep -Eq ' build$| up |^run ' "$T/docker.log" && fail "$1: сборка или запуск после отказа"
+  rm "$T/compose-edit"
+}
+forbid 'privileged' '.services.system.privileged = true'
+forbid 'cap_add' '.services.system.cap_add = ["SYS_ADMIN"]'
+forbid 'devices' '.services.system.devices = [{source: "/dev/vda", target: "/dev/vda", permissions: "rwm"}]'
+forbid 'network_mode: host' '.services.system.network_mode = "host"'
+forbid 'pid: host' '.services.system.pid = "host"'
+forbid 'ipc: host' '.services.system.ipc = "host"'
+forbid 'userns_mode: host' '.services.system.userns_mode = "host"'
+forbid 'security_opt unconfined' '.services.system.security_opt = ["seccomp:unconfined"]'
+forbid 'том с путём хоста' '.services.system.volumes = [{type: "bind", source: "/", target: "/host"}]'
+forbid 'именованный том' '.volumes = {data: {name: "system_data"}}'
+forbid 'env_file' '.services.system.env_file = [{path: "/srv/system/.ssh/id_ed25519"}]'
+forbid 'secrets' '.secrets = {k: {file: "/srv/system/.ssh/id_ed25519"}}'
+forbid 'post_start' '.services.system.post_start = [{command: ["id"], privileged: true}]'
+forbid 'порт без host_ip' 'del(.services.system.ports[0].host_ip)'
+forbid 'порт на 0.0.0.0' '.services.system.ports[0].host_ip = "0.0.0.0"'
+forbid 'внешняя сеть' '.networks.default = {name: "host", external: true}'
+forbid 'вторая сеть' '.networks.other = {name: "other"}'
+forbid 'чужой образ' '.services.system.image = "evil:latest"'
+forbid 'второй сервис без сборки' '.services.two = {image: .services.system.image}'
+forbid 'build.context вне каталога' '.services.system.build.context = "/etc"'
+forbid 'build.context через ..' '.services.system.build.context += "/../.."'
+forbid 'build.context через ссылку' '.services.system.build.context += "/outside"'
+forbid 'build.context из сети' '.services.system.build.context = "https://example.invalid/x.git"'
+forbid 'dockerfile вне каталога' '.services.system.build.dockerfile = "../../../src/Dockerfile"'
+forbid 'build.network' '.services.system.build.network = "host"'
+forbid 'build.additional_contexts' '.services.system.build.additional_contexts = {h: "/"}'
+forbid 'нет сервисов' '.services = {}'
+for bad in empty '., .' '[.]'; do
+  rm -f "$T/root/failed"; : > "$T/docker.log"; printf '%s' "$bad" > "$T/compose-edit"
+  run; check "compose: негодный вывод ($bad)" 1 "$A"
+  grep -q 'описание не разобрано' "$T/out" || fail "$bad: отказ не от проверки compose"
+  grep -Eq ' build$| up |^run ' "$T/docker.log" && fail "$bad: сборка или запуск после отказа"
+  rm "$T/compose-edit"
+done
+rm -f "$T/root/failed"; echo '{' > "$T/compose-edit"; : > "$T/docker.log"
+run; check 'compose не читается: отказ' 1 "$A"; rm "$T/compose-edit"
+rm -f "$T/root/failed"; run; check 'исправленный compose проходит' 0 "$B"
 
 reset_env
 answer 200 "$A"; run
