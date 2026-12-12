@@ -1,12 +1,20 @@
-import type { IncomingMessage, ServerResponse } from 'node:http';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 
-/** Значение версии, когда при сборке не передали SYSTEM_VERSION. */
-export const UNKNOWN_VERSION = 'unknown';
+/** Полный хеш правки git: SHA-1 (40 знаков) или SHA-256 (64 знака), строчные hex. */
+export const FULL_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 
-/** Версия Системы: полный хеш правки, переданный при сборке (Т01.18). */
+/**
+ * Версия Системы: полный хеш правки, переданный при сборке (Т01.18).
+ * Без SYSTEM_VERSION или с неполным хешем сервер не стартует: показать чужую или пустую версию хуже, чем не подняться.
+ */
 export function resolveVersion(env: NodeJS.ProcessEnv = process.env): string {
-  const raw = env['SYSTEM_VERSION']?.trim();
-  return raw !== undefined && raw !== '' ? raw : UNKNOWN_VERSION;
+  const raw = env['SYSTEM_VERSION']?.trim() ?? '';
+  if (!FULL_SHA.test(raw)) {
+    throw new Error(
+      `SYSTEM_VERSION должна быть полным хешем правки (40 или 64 строчных шестнадцатеричных знака), получено: ${JSON.stringify(raw)}`,
+    );
+  }
+  return raw;
 }
 
 function escapeHtml(text: string): string {
@@ -65,4 +73,16 @@ export function createHandler(version: string): Handler {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not Found');
   };
+}
+
+/**
+ * Старт сервера. Сначала проверяется версия: без полного хеша в SYSTEM_VERSION бросает ошибку
+ * и порт не открывает.
+ */
+export function startServer(env: NodeJS.ProcessEnv = process.env): { server: Server; version: string } {
+  const version = resolveVersion(env);
+  const port = Number(env['PORT'] ?? 3000);
+  const server = createServer(createHandler(version));
+  server.listen(port, env['HOST']);
+  return { server, version };
 }

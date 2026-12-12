@@ -1,13 +1,16 @@
-import { createServer } from 'node:http';
-import { createHandler, resolveVersion } from './app.js';
+import { startServer } from './app.js';
 
-const version = resolveVersion();
-const port = Number(process.env['PORT'] ?? 3000);
+let started: ReturnType<typeof startServer>;
+try {
+  started = startServer();
+} catch (err) {
+  console.error(err instanceof Error ? err.message : err);
+  process.exit(1);
+}
 
-const server = createServer(createHandler(version));
-
-server.listen(port, () => {
-  console.log(`Система, версия ${version}: слушаю порт ${port}`);
+const { server, version } = started;
+server.on('listening', () => {
+  console.log(`Система, версия ${version}: слушаю ${JSON.stringify(server.address())}`);
 });
 
 function shutdown(signal: string): void {

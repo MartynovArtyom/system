@@ -11,7 +11,8 @@ RUN pnpm --filter @system/server build
 
 # Запуск: только скомпилированный код, без зависимостей сборки.
 FROM node:26-alpine AS runtime
-ARG SYSTEM_VERSION=unknown
+# Полный хеш правки, без значения по умолчанию: без него сервер не стартует.
+ARG SYSTEM_VERSION
 ENV NODE_ENV=production \
     PORT=3000 \
     SYSTEM_VERSION=${SYSTEM_VERSION}
