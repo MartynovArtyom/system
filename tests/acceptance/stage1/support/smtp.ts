@@ -1,20 +1,33 @@
 // Тестовый SMTP-приёмник внутри прогона (карточка 1.0, пункт 3, карточка 1.4).
 // Решение тимлида: письмо ловится приёмником в самом тесте, без внешних сервисов и без новых зависимостей,
-// поэтому здесь небольшой SMTP-сервер на node:net: EHLO/HELO, AUTH PLAIN и LOGIN, MAIL, RCPT, DATA, RSET, NOOP, QUIT.
-// STARTTLS не объявляется: Система должна отправлять и на сервер без шифрования, если он его не предлагает
-// (обычный SMTP, карточка 1.4). Приёмник запоминает, с каким именем и ключом Система вошла, — по нему
-// тест строки Т01.14 видит, что после замены ключа письмо ушло с новым.
+// поэтому здесь небольшой SMTP-сервер на node:net и node:tls: EHLO/HELO, STARTTLS, AUTH PLAIN и LOGIN,
+// MAIL, RCPT, DATA, RSET, NOOP, QUIT.
+//
+// Правило Системы (решение тимлида в #39): имя и ключ почты уходят только по шифрованному соединению,
+// проверка сертификата сервера всегда включена. Поэтому приёмник по умолчанию объявляет STARTTLS
+// с самоподписанным сертификатом, который создаётся при запуске (openssl на машине тестов, без зависимостей);
+// Мастер вводит этот сертификат в поле настроек почты «сертификат сервера (PEM)». AUTH объявляется только
+// после STARTTLS. Приёмник с { tls: 'none' } шифрования не предлагает и объявляет AUTH сразу: по нему
+// тест видит, что Система туда имя и ключ не отправляет. Приёмник запоминает, с каким именем и ключом
+// Система вошла и было ли соединение шифрованным, — по нему тест строки Т01.14 видит, что после замены
+// ключа письмо ушло с новым.
 //
 // Адрес, который тест вписывает в настройки почты Системы: TEST_SMTP_HOST, иначе адрес моста docker
 // на этой машине (Система в CI идёт в контейнере docker compose и видит машину по нему), иначе первый
-// внешний IPv4, иначе 127.0.0.1. Приёмник слушает все адреса.
+// внешний IPv4, иначе 127.0.0.1. Приёмник слушает все адреса. Этот адрес вписан в сертификат (SAN).
 
-import { createServer, type Server, type Socket } from 'node:net';
-import { networkInterfaces } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, isIP, type Server, type Socket } from 'node:net';
+import { networkInterfaces, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { TLSSocket } from 'node:tls';
 
 export type Mail = {
   authUser: string | undefined;
   authPass: string | undefined;
+  /** Письмо пришло по соединению после STARTTLS. */
+  secure: boolean;
   from: string;
   to: string[];
   /** Письмо целиком, как пришло после DATA. */
@@ -23,10 +36,18 @@ export type Mail = {
   text: string;
 };
 
+/** Попытка входа на приёмник: что Система прислала в AUTH и было ли соединение шифрованным. */
+export type AuthAttempt = { user: string | undefined; pass: string | undefined; secure: boolean };
+
 export type Receiver = {
   host: string;
   port: number;
+  /** Сертификат приёмника (PEM) для поля «сертификат сервера»; пустая строка у приёмника без шифрования. */
+  certPem: string;
   mails: Mail[];
+  auths: AuthAttempt[];
+  /** Сколько раз к приёмнику подключались. */
+  connections: number;
   /** Ждёт письмо на адрес to, пришедшее после индекса since. */
   waitFor(to: string, since?: number, timeoutMs?: number): Promise<Mail>;
   close(): Promise<void>;
@@ -79,12 +100,62 @@ export function linkFrom(mail: Mail, base: string): string {
   return new URL(u.pathname + u.search + u.hash, base).toString();
 }
 
-export async function startReceiver(): Promise<Receiver> {
+type Cert = { cert: string; key: string };
+const certs = new Map<string, Cert>();
+
+/** Самоподписанный сертификат на адрес host (и 127.0.0.1, localhost), один на процесс и адрес. */
+function selfSignedCert(host: string): Cert {
+  const cached = certs.get(host);
+  if (cached) return cached;
+  const dir = mkdtempSync(join(tmpdir(), 'test-smtp-cert-'));
+  try {
+    const san = [...new Set([host, '127.0.0.1', 'localhost'])].map((h) => (isIP(h) ? `IP:${h}` : `DNS:${h}`)).join(',');
+    writeFileSync(
+      join(dir, 'openssl.cnf'),
+      [
+        '[req]',
+        'distinguished_name = dn',
+        'x509_extensions = ext',
+        'prompt = no',
+        '[dn]',
+        'CN = test-smtp',
+        '[ext]',
+        `subjectAltName = ${san}`,
+        'basicConstraints = critical, CA:TRUE',
+        'keyUsage = critical, digitalSignature, keyCertSign',
+        'extendedKeyUsage = serverAuth',
+        '',
+      ].join('\n'),
+    );
+    execFileSync(
+      'openssl',
+      ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '2',
+        '-config', join(dir, 'openssl.cnf'), '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem')],
+      { stdio: ['ignore', 'ignore', 'pipe'] },
+    );
+    const made = { cert: readFileSync(join(dir, 'cert.pem'), 'utf8'), key: readFileSync(join(dir, 'key.pem'), 'utf8') };
+    certs.set(host, made);
+    return made;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+export type ReceiverOptions = { tls?: 'starttls' | 'none' };
+
+export async function startReceiver(options: ReceiverOptions = {}): Promise<Receiver> {
+  const useTls = (options.tls ?? 'starttls') === 'starttls';
+  const host = hostForSystem();
+  const cert = useTls ? selfSignedCert(host) : undefined;
+  const auths: AuthAttempt[] = [];
+  let connections = 0;
   const mails: Mail[] = [];
   const waiters = new Set<() => void>();
 
   const server: Server = createServer((socket: Socket) => {
-    socket.setEncoding('utf8');
+    connections += 1;
+    let stream: Socket | TLSSocket = socket;
+    let secure = false;
     let buffer = '';
     let inData = false;
     let data = '';
@@ -93,7 +164,13 @@ export async function startReceiver(): Promise<Receiver> {
     let authStep: 'none' | 'login-user' | 'login-pass' | 'plain' = 'none';
     let from = '';
     let to: string[] = [];
-    const reply = (line: string) => socket.write(`${line}\r\n`);
+    const reply = (line: string) => stream.write(`${line}\r\n`);
+    const authed = (user: string | undefined, pass: string | undefined) => {
+      authUser = user;
+      authPass = pass;
+      auths.push({ user, pass, secure });
+      reply('235 Authentication successful');
+    };
     reply('220 test-smtp ready');
 
     const handle = (line: string) => {
@@ -101,7 +178,7 @@ export async function startReceiver(): Promise<Receiver> {
         if (line === '.') {
           inData = false;
           const raw = data.replace(/^\.\./gm, '.');
-          mails.push({ authUser, authPass, from, to, raw, text: decodeMail(raw) });
+          mails.push({ authUser, authPass, secure, from, to, raw, text: decodeMail(raw) });
           for (const w of waiters) w();
           from = '';
           to = [];
@@ -119,15 +196,14 @@ export async function startReceiver(): Promise<Receiver> {
         return;
       }
       if (authStep === 'login-pass') {
-        authPass = Buffer.from(line, 'base64').toString('utf8');
         authStep = 'none';
-        reply('235 Authentication successful');
+        authed(authUser, Buffer.from(line, 'base64').toString('utf8'));
         return;
       }
       if (authStep === 'plain') {
-        [, authUser, authPass] = Buffer.from(line, 'base64').toString('utf8').split('\0');
         authStep = 'none';
-        reply('235 Authentication successful');
+        const [, user, pass] = Buffer.from(line, 'base64').toString('utf8').split('\0');
+        authed(user, pass);
         return;
       }
       const [verb = '', ...rest] = line.split(' ');
@@ -135,19 +211,49 @@ export async function startReceiver(): Promise<Receiver> {
       switch (verb.toUpperCase()) {
         case 'EHLO':
           reply('250-test-smtp');
-          reply('250-AUTH PLAIN LOGIN');
+          if (useTls && !secure) reply('250-STARTTLS');
+          if (!useTls || secure) reply('250-AUTH PLAIN LOGIN');
           reply('250-8BITMIME');
           reply('250-SMTPUTF8');
           reply('250 SIZE 10485760');
           return;
         case 'HELO':
           return reply('250 test-smtp');
+        case 'STARTTLS': {
+          if (!cert || secure) return reply('502 command not implemented');
+          reply('220 Ready to start TLS');
+          // По RFC 3207 после STARTTLS сеанс начинается заново: всё, что было до шифрования, забывается.
+          socket.removeAllListeners('data');
+          buffer = '';
+          authUser = undefined;
+          authPass = undefined;
+          from = '';
+          to = [];
+          const tlsSocket = new TLSSocket(socket, { isServer: true, cert: cert.cert, key: cert.key });
+          tlsSocket.setEncoding('utf8');
+          tlsSocket.on('secure', () => {
+            secure = true;
+          });
+          tlsSocket.on('data', onData);
+          tlsSocket.on('error', () => undefined);
+          stream = tlsSocket;
+          return;
+        }
         case 'AUTH': {
           const [mech = '', initial] = arg.split(' ');
+          if (useTls && !secure) {
+            // AUTH не объявлен до STARTTLS; если Система всё же прислала имя и ключ открыто — это записывается.
+            if (mech.toUpperCase() === 'PLAIN' && initial) {
+              const [, user, pass] = Buffer.from(initial, 'base64').toString('utf8').split('\0');
+              auths.push({ user, pass, secure: false });
+            }
+            return reply('530 5.7.0 Must issue a STARTTLS command first');
+          }
           if (mech.toUpperCase() === 'PLAIN') {
             if (initial) {
-              [, authUser, authPass] = Buffer.from(initial, 'base64').toString('utf8').split('\0');
-              return reply('235 Authentication successful');
+              const [, user, pass] = Buffer.from(initial, 'base64').toString('utf8').split('\0');
+              authed(user, pass);
+              return;
             }
             authStep = 'plain';
             return reply('334 ');
@@ -180,22 +286,24 @@ export async function startReceiver(): Promise<Receiver> {
           return reply('250 OK');
         case 'QUIT':
           reply('221 Bye');
-          socket.end();
+          stream.end();
           return;
         default:
           return reply('502 command not implemented');
       }
     };
 
-    socket.on('data', (chunk: string) => {
-      buffer += chunk;
+    function onData(chunk: string | Buffer): void {
+      buffer += chunk.toString();
       let i: number;
       while ((i = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, i).replace(/\r$/, '');
         buffer = buffer.slice(i + 1);
         handle(line);
       }
-    });
+    }
+    socket.setEncoding('utf8');
+    socket.on('data', onData);
     socket.on('error', () => undefined);
   });
 
@@ -204,9 +312,14 @@ export async function startReceiver(): Promise<Receiver> {
   const port = typeof address === 'object' && address ? address.port : 0;
 
   return {
-    host: hostForSystem(),
+    host,
     port,
+    certPem: cert?.cert ?? '',
     mails,
+    auths,
+    get connections() {
+      return connections;
+    },
     async waitFor(toAddr: string, since = 0, timeoutMs = 30_000): Promise<Mail> {
       const target = toAddr.toLowerCase();
       const find = () => mails.slice(since).find((m) => m.to.includes(target));
