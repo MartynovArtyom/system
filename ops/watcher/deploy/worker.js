@@ -34,7 +34,7 @@ const RESERVE = 3;
  * Обращения на одну правку в обычном случае: правка, PR, запуски на голове PR, проверки CI, запуски merge.yml,
  * задачи и журнал merge.yml (2), задачи review.yml, дерево .github у источников запусков (до 2).
  */
-export const PER_COMMIT = 11;
+export const PER_COMMIT = 12;
 /** Обращения, оставляемые на просмотр запусков во всех ветках. */
 const SCAN_MIN = 4;
 const WALK_PER_PAGE = 50;
@@ -712,6 +712,12 @@ export async function judge(ctx, item) {
             reasons.push(`между пушем и слиянием был запуск ${f.id} из чужого файла ${f.file}@${f.ref}`);
         }
     }
+    // Двойники (правило merge.mjs): другой PR с той же головой — в любом состоянии и с любой базой. Робот такое
+    // не сливает; запуски на этой голове нельзя однозначно отнести к PR. Открытый двойник по ветке задним числом
+    // не проверить (состояние PR на момент слияния API не хранит) — это остаётся на роботе.
+    const twins = ((await gh.get(`/commits/${pull.head.sha}/pulls?per_page=100`))?.body ?? []).filter((p) => p.number !== pull.number && p.head.sha === pull.head.sha);
+    if (twins.length > 0)
+        reasons.push(`двойник: ${twins.map((p) => `PR #${p.number}`).join(', ')} с той же головой ${short(pull.head.sha)}`);
     reasons.push(...(await ciProblems(ctx, ciChecks, headRuns, pull, parent, mergedAt)));
     // Запуски ревью и слияния (pull_request_target) идут на голове main = родителе правки: один список на оба.
     const parentRuns = (await gh.mustGet(`/actions/runs?head_sha=${parent}&event=pull_request_target&per_page=100`))

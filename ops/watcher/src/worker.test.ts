@@ -293,6 +293,19 @@ describe('правки main', () => {
     expect(body).toContain('вердикт «review» не найден');
   });
 
+  it('двойник: другой PR с той же головой (любое состояние) → не годно, как у merge.mjs', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    const sha = w.merge();
+    const pull = w.pulls.find((p) => p.merge_commit_sha === sha);
+    if (!pull) throw new Error('нет PR');
+    w.pulls.push({ number: 99, merged_at: null, merge_commit_sha: null, head: { ...pull.head }, base: { ref: 'develop' } });
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    expect(w.issues[0]?.body ?? '').toContain('двойник: PR #99');
+  });
+
   it('список защищённых путей в main испорчен → правки не годны (отказ)', async () => {
     const w = new World();
     w.protectedListText = '{oops';
@@ -592,11 +605,11 @@ describe('записанные ответы настоящего GitHub (реп�
     [`/commits/${PR8}`]: read('commit-dbd83b2.json'),
     [`/commits/${PR8}/pulls`]: read('commit-dbd83b2-pulls.json'),
     [`/actions/runs?head_sha=24c8a4d2d63255735dc325b844b78cb5d5170b0d&per_page=100`]: read('runs-head-24c8a4d.json'),
-    [`/commits/24c8a4d2d63255735dc325b844b78cb5d5170b0d/check-runs?filter=latest&per_page=100`]: read('check-runs-24c8a4d.json'),
+    [`/commits/24c8a4d2d63255735dc325b844b78cb5d5170b0d/pulls?per_page=100`]: read('head-24c8a4d-pulls.json'),
     [`/commits/${PR10}`]: read('commit-fffdf96.json'),
     [`/commits/${PR10}/pulls`]: read('commit-fffdf96-pulls.json'),
     [`/actions/runs?head_sha=20c2b7115832d53b3697bac13d930b3fac81ea6c&per_page=100`]: read('runs-head-pr10.json'),
-    [`/commits/20c2b7115832d53b3697bac13d930b3fac81ea6c/check-runs?filter=latest&per_page=100`]: read('check-runs-pr10.json'),
+    [`/commits/20c2b7115832d53b3697bac13d930b3fac81ea6c/pulls?per_page=100`]: read('head-pr10-pulls.json'),
     [`/contents?ref=${START}`]: read('contents-root-dcb8084.json'),
   };
 
