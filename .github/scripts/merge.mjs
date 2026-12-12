@@ -38,7 +38,15 @@ export async function twinPrs(api, pr) {
   // Вторая опора: запуски на этой голове из других веток. Каждая такая ветка — двойник,
   // даже закрытый и даже если /commits/{голова}/pulls его не показал.
   const runs = (await api.get(`/actions/runs?head_sha=${pr.head.sha}&per_page=100`)).workflow_runs ?? [];
-  const branches = [...new Set(runs.filter((r) => r.head_sha === pr.head.sha && r.head_branch && r.head_branch !== pr.head.ref).map((r) => r.head_branch))];
+  const onHead = runs.filter((r) => r.head_sha === pr.head.sha);
+  // Запуск из чужого репозитория (форк) на той же голове — двойник, даже с тем же именем ветки.
+  for (const r of onHead) {
+    const from = r.head_repository?.full_name;
+    if (from && from !== repoFull) twins.push(`запуск ${r.id ?? '?'} на этой голове из другого репозитория ${from} (ветка ${r.head_branch})`);
+  }
+  const branches = [
+    ...new Set(onHead.filter((r) => r.head_branch && r.head_branch !== pr.head.ref && (r.head_repository?.full_name ?? repoFull) === repoFull).map((r) => r.head_branch)),
+  ];
   for (const branch of branches) {
     const prs = (await byHead(branch)).filter((p) => p.number !== pr.number);
     if (prs.length === 0) twins.push(`ветка ${branch}: на этой голове есть запуски, PR не найден`);

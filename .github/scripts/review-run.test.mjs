@@ -4,8 +4,8 @@ import { chmodSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { writePromptFile } from './review-input.mjs';
-import { ARGS, runClaude } from './review-run.mjs';
+import { capCard, writePromptFile } from './review-input.mjs';
+import { ARGS, childEnv, diagnose, runClaude } from './review-run.mjs';
 import { parseVerdict, toolsFromExecution } from './review-verdict.mjs';
 
 // Подставной claude: читает stdin целиком, отвечает init + result в формате stream-json.
@@ -70,3 +70,37 @@ test('нет итогового сообщения — вердикта нет',
   assert.equal(r.code, 1);
   assert.equal(parseVerdict(readFileSync(r.verdictFile, 'utf8')).ok, false);
 });
+
+test('childEnv: только PATH, HOME, ключ и запрет автообновления и необязательного трафика', () => {
+  assert.deepEqual(Object.keys(childEnv('/h', 'k')).sort(), ['CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'CLAUDE_CODE_OAUTH_TOKEN', 'DISABLE_AUTOUPDATER', 'HOME', 'PATH']);
+  assert.equal(childEnv('/h', 'k').DISABLE_AUTOUPDATER, '1');
+  assert.equal(childEnv('/h', undefined).CLAUDE_CODE_OAUTH_TOKEN, '');
+});
+
+test('diagnose: вердикт есть — null; нет итога; признак предела только по 429 и целым словам', () => {
+  assert.equal(diagnose([{ type: 'result', structured_output: { verdict: 'принято' } }]), null);
+  assert.equal(diagnose([{ type: 'system' }]), 'итогового сообщения нет');
+  const limit429 = diagnose([{ type: 'result', subtype: 'error', is_error: true, api_error_status: 429, result: 'x' }]);
+  assert.match(limit429, /предел=похоже/);
+  assert.match(diagnose([{ type: 'result', is_error: true, result: 'Claude AI usage limit reached' }]), /предел=похоже/);
+  assert.match(diagnose([{ type: 'result', is_error: true, result: 'Rate limited, retry later' }]), /предел=похоже/);
+  for (const t of ['accurate generate integrate', 'unlimited', 'separate', 'deprecated usage']) {
+    assert.match(diagnose([{ type: 'result', is_error: true, result: t }]), /предел=нет признаков/, t);
+  }
+});
+
+test('diagnose: текст — только при ошибке, ≤ 200 символов, переводы строк экранированы', () => {
+  const noErr = diagnose([{ type: 'result', subtype: 'success', is_error: false, result: 'ответ модели с diff' }]);
+  assert.ok(!noErr.includes('текст='), noErr);
+  const long = diagnose([{ type: 'result', is_error: true, result: `a\n::stop-commands::x${'б'.repeat(500)}` }]);
+  const shown = JSON.parse(long.slice(long.indexOf('текст=') + 'текст='.length));
+  assert.ok(shown.length <= 200);
+  assert.ok(!long.includes('\n'), 'перевод строки не попадает в журнал как есть');
+});
+
+test('карточка длиннее предела обрезается с пометкой', () => {
+  assert.equal(capCard('коротко', 100), 'коротко');
+  const c = capCard('x'.repeat(150), 100);
+  assert.ok(c.startsWith('x'.repeat(100)) && c.includes('карточка обрезана: 150 символов'));
+});
+
