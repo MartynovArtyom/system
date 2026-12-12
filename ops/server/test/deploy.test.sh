@@ -29,6 +29,7 @@ case "$url" in
     [[ -f "$T/net-down" ]] && exit 6
     cat "$T/body" > "$out"; cat "$T/code" ;;
   http://127.0.0.1:3001/*) [[ -f "$T/bad-candidate" ]] && exit 22
+    if [[ -s "$T/not-ready" ]]; then sed -i 1d "$T/not-ready"; exit 22; fi # столько раз /health ещё не готов
     v="$(cat "$T/candidate")"; echo "{\"status\":\"ok\",\"version\":\"$v\"}" ;;
   http://127.0.0.1:3000/*) v="$(cat "$T/site")"; [[ -f "$T/bad-site" && "$v" == "$(cat "$T/bad-site")" ]] && exit 22
     echo "{\"status\":\"ok\",\"version\":\"$v\"}" ;;
@@ -39,6 +40,7 @@ cat > "$T/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$T/docker.log"
 case "$*" in
+  compose*' config --services') echo system; grep -qsx "$SYSTEM_VERSION" "$T/db-versions" && echo db; exit 0 ;;
   compose*' config '*) # вид вывода снят с Docker Compose 5.8.1; правка $T/compose-edit — фильтр jq
     dir="$(sed -E 's/.*--project-directory ([^ ]+).*/\1/' <<<"$*")"
     jq -n --arg dir "$dir" --arg v "$SYSTEM_VERSION" '{name: "system",
@@ -47,11 +49,21 @@ case "$*" in
         networks: {default: null},
         build: {context: $dir, dockerfile: "Dockerfile", args: {SYSTEM_VERSION: $v}},
         ports: [{mode: "ingress", host_ip: "127.0.0.1", target: 3000, published: "3000", protocol: "tcp"}]}}}' \
+      | if grep -qsx "$SYSTEM_VERSION" "$T/db-versions"; then jq --arg digest "$(printf '0%.0s' {1..64})" '
+          .volumes = {"db-data": {name: "system_db-data"}}
+          | .services.system += {environment: {PGHOST: "db"}, env_file: [{path: "/etc/system/db.env"}],
+              depends_on: {db: {condition: "service_healthy", required: true}}}
+          | .services.db = {restart: "unless-stopped", command: null, entrypoint: null, networks: {default: null},
+              image: "postgres:17-alpine@sha256:\($digest)", env_file: [{path: "/etc/system/db.env"}],
+              volumes: [{type: "volume", source: "db-data", target: "/var/lib/postgresql/data", volume: {}}],
+              healthcheck: {test: ["CMD-SHELL", "pg_isready -h 127.0.0.1"], interval: "5s"}}'; else cat; fi \
       | jq "$(cat "$T/compose-edit" 2>/dev/null || echo .)" ;;
   compose*' build') [[ ! -f "$T/bad-build" ]] ;;
+  compose*' exec -T db pg_isready '*) [[ ! -f "$T/bad-db" ]] ;;
+  compose*' exec -T db pg_dumpall '*) [[ -f "$T/bad-dump" ]] && exit 1; [[ -f "$T/bad-empty-dump" ]] || echo 'CREATE TABLE t();' ;;
+  compose*' up '*' db') ;;
   compose*' up '*) echo "$SYSTEM_VERSION" > "$T/site" ;;
-  'volume ls'*) cat "$T/volumes" 2>/dev/null || true ;;
-  run*) last="${!#}"; echo "${last#system:}" > "$T/candidate" ;;
+  run*) cat > "$T/candidate-env"; last="${!#}"; echo "${last#system:}" > "$T/candidate" ;;
 esac
 EOF
 printf '#!/bin/sh\n' > "$T/bin/sleep"
@@ -60,7 +72,7 @@ export PATH="$T/bin:$PATH" SYSTEM_ROOT="$T/root" REPO_URL="$T/src" APPROVED_URL=
 
 pass=0
 fail() { echo "НЕ ПРОШЛО: $1"; cat "$T/out"; exit 1; }
-reset_env() { rm -rf "$T/root" "$T"/bad-* "$T/compose-edit" "$T/net-down" "$T/volumes" "$T/site" "$T/candidate"; mkdir -p "$T/root"; : > "$T/docker.log"; }
+reset_env() { rm -rf "$T/root" "$T"/bad-* "$T/compose-edit" "$T/net-down" "$T/db-versions" "$T/not-ready" "$T/site" "$T/candidate"; mkdir -p "$T/root"; : > "$T/docker.log"; }
 answer() { printf '%s' "$1" > "$T/code"; printf "$2" > "$T/body"; }
 run() { local rc=0; bash "$here/deploy.sh" > "$T/out" 2>&1 || rc=$?; echo "$rc" > "$T/rc"; }
 current() { [[ -L "$T/root/current" ]] && basename "$(readlink "$T/root/current")" || echo none; }
@@ -107,9 +119,42 @@ answer 200 "$A"; run; answer 200 "$B"; echo "$B" > "$T/bad-site"
 run; check 'сбой после переключения: откат' 1 "$A"
 [[ "$(cat "$T/site")" == "$A" ]] || fail 'после отката сайт не на старой версии'
 
-reset_env
-answer 200 "$A"; run; answer 200 "$B"; echo system_data > "$T/volumes"
-run; check 'есть данные, а копии нет: выкатка встаёт' 1 "$A"
+# --- база: A без базы, B и C с базой ---
+line() { grep -nE -- "$1" "$T/docker.log" | tail -n 1 | cut -d: -f1; }
+dumps() { find "$T/root/backups" -name '*.sql' 2>/dev/null | wc -l; }
+with_db() { reset_env; answer 200 "$A"; run; printf '%s\n' "$B" "$C" > "$T/db-versions"; answer 200 "$B"; : > "$T/docker.log"; }
+
+with_db; printf '1\n2\n3\n' > "$T/not-ready"
+run; check 'первая версия с базой: ждём готовности и переключаемся' 0 "$B"
+grep -qE ' up .*--no-recreate' "$T/docker.log" && fail 'базу, которой никто не пользуется, можно пересоздать'
+[[ "$(line ' up .* db$')" -lt "$(line pg_isready)" && "$(line pg_isready)" -lt "$(line pg_dumpall)" \
+  && "$(line pg_dumpall)" -lt "$(line '^run ')" && "$(line '^run ')" -lt "$(line ' up .*--remove-orphans')" ]] \
+  || fail 'порядок: база, готовность, копия, боковой запуск, переключение'
+grep -E '^run ' "$T/docker.log" | grep -q -- '--network system_default .*--env-file /etc/system/db.env' || fail 'боковой запуск не видит базу'
+[[ "$(cat "$T/candidate-env")" == PGHOST=db ]] || fail 'боковой запуск не получил PGHOST'
+[[ "$(dumps)" == 1 && "$(stat -c %a "$T/root/backups" "$T/root/backups/"*.sql | tr '\n' ' ')" == '700 600 ' ]] || fail 'копия базы или её права'
+pass=$((pass + 1)); echo 'ok: база поднята, копия снята до бокового запуска, права 600'
+
+for i in $(seq 10 21); do echo old > "$T/root/backups/200001${i}T000000Z-old.sql"; done
+: > "$T/docker.log"; answer 200 "$C"; run; check 'следующая версия с базой' 0 "$C"
+grep -qE ' up .*--no-recreate db$' "$T/docker.log" || fail 'база работающей версии пересоздана до проверки новой'
+[[ "$(dumps)" == 10 && ! -e "$T/root/backups/20000112T000000Z-old.sql" && -e "$T/root/backups/20000121T000000Z-old.sql" ]] || fail 'хранятся не 10 последних копий'
+pass=$((pass + 1)); echo 'ok: хранятся 10 последних копий'
+
+for flag in bad-db bad-dump bad-empty-dump; do
+  with_db; touch "$T/$flag"; run; check "$flag: выкатка встаёт, старая версия остаётся" 1 "$A"
+  grep -Eq '^run |--remove-orphans' "$T/docker.log" && fail "$flag: запуск без базы или копии"
+  [[ "$(dumps)" == 0 && -z "$(find "$T/root/backups" -name '*.new' 2>/dev/null)" ]] || fail "$flag: осталась негодная копия"
+done
+
+with_db; echo "$B" > "$T/bad-site"; run; check 'версия с базой упала после переключения: откат' 1 "$A"
+reset_env; echo "$A" > "$T/db-versions"; echo "$A" > "$T/bad-site"; answer 200 "$A"; run; check 'первая версия с базой упала: снимаем контейнеры' 1 none
+grep -q ' down$' "$T/docker.log" || fail 'контейнеры не сняты'
+# Тома не удаляем никогда: ни в журнале подставного docker, ни в самих скриптах (без комментариев).
+grep -Eq 'volume (rm|remove|prune)|system prune|(down|docker rm|compose rm).* (-v|--volumes)' \
+  <<<"$(grep -hv '^ *#' "$here/deploy.sh" "$here/docker-config.sh" "$here/setup.sh" "$here/db-env.sh"; cat "$T/docker.log")" \
+  && fail 'тома удаляются'
+pass=$((pass + 1)); echo 'ok: тома никто не удаляет'
 
 # Compose годной версии просит лишнее: отказ до сборки, старая версия остаётся.
 reset_env
@@ -151,6 +196,46 @@ forbid 'dockerfile вне каталога' '.services.system.build.dockerfile =
 forbid 'build.network' '.services.system.build.network = "host"'
 forbid 'build.additional_contexts' '.services.system.build.additional_contexts = {h: "/"}'
 forbid 'нет сервисов' '.services = {}'
+forbid 'env_file у system с другим путём рядом' '.services.system.env_file = [{path: "/etc/system/db.env"}, {path: "/etc/shadow"}]'
+forbid 'необязательный env_file' '.services.system.env_file = [{path: "/etc/system/db.env", required: false}]'
+forbid 'том db-data без сервиса db' '.volumes = {"db-data": {name: "system_db-data"}}'
+
+echo "$B" > "$T/db-versions"
+forbid 'db без system' 'del(.services.system)'
+forbid 'db и третий сервис' '.services.two = .services.db'
+forbid 'db: ports' '.services.db.ports = [{host_ip: "127.0.0.1", target: 5432, published: "5432"}]'
+forbid 'db: privileged' '.services.db.privileged = true'
+forbid 'db: security_opt' '.services.db.security_opt = ["seccomp:unconfined"]'
+forbid 'db: network_mode' '.services.db.network_mode = "host"'
+forbid 'db: cap_add' '.services.db.cap_add = ["SYS_ADMIN"]'
+forbid 'db: devices' '.services.db.devices = [{source: "/dev/vda", target: "/dev/vda", permissions: "rwm"}]'
+forbid 'db: build' '.services.db.build = .services.system.build'
+forbid 'db: environment' '.services.db.environment = {POSTGRES_HOST_AUTH_METHOD: "trust"}'
+forbid 'db: command' '.services.db.command = ["postgres", "-c", "ssl=off"]'
+forbid 'db: entrypoint' '.services.db.entrypoint = ["sh"]'
+forbid 'db: другая сеть' '.services.db.networks = {other: null}'
+forbid 'db: псевдоним в сети' '.services.db.networks = {default: {aliases: ["system"]}}'
+forbid 'db: нет env_file' 'del(.services.db.env_file)'
+forbid 'db: другой env_file' '.services.db.env_file = [{path: "/etc/system/deploy.env"}]'
+forbid 'db: второй env_file' '.services.db.env_file += [{path: "/etc/system/deploy.env"}]'
+forbid 'db: образ без digest' '.services.db.image = "postgres:17-alpine"'
+forbid 'db: короткий digest' '.services.db.image = "postgres:17@sha256:abc"'
+forbid 'db: другой образ' '.services.db.image |= sub("postgres"; "evil/postgres")'
+forbid 'db: другая версия' '.services.db.image |= sub("17"; "18")'
+forbid 'db: версия 170' '.services.db.image |= sub("17-alpine"; "170")'
+forbid 'db: нет образа' 'del(.services.db.image)'
+forbid 'db: нет тома' 'del(.services.db.volumes)'
+forbid 'db: путь хоста' '.services.db.volumes = [{type: "bind", source: "/", target: "/var/lib/postgresql/data", bind: {}}]'
+forbid 'db: путь хоста вторым томом' '.services.db.volumes += [{type: "bind", source: "/", target: "/host", bind: {}}]'
+forbid 'db: том не в папке данных' '.services.db.volumes[0].target = "/data"'
+forbid 'db: безымянный том' 'del(.services.db.volumes[0].source)'
+forbid 'db: подпапка тома' '.services.db.volumes[0].volume = {subpath: "x"}'
+forbid 'том: другое имя' '.volumes["db-data"].name = "system_other"'
+forbid 'том: путь хоста через driver_opts' '.volumes["db-data"].driver_opts = {type: "none", o: "bind", device: "/"}'
+forbid 'том: внешний' '.volumes["db-data"].external = true'
+forbid 'том: второй' '.volumes.other = {name: "system_other"}'
+forbid 'system: том базы' '.services.system.volumes = .services.db.volumes'
+rm "$T/db-versions"
 for bad in empty '., .' '[.]'; do
   rm -f "$T/root/failed"; : > "$T/docker.log"; printf '%s' "$bad" > "$T/compose-edit"
   run; check "compose: негодный вывод ($bad)" 1 "$A"
@@ -164,7 +249,8 @@ rm -f "$T/root/failed"; run; check 'исправленный compose прохо�
 
 reset_env
 answer 200 "$A"; run
-grep -E '^run ' "$T/docker.log" | grep -Eq -- '--volume|-v |--mount|--env|TOKEN' && fail 'боковой запуск получил тома или токен'
+grep -E '^run ' "$T/docker.log" | grep -Eq -- '--volume|-v |--mount|--network|db\.env|TOKEN' && fail 'боковой запуск получил тома, токен или пароль базы'
+[[ ! -s "$T/candidate-env" ]] || fail 'боковой запуск получил лишние переменные'
 grep -Eq '^run .*127\.0\.0\.1:3001:3000' "$T/docker.log" || fail 'боковой запуск слушает не только 127.0.0.1'
 pass=$((pass + 1)); echo 'ok: боковой запуск без томов и токена, только 127.0.0.1'
 

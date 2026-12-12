@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Выкатка годной версии. Запускает systemd-таймер раз в 2 минуты от пользователя deploy.
 # Карточка 0.5, строка ТЗ Т01.18. Порядок:
-#   ответ сторожа -> git fetch -> сверка полного хеша -> проверка compose -> сборка -> копия данных ->
+#   ответ сторожа -> git fetch -> сверка полного хеша -> проверка compose -> сборка -> база и её копия ->
 #   проверка на боковом порту -> переключение -> проверка -> иначе назад.
+# Тома Docker скрипт не удаляет никогда: ни down --volumes, ни volume rm, ни volume prune здесь быть не должно.
 # Любая ошибка до переключения оставляет работать старую версию.
 set -Eeuo pipefail
 umask 027
@@ -18,11 +19,14 @@ CANDIDATE_PORT=3001
 CANDIDATE_NAME=system-candidate
 PROJECT=system
 MAX_ATTEMPTS=3
+KEEP_BACKUPS=10
+DB_ENV=/etc/system/db.env
 
 REPO="$ROOT/repo"
 RELEASES="$ROOT/releases"
 CURRENT="$ROOT/current"
 FAILED="$ROOT/failed"
+BACKUPS="$ROOT/backups"
 
 export GIT_SSH_COMMAND="ssh -i $ROOT/.ssh/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/system/github_known_hosts"
 export GIT_TERMINAL_PROMPT=0
@@ -59,14 +63,43 @@ compose() { # compose <хеш> <команда...>
 
 remove_candidate() { docker rm --force "$CANDIDATE_NAME" >/dev/null 2>&1 || true; }
 
-# Данных на этапе 0 нет. Если тома появились, а копия ещё не написана, выкатка встаёт.
+# start_db <хеш> <текущий хеш>: поднимает базу до боковой проверки. Если базой уже пользуется текущая версия,
+# её контейнер не пересоздаём: новые настройки базы применит переключение.
+start_db() {
+  local args=(up --detach --no-build) services=''
+  if [[ -n "$2" ]]; then services="$(compose "$2" config --services)" || return 1; fi
+  if grep -qx db <<<"$services"; then args+=(--no-recreate); fi
+  compose "$1" "${args[@]}" db || return 1
+  # По TCP: при первом запуске образ поднимает временный сервер только на сокете, он не считается.
+  for _ in $(seq 1 60); do
+    if compose "$1" exec -T db pg_isready --quiet --host=127.0.0.1 </dev/null; then return 0; fi
+    sleep 1
+  done
+  log "база не отвечает за 60 попыток" >&2; return 1
+}
+
+# Копия до смены структуры базы. Возвращают её только руками, с потерей записанного позже (README).
 backup_data() {
-  local volumes
-  volumes="$(docker volume ls --quiet --filter "label=com.docker.compose.project=$PROJECT")" || return 1
-  if [[ -n "$volumes" ]]; then
-    log "у Системы появились тома данных, а снятие копии ещё не написано" >&2; return 1
+  local file old
+  file="$BACKUPS/$(date -u +%Y%m%dT%H%M%SZ)-$1.sql"
+  mkdir -p "$BACKUPS" && chmod 700 "$BACKUPS" || return 1
+  if ! (umask 077; compose "$1" exec -T db pg_dumpall --username=postgres </dev/null >"$file.new") || [[ ! -s "$file.new" ]]; then
+    rm -f "$file.new"; return 1
   fi
-  log "копия данных: данных пока нет"
+  mv -f "$file.new" "$file" || return 1
+  old=("$BACKUPS"/*.sql)
+  if (( ${#old[@]} > KEEP_BACKUPS )); then rm -f "${old[@]:0:${#old[@]}-KEEP_BACKUPS}"; fi
+  log "копия данных: $(basename "$file")"
+}
+
+# run_candidate <хеш> <описание compose>: те же переменные и та же база, что у сервиса system, но без томов.
+run_candidate() {
+  local args=(--detach --name "$CANDIDATE_NAME" --publish "127.0.0.1:$CANDIDATE_PORT:3000"
+    --memory 512m --cap-drop ALL --security-opt no-new-privileges)
+  if jq -e '.services | has("db")' <<<"$2" >/dev/null; then args+=(--network "${PROJECT}_default"); fi
+  if jq -e '.services.system | has("env_file")' <<<"$2" >/dev/null; then args+=(--env-file "$DB_ENV"); fi
+  jq -r '.services.system.environment // {} | to_entries[] | select(.value != null) | "\(.key)=\(.value)"' <<<"$2" \
+    | docker run "${args[@]}" --env-file /dev/stdin "system:$1" >/dev/null
 }
 
 attempts_for() {
@@ -137,14 +170,18 @@ main() {
     || reject "$approved" "docker-compose.yml просит запрещённое"
 
   compose "$approved" build || reject "$approved" "сборка упала"
-  backup_data || reject "$approved" "копия данных не снята"
+  if jq -e '.services | has("db")' <<<"$compose_model" >/dev/null; then
+    start_db "$approved" "$current" || reject "$approved" "база не поднялась"
+    backup_data "$approved" || reject "$approved" "копия данных не снята"
+  else
+    log "копия данных: у версии нет базы"
+  fi
 
-  # Боковой запуск: без томов данных и без токена туннеля, виден только самому серверу.
+  # Боковой запуск: та же база, без томов и без токена туннеля, виден только самому серверу.
+  # Миграции выполняет он, поэтому они только добавляющие: текущая версия работает на новой схеме.
   remove_candidate
   trap remove_candidate EXIT
-  docker run --detach --name "$CANDIDATE_NAME" --publish "127.0.0.1:$CANDIDATE_PORT:3000" \
-    --memory 512m --cap-drop ALL --security-opt no-new-privileges "system:$approved" >/dev/null \
-    || reject "$approved" "новая сборка не запустилась"
+  run_candidate "$approved" "$compose_model" || reject "$approved" "новая сборка не запустилась"
   bash "$RELEASES/$approved/ops/server/smoke.sh" "http://127.0.0.1:$CANDIDATE_PORT" "$approved" \
     || reject "$approved" "проверка новой сборки не прошла"
   remove_candidate
