@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Сборка: компилируем сервер.
-FROM node:26-alpine AS build
+FROM node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS build
 WORKDIR /app
 RUN npm install -g pnpm@10.28.0
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
@@ -10,7 +10,7 @@ COPY apps/server apps/server
 RUN pnpm --filter @system/server build
 
 # Запуск: только скомпилированный код, без зависимостей сборки.
-FROM node:26-alpine AS runtime
+FROM node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS runtime
 # Полный хеш правки, без значения по умолчанию: без него сервер не стартует.
 ARG SYSTEM_VERSION
 ENV NODE_ENV=production \
