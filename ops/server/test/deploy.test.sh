@@ -22,8 +22,21 @@ git -C "$T/src" checkout --quiet -b side; SIDE="$(commit side)"; git -C "$T/src"
 # curl: сторож отвечает из файлов, сайт — версией, которую «запустил» подставной docker.
 cat > "$T/bin/curl" <<'EOF'
 #!/usr/bin/env bash
-url="${!#}"; out=''
-while (( $# )); do [[ "$1" == --output ]] && out="$2"; shift; done
+url="${!#}"; out=''; format=''
+while (( $# )); do [[ "$1" == --output ]] && out="$2"; [[ "$1" == --write-out ]] && format="$2"; shift; done
+# Сайт: /health показывает версию, на / хеша нет. Ответ / можно задать файлом $T/page-<порт>: «код [Location]».
+site() { # site <версия>
+  local code=200 to='' port="${url#http://127.0.0.1:}"
+  if [[ "$url" == */health ]]; then
+    [[ -f "$T/other-version" ]] && set -- "$(cat "$T/other-version")"
+    echo "{\"status\":\"ok\",\"version\":\"$1\"}"; return
+  fi
+  [[ -f "$T/page-${port%/}" ]] && read -r code to < "$T/page-${port%/}"
+  [[ "$code" == 000 ]] && exit 52
+  case "$to" in //*) to="http:$to" ;; /*) to="${url%/}$to" ;; esac # полный адрес, как у настоящего curl
+  [[ -n "$out" ]] || echo 'страница без хеша'
+  format="${format//'%{http_code}'/$code}"; printf '%s' "${format//'%{redirect_url}'/$to}"
+}
 case "$url" in
   https://watcher.invalid/approved) touch "$T/watcher-asked"
     [[ -f "$T/net-down" ]] && exit 6
@@ -31,9 +44,9 @@ case "$url" in
   http://127.0.0.1:3001/*) [[ -f "$T/bad-candidate" ]] && exit 22
     [[ -s "$T/unreadable" ]] && { echo "процесс не от root не прочтёт: $(head -n 3 "$T/unreadable" | tr '\n' ' ')" >&2; exit 22; }
     if [[ -s "$T/not-ready" ]]; then sed -i 1d "$T/not-ready"; exit 22; fi # столько раз /health ещё не готов
-    v="$(cat "$T/candidate")"; echo "{\"status\":\"ok\",\"version\":\"$v\"}" ;;
+    site "$(cat "$T/candidate")" ;;
   http://127.0.0.1:3000/*) v="$(cat "$T/site")"; [[ -f "$T/bad-site" && "$v" == "$(cat "$T/bad-site")" ]] && exit 22
-    echo "{\"status\":\"ok\",\"version\":\"$v\"}" ;;
+    site "$v" ;;
   *) exit 7 ;;
 esac
 EOF
@@ -86,7 +99,7 @@ export PATH="$T/bin:$PATH" SYSTEM_ROOT="$T/root" REPO_URL="$T/src" APPROVED_URL=
 
 pass=0
 fail() { echo "НЕ ПРОШЛО: $1"; cat "$T/out"; exit 1; }
-reset_env() { rm -rf "$T/root" "$T"/bad-* "$T/compose-edit" "$T/net-down" "$T/db-versions" "$T/not-ready" "$T/watcher-asked" "$T"/ls-remote* "$T/site" "$T/candidate"; mkdir -p "$T/root"; : > "$T/docker.log"; }
+reset_env() { rm -rf "$T/root" "$T"/bad-* "$T/compose-edit" "$T/net-down" "$T/db-versions" "$T/not-ready" "$T/watcher-asked" "$T/other-version" "$T"/page-* "$T"/ls-remote* "$T/site" "$T/candidate"; mkdir -p "$T/root"; : > "$T/docker.log"; }
 answer() { printf '%s' "$1" > "$T/code"; printf "$2" > "$T/body"; }
 run() { local rc=0; env "$@" bash "$here/deploy.sh" > "$T/out" 2>&1 || rc=$?; echo "$rc" > "$T/rc"; } # run [настройки env]
 current() { [[ -L "$T/root/current" ]] && basename "$(readlink "$T/root/current")" || echo none; }
@@ -328,5 +341,28 @@ docker compose --project-directory "$T/root/releases/$D" build
 grep -q '/docker-compose.yml$' "$T/unreadable" || fail 'стенд не заметил файл 640'
 ! curl http://127.0.0.1:3001/health > "$T/out" 2>&1 || fail 'с файлом 640 боковая сборка не должна отвечать'
 pass=$((pass + 1)); echo 'ok: файл 640 в рабочей копии ловится на боковой проверке'
+
+# --- smoke.sh: версия только по /health, от / нужен ответ без ошибки ---
+smoke_ok() { # smoke_ok <ответ />
+  reset_env; answer 200 "$A"; echo "$1" | tee "$T/page-3001" > "$T/page-3000"
+  run; check "smoke: / отвечает «$1», версия разворачивается" 0 "$A"
+}
+smoke_bad() { # smoke_bad <ответ />
+  reset_env; answer 200 "$A"; run; answer 200 "$B"; echo "$1" > "$T/page-3001"
+  run; check "smoke: / отвечает «$1», старая версия остаётся" 1 "$A"
+  grep -q 'smoke: страница / ' "$T/out" || fail "/ отвечает «$1»: отказ не от проверки /"
+  [[ "$(cat "$T/site")" == "$A" ]] || fail "/ отвечает «$1»: сайт переключился"
+}
+for page in 200 '303 /login' '303 /install' '303 /home' '301 /home' '302 /login' '307 /login' '308 /home'; do smoke_ok "$page"; done
+for page in 000 204 304 400 401 404 500 502 503 '500 /login' '200 /login' 303 '303 /' '303 /admin' '303 /login/x' '303 /homepage' \
+  '303 //evil.invalid/login' '303 https://evil.invalid/login' '303 http://127.0.0.1:3000/login'; do smoke_bad "$page"; done
+
+reset_env; answer 200 "$A"; run; answer 200 "$B"; echo 500 > "$T/page-3000"
+run; check 'smoke: / с ошибкой только после переключения, откат' 1 "$A"
+[[ "$(cat "$T/site")" == "$A" ]] || fail 'smoke: после отката сайт не на старой версии'
+
+reset_env; answer 200 "$A"; run; answer 200 "$B"; echo "$A" > "$T/other-version"
+run; check 'smoke: /health показывает другую версию, старая остаётся' 1 "$A"
+grep -q 'smoke: /health показывает другую версию' "$T/out" || fail 'отказ не от сверки версии'
 
 echo "Прошло: $pass"
