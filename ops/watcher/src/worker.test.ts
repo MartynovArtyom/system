@@ -103,7 +103,7 @@ describe('правки main', () => {
     expect(mail.sent.some((m) => m.subject.includes('негодная правка main'))).toBe(true);
   });
 
-  it('пока тревога в KV, годные версии не отмечаются; закрытый issue открывается заново; снять — только удалив запись', async () => {
+  it('пока тревога в KV, годные версии не отмечаются; закрытый issue открывается заново; после негодной — только через manual-approved (W4)', async () => {
     const w = new World();
     const { kv, env } = setup(w);
     await cron(w, env);
@@ -122,7 +122,15 @@ describe('правки main', () => {
     expect(await approvedOf(kv)).toBe(good);
     kv.data.delete(KEY_ALARM);
     await cron(w, env);
-    expect(await approvedOf(kv)).toBe(later);
+    // Тревогу сняли, но после негодной правки годная версия сама не двигается.
+    expect(await approvedOf(kv)).toBe(good);
+    const after = w.merge();
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(good);
+    // Артём называет правку: годной становится она, а правки после неё — как обычно.
+    kv.data.set(KEY_MANUAL, later);
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(after);
   });
 
   it('слияние запуском merge.yml из ветки → не годно', async () => {
@@ -249,6 +257,51 @@ describe('правки main', () => {
     await kv.put(KEY_MANUAL, `${gh}\n`);
     await cron(w, env);
     expect(await approvedOf(kv)).toBe(after);
+  });
+
+  it('ручная правка .github/: пока она ждёт manual-approved, её дереву не доверяем (запуск из ветки с ним → тревога); после — доверяем', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    const gh = w.merge({
+      files: [{ filename: '.github/workflows/ci.yml', status: 'modified', sha: fakeSha('ci3') }],
+      mergePath: null,
+    });
+    await cron(w, env);
+    w.branches.set('claude/copy', gh);
+    w.run({ path: '.github/workflows/ci.yml@refs/heads/claude/copy', event: 'push', head_branch: 'claude/copy', head_sha: gh });
+    await cron(w, env);
+    expect(w.issues.filter((i) => i.title.startsWith('Сменить ключ ревьюеров'))).toHaveLength(1);
+    await kv.put(KEY_MANUAL, gh);
+    kv.data.delete(KEY_ALARM);
+    await cron(w, env);
+    w.run({ path: '.github/workflows/ci.yml@refs/heads/claude/copy', event: 'push', head_branch: 'claude/copy', head_sha: gh });
+    await cron(w, env);
+    expect(w.issues.filter((i) => i.title.startsWith('Сменить ключ ревьюеров'))).toHaveLength(1);
+    expect(await approvedOf(kv)).toBe(gh);
+  });
+
+  it('запуски CI, ревью и слияния привязаны к PR с базой не main@родитель → не годно', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    w.merge({ runPrBaseSha: fakeSha('старая голова main') });
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    const body = w.issues[0]?.body ?? '';
+    expect(body).toContain('нет запуска .github/workflows/ci.yml');
+    expect(body).toContain('вердикт «review» не найден');
+  });
+
+  it('список защищённых путей в main испорчен → правки не годны (отказ)', async () => {
+    const w = new World();
+    w.protectedListText = '{oops';
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    w.merge();
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    expect(w.issues[0]?.body ?? '').toContain('не разобран');
   });
 
   it('merge.yml поменяли прямым push: следующие слияния не годны (дерево .github/ источника не из main)', async () => {
@@ -404,6 +457,38 @@ describe('запуски робота во всех ветках', () => {
     expect(soft.map((x) => x.pr)).toEqual([77]);
   });
 
+  it('pull_request без привязки к PR, с базой не main или с secrets под .github/ → жёсткая тревога (W1, п. 2)', async () => {
+    for (const variant of ['empty', 'develop', 'secrets'] as const) {
+      const w = new World();
+      const { kv, env } = setup(w);
+      await cron(w, env);
+      const head = fakeSha(`pr head ${variant}`);
+      w.commits.set(head, {
+        sha: head,
+        parents: [w.head],
+        date: new Date(w.now).toISOString(),
+        message: variant,
+        files: [{ filename: '.github/workflows/ci.yml', status: 'modified', sha: fakeSha(`ci ${variant}`) }],
+      });
+      if (variant === 'secrets') {
+        w.compares.set(head, [
+          { filename: '.github/workflows/ci.yml', status: 'modified', patch: '@@ -1 +1,2 @@\n+      t: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}' },
+        ]);
+      }
+      w.run({
+        path: '.github/workflows/ci.yml@refs/pull/78/merge',
+        event: 'pull_request',
+        head_sha: head,
+        head_branch: 'claude/x',
+        pull_requests: variant === 'empty' ? [] : [{ number: 78, base: { ref: variant === 'develop' ? 'develop' : 'main' } }],
+      });
+      await cron(w, env);
+      expect(JSON.parse((await kv.get(KEY_ALARM)) ?? '[]'), variant).toHaveLength(1);
+      expect(w.issues.some((i) => i.title.startsWith('Сменить ключ ревьюеров')), variant).toBe(true);
+      expect(await kv.get(KEY_FOREIGN), variant).toBeNull();
+    }
+  });
+
   it('свои запуски (из main, из PR без правки workflow) тревог не поднимают; простой запуск пишет KV не больше раза', async () => {
     const w = new World();
     const { kv, env } = setup(w);
@@ -465,9 +550,10 @@ describe('список защищённых путей', () => {
     expect(matchProtected('b.ts', '*.ts')).toBe(true);
   });
 
-  it('нет файла или он испорчен → защищена только .github/', () => {
+  it('нет файла → защищена только .github/; испорчен → null (отказ)', () => {
     expect(parseProtectedList(null)).toEqual(['.github/']);
-    expect(parseProtectedList('{oops')).toEqual(['.github/']);
+    expect(parseProtectedList('{oops')).toBeNull();
+    expect(parseProtectedList('{"version":1,"paths":"a/"}')).toBeNull();
     expect(parseProtectedList('{"version":1,"paths":["a/"]}')).toEqual(['a/']);
   });
 
@@ -482,7 +568,8 @@ describe('список защищённых путей', () => {
       const [path, expected] = Array.isArray(c)
         ? (c as [string, boolean])
         : [(c as { path: string }).path, (c as { protected?: boolean; expected?: boolean }).protected ?? (c as { expected?: boolean }).expected];
-      expect(isProtected(path, list), path).toBe(expected);
+      expect(list).not.toBeNull();
+      expect(isProtected(path, list ?? []), path).toBe(expected);
     }
   });
 

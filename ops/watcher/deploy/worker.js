@@ -19,6 +19,7 @@
 export const MAIN = 'main';
 export const MERGE_WORKFLOW = '.github/workflows/merge.yml';
 export const REVIEW_WORKFLOW = '.github/workflows/review.yml';
+export const CI_WORKFLOW = '.github/workflows/ci.yml';
 export const PROTECTED_LIST = '.github/robot-protected.json';
 export const CHECK_REVIEW = 'review';
 export const CHECK_SECURITY = 'security-review';
@@ -43,7 +44,6 @@ const HEALTH_MISMATCH_MS = 15 * 60_000;
 const HEALTH_REMIND_MS = 24 * 3_600_000;
 const FOREIGN_KEEP_MS = 30 * 24 * 3_600_000;
 /** Если пуш головы PR неизвестен, ищем запуски ревью за столько до слияния. */
-const REVIEW_LOOKBACK_MS = 14 * 24 * 3_600_000;
 const SLACK_MS = 5_000;
 /** Запас на задержку списка запусков GitHub. */
 const LIST_LAG_MS = 60_000;
@@ -170,10 +170,14 @@ export function splitRunPath(path) {
 export function isMainRef(ref) {
     return ref === MAIN || ref === `refs/heads/${MAIN}`;
 }
-/** Запуск из файла `file` основной ветки на событии pull_request_target. */
+/**
+ * Запуск из файла `file` на событии pull_request_target, ссылка в path — main или не указана. Формат path
+ * (с «@ref» или без) проверяется на первом живом запуске; что файл именно из main, доказывают head_sha запуска
+ * (= правка main), привязка к PR с базой main@этой правкой и доверенное дерево .github/ источника.
+ */
 export function isMainTargetRun(run, file) {
     const p = splitRunPath(run.path);
-    return p.file === file && isMainRef(p.ref) && run.event === 'pull_request_target';
+    return p.file === file && (p.ref === '' || isMainRef(p.ref)) && run.event === 'pull_request_target';
 }
 function hasNext(link) {
     return link !== null && /rel="next"/.test(link);
@@ -211,24 +215,36 @@ export function matchProtected(path, entry) {
 export function isProtected(path, entries) {
     return entries.some((e) => matchProtected(path, e));
 }
-/** Разбор файла списка. Нет файла или он испорчен — защищена только .github/. */
+/**
+ * Разбор файла списка. Файла нет — защищена только .github/ (стык, уточнение техлида). Файл испорчен или
+ * не читается — null: правки, которые от него зависят, не годны (замечание безопасности, п. 4).
+ */
 export function parseProtectedList(text) {
-    if (text !== null) {
-        try {
-            const data = JSON.parse(text);
-            if (Array.isArray(data.paths) && data.paths.length > 0 && data.paths.every((p) => typeof p === 'string')) {
-                return data.paths;
-            }
-        }
-        catch {
-            // испорченный файл: ниже — самый строгий вариант
+    if (text === null)
+        return ['.github/'];
+    try {
+        const data = JSON.parse(text);
+        if (Array.isArray(data.paths) && data.paths.length > 0 && data.paths.every((p) => typeof p === 'string' && p !== '')) {
+            return data.paths;
         }
     }
-    return ['.github/'];
+    catch {
+        // испорченный файл
+    }
+    return null;
 }
 async function readProtectedAt(gh, ref) {
     const r = await gh.get(`/contents/${PROTECTED_LIST}?ref=${ref}`);
-    return parseProtectedList(r?.body.content ? decodeBase64Utf8(r.body.content) : null);
+    if (r === null)
+        return parseProtectedList(null);
+    if (typeof r.body.content !== 'string')
+        return null;
+    try {
+        return parseProtectedList(decodeBase64Utf8(r.body.content));
+    }
+    catch {
+        return null;
+    }
 }
 /** Хеши из ручного списка: только 40 строчных hex; прочее не считается. */
 export function parseManualList(text) {
@@ -318,6 +334,25 @@ export async function githubTreeAt(gh, ref, cache) {
     return tree;
 }
 /**
+ * Добавляет ли ветка относительно main строки со словом «secrets» (без учёта регистра) в файлы под .github/.
+ * Возвращает причину или null. Нет текста правки (большой файл) — считаем, что добавляет.
+ */
+async function addsSecretsUnderGithub(gh, headSha) {
+    const r = await gh.get(`/compare/${MAIN}...${headSha}`);
+    if (r === null)
+        return 'сравнение с main недоступно';
+    for (const f of r.body.files ?? []) {
+        if (!f.filename.startsWith('.github/'))
+            continue;
+        if (f.patch === undefined)
+            return `${f.filename}: текст правки не получен`;
+        const added = f.patch.split('\n').filter((l) => l.startsWith('+') && !l.startsWith('+++'));
+        if (added.some((l) => /secrets/i.test(l)))
+            return `${f.filename}: добавлено обращение к secrets`;
+    }
+    return null;
+}
+/**
  * Просматривает новые запуски с прошлого раза, от старых к новым. Запуск из файла основной ветки — свой.
  * Из другой ссылки — свой, только если дерево .github/ его источника — доверенное дерево main.
  * pull_request_target с базой не main — всегда тревога (правки PR #11, п. 2).
@@ -339,30 +374,46 @@ export async function scanRuns(gh, env, state, alarm, softOut, trees, now) {
             break;
     }
     const foreign = [];
+    // Находка записывается в состояние (тревога, окно чужих запусков) до сдвига курсора (W3):
+    // сбой GitHub посреди цикла не теряет её, а следующий проход начнёт с этого же запуска.
+    const hardFound = (run, file, ref, why) => {
+        foreign.push({ run, file, ref, why, soft: false });
+        state.foreignRuns.push({ id: run.id, created: run.created_at, file, ref });
+        alarm.push({ sha: run.head_sha, reason: `запуск ${run.id} (${run.event}) из ${file}@${ref}: ${why}`, time: isoNoMs(now), issue: null });
+    };
     for (const run of fresh) {
         const { file, ref } = splitRunPath(run.path);
         if (file.startsWith('.github/workflows/') && !isMainRef(ref)) {
             // Просмотр запусков не съедает весь лимит: хотя бы одна правка main должна разобраться.
-            if (gh.budget.left() < 1 + PER_COMMIT + RESERVE)
+            if (gh.budget.left() < 2 + PER_COMMIT + RESERVE)
                 break;
             if (run.event === 'pull_request_target') {
-                // Файл берётся из базовой ветки PR, а база не main: такого быть не должно.
-                foreign.push({ run, file, ref, why: `pull_request_target с базой ${ref}, не ${MAIN}`, soft: false });
-                alarm.push({
-                    sha: run.head_sha,
-                    reason: `запуск ${run.id}: pull_request_target с базой ${ref}`,
-                    time: isoNoMs(now),
-                    issue: null,
-                });
+                // Файл берётся из базовой ветки PR, а база не main: такого быть не должно (правки PR #11, п. 2).
+                hardFound(run, file, ref, `pull_request_target с базой не ${MAIN}`);
             }
             else {
                 const tree = await githubTreeAt(gh, run.head_sha, trees);
                 if (tree === null || !state.trustedTrees.includes(tree)) {
+                    const why = tree === null ? 'нет .github/ у источника' : 'дерево .github/ не из main';
                     const prs = run.pull_requests ?? [];
-                    const soft = run.event === 'pull_request' && prs.length > 0;
-                    foreign.push({ run, file, ref, why: tree === null ? 'нет .github/ у источника' : 'дерево .github/ не из main', soft });
-                    if (soft)
+                    // Мягкий — только pull_request, привязанный к PR, у всех записей база main (W1), и добавленные строки
+                    // под .github/ не упоминают secrets (замечание безопасности, п. 2). Остальное — жёсткая тревога.
+                    let soft = run.event === 'pull_request' && prs.length > 0 && prs.every((p) => p.base?.ref === MAIN);
+                    let softWhy = why;
+                    if (soft) {
+                        const secrets = await addsSecretsUnderGithub(gh, run.head_sha);
+                        if (secrets !== null) {
+                            soft = false;
+                            softWhy = `${why}; ${secrets}`;
+                        }
+                    }
+                    if (soft) {
+                        foreign.push({ run, file, ref, why, soft: true });
                         softOut.push({ run: run.id, pr: prs[0]?.number ?? null, file, time: run.created_at });
+                    }
+                    else {
+                        hardFound(run, file, ref, softWhy);
+                    }
                 }
             }
         }
@@ -375,8 +426,6 @@ export async function scanRuns(gh, env, state, alarm, softOut, trees, now) {
     }
     state.foreignRuns = state.foreignRuns.filter((f) => now - ms(f.created) < FOREIGN_KEEP_MS);
     const hard = foreign.filter((f) => !f.soft);
-    for (const f of hard)
-        state.foreignRuns.push({ id: f.run.id, created: f.run.created_at, file: f.file, ref: f.ref });
     if (hard.length > 0) {
         const text = [
             'Запуски GitHub Actions из файлов workflow не из main.',
@@ -384,9 +433,13 @@ export async function scanRuns(gh, env, state, alarm, softOut, trees, now) {
             '',
             ...hard.map((f) => `- запуск ${f.run.id} (${f.run.event}, ветка ${f.run.head_branch ?? '?'}): ${f.file}@${f.ref} — ${f.why}; ${f.run.html_url}`),
             '',
-            'Что делать: выполнить готовый текст «сменить ключ ревьюеров», затем закрыть этот issue.',
+            'Годные версии не отмечаются, пока тревога в KV сторожа не снята руками.',
+            'Что делать: выполнить готовый текст «сменить ключ ревьюеров», затем попросить Артёма снять тревогу.',
         ].join('\n');
-        await createIssue(gh, `Сменить ключ ревьюеров: запуск из чужого файла workflow (${hard.length})`, text);
+        const issue = await createIssue(gh, `Сменить ключ ревьюеров: запуск из чужого файла workflow (${hard.length})`, text);
+        for (const a of alarm)
+            if (a.issue === null && hard.some((f) => a.reason.startsWith(`запуск ${f.run.id} `)))
+                a.issue = issue;
         await sendMail(env, 'сменить ключ ревьюеров', text);
     }
     return foreign;
@@ -438,9 +491,13 @@ export async function discover(gh, state) {
     state.queue.push(...chain);
     return true;
 }
-/** Запуск привязан к этому PR с базой main (правки PR #11, п. 3). */
-export function runForPr(run, pr) {
-    return (run.pull_requests ?? []).some((p) => p.number === pr && p.base?.ref === MAIN);
+/**
+ * Запуск относится к этому PR и к этой правке main (как linkedToMain робота в PR #11): в pull_requests есть PR,
+ * и у ВСЕХ записей база main с base.sha = mainSha. Пусто или иначе — не считается.
+ */
+export function linkedToMain(run, pr, mainSha) {
+    const prs = run.pull_requests ?? [];
+    return prs.some((p) => p.number === pr) && prs.every((p) => p.base?.ref === MAIN && p.base?.sha === mainSha);
 }
 const LOG_TS = String.raw `(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z )?`;
 const ROBOT_MERGED_RE = new RegExp(String.raw `^${LOG_TS}ROBOT-MERGED pr=(\d+) head=([0-9a-f]{40}) base=([0-9a-f]{40}) main=([0-9a-f]{40})\s*$`);
@@ -458,42 +515,81 @@ export function parseRobotMerged(log) {
         return null;
     return { pr: Number(m[1]), head: m[2] ?? '', base: m[3] ?? '', main: m[4] ?? '' };
 }
-/** Источник запуска из main должен иметь доверенное дерево .github/ (файл workflow = main). */
-async function trustedSource(ctx, run) {
+/**
+ * Доверие дереву .github/ источника запуска: «yes» — доверенное дерево main; «pending» — дерево ручной правки,
+ * которая ещё ждёт manual-approved (разбор правки откладывается, а не бракуется); «no» — чужое.
+ */
+async function sourceTrust(ctx, run) {
     const tree = await githubTreeAt(ctx.gh, run.head_sha, ctx.trees);
-    return tree !== null && ctx.state.trustedTrees.includes(tree);
+    if (tree === null)
+        return 'no';
+    if (ctx.state.trustedTrees.includes(tree))
+        return 'yes';
+    if (ctx.state.pendingManual.some((d) => d.tree === tree))
+        return 'pending';
+    return 'no';
 }
-/** Запуски review.yml на pull_request_target, созданные в окне [from, to]. */
-async function listReviewRuns(ctx, fromIso, toIso) {
-    const name = REVIEW_WORKFLOW.slice(REVIEW_WORKFLOW.lastIndexOf('/') + 1);
-    const r = await ctx.gh.get(`/actions/workflows/${name}/runs?event=pull_request_target&per_page=100&created=${enc(`${fromIso}..${toIso}`)}`);
-    return r?.body.workflow_runs ?? [];
+async function requireTrusted(ctx, run, what) {
+    const t = await sourceTrust(ctx, run);
+    if (t === 'pending')
+        throw new Defer(`${what} ${run.id}: дерево .github/ ручной правки ждёт ${KEY_MANUAL}`);
+    return t === 'yes' ? null : `${what} ${run.id}: дерево .github/ источника не из main`;
+}
+/** Задачи запуска, последняя попытка (как робот в PR #11: jobs?filter=latest). */
+async function latestJobs(ctx, runId) {
+    return (await ctx.gh.mustGet(`/actions/runs/${runId}/jobs?filter=latest&per_page=30`)).body.jobs ?? [];
+}
+const newestFirst = (a, b) => b.id - a.id;
+/**
+ * CI (замечание W2): ищем через запуск, не по имени check-run. Последний по id запуск ci.yml на pull_request
+ * с head_sha = голова PR, привязанный к PR с базой main@родитель правки (linkedToMain), законченный до слияния;
+ * в нём успешны задачи с именами из CI_CHECKS.
+ */
+async function ciProblems(ctx, names, headRuns, pull, parent, mergedAt) {
+    const run = headRuns
+        .filter((r) => splitRunPath(r.path).file === CI_WORKFLOW &&
+        r.event === 'pull_request' &&
+        r.head_sha === pull.head.sha &&
+        linkedToMain(r, pull.number, parent))
+        .sort(newestFirst)[0];
+    if (!run)
+        return [`нет запуска ${CI_WORKFLOW} на голове PR #${pull.number} с базой ${MAIN}@${short(parent)}`];
+    if (run.status !== 'completed' || !(ms(run.updated_at) <= mergedAt)) {
+        return [`запуск CI ${run.id} не закончился до слияния`];
+    }
+    const jobs = await latestJobs(ctx, run.id);
+    const out = [];
+    for (const n of names) {
+        const job = jobs.find((j) => j.name === n);
+        if (!job || job.status !== 'completed' || job.conclusion !== 'success') {
+            out.push(`проверка «${n}» в запуске CI ${run.id}: ${job ? (job.conclusion ?? job.status) : 'задачи нет'}`);
+        }
+    }
+    return out;
 }
 /**
- * Вердикт ревьюера (решение техлида, п. 5): последний законченный до слияния запуск review.yml
- * с display_title «review PR #N @ <голова>», из main, на pull_request_target, привязанный к PR с базой main,
- * с доверенным деревом .github/ источника; в нём успешная задача с именем вердикта.
- * Единственное место, где опознаётся вердикт: если источник поменяется, менять только здесь.
+ * Вердикт ревьюера (решение техлида, п. 5; правила PR #11): последний по id законченный до слияния запуск
+ * review.yml на pull_request_target с display_title «review PR #N @ <голова>», head_sha запуска = родитель правки
+ * (mainSha), все записи pull_requests — база main@mainSha, дерево .github/ источника доверенное; в нём успешная
+ * задача с именем вердикта. Единственное место, где опознаётся вердикт: если источник поменяется, менять только здесь.
  */
-async function reviewVerdicts(ctx, names, pull, headPushed, mergedAt) {
-    // Ревью этой головы запускается только после её пуша: окно поиска — от пуша до слияния.
-    const from = isoNoMs(Number.isFinite(headPushed) ? headPushed - 60_000 : mergedAt - REVIEW_LOOKBACK_MS);
-    const to = isoNoMs(mergedAt + SLACK_MS);
+async function reviewVerdicts(ctx, names, parentRuns, pull, parent, mergedAt) {
     const title = `review PR #${pull.number} @ ${pull.head.sha}`;
-    const runs = (await listReviewRuns(ctx, from, to))
+    const run = parentRuns
         .filter((r) => r.display_title === title &&
         isMainTargetRun(r, REVIEW_WORKFLOW) &&
-        runForPr(r, pull.number) &&
+        r.head_sha === parent &&
+        linkedToMain(r, pull.number, parent) &&
         r.status === 'completed' &&
         r.conclusion !== 'cancelled' &&
         ms(r.updated_at) <= mergedAt)
-        .sort((a, b) => runStart(b) - runStart(a));
-    const run = runs[0];
+        .sort(newestFirst)[0];
     if (!run)
-        return names.map((n) => `вердикт «${n}» не найден: нет законченного запуска «${title}» из main`);
-    if (!(await trustedSource(ctx, run)))
-        return [`запуск ревью ${run.id}: дерево .github/ источника не из main`];
-    const jobs = (await ctx.gh.mustGet(`/actions/runs/${run.id}/jobs?per_page=30`)).body.jobs;
+        return names.map((n) => `вердикт «${n}» не найден: нет законченного запуска «${title}» из main@${short(parent)}`);
+    const untrusted = await requireTrusted(ctx, run, 'запуск ревью');
+    if (untrusted)
+        return [untrusted];
+    const jobs = await latestJobs(ctx, run.id);
     const out = [];
     for (const n of names) {
         const job = jobs.find((j) => j.name === n);
@@ -505,19 +601,19 @@ async function reviewVerdicts(ctx, names, pull, headPushed, mergedAt) {
 }
 /**
  * Слил ли PR робот (решение техлида, п. 5; правки PR #11, п. 3–4): успешный запуск merge.yml из main на
- * pull_request_target с display_title «merge PR #N @ <голова>», привязанный к PR с базой main, head_sha запуска =
- * родитель squash-коммита, время слияния внутри запуска, дерево .github/ источника доверенное, и в журнале ровно
- * одна строка ROBOT-MERGED, где pr, head, base (= родитель) и main (= merge_commit_sha) совпадают.
+ * pull_request_target с display_title «merge PR #N @ <голова>», head_sha запуска = родитель squash-коммита,
+ * все записи pull_requests — база main@родитель, время слияния внутри запуска, дерево .github/ источника доверенное,
+ * и в журнале ровно одна строка ROBOT-MERGED, где pr, head, base (= родитель) и main (= merge_commit_sha) совпадают.
  */
-async function robotMergeProblem(ctx, pull, sha, parent, mergedAt) {
+async function robotMergeProblem(ctx, parentRuns, pull, sha, parent, mergedAt) {
     const title = `merge PR #${pull.number} @ ${pull.head.sha}`;
-    const list = (await ctx.gh.mustGet(`/actions/runs?head_sha=${parent}&event=pull_request_target&per_page=100`))
-        .body.workflow_runs ?? [];
-    const candidates = list.filter((r) => r.display_title === title &&
+    const candidates = parentRuns
+        .filter((r) => r.display_title === title &&
         isMainTargetRun(r, MERGE_WORKFLOW) &&
         r.head_sha === parent &&
-        runForPr(r, pull.number) &&
-        runStart(r) - SLACK_MS <= mergedAt);
+        linkedToMain(r, pull.number, parent) &&
+        runStart(r) - SLACK_MS <= mergedAt)
+        .sort(newestFirst);
     if (candidates.length === 0)
         return `нет запуска «${title}» из main с источником ${short(parent)} (родитель правки)`;
     let why = `запуск «${title}» не подтвердил слияние`;
@@ -529,11 +625,12 @@ async function robotMergeProblem(ctx, pull, sha, parent, mergedAt) {
         }
         if (run.conclusion !== 'success' || !insideRun(run, mergedAt))
             continue;
-        if (!(await trustedSource(ctx, run))) {
-            why = `запуск слияния ${run.id}: дерево .github/ источника не из main`;
+        const untrusted = await requireTrusted(ctx, run, 'запуск слияния');
+        if (untrusted) {
+            why = untrusted;
             continue;
         }
-        const jobs = (await ctx.gh.mustGet(`/actions/runs/${run.id}/jobs?per_page=30`)).body.jobs;
+        const jobs = await latestJobs(ctx, run.id);
         let log = '';
         for (const job of jobs)
             log += `${(await ctx.gh.jobLog(job.id)) ?? ''}\n`;
@@ -562,14 +659,20 @@ export async function judge(ctx, item) {
     // Больше 300 файлов GitHub одним ответом не отдаёт: считаем, что затронуто всё.
     const truncated = files.length >= 300;
     const names = files.flatMap((f) => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]));
-    const protectedTouched = names.filter((p) => isProtected(p, state.protectedList));
+    const list = state.protectedList;
+    const protectedTouched = list === null ? [...names] : names.filter((p) => isProtected(p, list));
     if (truncated)
         protectedTouched.push('(больше 300 файлов, список неполный)');
     const manualOnly = truncated || names.some((p) => MANUAL_ONLY.some((m) => p.startsWith(m)));
     const githubTouched = truncated || names.some((p) => p.startsWith('.github/'));
-    const newProtectedList = truncated || names.includes(PROTECTED_LIST) ? await readProtectedAt(gh, item.sha) : null;
+    const newProtectedList = truncated || names.includes(PROTECTED_LIST) ? await readProtectedAt(gh, item.sha) : undefined;
     const parent = item.parents[0] ?? '';
     const base = { sha: item.sha, protectedTouched, newProtectedList, newTrustedTree: null };
+    if (list === null) {
+        // Испорченный список защищённых путей = отказ (замечание безопасности, п. 4): не угадываем, что защищено.
+        reasons.push(`список защищённых путей ${PROTECTED_LIST} в main не разобран`);
+        return { ...base, kind: 'bad', reasons, pr: null };
+    }
     if (item.parents.length !== 1)
         reasons.push('правка не squash (у неё не один родитель)');
     const pulls = (await gh.get(`/commits/${item.sha}/pulls`))?.body ?? [];
@@ -609,25 +712,13 @@ export async function judge(ctx, item) {
             reasons.push(`между пушем и слиянием был запуск ${f.id} из чужого файла ${f.file}@${f.ref}`);
         }
     }
-    const checks = (await gh.mustGet(`/commits/${pull.head.sha}/check-runs?filter=latest&per_page=100`)).body.check_runs ?? [];
-    for (const name of ciChecks) {
-        const c = checks
-            .filter((x) => x.name === name && x.app?.slug === 'github-actions')
-            .sort((a, b) => ms(b.started_at) - ms(a.started_at))[0];
-        if (!c || c.status !== 'completed' || c.conclusion !== 'success' || !(ms(c.completed_at) <= mergedAt)) {
-            reasons.push(`проверка «${name}» не была успешной до слияния`);
-        }
-    }
-    for (const c of checks) {
-        if (c.app?.slug !== 'github-actions' || c.status !== 'completed' || !(ms(c.completed_at) <= mergedAt))
-            continue;
-        if (!['success', 'skipped', 'neutral'].includes(c.conclusion ?? '')) {
-            reasons.push(`проверка «${c.name}» была красной (${c.conclusion ?? '?'}) до слияния`);
-        }
-    }
+    reasons.push(...(await ciProblems(ctx, ciChecks, headRuns, pull, parent, mergedAt)));
+    // Запуски ревью и слияния (pull_request_target) идут на голове main = родителе правки: один список на оба.
+    const parentRuns = (await gh.mustGet(`/actions/runs?head_sha=${parent}&event=pull_request_target&per_page=100`))
+        .body.workflow_runs ?? [];
     const required = [CHECK_REVIEW, ...(protectedTouched.length > 0 ? [CHECK_SECURITY, CHECK_INDEPENDENT] : [])];
-    reasons.push(...(await reviewVerdicts(ctx, required, pull, windowStart, mergedAt)));
-    const robot = await robotMergeProblem(ctx, pull, item.sha, parent, mergedAt);
+    reasons.push(...(await reviewVerdicts(ctx, required, parentRuns, pull, parent, mergedAt)));
+    const robot = await robotMergeProblem(ctx, parentRuns, pull, item.sha, parent, mergedAt);
     if (robot)
         reasons.push(robot);
     return { ...base, kind: reasons.length === 0 ? 'good' : 'bad', reasons, pr: pull.number };
@@ -641,6 +732,72 @@ function verdictText(v, repo) {
         ...(v.protectedTouched.length ? ['', 'Затронуты защищённые файлы:', ...v.protectedTouched.map((p) => `- ${p}`)] : []),
     ].join('\n');
 }
+function trust(state, tree) {
+    if (tree && !state.trustedTrees.includes(tree))
+        state.trustedTrees.push(tree);
+}
+/**
+ * Учитывает разобранную правку. Годная — новая lastOk, её дереву .github/ доверяем. Ручная — ждёт manual-approved,
+ * её дереву доверяем только после него (замечание безопасности, п. 1). После негодной (W4) всё идёт в afterBad:
+ * годной дальше станет только правка из manual-approved.
+ */
+function record(state, d) {
+    if (state.afterBad !== null || d.kind === 'bad') {
+        state.afterBad = [...(state.afterBad ?? []), d];
+    }
+    else if (d.kind === 'good') {
+        trust(state, d.tree);
+        state.lastOk = d.sha;
+    }
+    else {
+        state.pendingManual.push(d);
+        state.lastOk = d.sha;
+    }
+}
+/**
+ * Ручные решения Артёма (KV manual-approved). Ручная правка из списка — её дереву .github/ доверяем.
+ * После негодной: берём ПОЗДНЕЙШУЮ правку из afterBad, названную в списке; она — новая lastOk, её дереву
+ * .github/ доверяем, ждущие ручные правки до неё покрыты этим решением; правки после неё учитываются заново.
+ */
+async function resolveManual(ctx) {
+    const { state, manual } = ctx;
+    const still = [];
+    for (const d of state.pendingManual) {
+        if (manual.has(d.sha))
+            trust(state, d.tree);
+        else
+            still.push(d);
+    }
+    state.pendingManual = still;
+    const list = state.afterBad;
+    if (list === null)
+        return;
+    let idx = -1;
+    for (let i = list.length - 1; i >= 0; i--) {
+        if (manual.has(list[i]?.sha ?? '')) {
+            idx = i;
+            break;
+        }
+    }
+    const pick = list[idx];
+    if (!pick)
+        return;
+    // Дерево .github/ на выбранной правке: с него пойдут запуски из main дальше. Не получили — решим в следующий раз.
+    let tree;
+    try {
+        tree = await githubTreeAt(ctx.gh, pick.sha, ctx.trees);
+    }
+    catch (e) {
+        console.error(`дерево .github/ у ${short(pick.sha)} не получено: ${String(e)}`);
+        return;
+    }
+    state.afterBad = null;
+    state.pendingManual = [];
+    state.lastOk = pick.sha;
+    trust(state, tree);
+    for (const d of list.slice(idx + 1))
+        record(state, d);
+}
 /** Применяет решение по правке: состояние, тревога, письма, issue. */
 export async function apply(ctx, v, alarm, now) {
     const { gh, env, state } = ctx;
@@ -653,18 +810,11 @@ export async function apply(ctx, v, alarm, now) {
         alarm.push({ sha: v.sha, reason: v.reasons.join('; '), time: isoNoMs(now), issue });
         await sendMail(env, `негодная правка main ${short(v.sha)}`, text);
     }
-    else {
-        // Деревья .github/, которым доверяем, добавляют только годные и ручные правки.
-        if (v.newTrustedTree && !state.trustedTrees.includes(v.newTrustedTree))
-            state.trustedTrees.push(v.newTrustedTree);
-        state.lastOk = v.sha;
-        if (v.kind === 'manual')
-            state.pendingManual.push(v.sha);
-    }
+    record(state, { sha: v.sha, kind: v.kind, tree: v.newTrustedTree });
     if (v.protectedTouched.length > 0 || v.kind === 'manual') {
         await sendMail(env, `правка защищённых файлов в main ${short(v.sha)}`, verdictText(v, env.REPO));
     }
-    if (v.newProtectedList)
+    if (v.newProtectedList !== undefined)
         state.protectedList = v.newProtectedList;
     state.cursor = v.sha;
     state.queue.shift();
@@ -716,6 +866,8 @@ async function handleRewrite(gh, env, state, alarm, now) {
     state.queue = [];
     state.pendingManual = [];
     state.lastOk = null;
+    // Дальше годной станет только правка, которую Артём назовёт в manual-approved (как после негодной).
+    state.afterBad = [];
 }
 export async function processMain(ctx, alarm, now) {
     const { gh, env, state } = ctx;
@@ -752,6 +904,7 @@ function initialState(env, now) {
         protectedList: ['.github/'],
         lastOk: env.START_SHA,
         pendingManual: [],
+        afterBad: null,
         runsCursor: { created: isoNoMs(now - 24 * 3_600_000), id: 0 },
         foreignRuns: [],
         health: { fails: 0, mismatchSince: null, mismatchMailedAt: null },
@@ -778,6 +931,7 @@ export async function runOnce(env, fetchFn, now) {
     }
     else {
         state = JSON.parse(rawState);
+        state.afterBad ??= null;
     }
     const before = JSON.stringify(state);
     const { raw: alarmRaw, list: alarm } = await readAlarm(env);
@@ -807,14 +961,15 @@ export async function runOnce(env, fetchFn, now) {
             errors.push(`runs: ${String(e)}`);
     }
     try {
+        // Ручные решения до разбора (доверие дереву ручной правки нужно её последователям) и после (новые правки).
+        await resolveManual(ctx);
         await processMain(ctx, alarm, now);
     }
     catch (e) {
         if (!(e instanceof BudgetExhausted))
             errors.push(`main: ${String(e)}`);
     }
-    // Ручные решения: хеш должен быть 40 hex и правкой main по первому родителю, которую сторож разобрал.
-    state.pendingManual = state.pendingManual.filter((sha) => !manual.has(sha));
+    await resolveManual(ctx);
     const alarmText = alarm.length > 0 ? JSON.stringify(alarm) : null;
     if (alarmText !== null && alarmText !== alarmRaw)
         await env.STATE.put(KEY_ALARM, alarmText);
@@ -830,7 +985,11 @@ export async function runOnce(env, fetchFn, now) {
         }
         await env.STATE.put(KEY_FOREIGN, JSON.stringify([...old, ...soft].slice(-FOREIGN_KV_MAX)));
     }
-    if (alarm.length === 0 && state.pendingManual.length === 0 && state.lastOk !== null && state.lastOk !== approved) {
+    if (alarm.length === 0 &&
+        state.pendingManual.length === 0 &&
+        state.afterBad === null &&
+        state.lastOk !== null &&
+        state.lastOk !== approved) {
         approved = state.lastOk;
         await env.STATE.put(KEY_APPROVED, approved);
     }

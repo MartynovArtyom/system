@@ -85,13 +85,17 @@ export interface MergeOptions {
   files?: FileChange[];
   /** Итог задач ревью в запуске review.yml (по умолчанию review: success). */
   reviews?: Record<string, string>;
-  /** База PR в pull_requests запусков ревью и слияния (по умолчанию main). */
+  /** База PR в pull_requests запусков CI, ревью и слияния (по умолчанию main). */
   runPrBase?: string;
+  /** base.sha в pull_requests этих запусков (по умолчанию голова main в момент PR = родитель правки). */
+  runPrBaseSha?: string;
+  /** pull_requests запусков целиком (перекрывает runPrBase и runPrBaseSha). */
+  runPrs?: GhRun['pull_requests'];
   /** head_sha запуска merge.yml (по умолчанию — родитель squash-коммита). */
   mergeRunHeadSha?: string;
   /** Журнал merge.yml целиком (по умолчанию — верная строка ROBOT-MERGED). */
   mergeLog?: (x: { pr: number; head: string; base: string; main: string }) => string;
-  /** Проверки CI на голове PR и их итог (по умолчанию ci: success). */
+  /** Задачи запуска CI (ci.yml на pull_request) и их итог (по умолчанию ci: success). */
   checks?: Record<string, string>;
   /** Откуда запуск ревью: путь в API (по умолчанию из main). */
   reviewPath?: string;
@@ -119,6 +123,8 @@ export class World {
   baseFiles = new Map<string, string>();
   health: { status: number; body: unknown } | 'down' = { status: 200, body: { status: 'ok', version: '' } };
   calls: string[] = [];
+  /** Ответ compare main...<голова ветки>: файлы с текстом правки. По умолчанию — пусто. */
+  compares = new Map<string, { filename: string; status: string; patch?: string }[]>();
   private nextId = 1000;
   private nextPr = 1;
 
@@ -228,9 +234,9 @@ export class World {
     this.branches.set(branch, headSha);
 
     const prBase = opts.runPrBase ?? 'main';
-    const pr = [{ number: n, base: { ref: prBase } }];
+    const pr = opts.runPrs ?? [{ number: n, base: { ref: prBase, sha: opts.runPrBaseSha ?? this.head } }];
     const checks = opts.checks ?? { ci: 'success' };
-    // CI на pull_request (файл из PR): проверки на голове PR.
+    // CI на pull_request (файл из PR): задачи запуска на голове PR.
     this.tick(30_000);
     const ci = this.run({
       path: `.github/workflows/ci.yml@refs/pull/${n}/merge`,
@@ -241,6 +247,10 @@ export class World {
       display_title: `PR ${n}`,
       updated_at: iso(this.now + 120_000),
     });
+    this.jobs.set(
+      ci.id,
+      Object.entries(checks).map(([name, c]) => ({ id: this.nextId++, name, status: 'completed', conclusion: c })),
+    );
     for (const [name, concl] of Object.entries(checks)) this.check(headSha, ci, name, concl);
     // Ревью на pull_request_target (файл из main): источник — голова main в момент события.
     const review = this.run({
@@ -397,6 +407,9 @@ export class World {
       const per = Number(q.get('per_page') ?? 30);
       const page = Number(q.get('page') ?? 1);
       return this.json({ total_count: list.length, workflow_runs: list.slice((page - 1) * per, page * per) });
+    }
+    if ((m = p.match(/^\/compare\/main\.\.\.([0-9a-f]{40})$/))) {
+      return this.json({ status: 'ahead', files: this.compares.get(m[1] ?? '') ?? [] });
     }
     if (p === '/contents') {
       let ref = q.get('ref') ?? 'main';
