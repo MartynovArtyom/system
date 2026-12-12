@@ -36,7 +36,7 @@ describe.skipIf(url === '')('шов к базе на настоящем PostgreS
   });
   beforeEach(resetSchema);
 
-  it('пустая база: не готова, после миграций готова, в ней только учёт миграций', async () => {
+  it('пустая база: не готова, после миграций готова, все таблицы, кроме учёта миграций, пусты', async () => {
     const db = openDatabase({ connectionString: url }, { log: quiet });
     try {
       expect(await db.isReady()).toBe(false);
@@ -44,7 +44,13 @@ describe.skipIf(url === '')('шов к базе на настоящем PostgreS
       expect(applied).toEqual(await listMigrations(DEFAULT_MIGRATIONS_DIR));
       expect(await db.isReady()).toBe(true);
       // Т01.01: после установки нет ни одного пользовательского документа, подключения и чужой настройки.
-      expect(await tables()).toEqual(['pgmigrations']);
+      // С карточки 1.3 схема содержит таблицы входа; записей в них после миграций нет.
+      expect(await tables()).toContain('pgmigrations');
+      for (const table of await tables()) {
+        if (table === 'pgmigrations') continue;
+        const rows = await admin.query(`SELECT 1 FROM "${table}"`);
+        expect(rows.rowCount, table).toBe(0);
+      }
     } finally {
       await db.close();
     }
