@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { hashInviteToken, INVITE_TTL_MS, inviteState, isWellFormedToken, newInviteToken, sameHash, type InviteRecord } from './token.js';
+import { hashInviteToken, INVITE_TTL_MS, inviteState, isWellFormedToken, newInviteToken, sameHash, type InviteRecord } from './invite-token.js';
 
 describe('код приглашения', () => {
   it('в базу идёт только хеш: по хешу код не восстановить, хеш совпадает с хешем кода', () => {
