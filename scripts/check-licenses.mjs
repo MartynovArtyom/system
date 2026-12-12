@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Проверка лицензий всех установленных зависимостей (prod и dev) по белому списку.
 // Белый список и запрещённые лицензии — из карточки 0.1 и CLAUDE.md.
-// Исключения по конкретным пакетам — scripts/license-exceptions.json (каждое с причиной);
-// запрещённую лицензию исключение не снимает.
+// Исключения по конкретным пакетам — scripts/license-exceptions.json (каждое с причиной).
+// Исключение действует только для зависимостей разработки: если пакет попал в рабочие
+// (prod) зависимости, а значит может попасть в итоговый образ, — ошибка.
+// Запрещённую лицензию исключение не снимает.
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
@@ -20,10 +22,23 @@ function verdict(expr) {
   return orParts.some((and) => and.every((id) => ALLOWED.has(id))) ? 'allowed' : 'unknown';
 }
 
+function listLicenses(extraArgs) {
+  const raw = execFileSync('pnpm', ['licenses', 'list', '--json', ...extraArgs], {
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  }).trim();
+  // pnpm печатает текст вместо JSON, когда пакетов нет.
+  return raw.startsWith('{') ? JSON.parse(raw) : {};
+}
+
 function main() {
   const exceptions = JSON.parse(readFileSync(new URL('./license-exceptions.json', import.meta.url), 'utf8'));
-  const raw = execFileSync('pnpm', ['licenses', 'list', '--json'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  const groups = JSON.parse(raw);
+  const groups = listLicenses([]);
+  const prodNames = new Set(
+    Object.values(listLicenses(['--prod']))
+      .flat()
+      .map((p) => p.name),
+  );
   const errors = [];
   let count = 0;
   for (const [license, pkgs] of Object.entries(groups)) {
@@ -38,6 +53,10 @@ function main() {
           continue;
         }
         const ex = exceptions.find((e) => e.package === pkg.name && e.license === license);
+        if (ex && prodNames.has(pkg.name)) {
+          errors.push(`исключение только для зависимостей разработки, а пакет в рабочих: ${id}`);
+          continue;
+        }
         if (ex) {
           console.log(`исключение: ${id} — ${ex.reason}`);
           continue;
