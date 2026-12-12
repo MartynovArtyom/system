@@ -114,37 +114,25 @@ export const CHECK_SOURCES = {
 
 export const reviewRunTitle = (number, headSha) => `review PR #${number} @ ${headSha}`;
 
-/** git-отпечаток (blob sha) файла на правке; null, если файла нет. */
-export async function blobSha(api, path, ref) {
-  try {
-    const res = await api.get(`/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${ref}`);
-    return res?.sha ?? null;
-  } catch (e) {
-    if (e.status === 404) return null;
-    throw e;
-  }
-}
-
 /**
- * Правка, из которой запуск взял файл задачи. Для pull_request_target GitHub берёт файл из базы PR.
- * Если head_sha запуска — голова PR, база берётся из run.pull_requests; иначе head_sha запуска и есть база.
- * Какой из двух случаев на деле — записывается после первого настоящего запуска (docs/decisions/stage-0.md).
+ * Запуск относится к этому PR и к этой main: в run.pull_requests есть запись с номером PR,
+ * базой mainBranch и base.sha = mainSha. Пусто или иначе — запуск не считается
+ * (подмена базы PR, второй PR с той же головой и другой базой).
  */
-export function workflowSourceSha(run, number, headSha) {
-  if (run.head_sha !== headSha) return run.head_sha;
-  const link = (run.pull_requests ?? []).find((p) => p.number === number);
-  return link?.base?.sha ?? null;
+export function linkedToMain(run, number, mainBranch, mainSha) {
+  return (run.pull_requests ?? []).some((p) => p.number === number && p.base?.ref === mainBranch && p.base?.sha === mainSha);
 }
 
 /**
  * Состояние обязательных проверок PR. Проверка опознаётся не по имени check-run, а по самому запуску
- * workflow (стык «робот — сторож», ред. 2 и уточнения): приложение GitHub Actions (это любой запуск
- * Actions); путь .github/workflows/<file>; событие; для ci — head_sha запуска = голова PR; для review.yml —
- * имя запуска с номером PR и головой PR и файл задачи в запуске тот же, что в main (blob); затем
- * успешная job с нужным именем в последней попытке запуска.
+ * workflow: путь .github/workflows/<file>; событие; запуск связан с этим PR, с базой main и с base.sha = mainSha
+ * (linkedToMain); для ci — head_sha запуска = голова PR; для review.yml — имя запуска с номером PR и
+ * головой PR, а head_sha запуска — голова PR или сама mainSha. Так файлы робота в запуске review.yml —
+ * ровно из mainSha (вся .github/ как в main), а не только тот же blob одного файла.
+ * Затем — успешная job с нужным именем в последней попытке запуска.
  * Возвращает {state: 'success' | 'pending' | 'failure', lines: [...]}.
  */
-export async function requiredChecksState(api, { number, headSha, mainSha }, required, cache = new Map()) {
+export async function requiredChecksState(api, { number, headSha, mainSha, mainBranch = 'main' }, required, cache = new Map()) {
   const memo = async (key, fn) => {
     if (!cache.has(key)) cache.set(key, await fn());
     return cache.get(key);
@@ -163,7 +151,7 @@ export async function requiredChecksState(api, { number, headSha, mainSha }, req
     const title = reviewRunTitle(number, headSha);
     const mine = runs
       .filter((r) => r.path === path && r.event === src.event)
-      .filter((r) => (src.titled ? r.display_title === title : r.head_sha === headSha))
+      .filter((r) => (src.titled ? r.display_title === title && (r.head_sha === headSha || r.head_sha === mainSha) : r.head_sha === headSha))
       .sort((a, b) => b.id - a.id);
     if (mine.length === 0) {
       lines.push(`${name}: запуска нет (ждём)`);
@@ -171,20 +159,10 @@ export async function requiredChecksState(api, { number, headSha, mainSha }, req
       continue;
     }
     const run = mine[0];
-    if (src.titled) {
-      const mainBlob = await memo(`blob:${path}:${mainSha}`, () => blobSha(api, path, mainSha));
-      const sourceSha = workflowSourceSha(run, number, headSha);
-      if (!sourceSha) {
-        lines.push(`${name}: запуск ${run.id} есть, но не доказать, из какой правки main его файл`);
-        bump('failure');
-        continue;
-      }
-      const runBlob = await memo(`blob:${path}:${sourceSha}`, () => blobSha(api, path, sourceSha));
-      if (!mainBlob || runBlob !== mainBlob) {
-        lines.push(`${name}: запуск ${run.id} из файла ${path}, который отличается от main — перезапустите проверку`);
-        bump('failure');
-        continue;
-      }
+    if (!linkedToMain(run, number, mainBranch, mainSha)) {
+      lines.push(`${name}: запуск ${run.id} не связан с этим PR на базе ${mainBranch}@${mainSha} — не считается, перезапустите проверку`);
+      bump('failure');
+      continue;
     }
     if (run.status !== 'completed') {
       lines.push(`${name}: идёт (запуск ${run.id})`);

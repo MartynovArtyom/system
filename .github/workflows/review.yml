@@ -28,6 +28,17 @@ jobs:
     outputs:
       kinds: ${{ steps.kinds.outputs.kinds }}
     steps:
+      # pull_request_target берёт файлы из базы PR; базу открытого PR можно сменить.
+      # Ревью считается только для PR в ветку по умолчанию.
+      - name: PR в main?
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$BASE_REF" != "$DEFAULT_BRANCH" ]; then
+            echo "::error::база PR — $BASE_REF, а не $DEFAULT_BRANCH: ревью не делаю"
+            exit 1
+          fi
       - name: Файлы робота из main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -98,9 +109,12 @@ jobs:
             --permission-mode dontAsk
             --disallowedTools "Bash,Read,Write,Edit,MultiEdit,NotebookEdit,Glob,Grep,LS,WebFetch,WebSearch,Task,Agent,TodoWrite,Skill"
             --json-schema '{"type":"object","properties":{"verdict":{"type":"string","enum":["принято","вернуть"]},"comment":{"type":"string"}},"required":["verdict","comment"],"additionalProperties":false}'
+      # Какие инструменты получил Claude (init-сообщение): допустим только StructuredOutput.
+      # Любой другой, в том числе MCP-инструмент действия, — вердикт не засчитывается.
       - name: Вердикт
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
           VERDICT_JSON: ${{ steps.claude.outputs.structured_output }}
           REVIEW_KIND: ${{ matrix.kind }}
           PR_NUMBER: ${{ github.event.pull_request.number }}

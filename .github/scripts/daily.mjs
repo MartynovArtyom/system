@@ -35,7 +35,7 @@ async function main() {
     try {
       // Нужные проверки считаются по списку защищённых путей из main до этой правки (родитель).
       const verdict = await collectAndClassify(api, pr, parent);
-      const st = await requiredChecksState(api, { number: pr.number, headSha: pr.head.sha, mainSha: parent }, verdict.requiredChecks, cache);
+      const st = await requiredChecksState(api, { number: pr.number, headSha: pr.head.sha, mainSha: parent, mainBranch }, verdict.requiredChecks, cache);
       line = `${short}: PR #${pr.number}, слил ${pr.merged_by?.login ?? '?'}; ${st.lines.join('; ')}`;
       if (st.state !== 'success') notGreen.push(line);
     } catch (e) {

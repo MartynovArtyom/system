@@ -2,7 +2,7 @@
 # GitHub берёт этот файл из main. Код PR не скачивается и не запускается: только API.
 # Сливает squash-ем ключом GITHUB_TOKEN, когда правила соблюдены и обязательные проверки зелёные
 # (см. .github/scripts/merge.mjs). После слияния пишет в итог и в журнал запуска номер PR и полный
-# хеш коммита main (строка ROBOT-MERGED). Имя запуска «merge PR #<номер> @ <голова>».
+# хеш коммита main и правку main, поверх которой проверено (строка ROBOT-MERGED ... base=... main=...). Имя запуска «merge PR #<номер> @ <голова>».
 name: merge
 run-name: merge PR #${{ github.event.pull_request.number }} @ ${{ github.event.pull_request.head.sha }}
 
@@ -28,6 +28,15 @@ jobs:
       pull-requests: write
       actions: read
     steps:
+      - name: PR в main?
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$BASE_REF" != "$DEFAULT_BRANCH" ]; then
+            echo "::error::база PR — $BASE_REF, а не $DEFAULT_BRANCH: не сливаю"
+            exit 1
+          fi
       - name: Файлы робота из main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

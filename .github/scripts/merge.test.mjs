@@ -10,7 +10,7 @@ const HEAD = 'a'.repeat(40);
 const MAIN = 'b'.repeat(40);
 const raw = (p) => readFileSync(new URL(p, import.meta.url), 'utf8');
 
-function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', behind = 0, ciJob = 'success', reviewJobs = { review: 'success' }, expected = null } = {}) {
+function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', behind = 0, baseLater = null, ciJob = 'success', reviewJobs = { review: 'success' }, expected = null } = {}) {
   const calls = [];
   const contents = {
     [`.github/robot-protected.json@${MAIN}`]: raw('../robot-protected.json'),
@@ -23,7 +23,10 @@ function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', 
   const pr = { number: 7, title, state: 'open', draft: false, head: { sha: HEAD, repo: { full_name: 'o/r' } }, base: { ref: 'main', sha: MAIN } };
   const routes = (method, path, accept) => {
     if (method === 'GET' && path === '') return { default_branch: 'main' };
-    if (method === 'GET' && path === '/pulls/7') return pr;
+    if (method === 'GET' && path === '/pulls/7') {
+      const n = calls.filter((c) => c.path === '/pulls/7').length;
+      return baseLater && n > 1 ? { ...pr, base: { ...pr.base, ref: baseLater } } : pr;
+    }
     if (method === 'GET' && path.startsWith('/compare/')) return { behind_by: behind, base_commit: { sha: MAIN } };
     if (method === 'GET' && path.startsWith('/pulls/7/files')) return path.includes('page=1') ? files.map((filename) => ({ filename })) : [];
     if (method === 'GET' && path.startsWith('/issues/7/comments')) return [];
@@ -31,12 +34,11 @@ function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', 
     if (method === 'GET' && path.startsWith('/contents/')) {
       const [p, q] = path.slice('/contents/'.length).split('?ref=');
       const key = `${decodeURIComponent(p)}@${q}`;
-      if (p.endsWith('review.yml')) return { sha: 'blob1' };
       if (!(key in contents)) return 404;
       return accept.includes('raw') ? contents[key] : { sha: 'x' };
     }
     if (method === 'GET' && path.startsWith('/actions/workflows/ci.yml/runs'))
-      return { workflow_runs: [{ id: 10, path: '.github/workflows/ci.yml', event: 'pull_request', head_sha: HEAD, status: 'completed', run_attempt: 1 }] };
+      return { workflow_runs: [{ id: 10, path: '.github/workflows/ci.yml', event: 'pull_request', head_sha: HEAD, pull_requests: [{ number: 7, base: { ref: 'main', sha: MAIN } }], status: 'completed', run_attempt: 1 }] };
     if (method === 'GET' && path.startsWith('/actions/workflows/review.yml/runs'))
       return {
         workflow_runs: [
@@ -46,7 +48,7 @@ function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', 
             event: 'pull_request_target',
             head_sha: HEAD,
             display_title: `review PR #7 @ ${HEAD}`,
-            pull_requests: [{ number: 7, base: { sha: MAIN } }],
+            pull_requests: [{ number: 7, base: { ref: 'main', sha: MAIN } }],
             status: 'completed',
             run_attempt: 1,
           },
@@ -132,4 +134,23 @@ test('защищённый, но не .github: нужны три проверк�
 test('ветка отстаёт от main — не сливается', async () => {
   const w = world({ behind: 2 });
   assert.equal(await runMerge(w.api, event, opts), 'refused:behind');
+});
+
+test('базу PR сменили, пока шли проверки — не сливается', async () => {
+  const w = world({ baseLater: 'x' });
+  assert.equal(await runMerge(w.api, event, opts), 'refused:base');
+  assert.equal(merged(w.calls), false);
+});
+
+test('строка ROBOT-MERGED несёт base = проверенная main', async () => {
+  const w = world();
+  const logs = [];
+  const orig = console.log;
+  console.log = (m) => logs.push(String(m));
+  try {
+    assert.equal(await runMerge(w.api, event, opts), 'merged');
+  } finally {
+    console.log = orig;
+  }
+  assert.ok(logs.some((l) => l === `ROBOT-MERGED pr=7 head=${HEAD} base=${MAIN} main=${'f'.repeat(40)}`), logs.join('\n'));
 });

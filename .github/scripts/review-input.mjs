@@ -31,7 +31,13 @@ async function main() {
       const issue = await api.get(`/issues/${ref[1]}`);
       if (!issue.pull_request) {
         const comments = await api.all(`/issues/${ref[1]}/comments`);
-        card = [`#${issue.number} ${issue.title}`, issue.body ?? '', ...comments.map((c) => `--- комментарий:\n${c.body}`)].join('\n\n');
+        const same = verdict.card !== null && issue.title.trim().startsWith(verdict.card);
+        card = [
+          `#${issue.number} ${issue.title}`,
+          `Номер карточки в заголовке PR: ${verdict.card ?? 'нет'} — ${same ? 'совпадает с карточкой по ссылке' : 'НЕ совпадает с карточкой по ссылке'}`,
+          issue.body ?? '',
+          ...comments.map((c) => `--- комментарий:\n${c.body}`),
+        ].join('\n\n');
       }
     } catch (e) {
       console.log(`карточка #${ref[1]} не прочитана: ${e.message}`);

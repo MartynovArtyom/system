@@ -85,10 +85,13 @@ export async function runMerge(api, event, opts = {}) {
   let last;
   for (;;) {
     pr = await api.get(`/pulls/${number}`);
+    if (pr.base.ref !== mainBranch) {
+      return refuse('base', `Пока шли проверки, базу PR сменили на ${pr.base.ref}.`, ['робот сливает только PR в main']);
+    }
     if (pr.head.sha !== eventHead || pr.state !== 'open') {
       return skip('Пока ждал, PR изменился или закрылся. Решает более новый запуск.');
     }
-    last = await requiredChecksState(api, { number, headSha: pr.head.sha, mainSha }, verdict.requiredChecks, cache);
+    last = await requiredChecksState(api, { number, headSha: pr.head.sha, mainSha, mainBranch }, verdict.requiredChecks, cache);
     if (last.state !== 'pending') break;
     if (Date.now() > deadline) {
       return refuse('timeout', `За ${waitMinutes} минут проверки не закончились. Перезапустите эту задачу, когда они пройдут.`, last.lines);
@@ -111,9 +114,9 @@ export async function runMerge(api, event, opts = {}) {
   });
   // Итог запуска для сторожа: полный хеш коммита main и номер PR (стык, ред. 2, п. 3).
   // Итог задачи (summary) через REST API не читается, поэтому строка ROBOT-MERGED есть и в журнале запуска.
-  console.log(`ROBOT-MERGED pr=${number} head=${pr.head.sha} main=${res.sha}`);
-  summary(`Слито: PR #${number}, голова ${pr.head.sha} → коммит main ${res.sha}`);
-  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `merged_sha=${res.sha}\npr=${number}\n`);
+  console.log(`ROBOT-MERGED pr=${number} head=${pr.head.sha} base=${mainSha} main=${res.sha}`);
+  summary(`Слито: PR #${number}, голова ${pr.head.sha}, проверено поверх ${mainSha} → коммит main ${res.sha}`);
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `merged_sha=${res.sha}\npr=${number}\nbase=${mainSha}\n`);
   return 'merged';
 }
 

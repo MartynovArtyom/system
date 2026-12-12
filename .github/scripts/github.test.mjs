@@ -1,7 +1,7 @@
 // Опознание проверок по запуску workflow — на записанных (подставных) ответах GitHub API.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { makeApi, requiredChecksState, workflowSourceSha } from './github.mjs';
+import { linkedToMain, makeApi, requiredChecksState } from './github.mjs';
 
 const HEAD = 'a'.repeat(40);
 const MAIN = 'b'.repeat(40);
@@ -18,25 +18,25 @@ function fakeApi(routes) {
   return makeApi({ token: 't', repo: 'o/r', fetchImpl });
 }
 
-const ciRun = (over = {}) => ({ id: 10, path: '.github/workflows/ci.yml', event: 'pull_request', head_sha: HEAD, status: 'completed', run_attempt: 1, ...over });
+const link = (sha = MAIN, ref = 'main', number = 7) => [{ number, head: { sha: HEAD }, base: { ref, sha } }];
+const ciRun = (over = {}) => ({ id: 10, path: '.github/workflows/ci.yml', event: 'pull_request', head_sha: HEAD, pull_requests: link(), status: 'completed', run_attempt: 1, ...over });
 const reviewRun = (over = {}) => ({
   id: 20,
   path: '.github/workflows/review.yml',
   event: 'pull_request_target',
   head_sha: HEAD,
   display_title: `review PR #7 @ ${HEAD}`,
-  pull_requests: [{ number: 7, head: { sha: HEAD }, base: { sha: MAIN } }],
+  pull_requests: link(),
   status: 'completed',
   run_attempt: 1,
   ...over,
 });
 
-function routes({ ci = [ciRun()], review = [reviewRun()], jobs = {}, blobs = { [MAIN]: 'blob1', [OLD_MAIN]: 'blob1' } } = {}) {
+function routes({ ci = [ciRun()], review = [reviewRun()], jobs = {} } = {}) {
   return [
     [/^\/actions\/workflows\/ci\.yml\/runs/, { workflow_runs: ci }],
     [/^\/actions\/workflows\/review\.yml\/runs/, { workflow_runs: review }],
     [/^\/actions\/runs\/(\d+)\/jobs/, (p) => ({ jobs: jobs[p.match(/runs\/(\d+)/)[1]] ?? [] })],
-    [/^\/contents\/\.github\/workflows\/review\.yml\?ref=/, (p) => ({ sha: blobs[p.split('ref=')[1]] })],
   ];
 }
 
@@ -69,25 +69,42 @@ test('запуск review для другой головы не считаетс
   assert.equal(st.state, 'pending');
 });
 
-test('файл review.yml в запуске отличается от main — failure', async () => {
-  const st = await requiredChecksState(fakeApi(routes({ jobs: okJobs, blobs: { [MAIN]: 'blob1', [OLD_MAIN]: 'blob0' } })), { ...pr }, ['review']);
-  // запуск взял файл с MAIN (база в pull_requests) — совпадает
-  assert.equal(st.state, 'success');
-  const old = [reviewRun({ pull_requests: [{ number: 7, base: { sha: OLD_MAIN } }] })];
-  const st2 = await requiredChecksState(fakeApi(routes({ review: old, jobs: okJobs, blobs: { [MAIN]: 'blob1', [OLD_MAIN]: 'blob0' } })), pr, ['review']);
+test('подмена базы PR: запуск review с базой-веткой X не считается', async () => {
+  const x = [reviewRun({ pull_requests: link(OLD_MAIN, 'x') })];
+  const st = await requiredChecksState(fakeApi(routes({ review: x, jobs: okJobs })), pr, ['review']);
+  assert.equal(st.state, 'failure');
+});
+
+test('запуск review на старой main (base.sha ≠ mainSha) не считается', async () => {
+  const st = await requiredChecksState(fakeApi(routes({ review: [reviewRun({ pull_requests: link(OLD_MAIN) })], jobs: okJobs })), pr, ['review']);
+  assert.equal(st.state, 'failure');
+});
+
+test('запуск review, привязанный к самой базе (head_sha = mainSha), считается; к другой правке — нет', async () => {
+  const atMain = [reviewRun({ head_sha: MAIN })];
+  assert.equal((await requiredChecksState(fakeApi(routes({ review: atMain, jobs: okJobs })), pr, ['review'])).state, 'success');
+  const atX = [reviewRun({ head_sha: OLD_MAIN })];
+  assert.equal((await requiredChecksState(fakeApi(routes({ review: atX, jobs: okJobs })), pr, ['review'])).state, 'pending');
+});
+
+test('пустой run.pull_requests — не считается (и ci, и review)', async () => {
+  const st1 = await requiredChecksState(fakeApi(routes({ ci: [ciRun({ pull_requests: [] })], jobs: okJobs })), pr, ['ci']);
+  assert.equal(st1.state, 'failure');
+  const st2 = await requiredChecksState(fakeApi(routes({ review: [reviewRun({ pull_requests: [] })], jobs: okJobs })), pr, ['review']);
   assert.equal(st2.state, 'failure');
 });
 
-test('если head_sha запуска review — база, файл берётся с неё', async () => {
-  const atBase = [reviewRun({ head_sha: OLD_MAIN, pull_requests: [] })];
-  const st = await requiredChecksState(fakeApi(routes({ review: atBase, jobs: okJobs, blobs: { [MAIN]: 'blob1', [OLD_MAIN]: 'blob1' } })), pr, ['review']);
-  assert.equal(st.state, 'success');
-  assert.equal(workflowSourceSha(atBase[0], 7, HEAD), OLD_MAIN);
+test('обход ci: зелёный ci другого PR с той же головой и базой-подделкой не считается', async () => {
+  const other = [ciRun({ pull_requests: link(OLD_MAIN, 'fake', 8) })];
+  const st = await requiredChecksState(fakeApi(routes({ ci: other, jobs: okJobs })), pr, ['ci']);
+  assert.equal(st.state, 'failure');
 });
 
-test('нельзя доказать исходную правку файла — failure', async () => {
-  const st = await requiredChecksState(fakeApi(routes({ review: [reviewRun({ pull_requests: [] })], jobs: okJobs })), pr, ['review']);
-  assert.equal(st.state, 'failure');
+test('linkedToMain: номер, ветка и правка — все три', () => {
+  assert.equal(linkedToMain({ pull_requests: link() }, 7, 'main', MAIN), true);
+  assert.equal(linkedToMain({ pull_requests: link(MAIN, 'main', 8) }, 7, 'main', MAIN), false);
+  assert.equal(linkedToMain({ pull_requests: link(MAIN, 'dev') }, 7, 'main', MAIN), false);
+  assert.equal(linkedToMain({}, 7, 'main', MAIN), false);
 });
 
 test('нужен security-review, а job нет — failure', async () => {
