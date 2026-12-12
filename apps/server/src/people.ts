@@ -26,6 +26,14 @@ export type PeopleRoute = (req: IncomingMessage, res: ServerResponse, path: stri
 
 const INVITE_DAYS = Math.round(INVITE_TTL_MS / (24 * 60 * 60 * 1000));
 
+/**
+ * Единственная точка выбора языка письма. Пока — язык интерфейса Мастера из запроса (EN по умолчанию);
+ * карточка 1.6 заменит его языком встречи установки здесь же (решение тимлида в #39).
+ */
+export function inviteLanguage(body: Record<string, unknown>): MailLanguage {
+  return str(body['language']) === 'uk' ? 'uk' : 'en';
+}
+
 function allow(method: string, allowed: readonly string[]): void {
   if (!allowed.includes(method)) throw new HttpError(405, { error: 'method' }, { Allow: allowed.join(', ') });
 }
@@ -35,6 +43,7 @@ export function createPeopleRoutes(options: PeopleRoutesOptions): PeopleRoute {
   const send = options.send ?? sendMail;
   const log = options.log ?? ((m: string) => console.error(m));
   const inviteLimit = new RateLimiter(RULES.signIn, options.now);
+  const sendLimit = new RateLimiter(RULES.invite, options.now);
 
   /** Только Мастер. Не вошёл — 401, вошёл без права — 403 (Т03.09). */
   async function master(req: IncomingMessage): Promise<SignedInUser> {
@@ -60,6 +69,9 @@ export function createPeopleRoutes(options: PeopleRoutesOptions): PeopleRoute {
       allow(method, ['POST']);
       const body = await readJson(req);
       const user = await master(req);
+      if (!sendLimit.take(user.id)) {
+        throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': String(sendLimit.retryAfterSeconds(user.id)) });
+      }
       const created = await people.createInvitation(str(body['email']), user.id);
       if (!created.ok) throw new HttpError(created.error === 'exists' ? 409 : 400, { error: created.error });
       const link = `${requestOrigin(req)}${INVITE_PAGE_PREFIX}${created.token}`;
@@ -69,9 +81,7 @@ export function createPeopleRoutes(options: PeopleRoutesOptions): PeopleRoute {
         sendJson(res, 201, { sent: false, link });
         return true;
       }
-      // Язык письма — язык интерфейса Мастера, пока язык установки не задаётся (карточка 1.6).
-      const language: MailLanguage = str(body['language']) === 'uk' ? 'uk' : 'en';
-      const { subject, text } = inviteMail(language, link, INVITE_DAYS);
+      const { subject, text } = inviteMail(inviteLanguage(body), link, INVITE_DAYS);
       try {
         // Настройки и ключ читаются при каждом письме: замена ключа работает без перезапуска (Т01.14).
         await send(
@@ -94,6 +104,7 @@ export function createPeopleRoutes(options: PeopleRoutesOptions): PeopleRoute {
       const body = await readJson(req);
       if (!inviteLimit.take(options.clientIp(req))) throw new HttpError(429, { error: 'too-many' });
       const found = await people.lookupInvitation(str(body['token']));
+      // Ответ не различает «нет такого кода», «использован», «погашен» и «просрочен»: только valid или нет.
       sendJson(res, 200, found.state === 'valid' ? { valid: true, email: found.email } : { valid: false });
       return true;
     }

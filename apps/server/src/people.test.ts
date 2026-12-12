@@ -65,7 +65,11 @@ function fakePeople() {
       return { ok: true, token: TOKEN, email: email.toLowerCase(), expiresAt: new Date(0) };
     },
     async lookupInvitation(token): Promise<InvitationLookup> {
-      return token === TOKEN ? { state: 'valid', email: 'guest@example.net' } : { state: 'unknown' };
+      if (token === TOKEN) return { state: 'valid', email: 'guest@example.net' };
+      if (token === 'U'.repeat(43)) return { state: 'used' };
+      if (token === 'R'.repeat(43)) return { state: 'revoked' };
+      if (token === 'E'.repeat(43)) return { state: 'expired' };
+      return { state: 'unknown' };
     },
     async acceptInvitation(token, password): Promise<AcceptInvitationResult> {
       calls.push('accept');
@@ -210,9 +214,24 @@ describe('адреса людей, приглашений и почты', () => 
     expect((await fetch(`${base}/invite/a/b`)).status).toBe(404);
   });
 
-  it('проверка ссылки: действующая — адрес; любая другая — valid: false', async () => {
+  it('проверка ссылки: действующая — адрес; нет такой, использована, погашена, просрочена — один и тот же ответ', async () => {
     expect(await (await post('/api/invite/check', { token: TOKEN })).json()).toEqual({ valid: true, email: 'guest@example.net' });
-    expect(await (await post('/api/invite/check', { token: 'B'.repeat(43) })).json()).toEqual({ valid: false });
+    const answers = new Set<string>();
+    for (const token of ['B'.repeat(43), 'U'.repeat(43), 'R'.repeat(43), 'E'.repeat(43)]) {
+      const res = await post('/api/invite/check', { token });
+      answers.add(`${res.status} ${await res.text()}`);
+    }
+    expect([...answers]).toEqual(['200 {"valid":false}']);
+  });
+
+  it('приглашения упираются в предел частоты на приглашающего', async () => {
+    for (let i = 0; i < RULES.invite.max; i++) {
+      expect((await post('/api/people/invite', { email: `g${i}@example.net` }, MASTER)).status).toBe(201);
+    }
+    const over = await post('/api/people/invite', { email: 'over@example.net' }, MASTER);
+    expect(over.status).toBe(429);
+    expect(over.headers.get('retry-after')).toMatch(/^\d+$/);
+    expect(fake.calls).toHaveLength(RULES.invite.max);
   });
 
   it('принятие: пароль задан — человек входит (cookie сессии); неверная ссылка — 400; короткий пароль — 400', async () => {
