@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Выкатка годной версии. Запускает systemd-таймер раз в 2 минуты от пользователя deploy.
 # Карточка 0.5, строка ТЗ Т01.18. Порядок:
-#   ответ сторожа -> git fetch -> сверка полного хеша -> проверка compose -> сборка -> база и её копия ->
+#   хеш от сторожа или верх main (DEPLOY_SOURCE) -> git fetch -> сверка полного хеша -> проверка compose -> сборка -> база и её копия ->
 #   проверка на боковом порту -> переключение -> проверка -> иначе назад.
 # Тома Docker скрипт не удаляет никогда: ни down --volumes, ни volume rm, ни volume prune здесь быть не должно.
 # Любая ошибка до переключения оставляет работать старую версию.
@@ -11,8 +11,16 @@ umask 027
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="${SYSTEM_ROOT:-/srv/system}"
 REPO_URL="${REPO_URL:-git@github.com:MartynovArtyom/system.git}"
-# Адрес сторожа приходит только из файла настроек на сервере (/etc/system/deploy.env).
-: "${APPROVED_URL:?APPROVED_URL не задан: адрес сторожа берётся из /etc/system/deploy.env}"
+# Откуда брать хеш версии, решает только файл настроек на сервере (/etc/system/deploy.env):
+#   watcher (по умолчанию) — годный хеш от сторожа по адресу APPROVED_URL;
+#   main — верх ветки main, сторожа не спрашиваем. Все проверки ниже одинаковы для обоих.
+DEPLOY_SOURCE="${DEPLOY_SOURCE-watcher}"
+case "$DEPLOY_SOURCE" in
+  watcher) : "${APPROVED_URL:?APPROVED_URL не задан: адрес сторожа берётся из /etc/system/deploy.env}" ;;
+  main) ;;
+  *) printf 'ОШИБКА: DEPLOY_SOURCE=%q в /etc/system/deploy.env не годится, можно watcher или main. Ничего не меняю\n' "$DEPLOY_SOURCE" >&2
+    exit 1 ;;
+esac
 
 SITE_PORT=3000
 CANDIDATE_PORT=3001
@@ -53,6 +61,16 @@ fetch_approved() {
     log "тело ответа сторожа не является полным хешем" >&2; return 1
   fi
   printf '%s' "$body"
+}
+
+# Печатает хеш верха main. Ответ обязан быть ровно одной строкой с полным хешем, иначе код 1.
+fetch_main_head() {
+  local answer
+  answer="$(timeout 60 git ls-remote "$REPO_URL" refs/heads/main)" || return 1
+  if ! [[ "$answer" =~ ^([0-9a-f]{40})$'\t'refs/heads/main$ ]]; then
+    log "ответ git ls-remote не является одним полным хешем main" >&2; return 1
+  fi
+  printf '%s' "${BASH_REMATCH[1]}"
 }
 
 compose() { # compose <хеш> <команда...>
@@ -133,9 +151,13 @@ main() {
   exec 9> "$ROOT/deploy.lock"
   flock --nonblock 9 || { log "предыдущая выкатка ещё идёт"; return 0; }
 
-  approved="$(fetch_approved)" || rc=$?
-  if (( rc == 2 )); then log "у сторожа ещё нет годной версии"; return 0; fi
-  (( rc == 0 )) || die "ответ сторожа не принят, ничего не меняю"
+  if [[ "$DEPLOY_SOURCE" == main ]]; then
+    approved="$(fetch_main_head)" || die "верх main не получен, ничего не меняю"
+  else
+    approved="$(fetch_approved)" || rc=$?
+    if (( rc == 2 )); then log "у сторожа ещё нет годной версии"; return 0; fi
+    (( rc == 0 )) || die "ответ сторожа не принят, ничего не меняю"
+  fi
 
   if [[ -L "$CURRENT" ]]; then current="$(basename "$(readlink "$CURRENT")")"; fi
   [[ "$approved" == "$current" ]] && return 0
@@ -151,10 +173,10 @@ main() {
     || die "хеша $approved нет в main, ничего не меняю"
   # Хранилище сторожа может на минуту отдать прежнее значение: назад по истории не идём.
   if [[ -n "$current" ]] && git -C "$REPO" merge-base --is-ancestor "$approved" "$current" 2>/dev/null; then
-    log "сторож отдал более старую версию $approved, остаюсь на $current"; return 0
+    log "предложена более старая версия $approved, остаюсь на $current"; return 0
   fi
 
-  log "новая годная версия: $approved (сейчас: ${current:-нет})"
+  log "новая версия: $approved (сейчас: ${current:-нет}, источник: $DEPLOY_SOURCE)"
   git -C "$REPO" worktree remove --force "$RELEASES/$approved" 2>/dev/null || true
   rm -rf "${RELEASES:?}/$approved"
   git -C "$REPO" worktree prune
