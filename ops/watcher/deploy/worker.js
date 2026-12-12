@@ -34,7 +34,7 @@ const RESERVE = 3;
  * Обращения на одну правку в обычном случае: правка, PR, запуски на голове PR, проверки CI, запуски merge.yml,
  * задачи и журнал merge.yml (2), задачи review.yml, дерево .github у источников запусков (до 2).
  */
-export const PER_COMMIT = 12;
+export const PER_COMMIT = 11;
 /** Обращения, оставляемые на просмотр запусков во всех ветках. */
 const SCAN_MIN = 4;
 const WALK_PER_PAGE = 50;
@@ -45,6 +45,7 @@ const HEALTH_REMIND_MS = 24 * 3_600_000;
 const FOREIGN_KEEP_MS = 30 * 24 * 3_600_000;
 /** Если пуш головы PR неизвестен, ищем запуски ревью за столько до слияния. */
 const SLACK_MS = 5_000;
+const EVENTS_MAX_PAGES = 3;
 /** Запас на задержку списка запусков GitHub. */
 const LIST_LAG_MS = 60_000;
 /** Запуск merge.yml, который «идёт» дольше этого, считаем зависшим и не ждём. */
@@ -104,15 +105,23 @@ export class GitHub {
             'user-agent': 'system-watcher',
         };
     }
+    /** Ответы GET в пределах одного запуска сторожа: один и тот же путь не тратит лимит дважды. */
+    cache = new Map();
     /** GET по пути внутри репозитория (`/commits?...`). 404 → null. */
     async get(path) {
+        if (this.cache.has(path))
+            return this.cache.get(path);
         this.budget.take(RESERVE);
         const res = await this.fetchFn(`https://api.github.com/repos/${this.env.REPO}${path}`, { headers: this.headers() });
-        if (res.status === 404)
+        if (res.status === 404) {
+            this.cache.set(path, null);
             return null;
+        }
         if (!res.ok)
             throw new GitHubError(res.status, path);
-        return { body: (await res.json()), link: res.headers.get('link') };
+        const out = { body: (await res.json()), link: res.headers.get('link') };
+        this.cache.set(path, out);
+        return out;
     }
     async mustGet(path) {
         const r = await this.get(path);
@@ -352,6 +361,55 @@ async function addsSecretsUnderGithub(gh, headSha) {
     }
     return null;
 }
+/** Смены базы PR (лента событий, base_ref_changed): у такого PR нельзя доказать, откуда файлы робота. */
+async function baseChanges(gh, pr) {
+    const out = [];
+    for (let page = 1; page <= EVENTS_MAX_PAGES; page++) {
+        const r = await gh.mustGet(`/issues/${pr}/events?per_page=100&page=${page}`);
+        for (const e of r.body)
+            if (e.event === 'base_ref_changed')
+                out.push(`у PR #${pr} менялась база (${e.created_at ?? '?'})`);
+        if (!hasNext(r.link))
+            return out;
+    }
+    out.push(`лента событий PR #${pr} длиннее ${EVENTS_MAX_PAGES * 100}: смену базы не проверить`);
+    return out;
+}
+const TITLE_PR_RE = /^(?:review|merge) PR #(\d+) @ ([0-9a-f]{40})$/;
+/**
+ * PR запуска: все PR с его головой (GET /commits/<голова>/pulls — любые, и закрытые, и слитые) и все из
+ * run.pull_requests. Годится, только если они есть, у всех база main и ни у одного нет base_ref_changed.
+ */
+async function prsProblem(gh, run, mustInclude) {
+    const byHead = (await gh.mustGet(`/commits/${run.head_sha}/pulls?per_page=100`)).body ?? [];
+    const numbers = new Set([...byHead.map((p) => p.number), ...(run.pull_requests ?? []).map((p) => p.number)]);
+    if (numbers.size === 0)
+        return 'нет PR с этой головой: базу не проверить';
+    const notMain = byHead.filter((p) => p.base.ref !== MAIN).map((p) => `PR #${p.number} в ${p.base.ref}`);
+    for (const p of run.pull_requests ?? [])
+        if (p.base?.ref !== MAIN)
+            notMain.push(`PR #${p.number} в ${p.base?.ref ?? '?'}`);
+    if (notMain.length > 0)
+        return `база не ${MAIN}: ${notMain.join(', ')}`;
+    if (mustInclude !== undefined && !numbers.has(mustInclude))
+        return `PR #${mustInclude} из имени запуска не с этой головой`;
+    for (const n of numbers) {
+        const changed = await baseChanges(gh, n);
+        if (changed.length > 0)
+            return changed.join('; ');
+    }
+    return null;
+}
+/**
+ * Запуск pull_request_target без @ref в path (так GitHub отдаёт на деле, PR #14): файл взят из базы PR.
+ * Свой, только если PR в порядке (prsProblem), а имя запуска (если это review/merge) — с номером из них и этой головой.
+ */
+async function targetRunProblem(gh, run) {
+    const t = TITLE_PR_RE.exec(run.display_title ?? '');
+    if (t && t[2] !== run.head_sha)
+        return `имя запуска «${run.display_title ?? ''}» не с этой головой`;
+    return prsProblem(gh, run, t ? Number(t[1]) : undefined);
+}
 /**
  * Просматривает новые запуски с прошлого раза, от старых к новым. Запуск из файла основной ветки — свой.
  * Из другой ссылки — свой, только если дерево .github/ его источника — доверенное дерево main.
@@ -388,18 +446,27 @@ export async function scanRuns(gh, env, state, alarm, softOut, trees, now) {
             if (gh.budget.left() < 2 + PER_COMMIT + RESERVE)
                 break;
             if (run.event === 'pull_request_target') {
-                // Файл берётся из базовой ветки PR, а база не main: такого быть не должно (правки PR #11, п. 2).
-                hardFound(run, file, ref, `pull_request_target с базой не ${MAIN}`);
+                // Файл берётся из базы PR. ref указан и не main — чужой. ref пуст (так на деле) — решаем по базе PR (а).
+                const why = ref === '' ? await targetRunProblem(gh, run) : `pull_request_target из ${ref}, а не из ${MAIN}`;
+                if (why !== null)
+                    hardFound(run, file, ref, why);
             }
             else {
                 const tree = await githubTreeAt(gh, run.head_sha, trees);
                 if (tree === null || !state.trustedTrees.includes(tree)) {
                     const why = tree === null ? 'нет .github/ у источника' : 'дерево .github/ не из main';
-                    const prs = run.pull_requests ?? [];
-                    // Мягкий — только pull_request, привязанный к PR, у всех записей база main (W1), и добавленные строки
+                    // Мягкий — только pull_request, у которого все PR с этой головой (и закрытые, и слитые: run.pull_requests
+                    // живой и после слияния пуст) с базой main и без base_ref_changed (W1, б), и добавленные строки
                     // под .github/ не упоминают secrets (замечание безопасности, п. 2). Остальное — жёсткая тревога.
-                    let soft = run.event === 'pull_request' && prs.length > 0 && prs.every((p) => p.base?.ref === MAIN);
+                    let soft = run.event === 'pull_request';
                     let softWhy = why;
+                    if (soft) {
+                        const problem = await prsProblem(gh, run);
+                        if (problem !== null) {
+                            soft = false;
+                            softWhy = `${why}; ${problem}`;
+                        }
+                    }
                     if (soft) {
                         const secrets = await addsSecretsUnderGithub(gh, run.head_sha);
                         if (secrets !== null) {
@@ -409,7 +476,10 @@ export async function scanRuns(gh, env, state, alarm, softOut, trees, now) {
                     }
                     if (soft) {
                         foreign.push({ run, file, ref, why, soft: true });
-                        softOut.push({ run: run.id, pr: prs[0]?.number ?? null, file, time: run.created_at });
+                        // Ответ уже в кеше запуска: лимит не тратится.
+                        const byHead = (await gh.get(`/commits/${run.head_sha}/pulls?per_page=100`))?.body ?? [];
+                        const pr = run.pull_requests?.[0]?.number ?? byHead[0]?.number ?? null;
+                        softOut.push({ run: run.id, pr, file, time: run.created_at });
                     }
                     else {
                         hardFound(run, file, ref, softWhy);
@@ -482,7 +552,8 @@ export async function discover(gh, state) {
         const c = seen.get(at);
         if (!c)
             return false;
-        chain.push({ sha: c.sha, parents: c.parents.map((p) => p.sha) });
+        const parentDate = seen.get(c.parents[0]?.sha ?? '')?.commit.committer?.date;
+        chain.push({ sha: c.sha, parents: c.parents.map((p) => p.sha), ...(parentDate ? { parentDate } : {}) });
         at = c.parents[0]?.sha;
     }
     if (at !== tail)
@@ -492,13 +563,12 @@ export async function discover(gh, state) {
     return true;
 }
 /**
- * Запуск относится к этому PR и к этой правке main (как linkedToMain робота в PR #11): в pull_requests есть PR,
- * и у ВСЕХ записей база main с base.sha = mainSha. Пусто или иначе — не считается.
+ * run.pull_requests у запуска сторож НЕ использует: это живой список ОТКРЫТЫХ PR с той же головой или веткой
+ * (документация GitHub; проверено 12.12: у CI слитого PR #11 там сейчас PR #15 с той же веткой). После слияния
+ * своего PR там нет, поэтому linkedToMain робота (до слияния) сторож заменяет тем, что видно и после: база PR = main,
+ * в ленте PR нет base_ref_changed, нет двойника с той же головой, запуск ревью и слияния создан не раньше
+ * коммита родителя, строка ROBOT-MERGED с base = родитель.
  */
-export function linkedToMain(run, pr, mainSha) {
-    const prs = run.pull_requests ?? [];
-    return prs.some((p) => p.number === pr) && prs.every((p) => p.base?.ref === MAIN && p.base?.sha === mainSha);
-}
 const LOG_TS = String.raw `(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z )?`;
 const ROBOT_MERGED_RE = new RegExp(String.raw `^${LOG_TS}ROBOT-MERGED pr=(\d+) head=([0-9a-f]{40}) base=([0-9a-f]{40}) main=([0-9a-f]{40})\s*$`);
 const ROBOT_MERGED_ANY = /ROBOT-MERGED/;
@@ -515,26 +585,6 @@ export function parseRobotMerged(log) {
         return null;
     return { pr: Number(m[1]), head: m[2] ?? '', base: m[3] ?? '', main: m[4] ?? '' };
 }
-/**
- * Доверие дереву .github/ источника запуска: «yes» — доверенное дерево main; «pending» — дерево ручной правки,
- * которая ещё ждёт manual-approved (разбор правки откладывается, а не бракуется); «no» — чужое.
- */
-async function sourceTrust(ctx, run) {
-    const tree = await githubTreeAt(ctx.gh, run.head_sha, ctx.trees);
-    if (tree === null)
-        return 'no';
-    if (ctx.state.trustedTrees.includes(tree))
-        return 'yes';
-    if (ctx.state.pendingManual.some((d) => d.tree === tree))
-        return 'pending';
-    return 'no';
-}
-async function requireTrusted(ctx, run, what) {
-    const t = await sourceTrust(ctx, run);
-    if (t === 'pending')
-        throw new Defer(`${what} ${run.id}: дерево .github/ ручной правки ждёт ${KEY_MANUAL}`);
-    return t === 'yes' ? null : `${what} ${run.id}: дерево .github/ источника не из main`;
-}
 /** Задачи запуска, последняя попытка (как робот в PR #11: jobs?filter=latest). */
 async function latestJobs(ctx, runId) {
     return (await ctx.gh.mustGet(`/actions/runs/${runId}/jobs?filter=latest&per_page=30`)).body.jobs ?? [];
@@ -542,18 +592,16 @@ async function latestJobs(ctx, runId) {
 const newestFirst = (a, b) => b.id - a.id;
 /**
  * CI (замечание W2): ищем через запуск, не по имени check-run. Последний по id запуск ci.yml на pull_request
- * с head_sha = голова PR, привязанный к PR с базой main@родитель правки (linkedToMain), законченный до слияния;
- * в нём успешны задачи с именами из CI_CHECKS.
+ * с head_sha = голова PR, законченный до слияния; в нём успешны задачи с именами из CI_CHECKS.
  */
-async function ciProblems(ctx, names, headRuns, pull, parent, mergedAt) {
+async function ciProblems(ctx, names, headRuns, pull, mergedAt) {
     const run = headRuns
         .filter((r) => splitRunPath(r.path).file === CI_WORKFLOW &&
         r.event === 'pull_request' &&
-        r.head_sha === pull.head.sha &&
-        linkedToMain(r, pull.number, parent))
+        r.head_sha === pull.head.sha)
         .sort(newestFirst)[0];
     if (!run)
-        return [`нет запуска ${CI_WORKFLOW} на голове PR #${pull.number} с базой ${MAIN}@${short(parent)}`];
+        return [`нет запуска ${CI_WORKFLOW} на голове PR #${pull.number} (${short(pull.head.sha)})`];
     if (run.status !== 'completed' || !(ms(run.updated_at) <= mergedAt)) {
         return [`запуск CI ${run.id} не закончился до слияния`];
     }
@@ -567,28 +615,41 @@ async function ciProblems(ctx, names, headRuns, pull, parent, mergedAt) {
     }
     return out;
 }
-/**
- * Вердикт ревьюера (решение техлида, п. 5; правила PR #11): последний по id законченный до слияния запуск
- * review.yml на pull_request_target с display_title «review PR #N @ <голова>», head_sha запуска = родитель правки
- * (mainSha), все записи pull_requests — база main@mainSha, дерево .github/ источника доверенное; в нём успешная
- * задача с именем вердикта. Единственное место, где опознаётся вердикт: если источник поменяется, менять только здесь.
- */
-async function reviewVerdicts(ctx, names, parentRuns, pull, parent, mergedAt) {
-    const title = `review PR #${pull.number} @ ${pull.head.sha}`;
-    const run = parentRuns
+/** Запуски review.yml / merge.yml этого PR по правилам робота (PR #15), без run.pull_requests. */
+function ownTargetRuns(headRuns, file, title, pull, mainAt) {
+    return headRuns
         .filter((r) => r.display_title === title &&
-        isMainTargetRun(r, REVIEW_WORKFLOW) &&
-        r.head_sha === parent &&
-        linkedToMain(r, pull.number, parent) &&
-        r.status === 'completed' &&
-        r.conclusion !== 'cancelled' &&
-        ms(r.updated_at) <= mergedAt)
-        .sort(newestFirst)[0];
+        isMainTargetRun(r, file) &&
+        r.head_sha === pull.head.sha &&
+        // Файлы робота берутся из main на момент запуска: запуск не раньше коммита проверенной main.
+        ms(r.created_at) >= mainAt)
+        .sort(newestFirst);
+}
+/**
+ * Дерево .github/ источника запусков review.yml и merge.yml: файлы из main на момент запуска = родитель правки
+ * (запуск создан не раньше его коммита, следующая правка main — это слияние). Доверенное — ок; дерево ручной
+ * правки, ждущей manual-approved, — отложить; иначе — причина.
+ */
+async function parentTreeProblem(ctx, parent, what) {
+    const tree = await githubTreeAt(ctx.gh, parent, ctx.trees);
+    if (tree !== null && ctx.state.trustedTrees.includes(tree))
+        return null;
+    if (tree !== null && ctx.state.pendingManual.some((d) => d.tree === tree)) {
+        throw new Defer(`${what}: дерево .github/ ручной правки ждёт ${KEY_MANUAL}`);
+    }
+    return `${what}: дерево .github/ у ${short(parent)} не доверенное`;
+}
+/**
+ * Вердикт ревьюера (решение техлида, п. 5; правила PR #15): последний по id законченный до слияния запуск
+ * review.yml на pull_request_target с display_title «review PR #N @ <голова>», head_sha = голова PR, созданный
+ * не раньше коммита родителя; в нём успешная задача с именем вердикта (filter=latest).
+ * Единственное место, где опознаётся вердикт: если источник поменяется, менять только здесь.
+ */
+async function reviewVerdicts(ctx, names, headRuns, pull, parent, mainAt, mergedAt) {
+    const title = `review PR #${pull.number} @ ${pull.head.sha}`;
+    const run = ownTargetRuns(headRuns, REVIEW_WORKFLOW, title, pull, mainAt).find((r) => r.status === 'completed' && r.conclusion !== 'cancelled' && ms(r.updated_at) <= mergedAt);
     if (!run)
-        return names.map((n) => `вердикт «${n}» не найден: нет законченного запуска «${title}» из main@${short(parent)}`);
-    const untrusted = await requireTrusted(ctx, run, 'запуск ревью');
-    if (untrusted)
-        return [untrusted];
+        return names.map((n) => `вердикт «${n}» не найден: нет законченного запуска «${title}» не раньше ${short(parent)}`);
     const jobs = await latestJobs(ctx, run.id);
     const out = [];
     for (const n of names) {
@@ -600,22 +661,16 @@ async function reviewVerdicts(ctx, names, parentRuns, pull, parent, mergedAt) {
     return out;
 }
 /**
- * Слил ли PR робот (решение техлида, п. 5; правки PR #11, п. 3–4): успешный запуск merge.yml из main на
- * pull_request_target с display_title «merge PR #N @ <голова>», head_sha запуска = родитель squash-коммита,
- * все записи pull_requests — база main@родитель, время слияния внутри запуска, дерево .github/ источника доверенное,
- * и в журнале ровно одна строка ROBOT-MERGED, где pr, head, base (= родитель) и main (= merge_commit_sha) совпадают.
+ * Слил ли PR робот (решение техлида, п. 5; правила PR #15): успешный запуск merge.yml на pull_request_target
+ * с display_title «merge PR #N @ <голова>», head_sha = голова PR, созданный не раньше коммита родителя, слияние
+ * внутри запуска, и в журнале ровно одна строка ROBOT-MERGED, где pr, head, base (= родитель) и main
+ * (= merge_commit_sha) совпадают.
  */
-async function robotMergeProblem(ctx, parentRuns, pull, sha, parent, mergedAt) {
+async function robotMergeProblem(ctx, headRuns, pull, sha, parent, mainAt, mergedAt) {
     const title = `merge PR #${pull.number} @ ${pull.head.sha}`;
-    const candidates = parentRuns
-        .filter((r) => r.display_title === title &&
-        isMainTargetRun(r, MERGE_WORKFLOW) &&
-        r.head_sha === parent &&
-        linkedToMain(r, pull.number, parent) &&
-        runStart(r) - SLACK_MS <= mergedAt)
-        .sort(newestFirst);
+    const candidates = ownTargetRuns(headRuns, MERGE_WORKFLOW, title, pull, mainAt).filter((r) => runStart(r) - SLACK_MS <= mergedAt);
     if (candidates.length === 0)
-        return `нет запуска «${title}» из main с источником ${short(parent)} (родитель правки)`;
+        return `нет запуска «${title}» не раньше ${short(parent)} (родитель правки)`;
     let why = `запуск «${title}» не подтвердил слияние`;
     for (const run of candidates) {
         if (run.status !== 'completed') {
@@ -625,11 +680,6 @@ async function robotMergeProblem(ctx, parentRuns, pull, sha, parent, mergedAt) {
         }
         if (run.conclusion !== 'success' || !insideRun(run, mergedAt))
             continue;
-        const untrusted = await requireTrusted(ctx, run, 'запуск слияния');
-        if (untrusted) {
-            why = untrusted;
-            continue;
-        }
         const jobs = await latestJobs(ctx, run.id);
         let log = '';
         for (const job of jobs)
@@ -718,13 +768,18 @@ export async function judge(ctx, item) {
     const twins = ((await gh.get(`/commits/${pull.head.sha}/pulls?per_page=100`))?.body ?? []).filter((p) => p.number !== pull.number && p.head.sha === pull.head.sha);
     if (twins.length > 0)
         reasons.push(`двойник: ${twins.map((p) => `PR #${p.number}`).join(', ')} с той же головой ${short(pull.head.sha)}`);
-    reasons.push(...(await ciProblems(ctx, ciChecks, headRuns, pull, parent, mergedAt)));
-    // Запуски ревью и слияния (pull_request_target) идут на голове main = родителе правки: один список на оба.
-    const parentRuns = (await gh.mustGet(`/actions/runs?head_sha=${parent}&event=pull_request_target&per_page=100`))
-        .body.workflow_runs ?? [];
+    reasons.push(...(await baseChanges(gh, pull.number)));
+    reasons.push(...(await ciProblems(ctx, ciChecks, headRuns, pull, mergedAt)));
+    const mainAtIso = item.parentDate ?? (await gh.mustGet(`/commits/${parent}`)).body.commit.committer?.date ?? undefined;
+    const mainAt = ms(mainAtIso);
+    if (!Number.isFinite(mainAt))
+        reasons.push(`дата коммита родителя ${short(parent)} неизвестна`);
+    const treeProblem = await parentTreeProblem(ctx, parent, 'файлы робота');
+    if (treeProblem)
+        reasons.push(treeProblem);
     const required = [CHECK_REVIEW, ...(protectedTouched.length > 0 ? [CHECK_SECURITY, CHECK_INDEPENDENT] : [])];
-    reasons.push(...(await reviewVerdicts(ctx, required, parentRuns, pull, parent, mergedAt)));
-    const robot = await robotMergeProblem(ctx, parentRuns, pull, item.sha, parent, mergedAt);
+    reasons.push(...(await reviewVerdicts(ctx, required, headRuns, pull, parent, mainAt, mergedAt)));
+    const robot = await robotMergeProblem(ctx, headRuns, pull, item.sha, parent, mainAt, mergedAt);
     if (robot)
         reasons.push(robot);
     return { ...base, kind: reasons.length === 0 ? 'good' : 'bad', reasons, pr: pull.number };

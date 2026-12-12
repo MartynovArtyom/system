@@ -153,7 +153,7 @@ describe('правки main', () => {
     expect(w.issues).toHaveLength(1);
   });
 
-  it('строка ROBOT-MERGED разбирается строго; запуск merge.yml неуспешный или не от родителя → не годно', async () => {
+  it('строка ROBOT-MERGED разбирается строго; запуск merge.yml неуспешный, не на голове PR, у PR менялась база → не годно', async () => {
     const bad: MergeOptions[] = [
       { mergeLog: () => 'слито\n' },
       { mergeLog: (x) => `ROBOT-MERGED pr=${x.pr} head=${x.head} main=${x.main}\n` },
@@ -162,8 +162,9 @@ describe('правки main', () => {
       { mergeLog: (x) => `ROBOT-MERGED pr=${x.pr} head=${x.head} base=${x.head} main=${x.main}\n` },
       { mergeLog: (x) => `ROBOT-MERGED pr=${x.pr} head=${x.head} base=${x.base} main=${x.base}\n` },
       { mergeConclusion: 'failure' },
-      { mergeRunHeadSha: fakeSha('не родитель') },
-      { runPrBase: 'develop' },
+      { mergeRunHeadSha: fakeSha('не голова PR') },
+      { baseChanged: true },
+      { targetRunsBeforeParentMs: 60_000 },
     ];
     for (const opts of bad) {
       const w = new World();
@@ -281,16 +282,36 @@ describe('правки main', () => {
     expect(await approvedOf(kv)).toBe(gh);
   });
 
-  it('запуски CI, ревью и слияния привязаны к PR с базой не main@родитель → не годно', async () => {
+  it('живая форма запусков (path без @ref, head_sha = голова PR, pull_requests пуст после слияния) — годно, без тревог', async () => {
     const w = new World();
     const { kv, env } = setup(w);
     await cron(w, env);
-    w.merge({ runPrBaseSha: fakeSha('старая голова main') });
+    const sha = w.merge();
+    expect(w.runs.filter((r) => r.event === 'pull_request_target').every((r) => !r.path.includes('@') && (r.pull_requests ?? []).length === 0)).toBe(true);
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(sha);
+    expect(w.issues).toEqual([]);
+  });
+
+  it('у слитого PR менялась база → не годно, и запуски pull_request_target этого PR — тревога «сменить ключ»', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    w.merge({ baseChanged: true });
     await cron(w, env);
     expect(await approvedOf(kv)).toBe(w.root);
-    const body = w.issues[0]?.body ?? '';
-    expect(body).toContain('нет запуска .github/workflows/ci.yml');
-    expect(body).toContain('вердикт «review» не найден');
+    expect(w.issues.some((i) => i.title.startsWith('Сменить ключ ревьюеров') && i.body.includes('менялась база'))).toBe(true);
+    expect(w.issues.some((i) => i.title.startsWith('Откатить правку') && i.body.includes('менялась база'))).toBe(true);
+  });
+
+  it('запуски ревью и слияния созданы раньше коммита родителя → не годно', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    w.merge({ targetRunsBeforeParentMs: 120_000 });
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    expect(w.issues[0]?.body ?? '').toContain('вердикт «review» не найден');
   });
 
   it('двойник: другой PR с той же головой (любое состояние) → не годно, как у merge.mjs', async () => {
@@ -303,7 +324,9 @@ describe('правки main', () => {
     w.pulls.push({ number: 99, merged_at: null, merge_commit_sha: null, head: { ...pull.head }, base: { ref: 'develop' } });
     await cron(w, env);
     expect(await approvedOf(kv)).toBe(w.root);
-    expect(w.issues[0]?.body ?? '').toContain('двойник: PR #99');
+    // Двойник с базой не main ловят и просмотр запусков (тревога), и разбор правки (негодна).
+    expect(w.issues.some((i) => i.body.includes('двойник: PR #99'))).toBe(true);
+    expect(w.issues.some((i) => i.title.startsWith('Сменить ключ ревьюеров') && i.body.includes('PR #99 в develop'))).toBe(true);
   });
 
   it('список защищённых путей в main испорчен → правки не годны (отказ)', async () => {
@@ -325,7 +348,7 @@ describe('правки main', () => {
     w.merge();
     await cron(w, env);
     expect(await approvedOf(kv)).toBe(w.root);
-    expect(w.issues.some((i) => i.body.includes('дерево .github/ источника не из main'))).toBe(true);
+    expect(w.issues.some((i) => i.body.includes('не доверенное'))).toBe(true);
   });
 
   it('история main переписана → тревога и issue', async () => {
@@ -470,8 +493,8 @@ describe('запуски робота во всех ветках', () => {
     expect(soft.map((x) => x.pr)).toEqual([77]);
   });
 
-  it('pull_request без привязки к PR, с базой не main или с secrets под .github/ → жёсткая тревога (W1, п. 2)', async () => {
-    for (const variant of ['empty', 'develop', 'secrets'] as const) {
+  it('pull_request без PR, с базой не main, со сменой базы или с secrets под .github/ → жёсткая тревога (W1, б, п. 2)', async () => {
+    for (const variant of ['empty', 'develop', 'secrets', 'basechange'] as const) {
       const w = new World();
       const { kv, env } = setup(w);
       await cron(w, env);
@@ -483,6 +506,7 @@ describe('запуски робота во всех ветках', () => {
         message: variant,
         files: [{ filename: '.github/workflows/ci.yml', status: 'modified', sha: fakeSha(`ci ${variant}`) }],
       });
+      if (variant === 'basechange') w.events.set(78, [{ event: 'base_ref_changed', created_at: new Date(w.now).toISOString() }]);
       if (variant === 'secrets') {
         w.compares.set(head, [
           { filename: '.github/workflows/ci.yml', status: 'modified', patch: '@@ -1 +1,2 @@\n+      t: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}' },
@@ -606,11 +630,14 @@ describe('записанные ответы настоящего GitHub (реп�
     [`/commits/${PR8}/pulls`]: read('commit-dbd83b2-pulls.json'),
     [`/actions/runs?head_sha=24c8a4d2d63255735dc325b844b78cb5d5170b0d&per_page=100`]: read('runs-head-24c8a4d.json'),
     [`/commits/24c8a4d2d63255735dc325b844b78cb5d5170b0d/pulls?per_page=100`]: read('head-24c8a4d-pulls.json'),
+    [`/issues/8/events?per_page=100&page=1`]: read('events-pr8.json'),
     [`/commits/${PR10}`]: read('commit-fffdf96.json'),
     [`/commits/${PR10}/pulls`]: read('commit-fffdf96-pulls.json'),
     [`/actions/runs?head_sha=20c2b7115832d53b3697bac13d930b3fac81ea6c&per_page=100`]: read('runs-head-pr10.json'),
     [`/commits/20c2b7115832d53b3697bac13d930b3fac81ea6c/pulls?per_page=100`]: read('head-pr10-pulls.json'),
+    [`/issues/10/events?per_page=100&page=1`]: read('events-pr10.json'),
     [`/contents?ref=${START}`]: read('contents-root-dcb8084.json'),
+    [`/contents?ref=${PR8}`]: read('contents-root-dbd83b2.json'),
   };
 
   it('слияния PR #8 и #10 человеком → обе правки не годны, годной остаётся START_SHA', async () => {

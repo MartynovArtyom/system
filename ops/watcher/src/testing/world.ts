@@ -91,7 +91,7 @@ export interface MergeOptions {
   runPrBaseSha?: string;
   /** pull_requests запусков целиком (перекрывает runPrBase и runPrBaseSha). */
   runPrs?: GhRun['pull_requests'];
-  /** head_sha запуска merge.yml (по умолчанию — родитель squash-коммита). */
+  /** head_sha запуска merge.yml (по умолчанию — голова PR, как у GitHub на pull_request_target). */
   mergeRunHeadSha?: string;
   /** Журнал merge.yml целиком (по умолчанию — верная строка ROBOT-MERGED). */
   mergeLog?: (x: { pr: number; head: string; base: string; main: string }) => string;
@@ -105,6 +105,10 @@ export interface MergeOptions {
   mergeConclusion?: string;
   /** Лишние запуски на голове PR (например, из чужого файла). */
   extraRuns?: Partial<GhRun>[];
+  /** Смена базы PR в ленте событий (base_ref_changed). */
+  baseChanged?: boolean;
+  /** Запуски ревью и слияния созданы раньше коммита родителя (на столько мс). */
+  targetRunsBeforeParentMs?: number;
 }
 
 export class World {
@@ -125,6 +129,8 @@ export class World {
   calls: string[] = [];
   /** Ответ compare main...<голова ветки>: файлы с текстом правки. По умолчанию — пусто. */
   compares = new Map<string, { filename: string; status: string; patch?: string }[]>();
+  /** Лента событий PR (/issues/<n>/events). */
+  events = new Map<number, { event: string; created_at: string }[]>();
   private nextId = 1000;
   private nextPr = 1;
 
@@ -253,11 +259,15 @@ export class World {
     );
     for (const [name, concl] of Object.entries(checks)) this.check(headSha, ci, name, concl);
     // Ревью на pull_request_target (файл из main): источник — голова main в момент события.
+    // Ревью на pull_request_target: файл из базы PR, path без @ref, head_sha = голова PR (живой запуск 12.12).
+    const early = opts.targetRunsBeforeParentMs ?? 0;
+    const parentDate = Date.parse(this.commits.get(this.head)?.date ?? iso(this.now));
     const review = this.run({
-      path: opts.reviewPath ?? '.github/workflows/review.yml@main',
+      path: opts.reviewPath ?? '.github/workflows/review.yml',
       event: 'pull_request_target',
       head_branch: branch,
-      head_sha: this.head,
+      head_sha: headSha,
+      ...(early ? { created_at: iso(parentDate - early) } : {}),
       pull_requests: pr,
       display_title: `review PR #${n} @ ${headSha}`,
       updated_at: iso(this.now + 180_000),
@@ -268,6 +278,12 @@ export class World {
       ...Object.entries(reviews).map(([name, c]) => ({ id: this.nextId++, name, status: 'completed', conclusion: c })),
     ]);
     for (const extra of opts.extraRuns ?? []) this.run({ head_sha: headSha, head_branch: branch, ...extra });
+    if (opts.baseChanged) {
+      this.events.set(n, [
+        { event: 'base_ref_changed', created_at: iso(this.now) },
+        { event: 'base_ref_changed', created_at: iso(this.now + 1000) },
+      ]);
+    }
 
     this.tick(240_000);
     const mergeStart = this.now;
@@ -280,15 +296,15 @@ export class World {
     this.pulls.push({ number: n, merged_at: mergedAt, merge_commit_sha: sha, head: { sha: headSha, ref: branch }, base: { ref: 'main' } });
     if (opts.mergePath !== null) {
       const run = this.run({
-        path: opts.mergePath ?? '.github/workflows/merge.yml@main',
+        path: opts.mergePath ?? '.github/workflows/merge.yml',
         event: 'pull_request_target',
         head_branch: branch,
-        head_sha: opts.mergeRunHeadSha ?? parent,
+        head_sha: opts.mergeRunHeadSha ?? headSha,
         pull_requests: pr,
         display_title: `merge PR #${n} @ ${headSha}`,
         conclusion: opts.mergeConclusion ?? 'success',
-        created_at: iso(mergeStart),
-        run_started_at: iso(mergeStart),
+        created_at: iso(early ? parentDate - early : mergeStart),
+        run_started_at: iso(early ? parentDate - early : mergeStart),
         updated_at: iso(this.now + 10_000),
       });
       const jobId = this.nextId++;
@@ -301,6 +317,10 @@ export class World {
           ? opts.mergeLog(fields)
           : `2026-12-12T09:00:00.0000000Z ##[group]Run node .github/scripts/merge.mjs\n2026-12-12T09:00:01.1234567Z ${line}\n`,
       );
+    }
+    // run.pull_requests — живой список ОТКРЫТЫХ PR: после слияния этого PR в нём нет.
+    for (const r of this.runs) {
+      if (r.pull_requests?.some((p) => p.number === n)) r.pull_requests = r.pull_requests.filter((p) => p.number !== n);
     }
     this.tick(60_000);
     return sha;
@@ -359,6 +379,9 @@ export class World {
       const issue = { number: 100 + this.issues.length, title: body.title, body: body.body, state: 'open' };
       this.issues.push(issue);
       return this.json(issue, 201);
+    }
+    if ((m = p.match(/^\/issues\/(\d+)\/events$/))) {
+      return this.json(this.events.get(Number(m[1])) ?? []);
     }
     if ((m = p.match(/^\/issues\/(\d+)$/))) {
       const issue = this.issues.find((i) => i.number === Number(m?.[1]));
