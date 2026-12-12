@@ -98,10 +98,13 @@ export function cardFromTitle(title) {
 }
 
 /**
- * tests/expected-fail.json PR может менять только снятием пометок своей карточки.
+ * Правило пометок tests/expected-fail.json (решение тимлида 12.12):
+ *  - PR без кода (PR тестировщика) может ДОБАВЛЯТЬ записи — allowAdd = true;
+ *  - любой PR может снять только пометки своей карточки (номер — из заголовка PR);
+ *  - снятие или замена чужих пометок, добавление пометок вместе с кодом — отказ.
  * base/head — разобранный JSON до и после (null, если файла нет). Возвращает список нарушений.
  */
-export function expectedFailViolations(base, head, card) {
+export function expectedFailViolations(base, head, card, { allowAdd = false } = {}) {
   const problems = [];
   const b = base ?? {};
   const h = head ?? {};
@@ -118,7 +121,7 @@ export function expectedFailViolations(base, head, card) {
     const added = after.filter((t) => !before.includes(t));
     const removed = before.filter((t) => !after.includes(t));
     if (added.length === 0 && removed.length === 0) continue;
-    if (added.length > 0) problems.push(`добавлены пометки карточки ${key}: ${added.join(' | ')}`);
+    if (added.length > 0 && !allowAdd) problems.push(`вместе с кодом добавлены пометки карточки ${key}: ${added.join(' | ')}`);
     if (removed.length > 0 && key !== card) {
       problems.push(
         card === null
@@ -180,7 +183,7 @@ export function classify(facts) {
     refusals.push('PR меняет и код, и tests/acceptance/: так нельзя, тест меняется отдельным PR');
   }
   if (facts.expectedFail) {
-    for (const v of expectedFailViolations(facts.expectedFail.base, facts.expectedFail.head, card)) {
+    for (const v of expectedFailViolations(facts.expectedFail.base, facts.expectedFail.head, card, { allowAdd: !touchesCode })) {
       refusals.push(`tests/expected-fail.json: ${v}`);
     }
   }

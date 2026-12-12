@@ -105,9 +105,23 @@ test('expected-fail: снять чужую пометку — отказ', () =>
   assert.match(v[0], /чужие/);
 });
 
-test('expected-fail: добавить пометку — отказ, и своей карточке тоже', () => {
+test('expected-fail: добавить пометку вместе с кодом — отказ, и своей карточке тоже', () => {
   assert.equal(expectedFailViolations({}, { '0.3': ['a'] }, '0.3').length, 1);
   assert.equal(expectedFailViolations({ '0.4': ['c'] }, { '0.4': ['c', 'd'] }, '0.3').length, 1);
+});
+
+test('expected-fail: PR без кода может добавлять пометки любой карточки', () => {
+  assert.deepEqual(expectedFailViolations({ '0.1': ['a'] }, { '0.1': ['a', 'b'], '0.5': ['c'] }, '0.2', { allowAdd: true }), []);
+});
+
+test('expected-fail: PR без кода не может снимать или менять чужие пометки', () => {
+  assert.equal(expectedFailViolations({ '0.1': ['a'] }, {}, '0.2', { allowAdd: true }).length, 1);
+  // замена названия = снятие старого + добавление нового: снятие чужого — отказ
+  assert.equal(expectedFailViolations({ '0.1': ['a'] }, { '0.1': ['a2'] }, '0.2', { allowAdd: true }).length, 1);
+});
+
+test('expected-fail: замена своей пометки вместе с кодом — отказ (добавление)', () => {
+  assert.equal(expectedFailViolations({ '0.3': ['a'] }, { '0.3': ['a2'] }, '0.3').length, 1);
 });
 
 test('expected-fail: без номера карточки снимать нельзя', () => {
@@ -125,6 +139,27 @@ test('classify: чужая пометка в expected-fail → отказ', () =
     title: '0.3: робот',
     files: files('tests/expected-fail.json'),
     expectedFail: { base: { '0.4': ['x'] }, head: {} },
+  });
+  assert.equal(v.refusals.length, 1);
+});
+
+test('classify: PR тестировщика (только tests/acceptance/ и новые пометки) — не отказ', () => {
+  const v = classify({
+    ...base,
+    title: '0.2 [тестировщик] тесты',
+    files: files('tests/acceptance/stage1/a.spec.ts', 'tests/expected-fail.json'),
+    expectedFail: { base: {}, head: { '0.8': ['Т02.01: вход'] } },
+  });
+  assert.deepEqual(v.refusals, []);
+  assert.deepEqual(v.requiredChecks, ['ci', 'review']);
+});
+
+test('classify: код + новые пометки — отказ', () => {
+  const v = classify({
+    ...base,
+    title: '0.3: робот',
+    files: files('apps/server/src/app.ts', 'tests/expected-fail.json'),
+    expectedFail: { base: {}, head: { '0.3': ['x'] } },
   });
   assert.equal(v.refusals.length, 1);
 });

@@ -112,6 +112,16 @@ test('снятие своих пометок проходит', async () => {
   assert.equal(await runMerge(w.api, event, opts), 'merged');
 });
 
+test('PR тестировщика с новыми пометками сливается обычным порядком', async () => {
+  const w = world({ title: '0.2 [тестировщик] тесты', files: ['tests/acceptance/stage1/a.spec.ts', 'tests/expected-fail.json'], expected: { base: {}, head: { '0.8': ['t'] } } });
+  assert.equal(await runMerge(w.api, event, opts), 'merged');
+});
+
+test('код + новая пометка своей карточки — отказ', async () => {
+  const w = world({ files: ['apps/server/src/app.ts', 'tests/expected-fail.json'], expected: { base: {}, head: { '0.3': ['t'] } } });
+  assert.equal(await runMerge(w.api, event, opts), 'refused:rules');
+});
+
 test('защищённый, но не .github: нужны три проверки', async () => {
   const two = world({ files: ['vitest.config.ts'], reviewJobs: { review: 'success' } });
   assert.equal(await runMerge(two.api, event, opts), 'refused:checks');
