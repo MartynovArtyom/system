@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { Database } from '@system/db';
+import type { Auth, Database } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler, migrateWithRetry, renderVersionPage, resolveVersion, startServer } from './app.js';
 
@@ -22,6 +22,16 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     },
     async isReady() {
       return opts.ready ?? true;
+    },
+    async openAuth(): Promise<Auth> {
+      return {
+        handle: async () => new Response(null, { status: 404 }),
+        hasMaster: async () => false,
+        createMaster: async () => ({ ok: false, error: 'installed' }),
+        redeemRecoveryCode: async () => ({ ok: false }),
+        setPasswordWithResetToken: async () => null,
+        currentUser: async () => null,
+      };
     },
     async close() {},
   };

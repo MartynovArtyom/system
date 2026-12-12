@@ -1,7 +1,9 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 // Только тип: клиент базы и SQL живут в @system/db (шов, карточка 1.1); здесь — функции, которые он отдаёт.
 import type { Database } from '@system/db';
+import { createRoutes, type Routes } from './routes.js';
 
 /** Полный хеш правки git: SHA-1 (40 знаков) или SHA-256 (64 знака), строчные hex. */
 export const FULL_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -52,11 +54,14 @@ export type Handler = (req: IncomingMessage, res: ServerResponse) => void;
 /** Готова ли Система принимать запросы: база отвечает и миграции применены. Не бросает. */
 export type Readiness = () => Promise<boolean>;
 
-export function createHandler(version: string, isReady: Readiness): Handler {
+export function createHandler(version: string, isReady: Readiness, routes?: Routes): Handler {
   const page = renderVersionPage(version);
   return (req, res) => {
     const path = new URL(req.url ?? '/', 'http://localhost').pathname;
     const method = req.method ?? 'GET';
+
+    // Вход, установщик, восстановление и статика интерфейса (карточка 1.3).
+    if (routes?.(req, res, path, method)) return;
 
     if (method !== 'GET' && method !== 'HEAD') {
       res.writeHead(405, { Allow: 'GET, HEAD', 'Content-Type': 'text/plain; charset=utf-8' });
@@ -92,6 +97,14 @@ export interface StartOptions {
   /** Пауза между попытками, мс (по умолчанию 1000). */
   readonly retryMs?: number;
   readonly log?: (message: string) => void;
+  /** Папка собранного интерфейса; по умолчанию SYSTEM_WEB_DIR, иначе ../web рядом с dist сервера. */
+  readonly webRoot?: string;
+}
+
+/** Где лежит собранный интерфейс apps/web: в образе — /app/web, рядом с /app/dist. */
+export function resolveWebRoot(env: NodeJS.ProcessEnv): string {
+  const fromEnv = env['SYSTEM_WEB_DIR']?.trim();
+  return fromEnv ? fromEnv : fileURLToPath(new URL('../web/', import.meta.url));
 }
 
 /** Код ошибки @system/db «база недоступна» (DB_UNAVAILABLE); здесь строкой, чтобы app.ts брал из шва только тип. */
@@ -129,8 +142,10 @@ export async function startServer(
 ): Promise<{ server: Server; version: string }> {
   const version = resolveVersion(env);
   await migrateWithRetry(db, options);
+  const auth = await db.openAuth();
+  const routes = createRoutes({ auth, webRoot: options.webRoot ?? resolveWebRoot(env) });
   const port = Number(env['PORT'] ?? 3000);
-  const server = createServer(createHandler(version, () => db.isReady()));
+  const server = createServer(createHandler(version, () => db.isReady(), routes));
   server.listen(port, env['HOST']);
   await once(server, 'listening');
   return { server, version };
