@@ -74,7 +74,7 @@ async function controls(page: Page): Promise<Control[]> {
 const kind = (key: string): string =>
   key.startsWith('#')
     ? key.slice(key.indexOf(':'))
-    : key.replace(/-(cabinet|knowledge|system|desk|comp|shelf|projects|chats|processes)$/, '-*');
+    : key.replace(/-(cabinet|knowledge|system|desk|comp|shelf|project|agent|process)$/, '-*');
 
 async function snapshot(page: Page): Promise<string> {
   return `${page.url()}\n${await page.locator('#root').innerHTML()}`;
@@ -82,7 +82,7 @@ async function snapshot(page: Page): Promise<string> {
 
 /** Два набора плиток: свежий (по умолчанию) и со всеми закреплёнными — чтобы были видны ✕, коридор, «Усе вже додано». */
 type Seed = 'fresh' | 'full';
-const ALL_PINNED = ['cabinet', 'knowledge', 'system', 'desk', 'comp', 'shelf', 'projects', 'chats', 'processes'];
+const ALL_PINNED = ['cabinet', 'knowledge', 'system', 'desk', 'comp', 'shelf', 'project', 'agent', 'process'];
 let userSeq = 0;
 
 /** Каждый проход начинается с нового человека: состояние сервера не тянется от прошлого клика. */

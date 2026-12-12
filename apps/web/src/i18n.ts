@@ -38,9 +38,9 @@ const dict = {
   tile_desk: { en: 'Desk', uk: 'Стіл' },
   tile_comp: { en: 'Computer', uk: 'Комп' },
   tile_shelf: { en: 'Shelf', uk: 'Полиця' },
-  tile_projects: { en: 'Projects', uk: 'Проєкти' },
-  tile_chats: { en: 'Chats/agents', uk: 'Чати/агенти' },
-  tile_processes: { en: 'Processes', uk: 'Процеси' },
+  tile_project: { en: 'Project', uk: 'Проєкт' },
+  tile_agent: { en: 'Chat/agent', uk: 'Чат/агент' },
+  tile_process: { en: 'Process', uk: 'Процес' },
 
   // Э11
   tilesTitle: { en: 'Customize home screen', uk: 'Налаштування головного екрана' },

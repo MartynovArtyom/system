@@ -11,7 +11,7 @@ export const BUILTIN_TILES = ['cabinet', 'knowledge', 'system'] as const;
  * Что можно закрепить (Э11 «Добавить плитку»): разделы кабинета Стол, Комп, Полка;
  * проект, агент и процесс — пока проектов, агентов и процессов нет, плитка ведёт на заглушку их раздела.
  */
-export const PINNABLE_TILES = ['desk', 'comp', 'shelf', 'projects', 'chats', 'processes'] as const;
+export const PINNABLE_TILES = ['desk', 'comp', 'shelf', 'project', 'agent', 'process'] as const;
 
 export type BuiltinTile = (typeof BUILTIN_TILES)[number];
 export type PinnableTile = (typeof PINNABLE_TILES)[number];

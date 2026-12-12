@@ -36,7 +36,7 @@ function Corridor(): ReactNode {
   const pinned = tiles.filter((x) => x.group === 'pinned');
   return (
     <nav className="corridor" aria-label={tr('corridor')} data-testid="corridor">
-      <Link to="/home" className="corridor-home" testId="corridor-home">
+      <Link to="/home" className="corridor-home" testId="nav-home">
         {tr('home')}
       </Link>
       {pinned.length > 0 && (
@@ -53,7 +53,7 @@ function Corridor(): ReactNode {
           </ul>
         </div>
       )}
-      <Link to="/cabinet/settings" className="corridor-settings" testId="corridor-settings">
+      <Link to="/cabinet/settings" className="corridor-settings" testId="nav-settings">
         {tr('settings')}
       </Link>
     </nav>
@@ -92,6 +92,7 @@ function BackBar(props: { fallback: string; crumbs: Crumb[] }): ReactNode {
 export function Page(props: {
   testId: string;
   title: string;
+  titleTestId?: string;
   back?: { fallback: string; crumbs: Crumb[] };
   children: ReactNode;
 }): ReactNode {
@@ -100,7 +101,7 @@ export function Page(props: {
       <Corridor />
       <main className="page" data-testid={props.testId}>
         {props.back && <BackBar fallback={props.back.fallback} crumbs={props.back.crumbs} />}
-        <h1>{props.title}</h1>
+        <h1 data-testid={props.titleTestId}>{props.title}</h1>
         {props.children}
       </main>
     </div>

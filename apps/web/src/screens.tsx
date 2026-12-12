@@ -36,18 +36,18 @@ export function HomeScreen(): ReactNode {
     { key: 'groupPinned', group: 'pinned' },
   ];
   return (
-    <Page testId="screen-home" title={tr('homeTitle')}>
+    <Page testId="home" title={tr('homeTitle')}>
       <LangSwitch />
       {groups.map(({ key, group }) => {
         const list = tiles.filter((x) => x.group === group);
         if (list.length === 0) return null;
         return (
-          <section key={group} className="tile-group" data-testid={`tile-group-${group}`}>
+          <section key={group} className="tile-group" data-testid={`tiles-group-${group}`}>
             <h2>{tr(key)}</h2>
             <ul className="tiles">
               {list.map((x) => (
                 <li key={x.id} className="tile">
-                  <Link to={TILE_TARGET[x.id]} className="tile-link" testId={`tile-${x.id}`}>
+                  <Link to={TILE_TARGET[x.id]} className="tile-link" testId={x.group === 'pinned' ? `tile-pinned-${x.id}` : `tile-${x.id}`}>
                     {tr(`tile_${x.id}`)}
                   </Link>
                   {x.removable && (
@@ -55,7 +55,7 @@ export function HomeScreen(): ReactNode {
                       type="button"
                       className="tile-unpin"
                       aria-label={`${tr('unpin')}: ${tr(`tile_${x.id}`)}`}
-                      data-testid={`tile-unpin-${x.id}`}
+                      data-testid={`unpin-${x.id}`}
                       onClick={() => {
                         setUndo({ id: x.id, index: tiles.indexOf(x) });
                         void saveOrder(remove(tiles, x.id));
@@ -140,19 +140,19 @@ export function TilesScreen(): ReactNode {
                         ⋯
                       </button>
                       {menu === x.id && (
-                        <div className="menu" role="menu" data-testid={`tile-menu-list-${x.id}`}>
-                          <button type="button" role="menuitem" data-testid={`tile-left-${x.id}`} onClick={() => apply(move(tiles, x.id, -1))}>
+                        <div className="menu" role="menu" data-testid="tile-menu-list">
+                          <button type="button" role="menuitem" data-testid="tile-menu-move-left" onClick={() => apply(move(tiles, x.id, -1))}>
                             {tr('moveLeft')}
                           </button>
-                          <button type="button" role="menuitem" data-testid={`tile-right-${x.id}`} onClick={() => apply(move(tiles, x.id, 1))}>
+                          <button type="button" role="menuitem" data-testid="tile-menu-move-right" onClick={() => apply(move(tiles, x.id, 1))}>
                             {tr('moveRight')}
                           </button>
                           {x.removable ? (
-                            <button type="button" role="menuitem" data-testid={`tile-remove-${x.id}`} onClick={() => apply(remove(tiles, x.id))}>
+                            <button type="button" role="menuitem" data-testid="tile-menu-remove" onClick={() => apply(remove(tiles, x.id))}>
                               {tr('remove')}
                             </button>
                           ) : (
-                            <span className="hint" data-testid={`tile-builtin-hint-${x.id}`}>
+                            <span className="hint" data-testid="menu-builtin-hint">
                               {tr('builtinHint')}
                             </span>
                           )}
@@ -173,7 +173,7 @@ export function TilesScreen(): ReactNode {
             <ul>
               {candidates.map((id) => (
                 <li key={id}>
-                  <button type="button" data-testid={`add-tile-${id}`} onClick={() => apply(add(tiles, id))}>
+                  <button type="button" data-testid={`tiles-add-${id}`} onClick={() => apply(add(tiles, id))}>
                     {tr(`tile_${id}`)}
                   </button>
                 </li>
@@ -198,19 +198,19 @@ export function TilesScreen(): ReactNode {
 export function CabinetScreen(): ReactNode {
   const { tr } = useApp();
   return (
-    <Page testId="screen-cabinet" title={tr('cabinetTitle')} back={{ fallback: '/home', crumbs: [{ label: CABINET }] }}>
+    <Page testId="cabinet" title={tr('cabinetTitle')} back={{ fallback: '/home', crumbs: [{ label: CABINET }] }}>
       <div className="room">
-        <Link to="/stub/desk" className="zone zone-desk" testId="zone-desk">
+        <Link to="/stub/desk" className="zone zone-desk" testId="cabinet-desk">
           <strong>{tr('zoneDesk')}</strong>
           <span>{tr('zoneDeskEmpty')}</span>
         </Link>
-        <Link to="/cabinet/comp" className="zone" testId="zone-comp">
+        <Link to="/cabinet/comp" className="zone" testId="cabinet-comp">
           <strong>{tr('zoneComp')}</strong>
         </Link>
-        <Link to="/cabinet/shelf" className="zone" testId="zone-shelf">
+        <Link to="/cabinet/shelf" className="zone" testId="cabinet-shelf">
           <strong>{tr('zoneShelf')}</strong>
         </Link>
-        <Link to="/cabinet/settings" className="zone" testId="zone-settings">
+        <Link to="/cabinet/settings" className="zone" testId="cabinet-settings">
           <strong>{tr('zoneSettings')}</strong>
         </Link>
       </div>
@@ -229,7 +229,7 @@ export function CompScreen(): ReactNode {
     >
       <ul className="list">
         <li>
-          <Link to="/stub/chats" testId="comp-chats">
+          <Link to="/stub/chats" testId="comp-shared-chats">
             {tr('compChats')}
           </Link>
         </li>
@@ -239,7 +239,7 @@ export function CompScreen(): ReactNode {
           </Link>
         </li>
         <li>
-          <Link to="/stub/processes" testId="comp-processes">
+          <Link to="/stub/processes" testId="comp-create-process">
             {tr('compProcesses')}
           </Link>
         </li>
@@ -276,7 +276,7 @@ export function SettingsScreen(): ReactNode {
   const { tr } = useApp();
   return (
     <Page
-      testId="screen-settings"
+      testId="cabinet-settings-page"
       title={tr('settingsTitle')}
       back={{ fallback: '/cabinet', crumbs: [{ label: CABINET, to: '/cabinet' }, { label: 'settingsTitle' }] }}
     >
@@ -306,7 +306,7 @@ const ROOM_GROUPS: { key: Key; rooms: string[] }[] = [
 export function SystemScreen(): ReactNode {
   const { tr, me } = useApp();
   return (
-    <Page testId="screen-system" title={tr('systemTitle')} back={{ fallback: '/home', crumbs: [{ label: 'systemTitle' }] }}>
+    <Page testId="system-section" title={tr('systemTitle')} back={{ fallback: '/home', crumbs: [{ label: 'systemTitle' }] }}>
       {ROOM_GROUPS.map((g) => (
         <section key={g.key} className="room-group">
           <h2>{tr(g.key)}</h2>
@@ -357,7 +357,7 @@ export function StubScreen(props: { name: string }): ReactNode {
   }
   const crumbs = stub.parent ? [stub.parent, { label: stub.title }] : [{ label: stub.title }];
   return (
-    <Page testId={`screen-stub-${props.name}`} title={tr(stub.title)} back={{ fallback: stub.parent?.to ?? '/home', crumbs }}>
+    <Page testId={`screen-stub-${props.name}`} titleTestId="stub-title" title={tr(stub.title)} back={{ fallback: stub.parent?.to ?? '/home', crumbs }}>
       {null}
     </Page>
   );

@@ -1,5 +1,5 @@
 /** Плитки на стороне интерфейса: та же модель, что у сервера (apps/server/src/tiles.ts), сервер — источник правды. */
-export const PINNABLE = ['desk', 'comp', 'shelf', 'projects', 'chats', 'processes'] as const;
+export const PINNABLE = ['desk', 'comp', 'shelf', 'project', 'agent', 'process'] as const;
 export type TileId = 'cabinet' | 'knowledge' | 'system' | (typeof PINNABLE)[number];
 
 export interface Tile {
@@ -16,9 +16,9 @@ export const TILE_TARGET: Record<TileId, string> = {
   desk: '/stub/desk',
   comp: '/cabinet/comp',
   shelf: '/cabinet/shelf',
-  projects: '/stub/projects',
-  chats: '/stub/chats',
-  processes: '/stub/processes',
+  project: '/stub/projects',
+  agent: '/stub/chats',
+  process: '/stub/processes',
 };
 
 export const order = (tiles: readonly Tile[]): TileId[] => tiles.map((x) => x.id);

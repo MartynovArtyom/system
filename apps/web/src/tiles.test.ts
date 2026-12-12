@@ -23,7 +23,7 @@ describe('плитки в интерфейсе', () => {
     expect(remove(tiles, 'desk')).toEqual(['cabinet', 'knowledge', 'comp']);
     const without = tiles.filter((x) => x.id !== 'desk');
     expect(restoreAt(without, 'desk', 2)).toEqual(['cabinet', 'knowledge', 'desk', 'comp']);
-    expect(addable(tiles)).toEqual(['shelf', 'projects', 'chats', 'processes']);
+    expect(addable(tiles)).toEqual(['shelf', 'project', 'agent', 'process']);
   });
 
   it('у каждой строки словаря есть EN и UK', () => {
