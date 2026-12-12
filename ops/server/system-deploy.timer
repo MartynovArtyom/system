@@ -1,0 +1,9 @@
+[Unit]
+Description=Система: раз в 2 минуты спросить у сторожа годную версию
+
+[Timer]
+OnCalendar=*:0/2
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
