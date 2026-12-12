@@ -29,6 +29,7 @@ case "$url" in
     [[ -f "$T/net-down" ]] && exit 6
     cat "$T/body" > "$out"; cat "$T/code" ;;
   http://127.0.0.1:3001/*) [[ -f "$T/bad-candidate" ]] && exit 22
+    [[ -s "$T/unreadable" ]] && { echo "процесс не от root не прочтёт: $(head -n 3 "$T/unreadable" | tr '\n' ' ')" >&2; exit 22; }
     if [[ -s "$T/not-ready" ]]; then sed -i 1d "$T/not-ready"; exit 22; fi # столько раз /health ещё не готов
     v="$(cat "$T/candidate")"; echo "{\"status\":\"ok\",\"version\":\"$v\"}" ;;
   http://127.0.0.1:3000/*) v="$(cat "$T/site")"; [[ -f "$T/bad-site" && "$v" == "$(cat "$T/bad-site")" ]] && exit 22
@@ -58,7 +59,10 @@ case "$*" in
               volumes: [{type: "volume", source: "db-data", target: "/var/lib/postgresql/data", volume: {}}],
               healthcheck: {test: ["CMD-SHELL", "pg_isready -h 127.0.0.1"], interval: "5s"}}'; else cat; fi \
       | jq "$(cat "$T/compose-edit" 2>/dev/null || echo .)" ;;
-  compose*' build') [[ ! -f "$T/bad-build" ]] ;;
+  compose*' build') [[ -f "$T/bad-build" ]] && exit 1
+    # Права файлов переходят в образ, процесс там не root: запоминаем то, что он не прочтёт.
+    dir="$(sed -E 's/.*--project-directory ([^ ]+).*/\1/' <<<"$*")"
+    find "$dir" \( -type f ! -perm -o=r -o -type d ! -perm -o=rx \) > "$T/unreadable" ;;
   compose*' exec -T db pg_isready '*) [[ ! -f "$T/bad-db" ]] ;;
   compose*' exec -T db pg_dumpall '*) [[ -f "$T/bad-dump" ]] && exit 1; [[ -f "$T/bad-empty-dump" ]] || echo 'CREATE TABLE t();' ;;
   compose*' up '*' db') ;;
@@ -314,5 +318,15 @@ run_main; check 'main: запрещённый compose, отказ' 1 "$C"; rm "$
 grep -q 'compose: запрещено' "$T/out" || fail 'main: отказ не от проверки compose'
 grep -Eq ' build$| up |^run ' "$T/docker.log" && fail 'main: сборка или запуск после отказа'
 run_main; check 'main: новый верх main разворачивается' 0 "$D"; no_watcher 'main: новый верх'
+
+# Права файлов версии: сборка не от root обязана их прочитать, а файл 640 стенд обязан заметить.
+mode="$(stat -c %a "$T/root/releases/$D" "$T/root/releases/$D/docker-compose.yml" | tr '\n' ' ')"
+[[ "$mode" == '755 644 ' && ! -s "$T/unreadable" ]] || fail "файлы версии не прочитает пользователь образа: права $mode"
+pass=$((pass + 1)); echo 'ok: файлы версии читаются в образе не от root'
+chmod 640 "$T/root/releases/$D/docker-compose.yml"
+docker compose --project-directory "$T/root/releases/$D" build
+grep -q '/docker-compose.yml$' "$T/unreadable" || fail 'стенд не заметил файл 640'
+! curl http://127.0.0.1:3001/health > "$T/out" 2>&1 || fail 'с файлом 640 боковая сборка не должна отвечать'
+pass=$((pass + 1)); echo 'ok: файл 640 в рабочей копии ловится на боковой проверке'
 
 echo "Прошло: $pass"
