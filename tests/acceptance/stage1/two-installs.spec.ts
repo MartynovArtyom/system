@@ -34,6 +34,10 @@ const suffix = randomBytes(3).toString('hex');
 const A: Install = { name: `system-a-${suffix}`, port: 3101, base: 'http://127.0.0.1:3101', envDir: '' };
 const B: Install = { name: `system-b-${suffix}`, port: 3102, base: 'http://127.0.0.1:3102', envDir: '' };
 
+// Идентификатор записи: UUID или длинный шестнадцатеричный/числовой код. В пути — только сегмент целиком.
+const ID_IN_PATH = /\/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\d+)(?:\/|$)/i;
+const ID_IN_BODY = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+
 function compose(inst: Install, args: string[]): string {
   return execFileSync('docker', ['compose', '-p', inst.name, ...args], {
     cwd: REPO,
@@ -211,32 +215,62 @@ test('Т01.04: из установки А нельзя найти или отк�
 
   // Сессия Б не принимается в А. Обе установки на одном хосте (127.0.0.1, разные порты), а cookie
   // в браузере привязаны к хосту, не к порту: браузер, вошедший в Б, отправляет её cookie и в А.
-  // Тест собирает запросы интерфейса Б с идентификаторами записей, чтобы повторить их в А.
+  // Тест собирает запросы данных интерфейса Б (fetch/xhr, не статику) и идентификаторы записей из их
+  // ответов, чтобы повторить запросы в А. Ожидание к коду 1.9: экраны HOME и SYSTEM_PEOPLE получают данные
+  // запросами fetch/xhr, а в ответах есть идентификаторы записей (хотя бы учётной записи Мастера).
   const ctxB = await context(browser, B);
   try {
     const pageB = await ctxB.newPage();
-    const urlsB = new Set<string>();
+    const dataB = new Set<string>();
+    const idPathsB = new Set<string>();
+    const idsB = new Set<string>();
+    const reads: Promise<void>[] = [];
     pageB.on('response', (r) => {
       const u = new URL(r.url());
-      if (u.origin === new URL(B.base).origin && r.request().method() === 'GET' && /\/[0-9a-f-]{8,}|\/\d+(\/|$)/i.test(u.pathname)) urlsB.add(u.pathname + u.search);
+      const kind = r.request().resourceType();
+      if (u.origin !== new URL(B.base).origin || r.request().method() !== 'GET' || !r.ok()) return;
+      if (kind !== 'fetch' && kind !== 'xhr') return;
+      const path = u.pathname + u.search;
+      dataB.add(path);
+      if (ID_IN_PATH.test(u.pathname)) idPathsB.add(path);
+      reads.push(
+        r.text().then(
+          (body) => {
+            for (const m of body.matchAll(ID_IN_BODY)) idsB.add(m[0].toLowerCase());
+          },
+          () => undefined,
+        ),
+      );
     });
     await submitLogin(pageB, B.master!.email, B.master!.password);
     await expectSignedIn(pageB);
-    for (const path of [HOME, SYSTEM_PEOPLE]) await pageB.goto(path);
+    for (const path of [HOME, SYSTEM_PEOPLE]) {
+      await pageB.goto(path);
+      await pageB.waitForLoadState('networkidle');
+    }
+    await Promise.all(reads);
+    expect(dataB.size, `интерфейс ${B.name} не сделал ни одного запроса данных (fetch/xhr) на ${HOME} и ${SYSTEM_PEOPLE}`).toBeGreaterThan(0);
+    expect(idsB.size, `в ответах данных ${B.name} нет ни одного идентификатора записи — проверять нечего`).toBeGreaterThan(0);
 
     const inA = await ctxB.newPage();
     await inA.goto(`${A.base}${HOME}`);
     await expect(inA.getByTestId('home'), `сессия ${B.name} принята в ${A.name}`).toHaveCount(0);
 
-    // Прямые запросы с идентификаторами записей Б в А (с сессией Мастера А) — «не найдено».
+    // Те же запросы данных в А с сессией Мастера А: адреса с идентификатором записи Б — «не найдено»,
+    // а ни в одном ответе А нет идентификаторов записей Б.
     const ctxA = await context(browser, A);
     try {
       const pageA = await ctxA.newPage();
       await submitLogin(pageA, A.master!.email, A.master!.password);
       await expectSignedIn(pageA);
-      for (const path of urlsB) {
+      for (const path of dataB) {
         const answer = await ctxA.request.get(`${A.base}${path}`, { failOnStatusCode: false, maxRedirects: 0 });
-        expect([403, 404], `${A.name} отдал запись ${B.name} по ${path}: ${answer.status()}`).toContain(answer.status());
+        if (idPathsB.has(path)) {
+          expect([403, 404], `${A.name} отдал запись ${B.name} по ${path}: ${answer.status()}`).toContain(answer.status());
+        }
+        const body = (await answer.text()).toLowerCase();
+        const leaked = [...idsB].filter((id) => body.includes(id));
+        expect(leaked, `${A.name} по ${path} вернул идентификаторы записей ${B.name}`).toEqual([]);
       }
     } finally {
       await ctxA.close();
