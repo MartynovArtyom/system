@@ -180,7 +180,9 @@ main() {
   git -C "$REPO" worktree remove --force "$RELEASES/$approved" 2>/dev/null || true
   rm -rf "${RELEASES:?}/$approved"
   git -C "$REPO" worktree prune
-  git -C "$REPO" worktree add --quiet --detach "$RELEASES/$approved" "$approved" \
+  # Права файлов версии попадают в образ, а сервер там работает не от root: с umask 027 он их не прочтёт.
+  # На сервере их по-прежнему закрывает каталог $ROOT (750).
+  (umask 022; git -C "$REPO" worktree add --quiet --detach "$RELEASES/$approved" "$approved") \
     || reject "$approved" "не удалось получить файлы версии"
   actual="$(git -C "$RELEASES/$approved" rev-parse HEAD)"
   [[ "$actual" == "$approved" ]] || die "хеш файлов $actual не равен годному $approved, стоп"

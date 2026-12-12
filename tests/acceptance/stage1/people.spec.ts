@@ -17,12 +17,18 @@ import {
   toBase,
 } from './support/people';
 import { CABINET_SETTINGS, SYSTEM_PEOPLE } from './support/paths';
-import { linkFrom } from './support/smtp';
+import { linkFrom, startReceiver, type Receiver } from './support/smtp';
+
+// Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
+// а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
+test.use({ actionTimeout: 5_000, navigationTimeout: 15_000 });
 
 // Карточка 1.0, пункт 3: приёмочные тесты карточки 1.4 «Приглашения, люди, почта» (#39).
-// Строки ТЗ: Т03.04, Т03.07, Т03.09, Т01.13, Т01.14, Т01.15 (рев. 524) и Т03.13 (рев. 527, п. 8 карточки).
+// Строки ТЗ: Т03.04, Т03.07, Т03.09, Т01.13, Т01.14, Т01.15 (рев. 524), Т03.13 (рев. 527, п. 8 карточки)
+// и Т01.19 (рев. 533: сертификат сервера почты, имя и ключ только по шифрованному соединению).
 // Экраны: Э02 Принятие приглашения, Э81 Люди, Э84 Сторонние сервисы («Почтовый сервис»).
-// Письма ловит SMTP-приёмник внутри теста (support/smtp.ts). Т03.12 сюда не входит (решение тимлида).
+// Письма ловит SMTP-приёмник внутри теста (support/smtp.ts): STARTTLS с самоподписанным сертификатом,
+// который Мастер вводит в поле «сертификат сервера (PEM)». Т03.12 сюда не входит (решение тимлида).
 // Тесты файла идут по порядку: первый проверяет состояние «почта не подключена», дальше почту подключают.
 // Пометки «ждём падения» — в tests/expected-fail.json под карточкой 1.4.
 
@@ -65,8 +71,117 @@ test('Т01.13: письмо Системы (приглашение) доходи
     expect(mail.to, 'письмо ушло не тому адресату').toContain(email);
     expect(mail.authUser, 'Система вошла в почтовый сервис не под заданным именем').toBe(settings.user);
     expect(mail.authPass, 'Система вошла в почтовый сервис не с заданным ключом').toBe(settings.key);
+    expect(mail.secure, 'письмо с именем и ключом ушло по открытому соединению').toBe(true);
     expect(mail.from.toLowerCase(), 'отправитель не тот, что задан в настройках').toBe(settings.from);
     expect(() => linkFrom(mail, baseUrl()), 'в письме-приглашении нет ссылки').not.toThrow();
+  } finally {
+    await master.context.close();
+  }
+});
+
+/** Ждёт, что Система подключилась к приёмнику после попытки отправки, и даёт ей время на повторы. */
+async function expectAttempt(rx: Receiver, connectionsBefore: number, what: string): Promise<void> {
+  await expect.poll(() => rx.connections, { message: `Система не пыталась отправить письмо (${what})`, timeout: 15_000 }).toBeGreaterThan(connectionsBefore);
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+}
+
+function expectNoKey(rx: Receiver, key: string, email: string, what: string): void {
+  expect(rx.mails.filter((m) => m.to.includes(email.toLowerCase())), `письмо ушло (${what})`).toEqual([]);
+  expect(rx.auths.filter((a) => a.pass === key), `ключ почты пришёл на сервер (${what})`).toEqual([]);
+}
+
+test('Т01.19: с сертификатом сервера в поле настроек письмо уходит на почтовый сервер с собственным сертификатом', async ({ browser }) => {
+  const master = await masterPage(browser);
+  try {
+    const settings = newMailSettings();
+    const email = externalEmail('owncert');
+    const mail = await inviteByMail(master.page, email, settings); // приёмник с самоподписанным сертификатом, он в поле
+    expect(mail.secure, 'письмо ушло без шифрования').toBe(true);
+    expect(mail.authUser, 'Система вошла не под заданным именем').toBe(settings.user);
+    expect(mail.authPass, 'Система вошла не с заданным ключом').toBe(settings.key);
+    await openMailService(master.page);
+    expect((await master.page.getByTestId('mail-server-cert').inputValue()).trim(), 'сертификат сервера не сохранился в настройках').toBe((await getReceiver()).certPem.trim());
+  } finally {
+    await master.context.close();
+  }
+});
+
+test('Т01.19: при заданных имени и ключе на сервер без шифрования письмо не уходит и ключ туда не передаётся', async ({ browser }) => {
+  const master = await masterPage(browser);
+  const plain = await startReceiver({ tls: 'none' });
+  try {
+    await withLock('mail', async () => {
+      const settings = newMailSettings();
+      const email = externalEmail('plain');
+      await configureMail(master.page, settings, plain, '');
+      const before = plain.connections;
+      await invite(master.page, email);
+      await expectAttempt(plain, before, 'сервер без шифрования');
+      expectNoKey(plain, settings.key, email, 'сервер без шифрования');
+    });
+  } finally {
+    await plain.close();
+    await master.context.close();
+  }
+});
+
+test('Т01.19: в настройках почты нет выключателя проверки сертификата — ни на экране, ни на сервере', async ({ browser }) => {
+  const master = await masterPage(browser);
+  const page = master.page;
+  try {
+    await withLock('mail', async () => {
+      const rx = await getReceiver();
+      const settings = newMailSettings();
+
+      // На экране: в форме почтового сервиса нет флажков и переключателей.
+      await openMailService(page);
+      // Форма — ближайший общий предок поля адреса и кнопки «Сохранить».
+      const form = page.locator('*:has([data-testid="mail-host"]):has([data-testid="mail-save"])').last();
+      await expect(form, 'не нашлась форма почтового сервиса').toBeVisible();
+      await expect(form.locator('input[type="checkbox"], [role="switch"], [role="checkbox"]'), 'в форме почты есть флажок или переключатель').toHaveCount(0);
+
+      // Без сертификата в поле самоподписанный сервер не проходит проверку: письмо не уходит, ключ не передаётся.
+      const saving = page.waitForRequest((r) => new URL(r.url()).origin === new URL(baseUrl()).origin && ['POST', 'PUT', 'PATCH'].includes(r.method()) && (r.postData() ?? '').includes(settings.user));
+      await configureMail(page, settings, rx, '');
+      const saveRequest = await saving;
+      const email = externalEmail('nocert');
+      const before = rx.connections;
+      await invite(page, email);
+      await expectAttempt(rx, before, 'чужой сертификат, поле пустое');
+      expectNoKey(rx, settings.key, email, 'чужой сертификат, поле пустое');
+
+      // На сервере: запрос сохранения с полем, выключающим проверку, получает отказ.
+      // Тело запроса сохранения — JSON или поля формы; лишнее поле добавляется в том же виде.
+      const raw = saveRequest.postData() ?? '';
+      const isJson = /json/i.test((await saveRequest.allHeaders())['content-type'] ?? '');
+      const body: Record<string, unknown> = isJson ? (JSON.parse(raw) as Record<string, unknown>) : Object.fromEntries(new URLSearchParams(raw));
+      expect(Object.keys(body).length, 'не удалось прочитать запрос сохранения настроек почты').toBeGreaterThan(0);
+      const headers = Object.fromEntries(
+        Object.entries(await saveRequest.allHeaders()).filter(([k]) => !/^(host|content-length|cookie|connection|:)/i.test(k)),
+      );
+      const switches: Record<string, unknown>[] = [
+        { rejectUnauthorized: false },
+        { tlsRejectUnauthorized: false },
+        { verifyCertificate: false },
+        { verifyTls: false },
+        { insecure: true },
+        { skipTlsVerify: true },
+        { allowSelfSigned: true },
+        { allowInsecure: true },
+        ...(isJson ? [{ tls: { rejectUnauthorized: false } }] : []),
+      ];
+      for (const extra of switches) {
+        const answer = await page.request.fetch(saveRequest.url(), {
+          method: saveRequest.method(),
+          headers,
+          data: isJson ? { ...body, ...extra } : new URLSearchParams(Object.entries({ ...body, ...extra }).map(([k, v]) => [k, String(v)])).toString(),
+          failOnStatusCode: false,
+          maxRedirects: 0,
+        });
+        expect(answer.status(), `сервер принял настройки почты с полем ${JSON.stringify(extra)}`).toBeGreaterThanOrEqual(400);
+        expect(answer.status(), `сервер принял настройки почты с полем ${JSON.stringify(extra)}`).toBeLessThan(500);
+      }
+    });
   } finally {
     await master.context.close();
   }
