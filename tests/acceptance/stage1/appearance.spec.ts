@@ -1,0 +1,227 @@
+/// <reference lib="dom" />
+// Код внутри page.evaluate исполняется в браузере: для его типов подключена библиотека DOM.
+import type { Page } from '@playwright/test';
+import { expect, test } from '../../support/test';
+import { baseUrl, loginAsMaster } from './support/install';
+import { acceptInvitation, externalEmail, inviteLink, masterPage, signInAsInvitedUser } from './support/people';
+import {
+  CABINET,
+  CABINET_COMP,
+  CABINET_SETTINGS,
+  CABINET_SHELF,
+  HOME,
+  HOME_TILES,
+  LOGIN,
+  SYSTEM,
+  SYSTEM_APPEARANCE,
+  SYSTEM_PEOPLE,
+  SYSTEM_SERVICES,
+} from './support/paths';
+import { signInAsMaster } from './support/session';
+
+// Карточка 1.0, пункт 3: приёмочные тесты карточки 1.6 «Язык и оформление» (#40).
+// Строки ТЗ (рев. 524): Т04.19, Т04.20, Т04.21, Т04.22, Т04.23. Экран: Э89 (без части «правила пользования»).
+// Т04.18 (описание стиля в docs/style.md) браузером не проверяется: это файл, его смотрят ревьюер и сверщик этапа.
+// Язык страницы тест читает из атрибута lang у <html> («en» / «uk»); переключатель — на главном экране.
+// Тесты, где нужен второй человек (не-Мастер, новый человек), опираются на приглашения карточки 1.4.
+// Пометки «ждём падения» — в tests/expected-fail.json под карточкой 1.6.
+
+const SCREENS = [HOME, HOME_TILES, CABINET, CABINET_COMP, CABINET_SHELF, CABINET_SETTINGS, SYSTEM, SYSTEM_PEOPLE, SYSTEM_SERVICES, SYSTEM_APPEARANCE];
+const CYRILLIC = /[А-Яа-яЁёІіЇїЄєҐґ]/;
+// Ключ словаря в сыром виде: текст элемента целиком вида «cabinet.settings.title».
+const RAW_KEY = /^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$/i;
+
+const lang = (page: Page) => page.evaluate(() => document.documentElement.lang.toLowerCase().split('-')[0] ?? '');
+
+/** Строки текста страницы, которые выглядят как ключи словаря. */
+async function rawKeys(page: Page): Promise<string[]> {
+  return page.evaluate((src) => {
+    const re = new RegExp(src, 'i');
+    const found: string[] = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const t = (n.textContent ?? '').trim();
+      if (t && !t.includes('@') && re.test(t)) found.push(t);
+    }
+    return found;
+  }, RAW_KEY.source);
+}
+
+/** Язык страницы: атрибут lang, текст на этом языке (без кириллицы в en, с кириллицей в uk), без сырых ключей словаря. */
+async function expectLanguage(page: Page, to: 'en' | 'uk', where: string): Promise<string> {
+  expect(await lang(page), `${where}: язык страницы не ${to}`).toBe(to);
+  const text = (await page.locator('body').innerText()).replace(/\s+/g, ' ').trim();
+  expect(text, `${where}: пустая страница`).not.toBe('');
+  if (to === 'en') expect(text, `${where}: в английском интерфейсе есть кириллица: ${text.slice(0, 200)}`).not.toMatch(CYRILLIC);
+  else expect(text, `${where}: в украинском интерфейсе нет украинского текста`).toMatch(CYRILLIC);
+  expect(await rawKeys(page), `${where}: на экране ключи словаря вместо текста`).toEqual([]);
+  return text;
+}
+
+async function switchLanguage(page: Page, to: 'en' | 'uk'): Promise<void> {
+  await page.goto(HOME);
+  await page.getByTestId(`lang-${to}`).click();
+  await expect.poll(() => lang(page), { message: `переключатель на главном экране не сменил язык на ${to}` }).toBe(to);
+}
+
+async function setInstallLanguage(page: Page, to: 'en' | 'uk'): Promise<void> {
+  await page.goto(SYSTEM);
+  await page.getByTestId('system-room-appearance').click();
+  await expect(page.getByTestId('appearance-page'), 'комната «Оформление» не открылась').toBeVisible();
+  await page.getByTestId('appearance-language').selectOption(to);
+  await page.getByTestId('appearance-language-save').click();
+  await expect(page.getByTestId('appearance-saved'), 'язык встречи не сохранился').toBeVisible();
+}
+
+test('Т04.21: весь интерфейс переключается между английским и украинским', async ({ browser, page }) => {
+  await signInAsMaster(page, browser);
+  const texts: Record<string, Record<string, string>> = { en: {}, uk: {} };
+  for (const to of ['uk', 'en'] as const) {
+    await switchLanguage(page, to);
+    for (const screen of SCREENS) {
+      await page.goto(screen);
+      texts[to]![screen] = await expectLanguage(page, to, screen);
+    }
+  }
+  for (const screen of SCREENS) expect(texts.uk![screen], `${screen}: украинский текст совпадает с английским`).not.toBe(texts.en![screen]);
+  // Экраны до входа (вход, приглашение) идут на языке встречи — их текст на обоих языках проверяет Т04.22.
+});
+
+test('Т04.23: человек сменил язык на главном экране, вышел и вошёл с другого браузера — язык сохранён', async ({ browser, page }) => {
+  await signInAsMaster(page, browser);
+  await switchLanguage(page, 'uk');
+  // «Выйти» — внизу настроек кабинета (Э95).
+  await page.goto(CABINET_SETTINGS);
+  await page.getByTestId('settings-logout').click();
+  await expect(page.getByTestId('login-form'), '«Выйти» не вернул на вход').toBeVisible();
+
+  const context = await browser.newContext({ baseURL: baseUrl() });
+  try {
+    const other = await context.newPage();
+    await loginAsMaster(other, browser);
+    await other.goto(HOME);
+    expect(await lang(other), 'после выхода и входа с другого браузера язык не сохранился').toBe('uk');
+    await switchLanguage(other, 'en');
+  } finally {
+    await context.close();
+  }
+});
+
+test('Т04.22: после выбора языка встречи экран входа и первый вход нового человека идут на этом языке', async ({ browser }) => {
+  const master = await masterPage(browser);
+  try {
+    for (const to of ['uk', 'en'] as const) {
+      await setInstallLanguage(master.page, to);
+
+      const context = await browser.newContext({ baseURL: baseUrl() });
+      try {
+        const page = await context.newPage();
+        await page.goto(LOGIN);
+        await expectLanguage(page, to, `экран входа (язык встречи ${to})`);
+      } finally {
+        await context.close();
+      }
+
+      const link = await inviteLink(master.page, externalEmail(`lang-${to}`));
+      const accepted = await acceptInvitation(browser, link, async (invitePage) => {
+        await expectLanguage(invitePage, to, `страница приглашения (язык встречи ${to})`);
+      });
+      try {
+        await accepted.page.goto(HOME);
+        await expectLanguage(accepted.page, to, `первый вход нового человека (язык встречи ${to})`);
+      } finally {
+        await accepted.context.close();
+      }
+    }
+  } finally {
+    await master.context.close();
+  }
+});
+
+test('Т04.22: язык встречи и оформление задаёт Мастер — человек без права Э89 не открывает', async ({ browser, page }) => {
+  await signInAsInvitedUser(page, browser);
+  await page.goto(SYSTEM_APPEARANCE);
+  await expect(page.getByTestId('appearance-page'), 'человек без права открыл «Оформление, язык»').toHaveCount(0);
+  await expect(page.getByTestId('appearance-language'), 'человеку без права доступен выбор языка встречи').toHaveCount(0);
+});
+
+// PNG 1×1, непрозрачный пиксель.
+const LOGO_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+const BRAND = { hex: '#1f6f5c', rgb: 'rgb(31, 111, 92)' };
+
+async function expectBrand(page: Page, where: string): Promise<void> {
+  const logo = page.getByTestId('brand-logo');
+  await expect(logo, `${where}: нет логотипа компании`).toBeVisible();
+  // brand-logo — <img> (договор в #40): проверяется, что картинка загрузилась.
+  expect(await logo.evaluate((el) => el.tagName.toLowerCase()), `${where}: brand-logo не картинка <img>`).toBe('img');
+  await expect
+    .poll(() => logo.evaluate((el) => el instanceof HTMLImageElement && el.complete && el.naturalWidth > 0), { message: `${where}: логотип не загрузился` })
+    .toBe(true);
+  const color = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--brand-primary').trim().toLowerCase());
+  expect([BRAND.hex, BRAND.rgb], `${where}: цвет бренда не применён (--brand-primary = «${color}»)`).toContain(color);
+}
+
+test('Т04.19: заданные цвета и логотип компании применяются во всех разделах и на входе', async ({ browser }) => {
+  const master = await masterPage(browser);
+  const page = master.page;
+  try {
+    await page.goto(SYSTEM);
+    await page.getByTestId('system-room-appearance').click();
+    await expect(page.getByTestId('appearance-page')).toBeVisible();
+    await page.getByTestId('appearance-color-primary').fill(BRAND.hex);
+    await page.getByTestId('appearance-logo').setInputFiles({ name: 'logo.png', mimeType: 'image/png', buffer: LOGO_PNG });
+    await page.getByTestId('appearance-save').click();
+    await expect(page.getByTestId('appearance-saved'), 'оформление не сохранилось').toBeVisible();
+
+    for (const screen of [HOME, CABINET, SYSTEM]) {
+      await page.goto(screen);
+      await expectBrand(page, screen);
+    }
+  } finally {
+    await master.context.close();
+  }
+  const context = await browser.newContext({ baseURL: baseUrl() });
+  try {
+    const page2 = await context.newPage();
+    await page2.goto(LOGIN);
+    await expectBrand(page2, 'экран входа');
+  } finally {
+    await context.close();
+  }
+});
+
+test('Т04.20: в интерфейсе нет 3D-сцен и декоративных анимаций', async ({ browser, page }) => {
+  await signInAsMaster(page, browser);
+  for (const screen of SCREENS) {
+    await page.goto(screen);
+    await expectNoDecoration(page, screen);
+  }
+  // Экран входа — без сессии, в отдельном контексте (вошедшего человека вход может увести на главный).
+  const context = await browser.newContext({ baseURL: baseUrl() });
+  try {
+    const loginPage = await context.newPage();
+    await loginPage.goto(LOGIN);
+    await expect(loginPage.getByTestId('login-form'), 'экран входа не открылся').toBeVisible();
+    await expectNoDecoration(loginPage, 'экран входа');
+  } finally {
+    await context.close();
+  }
+});
+
+async function expectNoDecoration(page: Page, where: string): Promise<void> {
+  // Анимации, которые стартуют после загрузки (появление, спиннер), должны успеть начаться.
+  await page.waitForLoadState('networkidle');
+  await page.waitForTimeout(500);
+  await expect(page.locator('canvas'), `${where}: на экране canvas (3D/графическая сцена)`).toHaveCount(0);
+  // Разрешены только переходы состояния до 200 мс (карточка 1.6); бесконечных и длинных анимаций нет.
+  // Уже закончившиеся короткие переходы getAnimations не возвращает; бесконечные и идущие — возвращает.
+  const long = await page.evaluate(() =>
+    document.getAnimations().flatMap((a) => {
+      const t = a.effect?.getComputedTiming();
+      if (!t) return [];
+      const duration = typeof t.duration === 'number' ? t.duration : 0;
+      return t.iterations === Infinity || duration > 200 ? [`${a.constructor.name} ${duration} мс × ${t.iterations}`] : [];
+    }),
+  );
+  expect(long, `${where}: анимации дольше 200 мс или бесконечные`).toEqual([]);
+}
