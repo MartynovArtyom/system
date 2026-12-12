@@ -1,0 +1,125 @@
+// Интеграционные тесты шва на настоящем PostgreSQL (карточка 1.1, п. 6).
+// Адрес тестовой базы — TEST_DATABASE_URL (в CI — сервис postgres задачи ci). В CI без него тесты
+// падают, а не пропускаются; локально без него пропускаются с пометкой.
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import pg from 'pg';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { listMigrations, openDatabase, DEFAULT_MIGRATIONS_DIR } from './index.js';
+
+const url = process.env['TEST_DATABASE_URL'] ?? '';
+if (url === '' && process.env['CI']) {
+  throw new Error('TEST_DATABASE_URL не задан: в CI интеграционные тесты базы обязаны идти на настоящем PostgreSQL');
+}
+
+const quiet = () => undefined;
+
+describe.skipIf(url === '')('шов к базе на настоящем PostgreSQL', () => {
+  const admin = new pg.Client({ connectionString: url });
+
+  async function resetSchema(): Promise<void> {
+    await admin.query('DROP SCHEMA public CASCADE');
+    await admin.query('CREATE SCHEMA public');
+  }
+
+  async function tables(): Promise<string[]> {
+    const r = await admin.query<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1");
+    return r.rows.map((x) => x.tablename);
+  }
+
+  beforeAll(async () => {
+    await admin.connect();
+  });
+  afterAll(async () => {
+    await admin.end();
+  });
+  beforeEach(resetSchema);
+
+  it('пустая база: не готова, после миграций готова, в ней только учёт миграций', async () => {
+    const db = openDatabase({ connectionString: url }, { log: quiet });
+    try {
+      expect(await db.isReady()).toBe(false);
+      const applied = await db.migrate();
+      expect(applied).toEqual(await listMigrations(DEFAULT_MIGRATIONS_DIR));
+      expect(await db.isReady()).toBe(true);
+      // Т01.01: после установки нет ни одного пользовательского документа, подключения и чужой настройки.
+      expect(await tables()).toEqual(['pgmigrations']);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('повторный запуск миграций ничего не меняет', async () => {
+    const db = openDatabase({ connectionString: url }, { log: quiet });
+    try {
+      await db.migrate();
+      const before = await admin.query('SELECT name, run_on FROM pgmigrations ORDER BY id');
+      expect(await db.migrate()).toEqual([]);
+      const after = await admin.query('SELECT name, run_on FROM pgmigrations ORDER BY id');
+      expect(after.rows).toEqual(before.rows);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('две миграции одновременно (два экземпляра при выкатке) не ломают учёт', async () => {
+    const a = openDatabase({ connectionString: url }, { log: quiet });
+    const b = openDatabase({ connectionString: url }, { log: quiet });
+    try {
+      const [ra, rb] = await Promise.all([a.migrate(), b.migrate()]);
+      expect([...ra, ...rb].sort()).toEqual(await listMigrations(DEFAULT_MIGRATIONS_DIR));
+      expect(await a.isReady()).toBe(true);
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
+  describe('новая миграция в папке', () => {
+    let dir: string;
+    beforeAll(async () => {
+      dir = await mkdtemp(join(tmpdir(), 'system-migrations-'));
+      await writeFile(join(dir, '1000_first.sql'), '-- Up Migration\nCREATE TABLE probe_one (id integer);\n');
+    });
+    afterAll(async () => {
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    it('готовность ложна, пока миграция не применена; применяется только новая', async () => {
+      const db = openDatabase({ connectionString: url }, { migrationsDir: dir, log: quiet });
+      try {
+        expect(await db.migrate()).toEqual(['1000_first']);
+        expect(await db.isReady()).toBe(true);
+        await writeFile(join(dir, '2000_second.sql'), '-- Up Migration\nCREATE TABLE probe_two (id integer);\n');
+        expect(await db.isReady()).toBe(false);
+        expect(await db.migrate()).toEqual(['2000_second']);
+        expect(await db.isReady()).toBe(true);
+        expect(await tables()).toEqual(['pgmigrations', 'probe_one', 'probe_two']);
+      } finally {
+        await db.close();
+      }
+    });
+
+    it('сломанная миграция откатывается целиком и готовности нет', async () => {
+      await writeFile(join(dir, '3000_broken.sql'), '-- Up Migration\nCREATE TABLE probe_three (id integer);\nSELECT nope_no_such_fn();\n');
+      const db = openDatabase({ connectionString: url }, { migrationsDir: dir, log: quiet });
+      try {
+        await expect(db.migrate()).rejects.toThrow();
+        expect(await db.isReady()).toBe(false);
+        expect(await tables()).not.toContain('probe_three');
+      } finally {
+        await db.close();
+      }
+    });
+  });
+
+  it('база недоступна: готовность false, без исключения', async () => {
+    const db = openDatabase({ host: '127.0.0.1', port: 1, user: 'x', password: 'x', database: 'x' }, { log: quiet });
+    try {
+      expect(await db.isReady()).toBe(false);
+    } finally {
+      await db.close();
+    }
+  });
+});
