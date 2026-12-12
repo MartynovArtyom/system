@@ -129,6 +129,14 @@ test('число строк не совпадает с rows_total', () => {
   assert.match(run(['--check'], root).text, /ожидалось rows_total=99/);
 });
 
+test('нет или битый файл карты — понятная ошибка и код 2', () => {
+  const root = repo({ rows: ROWS() });
+  writeFileSync(join(root, 'docs', 'stage-map.json'), '{битый');
+  const r = run(['--check'], root);
+  assert.equal(r.code, 2);
+  assert.match(r.text, /не читается .*stage-map\.json/);
+});
+
 test('без --check и --write — код 2', () => {
   assert.equal(run([], repo({ rows: ROWS() })).code, 2);
 });

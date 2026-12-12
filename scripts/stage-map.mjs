@@ -50,8 +50,17 @@ export function discoverTests(root = DEFAULT_ROOT) {
 }
 
 /** Пометки «ждём падения»: Map<заголовок теста, карточка>. */
+/** Прочитать JSON с понятной ошибкой вместо исключения. */
+function readJson(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch (e) {
+    throw new Error(`не читается ${file}: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
+  }
+}
+
 function expectedFail(root) {
-  const data = JSON.parse(readFileSync(paths(root).expectedFail, 'utf8'));
+  const data = readJson(paths(root).expectedFail);
   const byTitle = new Map();
   for (const [card, titles] of Object.entries(data)) for (const t of titles) byTitle.set(t, card);
   return byTitle;
@@ -85,9 +94,15 @@ export function main(argv, root = DEFAULT_ROOT, log = console.log, err = console
     err('нужен --check или --write');
     return 2;
   }
-  const map = JSON.parse(readFileSync(MAP_FILE, 'utf8'));
-  const tests = discoverTests(root);
-  const marks = expectedFail(root);
+  let map, tests, marks;
+  try {
+    map = readJson(MAP_FILE);
+    tests = discoverTests(root);
+    marks = expectedFail(root);
+  } catch (e) {
+    err(`ошибка: ${e instanceof Error ? e.message : String(e)}`);
+    return 2;
+  }
   const d = derived(tests, marks, map);
 
   if (write) {
