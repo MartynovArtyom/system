@@ -1,0 +1,230 @@
+// Тестовый SMTP-приёмник внутри прогона (карточка 1.0, пункт 3, карточка 1.4).
+// Решение тимлида: письмо ловится приёмником в самом тесте, без внешних сервисов и без новых зависимостей,
+// поэтому здесь небольшой SMTP-сервер на node:net: EHLO/HELO, AUTH PLAIN и LOGIN, MAIL, RCPT, DATA, RSET, NOOP, QUIT.
+// STARTTLS не объявляется: Система должна отправлять и на сервер без шифрования, если он его не предлагает
+// (обычный SMTP, карточка 1.4). Приёмник запоминает, с каким именем и ключом Система вошла, — по нему
+// тест строки Т01.14 видит, что после замены ключа письмо ушло с новым.
+//
+// Адрес, который тест вписывает в настройки почты Системы: TEST_SMTP_HOST, иначе адрес моста docker
+// на этой машине (Система в CI идёт в контейнере docker compose и видит машину по нему), иначе первый
+// внешний IPv4, иначе 127.0.0.1. Приёмник слушает все адреса.
+
+import { createServer, type Server, type Socket } from 'node:net';
+import { networkInterfaces } from 'node:os';
+
+export type Mail = {
+  authUser: string | undefined;
+  authPass: string | undefined;
+  from: string;
+  to: string[];
+  /** Письмо целиком, как пришло после DATA. */
+  raw: string;
+  /** Текст письма: заголовки и части, base64 и quoted-printable раскодированы. */
+  text: string;
+};
+
+export type Receiver = {
+  host: string;
+  port: number;
+  mails: Mail[];
+  /** Ждёт письмо на адрес to, пришедшее после индекса since. */
+  waitFor(to: string, since?: number, timeoutMs?: number): Promise<Mail>;
+  close(): Promise<void>;
+};
+
+export function hostForSystem(): string {
+  const fromEnv = process.env.TEST_SMTP_HOST?.trim();
+  if (fromEnv) return fromEnv;
+  const nets = networkInterfaces();
+  const v4 = (names: string[]) =>
+    names.flatMap((n) => (nets[n] ?? []).filter((a) => a.family === 'IPv4' && !a.internal).map((a) => a.address));
+  const names = Object.keys(nets);
+  const bridge = v4(names.filter((n) => n === 'docker0' || n.startsWith('br-')));
+  if (bridge.length > 0) return bridge[0]!;
+  const any = v4(names);
+  return any[0] ?? '127.0.0.1';
+}
+
+function decodeQuotedPrintable(s: string): string {
+  const bytes = s.replace(/=\r?\n/g, '').replace(/=([0-9A-Fa-f]{2})/g, (_m, h: string) => String.fromCharCode(parseInt(h, 16)));
+  return Buffer.from(bytes, 'latin1').toString('utf8');
+}
+
+/** Раскодирует части письма достаточно, чтобы найти в нём ссылку и текст. */
+export function decodeMail(raw: string): string {
+  // Раскодированные части идут первыми: ссылку ищут в них, сырое письмо — в конце, на крайний случай.
+  const out: string[] = [];
+  const parts = raw.split(/\r?\n--[^\r\n]+\r?\n/);
+  for (const part of [raw, ...parts]) {
+    const split = part.search(/\r?\n\r?\n/);
+    if (split < 0) continue;
+    const headers = part.slice(0, split);
+    const body = part.slice(split).trim();
+    if (/content-transfer-encoding:\s*base64/i.test(headers)) {
+      out.push(Buffer.from(body.replace(/[^A-Za-z0-9+/=]/g, ''), 'base64').toString('utf8'));
+    } else if (/content-transfer-encoding:\s*quoted-printable/i.test(headers)) {
+      out.push(decodeQuotedPrintable(body));
+    }
+  }
+  out.push(raw.replace(/=\r?\n/g, ''));
+  return out.join('\n');
+}
+
+/** Первая ссылка в письме, переведённая на адрес проверяемой Системы (BASE_URL): берётся путь и запрос. */
+export function linkFrom(mail: Mail, base: string): string {
+  const urls = mail.text.match(/https?:\/\/[^\s"'<>]+/g) ?? [];
+  const link = urls.find((u) => !/\.(png|svg|jpe?g|gif|css)(\?|$)/i.test(u));
+  if (!link) throw new Error(`в письме нет ссылки; начало письма: ${mail.text.slice(0, 300)}`);
+  const u = new URL(link.replace(/&amp;/g, '&'));
+  return new URL(u.pathname + u.search + u.hash, base).toString();
+}
+
+export async function startReceiver(): Promise<Receiver> {
+  const mails: Mail[] = [];
+  const waiters = new Set<() => void>();
+
+  const server: Server = createServer((socket: Socket) => {
+    socket.setEncoding('utf8');
+    let buffer = '';
+    let inData = false;
+    let data = '';
+    let authUser: string | undefined;
+    let authPass: string | undefined;
+    let authStep: 'none' | 'login-user' | 'login-pass' | 'plain' = 'none';
+    let from = '';
+    let to: string[] = [];
+    const reply = (line: string) => socket.write(`${line}\r\n`);
+    reply('220 test-smtp ready');
+
+    const handle = (line: string) => {
+      if (inData) {
+        if (line === '.') {
+          inData = false;
+          const raw = data.replace(/^\.\./gm, '.');
+          mails.push({ authUser, authPass, from, to, raw, text: decodeMail(raw) });
+          for (const w of waiters) w();
+          from = '';
+          to = [];
+          data = '';
+          reply('250 OK queued');
+        } else {
+          data += `${line}\r\n`;
+        }
+        return;
+      }
+      if (authStep === 'login-user') {
+        authUser = Buffer.from(line, 'base64').toString('utf8');
+        authStep = 'login-pass';
+        reply('334 UGFzc3dvcmQ6');
+        return;
+      }
+      if (authStep === 'login-pass') {
+        authPass = Buffer.from(line, 'base64').toString('utf8');
+        authStep = 'none';
+        reply('235 Authentication successful');
+        return;
+      }
+      if (authStep === 'plain') {
+        [, authUser, authPass] = Buffer.from(line, 'base64').toString('utf8').split('\0');
+        authStep = 'none';
+        reply('235 Authentication successful');
+        return;
+      }
+      const [verb = '', ...rest] = line.split(' ');
+      const arg = rest.join(' ');
+      switch (verb.toUpperCase()) {
+        case 'EHLO':
+          reply('250-test-smtp');
+          reply('250-AUTH PLAIN LOGIN');
+          reply('250-8BITMIME');
+          reply('250-SMTPUTF8');
+          reply('250 SIZE 10485760');
+          return;
+        case 'HELO':
+          return reply('250 test-smtp');
+        case 'AUTH': {
+          const [mech = '', initial] = arg.split(' ');
+          if (mech.toUpperCase() === 'PLAIN') {
+            if (initial) {
+              [, authUser, authPass] = Buffer.from(initial, 'base64').toString('utf8').split('\0');
+              return reply('235 Authentication successful');
+            }
+            authStep = 'plain';
+            return reply('334 ');
+          }
+          if (mech.toUpperCase() === 'LOGIN') {
+            if (initial) {
+              authUser = Buffer.from(initial, 'base64').toString('utf8');
+              authStep = 'login-pass';
+              return reply('334 UGFzc3dvcmQ6');
+            }
+            authStep = 'login-user';
+            return reply('334 VXNlcm5hbWU6');
+          }
+          return reply('504 unsupported mechanism');
+        }
+        case 'MAIL':
+          from = arg.replace(/^FROM:\s*/i, '').replace(/[<>]/g, '').split(' ')[0] ?? '';
+          return reply('250 OK');
+        case 'RCPT':
+          to.push((arg.replace(/^TO:\s*/i, '').replace(/[<>]/g, '').split(' ')[0] ?? '').toLowerCase());
+          return reply('250 OK');
+        case 'DATA':
+          inData = true;
+          return reply('354 End data with <CR><LF>.<CR><LF>');
+        case 'RSET':
+          from = '';
+          to = [];
+          return reply('250 OK');
+        case 'NOOP':
+          return reply('250 OK');
+        case 'QUIT':
+          reply('221 Bye');
+          socket.end();
+          return;
+        default:
+          return reply('502 command not implemented');
+      }
+    };
+
+    socket.on('data', (chunk: string) => {
+      buffer += chunk;
+      let i: number;
+      while ((i = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, i).replace(/\r$/, '');
+        buffer = buffer.slice(i + 1);
+        handle(line);
+      }
+    });
+    socket.on('error', () => undefined);
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '0.0.0.0', resolve));
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+
+  return {
+    host: hostForSystem(),
+    port,
+    mails,
+    async waitFor(toAddr: string, since = 0, timeoutMs = 30_000): Promise<Mail> {
+      const target = toAddr.toLowerCase();
+      const find = () => mails.slice(since).find((m) => m.to.includes(target));
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const found = find();
+        if (found) return found;
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            waiters.delete(done);
+            resolve();
+          };
+          waiters.add(done);
+          setTimeout(done, 500);
+        });
+      }
+      throw new Error(`письмо на ${toAddr} не пришло на тестовый SMTP-приёмник за ${timeoutMs / 1000} с`);
+    },
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}

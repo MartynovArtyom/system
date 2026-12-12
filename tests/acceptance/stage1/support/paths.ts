@@ -26,3 +26,9 @@ export const CABINET_SETTINGS = '/cabinet/settings';
 export const SYSTEM = '/system';
 /** Страницы-заглушки разделов: /stub/<раздел>. */
 export const STUB_PREFIX = '/stub/';
+/** Э81 Люди (комната раздела «Система») — предложение тестировщика в карточке 1.4 (#39). */
+export const SYSTEM_PEOPLE = '/system/people';
+/** Э84 Сторонние сервисы (здесь же «Почтовый сервис») — предложение тестировщика в карточке 1.4 (#39). */
+export const SYSTEM_SERVICES = '/system/services';
+/** Э89 Оформление и язык — предложение тестировщика в карточке 1.6 (#40). */
+export const SYSTEM_APPEARANCE = '/system/appearance';
