@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Проверка docker-config.sh, public-url.sh и файлов настроек без сети, root и Docker: команды подставные.
+# Запуск: bash ops/server/test/setup.test.sh
+set -Eeuo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+T="$(mktemp -d)"
+trap 'rm -rf "$T"' EXIT
+export T
+mkdir "$T/bin"
+
+# Подставной Docker: $T/containers — строки «id имя проект». Что лежит в $T/orphan-port, то «держит порт».
+cat > "$T/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+echo "docker $*" >> "$T/log"
+case "$*" in
+  *'label=com.docker.compose.project=system'*) awk '$3 == "system" {print $1}' "$T/containers" ;;
+  *'name=^/?system-candidate$'*) awk '$2 == "system-candidate" {print $1}' "$T/containers" ;;
+  'ps --format'*) awk '{print $2, $3}' "$T/containers" ;;
+  'ps --quiet') awk '{print $1}' "$T/containers" ;;
+  'rm --force '*) [[ -f "$T/rm-fails" ]] && exit 1; sed -i "/^$3 /d" "$T/containers" ;;
+  *) echo "неизвестная команда docker: $*" >&2; exit 9 ;;
+esac
+EOF
+cat > "$T/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  cat) [[ ! -f "$T/no-docker" ]]; exit ;;
+  restart) echo "restart $2" >> "$T/log"; [[ ! -f "$T/restart-fails" ]]; exit ;;
+esac
+EOF
+cat > "$T/bin/ss" <<'EOF'
+#!/usr/bin/env bash
+cat "$T/orphan-port" 2>/dev/null || true
+EOF
+# Подставной cloudflared: отвечает телом из $T/body или ошибкой.
+cat > "$T/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+echo x >> "$T/curl-calls"
+[[ "${!#}" == http://127.0.0.1:20241/quicktunnel && ! -f "$T/curl-fails" ]] || exit 7
+cat "$T/body"
+EOF
+printf '#!/bin/sh\n' > "$T/bin/sleep"
+chmod +x "$T/bin/"*
+export PATH="$T/bin:$PATH" SYSTEM_ROOT="$T/root" DAEMON_JSON="$T/daemon.json"
+
+pass=0
+fail() { echo "НЕ ПРОШЛО: $1"; cat "$T/out" "$T/log" 2>/dev/null; exit 1; }
+ok() { pass=$((pass + 1)); echo "ok: $1"; }
+
+# --- docker-config.sh ---
+reset_env() { # старые настройки, работающий сайт и боковая сборка
+  rm -rf "$T/root" "$T"/{no-docker,rm-fails,restart-fails,orphan-port,daemon.json.pending}
+  mkdir -p "$T/root/releases/a"; ln -s "$T/root/releases/a" "$T/root/current"; : > "$T/root/deploy.lock"
+  echo '{}' > "$T/daemon.json"; : > "$T/log"
+  printf 'c1 system-system-1 system\nc2 system-candidate\n' > "$T/containers"
+}
+config() { # config <ожидаемый код>
+  local rc=0; bash "$here/docker-config.sh" "$here/daemon.json" > "$T/out" 2>&1 || rc=$?
+  [[ "$rc" == "$1" ]] || fail "код $rc, ждали $1"
+}
+restarts() { grep -c '^restart docker.service$' "$T/log" || true; }
+
+reset_env; config 0
+[[ "$(restarts)" == 1 && ! -s "$T/containers" && ! -L "$T/root/current" && ! -e "$T/daemon.json.pending" ]] || fail 'смена настроек'
+cmp -s "$here/daemon.json" "$T/daemon.json" || fail 'настройки не поставлены'
+[[ "$(grep -n 'docker rm' "$T/log" | tail -1 | cut -d: -f1)" -lt "$(grep -n '^restart' "$T/log" | cut -d: -f1)" ]] || fail 'контейнеры сняты не до перезапуска'
+ok 'настройки изменились: контейнеры и current сняты до перезапуска'
+
+: > "$T/log"; echo 'c3 system-system-1 system' > "$T/containers"; ln -s "$T/root/releases/a" "$T/root/current"; config 0
+[[ ! -s "$T/log" && -s "$T/containers" && -L "$T/root/current" ]] || fail 'без изменений что-то тронуто'
+ok 'настройки те же: сайт не трогаем, Docker не перезапускаем'
+
+reset_env; touch "$T/no-docker"; config 0
+[[ ! -s "$T/log" ]] && cmp -s "$here/daemon.json" "$T/daemon.json" || fail 'первая установка'
+ok 'Docker ещё не установлен: только кладём настройки'
+
+reset_env; echo 'LISTEN 127.0.0.1:3000 docker-proxy' > "$T/orphan-port"; config 1
+grep -q 'порт 3000 или 3001 занят' "$T/out" || fail 'сирота на порту: не та ошибка'
+ok 'сирота держит порт: ошибка'
+config 1; [[ "$(restarts)" == 2 ]] || fail 'повтор после сбоя не перепроверил'
+ok 'повторный запуск при сироте снова даёт ошибку'
+rm "$T/orphan-port"; config 0; [[ ! -e "$T/daemon.json.pending" ]] || fail 'отметка осталась'
+ok 'сироту убрали: повторный запуск проходит'
+
+reset_env; echo 'c9 other shop' >> "$T/containers"; config 1
+[[ "$(restarts)" == 0 && -L "$T/root/current" && "$(wc -l < "$T/containers")" == 3 && "$(cat "$T/daemon.json")" == '{}' ]] || fail 'чужой контейнер'
+ok 'работает чужой контейнер: отказ, ничего не тронуто'
+
+reset_env; touch "$T/rm-fails"; config 1
+[[ "$(restarts)" == 0 && "$(cat "$T/daemon.json")" == '{}' ]] || fail 'контейнер не снялся'
+ok 'контейнер не снялся: Docker не перезапускаем'
+
+reset_env; touch "$T/restart-fails"; config 1; rm "$T/restart-fails"; config 0
+[[ "$(restarts)" == 2 ]] || fail 'перезапуск не повторён'
+ok 'перезапуск упал: повторный запуск делает его снова'
+
+# --- public-url.sh ---
+url() { # url <ожидаемый код> <тело ответа>
+  local rc=0; : > "$T/curl-calls"; printf '%s' "$2" > "$T/body"
+  ( umask 077; bash "$here/public-url.sh" "$T/public-url" ) > "$T/out" 2>&1 || rc=$?
+  [[ "$rc" == "$1" ]] || fail "public-url: код $rc, ждали $1, ответ: $2"
+}
+url 0 '{"hostname":"one-two-3.trycloudflare.com"}'
+[[ "$(cat "$T/public-url")" == https://one-two-3.trycloudflare.com && "$(stat -c %a "$T/public-url")" == 644 && ! -e "$T/public-url.new" ]] || fail 'адрес или права'
+ok 'адрес туннеля записан, права 644'
+for body in '' '{}' 'не json' '{"hostname":""}' '{"hostname":"evil.example"}' '{"hostname":"a.trycloudflare.com.evil.example"}' \
+    '{"hostname":"a.trycloudflare.com/x"}' '{"hostname":"a b.trycloudflare.com"}'; do
+  url 1 "$body"
+  [[ "$(cat "$T/public-url")" == https://one-two-3.trycloudflare.com && ! -e "$T/public-url.new" ]] || fail "негодный ответ записан: $body"
+  ok "негодный ответ не записан: ${body:-пусто}"
+done
+[[ "$(wc -l < "$T/curl-calls")" == 60 ]] || fail 'число попыток не 60'
+ok 'после 60 попыток служба получает ошибку'
+touch "$T/curl-fails"; url 1 '{"hostname":"one.trycloudflare.com"}'; ok 'cloudflared не отвечает: ошибка'
+
+# --- файлы настроек ---
+jq -e '."userns-remap" == "default" and ."no-new-privileges" == true and .ip == "127.0.0.1"' "$here/daemon.json" >/dev/null || fail 'daemon.json'
+ok 'daemon.json читается, защита включена'
+unit="$here/system-quick-tunnel.service"
+for line in 'Conflicts=system-tunnel.service' 'AssertPathExistsGlob=!/etc/cloudflared/config.y*ml' \
+    'AssertPathExistsGlob=!/usr/local/etc/cloudflared/config.y*ml' 'DynamicUser=yes'; do
+  grep -qxF "$line" "$unit" || fail "в службе временного туннеля нет: $line"
+done
+grep -Eq '^ExecStart=.* --url http://127\.0\.0\.1:3000$' "$unit" || fail 'туннель смотрит не на сайт'
+ok 'служба временного туннеля: только сайт, без чужих настроек, не вместе с постоянным'
+grep -qF '"$here/docker-config.sh" "$here/daemon.json"' "$here/setup.sh" || fail 'setup.sh не вызывает docker-config.sh'
+grep -Eq 'systemctl restart docker' "$here/setup.sh" && fail 'setup.sh перезапускает Docker в обход проверки'
+ok 'setup.sh меняет настройки Docker только через docker-config.sh'
+
+echo "Прошло: $pass"
