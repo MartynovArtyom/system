@@ -1,0 +1,48 @@
+# Задача слияния робота (карточка 0.3; стык «робот — сторож», ред. 2). Событие pull_request_target:
+# GitHub берёт этот файл из main. Код PR не скачивается и не запускается: только API.
+# Сливает squash-ем ключом GITHUB_TOKEN, когда правила соблюдены и обязательные проверки зелёные
+# (см. .github/scripts/merge.mjs). После слияния пишет в итог и в журнал запуска номер PR и полный
+# хеш коммита main и правку main, поверх которой проверено (строка ROBOT-MERGED ... base=... main=...). Имя запуска «merge PR #<номер> @ <голова>».
+name: merge
+run-name: merge PR #${{ github.event.pull_request.number }} @ ${{ github.event.pull_request.head.sha }}
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  merge:
+    name: merge
+    if: ${{ github.event.pull_request.draft == false }}
+    runs-on: ubuntu-24.04
+    # Ждёт ci и ревьюеров до 40 минут (ROBOT_WAIT_MINUTES в merge.mjs).
+    timeout-minutes: 50
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    steps:
+      - name: PR в main?
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$BASE_REF" != "$DEFAULT_BRANCH" ]; then
+            echo "::error::база PR — $BASE_REF, а не $DEFAULT_BRANCH: не сливаю"
+            exit 1
+          fi
+      - name: Файлы робота из main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Решение о слиянии
+        id: merge
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/scripts/merge.mjs

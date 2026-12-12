@@ -1,0 +1,30 @@
+# Ежедневная сводка робота (карточка 0.3): все правки .github/ и все слияния в main без зелёных
+# проверок за сутки → issue «Сводка робота за день». Около 08:00 по Киеву.
+name: robot-daily
+
+on:
+  schedule:
+    - cron: '7 5 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  daily:
+    name: daily
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      issues: write
+    steps:
+      - name: Файлы робота из main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Сводка за сутки
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/scripts/daily.mjs

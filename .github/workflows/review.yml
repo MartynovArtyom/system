@@ -1,0 +1,124 @@
+# Ревьюеры робота (карточка 0.3; стык «робот — сторож», ред. 2). Событие pull_request_target: GitHub берёт
+# этот файл из main, а не из PR. Код PR здесь не скачивается и не запускается: ревьюер читает PR как текст
+# (diff из API). У Claude нет инструментов; вердикт он отдаёт по схеме, комментарий пишет скрипт.
+# Вердикт = итог job с постоянным именем: review, security-review, independent-review (успех = «принято»).
+# Имя запуска «review PR #<номер> @ <голова>» — итог запуска для merge.yml и сторожа (виден через API).
+name: review
+run-name: review PR #${{ github.event.pull_request.number }} @ ${{ github.event.pull_request.head.sha }}
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  classify:
+    name: classify
+    if: ${{ github.event.pull_request.draft == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      kinds: ${{ steps.kinds.outputs.kinds }}
+    steps:
+      # pull_request_target берёт файлы из базы PR; базу открытого PR можно сменить.
+      # Ревью считается только для PR в ветку по умолчанию.
+      - name: PR в main?
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$BASE_REF" != "$DEFAULT_BRANCH" ]; then
+            echo "::error::база PR — $BASE_REF, а не $DEFAULT_BRANCH: ревью не делаю"
+            exit 1
+          fi
+      - name: Файлы робота из main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Что трогает PR
+        id: facts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/scripts/review-input.mjs
+      - name: Какие ревьюеры нужны
+        id: kinds
+        env:
+          NEEDS_SECURITY: ${{ steps.facts.outputs.needs_security }}
+          NEEDS_INDEPENDENT: ${{ steps.facts.outputs.needs_independent }}
+        run: |
+          kinds='"review"'
+          if [ "$NEEDS_SECURITY" = "true" ]; then kinds="$kinds,\"security-review\""; fi
+          if [ "$NEEDS_INDEPENDENT" = "true" ]; then kinds="$kinds,\"independent-review\""; fi
+          echo "kinds=[$kinds]" >> "$GITHUB_OUTPUT"
+          echo "Ревьюеры: [$kinds]"
+
+  reviewer:
+    name: ${{ matrix.kind }}
+    needs: classify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: ${{ fromJSON(needs.classify.outputs.kinds) }}
+    steps:
+      - name: Файлы робота из main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Ключ ревьюеров есть?
+        env:
+          HAS_KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+        run: |
+          if [ "$HAS_KEY" != "true" ]; then
+            echo "::error::ключа нет: секрет CLAUDE_CODE_OAUTH_TOKEN не задан, «принято» не ставлю"
+            echo "**ключа нет**: секрет CLAUDE_CODE_OAUTH_TOKEN не задан, «принято» не ставлю." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - name: Текст PR для ревьюера
+        id: prompt
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          KIND: ${{ matrix.kind }}
+        run: node .github/scripts/review-input.mjs "$KIND"
+      - name: PR слишком большой для ревью?
+        if: ${{ steps.prompt.outputs.too_big == 'true' }}
+        run: |
+          echo "::error::diff больше 300 КБ или не получен: ревьюер его не прочтёт целиком, разбейте PR"
+          exit 1
+      - name: Claude читает PR
+        id: claude
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: ${{ steps.prompt.outputs.prompt }}
+          display_report: 'false'
+          claude_args: >-
+            --permission-mode dontAsk
+            --disallowedTools "Bash,BashOutput,KillShell,KillTask,TaskOutput,Read,Write,Edit,MultiEdit,NotebookEdit,Glob,Grep,LS,WebFetch,WebSearch,Task,Agent,TodoWrite,Skill,SlashCommand,ExitPlanMode,ListMcpResourcesTool,ReadMcpResourceTool"
+            --json-schema '{"type":"object","properties":{"verdict":{"type":"string","enum":["принято","вернуть"]},"comment":{"type":"string"}},"required":["verdict","comment"],"additionalProperties":false}'
+      # Какие инструменты получил Claude (init-сообщение): допустим только StructuredOutput.
+      # Любой другой, в том числе MCP-инструмент действия, — вердикт не засчитывается.
+      # Если у Claude окажутся лишние инструменты, чинить запретом в claude_args, а не расширением
+      # ALLOWED_TOOLS в review-verdict.mjs.
+      - name: Вердикт
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+          VERDICT_JSON: ${{ steps.claude.outputs.structured_output }}
+          REVIEW_KIND: ${{ matrix.kind }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node .github/scripts/review-verdict.mjs
