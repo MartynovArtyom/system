@@ -1,9 +1,33 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import type { Database } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createHandler, renderVersionPage, resolveVersion, startServer } from './app.js';
+import { createHandler, migrateWithRetry, renderVersionPage, resolveVersion, startServer } from './app.js';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
+
+/** Подставная база для модульных тестов: настоящая проверяется в packages/db (интеграционные тесты). */
+function fakeDb(opts: { failMigrations?: number; ready?: boolean } = {}): Database & { migrations: number } {
+  let left = opts.failMigrations ?? 0;
+  const db = {
+    migrations: 0,
+    async migrate() {
+      db.migrations++;
+      if (left > 0) {
+        left--;
+        throw new Error('connect ECONNREFUSED');
+      }
+      return [];
+    },
+    async isReady() {
+      return opts.ready ?? true;
+    },
+    async close() {},
+  };
+  return db;
+}
+
+const quiet = { log: () => undefined, retryMs: 1 };
 
 describe('resolveVersion', () => {
   it('берёт полный хеш из SYSTEM_VERSION', () => {
@@ -30,21 +54,39 @@ describe('resolveVersion', () => {
 });
 
 describe('старт сервера', () => {
-  it('без полного хеша в SYSTEM_VERSION не стартует и порт не открывает', () => {
-    expect(() => startServer({ PORT: '0', HOST: '127.0.0.1' })).toThrow(/SYSTEM_VERSION/);
-    expect(() => startServer({ SYSTEM_VERSION: 'unknown', PORT: '0', HOST: '127.0.0.1' })).toThrow(/SYSTEM_VERSION/);
+  it('без полного хеша в SYSTEM_VERSION не стартует, базу не трогает и порт не открывает', async () => {
+    const db = fakeDb();
+    await expect(startServer({ PORT: '0', HOST: '127.0.0.1' }, db, quiet)).rejects.toThrow(/SYSTEM_VERSION/);
+    await expect(startServer({ SYSTEM_VERSION: 'unknown', PORT: '0', HOST: '127.0.0.1' }, db, quiet)).rejects.toThrow(/SYSTEM_VERSION/);
+    expect(db.migrations).toBe(0);
   });
 
-  it('с полным хешем стартует и отдаёт эту версию', async () => {
-    const { server, version } = startServer({ SYSTEM_VERSION: SHA, PORT: '0', HOST: '127.0.0.1' });
+  it('с полным хешем применяет миграции, потом слушает и отдаёт эту версию', async () => {
+    const db = fakeDb();
+    const { server, version } = await startServer({ SYSTEM_VERSION: SHA, PORT: '0', HOST: '127.0.0.1' }, db, quiet);
     try {
-      await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+      expect(db.migrations).toBe(1);
       expect(version).toBe(SHA);
       const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/health`);
       expect(await res.json()).toEqual({ status: 'ok', version: SHA });
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('миграции не применились до срока — порт не открывается', async () => {
+    const db = fakeDb({ failMigrations: 1000 });
+    await expect(startServer({ SYSTEM_VERSION: SHA, PORT: '0', HOST: '127.0.0.1' }, db, { ...quiet, dbWaitMs: 20 })).rejects.toThrow(
+      /миграции не применены/,
+    );
+  });
+});
+
+describe('migrateWithRetry', () => {
+  it('ждёт, пока база поднимется', async () => {
+    const db = fakeDb({ failMigrations: 3 });
+    await migrateWithRetry(db, { ...quiet, dbWaitMs: 5000 });
+    expect(db.migrations).toBe(4);
   });
 });
 
@@ -58,9 +100,10 @@ describe('renderVersionPage', () => {
 describe('HTTP', () => {
   let server: Server;
   let base: string;
+  let ready = true;
 
   beforeAll(async () => {
-    server = createServer(createHandler(SHA));
+    server = createServer(createHandler(SHA, async () => ready));
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   });
@@ -76,10 +119,35 @@ describe('HTTP', () => {
     expect(await res.text()).toContain(`Система, версия <span data-testid="system-version">${SHA}</span>`);
   });
 
-  it('/health отвечает 200', async () => {
+  it('/health отвечает 200, когда база готова', async () => {
+    ready = true;
     const res = await fetch(`${base}/health`);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ status: 'ok', version: SHA });
+  });
+
+  it('/health отвечает 503, когда база недоступна или миграции не применены', async () => {
+    ready = false;
+    try {
+      const res = await fetch(`${base}/health`);
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ status: 'unavailable', version: SHA });
+      expect((await fetch(`${base}/health`, { method: 'HEAD' })).status).toBe(503);
+    } finally {
+      ready = true;
+    }
+  });
+
+  it('/health отвечает 503, если проверка готовности бросила', async () => {
+    const s2 = createServer(
+      createHandler(SHA, () => Promise.reject(new Error('x'))),
+    );
+    await new Promise<void>((resolve) => s2.listen(0, '127.0.0.1', resolve));
+    try {
+      expect((await fetch(`http://127.0.0.1:${(s2.address() as AddressInfo).port}/health`)).status).toBe(503);
+    } finally {
+      await new Promise<void>((resolve) => s2.close(() => resolve()));
+    }
   });
 
   it('неизвестный путь — 404, чужой метод — 405', async () => {

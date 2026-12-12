@@ -33,7 +33,11 @@ importers:
         specifier: ^5.1.2
         version: 5.1.2(@types/node@26.6.12)(vite@8.4.2(@types/node@26.6.12)(jiti@2.7.0))
 
-  apps/server: {}
+  apps/server:
+    dependencies:
+      '@system/db':
+        specifier: workspace:*
+        version: link:../../packages/db
 
   ops/watcher: {}
 

@@ -13,7 +13,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.build.json && tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
     "node-pg-migrate": "9.0.1",

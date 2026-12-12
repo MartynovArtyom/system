@@ -1,4 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { once } from 'node:events';
+// Только тип: клиент базы и SQL живут в @system/db (шов, карточка 1.1); здесь — функции, которые он отдаёт.
+import type { Database } from '@system/db';
 
 /** Полный хеш правки git: SHA-1 (40 знаков) или SHA-256 (64 знака), строчные hex. */
 export const FULL_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -46,7 +49,10 @@ export function renderVersionPage(version: string): string {
 
 export type Handler = (req: IncomingMessage, res: ServerResponse) => void;
 
-export function createHandler(version: string): Handler {
+/** Готова ли Система принимать запросы: база отвечает и миграции применены. Не бросает. */
+export type Readiness = () => Promise<boolean>;
+
+export function createHandler(version: string, isReady: Readiness): Handler {
   const page = renderVersionPage(version);
   return (req, res) => {
     const path = new URL(req.url ?? '/', 'http://localhost').pathname;
@@ -59,8 +65,13 @@ export function createHandler(version: string): Handler {
     }
 
     if (path === '/health') {
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(method === 'HEAD' ? undefined : JSON.stringify({ status: 'ok', version }));
+      // Готовность — только когда база доступна и миграции применены (карточка 1.1, п. 5).
+      void isReady()
+        .catch(() => false)
+        .then((ready) => {
+          res.writeHead(ready ? 200 : 503, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(method === 'HEAD' ? undefined : JSON.stringify({ status: ready ? 'ok' : 'unavailable', version }));
+        });
       return;
     }
 
@@ -75,14 +86,45 @@ export function createHandler(version: string): Handler {
   };
 }
 
+export interface StartOptions {
+  /** Сколько ждать базу при старте, мс (по умолчанию 60 000). */
+  readonly dbWaitMs?: number;
+  /** Пауза между попытками, мс (по умолчанию 1000). */
+  readonly retryMs?: number;
+  readonly log?: (message: string) => void;
+}
+
+/** Применить миграции; пока база не поднялась — повторять до срока, потом бросить последнюю ошибку. */
+export async function migrateWithRetry(db: Database, options: StartOptions = {}): Promise<void> {
+  const deadline = Date.now() + (options.dbWaitMs ?? 60_000);
+  const log = options.log ?? ((m: string) => console.log(m));
+  for (;;) {
+    try {
+      await db.migrate();
+      return;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (Date.now() >= deadline) throw new Error(`база: миграции не применены: ${message}`, { cause: err });
+      log(`база: ещё не готова (${message}), повторю`);
+      await new Promise((resolve) => setTimeout(resolve, options.retryMs ?? 1000));
+    }
+  }
+}
+
 /**
- * Старт сервера. Сначала проверяется версия: без полного хеша в SYSTEM_VERSION бросает ошибку
- * и порт не открывает.
+ * Старт сервера. Сначала проверяется версия: без полного хеша в SYSTEM_VERSION бросает ошибку и порт не открывает.
+ * Затем миграции базы — до приёма запросов (карточка 1.1, п. 4); не применились — порт не открывается.
  */
-export function startServer(env: NodeJS.ProcessEnv = process.env): { server: Server; version: string } {
+export async function startServer(
+  env: NodeJS.ProcessEnv,
+  db: Database,
+  options: StartOptions = {},
+): Promise<{ server: Server; version: string }> {
   const version = resolveVersion(env);
+  await migrateWithRetry(db, options);
   const port = Number(env['PORT'] ?? 3000);
-  const server = createServer(createHandler(version));
+  const server = createServer(createHandler(version, () => db.isReady()));
   server.listen(port, env['HOST']);
+  await once(server, 'listening');
   return { server, version };
 }
