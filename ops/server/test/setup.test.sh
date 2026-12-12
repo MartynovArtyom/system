@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Проверка docker-config.sh, public-url.sh и файлов настроек без сети, root и Docker: команды подставные.
+# Проверка docker-config.sh, db-env.sh, public-url.sh и файлов настроек без сети, root и Docker: команды подставные.
 # Запуск: bash ops/server/test/setup.test.sh
 set -Eeuo pipefail
 
@@ -19,6 +19,7 @@ case "$*" in
   'ps --format'*) awk '{print $2, $3}' "$T/containers" ;;
   'ps --quiet') awk '{print $1}' "$T/containers" ;;
   'rm --force '*) [[ -f "$T/rm-fails" ]] && exit 1; sed -i "/^$3 /d" "$T/containers" ;;
+  'volume ls --quiet --filter name=^system_db-data$') [[ -f "$T/docker-down" ]] && exit 1; cat "$T/volumes" 2>/dev/null || true ;;
   *) echo "неизвестная команда docker: $*" >&2; exit 9 ;;
 esac
 EOF
@@ -41,6 +42,7 @@ echo x >> "$T/curl-calls"
 cat "$T/body"
 EOF
 printf '#!/bin/sh\n' > "$T/bin/sleep"
+printf '#!/bin/sh\necho "chown $*" >> "$T/log"\n' > "$T/bin/chown"
 chmod +x "$T/bin/"*
 export PATH="$T/bin:$PATH" SYSTEM_ROOT="$T/root" DAEMON_JSON="$T/daemon.json"
 
@@ -94,6 +96,31 @@ ok 'контейнер не снялся: Docker не перезапускаем
 reset_env; touch "$T/restart-fails"; config 1; rm "$T/restart-fails"; config 0
 [[ "$(restarts)" == 2 ]] || fail 'перезапуск не повторён'
 ok 'перезапуск упал: повторный запуск делает его снова'
+
+# --- db-env.sh ---
+db_env() { # db_env <ожидаемый код>
+  local rc=0; : > "$T/log"; ( umask 022; bash "$here/db-env.sh" "$T/db.env" ) > "$T/out" 2>&1 || rc=$?
+  [[ "$rc" == "$1" ]] || fail "db-env: код $rc, ждали $1"
+}
+db_env 0
+[[ "$(wc -l < "$T/db.env")" == 1 && "$(stat -c %a "$T/db.env")" == 640 && ! -e "$T/db.env.new" ]] || fail 'файл пароля или права'
+grep -Eq '^POSTGRES_PASSWORD=[0-9a-f]{64}$' "$T/db.env" || fail 'пароль не случайный'
+grep -q '^chown root:deploy ' "$T/log" || fail 'владелец файла пароля'
+grep -qF "$(cut -d= -f2 "$T/db.env")" "$T/out" "$T/log" && fail 'пароль напечатан'
+ok 'пароль базы создан, права root:deploy 640, в вывод не попал'
+cp "$T/db.env" "$T/db.env.first"; chmod 666 "$T/db.env"; echo system_db-data > "$T/volumes"; db_env 0
+cmp -s "$T/db.env" "$T/db.env.first" && [[ "$(stat -c %a "$T/db.env")" == 640 ]] || fail 'повторный запуск изменил пароль или не вернул права'
+grep -qF "$(cut -d= -f2 "$T/db.env")" "$T/out" "$T/log" && fail 'пароль напечатан при повторе'
+ok 'повторный запуск пароль не меняет и возвращает права'
+rm "$T/db.env"; db_env 1; [[ ! -e "$T/db.env" ]] || fail 'новый пароль к старым данным'
+ok 'том базы есть, а файла нет: отказ'
+rm "$T/volumes"; touch "$T/docker-down"; db_env 1; [[ ! -e "$T/db.env" ]] || fail 'пароль создан без ответа Docker'
+ok 'Docker не отвечает: отказ'
+rm "$T/docker-down"; db_env 0; cmp -s "$T/db.env" "$T/db.env.first" && fail 'пароль повторился'
+ok 'каждый новый пароль другой'
+echo 'OTHER=1' > "$T/db.env"; db_env 1; ok 'в файле нет пароля: отказ'
+grep -qxF 'bash "$here/db-env.sh" /etc/system/db.env' "$here/setup.sh" || fail 'setup.sh не создаёт файл пароля'
+ok 'setup.sh создаёт файл пароля'
 
 # --- public-url.sh ---
 url() { # url <ожидаемый код> <тело ответа>
