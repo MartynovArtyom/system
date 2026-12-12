@@ -1,0 +1,22 @@
+[Unit]
+Description=Система: выкатка годной версии
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+# Без адреса сторожа выкатка не запускается.
+ConditionPathExists=/etc/system/deploy.env
+
+[Service]
+Type=oneshot
+User=deploy
+Group=deploy
+SupplementaryGroups=docker
+Environment=HOME=/srv/system
+EnvironmentFile=/etc/system/deploy.env
+ExecStart=/usr/local/lib/system/deploy.sh
+TimeoutStartSec=20min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/system
