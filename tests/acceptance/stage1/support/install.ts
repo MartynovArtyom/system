@@ -128,8 +128,9 @@ export async function ensureInstalled(browser: Browser): Promise<MasterState> {
   throw new Error('установщик в другом процессе не закончил за 90 с');
 }
 
-async function runInstaller(browser: Browser): Promise<MasterState> {
-  const context = await browser.newContext({ baseURL: baseUrl() });
+/** Проходит установщик Э04 на адресе base (по умолчанию BASE_URL); используется и тестом двух установок (1.9). */
+export async function runInstaller(browser: Browser, base: string = baseUrl()): Promise<MasterState> {
+  const context = await browser.newContext({ baseURL: base });
   const page = await context.newPage();
   try {
     await page.goto(INSTALL);
