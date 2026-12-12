@@ -89,7 +89,7 @@ export function LoginScreen({ lang, setLang }: ScreenProps & { setLang: (l: Lang
       signedIn();
       return;
     }
-    setError(result.status === 429 ? t(lang, 'tooMany') : result.status === 401 || result.status === 400 || result.status === 403 ? t(lang, 'loginError') : t(lang, 'error'));
+    setError(result.status === 429 ? t(lang, 'tooMany') : result.status === 401 || result.status === 400 ? t(lang, 'loginError') : t(lang, 'error'));
   }
 
   return (

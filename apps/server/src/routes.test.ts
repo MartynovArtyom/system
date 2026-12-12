@@ -81,11 +81,11 @@ describe('маршруты входа', () => {
     fetch(`${base}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
 
   it('регистрации нет: адреса регистрации — 404, до Better Auth запрос не доходит (Т03.07)', async () => {
-    for (const path of ['/api/auth/sign-up/email', '/api/auth/signup', '/api/register', '/api/signup']) {
+    for (const path of ['/api/auth/sign-up/email', '/api/auth/signup']) {
       expect((await post(path, { email: 'x@example.com', password: 'p'.repeat(16) })).status, path).toBe(404);
     }
-    // Вне /api таких адресов нет вовсе: POST туда — 405, GET — 404.
-    for (const path of ['/register', '/signup', '/sign-up']) {
+    // Чужих адресов маршруты входа не забирают; таких адресов нет вовсе: POST туда — 405, GET — 404.
+    for (const path of ['/api/register', '/api/signup', '/register', '/signup', '/sign-up']) {
       expect((await post(path, {})).status, path).toBe(405);
       expect((await fetch(`${base}${path}`)).status, path).toBe(404);
     }
@@ -150,6 +150,16 @@ describe('маршруты входа', () => {
     expect((await post('/api/auth/sign-in/email', body, { 'cf-connecting-ip': '203.0.113.7' })).status).toBe(200);
   });
 
+  it('чужие адреса /api/* маршруты входа пропускают дальше', async () => {
+    const seen: string[] = [];
+    const routes = createRoutes({ auth: fake.auth, webRoot });
+    const res = { writeHead: () => undefined, end: () => undefined } as never;
+    for (const path of ['/api/me', '/api/tiles', '/api/brand', '/api/recover']) {
+      if (!routes({} as never, res, path, 'GET')) seen.push(path);
+    }
+    expect(seen).toEqual(['/api/me', '/api/tiles', '/api/brand', '/api/recover']);
+  });
+
   it('экраны входа и статика интерфейса', async () => {
     for (const path of ['/install', '/login', '/recover']) {
       const res = await fetch(`${base}${path}`);
@@ -160,6 +170,7 @@ describe('маршруты входа', () => {
     expect(asset.headers.get('content-type')).toContain('javascript');
     expect((await fetch(`${base}/assets/..%2F..%2F..%2Fetc%2Fpasswd`)).status).toBe(404);
     expect((await fetch(`${base}/assets/nope.js`)).status).toBe(404);
+    expect((await fetch(`${base}/assets/%E0%A4%A.js`)).status).toBe(404);
     // Страница версии этапа 0 на месте.
     expect(await (await fetch(`${base}/`)).text()).toContain(SHA);
   });

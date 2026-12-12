@@ -170,7 +170,13 @@ export function createRoutes(options: RoutesOptions): Routes {
     }
 
     if (path.startsWith('/assets/')) {
-      const file = normalize(join(webRootNorm, decodeURIComponent(path)));
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(path);
+      } catch {
+        throw new HttpError(404, { error: 'not-found' });
+      }
+      const file = normalize(join(webRootNorm, decoded));
       if (!file.startsWith(webRootNorm) || (method !== 'GET' && method !== 'HEAD')) throw new HttpError(404, { error: 'not-found' });
       // Имена собранных файлов содержат хеш содержимого — их можно кешировать надолго.
       if (!(await serveFile(res, file, method, 'public, max-age=31536000, immutable'))) throw new HttpError(404, { error: 'not-found' });
@@ -206,6 +212,7 @@ export function createRoutes(options: RoutesOptions): Routes {
     if (path === '/api/recover/password') {
       if (method !== 'POST') throw new HttpError(405, { error: 'method' }, { Allow: 'POST' });
       const body = await readJson(req);
+      limit(recoverIpLimit, clientIp(req));
       const result = await auth.setPasswordWithResetToken(str(body['resetToken']), str(body['password']), requestHeaders(req));
       if (result === 'bad-password') throw new HttpError(400, { error: 'bad-password' });
       if (result === null) throw new HttpError(400, { error: 'bad-token' });
@@ -225,10 +232,14 @@ export function createRoutes(options: RoutesOptions): Routes {
   }
 
   return (req, res, path, method) => {
+    // Только свои адреса; прочие /api/* (каркас 1.5 и др.) идут дальше.
     const ours =
       (PAGES as readonly string[]).includes(path) ||
       path.startsWith('/assets/') ||
-      path.startsWith('/api/');
+      path === '/api/install' ||
+      path.startsWith('/api/recover/') ||
+      path === AUTH_BASE_PATH ||
+      path.startsWith(`${AUTH_BASE_PATH}/`);
     if (!ours) return false;
     route(req, res, path, method).catch((err: unknown) => {
       if (res.headersSent) {

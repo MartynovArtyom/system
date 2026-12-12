@@ -235,6 +235,11 @@ export async function createAuth(pool: pg.Pool): Promise<Auth> {
 
     async setPasswordWithResetToken(token, password, headers) {
       if (!isValidPassword(password)) return 'bad-password';
+      // Дорогой хеш пароля — только при живом разрешении (иначе запрос с выдуманным разрешением грузит CPU).
+      const alive = await pool.query('SELECT 1 FROM "verification" WHERE "identifier" = $1 AND "expiresAt" > now()', [
+        RESET_PREFIX + hashToken(token),
+      ]);
+      if (alive.rowCount === 0) return null;
       const passwordHash = await hashPassword(password);
       const email = await inTransaction(async (client) => {
         const r = await client.query<{ value: string }>(
