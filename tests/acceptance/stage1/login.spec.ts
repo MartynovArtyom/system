@@ -101,9 +101,11 @@ test('Т03.06: при утраченном пароле ввод запасно�
 
   const password = newPassword();
   await page.getByTestId('recover-new-password').fill(password);
+  // Новый пароль — в состояние как ожидаемый до отправки, как действующий — после (см. loginAsMaster).
+  writeState({ ...readState(), pendingPassword: password });
   await page.getByTestId('recover-set-password').click();
-  writeState({ ...readState(), password, currentCode: newCode });
   await expectSignedIn(page);
+  writeState({ ...readState(), password, currentCode: newCode, pendingPassword: undefined });
 
   // Вход с правами Мастера: это та самая учётка Мастера — новый пароль пускает по его почте.
   // (Видимые признаки прав Мастера — плитка «Система» — проверяются тестами карточки 1.5.)

@@ -25,6 +25,11 @@ export type MasterState = {
   installCode: string;
   /** Действующий запасной код (после восстановления — новый, Э03). */
   currentCode: string;
+  /**
+   * Пароль, который тест восстановления (Э03) вот-вот поставит: пишется ДО нажатия «Задать новый пароль»,
+   * чтобы вход в соседнем процессе в этот промежуток мог попробовать и его.
+   */
+  pendingPassword?: string | undefined;
   /** Что было видно на свежей установке до создания Мастера (Т01.01). */
   fresh: { installerOpen: boolean; emailPrefill: string; passwordPrefill: string };
 };
@@ -38,7 +43,7 @@ export function baseUrl(): string {
 function stateDir(): string {
   const key = createHash('sha256').update(`${baseUrl()}|${process.ppid}`).digest('hex').slice(0, 16);
   const dir = join(tmpdir(), `system-acceptance-${key}`);
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
 }
 
@@ -52,7 +57,7 @@ export function readState(): MasterState {
 
 export function writeState(state: MasterState): void {
   const tmp = `${STATE()}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state));
+  writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
   renameSync(tmp, STATE());
 }
 
@@ -157,25 +162,34 @@ export async function submitLogin(page: Page, email: string, password: string): 
   await page.getByTestId('login-submit').click();
 }
 
+/** Ждёт исхода «Войти»: сообщение о неверных данных или исчезнувшая форма входа. */
+async function loginOutcome(page: Page): Promise<'error' | 'ok' | 'none'> {
+  // У проигравшего ожидания ошибка гасится, чтобы она не всплыла после теста.
+  return Promise.race([
+    page.getByTestId('login-error').waitFor({ state: 'visible', timeout: 10_000 }).then(() => 'error' as const, () => 'none' as const),
+    page.getByTestId('login-form').waitFor({ state: 'hidden', timeout: 10_000 }).then(() => 'ok' as const, () => 'none' as const),
+  ]);
+}
+
 /**
- * Вход Мастера по почте и паролю (Э01). Пароль может смениться в тесте восстановления (Э03)
- * в соседнем процессе: при отказе состояние перечитывается и вход повторяется один раз.
+ * Вход Мастера по почте и паролю (Э01). Тест восстановления (Э03) в соседнем процессе может сменить
+ * пароль в любой момент: он записывает новый пароль в состояние как ожидаемый (pendingPassword) до того,
+ * как отправить его на сервер, и как действующий — после. Поэтому при отказе вход перебирает действующий
+ * и ожидаемый пароли из свежепрочитанного состояния, пока не войдёт или не выйдут 20 с.
  */
 export async function loginAsMaster(page: Page, browser: Browser): Promise<MasterState> {
   let state = await ensureInstalled(browser);
   await submitLogin(page, state.email, state.password);
-  const error = page.getByTestId('login-error');
-  // У проигравшего ожидания ошибка гасится, чтобы она не всплыла после теста.
-  const outcome = await Promise.race([
-    error.waitFor({ state: 'visible', timeout: 10_000 }).then(() => 'error' as const, () => 'none' as const),
-    page.getByTestId('login-form').waitFor({ state: 'hidden', timeout: 10_000 }).then(() => 'ok' as const, () => 'none' as const),
-  ]);
-  if (outcome === 'error') {
-    const fresh = readState();
-    if (fresh.password !== state.password) {
-      state = fresh;
-      await submitLogin(page, state.email, state.password);
+  const deadline = Date.now() + 20_000;
+  while ((await loginOutcome(page)) !== 'ok' && Date.now() < deadline) {
+    state = readState();
+    for (const password of [state.password, state.pendingPassword]) {
+      if (password === undefined) continue;
+      await submitLogin(page, state.email, password);
+      if ((await loginOutcome(page)) === 'ok') break;
     }
+    if (await page.getByTestId('login-form').isHidden()) break;
+    await new Promise((resolve) => setTimeout(resolve, 500));
   }
   await expectSignedIn(page);
   return state;
