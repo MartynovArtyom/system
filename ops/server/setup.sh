@@ -71,8 +71,12 @@ if [[ ! -f "$ROOT/.ssh/id_ed25519" ]]; then
   runuser -u deploy -- ssh-keygen -q -t ed25519 -N '' -C system-server-deploy-readonly -f "$ROOT/.ssh/id_ed25519"
 fi
 
+step "пароль базы"
+install -d -m 0755 /etc/system
+bash "$here/db-env.sh" /etc/system/db.env
+
 step "скрипты и службы"
-install -d -m 0755 /etc/system /usr/local/lib/system
+install -d -m 0755 /usr/local/lib/system
 install -m 0644 "$here/github_known_hosts" /etc/system/github_known_hosts
 install -m 0755 "$here/deploy.sh" "$here/check-compose.sh" "$here/public-url.sh" /usr/local/lib/system/
 install -m 0644 "$here/system-deploy.service" "$here/system-deploy.timer" "$here/system-tunnel.service" \
