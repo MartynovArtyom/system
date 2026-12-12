@@ -2,6 +2,10 @@ import { expect, test } from '../../support/test';
 import { baseUrl, ensureInstalled, expectSignedIn, loginAsMaster, newPassword, readState, submitLogin, writeState } from './support/install';
 import { INSTALL, LOGIN } from './support/paths';
 
+// Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
+// а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
+test.use({ actionTimeout: 5_000, navigationTimeout: 15_000 });
+
 // Карточка 1.0, пункт 1: приёмочные тесты карточки 1.3 «Вход по почте и паролю, установщик, запасной код».
 // Строки ТЗ (рев. 524): Т03.01, Т03.05, Т03.06, Т03.07 (часть «без приглашения зарегистрироваться нельзя»),
 // Т03.08, Т01.01. Экраны UX-документа: Э01 Вход, Э03 Восстановление доступа Мастера кодом, Э04 Установщик.
