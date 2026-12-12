@@ -1,0 +1,2819 @@
+{
+  "about": "Карта ТЗ → этап → карточка → тест. Этапы: план разработки ред. 9 (ТЗ ревизии 524, 513 строк); строки, добавленные в ТЗ позже, помечены tz_added и source. Поля tests и cards пересобирает scripts/stage-map.mjs --write; stage, check, cards_done, tz_added, source ведутся руками.",
+  "tz_revision": 524,
+  "plan_revision": 9,
+  "rows_total": 515,
+  "stages_max": 16,
+  "rows": {
+    "Т01.01": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/login.spec.ts › Т01.01: свежая установка пустая — установщик открыт, учётных записей нет, поля не заполнены чужими данными"
+      ],
+      "cards": [
+        "1.3"
+      ]
+    },
+    "Т01.02": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/two-installs.spec.ts › Т01.02: одна сборка развёрнута дважды, как личная и как установка компании, без правки кода"
+      ],
+      "cards": [
+        "1.9"
+      ]
+    },
+    "Т01.03": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/two-installs.spec.ts › Т01.03: две установки работают параллельно, каждая со своей базой"
+      ],
+      "cards": [
+        "1.9"
+      ]
+    },
+    "Т01.04": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/two-installs.spec.ts › Т01.04: из установки А нельзя найти или открыть ни одной записи установки Б"
+      ],
+      "cards": [
+        "1.9"
+      ]
+    },
+    "Т01.05": {
+      "stage": 1,
+      "tests": [],
+      "cards": []
+    },
+    "Т01.06": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т01.07": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т01.08": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т01.09": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т01.10": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т01.11": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т01.12": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т01.13": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/people.spec.ts › Т01.13: письмо Системы (приглашение) доходит до адресата через подключённый сервис"
+      ],
+      "cards": [
+        "1.4"
+      ]
+    },
+    "Т01.14": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/people.spec.ts › Т01.14: ключ почтового сервиса заменён в настройках — письма уходят с новым ключом, ключ нигде не показывается"
+      ],
+      "cards": [
+        "1.4"
+      ]
+    },
+    "Т01.15": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/people.spec.ts › Т01.15: почтовый сервис подключается в разделе сторонних сервисов, отдельного места для него нет"
+      ],
+      "cards": [
+        "1.4"
+      ]
+    },
+    "Т01.16": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т01.17": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т01.18": {
+      "stage": 0,
+      "cards_done": [
+        "0.1",
+        "0.2"
+      ],
+      "tests": [
+        "tests/acceptance/stage0/version-page.spec.ts › Т01.18: адрес Системы открыт по https",
+        "tests/acceptance/stage0/version-page.spec.ts › Т01.18: страница показывает «Система, версия <полный хеш>», и хеш равен EXPECTED_SHA",
+        "tests/acceptance/stage0/version-page.spec.ts › Т01.18: /health отвечает 200"
+      ],
+      "cards": [
+        "0.1",
+        "0.2"
+      ]
+    },
+    "Т02.01": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.02": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.03": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.04": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.05": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.06": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.07": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.08": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.09": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.10": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.12": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.13": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.14": {
+      "stage": 4,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.15": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.16": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.17": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.18": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.19": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.20": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.21": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.22": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.23": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.24": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.25": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.26": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.27": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.28": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.29": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.30": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.31": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.32": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.33": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.34": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.35": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.36": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.37": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.38": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.39": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.40": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.41": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.42": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т02.43": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т03.01": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/login.spec.ts › Т03.01: Мастер, созданный установщиком, входит по почте и паролю; с неверным паролем не входит"
+      ],
+      "cards": [
+        "1.3"
+      ]
+    },
+    "Т03.02": {
+      "stage": 1,
+      "tests": [],
+      "cards": []
+    },
+    "Т03.03": {
+      "stage": 1,
+      "tests": [],
+      "cards": []
+    },
+    "Т03.04": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/people.spec.ts › Т03.04: человек с внешней почтой получает приглашение и входит"
+      ],
+      "cards": [
+        "1.4"
+      ]
+    },
+    "Т03.05": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/login.spec.ts › Т03.05: установщик показывает запасной код при установке"
+      ],
+      "cards": [
+        "1.3"
+      ]
+    },
+    "Т03.06": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/login.spec.ts › Т03.06: при утраченном пароле ввод запасного кода возвращает вход с правами Мастера"
+      ],
+      "cards": [
+        "1.3"
+      ]
+    },
+    "Т03.07": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/login.spec.ts › Т03.07: без приглашения зарегистрироваться нельзя",
+        "tests/acceptance/stage1/people.spec.ts › Т03.07: без действующей ссылки создать учётную запись нельзя — использованная, заменённая и выдуманная ссылки не работают"
+      ],
+      "cards": [
+        "1.3",
+        "1.4"
+      ]
+    },
+    "Т03.08": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/login.spec.ts › Т03.08: после установки есть учётная запись Мастера; код показан один раз и больше не выводится"
+      ],
+      "cards": [
+        "1.3"
+      ]
+    },
+    "Т03.09": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/people.spec.ts › Т03.09: без права «Пригласить» действия нет и запрос получает отказ; с правом приглашение уходит и человек входит"
+      ],
+      "cards": [
+        "1.4"
+      ]
+    },
+    "Т03.10": {
+      "stage": 1,
+      "tests": [],
+      "cards": []
+    },
+    "Т03.11": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т03.12": {
+      "stage": 1,
+      "tests": [],
+      "cards": []
+    },
+    "Т04.01": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/shell.spec.ts › Т04.01: после входа открывается главный экран, а не чат"
+      ],
+      "cards": [
+        "1.5"
+      ]
+    },
+    "Т04.02": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/shell.spec.ts › Т04.02: из главного экрана открывается кабинет, в нём настройки"
+      ],
+      "cards": [
+        "1.5"
+      ]
+    },
+    "Т04.03": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т04.04": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т04.05": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т04.06": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/shell.spec.ts › Т04.06: клик по каждой плитке главного экрана открывает её раздел"
+      ],
+      "cards": [
+        "1.5"
+      ]
+    },
+    "Т04.07": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/shell.spec.ts › Т04.07: на главном экране нет лент и потоков подробной информации"
+      ],
+      "cards": [
+        "1.5"
+      ]
+    },
+    "Т04.08": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/shell.spec.ts › Т04.08: в свежей установке у нового пользователя видны плитки «Мой кабинет» и «База знаний»"
+      ],
+      "cards": [
+        "1.5"
+      ]
+    },
+    "Т04.09": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/shell.spec.ts › Т04.09: добавленная в настройках плитка появляется на главном экране"
+      ],
+      "cards": [
+        "1.5"
+      ]
+    },
+    "Т04.10": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/shell.spec.ts › Т04.10: клик по плитке, ведущей в проект или к агенту, открывает этот проект или чат агента"
+      ],
+      "cards": [
+        "1.5"
+      ]
+    },
+    "Т04.11": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/shell.spec.ts › Т04.11: плитку «Система» нельзя убрать у Мастера",
+        "tests/acceptance/stage1/shell.spec.ts › Т04.11: у роли без права на раздел «Система» плитки «Система» нет"
+      ],
+      "cards": [
+        "1.4",
+        "1.5"
+      ]
+    },
+    "Т04.12": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т04.13": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т04.14": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т04.15": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/shell.spec.ts › Т04.15: в разделах нет общей верхней панели и подвала"
+      ],
+      "cards": [
+        "1.5"
+      ]
+    },
+    "Т04.16": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/shell.spec.ts › Т04.16: в каждом разделе виден постоянный способ вернуться на главный экран"
+      ],
+      "cards": [
+        "1.5"
+      ]
+    },
+    "Т04.17": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/shell.spec.ts › Т04.17: вход в настройки виден как часть кабинета, а не иконка в углу"
+      ],
+      "cards": [
+        "1.5"
+      ]
+    },
+    "Т04.18": {
+      "stage": 1,
+      "tests": [],
+      "cards": []
+    },
+    "Т04.19": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/appearance.spec.ts › Т04.19: заданные цвета и логотип компании применяются во всех разделах и на входе"
+      ],
+      "cards": [
+        "1.6"
+      ]
+    },
+    "Т04.20": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/appearance.spec.ts › Т04.20: в интерфейсе нет 3D-сцен и декоративных анимаций"
+      ],
+      "cards": [
+        "1.6"
+      ]
+    },
+    "Т04.21": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/appearance.spec.ts › Т04.21: весь интерфейс переключается между английским и украинским"
+      ],
+      "cards": [
+        "1.6"
+      ]
+    },
+    "Т04.22": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/appearance.spec.ts › Т04.22: после выбора языка встречи экран входа и первый вход нового человека идут на этом языке",
+        "tests/acceptance/stage1/appearance.spec.ts › Т04.22: язык встречи и оформление задаёт Мастер — человек без права Э89 не открывает"
+      ],
+      "cards": [
+        "1.6"
+      ]
+    },
+    "Т04.23": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/appearance.spec.ts › Т04.23: человек сменил язык на главном экране, вышел и вошёл с другого браузера — язык сохранён"
+      ],
+      "cards": [
+        "1.6"
+      ]
+    },
+    "Т04.24": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/shell.spec.ts › Т04.24: общие чаты, проекты и создание процессов открываются из кабинета через «комп»"
+      ],
+      "cards": [
+        "1.5"
+      ]
+    },
+    "Т04.25": {
+      "stage": 4,
+      "tests": [],
+      "cards": []
+    },
+    "Т04.26": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/shell.spec.ts › Т04.26: сохранённый скилл открывается из кабинета — полка с местом для сохранённых скиллов"
+      ],
+      "cards": [
+        "1.5"
+      ]
+    },
+    "Т04.27": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/shell.spec.ts › Т04.27: настройки кабинета открываются из самого кабинета"
+      ],
+      "cards": [
+        "1.5"
+      ]
+    },
+    "Т04.28": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/shell.spec.ts › Т04.28: в кабинете нет входа в базу"
+      ],
+      "cards": [
+        "1.5"
+      ]
+    },
+    "Т04.29": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/shell.spec.ts › Т04.29: настройки Системы открываются из раздела «Система»"
+      ],
+      "cards": [
+        "1.5"
+      ]
+    },
+    "Т04.30": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т04.31": {
+      "stage": 1,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.01": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.02": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.03": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.04": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.05": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.06": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.07": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.08": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.09": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.10": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.11": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.12": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.13": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.14": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.15": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.16": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.17": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.18": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.19": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.20": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.21": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.22": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.23": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.24": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.25": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.26": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.27": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т05.28": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.01": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.02": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.03": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.04": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.05": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.06": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.07": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.08": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.09": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.10": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.11": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.12": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.13": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.14": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.15": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.16": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.17": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.18": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.19": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.20": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.21": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.22": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.23": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.24": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т06.25": {
+      "stage": 9,
+      "tests": [],
+      "cards": []
+    },
+    "Т07.01": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т07.02": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т07.03": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т07.04": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т07.05": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т07.06": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т07.07": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т07.08": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т07.09": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т07.10": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т07.11": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т07.12": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т07.13": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т07.14": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т07.15": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т07.17": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т07.18": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т07.19": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.01": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.02": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.03": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.04": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.05": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.06": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.07": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.08": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.09": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.10": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.11": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.12": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.13": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.14": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.15": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.16": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.17": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.18": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.19": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.20": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.21": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.22": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.23": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.24": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.25": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.26": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.27": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.28": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.29": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.30": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.31": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т08.32": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.01": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.02": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.03": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.04": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.05": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.06": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.07": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.08": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.09": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.10": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.11": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.12": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.13": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.14": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.15": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.16": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.17": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.18": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.19": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.20": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.21": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.22": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.23": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.24": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.25": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.26": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.27": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.28": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.29": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.30": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.31": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.32": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.33": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.34": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.35": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.36": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.37": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.38": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.39": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.40": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.41": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.42": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.43": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.44": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.45": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.46": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.47": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.48": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.49": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.50": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.51": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.52": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.53": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.54": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.55": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.56": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.57": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.58": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.59": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.60": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.61": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.62": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.63": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.64": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.65": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.66": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.67": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.68": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.69": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.70": {
+      "stage": 16,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.71": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.72": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.73": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.74": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.75": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.76": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т09.77": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.01": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.02": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.03": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.04": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.05": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.06": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.07": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.08": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.09": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.10": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.11": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.12": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.13": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.14": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.15": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.16": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.17": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.18": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.19": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.20": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.21": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.22": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.23": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.24": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.25": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.26": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.27": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.28": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.29": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.30": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т10.31": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.01": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.02": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.03": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.04": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.05": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.06": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.07": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.08": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.09": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.10": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.11": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.12": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.13": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.14": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.15": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.16": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.17": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.18": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.19": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.20": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.21": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.22": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.23": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.24": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.25": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.26": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.27": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.29": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.30": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.31": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.32": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.33": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.34": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.35": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т11.36": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т12.01": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т12.02": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т12.03": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т12.04": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т12.05": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т12.06": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т12.07": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т12.08": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т12.09": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т12.10": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т12.11": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т12.12": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т12.13": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т12.14": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т12.15": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т12.16": {
+      "stage": 10,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.01": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.02": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.03": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.04": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.05": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.06": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.07": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.08": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.09": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.10": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.11": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.12": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.13": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.14": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.15": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.16": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.17": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.18": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.19": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т13.20": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т14.01": {
+      "stage": 4,
+      "tests": [],
+      "cards": []
+    },
+    "Т14.02": {
+      "stage": 4,
+      "tests": [],
+      "cards": []
+    },
+    "Т14.03": {
+      "stage": 4,
+      "tests": [],
+      "cards": []
+    },
+    "Т14.04": {
+      "stage": 4,
+      "tests": [],
+      "cards": []
+    },
+    "Т14.05": {
+      "stage": 4,
+      "tests": [],
+      "cards": []
+    },
+    "Т14.06": {
+      "stage": 4,
+      "tests": [],
+      "cards": []
+    },
+    "Т15.01": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т15.02": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т15.03": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т15.04": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т15.05": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.01": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.02": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.03": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.04": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.05": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.06": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.07": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.08": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.09": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.10": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.11": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.12": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.13": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.14": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.15": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.16": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.18": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.19": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.20": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.21": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.22": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.23": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.24": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.25": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.26": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.28": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.30": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.31": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.32": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.33": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.34": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.35": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.36": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.37": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.38": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.39": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.40": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.41": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.42": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.43": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.44": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.45": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.46": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т16.47": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.01": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.02": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.03": {
+      "stage": 12,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.04": {
+      "stage": 12,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.05": {
+      "stage": 12,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.06": {
+      "stage": 12,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.07": {
+      "stage": 12,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.08": {
+      "stage": 12,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.09": {
+      "stage": 12,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.10": {
+      "stage": 12,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.11": {
+      "stage": 12,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.12": {
+      "stage": 12,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.13": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.14": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.15": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.16": {
+      "stage": 12,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.17": {
+      "stage": 12,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.18": {
+      "stage": 12,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.19": {
+      "stage": 12,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.20": {
+      "stage": 12,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.21": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.22": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.23": {
+      "stage": 7,
+      "tests": [],
+      "cards": []
+    },
+    "Т17.24": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Т18.01": {
+      "stage": 13,
+      "tests": [],
+      "cards": []
+    },
+    "Т18.02": {
+      "stage": 13,
+      "tests": [],
+      "cards": []
+    },
+    "Т18.03": {
+      "stage": 13,
+      "tests": [],
+      "cards": []
+    },
+    "Т18.04": {
+      "stage": 13,
+      "tests": [],
+      "cards": []
+    },
+    "Т18.05": {
+      "stage": 13,
+      "tests": [],
+      "cards": []
+    },
+    "Т18.06": {
+      "stage": 13,
+      "tests": [],
+      "cards": []
+    },
+    "Т18.07": {
+      "stage": 13,
+      "tests": [],
+      "cards": []
+    },
+    "Т18.08": {
+      "stage": 13,
+      "tests": [],
+      "cards": []
+    },
+    "Т18.09": {
+      "stage": 13,
+      "tests": [],
+      "cards": []
+    },
+    "Т18.10": {
+      "stage": 13,
+      "tests": [],
+      "cards": []
+    },
+    "Т19.01": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т19.02": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т19.03": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Т19.04": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т19.05": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т19.06": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т19.07": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т19.08": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т19.09": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Т20.01": {
+      "stage": 14,
+      "tests": [],
+      "cards": []
+    },
+    "Т20.02": {
+      "stage": 14,
+      "tests": [],
+      "cards": []
+    },
+    "Т20.03": {
+      "stage": 14,
+      "tests": [],
+      "cards": []
+    },
+    "Т20.04": {
+      "stage": 14,
+      "tests": [],
+      "cards": []
+    },
+    "Т20.05": {
+      "stage": 14,
+      "tests": [],
+      "cards": []
+    },
+    "Т20.06": {
+      "stage": 14,
+      "tests": [],
+      "cards": []
+    },
+    "Т20.07": {
+      "stage": 15,
+      "tests": [],
+      "cards": []
+    },
+    "Т20.08": {
+      "stage": 14,
+      "tests": [],
+      "cards": []
+    },
+    "Т20.09": {
+      "stage": 14,
+      "tests": [],
+      "cards": []
+    },
+    "Н.01": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Н.02": {
+      "stage": 1,
+      "tests": [],
+      "cards": []
+    },
+    "Н.03": {
+      "stage": 0,
+      "check": "счёт демо посчитан целиком и принят Артёмом 12.12 (план разработки ред. 9, раздел «Деньги»); этап 0 платных услуг не добавил — docs/reports/stage-0.md",
+      "tests": [],
+      "cards": []
+    },
+    "Н.04": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Н.05": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Н.06": {
+      "stage": 12,
+      "tests": [],
+      "cards": []
+    },
+    "Н.07": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "Н.08": {
+      "stage": 1,
+      "tests": [
+        "tests/acceptance/stage1/two-installs.spec.ts › Н.08: у двух установок нет общей базы, общего тома и общей сети docker"
+      ],
+      "cards": [
+        "1.9"
+      ]
+    },
+    "Н.09": {
+      "stage": 11,
+      "tests": [],
+      "cards": []
+    },
+    "Н.10": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Н.11": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "Н.12": {
+      "stage": 5,
+      "tests": [],
+      "cards": []
+    },
+    "Н.13": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "Н.14": {
+      "stage": 6,
+      "tests": [],
+      "cards": []
+    },
+    "РЗ.01": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "РЗ.02": {
+      "stage": 3,
+      "tests": [],
+      "cards": []
+    },
+    "РЗ.03": {
+      "stage": 2,
+      "tests": [],
+      "cards": []
+    },
+    "РЗ.04": {
+      "stage": 0,
+      "check": "записи по кирпичам этапа 0: docs/decisions/stage-0.md; сверка — docs/reports/stage-0.md",
+      "tests": [],
+      "cards": []
+    },
+    "РЗ.05": {
+      "stage": 0,
+      "check": "записи по кирпичам этапа 0: docs/decisions/stage-0.md; сверка — docs/reports/stage-0.md",
+      "tests": [],
+      "cards": []
+    },
+    "РЗ.06": {
+      "stage": 0,
+      "check": "записи по кирпичам этапа 0: docs/decisions/stage-0.md; сверка — docs/reports/stage-0.md",
+      "tests": [],
+      "cards": []
+    },
+    "РЗ.07": {
+      "stage": 0,
+      "check": "записи по кирпичам этапа 0: docs/decisions/stage-0.md; сверка — docs/reports/stage-0.md",
+      "tests": [],
+      "cards": []
+    },
+    "Т03.13": {
+      "stage": 1,
+      "tz_added": 527,
+      "source": "комментарий тимлида в карточке 1.4 (#39)",
+      "tests": [
+        "tests/acceptance/stage1/people.spec.ts › Т03.13: пока почтовый сервис не подключён, Мастер после «Пригласить» видит ссылку приглашения и может её скопировать"
+      ],
+      "cards": [
+        "1.4"
+      ]
+    },
+    "Т01.19": {
+      "stage": 1,
+      "tz_added": 533,
+      "source": "комментарий тимлида в карточке 1.4 (#39)",
+      "tests": [],
+      "cards": []
+    }
+  },
+  "screens": {
+    "Э01": 1,
+    "Э02": 1,
+    "Э03": 1,
+    "Э04": 1,
+    "Э05": 3,
+    "Э06": 11,
+    "Э07": 11,
+    "Э10": 1,
+    "Э11": 1,
+    "Э20": 1,
+    "Э21": 4,
+    "Э22": 4,
+    "Э23": 3,
+    "Э24": 3,
+    "Э25": 9,
+    "Э26": 9,
+    "Э27": 3,
+    "Э28": 3,
+    "Э29": 10,
+    "Э30": 9,
+    "Э31": 9,
+    "Э32": 9,
+    "Э33": 9,
+    "Э34": 9,
+    "Э35": 9,
+    "Э40": 6,
+    "Э41": 6,
+    "Э42": 6,
+    "Э43": 6,
+    "Э44": 6,
+    "Э50": 6,
+    "Э51": 6,
+    "Э52": 6,
+    "Э53": 5,
+    "Э54": 11,
+    "Э60": 5,
+    "Э61": 5,
+    "Э62": 5,
+    "Э63": 5,
+    "Э64": 5,
+    "Э65": 5,
+    "Э66": 5,
+    "Э70": 4,
+    "Э80": 1,
+    "Э81": 1,
+    "Э82": 10,
+    "Э83": 5,
+    "Э84": 7,
+    "Э85": 6,
+    "Э86": 10,
+    "Э87": 2,
+    "Э88": 12,
+    "Э89": 1,
+    "Э90": 2,
+    "Э91": 13,
+    "Э95": 1,
+    "Э96": 5,
+    "Э97": 14,
+    "Э98": 11,
+    "Э99": 1
+  }
+}
