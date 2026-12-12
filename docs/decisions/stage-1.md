@@ -1,0 +1,11 @@
+# Этап 1: выбранные готовые кирпичи
+
+Как в stage-0.md: по каждому кирпичу — что взяли, что ещё рассматривали, почему так.
+
+## База данных и шов (карточка 1.1)
+- **СУБД:** официальный образ `postgres:17-alpine@sha256:69bacad2…48cd67` (индекс `library/postgres:17-alpine` из Docker Hub, тег обновлён 2026-12-10). Alpine — как у образа сервера. Данные в именованном томе `db-data`, порт наружу не публикуется. Пароль — `/etc/system/db.env` (одна строка `POSTGRES_PASSWORD`), его читают оба сервиса; пользователь и база — `postgres` (решение тимлида в #30; своя роль с минимальными правами — карточка этапа 2).
+- **Клиент:** `pg` 8.23.1 (MIT, Brian Carlson). **Рассматривали:** `postgres` (porsager), Kysely/Drizzle. **Почему:** самый распространённый клиент; node-pg-migrate работает поверх него; ORM на этапе не нужен.
+- **Миграции:** `node-pg-migrate` 9.0.1 (MIT, Salsita Software, Чехия), задан карточкой и планом. Миграции — файлы `.sql` в `packages/db/migrations` (в образ идут как есть, без загрузчика TypeScript). Запуск при старте сервера до приёма запросов, одной транзакцией, под рекомендательной блокировкой в режиме ожидания: два экземпляра при выкатке ждут друг друга.
+- **Лицензии:** node-pg-migrate тянет в рабочую сборку glob, minimatch, minipass, path-scurry, lru-cache, @isaacs/nonrecursive-glob-match (BlueOak-1.0.0, Isaac Z. Schlueter, США). Белый список не расширен: поимённые исключения с областью `prod` в `scripts/license-exceptions.json` (решение тимлида: комментарий в #29 https://github.com/MartynovArtyom/system/issues/29#issuecomment-7656932407); любой другой пакет с BlueOak валит проверку (тест `packages/db/src/license-exceptions.test.ts`).
+- **Шов:** клиент базы и SQL — только в `packages/db`; наружу функции `openDatabase` (→ `migrate`, `isReady`, `close`) и `databaseConfigFromEnv`, соединение не отдаётся. Проверка — свой скрипт `scripts/check-db-seam.mjs` (разбор TypeScript: импорты, `require`, `import()`, строковые литералы и шаблоны; файлы `.sql`; правило «только добавляющие миграции»). Идёт в CI тестом `packages/db/src/seam.test.ts` в шаге «Модульные тесты».
+- **Готовность:** `/health` = 200 только когда база отвечает и все миграции из папки применены, иначе 503; главная страница от базы не зависит.
