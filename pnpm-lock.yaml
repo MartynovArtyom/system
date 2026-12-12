@@ -38,6 +38,9 @@ importers:
       '@system/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@system/mail':
+        specifier: workspace:*
+        version: link:../../packages/mail
 
   apps/web:
     dependencies:

@@ -12,3 +12,12 @@ export {
   type MailMessage,
   type SendOptions,
 } from './smtp.js';
+export {
+  parseMailSettings,
+  isValidCa,
+  inviteMail,
+  MAIL_FIELDS,
+  type MailSettingsForm,
+  type MailSettingsError,
+  type MailLanguage,
+} from './settings.js';

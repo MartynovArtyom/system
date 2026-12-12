@@ -143,7 +143,7 @@ export async function startServer(
   const version = resolveVersion(env);
   await migrateWithRetry(db, options);
   const auth = await db.openAuth();
-  const routes = createRoutes({ auth, webRoot: options.webRoot ?? resolveWebRoot(env) });
+  const routes = createRoutes({ auth, people: db.openPeople(), webRoot: options.webRoot ?? resolveWebRoot(env) });
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(createHandler(version, () => db.isReady(), routes));
   server.listen(port, env['HOST']);

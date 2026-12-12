@@ -4,7 +4,8 @@
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, join, normalize, sep } from 'node:path';
-import { AUTH_BASE_PATH, type Auth } from '@system/db';
+import { AUTH_BASE_PATH, type Auth, type People } from '@system/db';
+import { createPeopleRoutes, INVITE_PAGE_PREFIX, type SendInviteMail } from './people.js';
 import { RateLimiter, RULES } from './rate-limit.js';
 
 /** Адреса экранов, которые отдают страницу интерфейса (совпадают с tests/acceptance/stage1/support/paths.ts). */
@@ -28,6 +29,10 @@ const TYPES: Record<string, string> = {
 
 export interface RoutesOptions {
   readonly auth: Auth;
+  /** Люди, приглашения и почта (карточка 1.4). */
+  readonly people: People;
+  /** Отправка письма; подменяется только в тестах. */
+  readonly send?: SendInviteMail;
   /** Папка собранного интерфейса (apps/web/dist): index.html и assets/. */
   readonly webRoot: string;
   readonly now?: () => number;
@@ -36,7 +41,7 @@ export interface RoutesOptions {
 /** Обработчик маршрутов: true — запрос обработан (или обрабатывается), false — не наш адрес. */
 export type Routes = (req: IncomingMessage, res: ServerResponse, path: string, method: string) => boolean;
 
-class HttpError extends Error {
+export class HttpError extends Error {
   constructor(
     readonly status: number,
     readonly body: Record<string, unknown>,
@@ -46,7 +51,7 @@ class HttpError extends Error {
   }
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
+export function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
   res.end(JSON.stringify(body));
 }
@@ -81,7 +86,7 @@ async function readBody(req: IncomingMessage): Promise<Buffer> {
  * Тело JSON своего API. Только application/json (кросс-сайтовая форма так не отправит без предварительного
  * запроса CORS) и, если браузер прислал Origin, только с адреса самой Системы.
  */
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+export async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
   const origin = req.headers.origin;
   if (origin !== undefined && origin !== requestOrigin(req)) throw new HttpError(403, { error: 'origin' });
   if (!(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) throw new HttpError(415, { error: 'json-only' });
@@ -95,7 +100,7 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
   throw new HttpError(400, { error: 'bad-json' });
 }
 
-const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+export const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 
 /** Запрос Node → Request для Better Auth. */
 async function toRequest(req: IncomingMessage, method: string): Promise<Request> {
@@ -110,7 +115,7 @@ async function toRequest(req: IncomingMessage, method: string): Promise<Request>
 }
 
 /** Ответ Better Auth → ответ Node (с несколькими Set-Cookie). */
-async function sendResponse(res: ServerResponse, response: Response): Promise<void> {
+export async function sendResponse(res: ServerResponse, response: Response): Promise<void> {
   const headers: Record<string, string | string[]> = {};
   response.headers.forEach((value, name) => {
     if (name !== 'set-cookie') headers[name] = value;
@@ -122,12 +127,19 @@ async function sendResponse(res: ServerResponse, response: Response): Promise<vo
   res.end(Buffer.from(await response.arrayBuffer()));
 }
 
-function requestHeaders(req: IncomingMessage): Headers {
+export function requestHeaders(req: IncomingMessage): Headers {
   const headers = new Headers();
   for (const [name, value] of Object.entries(req.headers)) {
     if (typeof value === 'string') headers.set(name, value);
   }
   return headers;
+}
+
+/** Страница приглашения: /invite/<код>, код — 43 знака base64url (Э02). */
+const INVITE_PAGE_RE = new RegExp(`^${INVITE_PAGE_PREFIX}[A-Za-z0-9_-]{1,64}$`);
+
+function isPage(path: string): boolean {
+  return (PAGES as readonly string[]).includes(path) || INVITE_PAGE_RE.test(path);
 }
 
 export function createRoutes(options: RoutesOptions): Routes {
@@ -137,6 +149,13 @@ export function createRoutes(options: RoutesOptions): Routes {
   const recoverIpLimit = new RateLimiter(RULES.recoverPerIp, now);
   const recoverGlobalLimit = new RateLimiter(RULES.recoverGlobal, now);
   const webRootNorm = normalize(webRoot.endsWith(sep) ? webRoot : webRoot + sep);
+  const peopleRoute = createPeopleRoutes({
+    auth,
+    people: options.people,
+    clientIp,
+    now,
+    ...(options.send ? { send: options.send } : {}),
+  });
 
   function limit(limiter: RateLimiter, key: string): void {
     if (!limiter.take(key)) {
@@ -163,7 +182,7 @@ export function createRoutes(options: RoutesOptions): Routes {
 
   async function route(req: IncomingMessage, res: ServerResponse, path: string, method: string): Promise<void> {
     // Экраны входа: одна страница интерфейса, экран выбирает сам интерфейс по адресу.
-    if ((PAGES as readonly string[]).includes(path)) {
+    if (isPage(path)) {
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, { error: 'method' }, { Allow: 'GET, HEAD' });
       if (!(await serveFile(res, join(webRootNorm, 'index.html'), method, 'no-store'))) throw new HttpError(503, { error: 'web-not-built' });
       return;
@@ -213,6 +232,8 @@ export function createRoutes(options: RoutesOptions): Routes {
       return;
     }
 
+    if (await peopleRoute(req, res, path, method)) return;
+
     if (path === AUTH_BASE_PATH || path.startsWith(`${AUTH_BASE_PATH}/`)) {
       // Регистрации нет (Т03.07): адреса Better Auth, кроме входа, выхода и сессии, закрыты.
       if (!AUTH_ALLOWED.has(path)) throw new HttpError(404, { error: 'not-found' });
@@ -226,7 +247,7 @@ export function createRoutes(options: RoutesOptions): Routes {
 
   return (req, res, path, method) => {
     const ours =
-      (PAGES as readonly string[]).includes(path) ||
+      isPage(path) ||
       path.startsWith('/assets/') ||
       path.startsWith('/api/');
     if (!ours) return false;
