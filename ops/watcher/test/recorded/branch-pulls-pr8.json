@@ -1,0 +1,16 @@
+[
+ {
+  "number": 8,
+  "state": "closed",
+  "merged_at": "2026-12-12T08:20:09Z",
+  "merge_commit_sha": "dbd83b28c6dd980c83deb812dc8d0c9c6acd9362",
+  "head": {
+   "sha": "24c8a4d2d63255735dc325b844b78cb5d5170b0d",
+   "ref": "claude/project-thread-w16ev9"
+  },
+  "base": {
+   "ref": "main",
+   "sha": "dcb8084ee4819f9fc3fd672153637a5eb7fae7dc"
+  }
+ }
+]

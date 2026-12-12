@@ -1,0 +1,122 @@
+[
+ {
+  "name": ".dockerignore",
+  "path": ".dockerignore",
+  "sha": "828a8cd48d2e1f493f58494e55c209bb1e1daf09",
+  "type": "file"
+ },
+ {
+  "name": ".gitignore",
+  "path": ".gitignore",
+  "sha": "b00bea55cae3e2115d41b11274e2fa8eb2ce4704",
+  "type": "file"
+ },
+ {
+  "name": ".nvmrc",
+  "path": ".nvmrc",
+  "sha": "6f4247a6255c99f420d1df558d68745592862ff7",
+  "type": "file"
+ },
+ {
+  "name": "CLAUDE.md",
+  "path": "CLAUDE.md",
+  "sha": "4be67cbdb1d41b614a19cbf59b7a8bac04a7d24a",
+  "type": "file"
+ },
+ {
+  "name": "Dockerfile",
+  "path": "Dockerfile",
+  "sha": "2ff4f255c1e7c11805a42728f3dccc873871d62c",
+  "type": "file"
+ },
+ {
+  "name": "README.md",
+  "path": "README.md",
+  "sha": "9b61c448fac0c8b99170731ae68611e18830036c",
+  "type": "file"
+ },
+ {
+  "name": "apps",
+  "path": "apps",
+  "sha": "658021d01ae7eccaa5a9a0dbeac4c65289c40933",
+  "type": "dir"
+ },
+ {
+  "name": "docker-compose.yml",
+  "path": "docker-compose.yml",
+  "sha": "2025300da7bf5be96d32147453d825a17255725e",
+  "type": "file"
+ },
+ {
+  "name": "docs",
+  "path": "docs",
+  "sha": "5846cd2184d9d60f7a5870d0adf6af39384a7c62",
+  "type": "dir"
+ },
+ {
+  "name": "eslint.config.js",
+  "path": "eslint.config.js",
+  "sha": "891c0c18284381f7d701754c188642a0263b88e9",
+  "type": "file"
+ },
+ {
+  "name": "package.json",
+  "path": "package.json",
+  "sha": "5124e57bade735c2c20fe3c49142733379fb8d89",
+  "type": "file"
+ },
+ {
+  "name": "packages",
+  "path": "packages",
+  "sha": "d564d0bc3dd917926892c55e3706cc116d5b165e",
+  "type": "dir"
+ },
+ {
+  "name": "playwright.config.ts",
+  "path": "playwright.config.ts",
+  "sha": "36aab53ae8fb326f7ab0466a82beecee4cb30af3",
+  "type": "file"
+ },
+ {
+  "name": "pnpm-lock.yaml",
+  "path": "pnpm-lock.yaml",
+  "sha": "03610475d6e2eba677741676fbeb5df42cf26c13",
+  "type": "file"
+ },
+ {
+  "name": "pnpm-workspace.yaml",
+  "path": "pnpm-workspace.yaml",
+  "sha": "3ff5faaaf5f139c707e338e7e89e51606e9e0ace",
+  "type": "file"
+ },
+ {
+  "name": "scripts",
+  "path": "scripts",
+  "sha": "74d77f106c99583105de6ab5c4f5e48a81521d1e",
+  "type": "dir"
+ },
+ {
+  "name": "tests",
+  "path": "tests",
+  "sha": "58e07c48269fc59d5a0e232a5f7b0f3c43db6892",
+  "type": "dir"
+ },
+ {
+  "name": "tsconfig.base.json",
+  "path": "tsconfig.base.json",
+  "sha": "6699689c93c51c0cc2a20b0a5b27b9080c1d6fb8",
+  "type": "file"
+ },
+ {
+  "name": "tsconfig.json",
+  "path": "tsconfig.json",
+  "sha": "ce04d2d06e06dae104e3665466da950669140579",
+  "type": "file"
+ },
+ {
+  "name": "vitest.config.ts",
+  "path": "vitest.config.ts",
+  "sha": "ef8b72c2597164237a922e42e961489eb962f63b",
+  "type": "file"
+ }
+]

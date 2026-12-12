@@ -1,0 +1,16 @@
+[
+ {
+  "number": 10,
+  "state": "closed",
+  "merged_at": "2026-12-12T08:31:49Z",
+  "merge_commit_sha": "fffdf9617cd7d358026ede897c1f5557abe51a67",
+  "head": {
+   "sha": "20c2b7115832d53b3697bac13d930b3fac81ea6c",
+   "ref": "claude/project-thread-sv5xrs"
+  },
+  "base": {
+   "ref": "main",
+   "sha": "dbd83b28c6dd980c83deb812dc8d0c9c6acd9362"
+  }
+ }
+]

@@ -1,0 +1,54 @@
+[
+ {
+  "sha": "fffdf9617cd7d358026ede897c1f5557abe51a67",
+  "parents": [
+   {
+    "sha": "dbd83b28c6dd980c83deb812dc8d0c9c6acd9362"
+   }
+  ],
+  "commit": {
+   "message": "0.7: закрепить базовые образы Dockerfile по digest (#10)\n\n* 0.7: закрепить базовые образы Dockerfile по digest\n\nОбе строки FROM — node:26-alpine@sha256:86e5f875… (индекс образа из\nDocker Hub, 2026-12-12 08:23 UTC). В docs/decisions/stage-0.md — как\nобновлять digest.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01YHtNEbxas5HZcr6e1QoiLh\n\n* 0.7: убрать строку syntax (фронтенд BuildKit по плавающему тегу не нужен)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01YHtNEbxas5HZcr6e1QoiLh\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+   "committer": {
+    "date": "2026-12-12T08:31:49Z"
+   }
+  }
+ },
+ {
+  "sha": "dbd83b28c6dd980c83deb812dc8d0c9c6acd9362",
+  "parents": [
+   {
+    "sha": "dcb8084ee4819f9fc3fd672153637a5eb7fae7dc"
+   }
+  ],
+  "commit": {
+   "message": "0.1: каркас репозитория и страница «Система, версия N» (#8)\n\n* 0.1: каркас репозитория и страница «Система, версия N»\n\nМонорепозиторий pnpm (TypeScript strict, Node 26 LTS): apps/server отдаёт\nстраницу «Система, версия <SYSTEM_VERSION>» и /health → 200. Dockerfile\n(две стадии) и docker-compose.yml. Vitest, ESLint, typecheck, проверка\nлицензий по белому списку. Обвязка приёмочных тестов: Playwright,\nplaywright.config.ts, tests/support/test.ts. Сняты пометки карточки 0.1\nв tests/expected-fail.json. CLAUDE.md из карточки, docs/decisions/stage-0.md.\n\nСтроки ТЗ: Т01.18, Н.03, РЗ.05, РЗ.06.\nCloses #1\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01YHtNEdMjBLYXTkr77LgshX\n\n* 0.1: исключения лицензий только для зависимостей разработки\n\nРешение техлида: белый список не расширяем, исключения по пакетам\nостаются, но действуют только для dev-зависимостей. Если пакет\nс исключением попадает в рабочие зависимости, проверка падает.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01YHtNEdMjBLYXTkr77LgshX\n\n* 0.1: без полного хеша в SYSTEM_VERSION Система не стартует\n\nПо возврату ревьюера: сервер проверяет SYSTEM_VERSION (40 или 64\nстрочных hex) и без неё завершается с ошибкой; модульные тесты на\nотказ старта; compose требует SYSTEM_VERSION, у ARG в Dockerfile нет\nзначения по умолчанию; README со строкой запуска. Причина исключений\nлицензий — фактическое решение техлида.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01YHtNEdMjBLYXTkr77LgshX\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+   "committer": {
+    "date": "2026-12-12T08:20:08Z"
+   }
+  }
+ },
+ {
+  "sha": "dcb8084ee4819f9fc3fd672153637a5eb7fae7dc",
+  "parents": [
+   {
+    "sha": "b6639dd4ce380c23e9664b6060733b0641fc7da6"
+   }
+  ],
+  "commit": {
+   "message": "0.2: приёмочные тесты этапа 0 (Т01.18), ждём падения (#7)\n\nТесты страницы «Система, версия <полный хеш>», совпадения с EXPECTED_SHA,\n/health → 200 и https (только с REQUIRE_HTTPS=1). Все помечены\n«ждём падения» за карточкой 0.1 в tests/expected-fail.json.\n\n\nClaude-Session: https://claude.ai/code/session_01YHtNEdkqELE1LyhurezkpA\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+   "committer": {
+    "date": "2026-12-12T08:09:54Z"
+   }
+  }
+ },
+ {
+  "sha": "b6639dd4ce380c23e9664b6060733b0641fc7da6",
+  "parents": [],
+  "commit": {
+   "message": "Начальный пустой коммит: основная ветка репозитория Системы\n\nИсключение запуска этапа 0: ветка main создаётся техлидом напрямую, потому что в пустом репозитории некуда открыть PR.\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01YHtNEZjVktuhhjHoPVtc7b",
+   "committer": {
+    "date": "2026-12-12T08:07:13Z"
+   }
+  }
+ }
+]

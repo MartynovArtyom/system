@@ -1,0 +1,161 @@
+{
+ "sha": "dbd83b28c6dd980c83deb812dc8d0c9c6acd9362",
+ "parents": [
+  {
+   "sha": "dcb8084ee4819f9fc3fd672153637a5eb7fae7dc"
+  }
+ ],
+ "commit": {
+  "message": "0.1: каркас репозитория и страница «Система, версия N» (#8)\n\n* 0.1: каркас репозитория и страница «Система, версия N»\n\nМонорепозиторий pnpm (TypeScript strict, Node 26 LTS): apps/server отдаёт\nстраницу «Система, версия <SYSTEM_VERSION>» и /health → 200. Dockerfile\n(две стадии) и docker-compose.yml. Vitest, ESLint, typecheck, проверка\nлицензий по белому списку. Обвязка приёмочных тестов: Playwright,\nplaywright.config.ts, tests/support/test.ts. Сняты пометки карточки 0.1\nв tests/expected-fail.json. CLAUDE.md из карточки, docs/decisions/stage-0.md.\n\nСтроки ТЗ: Т01.18, Н.03, РЗ.05, РЗ.06.\nCloses #1\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01YHtNEdMjBLYXTkr77LgshX\n\n* 0.1: исключения лицензий только для зависимостей разработки\n\nРешение техлида: белый список не расширяем, исключения по пакетам\nостаются, но действуют только для dev-зависимостей. Если пакет\nс исключением попадает в рабочие зависимости, проверка падает.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01YHtNEdMjBLYXTkr77LgshX\n\n* 0.1: без полного хеша в SYSTEM_VERSION Система не стартует\n\nПо возврату ревьюера: сервер проверяет SYSTEM_VERSION (40 или 64\nстрочных hex) и без неё завершается с ошибкой; модульные тесты на\nотказ старта; compose требует SYSTEM_VERSION, у ARG в Dockerfile нет\nзначения по умолчанию; README со строкой запуска. Причина исключений\nлицензий — фактическое решение техлида.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01YHtNEdMjBLYXTkr77LgshX\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+  "committer": {
+   "date": "2026-12-12T08:20:08Z"
+  }
+ },
+ "files": [
+  {
+   "filename": ".dockerignore",
+   "status": "added",
+   "sha": "828a8cd48d2e1f493f58494e55c209bb1e1daf09"
+  },
+  {
+   "filename": ".gitignore",
+   "status": "added",
+   "sha": "b00bea55cae3e2115d41b11274e2fa8eb2ce4704"
+  },
+  {
+   "filename": ".nvmrc",
+   "status": "added",
+   "sha": "6f4247a6255c99f420d1df558d68745592862ff7"
+  },
+  {
+   "filename": "CLAUDE.md",
+   "status": "added",
+   "sha": "4be67cbdb1d41b614a19cbf59b7a8bac04a7d24a"
+  },
+  {
+   "filename": "Dockerfile",
+   "status": "added",
+   "sha": "2ff4f255c1e7c11805a42728f3dccc873871d62c"
+  },
+  {
+   "filename": "README.md",
+   "status": "added",
+   "sha": "9b61c448fac0c8b99170731ae68611e18830036c"
+  },
+  {
+   "filename": "apps/server/package.json",
+   "status": "added",
+   "sha": "785e35f6f5190d97c0286852b2248cd1abf50aa9"
+  },
+  {
+   "filename": "apps/server/src/app.test.ts",
+   "status": "added",
+   "sha": "3dde08893ef8b04bf835dcc632329b95be2b44e7"
+  },
+  {
+   "filename": "apps/server/src/app.ts",
+   "status": "added",
+   "sha": "f29e6623fc3a750a7ac70238bda12c46b52fbfa8"
+  },
+  {
+   "filename": "apps/server/src/main.ts",
+   "status": "added",
+   "sha": "789d063f718c66f267023771753ceee127064a37"
+  },
+  {
+   "filename": "apps/server/tsconfig.build.json",
+   "status": "added",
+   "sha": "0a11719fef16fc028c563caa2587165d34a7291e"
+  },
+  {
+   "filename": "apps/server/tsconfig.json",
+   "status": "added",
+   "sha": "1f315e6f687a1f3119094c07bc9ddb8235417a3f"
+  },
+  {
+   "filename": "apps/web/README.md",
+   "status": "added",
+   "sha": "c04e524bd26c34b3927061b248117d33dda2bcfd"
+  },
+  {
+   "filename": "docker-compose.yml",
+   "status": "added",
+   "sha": "2025300da7bf5be96d32147453d825a17255725e"
+  },
+  {
+   "filename": "docs/README.md",
+   "status": "added",
+   "sha": "9e24c694e531c8539d19d550fc8da6cff608fe00"
+  },
+  {
+   "filename": "docs/decisions/stage-0.md",
+   "status": "added",
+   "sha": "f9b736e4214d6bed308b352cd133fd54338dcc1d"
+  },
+  {
+   "filename": "eslint.config.js",
+   "status": "added",
+   "sha": "891c0c18284381f7d701754c188642a0263b88e9"
+  },
+  {
+   "filename": "package.json",
+   "status": "added",
+   "sha": "5124e57bade735c2c20fe3c49142733379fb8d89"
+  },
+  {
+   "filename": "packages/.gitkeep",
+   "status": "added",
+   "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+  },
+  {
+   "filename": "playwright.config.ts",
+   "status": "added",
+   "sha": "36aab53ae8fb326f7ab0466a82beecee4cb30af3"
+  },
+  {
+   "filename": "pnpm-lock.yaml",
+   "status": "added",
+   "sha": "03610475d6e2eba677741676fbeb5df42cf26c13"
+  },
+  {
+   "filename": "pnpm-workspace.yaml",
+   "status": "added",
+   "sha": "3ff5faaaf5f139c707e338e7e89e51606e9e0ace"
+  },
+  {
+   "filename": "scripts/check-licenses.mjs",
+   "status": "added",
+   "sha": "04ea4e460acccd93b7889356baa20d8029b39bff"
+  },
+  {
+   "filename": "scripts/license-exceptions.json",
+   "status": "added",
+   "sha": "be2b57abed3ac4f9cf0e9d805b2dd64b35d2ef62"
+  },
+  {
+   "filename": "tests/expected-fail.json",
+   "status": "modified",
+   "sha": "0967ef424bce6791893e9a57bb952f80fd536e93"
+  },
+  {
+   "filename": "tests/support/test.ts",
+   "status": "added",
+   "sha": "ca852f65517dc8a22e1fc80c75d215c9e3e3c478"
+  },
+  {
+   "filename": "tsconfig.base.json",
+   "status": "added",
+   "sha": "6699689c93c51c0cc2a20b0a5b27b9080c1d6fb8"
+  },
+  {
+   "filename": "tsconfig.json",
+   "status": "added",
+   "sha": "ce04d2d06e06dae104e3665466da950669140579"
+  },
+  {
+   "filename": "vitest.config.ts",
+   "status": "added",
+   "sha": "ef8b72c2597164237a922e42e961489eb962f63b"
+  }
+ ]
+}

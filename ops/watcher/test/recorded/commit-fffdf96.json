@@ -1,0 +1,26 @@
+{
+ "sha": "fffdf9617cd7d358026ede897c1f5557abe51a67",
+ "parents": [
+  {
+   "sha": "dbd83b28c6dd980c83deb812dc8d0c9c6acd9362"
+  }
+ ],
+ "commit": {
+  "message": "0.7: закрепить базовые образы Dockerfile по digest (#10)\n\n* 0.7: закрепить базовые образы Dockerfile по digest\n\nОбе строки FROM — node:26-alpine@sha256:86e5f875… (индекс образа из\nDocker Hub, 2026-12-12 08:23 UTC). В docs/decisions/stage-0.md — как\nобновлять digest.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01YHtNEbxas5HZcr6e1QoiLh\n\n* 0.7: убрать строку syntax (фронтенд BuildKit по плавающему тегу не нужен)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01YHtNEbxas5HZcr6e1QoiLh\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+  "committer": {
+   "date": "2026-12-12T08:31:49Z"
+  }
+ },
+ "files": [
+  {
+   "filename": "Dockerfile",
+   "status": "modified",
+   "sha": "41c2deaec3f4b05941e0aa96e6ba80eab4d53c0f"
+  },
+  {
+   "filename": "docs/decisions/stage-0.md",
+   "status": "modified",
+   "sha": "e9b1f506990193241ecb8382f2ced539696bfd0f"
+  }
+ ]
+}
