@@ -125,12 +125,24 @@ export function linkedToMain(run, number, mainBranch, mainSha) {
 }
 
 /**
+ * Смены базы PR из ленты событий (base_ref_changed). run.pull_requests у запусков — живой, а не снимок:
+ * после смены базы он показывает новую базу и у старых запусков (проверено на живом PR 12.12).
+ * Поэтому PR, у которого база хоть раз менялась, робот не сливает: нельзя доказать, из какой ветки
+ * взяты файлы робота в его запусках.
+ */
+export async function baseChanges(api, number) {
+  const events = await api.all(`/issues/${number}/events`);
+  return events.filter((e) => e.event === 'base_ref_changed').map((e) => `смена базы ${e.created_at ?? ''} (${e.actor?.login ?? '?'})`);
+}
+
+/**
  * Состояние обязательных проверок PR. Проверка опознаётся не по имени check-run, а по самому запуску
  * workflow: путь .github/workflows/<file>; событие; запуск связан с этим PR, с базой main и с base.sha = mainSha
- * (linkedToMain); для ci — head_sha запуска = голова PR; для review.yml — имя запуска с номером PR и
- * головой PR, а head_sha запуска строго = mainSha: это единственное доказательство, что файлы робота
- * в запуске — ровно из main. Если GitHub ставит туда голову PR, ни одно ревью не засчитается
- * (безопасный отказ; решается на первом живом запуске).
+ * (linkedToMain); head_sha запуска = голова PR (так GitHub ставит и для pull_request, и для
+ * pull_request_target — проверено на живом PR 12.12); для review.yml ещё имя запуска с номером PR и
+ * головой PR, и запуск создан не раньше коммита mainSha (дата коммиттера): база PR ни разу не менялась
+ * (baseChanges, проверяет merge.mjs), значит файлы робота взяты из main на момент запуска, а не раньше
+ * mainSha — ветка не отстаёт, позже mainSha в main ничего нет.
  * Затем — успешная job с нужным именем в последней попытке запуска.
  * Возвращает {state: 'success' | 'pending' | 'failure', lines: [...]}.
  */
@@ -148,12 +160,12 @@ export async function requiredChecksState(api, { number, headSha, mainSha, mainB
     const src = CHECK_SOURCES[name];
     if (!src) throw new Error(`неизвестная обязательная проверка ${name}`);
     const path = `.github/workflows/${src.file}`;
-    const query = src.titled ? `event=${src.event}` : `event=${src.event}&head_sha=${headSha}`;
+    const query = `event=${src.event}&head_sha=${headSha}`;
     const runs = (await api.get(`/actions/workflows/${src.file}/runs?${query}&per_page=100`)).workflow_runs ?? [];
     const title = reviewRunTitle(number, headSha);
     const mine = runs
       .filter((r) => r.path === path && r.event === src.event)
-      .filter((r) => (src.titled ? r.display_title === title : r.head_sha === headSha))
+      .filter((r) => r.head_sha === headSha && (!src.titled || r.display_title === title))
       .sort((a, b) => b.id - a.id);
     if (mine.length === 0) {
       lines.push(`${name}: запуска нет (ждём)`);
@@ -161,10 +173,13 @@ export async function requiredChecksState(api, { number, headSha, mainSha, mainB
       continue;
     }
     const run = mine[0];
-    if (src.titled && run.head_sha !== mainSha) {
-      lines.push(`${name}: запуск ${run.id} — head_sha ${run.head_sha}, а не проверенная main ${mainSha}: не доказать, что файлы робота из main`);
-      bump('failure');
-      continue;
+    if (src.titled) {
+      const mainAt = await memo(`commit:${mainSha}`, async () => (await api.get(`/commits/${mainSha}`)).commit?.committer?.date);
+      if (!mainAt || !(Date.parse(run.created_at) >= Date.parse(mainAt))) {
+        lines.push(`${name}: запуск ${run.id} создан ${run.created_at}, раньше проверенной main ${mainSha} (${mainAt ?? 'дата неизвестна'}): файлы робота могли быть старые — перезапустите проверку`);
+        bump('failure');
+        continue;
+      }
     }
     if (!linkedToMain(run, number, mainBranch, mainSha)) {
       lines.push(`${name}: запуск ${run.id} не связан с этим PR на базе ${mainBranch}@${mainSha} — не считается, перезапустите проверку`);

@@ -6,6 +6,7 @@ import { linkedToMain, makeApi, requiredChecksState } from './github.mjs';
 const HEAD = 'a'.repeat(40);
 const MAIN = 'b'.repeat(40);
 const OLD_MAIN = 'c'.repeat(40);
+const MAIN_AT = '2026-12-12T10:00:00Z';
 
 function fakeApi(routes) {
   const fetchImpl = async (url) => {
@@ -24,7 +25,8 @@ const reviewRun = (over = {}) => ({
   id: 20,
   path: '.github/workflows/review.yml',
   event: 'pull_request_target',
-  head_sha: MAIN,
+  head_sha: HEAD,
+  created_at: '2026-12-12T10:00:05Z',
   display_title: `review PR #7 @ ${HEAD}`,
   pull_requests: link(),
   status: 'completed',
@@ -37,6 +39,7 @@ function routes({ ci = [ciRun()], review = [reviewRun()], jobs = {} } = {}) {
     [/^\/actions\/workflows\/ci\.yml\/runs/, { workflow_runs: ci }],
     [/^\/actions\/workflows\/review\.yml\/runs/, { workflow_runs: review }],
     [/^\/actions\/runs\/(\d+)\/jobs/, (p) => ({ jobs: jobs[p.match(/runs\/(\d+)/)[1]] ?? [] })],
+    [new RegExp(`^/commits/${MAIN}$`), { sha: MAIN, commit: { committer: { date: MAIN_AT } } }],
   ];
 }
 
@@ -80,13 +83,28 @@ test('запуск review на старой main (base.sha ≠ mainSha) не с�
   assert.equal(st.state, 'failure');
 });
 
-test('запуск review считается только с head_sha = mainSha; голова PR или другая правка — отказ', async () => {
-  const atMain = [reviewRun({ head_sha: MAIN })];
-  assert.equal((await requiredChecksState(fakeApi(routes({ review: atMain, jobs: okJobs })), pr, ['review'])).state, 'success');
-  for (const sha of [HEAD, OLD_MAIN]) {
+test('запуск review: head_sha = голова PR (как ставит GitHub на pull_request_target); main или другая правка — не его', async () => {
+  const atHead = [reviewRun({ head_sha: HEAD })];
+  assert.equal((await requiredChecksState(fakeApi(routes({ review: atHead, jobs: okJobs })), pr, ['review'])).state, 'success');
+  for (const sha of [MAIN, OLD_MAIN]) {
     const st = await requiredChecksState(fakeApi(routes({ review: [reviewRun({ head_sha: sha })], jobs: okJobs })), pr, ['review']);
-    assert.equal(st.state, 'failure', sha);
+    assert.equal(st.state, 'pending', sha);
   }
+});
+
+test('запуск review раньше коммита проверенной main (старые файлы робота) — не считается', async () => {
+  const early = [reviewRun({ created_at: '2026-12-12T09:59:59Z' })];
+  const st = await requiredChecksState(fakeApi(routes({ review: early, jobs: okJobs })), pr, ['review']);
+  assert.equal(st.state, 'failure');
+  const sameSecond = [reviewRun({ created_at: MAIN_AT })];
+  assert.equal((await requiredChecksState(fakeApi(routes({ review: sameSecond, jobs: okJobs })), pr, ['review'])).state, 'success');
+});
+
+test('дату коммита main не узнать — review не считается (нет даты — failure, ошибка API — исключение, слияния нет)', async () => {
+  const noDate = routes({ jobs: okJobs }).map(([re, body]) => (String(re).includes('commits') ? [re, { sha: MAIN, commit: {} }] : [re, body]));
+  assert.equal((await requiredChecksState(fakeApi(noDate), pr, ['review'])).state, 'failure');
+  const missing = routes({ jobs: okJobs }).filter(([re]) => !String(re).includes('commits'));
+  await assert.rejects(requiredChecksState(fakeApi(missing), pr, ['review']));
 });
 
 test('ci: если хоть одна запись run.pull_requests с другой базой — не считается', async () => {

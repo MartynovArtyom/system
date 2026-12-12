@@ -1,6 +1,6 @@
 // Ежедневная задача робота (robot-daily.yml): за последние сутки — все правки .github/ в main и все
 // слияния в main без зелёных проверок → issue «Сводка робота за день». План ред. 9, раздел 3.
-import { apiFromEnv, collectAndClassify, requiredChecksState } from './github.mjs';
+import { apiFromEnv, baseChanges, collectAndClassify, requiredChecksState } from './github.mjs';
 
 const HOURS = Number(process.env.ROBOT_DAILY_HOURS ?? 24);
 
@@ -36,8 +36,9 @@ async function main() {
       // Нужные проверки считаются по списку защищённых путей из main до этой правки (родитель).
       const verdict = await collectAndClassify(api, pr, parent);
       const st = await requiredChecksState(api, { number: pr.number, headSha: pr.head.sha, mainSha: parent, mainBranch }, verdict.requiredChecks, cache);
-      line = `${short}: PR #${pr.number}, слил ${pr.merged_by?.login ?? '?'}; ${st.lines.join('; ')}`;
-      if (st.state !== 'success') notGreen.push(line);
+      const changed = await baseChanges(api, pr.number);
+      line = `${short}: PR #${pr.number}, слил ${pr.merged_by?.login ?? '?'}; ${st.lines.join('; ')}${changed.length ? `; ${changed.join('; ')}` : ''}`;
+      if (st.state !== 'success' || changed.length > 0) notGreen.push(line);
     } catch (e) {
       line = `${short}: PR #${pr.number}, проверить не удалось: ${e.message}`;
       notGreen.push(line);
