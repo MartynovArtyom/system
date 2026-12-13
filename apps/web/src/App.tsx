@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { getMe, getTiles, NotSignedIn, putTiles, type Me } from './api';
+import { getBrand, getMe, getTiles, NotSignedIn, putLanguage, putTiles, type Brand, type Me } from './api';
 import { AppContext, type AppState } from './app-context';
 import { INSTALL_PATH, InstallScreen, LOGIN_PATH, LoginScreen, RECOVER_PATH, RecoverScreen } from './auth/screens';
-import { isLang, LANG_KEY, t, type Lang } from './i18n';
+import { applyBrand, applyLanguage } from './brand';
+import { t, type Lang } from './i18n';
 import { replace, usePath } from './router';
 import {
+  AppearanceScreen,
   CabinetScreen,
   CompScreen,
   HomeScreen,
@@ -16,12 +18,10 @@ import {
 } from './screens';
 import type { Tile, TileId } from './tiles';
 
-function initialLang(): Lang {
-  const saved = window.localStorage.getItem(LANG_KEY);
-  return isLang(saved) ? saved : 'uk';
-}
-
 type Load = { state: 'loading' } | { state: 'error'; signedOut: boolean } | { state: 'ready'; me: Me; tiles: Tile[] };
+
+/** Язык до загрузки: язык встречи придёт с /api/brand. */
+const FALLBACK_LANG: Lang = 'en';
 
 function route(path: string, me: Me): ReactNode {
   switch (path) {
@@ -40,6 +40,9 @@ function route(path: string, me: Me): ReactNode {
     case '/system':
       // У роли без права раздела нет (Т04.11): адрес ведёт на главный экран.
       return me.canOpenSystem ? <SystemScreen /> : null;
+    case '/system/appearance':
+      // Э89 — только Мастер и роли с правом (Т04.22).
+      return me.canOpenSystem ? <AppearanceScreen /> : null;
   }
   if (path.startsWith('/stub/')) return <StubScreen name={path.slice('/stub/'.length)} />;
   return null;
@@ -47,42 +50,94 @@ function route(path: string, me: Me): ReactNode {
 
 /** Экраны интерфейса по адресу. Экраны входа — карточка 1.3; главный экран и разделы — карточка 1.5. */
 export function App(): ReactNode {
-  const [lang, setLangState] = useState<Lang>(initialLang);
+  const [lang, setLangState] = useState<Lang>(FALLBACK_LANG);
+  const [brand, setBrand] = useState<Brand | null>(null);
   const path = usePath();
 
+  // Оформление и язык встречи открыты и до входа (/api/brand): экран входа идёт на языке установки (Т04.22).
   useEffect(() => {
-    document.documentElement.lang = lang;
+    let alive = true;
+    getBrand()
+      .then((b) => {
+        if (!alive) return;
+        setBrand(b);
+        setLangState(b.language);
+      })
+      .catch(() => {
+        if (alive) setBrand({ language: FALLBACK_LANG, primary: null, logo: null });
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    applyLanguage(lang);
     document.title = t(lang, 'appName');
   }, [lang]);
 
+  useEffect(() => {
+    if (brand) applyBrand(brand);
+  }, [brand]);
+
+  // Пока человек не вошёл, переключатель меняет язык только на этой странице.
+  const setLocalLang = useCallback((l: Lang) => setLangState(l), []);
+
+  // Вошедшему: выбор хранится за человеком на сервере (Т04.23), не в браузере.
   const setLang = useCallback((l: Lang) => {
-    window.localStorage.setItem(LANG_KEY, l);
     setLangState(l);
+    void putLanguage(l);
   }, []);
 
-  // Экраны входа не ждут «кто вошёл»: они для тех, кто ещё не вошёл.
+  if (!brand) return <p className="status">{t(lang, 'loading')}</p>;
+
+  // Экраны входа не ждут «кто вошёл»: они для тех, кто ещё не вошёл. Логотип компании — и здесь (Т04.19).
+  const logo = brand.logo ? <img className="brand-logo auth-logo" src={brand.logo} alt={t(lang, 'logoAlt')} data-testid="brand-logo" /> : null;
   switch (path) {
     case LOGIN_PATH:
-      return <LoginScreen lang={lang} setLang={setLang} />;
+      return (
+        <>
+          {logo}
+          <LoginScreen lang={lang} setLang={setLocalLang} />
+        </>
+      );
     case RECOVER_PATH:
-      return <RecoverScreen lang={lang} />;
+      return (
+        <>
+          {logo}
+          <RecoverScreen lang={lang} />
+        </>
+      );
     case INSTALL_PATH:
       return <InstallScreen lang={lang} />;
   }
-  return <Shell path={path} lang={lang} setLang={setLang} />;
+  return <Shell path={path} lang={lang} setLang={setLang} onMeLang={setLangState} brand={brand} setBrand={setBrand} />;
+}
+
+interface ShellProps {
+  path: string;
+  lang: Lang;
+  setLang: (l: Lang) => void;
+  /** Язык вошедшего человека с сервера (без записи обратно). */
+  onMeLang: (l: Lang) => void;
+  brand: Brand;
+  setBrand: (b: Brand) => void;
 }
 
 /** Главный экран и разделы: только после входа. */
-function Shell({ path, lang, setLang }: { path: string; lang: Lang; setLang: (l: Lang) => void }): ReactNode {
+function Shell({ path, lang, setLang, onMeLang, brand, setBrand }: ShellProps): ReactNode {
   const [load, setLoad] = useState<Load>({ state: 'loading' });
   const [saveFailed, setSaveFailed] = useState(false);
 
   const fetchAll = useCallback(() => {
     setLoad({ state: 'loading' });
     Promise.all([getMe(), getTiles()])
-      .then(([me, tiles]) => setLoad({ state: 'ready', me, tiles }))
+      .then(([me, tiles]) => {
+        onMeLang(me.language);
+        setLoad({ state: 'ready', me, tiles });
+      })
       .catch((err: unknown) => setLoad({ state: 'error', signedOut: err instanceof NotSignedIn }));
-  }, []);
+  }, [onMeLang]);
 
   useEffect(fetchAll, [fetchAll]);
 
@@ -102,9 +157,9 @@ function Shell({ path, lang, setLang }: { path: string; lang: Lang; setLang: (l:
   const ctx = useMemo<AppState | null>(
     () =>
       load.state === 'ready'
-        ? { lang, setLang, tr: (k) => t(lang, k), me: load.me, tiles: load.tiles, saveOrder, saveFailed }
+        ? { lang, setLang, tr: (k) => t(lang, k), me: load.me, tiles: load.tiles, saveOrder, saveFailed, brand, setBrand }
         : null,
-    [lang, setLang, load, saveOrder, saveFailed],
+    [lang, setLang, load, saveOrder, saveFailed, brand, setBrand],
   );
 
   const screen = ctx ? route(path, ctx.me) : null;

@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react';
-import type { Me } from './api';
+import type { Brand, Me } from './api';
 import type { Key, Lang } from './i18n';
 import type { Tile, TileId } from './tiles';
 
@@ -13,6 +13,9 @@ export interface AppState {
   saveOrder: (order: TileId[]) => Promise<boolean>;
   /** Последнее сохранение не удалось (сообщение видно на странице до следующего удачного). */
   saveFailed: boolean;
+  /** Оформление компании (Т04.19): цвет, логотип, язык встречи. */
+  brand: Brand;
+  setBrand: (brand: Brand) => void;
 }
 
 export const AppContext = createContext<AppState | null>(null);

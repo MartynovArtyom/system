@@ -41,3 +41,6 @@ export const checkRecoveryCode = (code: string): Promise<ApiResult<{ newCode: st
 /** Э03: новый пароль по разрешению; после него человек вошёл. */
 export const setNewPassword = (resetToken: string, password: string): Promise<ApiResult<unknown>> =>
   post('/api/recover/password', { resetToken, password });
+
+/** Э95 «Выйти»: закрыть сессию (Better Auth). */
+export const signOut = (): Promise<ApiResult<unknown>> => post('/api/auth/sign-out', {});

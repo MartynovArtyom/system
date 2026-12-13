@@ -172,3 +172,44 @@ describe.skipIf(url === '')('плитки главного экрана в ба�
     }
   });
 });
+
+describe.skipIf(url === '')('язык и оформление в базе (карточка 1.6)', () => {
+  const admin = new pg.Client({ connectionString: url });
+  beforeAll(async () => {
+    await admin.connect();
+    await admin.query('DROP SCHEMA public CASCADE');
+    await admin.query('CREATE SCHEMA public');
+  });
+  afterAll(async () => {
+    await admin.end();
+  });
+
+  it('язык человека и оформление установки сохраняются; база не берёт чужой язык и большой логотип', async () => {
+    const db = openDatabase({ connectionString: url }, { log: quiet });
+    try {
+      await db.migrate();
+      const id = '6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d03';
+      await admin.query(`INSERT INTO "user" (id, name, email, "emailVerified") VALUES ($1, $2, $2, false)`, [id, 'l@example.test']);
+      expect(await db.userLanguage.get(id)).toBeUndefined();
+      await db.userLanguage.set(id, 'uk');
+      expect(await db.userLanguage.get(id)).toBe('uk');
+      await expect(db.userLanguage.set(id, 'ru')).rejects.toThrow();
+      // Язык — только у существующего человека (внешний ключ на "user"), уходит вместе с ним.
+      await expect(db.userLanguage.set('6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d05', 'uk')).rejects.toThrow();
+      await admin.query(`DELETE FROM "user" WHERE id = $1`, [id]);
+      expect(await db.userLanguage.get(id)).toBeUndefined();
+
+      expect(await db.appearance.get()).toBeUndefined();
+      const logo = { type: 'image/png', bytes: Buffer.from([137, 80, 78, 71]), version: '6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d04' };
+      await db.appearance.set({ language: 'en', primary: '#1f6f5c', logo });
+      expect(await db.appearance.get()).toEqual({ language: 'en', primary: '#1f6f5c', logo });
+      await db.appearance.set({ language: 'uk', primary: null, logo: null });
+      expect(await db.appearance.get()).toEqual({ language: 'uk', primary: null, logo: null });
+      // Оформление одно на установку: повторное сохранение перезаписывает ту же запись.
+      expect((await admin.query('SELECT count(*)::int AS n FROM installation_appearance')).rows[0]).toEqual({ n: 1 });
+      await expect(db.appearance.set({ language: 'en', primary: null, logo: { ...logo, bytes: Buffer.alloc(524289) } })).rejects.toThrow();
+    } finally {
+      await db.close();
+    }
+  });
+});

@@ -1,0 +1,76 @@
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createHandler } from './app.js';
+import { memoryAppearanceStore, parseBrand } from './appearance.js';
+import { stubWhoAmI } from './whoami-stub.test.js';
+
+const SHA = '0123456789abcdef0123456789abcdef01234567';
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+let server: Server;
+let base: string;
+
+beforeAll(async () => {
+  server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI }));
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+afterAll(async () => {
+  await new Promise<void>((r) => server.close(() => r()));
+});
+
+const as = (who: string, path: string, init: RequestInit = {}): Promise<Response> =>
+  fetch(base + path, { ...init, headers: { 'Content-Type': 'application/json', cookie: `system-stub-user=${who}`, ...init.headers } });
+
+describe('язык человека (Т04.23)', () => {
+  it('пока не выбран — язык встречи; выбранный хранится на сервере за человеком', async () => {
+    expect(((await (await as('employee:l1', '/api/me')).json()) as { language: string }).language).toBe('en');
+    expect((await as('employee:l1', '/api/me/language', { method: 'PUT', body: JSON.stringify({ language: 'uk' }) })).status).toBe(200);
+    expect(((await (await as('employee:l1', '/api/me')).json()) as { language: string }).language).toBe('uk');
+    expect(((await (await as('employee:l2', '/api/me')).json()) as { language: string }).language).toBe('en');
+    expect((await as('employee:l1', '/api/me/language', { method: 'PUT', body: JSON.stringify({ language: 'ru' }) })).status).toBe(400);
+  });
+});
+
+describe('Э89: язык встречи и оформление (Т04.19, Т04.22)', () => {
+  it('не-Мастер не читает и не меняет', async () => {
+    expect((await as('employee:x', '/api/appearance')).status).toBe(403);
+    expect((await as('employee:x', '/api/appearance', { method: 'PUT', body: '{"language":"en"}' })).status).toBe(403);
+  });
+
+  it('Мастер задаёт язык встречи, цвет и логотип; экран входа видит их без входа', async () => {
+    const res = await as('master:m', '/api/appearance', {
+      method: 'PUT',
+      body: JSON.stringify({ language: 'uk', primary: '#1F6F5C', logo: { type: 'image/png', data: PNG } }),
+    });
+    expect(res.status).toBe(200);
+    const brand = (await (await fetch(`${base}/api/brand`)).json()) as { language: string; primary: string; logo: string };
+    expect(brand.language).toBe('uk');
+    expect(brand.primary).toBe('#1f6f5c');
+    const logo = await fetch(base + brand.logo);
+    expect(logo.headers.get('content-type')).toBe('image/png');
+    expect(logo.headers.get('content-security-policy')).toContain('sandbox');
+    expect(Buffer.from(await logo.arrayBuffer()).toString('base64')).toBe(PNG);
+    // Новый человек без своего выбора получает язык встречи.
+    expect(((await (await as('employee:new', '/api/me')).json()) as { language: string }).language).toBe('uk');
+  });
+
+  it('плохой цвет и чужой файл — отказ', async () => {
+    const put = (body: unknown): Promise<Response> => as('master:m', '/api/appearance', { method: 'PUT', body: JSON.stringify(body) });
+    expect((await put({ primary: 'red' })).status).toBe(400);
+    expect((await put({ logo: { type: 'image/gif', data: 'R0lGOD' } })).status).toBe(400);
+    expect((await put({ logo: { type: 'image/png', data: Buffer.from('not png').toString('base64') } })).status).toBe(400);
+  });
+});
+
+describe('проверка логотипа', () => {
+  it('больше 512 КБ — отказ; SVG очищается', async () => {
+    const current = await memoryAppearanceStore().get();
+    const big = Buffer.alloc(512 * 1024 + 1);
+    big.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    expect(parseBrand({ logo: { type: 'image/png', data: big.toString('base64') } }, current, 'v')).toEqual({ ok: false, error: 'logo-too-large' });
+    const svg = Buffer.from('<svg onload="x()"><script>x()</script><circle r="1"/></svg>').toString('base64');
+    const r = parseBrand({ logo: { type: 'image/svg+xml', data: svg } }, current, 'v');
+    expect(r.ok && r.logo?.bytes.toString()).toBe('<svg xmlns="http://www.w3.org/2000/svg"><circle r="1"/></svg>');
+  });
+});

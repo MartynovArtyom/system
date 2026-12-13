@@ -32,7 +32,7 @@ const put = (body: unknown, cookie = 'system-stub-user=employee:p1', type = 'app
 describe('API интерфейса', () => {
   it('/api/me отдаёт роль, право на «Систему» и версию', async () => {
     const res = await fetch(`${base}/api/me`, { headers: { cookie: 'system-stub-user=employee:x' } });
-    expect(await res.json()).toEqual({ user: { id: 'x', role: 'employee' }, canOpenSystem: false, version: SHA });
+    expect(await res.json()).toEqual({ user: { id: 'x', role: 'employee' }, canOpenSystem: false, version: SHA, language: 'en' });
   });
 
   it('без входа — 401', async () => {
