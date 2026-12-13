@@ -42,15 +42,19 @@ export async function openMailService(page: Page): Promise<void> {
   await expect(page.getByTestId('mail-host'), 'не открылась форма почтового сервиса').toBeVisible();
 }
 
-/** Направляет почту Системы на приёмник этого процесса. Вызывать под замком «mail». */
-export async function configureMail(page: Page, settings: MailSettings): Promise<void> {
-  const rx = await getReceiver();
+/**
+ * Направляет почту Системы на приёмник (по умолчанию — приёмник этого процесса). Вызывать под замком «mail».
+ * В поле «сертификат сервера (PEM)» (Т01.19) идёт сертификат приёмника; cert = '' оставляет поле пустым.
+ */
+export async function configureMail(page: Page, settings: MailSettings, rx?: Receiver, cert?: string): Promise<void> {
+  const target = rx ?? (await getReceiver());
   await openMailService(page);
-  await page.getByTestId('mail-host').fill(rx.host);
-  await page.getByTestId('mail-port').fill(String(rx.port));
+  await page.getByTestId('mail-host').fill(target.host);
+  await page.getByTestId('mail-port').fill(String(target.port));
   await page.getByTestId('mail-user').fill(settings.user);
   await page.getByTestId('mail-key').fill(settings.key);
   await page.getByTestId('mail-from').fill(settings.from);
+  await page.getByTestId('mail-server-cert').fill(cert ?? target.certPem);
   await page.getByTestId('mail-save').click();
   await expect(page.getByTestId('mail-saved'), 'настройки почты не сохранились').toBeVisible();
 }

@@ -3,7 +3,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { fileURLToPath } from 'node:url';
 // Только тип: клиент базы и SQL живут в @system/db (шов, карточка 1.1); здесь — функции, которые он отдаёт.
 import type { Database } from '@system/db';
-import { canOpenSystem, nobody, type WhoAmI } from './auth.js';
+import { canOpenSystem, nobody, whoAmIFromSession, type WhoAmI } from './auth.js';
+import { createRoutes, type Routes } from './routes.js';
 import { isSpaPath, serveStatic, serveSpaIndex } from './static.js';
 import { dbTileStore, memoryTileStore, saveTiles, tilesFor, type TileStore } from './tiles.js';
 
@@ -66,6 +67,9 @@ export interface HandlerOptions {
 }
 
 const MAX_BODY = 16 * 1024;
+
+/** Адреса API каркаса (карточка 1.5). */
+const API_PATHS = new Set(['/api/me', '/api/tiles']);
 
 function sendJson(res: ServerResponse, status: number, body: unknown, head: boolean): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -140,15 +144,11 @@ async function handleApi(
     sendJson(res, 200, { tiles: await saveTiles(store, user, order) }, false);
     return;
   }
-  if (path === '/api/me' || path === '/api/tiles') {
-    res.writeHead(405, { Allow: path === '/api/tiles' ? 'GET, HEAD, PUT' : 'GET, HEAD', 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Method Not Allowed');
-    return;
-  }
-  sendJson(res, 404, { error: 'not-found' }, head);
+  res.writeHead(405, { Allow: path === '/api/tiles' ? 'GET, HEAD, PUT' : 'GET, HEAD', 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('Method Not Allowed');
 }
 
-export function createHandler(version: string, isReady: Readiness, options: HandlerOptions = {}): Handler {
+export function createHandler(version: string, isReady: Readiness, routes?: Routes, options: HandlerOptions = {}): Handler {
   const page = renderVersionPage(version);
   const whoAmI = options.whoAmI ?? nobody;
   const store = options.tileStore ?? memoryTileStore();
@@ -157,7 +157,11 @@ export function createHandler(version: string, isReady: Readiness, options: Hand
     const path = new URL(req.url ?? '/', 'http://localhost').pathname;
     const method = req.method ?? 'GET';
 
-    if (path.startsWith('/api/')) {
+    // Вход, установщик, восстановление и статика интерфейса (карточка 1.3).
+    if (routes?.(req, res, path, method)) return;
+
+    // Только свои адреса API; прочих адресов нет вовсе (POST — 405, GET — 404 ниже), вход для этого не нужен.
+    if (API_PATHS.has(path)) {
       handleApi(req, res, path, method, version, whoAmI, store).catch((err: unknown) => {
         console.error(err);
         if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
@@ -190,7 +194,21 @@ export function createHandler(version: string, isReady: Readiness, options: Hand
     }
 
     if (webDir !== undefined && isSpaPath(path)) {
-      serveSpaIndex(webDir, res, method === 'HEAD');
+      // Разделы — только после входа: без сессии сразу на экран входа (Э01), адрес ровно /login.
+      whoAmI(req)
+        .then((user) => {
+          if (user) {
+            serveSpaIndex(webDir, res, method === 'HEAD');
+            return;
+          }
+          res.writeHead(302, { Location: '/login', 'Cache-Control': 'no-store' });
+          res.end();
+        })
+        .catch((err: unknown) => {
+          console.error(err);
+          if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+          else res.end();
+        });
       return;
     }
 
@@ -203,17 +221,20 @@ export function createHandler(version: string, isReady: Readiness, options: Hand
   };
 }
 
-/** Папка интерфейса по умолчанию: в репозитории apps/web/dist рядом с apps/server/dist. В образе задаётся SYSTEM_WEB_DIR. */
-function defaultWebDir(): string {
-  return fileURLToPath(new URL('../../web/dist', import.meta.url));
-}
-
 export interface StartOptions {
   /** Сколько ждать базу при старте, мс (по умолчанию 60 000). */
   readonly dbWaitMs?: number;
   /** Пауза между попытками, мс (по умолчанию 1000). */
   readonly retryMs?: number;
   readonly log?: (message: string) => void;
+  /** Папка собранного интерфейса; по умолчанию SYSTEM_WEB_DIR, иначе ../web рядом с dist сервера. */
+  readonly webRoot?: string;
+}
+
+/** Где лежит собранный интерфейс apps/web: в образе — /app/web, рядом с /app/dist. */
+export function resolveWebRoot(env: NodeJS.ProcessEnv): string {
+  const fromEnv = env['SYSTEM_WEB_DIR']?.trim();
+  return fromEnv ? fromEnv : fileURLToPath(new URL('../web/', import.meta.url));
 }
 
 /** Код ошибки @system/db «база недоступна» (DB_UNAVAILABLE); здесь строкой, чтобы app.ts брал из шва только тип. */
@@ -251,9 +272,16 @@ export async function startServer(
 ): Promise<{ server: Server; version: string }> {
   const version = resolveVersion(env);
   await migrateWithRetry(db, options);
+  const auth = await db.openAuth();
+  const webRoot = options.webRoot ?? resolveWebRoot(env);
+  const routes = createRoutes({ auth, webRoot });
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
-    createHandler(version, () => db.isReady(), { webDir: env['SYSTEM_WEB_DIR'] ?? defaultWebDir(), tileStore: dbTileStore(db) }),
+    createHandler(version, () => db.isReady(), routes, {
+      webDir: webRoot,
+      whoAmI: whoAmIFromSession(auth),
+      tileStore: dbTileStore(db),
+    }),
   );
   server.listen(port, env['HOST']);
   await once(server, 'listening');

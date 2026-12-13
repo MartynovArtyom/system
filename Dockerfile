@@ -9,11 +9,10 @@ COPY apps/web/package.json apps/web/
 RUN pnpm install --frozen-lockfile
 COPY packages/db packages/db
 COPY apps/server apps/server
-RUN pnpm --filter @system/db build && pnpm --filter @system/server build
+COPY apps/web apps/web
+RUN pnpm --filter @system/db build && pnpm --filter @system/server build && pnpm --filter @system/web build
 # Сервер с одними рабочими зависимостями (pg, node-pg-migrate, @system/db с миграциями), без dev и исходников.
 RUN pnpm --filter @system/server deploy --legacy --prod /out
-COPY apps/web apps/web
-RUN pnpm --filter @system/web build
 
 # Запуск: только скомпилированный код и рабочие зависимости.
 FROM node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS runtime
@@ -27,6 +26,7 @@ WORKDIR /app
 COPY --from=build /out/package.json ./package.json
 COPY --from=build /out/dist ./dist
 COPY --from=build /out/node_modules ./node_modules
+# Собранный интерфейс (вход и разделы): только статика, без исходников и зависимостей сборки.
 COPY --from=build /app/apps/web/dist ./web
 USER node
 EXPOSE 3000

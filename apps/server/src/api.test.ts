@@ -17,7 +17,7 @@ beforeAll(async () => {
   writeFileSync(join(web, 'index.html'), '<!DOCTYPE html><div id="root"></div>');
   writeFileSync(join(web, 'assets', 'app.js'), 'console.log(1)');
   writeFileSync(join(web, 'secret.txt'), 'no');
-  server = createServer(createHandler(SHA, async () => true, { webDir: web, whoAmI: stubWhoAmI }));
+  server = createServer(createHandler(SHA, async () => true, undefined, { webDir: web, whoAmI: stubWhoAmI }));
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
@@ -69,6 +69,12 @@ describe('статика интерфейса', () => {
     const res = await fetch(`${base}${p}`);
     expect(res.status).toBe(200);
     expect(await res.text()).toContain('id="root"');
+  });
+
+  it('без входа разделы ведут ровно на /login', async () => {
+    const res = await fetch(`${base}/home`, { headers: { cookie: 'system-stub-user=bad' }, redirect: 'manual' });
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe('/login');
   });
 
   it('файлы сборки отдаются, выход за папку assets — нет', async () => {

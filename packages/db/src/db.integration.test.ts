@@ -36,20 +36,20 @@ describe.skipIf(url === '')('шов к базе на настоящем PostgreS
   });
   beforeEach(resetSchema);
 
-  it('пустая база: не готова, после миграций готова, в ней только учёт миграций', async () => {
+  it('пустая база: не готова, после миграций готова, все таблицы, кроме учёта миграций, пусты', async () => {
     const db = openDatabase({ connectionString: url }, { log: quiet });
     try {
       expect(await db.isReady()).toBe(false);
       const applied = await db.migrate();
       expect(applied).toEqual(await listMigrations(DEFAULT_MIGRATIONS_DIR));
       expect(await db.isReady()).toBe(true);
-      // Т01.01: после установки нет ни одного пользовательского документа, подключения и чужой настройки:
-      // кроме учёта миграций есть только таблицы схемы, и все они пустые.
-      const all = await tables();
-      expect(all).toContain('pgmigrations');
-      for (const t of all.filter((x) => x !== 'pgmigrations')) {
-        const n = await admin.query<{ n: string }>(`SELECT count(*) AS n FROM "${t}"`);
-        expect(n.rows[0]?.n, `таблица ${t} после установки не пустая`).toBe('0');
+      // Т01.01: после установки нет ни одного пользовательского документа, подключения и чужой настройки.
+      // С карточки 1.3 схема содержит таблицы входа; записей в них после миграций нет.
+      expect(await tables()).toContain('pgmigrations');
+      for (const table of await tables()) {
+        if (table === 'pgmigrations') continue;
+        const rows = await admin.query(`SELECT 1 FROM "${table}"`);
+        expect(rows.rowCount, table).toBe(0);
       }
     } finally {
       await db.close();
@@ -154,11 +154,19 @@ describe.skipIf(url === '')('плитки главного экрана в ба�
       await db.migrate();
       const a = '6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d01';
       const b = '6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d02';
+      const person = (id: string, email: string) =>
+        admin.query(`INSERT INTO "user" (id, name, email, "emailVerified") VALUES ($1, $2, $2, false)`, [id, email]);
+      await person(a, 'a@example.test');
+      await person(b, 'b@example.test');
       expect(await db.tiles.get(a)).toBeUndefined();
       await db.tiles.set(a, ['cabinet', 'knowledge', 'comp']);
       await db.tiles.set(a, ['knowledge', 'cabinet']);
       expect(await db.tiles.get(a)).toEqual(['knowledge', 'cabinet']);
       expect(await db.tiles.get(b)).toBeUndefined();
+      // Плитки — только у существующего человека (внешний ключ на "user").
+      await expect(db.tiles.set('6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d03', ['cabinet'])).rejects.toThrow();
+      await admin.query(`DELETE FROM "user" WHERE id = $1`, [a]);
+      expect(await db.tiles.get(a)).toBeUndefined();
     } finally {
       await db.close();
     }

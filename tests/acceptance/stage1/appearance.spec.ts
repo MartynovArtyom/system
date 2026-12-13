@@ -1,5 +1,8 @@
 /// <reference lib="dom" />
 // Код внутри page.evaluate исполняется в браузере: для его типов подключена библиотека DOM.
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Page } from '@playwright/test';
 import { expect, test } from '../../support/test';
 import { baseUrl, loginAsMaster } from './support/install';
@@ -18,6 +21,10 @@ import {
   SYSTEM_SERVICES,
 } from './support/paths';
 import { signInAsMaster } from './support/session';
+
+// Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
+// а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
+test.use({ actionTimeout: 5_000, navigationTimeout: 15_000 });
 
 // Карточка 1.0, пункт 3: приёмочные тесты карточки 1.6 «Язык и оформление» (#40).
 // Строки ТЗ (рев. 524): Т04.19, Т04.20, Т04.21, Т04.22, Т04.23. Экран: Э89 (без части «правила пользования»).
@@ -190,7 +197,32 @@ test('Т04.19: заданные цвета и логотип компании п
   }
 });
 
+const REPO = fileURLToPath(new URL('../../../', import.meta.url));
+
+/** Исходные файлы приложений (apps/*), без зависимостей и сборки. */
+function sourceFiles(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    if (['node_modules', 'dist', 'build', '.turbo', 'coverage'].includes(e.name)) return [];
+    const path = join(dir, e.name);
+    if (e.isDirectory()) return sourceFiles(path);
+    return /\.(tsx?|jsx?|mjs|css|html)$/.test(e.name) ? [path] : [];
+  });
+}
+
 test('Т04.20: в интерфейсе нет 3D-сцен и декоративных анимаций', async ({ browser, page }) => {
+  // Правило записано в общем стиле (карточка 1.6, п. 5–6): docs/style.md есть и задаёт предел анимаций 200 мс.
+  const style = join(REPO, 'docs', 'style.md');
+  expect(existsSync(style), 'нет docs/style.md — общий стиль с правилом об анимациях (карточка 1.6, п. 5)').toBe(true);
+  const rules = readFileSync(style, 'utf8');
+  expect(rules, 'в docs/style.md нет правила об анимациях').toMatch(/анимац|animation/i);
+  expect(rules, 'в docs/style.md нет предела переходов 200 мс').toMatch(/200\s*(мс|ms)/i);
+  // В коде интерфейса нет 3D-сцен: canvas, WebGL, three.js (карточка 1.6, п. 6).
+  const scenes = sourceFiles(join(REPO, 'apps')).filter((f) =>
+    /<canvas\b|getContext\(\s*['"](webgl2?|experimental-webgl)['"]|from\s+['"](three|@react-three\/[^'"]+)['"]/.test(readFileSync(f, 'utf8')),
+  );
+  expect(scenes.map((f) => f.slice(REPO.length)), 'в коде интерфейса есть 3D-сцены или canvas').toEqual([]);
+
   await signInAsMaster(page, browser);
   for (const screen of SCREENS) {
     await page.goto(screen);

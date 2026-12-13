@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { getMe, getTiles, NotSignedIn, putTiles, type Me } from './api';
 import { AppContext, type AppState } from './app-context';
-import { isLang, t, type Lang } from './i18n';
+import { INSTALL_PATH, InstallScreen, LOGIN_PATH, LoginScreen, RECOVER_PATH, RecoverScreen } from './auth/screens';
+import { isLang, LANG_KEY, t, type Lang } from './i18n';
 import { replace, usePath } from './router';
 import {
   CabinetScreen,
@@ -14,8 +15,6 @@ import {
   TilesScreen,
 } from './screens';
 import type { Tile, TileId } from './tiles';
-
-const LANG_KEY = 'system-lang';
 
 function initialLang(): Lang {
   const saved = window.localStorage.getItem(LANG_KEY);
@@ -46,19 +45,10 @@ function route(path: string, me: Me): ReactNode {
   return null;
 }
 
+/** Экраны интерфейса по адресу. Экраны входа — карточка 1.3; главный экран и разделы — карточка 1.5. */
 export function App(): ReactNode {
   const [lang, setLangState] = useState<Lang>(initialLang);
-  const [load, setLoad] = useState<Load>({ state: 'loading' });
   const path = usePath();
-
-  const fetchAll = useCallback(() => {
-    setLoad({ state: 'loading' });
-    Promise.all([getMe(), getTiles()])
-      .then(([me, tiles]) => setLoad({ state: 'ready', me, tiles }))
-      .catch((err: unknown) => setLoad({ state: 'error', signedOut: err instanceof NotSignedIn }));
-  }, []);
-
-  useEffect(fetchAll, [fetchAll]);
 
   useEffect(() => {
     document.documentElement.lang = lang;
@@ -69,6 +59,31 @@ export function App(): ReactNode {
     window.localStorage.setItem(LANG_KEY, l);
     setLangState(l);
   }, []);
+
+  // Экраны входа не ждут «кто вошёл»: они для тех, кто ещё не вошёл.
+  switch (path) {
+    case LOGIN_PATH:
+      return <LoginScreen lang={lang} setLang={setLang} />;
+    case RECOVER_PATH:
+      return <RecoverScreen lang={lang} />;
+    case INSTALL_PATH:
+      return <InstallScreen lang={lang} />;
+  }
+  return <Shell path={path} lang={lang} setLang={setLang} />;
+}
+
+/** Главный экран и разделы: только после входа. */
+function Shell({ path, lang, setLang }: { path: string; lang: Lang; setLang: (l: Lang) => void }): ReactNode {
+  const [load, setLoad] = useState<Load>({ state: 'loading' });
+
+  const fetchAll = useCallback(() => {
+    setLoad({ state: 'loading' });
+    Promise.all([getMe(), getTiles()])
+      .then(([me, tiles]) => setLoad({ state: 'ready', me, tiles }))
+      .catch((err: unknown) => setLoad({ state: 'error', signedOut: err instanceof NotSignedIn }));
+  }, []);
+
+  useEffect(fetchAll, [fetchAll]);
 
   const saveOrder = useCallback(async (order: TileId[]) => {
     const tiles = await putTiles(order);
@@ -88,16 +103,20 @@ export function App(): ReactNode {
     if (ctx && screen === null) replace('/home');
   }, [ctx, screen]);
 
-  if (load.state === 'loading') return <p className="status">{t(lang, 'loading')}</p>;
+  // Сессия кончилась, пока страница открыта: на экран входа.
+  const signedOut = load.state === 'error' && load.signedOut;
+  useEffect(() => {
+    if (signedOut) replace(LOGIN_PATH);
+  }, [signedOut]);
+
+  if (load.state === 'loading' || signedOut) return <p className="status">{t(lang, 'loading')}</p>;
   if (load.state === 'error') {
     return (
       <p className="status" role="alert">
-        {t(lang, load.signedOut ? 'notSignedIn' : 'loadError')}{' '}
-        {!load.signedOut && (
-          <button type="button" onClick={fetchAll}>
-            {t(lang, 'retry')}
-          </button>
-        )}
+        {t(lang, 'loadError')}{' '}
+        <button type="button" onClick={fetchAll}>
+          {t(lang, 'retry')}
+        </button>
       </p>
     );
   }
