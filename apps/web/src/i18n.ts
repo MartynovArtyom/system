@@ -14,6 +14,7 @@ const dict = {
   loading: { en: 'Loading…', uk: 'Завантаження…' },
   loadError: { en: 'Could not load. Try again.', uk: 'Не вдалося завантажити. Спробуйте ще раз.' },
   retry: { en: 'Try again', uk: 'Спробувати ще раз' },
+  saveFailed: { en: 'The change was not saved. Try again.', uk: 'Зміну не збережено. Спробуйте ще раз.' },
 
   // Коридор и возврат (UX: «Общие элементы»)
   corridor: { en: 'Corridor', uk: 'Коридор' },

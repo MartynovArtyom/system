@@ -89,6 +89,17 @@ function BackBar(props: { fallback: string; crumbs: Crumb[] }): ReactNode {
 }
 
 /** Страница после входа: коридор слева; у всех, кроме главного экрана, «← Назад» и путь. Без шапки и подвала (Т04.15). */
+/** Сообщение о несохранённой правке (сервер не принял): человек видит сбой, порядок на экране прежний. */
+function SaveError(): ReactNode {
+  const { saveFailed, tr } = useApp();
+  if (!saveFailed) return null;
+  return (
+    <p className="save-error" role="alert" data-testid="save-error">
+      {tr('saveFailed')}
+    </p>
+  );
+}
+
 export function Page(props: {
   testId: string;
   title: string;
@@ -102,6 +113,7 @@ export function Page(props: {
       <main className="page" data-testid={props.testId}>
         {props.back && <BackBar fallback={props.back.fallback} crumbs={props.back.crumbs} />}
         <h1 data-testid={props.titleTestId}>{props.title}</h1>
+        <SaveError />
         {props.children}
       </main>
     </div>

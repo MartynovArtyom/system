@@ -75,6 +75,7 @@ export function App(): ReactNode {
 /** Главный экран и разделы: только после входа. */
 function Shell({ path, lang, setLang }: { path: string; lang: Lang; setLang: (l: Lang) => void }): ReactNode {
   const [load, setLoad] = useState<Load>({ state: 'loading' });
+  const [saveFailed, setSaveFailed] = useState(false);
 
   const fetchAll = useCallback(() => {
     setLoad({ state: 'loading' });
@@ -85,17 +86,25 @@ function Shell({ path, lang, setLang }: { path: string; lang: Lang; setLang: (l:
 
   useEffect(fetchAll, [fetchAll]);
 
-  const saveOrder = useCallback(async (order: TileId[]) => {
-    const tiles = await putTiles(order);
-    setLoad((prev) => (prev.state === 'ready' ? { ...prev, tiles } : prev));
+  const saveOrder = useCallback(async (order: TileId[]): Promise<boolean> => {
+    try {
+      const tiles = await putTiles(order);
+      setLoad((prev) => (prev.state === 'ready' ? { ...prev, tiles } : prev));
+      setSaveFailed(false);
+      return true;
+    } catch {
+      // Порядок на экране не меняли заранее, так что откатывать нечего; показываем сбой.
+      setSaveFailed(true);
+      return false;
+    }
   }, []);
 
   const ctx = useMemo<AppState | null>(
     () =>
       load.state === 'ready'
-        ? { lang, setLang, tr: (k) => t(lang, k), me: load.me, tiles: load.tiles, saveOrder }
+        ? { lang, setLang, tr: (k) => t(lang, k), me: load.me, tiles: load.tiles, saveOrder, saveFailed }
         : null,
-    [lang, setLang, load, saveOrder],
+    [lang, setLang, load, saveOrder, saveFailed],
   );
 
   const screen = ctx ? route(path, ctx.me) : null;

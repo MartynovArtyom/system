@@ -76,26 +76,32 @@ function sendJson(res: ServerResponse, status: number, body: unknown, head: bool
   res.end(head ? undefined : JSON.stringify(body));
 }
 
+class BodyTooLarge extends Error {}
+
+/** Тело JSON до MAX_BODY. Больше — BodyTooLarge: дальше не читаем, отвечает вызывающий (413). */
 function readJson(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks: Buffer[] = [];
-    req.on('data', (chunk: Buffer) => {
+    const onData = (chunk: Buffer): void => {
       size += chunk.length;
       if (size > MAX_BODY) {
-        reject(new Error('too large'));
-        req.destroy();
+        req.off('data', onData);
+        req.off('end', onEnd);
+        reject(new BodyTooLarge());
         return;
       }
       chunks.push(chunk);
-    });
-    req.on('end', () => {
+    };
+    const onEnd = (): void => {
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
       } catch (err) {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
-    });
+    };
+    req.on('data', onData);
+    req.on('end', onEnd);
     req.on('error', reject);
   });
 }
@@ -132,7 +138,13 @@ async function handleApi(
     let body: unknown;
     try {
       body = await readJson(req);
-    } catch {
+    } catch (err) {
+      if (err instanceof BodyTooLarge) {
+        // Ответ уходит до закрытия соединения; остаток тела не читаем.
+        res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' });
+        res.end(JSON.stringify({ error: 'too-large' }), () => req.destroy());
+        return;
+      }
       sendJson(res, 400, { error: 'bad-json' }, false);
       return;
     }

@@ -12,7 +12,7 @@ import { chromium, type Browser, type Page } from '@playwright/test';
 import { build } from 'vite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from '../../server/src/app';
-import { stubWhoAmI } from '../../server/src/whoami-stub.test-support';
+import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/system'];
@@ -176,4 +176,44 @@ describe('обход элементов управления (карточка 1
     expect(clicked).toBeGreaterThan(20);
     expect(dead).toEqual([]);
   }, 600_000);
+});
+
+describe('права и сбои в интерфейсе (карточка 1.5)', () => {
+  it('Т04.11: у сотрудника нет плитки «Система», а адрес /system уводит на главный экран', async () => {
+    const context = await browser.newContext();
+    try {
+      await context.addCookies([{ name: 'system-stub-user', value: 'employee:t0411', url: base }]);
+      const page = await context.newPage();
+      await page.goto(`${base}/home`);
+      await page.getByTestId('home').waitFor();
+      expect(await page.getByTestId('tile-system').count()).toBe(0);
+      await page.goto(`${base}/system`);
+      await page.getByTestId('home').waitFor();
+      expect(new URL(page.url()).pathname).toBe('/home');
+      expect(await page.getByTestId('system-section').count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  }, 60_000);
+
+  it('сервер не принял порядок плиток: видно сообщение, плитка на месте, строки «Вернуть» нет', async () => {
+    const context = await browser.newContext();
+    try {
+      await context.addCookies([{ name: 'system-stub-user', value: 'employee:savefail', url: base }]);
+      const page = await context.newPage();
+      await page.goto(`${base}/home/tiles`);
+      await page.getByTestId('tiles-add-desk').click();
+      await page.goto(`${base}/home`);
+      await page.getByTestId('tile-pinned-desk').waitFor();
+      await page.route('**/api/tiles', (route) =>
+        route.request().method() === 'PUT' ? route.fulfill({ status: 500, body: '{"error":"internal"}' }) : route.continue(),
+      );
+      await page.getByTestId('unpin-desk').click();
+      await page.getByTestId('save-error').waitFor();
+      expect(await page.getByTestId('tile-pinned-desk').count()).toBe(1);
+      expect(await page.getByTestId('unpinned-row').count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  }, 60_000);
 });

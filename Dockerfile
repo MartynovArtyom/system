@@ -26,7 +26,7 @@ WORKDIR /app
 COPY --from=build /out/package.json ./package.json
 COPY --from=build /out/dist ./dist
 COPY --from=build /out/node_modules ./node_modules
-# Собранный интерфейс (вход и разделы): только статика, без исходников и зависимостей сборки.
+# Собранный интерфейс (экраны входа): только статика, без исходников и зависимостей сборки.
 COPY --from=build /app/apps/web/dist ./web
 USER node
 EXPOSE 3000

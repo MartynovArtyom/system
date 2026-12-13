@@ -9,7 +9,10 @@ export interface AppState {
   tr: (key: Key) => string;
   me: Me;
   tiles: Tile[];
-  saveOrder: (order: TileId[]) => Promise<void>;
+  /** Сохранить набор и порядок плиток; false — сервер не принял, на экране остаётся прежний порядок. */
+  saveOrder: (order: TileId[]) => Promise<boolean>;
+  /** Последнее сохранение не удалось (сообщение видно на странице до следующего удачного). */
+  saveFailed: boolean;
 }
 
 export const AppContext = createContext<AppState | null>(null);

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
-import { stubWhoAmI } from './whoami-stub.test-support.js';
+import { stubWhoAmI } from './whoami-stub.test.js';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 let server: Server;
@@ -53,6 +53,15 @@ describe('API интерфейса', () => {
     expect((await put({})).status).toBe(400);
     const bad = await fetch(`${base}/api/tiles`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: '{' });
     expect(bad.status).toBe(400);
+  });
+
+  it('тело больше 16 КБ — 413, порядок не меняется', async () => {
+    const before = await (await fetch(`${base}/api/tiles`, { headers: { cookie: 'system-stub-user=employee:big' } })).json();
+    const res = await put({ order: ['cabinet'], pad: 'x'.repeat(17 * 1024) }, 'system-stub-user=employee:big');
+    expect(res.status).toBe(413);
+    expect(await res.json()).toEqual({ error: 'too-large' });
+    const after = await (await fetch(`${base}/api/tiles`, { headers: { cookie: 'system-stub-user=employee:big' } })).json();
+    expect(after).toEqual(before);
   });
 
   it('другие методы — 405', async () => {

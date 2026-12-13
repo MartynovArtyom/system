@@ -54,6 +54,7 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .tiles-edit { display: grid; grid-template-columns: 1fr 220px; gap: 24px; }
 .add-list ul { list-style: none; padding: 0; display: grid; gap: 8px; }
 .toast { margin-top: 16px; }
+.save-error { color: var(--danger); margin: 0 0 12px; }
 .action { display: inline-block; margin-top: 24px; }
 .actions { display: flex; gap: 16px; align-items: center; margin-top: 24px; }
 

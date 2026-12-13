@@ -36,8 +36,10 @@ export function HomeScreen(): ReactNode {
                       aria-label={`${tr('unpin')}: ${tr(`tile_${x.id}`)}`}
                       data-testid={`unpin-${x.id}`}
                       onClick={() => {
-                        setUndo({ id: x.id, index: tiles.indexOf(x) });
-                        void saveOrder(remove(tiles, x.id));
+                        const index = tiles.indexOf(x);
+                        void saveOrder(remove(tiles, x.id)).then((ok) => {
+                          if (ok) setUndo({ id: x.id, index });
+                        });
                       }}
                     >
                       ✕
@@ -56,8 +58,9 @@ export function HomeScreen(): ReactNode {
             type="button"
             data-testid="unpin-restore"
             onClick={() => {
-              void saveOrder(restoreAt(tiles, undo.id, undo.index));
-              setUndo(null);
+              void saveOrder(restoreAt(tiles, undo.id, undo.index)).then((ok) => {
+                if (ok) setUndo(null);
+              });
             }}
           >
             {tr('restore')}
