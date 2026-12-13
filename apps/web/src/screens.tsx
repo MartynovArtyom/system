@@ -274,6 +274,12 @@ export function SettingsScreen(): ReactNode {
   );
 }
 
+/** Комнаты, у которых уже есть свой экран; остальные пока ведут на честную заглушку. */
+const ROOM_PATHS: Partial<Record<string, string>> = {
+  people: '/system/people', // Э81, карточка 1.4
+  services: '/system/services', // Э84, карточка 1.4
+};
+
 const ROOM_GROUPS: { key: Key; rooms: string[] }[] = [
   { key: 'systemGroupPeople', rooms: ['people', 'roles', 'baseAccess', 'security'] },
   { key: 'systemGroupHow', rooms: ['services', 'serviceProcesses', 'systemAgents', 'data'] },
@@ -291,7 +297,7 @@ export function SystemScreen(): ReactNode {
           <ul className="list">
             {g.rooms.map((r) => (
               <li key={r}>
-                <Link to={`/stub/system-${r}`} testId={`system-room-${r}`}>
+                <Link to={ROOM_PATHS[r] ?? `/stub/system-${r}`} testId={`system-room-${r}`}>
                   {tr(`room_${r}` as Key)}
                 </Link>
               </li>
