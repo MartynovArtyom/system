@@ -5,7 +5,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Auth, CreateMasterResult } from '@system/db';
+import type { Auth, CreateMasterResult, SignedInUser } from '@system/db';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
 import { RateLimiter, RULES } from './rate-limit.js';
@@ -16,10 +16,14 @@ const SHA = '0123456789abcdef0123456789abcdef01234567';
 /** Подставной вход: помнит, что его спрашивали. */
 function fakeAuth() {
   const calls: string[] = [];
+  const bodies: string[] = [];
   let master = false;
+  let user: SignedInUser | null = null;
+  let totp = false;
   const auth: Auth = {
     async handle(request) {
       calls.push(`handle ${new URL(request.url).pathname}`);
+      if (request.method === 'POST') bodies.push(await request.text());
       return new Response(JSON.stringify({ ok: true }), {
         status: 200,
         headers: [
@@ -47,10 +51,31 @@ function fakeAuth() {
       return token === 'T' ? new Response('{}', { status: 200, headers: { 'set-cookie': 's=1' } }) : null;
     },
     async currentUser() {
-      return null;
+      return user;
+    },
+    async loginProviders() {
+      return { google: true, microsoft: false };
+    },
+    async loginSettings() {
+      return { totp, google: { clientId: 'gid', hasSecret: true }, microsoft: { clientId: '', hasSecret: false } };
+    },
+    async setTotpEnabled(on) {
+      calls.push(`totp ${on}`);
+      totp = on;
+    },
+    async setProvider(provider, clientId, clientSecret) {
+      calls.push(`provider ${provider} ${clientId} ${clientSecret}`);
+      return clientId.includes(' ') ? 'bad-client-id' : 'ok';
     },
   };
-  return { auth, calls };
+  return {
+    auth,
+    calls,
+    bodies,
+    signIn(u: SignedInUser | null) {
+      user = u;
+    },
+  };
 }
 
 describe('маршруты входа', () => {
@@ -158,6 +183,45 @@ describe('маршруты входа', () => {
       if (!routes({} as never, res, path, 'GET')) seen.push(path);
     }
     expect(seen).toEqual(['/api/me', '/api/tiles', '/api/brand', '/api/recover']);
+  });
+
+  it('вход через поставщика: сервер берёт от интерфейса только поставщика, адрес возврата задаёт сам (1.8)', async () => {
+    const res = await post('/api/auth/sign-in/social', { provider: 'google', callbackURL: 'https://evil.example/x', errorCallbackURL: 'https://evil.example/e' });
+    expect(res.status).toBe(200);
+    expect(JSON.parse(fake.bodies.at(-1) ?? 'null')).toEqual({ provider: 'google', callbackURL: '/home', errorCallbackURL: '/login?error=provider' });
+    expect((await post('/api/auth/sign-in/social', { provider: 'github' })).status).toBe(400);
+    expect((await fetch(`${base}/api/auth/callback/google?code=x&state=y`)).status).toBe(200);
+    expect((await fetch(`${base}/api/auth/callback/github?code=x&state=y`)).status).toBe(404);
+    expect((await fetch(`${base}/api/auth/login-code/state`)).status).toBe(200);
+    expect((await post('/api/auth/login-code/verify', { code: '123456' })).status).toBe(200);
+  });
+
+  it('код из приложения и вход через поставщика — с тем же пределом попыток, что пароль', async () => {
+    for (let i = 0; i < RULES.signIn.max; i++) expect((await post('/api/auth/login-code/verify', { code: '000000' })).status).toBe(200);
+    expect((await post('/api/auth/login-code/verify', { code: '000000' })).status).toBe(429);
+    expect((await post('/api/auth/sign-in/email', { email: 'm@example.com', password: 'p'.repeat(16) })).status).toBe(429);
+  });
+
+  it('кнопки поставщиков на входе — без входа; настройки входа — только Мастеру и без секретов', async () => {
+    expect(await (await fetch(`${base}/api/login/providers`)).json()).toEqual({ google: true, microsoft: false });
+    const put = (path: string, body: unknown) =>
+      fetch(`${base}${path}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    expect((await fetch(`${base}/api/system/login-settings`)).status).toBe(401);
+    fake.signIn({ id: 'u1', email: 'e@example.com', isMaster: false });
+    expect((await fetch(`${base}/api/system/login-settings`)).status).toBe(403);
+    expect((await put('/api/system/login-settings/totp', { on: true })).status).toBe(403);
+    fake.signIn({ id: 'm1', email: 'm@example.com', isMaster: true });
+    const settings = await fetch(`${base}/api/system/login-settings`);
+    expect(await settings.json()).toEqual({ totp: false, google: { clientId: 'gid', hasSecret: true }, microsoft: { clientId: '', hasSecret: false } });
+    expect((await put('/api/system/login-settings/totp', { on: 'yes' })).status).toBe(400);
+    const on = await put('/api/system/login-settings/totp', { on: true });
+    expect(((await on.json()) as { totp: boolean }).totp).toBe(true);
+    expect((await put('/api/system/login-settings/google', { clientId: 'g id', clientSecret: 's' })).status).toBe(400);
+    expect((await put('/api/system/login-settings/microsoft', { clientId: 'mid', clientSecret: 'ms' })).status).toBe(200);
+    expect((await put('/api/system/login-settings/github', {})).status).toBe(404);
+    expect((await fetch(`${base}/api/system/login-settings/totp`)).status).toBe(405);
+    expect(fake.calls).toContain('totp true');
+    expect(fake.calls).toContain('provider microsoft mid ms');
   });
 
   it('экраны входа и статика интерфейса', async () => {
