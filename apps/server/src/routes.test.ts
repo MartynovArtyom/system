@@ -171,8 +171,10 @@ describe('маршруты входа', () => {
     expect((await fetch(`${base}/assets/..%2F..%2F..%2Fetc%2Fpasswd`)).status).toBe(404);
     expect((await fetch(`${base}/assets/nope.js`)).status).toBe(404);
     expect((await fetch(`${base}/assets/%E0%A4%A.js`)).status).toBe(404);
-    // Страница версии этапа 0 на месте.
-    expect(await (await fetch(`${base}/`)).text()).toContain(SHA);
+    // Страницы версии этапа 0 больше нет (карточка 1.11): «/» не вошедшего ведёт на вход, без версии.
+    const root = await fetch(`${base}/`, { redirect: 'manual' });
+    expect(root.headers.get('location')).toBe('/login');
+    expect(await root.text()).not.toContain(SHA);
   });
 });
 

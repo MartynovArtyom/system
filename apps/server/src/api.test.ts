@@ -32,7 +32,10 @@ const put = (body: unknown, cookie = 'system-stub-user=employee:p1', type = 'app
 describe('API интерфейса', () => {
   it('/api/me отдаёт роль, право на «Систему» и версию', async () => {
     const res = await fetch(`${base}/api/me`, { headers: { cookie: 'system-stub-user=employee:x' } });
-    expect(await res.json()).toEqual({ user: { id: 'x', role: 'employee' }, canOpenSystem: false, version: SHA });
+    // Версия — только тому, кому открыт раздел «Система» (Т01.18).
+    expect(await res.json()).toEqual({ user: { id: 'x', role: 'employee' }, canOpenSystem: false });
+    const master = await fetch(`${base}/api/me`, { headers: { cookie: 'system-stub-user=master' } });
+    expect(((await master.json()) as { version?: string }).version).toBe(SHA);
   });
 
   it('без входа — 401', async () => {
@@ -70,8 +73,34 @@ describe('API интерфейса', () => {
 });
 
 describe('статика интерфейса', () => {
-  it('«/» остаётся страницей версии этапа 0', async () => {
-    expect(await (await fetch(`${base}/`)).text()).toContain(`Система, версия <span data-testid="system-version">${SHA}</span>`);
+  it('«/»: вошедшего — на /home, не вошедшего — на /login; адрес ровно такой, версии в ответе нет (карточка 1.11)', async () => {
+    for (const [cookie, location] of [
+      ['system-stub-user=employee:root', '/home'],
+      ['system-stub-user=master', '/home'],
+      ['system-stub-user=bad', '/login'],
+    ] as const) {
+      const res = await fetch(`${base}/`, { headers: { cookie }, redirect: 'manual' });
+      expect(res.status, cookie).toBe(302);
+      expect(res.headers.get('location'), cookie).toBe(location);
+      expect(await res.text(), cookie).not.toContain(SHA);
+    }
+    const head = await fetch(`${base}/`, { method: 'HEAD', headers: { cookie: 'system-stub-user=master' }, redirect: 'manual' });
+    expect(head.headers.get('location')).toBe('/home');
+  });
+
+  it('«/» в свежей установке (Мастера ещё нет) — на установщик, даже с чужой сессией', async () => {
+    const s = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, installed: async () => false }));
+    await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+    try {
+      const url = `http://127.0.0.1:${(s.address() as AddressInfo).port}/`;
+      for (const cookie of ['system-stub-user=bad', 'system-stub-user=master']) {
+        const res = await fetch(url, { headers: { cookie }, redirect: 'manual' });
+        expect(res.status, cookie).toBe(302);
+        expect(res.headers.get('location'), cookie).toBe('/install');
+      }
+    } finally {
+      await new Promise<void>((r) => s.close(() => r()));
+    }
   });
 
   it.each(['/home', '/home/tiles', '/cabinet', '/cabinet/settings', '/system', '/stub/desk'])('%s отдаёт интерфейс', async (p) => {

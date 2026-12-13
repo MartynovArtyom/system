@@ -299,7 +299,7 @@ export function SystemScreen(): ReactNode {
           </ul>
         </section>
       ))}
-      <p className="version" data-testid="system-installed-version">
+      <p className="version" data-testid="system-version">
         {tr('systemVersion')}: <code>{me.version}</code>
       </p>
     </Page>
