@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { useApp } from './app-context';
 import type { Key } from './i18n';
 import { goBack, navigate, usePath } from './router';
@@ -60,6 +60,75 @@ function Corridor(): ReactNode {
   );
 }
 
+/**
+ * Коридор на телефоне (Э99): нижняя полоса из четырёх пунктов — Домой, Закреплённое, Поиск, Уведомления.
+ * «Комп» в полосе нет, он внутри кабинета. «Закреплённое» открывает список снизу на пол-экрана.
+ * Поиск и «Уведомления» на этапе 1 ведут на честные заглушки (сами экраны — в других этапах).
+ * На широком экране полоса скрыта стилями, на узком скрыт коридор слева.
+ */
+function MobileNav(): ReactNode {
+  const { tr, tiles } = useApp();
+  const [sheet, setSheet] = useState(false);
+  const pinned = tiles.filter((x) => x.group === 'pinned');
+  useEffect(() => {
+    if (!sheet) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setSheet(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [sheet]);
+  return (
+    <>
+      {sheet && (
+        <div className="sheet-backdrop" data-testid="mobile-pinned-backdrop" onClick={() => setSheet(false)}>
+          <section
+            className="sheet"
+            role="dialog"
+            aria-label={tr('pinned')}
+            data-testid="mobile-pinned-sheet"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="sheet-head">
+              <h2>{tr('pinned')}</h2>
+              <button type="button" className="sheet-close" data-testid="mobile-pinned-close" onClick={() => setSheet(false)}>
+                {tr('close')}
+              </button>
+            </div>
+            {pinned.length === 0 ? (
+              <p className="empty">{tr('pinnedEmpty')}</p>
+            ) : (
+              <ul className="list">
+                {pinned.map((x) => (
+                  <li key={x.id}>
+                    <Link to={TILE_TARGET[x.id]} testId={`mobile-pinned-${x.id}`}>
+                      {tr(`tile_${x.id}`)}
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </div>
+      )}
+      <nav className="mobile-nav" aria-label={tr('corridor')} data-testid="mobile-nav">
+        <Link to="/home" testId="mobile-nav-home">
+          {tr('home')}
+        </Link>
+        <button type="button" aria-expanded={sheet} data-testid="mobile-nav-pinned" onClick={() => setSheet((v) => !v)}>
+          {tr('pinned')}
+        </button>
+        <Link to="/stub/search" testId="mobile-nav-search">
+          {tr('search')}
+        </Link>
+        <Link to="/stub/notifications" testId="mobile-nav-notifications">
+          {tr('notifications')}
+        </Link>
+      </nav>
+    </>
+  );
+}
+
 export interface Crumb {
   label: Key;
   to?: string;
@@ -116,6 +185,7 @@ export function Page(props: {
         <SaveError />
         {props.children}
       </main>
+      <MobileNav />
     </div>
   );
 }

@@ -181,6 +181,36 @@ describe('обход элементов управления (карточка 1
   }, 600_000);
 });
 
+describe('телефон (Э99, Т04.31, карточка 1.7)', () => {
+  it('без горизонтальной прокрутки, нижняя полоса из четырёх пунктов 44×44, «Закреплённое» открывает список', async () => {
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    try {
+      await context.addCookies([{ name: 'system-stub-user', value: 'master:phone', url: base }]);
+      const page = await context.newPage();
+      for (const url of START) {
+        await page.goto(base + url);
+        await page.waitForSelector('main');
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+        expect(overflow, url).toBeLessThanOrEqual(1);
+        expect(await page.getByTestId('corridor').isVisible(), url).toBe(false);
+        for (const id of ['mobile-nav-home', 'mobile-nav-pinned', 'mobile-nav-search', 'mobile-nav-notifications']) {
+          const box = await page.getByTestId(id).boundingBox();
+          expect(box && Math.min(box.width, box.height), `${url} ${id}`).toBeGreaterThanOrEqual(44);
+        }
+      }
+      await page.goto(`${base}/home`);
+      await page.getByTestId('mobile-nav-pinned').tap();
+      await page.getByTestId('mobile-pinned-sheet').waitFor();
+      await page.getByTestId('mobile-pinned-close').tap();
+      expect(await page.getByTestId('mobile-pinned-sheet').count()).toBe(0);
+      await page.getByTestId('mobile-nav-search').tap();
+      await page.getByTestId('screen-stub-search').waitFor();
+    } finally {
+      await context.close();
+    }
+  }, 120_000);
+});
+
 describe('права и сбои в интерфейсе (карточка 1.5)', () => {
   it('Т04.11: у сотрудника нет плитки «Система», а адрес /system уводит на главный экран', async () => {
     const context = await browser.newContext();
