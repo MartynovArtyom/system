@@ -118,7 +118,8 @@ test('Т04.31: на телефоне и планшете вход, главны�
   }
 });
 
-test('Н.02: на телефоне и планшете Система ставится как приложение (PWA): манифест и service worker', async ({ page, request }) => {
+test('Н.02: на телефоне и планшете Система ставится как приложение (PWA): манифест и service worker', async ({ browser, page, request }) => {
+  await ensureInstalled(browser);
   await page.goto(LOGIN);
   const href = await page
     .locator('link[rel="manifest"]')

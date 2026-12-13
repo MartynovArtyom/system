@@ -47,8 +47,20 @@ test('Т04.18: в описании стиля записаны общая нит
       `в docs/style.md нет раздела о том, чем отличается «${name}»`,
     ).toBe(true);
   }
-  const tokens = [...new Set(text.match(/--[a-z][a-z0-9-]*/g) ?? [])];
-  expect(tokens.length, 'в docs/style.md не записаны токены общей нити (CSS-переменные вида --brand-primary)').toBeGreaterThanOrEqual(3);
+  // Токены берём только из раздела «Общая нить» (до следующего заголовка того же или верхнего уровня),
+  // чтобы случайный текст вроде `--workers` в других разделах не считался переменной.
+  const lines = text.split('\n');
+  const start = lines.findIndex((l) => /^#{1,6}\s/.test(l) && /общ\S* нит|common thread/i.test(l));
+  expect(start, 'в docs/style.md нет заголовка раздела «Общая нить»').toBeGreaterThanOrEqual(0);
+  const level = (lines[start]?.match(/^#+/)?.[0].length) ?? 1;
+  const rest = lines.slice(start + 1);
+  const endRel = rest.findIndex((l) => {
+    const m = l.match(/^(#+)\s/);
+    return m !== null && m[1]!.length <= level;
+  });
+  const thread = (endRel === -1 ? rest : rest.slice(0, endRel)).join('\n');
+  const tokens = [...new Set(thread.match(/--[a-z][a-z0-9-]*/g) ?? [])];
+  expect(tokens.length, 'в разделе «Общая нить» docs/style.md не записаны её токены (CSS-переменные вида --brand-primary)').toBeGreaterThanOrEqual(3);
 
   // Вход — без сессии.
   const anon = await browser.newContext({ baseURL: baseUrl() });
