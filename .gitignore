@@ -6,4 +6,3 @@ coverage/
 .env.*
 test-results/
 playwright-report/
-.ca-local.crt
