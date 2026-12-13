@@ -32,3 +32,5 @@ export const SYSTEM_PEOPLE = '/system/people';
 export const SYSTEM_SERVICES = '/system/services';
 /** Э89 Оформление и язык — предложение тестировщика в карточке 1.6 (#40). */
 export const SYSTEM_APPEARANCE = '/system/appearance';
+/** Э88 Безопасность (комната раздела «Система»), вкладка «Вход» — код из приложения (карточка 1.8, #28 комментарий 7657500271). */
+export const SYSTEM_SECURITY = '/system/security';
