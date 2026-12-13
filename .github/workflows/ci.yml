@@ -123,6 +123,15 @@ jobs:
           BASE_URL: http://127.0.0.1:3000
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
         run: pnpm test:acceptance
+      # Карточка 1.9: тест сам поднимает из того же образа system:<хеш> две установки как отдельные
+      # проекты compose (свои -p, порты 3101/3102, свои файлы пароля) и гасит их вместе с томами.
+      # Основную установку (проект по умолчанию, порт 3000) не трогает.
+      - name: Приёмочный тест двух установок
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        env:
+          TWO_INSTALLS: '1'
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: pnpm exec playwright test tests/acceptance/stage1/two-installs.spec.ts
       - name: Журнал Системы при сбое
         if: ${{ failure() && steps.up.outcome != 'skipped' }}
         env:
