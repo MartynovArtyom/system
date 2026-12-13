@@ -16,7 +16,9 @@ async function call<T>(path: string, init?: RequestInit): Promise<ApiResult<T>> 
     // пустое тело — ниже общий ответ
   }
   if (res.ok) return { ok: true, data: body as T };
-  const error = body !== null && typeof body === 'object' && 'error' in body ? String((body as { error: unknown }).error) : '';
+  // Свои ответы сервера несут error; ответы Better Auth (шаг кода, карточка 1.8) — code.
+  const obj = body !== null && typeof body === 'object' ? (body as { error?: unknown; code?: unknown }) : {};
+  const error = obj.error !== undefined ? String(obj.error) : obj.code !== undefined ? String(obj.code) : '';
   return { ok: false, status: res.status, error };
 }
 
