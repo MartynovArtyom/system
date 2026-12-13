@@ -31,6 +31,10 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
         redeemRecoveryCode: async () => ({ ok: false }),
         setPasswordWithResetToken: async () => null,
         currentUser: async () => null,
+        loginProviders: async () => ({ google: false, microsoft: false }),
+        loginSettings: async () => ({ totp: false, google: { clientId: '', hasSecret: false }, microsoft: { clientId: '', hasSecret: false } }),
+        setTotpEnabled: async () => undefined,
+        setProvider: async () => 'ok' as const,
       };
     },
     async close() {},
