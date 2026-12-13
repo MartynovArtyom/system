@@ -51,6 +51,7 @@ test('Т04.18: в описании стиля записаны общая нит
   // чтобы случайный текст вроде `--workers` в других разделах не считался переменной.
   const lines = text.split('\n');
   const start = lines.findIndex((l) => /^#{1,6}\s/.test(l) && /общ\S* нит|common thread/i.test(l));
+  expect(start, 'в docs/style.md нет заголовка раздела «Общая нить»').toBeGreaterThanOrEqual(0);
   const level = (lines[start]?.match(/^#+/)?.[0].length) ?? 1;
   const rest = lines.slice(start + 1);
   const endRel = rest.findIndex((l) => {
