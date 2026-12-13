@@ -240,6 +240,7 @@ test('Т01.04: из установки А нельзя найти или отк�
       if (ID_IN_PATH.test(u.pathname)) idPathsB.add(path);
       // Тело ответа, оборванного переходом на следующую страницу, Playwright может не отдать никогда
       // (зависание в run 49165829216): чтение каждого тела ограничено 5 с; непрочитанное просто не даёт id.
+      let timer: ReturnType<typeof setTimeout> | undefined;
       reads.push(
         Promise.race([
           r.text().then(
@@ -248,8 +249,10 @@ test('Т01.04: из установки А нельзя найти или отк�
             },
             () => undefined,
           ),
-          new Promise<void>((resolve) => setTimeout(resolve, 5_000)),
-        ]),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 5_000);
+          }),
+        ]).finally(() => clearTimeout(timer)),
       );
     });
     await submitLogin(pageB, B.master!.email, B.master!.password);
