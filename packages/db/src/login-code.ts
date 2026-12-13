@@ -85,6 +85,27 @@ export function loginCodePlugin(pool: pg.Pool, now: () => number = Date.now): Be
     return null;
   }
 
+  /**
+   * Занимает одну попытку ввода кода одной операцией в базе, до проверки кода: одновременные запросы с одним
+   * cookie не обходят предел — каждый либо получает свою попытку (номер в ответе), либо ничего.
+   * null — ожидания нет, оно истекло или попытки кончились.
+   */
+  async function reserveAttempt(identifier: string): Promise<Pending | null> {
+    const r = await pool.query<{ value: string }>(
+      `UPDATE "verification"
+       SET "value" = jsonb_set("value"::jsonb, '{attempts}', to_jsonb(("value"::jsonb->>'attempts')::int + 1))::text
+       WHERE "identifier" = $1 AND "expiresAt" > now()
+         -- CASE: разбор JSON только у строки этого ожидания (в verification лежат и чужие, не-JSON значения).
+         AND CASE WHEN "identifier" = $1 THEN ("value"::jsonb->>'attempts')::int < $2 ELSE false END
+       RETURNING "value"`,
+      [PREFIX + identifier, LOGIN_CODE_MAX_ATTEMPTS],
+    );
+    const raw = r.rows[0]?.value;
+    if (raw === undefined) return null;
+    const v = JSON.parse(raw) as Partial<Pending>;
+    return typeof v.userId === 'string' && typeof v.attempts === 'number' ? { userId: v.userId, attempts: v.attempts } : null;
+  }
+
   return {
     id: 'login-code',
     hooks: {
@@ -134,9 +155,17 @@ export function loginCodePlugin(pool: pg.Pool, now: () => number = Date.now): Be
         const code = typeof body.code === 'string' ? body.code : '';
         const cookie = ctx.context.createAuthCookie(COOKIE);
         const identifier = await ctx.getSignedCookie(cookie.name, ctx.context.secret);
-        const pending = identifier ? await readPending(identifier) : null;
-        if (!identifier || !pending) {
+        if (!identifier) {
           expireCookie(ctx, cookie);
+          throw new APIError('UNAUTHORIZED', { message: 'no pending login', code: 'NO_PENDING_LOGIN' });
+        }
+        const pending = await reserveAttempt(identifier);
+        if (!pending) {
+          // Попыток не осталось (или ожидание истекло): ожидание гасим, дальше — снова пароль.
+          const exhausted = (await readPending(identifier)) !== null;
+          await pool.query('DELETE FROM "verification" WHERE "identifier" = $1', [PREFIX + identifier]);
+          expireCookie(ctx, cookie);
+          if (exhausted) throw new APIError('UNAUTHORIZED', { message: 'too many attempts', code: 'TOO_MANY_ATTEMPTS' });
           throw new APIError('UNAUTHORIZED', { message: 'no pending login', code: 'NO_PENDING_LOGIN' });
         }
         const s = await pool.query<{ value: string }>('SELECT "value" FROM "system_secret" WHERE "name" = $1', [totpSecretName(pending.userId)]);
@@ -155,16 +184,12 @@ export function loginCodePlugin(pool: pg.Pool, now: () => number = Date.now): Be
             )
           ).rowCount === 1;
         if (!accepted) {
-          const attempts = pending.attempts + 1;
-          if (attempts >= LOGIN_CODE_MAX_ATTEMPTS) {
+          // Попытка уже засчитана в reserveAttempt; последняя гасит ожидание.
+          if (pending.attempts >= LOGIN_CODE_MAX_ATTEMPTS) {
             await pool.query('DELETE FROM "verification" WHERE "identifier" = $1', [PREFIX + identifier]);
             expireCookie(ctx, cookie);
             throw new APIError('UNAUTHORIZED', { message: 'too many attempts', code: 'TOO_MANY_ATTEMPTS' });
           }
-          await pool.query('UPDATE "verification" SET "value" = $2 WHERE "identifier" = $1', [
-            PREFIX + identifier,
-            JSON.stringify({ userId: pending.userId, attempts } satisfies Pending),
-          ]);
           throw new APIError('UNAUTHORIZED', { message: 'bad code', code: 'BAD_CODE' });
         }
         // Ожидание одноразовое: удалено — значит, этим cookie второй сеанс не создать.
