@@ -123,7 +123,7 @@ ssh root@85.9.204.33 cat /run/system/public-url
 ```
 services:
   db:
-    image: postgres:17-alpine@sha256:<digest>   # ровно строка DB_IMAGE из check-compose.sh
+    image: postgres:17-alpine@sha256:<digest>   # официальный образ, версия 17, обязательно digest
     env_file: /etc/system/db.env
     volumes: ["db-data:/var/lib/postgresql/data"]
 volumes:
@@ -134,7 +134,7 @@ volumes:
 
 `healthcheck` у `db` — только сам `pg_isready`, без оболочки: `test: ["CMD", "pg_isready", …]`, где вместо `…` любые из `--quiet`, `--host=127.0.0.1`, `--username=postgres`. `CMD-SHELL`, другая команда, другой параметр и отключение проверки дают отказ.
 
-**Обновить образ базы:** новый digest меняется сразу в двух местах, в `docker-compose.yml` и в `DB_IMAGE` из `check-compose.sh`. После слияния новый `check-compose.sh` ставят на сервер. До этого сервер версию не берёт, сайт работает на прежней. Если три попытки уже истрачены, нужен `rm /srv/system/failed`.
+**Обновить образ базы в пределах версии 17:** меняется только digest в `docker-compose.yml`, на сервере делать ничего не нужно. Метку рядом с digest Docker не сверяет, поэтому какая версия стоит за digest, смотрит ревьюер. Переход на другую старшую версию (17 → 18) — отдельная ручная работа с данными, образ с меткой 18 сервер не примет.
 
 - Права файла пароля 640 для группы `deploy`, а не 600: `env_file` читает сам `docker compose`, а выкатка идёт от `deploy`. Нового доступа это не даёт, `deploy` и так в группе `docker`.
 - Пароль PostgreSQL запоминает при создании базы. Поэтому `setup.sh` готовый файл не меняет, а если том есть, а файла нет, останавливается.

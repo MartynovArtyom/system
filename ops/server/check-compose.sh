@@ -10,9 +10,6 @@
 # Скрипт ставится на сервер через setup.sh и из проверяемой версии не берётся.
 set -Eeuo pipefail
 
-# Единственный разрешённый образ базы. Метку рядом с digest Docker не сверяет, поэтому закреплён сам digest.
-DB_IMAGE='postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67'
-
 release="$(realpath -e "${1:?каталог версии}")"
 sha="${2:?полный хеш версии}"
 model="$(cat)"
@@ -20,7 +17,7 @@ model="$(cat)"
 jq -es 'length == 1 and (.[0] | type == "object")' <<<"$model" >/dev/null 2>&1 \
   || { echo "compose: описание не разобрано" >&2; exit 1; }
 
-violations="$(jq -r --arg image "system:$sha" --arg db_image "$DB_IMAGE" '
+violations="$(jq -r --arg image "system:$sha" '
   def extra($allowed): (keys - $allowed)[];
   def db_env_file: [{path: "/etc/system/db.env"}];
   # Только сам pg_isready, без оболочки. --dbname сюда нельзя: в нём можно передать чужой адрес.
@@ -43,7 +40,8 @@ violations="$(jq -r --arg image "system:$sha" --arg db_image "$DB_IMAGE" '
       | (extra(["image", "env_file", "volumes", "networks", "restart", "healthcheck", "command", "entrypoint"])
           | "db: ключ \(.)"),
         (if .command != null or .entrypoint != null then "db: своя команда запуска" else empty end),
-        (if .image != $db_image then "db: образ не \($db_image)" else empty end),
+        (if .image | type == "string" and test("^postgres:17([.-][a-z0-9.-]+)?@sha256:[0-9a-f]{64}$") then empty
+          else "db: образ не postgres:17 с digest" end),
         (if has("healthcheck") | not then empty
           elif (.healthcheck | type) != "object" then "db: healthcheck"
           else .healthcheck
