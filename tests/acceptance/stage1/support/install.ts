@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Browser, Page } from '@playwright/test';
 import { expect } from '../../../support/test';
-import { INSTALL, LOGIN } from './paths';
+import { INSTALL, LOGIN, RECOVER } from './paths';
 
 export type MasterState = {
   email: string;
@@ -189,7 +189,9 @@ export async function runInstaller(browser: Browser, base: string = baseUrl()): 
 /** Человек вошёл: формы входа нет, адрес ушёл со входа, и после перезагрузки вход не возвращается. */
 export async function expectSignedIn(page: Page): Promise<void> {
   await expect(page.getByTestId('login-form'), 'после входа всё ещё видна форма входа').toBeHidden();
-  await expect.poll(() => new URL(page.url()).pathname, { message: 'после входа адрес остался на странице входа' }).not.toBe(LOGIN);
+  await expect
+    .poll(() => [LOGIN, RECOVER].includes(new URL(page.url()).pathname), { message: 'после входа адрес остался на странице входа или восстановления' })
+    .toBe(false);
   await page.reload();
   await expect(page.getByTestId('login-form'), 'после перезагрузки снова форма входа: сессия не держится').toBeHidden();
 }

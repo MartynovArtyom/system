@@ -1,6 +1,6 @@
 import { expect, test } from '../../support/test';
 import { baseUrl, ensureInstalled, expectSignedIn, loginAsMaster, newPassword, readState, submitLogin, writeState } from './support/install';
-import { INSTALL, LOGIN } from './support/paths';
+import { INSTALL, LOGIN, RECOVER } from './support/paths';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -107,7 +107,18 @@ test('Т03.06: при утраченном пароле ввод запасно�
   await page.getByTestId('recover-new-password').fill(password);
   // Новый пароль — в состояние как ожидаемый до отправки, как действующий — после (см. loginAsMaster).
   writeState({ ...readState(), pendingPassword: password });
+  // Ждём, пока смена пароля дойдёт до сервера (ответ POST /api/recover/password или уход с /recover),
+  // и только потом проверяем вход: перезагрузка в expectSignedIn могла оборвать неотправленный запрос (#28, 7679839650).
+  const passwordSet = page
+    .waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/recover/password', { timeout: 15_000 })
+    .then(() => undefined);
+  const leftRecover = page
+    .waitForURL((u) => u.pathname !== RECOVER, { timeout: 15_000 })
+    .then(() => undefined);
   await page.getByTestId('recover-set-password').click();
+  await Promise.any([passwordSet, leftRecover]).catch(() => {
+    throw new Error('после «Сохранить пароль» нет ни ответа POST /api/recover/password, ни ухода с /recover');
+  });
   await expectSignedIn(page);
   writeState({ ...readState(), password, currentCode: newCode, pendingPassword: undefined });
 
