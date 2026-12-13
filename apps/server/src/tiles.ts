@@ -43,7 +43,7 @@ export function defaultOrder(user: CurrentUser): TileId[] {
 
 /**
  * Приводит присланный порядок к допустимому: убирает неизвестное и повторы, плитки из коробки
- * не убираются (недостающие встают в конец своей группы), «Система» без права убирается.
+ * не убираются (недостающие встают в конец списка), «Система» без права убирается.
  */
 export function normalizeOrder(user: CurrentUser, order: readonly unknown[]): TileId[] {
   const seen = new Set<string>();

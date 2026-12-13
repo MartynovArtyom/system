@@ -50,8 +50,11 @@ interface Control {
 
 async function controls(page: Page): Promise<Control[]> {
   return page.$$eval(CLICKABLE, (els) =>
+    // Номер элемента — среди ВСЕХ совпадений CLICKABLE, как у page.locator(CLICKABLE).nth() в clickByKey:
+    // отфильтрованные отметки не должны сдвигать номера остальных.
     els
-      .filter((el) => {
+      .map((el, i) => ({ el, i }))
+      .filter(({ el }) => {
         const r = el.getBoundingClientRect();
         const style = window.getComputedStyle(el);
         // Уже выбранный вариант переключателя (aria-pressed=true) и ссылка «вы здесь» (aria-current=page) — отметки, а не действия.
@@ -63,7 +66,7 @@ async function controls(page: Page): Promise<Control[]> {
           el.getAttribute('aria-current') !== 'page'
         );
       })
-      .map((el, i) => ({
+      .map(({ el, i }) => ({
         key: el.getAttribute('data-testid') ?? `#${i}:${(el.textContent ?? '').trim()}`,
         label: (el.getAttribute('aria-label') ?? el.textContent ?? '').trim(),
       })),
