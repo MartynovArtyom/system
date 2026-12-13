@@ -280,6 +280,9 @@ const ROOM_GROUPS: { key: Key; rooms: string[] }[] = [
   { key: 'systemGroupOrder', rooms: ['trash', 'journal', 'appearance'] },
 ];
 
+/** Комнаты, у которых уже есть свой экран (остальные — честные заглушки). */
+const ROOM_SCREENS: Record<string, string> = { journal: '/system/journal' };
+
 /** Э80 Система: комнаты раздела в трёх группах, номер версии (Т01.18); настройки Системы — отсюда (Т04.29). */
 export function SystemScreen(): ReactNode {
   const { tr, me } = useApp();
@@ -291,7 +294,7 @@ export function SystemScreen(): ReactNode {
           <ul className="list">
             {g.rooms.map((r) => (
               <li key={r}>
-                <Link to={`/stub/system-${r}`} testId={`system-room-${r}`}>
+                <Link to={ROOM_SCREENS[r] ?? `/stub/system-${r}`} testId={`system-room-${r}`}>
                   {tr(`room_${r}` as Key)}
                 </Link>
               </li>

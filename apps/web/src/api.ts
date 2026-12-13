@@ -27,3 +27,37 @@ export const putTiles = async (order: TileId[]): Promise<Tile[]> =>
       body: JSON.stringify({ order }),
     })
   ).tiles;
+
+/** Запись журнала (карточка 2.2), как её отдаёт GET /api/journal. */
+export interface JournalEntry {
+  id: string;
+  when: string;
+  action: string;
+  who: string;
+  via: { kind: string; id: string | null; label: string | null } | null;
+  object: { type: string; id: string | null } | null;
+  change: { summary: string; fields: Record<string, { before?: unknown; after?: unknown }> };
+}
+
+export interface JournalPage {
+  entries: JournalEntry[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export interface JournalFilters {
+  search?: string;
+  who?: string;
+  action?: string;
+  from?: string;
+  to?: string;
+  page?: number;
+}
+
+export const getJournal = (f: JournalFilters): Promise<JournalPage> => {
+  const params = new URLSearchParams();
+  for (const [k, v] of Object.entries(f)) if (v !== undefined && v !== '') params.set(k, String(v));
+  const qs = params.toString();
+  return call<JournalPage>(`/api/journal${qs ? `?${qs}` : ''}`);
+};
