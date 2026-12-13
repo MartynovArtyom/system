@@ -14,6 +14,7 @@ import {
   SystemScreen,
   TilesScreen,
 } from './screens';
+import { SecurityScreen, ServicesScreen } from './system-login';
 import type { Tile, TileId } from './tiles';
 
 function initialLang(): Lang {
@@ -40,6 +41,10 @@ function route(path: string, me: Me): ReactNode {
     case '/system':
       // У роли без права раздела нет (Т04.11): адрес ведёт на главный экран.
       return me.canOpenSystem ? <SystemScreen /> : null;
+    case '/system/security':
+      return me.canOpenSystem ? <SecurityScreen /> : null;
+    case '/system/services':
+      return me.canOpenSystem ? <ServicesScreen /> : null;
   }
   if (path.startsWith('/stub/')) return <StubScreen name={path.slice('/stub/'.length)} />;
   return null;

@@ -4,14 +4,29 @@
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, join, normalize, sep } from 'node:path';
-import { AUTH_BASE_PATH, type Auth } from '@system/db';
+import { AUTH_BASE_PATH, LOGIN_PROVIDERS, SOCIAL_CALLBACK, SOCIAL_ERROR_CALLBACK, type Auth, type LoginProvider } from '@system/db';
 import { RateLimiter, RULES } from './rate-limit.js';
 
 /** Адреса экранов, которые отдают страницу интерфейса (совпадают с tests/acceptance/stage1/support/paths.ts). */
 export const PAGES = ['/install', '/login', '/recover'] as const;
 
 /** Из Better Auth наружу открыты только эти адреса; регистрация и всё прочее — 404. */
-export const AUTH_ALLOWED = new Set([`${AUTH_BASE_PATH}/sign-in/email`, `${AUTH_BASE_PATH}/sign-out`, `${AUTH_BASE_PATH}/get-session`]);
+export const AUTH_ALLOWED = new Set([
+  `${AUTH_BASE_PATH}/sign-in/email`,
+  `${AUTH_BASE_PATH}/sign-out`,
+  `${AUTH_BASE_PATH}/get-session`,
+  // Карточка 1.8: вход через Google и Microsoft и шаг кода из приложения.
+  `${AUTH_BASE_PATH}/sign-in/social`,
+  ...LOGIN_PROVIDERS.map((p) => `${AUTH_BASE_PATH}/callback/${p}`),
+  `${AUTH_BASE_PATH}/login-code/state`,
+  `${AUTH_BASE_PATH}/login-code/verify`,
+]);
+
+/** Настройки входа для Мастера (Э88 «Вход», Э84 службы входа) и кнопки поставщиков на Э01. */
+export const LOGIN_PROVIDERS_PATH = '/api/login/providers';
+export const LOGIN_SETTINGS_PATH = '/api/system/login-settings';
+
+const isProvider = (v: unknown): v is LoginProvider => typeof v === 'string' && (LOGIN_PROVIDERS as readonly string[]).includes(v);
 
 const MAX_BODY = 16 * 1024;
 
@@ -220,10 +235,62 @@ export function createRoutes(options: RoutesOptions): Routes {
       return;
     }
 
+    if (path === LOGIN_PROVIDERS_PATH) {
+      if (method !== 'GET') throw new HttpError(405, { error: 'method' }, { Allow: 'GET' });
+      // Э01: кнопки только настроенных служб входа (Т03.02).
+      sendJson(res, 200, await auth.loginProviders());
+      return;
+    }
+
+    if (path === LOGIN_SETTINGS_PATH || path.startsWith(`${LOGIN_SETTINGS_PATH}/`)) {
+      // Настройки входа меняет Мастер (право раздела «Система»; права ролей — этап 10).
+      const user = await auth.currentUser(requestHeaders(req));
+      if (user === null) throw new HttpError(401, { error: 'unauthorized' });
+      if (!user.isMaster) throw new HttpError(403, { error: 'forbidden' });
+      if (path === LOGIN_SETTINGS_PATH) {
+        if (method !== 'GET') throw new HttpError(405, { error: 'method' }, { Allow: 'GET' });
+        // Без секретов: только client id и «secret задан».
+        sendJson(res, 200, await auth.loginSettings());
+        return;
+      }
+      if (method !== 'PUT') throw new HttpError(405, { error: 'method' }, { Allow: 'PUT' });
+      const name = path.slice(LOGIN_SETTINGS_PATH.length + 1);
+      const body = await readJson(req);
+      if (name === 'totp') {
+        if (typeof body['on'] !== 'boolean') throw new HttpError(400, { error: 'bad-on' });
+        await auth.setTotpEnabled(body['on']);
+      } else if (isProvider(name)) {
+        const result = await auth.setProvider(name, str(body['clientId']), str(body['clientSecret']));
+        if (result !== 'ok') throw new HttpError(400, { error: result });
+      } else {
+        throw new HttpError(404, { error: 'not-found' });
+      }
+      sendJson(res, 200, await auth.loginSettings());
+      return;
+    }
+
     if (path === AUTH_BASE_PATH || path.startsWith(`${AUTH_BASE_PATH}/`)) {
-      // Регистрации нет (Т03.07): адреса Better Auth, кроме входа, выхода и сессии, закрыты.
+      // Регистрации нет (Т03.07): адреса Better Auth, кроме входа, выхода, сессии, поставщиков и шага кода, закрыты.
       if (!AUTH_ALLOWED.has(path)) throw new HttpError(404, { error: 'not-found' });
-      if (path === `${AUTH_BASE_PATH}/sign-in/email` && method === 'POST') limit(signInLimit, clientIp(req));
+      const signInLike =
+        method === 'POST' &&
+        (path === `${AUTH_BASE_PATH}/sign-in/email` || path === `${AUTH_BASE_PATH}/sign-in/social` || path === `${AUTH_BASE_PATH}/login-code/verify`);
+      // Код из приложения — с тем же пределом попыток, что пароль (карточка 1.8).
+      if (signInLike) limit(signInLimit, clientIp(req));
+      if (path === `${AUTH_BASE_PATH}/sign-in/social`) {
+        if (method !== 'POST') throw new HttpError(405, { error: 'method' }, { Allow: 'POST' });
+        // От интерфейса берётся только поставщик; куда вернуть браузер, задаёт сервер.
+        const body = await readJson(req);
+        if (!isProvider(body['provider'])) throw new HttpError(400, { error: 'bad-provider' });
+        const fixed = JSON.stringify({ provider: body['provider'], callbackURL: SOCIAL_CALLBACK, errorCallbackURL: SOCIAL_ERROR_CALLBACK });
+        const headers = new Headers(requestHeaders(req));
+        headers.set('content-type', 'application/json');
+        headers.delete('content-length');
+        headers.delete('transfer-encoding');
+        const request = new Request(new URL(req.url ?? '/', requestOrigin(req)), { method, headers, body: fixed });
+        await sendResponse(res, await auth.handle(request));
+        return;
+      }
       await sendResponse(res, await auth.handle(await toRequest(req, method)));
       return;
     }
@@ -238,6 +305,9 @@ export function createRoutes(options: RoutesOptions): Routes {
       path.startsWith('/assets/') ||
       path === '/api/install' ||
       path.startsWith('/api/recover/') ||
+      path === LOGIN_PROVIDERS_PATH ||
+      path === LOGIN_SETTINGS_PATH ||
+      path.startsWith(`${LOGIN_SETTINGS_PATH}/`) ||
       path === AUTH_BASE_PATH ||
       path.startsWith(`${AUTH_BASE_PATH}/`);
     if (!ours) return false;

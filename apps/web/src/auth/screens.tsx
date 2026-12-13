@@ -1,10 +1,24 @@
 // Экраны входа (карточка 1.3): Э01 Вход, Э03 Восстановление доступа Мастера кодом, Э04 Установщик.
 // data-testid — ровно по списку тестировщика в карточке 1.3 (#31).
-// В объёме карточки нет (строки других этапов): вход через Google и Microsoft, код из приложения,
-// «Правила пользования», состояние «вход закрыт», язык встречи из настроек Системы.
+// Карточка 1.8: шаг «код из приложения» после пароля (и после запасного кода, и после поставщика) и кнопки Google / Microsoft.
+// В объёме нет (строки других этапов): «Правила пользования», состояние «вход закрыт», язык встречи из настроек Системы.
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { navigate } from '../router';
-import { checkRecoveryCode, createMaster, installStatus, setNewPassword, signIn, type ApiResult } from './api';
+import {
+  checkRecoveryCode,
+  createMaster,
+  installStatus,
+  loginCodeOf,
+  loginCodeState,
+  loginProviders,
+  setNewPassword,
+  signIn,
+  startProviderSignIn,
+  verifyLoginCode,
+  type ApiResult,
+  type LoginCodeState,
+  type Provider,
+} from './api';
 import { LANGS, t, type Lang } from '../i18n';
 
 /** Куда человек попадает после входа: главный экран Э10 (карточка 1.5). */
@@ -60,6 +74,136 @@ function SavedCheckbox({ lang, checked, onChange, testId }: { lang: Lang; checke
   );
 }
 
+/**
+ * Шаг «код из приложения» (Т03.10): при первом входе после включения — ключ для приложения и подтверждение кодом,
+ * дальше — только код. Сеанс создаёт сервер после верного кода.
+ */
+function CodeStep({ lang, state, onRestart }: { lang: Lang; state: LoginCodeState; onRestart: () => void }): ReactNode {
+  const [code, setCode] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [expired, setExpired] = useState(false);
+
+  async function submit(e: FormEvent): Promise<void> {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    const result = await verifyLoginCode(code.replace(/\s+/g, ''));
+    setBusy(false);
+    if (result.ok) {
+      signedIn();
+      return;
+    }
+    setCode('');
+    if (result.status === 429) setError(t(lang, 'tooMany'));
+    else if (result.error === 'BAD_CODE') setError(t(lang, 'codeWrong'));
+    else if (result.status === 401) setExpired(true);
+    else setError(t(lang, 'error'));
+  }
+
+  if (expired) {
+    return (
+      <>
+        <p className="auth-error" role="alert" data-testid="login-totp-expired">
+          {t(lang, 'codeExpired')}
+        </p>
+        <p className="auth-links">
+          <button type="button" onClick={onRestart}>
+            {t(lang, 'backToLogin')}
+          </button>
+        </p>
+      </>
+    );
+  }
+
+  return (
+    <>
+      {state.mode === 'enroll' && state.secret !== undefined && (
+        <>
+          <p>{t(lang, 'codeEnrollHint')}</p>
+          <p className="hint">{t(lang, 'codeKey')}</p>
+          <p className="auth-code" data-testid="totp-secret" data-secret={state.secret}>
+            {state.secret.replace(/(.{4})/g, '$1 ').trim()}
+          </p>
+          {state.otpauth !== undefined && (
+            <p className="auth-links">
+              <a href={state.otpauth}>{t(lang, 'codeOpenApp')}</a>
+            </p>
+          )}
+        </>
+      )}
+      {state.mode === 'code' && <p>{t(lang, 'codeHint')}</p>}
+      <form className="auth-form" onSubmit={(e) => void submit(e)}>
+        <label>
+          {t(lang, 'codeLabel')}
+          <input
+            data-testid="login-totp-code"
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            pattern="[0-9 ]{6,7}"
+            maxLength={7}
+            required
+            autoFocus
+            value={code}
+            onChange={(e) => setCode(e.target.value)}
+          />
+        </label>
+        {error !== '' && (
+          <p className="auth-error" role="alert" data-testid="login-totp-error">
+            {error}
+          </p>
+        )}
+        <button className="primary" type="submit" data-testid="login-totp-submit" disabled={busy}>
+          {t(lang, 'codeSubmit')}
+        </button>
+      </form>
+    </>
+  );
+}
+
+const PROVIDER_LABEL = { google: 'loginWithGoogle', microsoft: 'loginWithMicrosoft' } as const;
+
+/** Кнопки Google и Microsoft (Т03.02): только у настроенных служб; адрес входа поставщика и state даёт сервер. */
+function ProviderButtons({ lang, onError }: { lang: Lang; onError: (text: string) => void }): ReactNode {
+  const [shown, setShown] = useState<Provider[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    void loginProviders().then((r) => {
+      if (alive && r.ok) setShown((['google', 'microsoft'] as const).filter((p) => r.data[p]));
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  async function go(p: Provider): Promise<void> {
+    setBusy(true);
+    const result = await startProviderSignIn(p);
+    if (result.ok && typeof result.data.url === 'string') {
+      window.location.assign(result.data.url);
+      return;
+    }
+    setBusy(false);
+    onError(!result.ok && result.status === 429 ? t(lang, 'tooMany') : t(lang, 'error'));
+  }
+
+  if (shown.length === 0) return null;
+  return (
+    <>
+      <p className="auth-or">{t(lang, 'loginOr')}</p>
+      <div className="auth-providers">
+        {shown.map((p) => (
+          <button key={p} type="button" data-testid={`login-${p}`} disabled={busy} onClick={() => void go(p)}>
+            {t(lang, PROVIDER_LABEL[p])}
+          </button>
+        ))}
+      </div>
+    </>
+  );
+}
+
 export function LangSwitch({ lang, setLang }: { lang: Lang; setLang: (l: Lang) => void }): ReactNode {
   return (
     <div className="auth-lang" role="group" aria-label={t(lang, 'language')}>
@@ -78,6 +222,25 @@ export function LoginScreen({ lang, setLang }: ScreenProps & { setLang: (l: Lang
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [codeStep, setCodeStep] = useState<LoginCodeState | null>(null);
+
+  // Возврат от поставщика: ?step=code — ждём код из приложения; ?error=provider — вход не прошёл.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('error') !== null) setError(t(lang, 'providerError'));
+    if (params.get('step') !== 'code') return;
+    let alive = true;
+    void loginCodeState().then((r) => {
+      if (!alive) return;
+      const state = r.ok ? loginCodeOf(r.data) : null;
+      if (state) setCodeStep(state);
+      else setError(t(lang, 'codeExpired'));
+    });
+    return () => {
+      alive = false;
+    };
+    // Адрес читается один раз при открытии экрана; смена языка его не перечитывает.
+  }, []);
 
   async function submit(e: FormEvent): Promise<void> {
     e.preventDefault();
@@ -86,10 +249,35 @@ export function LoginScreen({ lang, setLang }: ScreenProps & { setLang: (l: Lang
     const result = await signIn(email, password);
     setBusy(false);
     if (result.ok) {
+      const state = loginCodeOf(result.data);
+      if (state) {
+        setPassword('');
+        setCodeStep(state);
+        return;
+      }
       signedIn();
       return;
     }
     setError(result.status === 429 ? t(lang, 'tooMany') : result.status === 401 || result.status === 400 ? t(lang, 'loginError') : t(lang, 'error'));
+  }
+
+  if (codeStep !== null) {
+    return (
+      <>
+        <LangSwitch lang={lang} setLang={setLang} />
+        <Card title={t(lang, 'codeTitle')}>
+          <CodeStep
+            lang={lang}
+            state={codeStep}
+            onRestart={() => {
+              setCodeStep(null);
+              setError('');
+              window.history.replaceState(null, '', LOGIN_PATH);
+            }}
+          />
+        </Card>
+      </>
+    );
   }
 
   return (
@@ -121,6 +309,7 @@ export function LoginScreen({ lang, setLang }: ScreenProps & { setLang: (l: Lang
             {t(lang, 'loginSubmit')}
           </button>
         </form>
+        <ProviderButtons lang={lang} onError={setError} />
         <p className="auth-links">
           <a
             href={RECOVER_PATH}
@@ -146,6 +335,7 @@ export function RecoverScreen({ lang }: ScreenProps): ReactNode {
   const [restored, setRestored] = useState<{ newCode: string; resetToken: string } | null>(null);
   const [saved, setSaved] = useState(false);
   const [password, setPassword] = useState('');
+  const [codeStep, setCodeStep] = useState<LoginCodeState | null>(null);
 
   async function check(e: FormEvent): Promise<void> {
     e.preventDefault();
@@ -169,6 +359,13 @@ export function RecoverScreen({ lang }: ScreenProps): ReactNode {
     const result = await setNewPassword(restored.resetToken, password);
     setBusy(false);
     if (result.ok) {
+      // Запасной код шаг кода из приложения не обходит (карточка 1.8, docs/decisions/stage-1.md).
+      const state = loginCodeOf(result.data);
+      if (state) {
+        setPassword('');
+        setCodeStep(state);
+        return;
+      }
       signedIn();
       return;
     }
@@ -192,6 +389,14 @@ export function RecoverScreen({ lang }: ScreenProps): ReactNode {
       </a>
     </p>
   );
+
+  if (codeStep !== null) {
+    return (
+      <Card title={t(lang, 'codeTitle')}>
+        <CodeStep lang={lang} state={codeStep} onRestart={() => navigate(LOGIN_PATH)} />
+      </Card>
+    );
+  }
 
   if (restored === null) {
     return (
