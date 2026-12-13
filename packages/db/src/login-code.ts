@@ -94,7 +94,9 @@ export function loginCodePlugin(pool: pg.Pool, now: () => number = Date.now): Be
     const r = await pool.query<{ value: string }>(
       `UPDATE "verification"
        SET "value" = jsonb_set("value"::jsonb, '{attempts}', to_jsonb(("value"::jsonb->>'attempts')::int + 1))::text
-       WHERE "identifier" = $1 AND "expiresAt" > now() AND ("value"::jsonb->>'attempts')::int < $2
+       WHERE "identifier" = $1 AND "expiresAt" > now()
+         -- CASE: разбор JSON только у строки этого ожидания (в verification лежат и чужие, не-JSON значения).
+         AND CASE WHEN "identifier" = $1 THEN ("value"::jsonb->>'attempts')::int < $2 ELSE false END
        RETURNING "value"`,
       [PREFIX + identifier, LOGIN_CODE_MAX_ATTEMPTS],
     );
