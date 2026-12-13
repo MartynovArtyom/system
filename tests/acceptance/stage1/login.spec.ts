@@ -1,5 +1,5 @@
 import { expect, test } from '../../support/test';
-import { baseUrl, ensureInstalled, expectSignedIn, loginAsMaster, newPassword, readState, submitLogin, writeState } from './support/install';
+import { baseUrl, ensureInstalled, expectSignedIn, loginAsMaster, newPassword, readState, submitLogin, withLock, writeState } from './support/install';
 import { INSTALL, LOGIN, RECOVER } from './support/paths';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
@@ -80,56 +80,60 @@ test('Т03.07: без приглашения зарегистрироватьс�
 });
 
 test('Т03.06: при утраченном пароле ввод запасного кода возвращает вход с правами Мастера', async ({ browser, page }) => {
-  const state = await ensureInstalled(browser);
+  await ensureInstalled(browser);
+  // Под замком «master-credentials»: тест журнала этапа 2 тоже проходит восстановление (меняет пароль и код).
+  await withLock('master-credentials', async () => {
+    const state = readState();
 
-  // Э01 → «Восстановить доступ Мастера» → Э03.
-  await page.goto(LOGIN);
-  await page.getByTestId('login-recover-link').click();
-  await expect(page.getByTestId('recover-code'), 'ссылка со входа не открыла восстановление кодом').toBeVisible();
+    // Э01 → «Восстановить доступ Мастера» → Э03.
+    await page.goto(LOGIN);
+    await page.getByTestId('login-recover-link').click();
+    await expect(page.getByTestId('recover-code'), 'ссылка со входа не открыла восстановление кодом').toBeVisible();
 
-  // Неверный код не пускает.
-  await page.getByTestId('recover-code').fill(`${state.currentCode}x`);
-  await page.getByTestId('recover-check').click();
-  await expect(page.getByTestId('recover-error'), 'неверный код: нет сообщения').toBeVisible();
+    // Неверный код не пускает.
+    await page.getByTestId('recover-code').fill(`${state.currentCode}x`);
+    await page.getByTestId('recover-check').click();
+    await expect(page.getByTestId('recover-error'), 'неверный код: нет сообщения').toBeVisible();
 
-  // Верный код: доступ возвращён — новый пароль; показан новый запасной код с отметкой «я сохранил код» (Э03).
-  await page.getByTestId('recover-code').fill(state.currentCode);
-  await page.getByTestId('recover-check').click();
-  await expect(page.getByTestId('recover-new-password'), 'верный код не вернул доступ: нет поля нового пароля').toBeVisible();
-  const newCodeBox = page.getByTestId('recover-new-code');
-  await expect(newCodeBox, 'после ввода кода не показан новый запасной код').toBeVisible();
-  const newCode = (await newCodeBox.innerText()).trim();
-  expect(newCode, 'новый запасной код пустой или совпадает со старым').not.toBe('');
-  expect(newCode).not.toBe(state.currentCode);
-  await page.getByTestId('recover-new-code-saved').check();
+    // Верный код: доступ возвращён — новый пароль; показан новый запасной код с отметкой «я сохранил код» (Э03).
+    await page.getByTestId('recover-code').fill(state.currentCode);
+    await page.getByTestId('recover-check').click();
+    await expect(page.getByTestId('recover-new-password'), 'верный код не вернул доступ: нет поля нового пароля').toBeVisible();
+    const newCodeBox = page.getByTestId('recover-new-code');
+    await expect(newCodeBox, 'после ввода кода не показан новый запасной код').toBeVisible();
+    const newCode = (await newCodeBox.innerText()).trim();
+    expect(newCode, 'новый запасной код пустой или совпадает со старым').not.toBe('');
+    expect(newCode).not.toBe(state.currentCode);
+    await page.getByTestId('recover-new-code-saved').check();
 
-  const password = newPassword();
-  await page.getByTestId('recover-new-password').fill(password);
-  // Новый пароль — в состояние как ожидаемый до отправки, как действующий — после (см. loginAsMaster).
-  writeState({ ...readState(), pendingPassword: password });
-  // Ждём, пока смена пароля дойдёт до сервера (ответ POST /api/recover/password или уход с /recover),
-  // и только потом проверяем вход: перезагрузка в expectSignedIn могла оборвать неотправленный запрос (#28, 7679839650).
-  const passwordSet = page
-    .waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/recover/password', { timeout: 15_000 })
-    .then(() => undefined);
-  const leftRecover = page
-    .waitForURL((u) => u.pathname !== RECOVER, { timeout: 15_000 })
-    .then(() => undefined);
-  await page.getByTestId('recover-set-password').click();
-  await Promise.any([passwordSet, leftRecover]).catch(() => {
-    throw new Error('после «Сохранить пароль» нет ни ответа POST /api/recover/password, ни ухода с /recover');
+    const password = newPassword();
+    await page.getByTestId('recover-new-password').fill(password);
+    // Новый пароль — в состояние как ожидаемый до отправки, как действующий — после (см. loginAsMaster).
+    writeState({ ...readState(), pendingPassword: password });
+    // Ждём, пока смена пароля дойдёт до сервера (ответ POST /api/recover/password или уход с /recover),
+    // и только потом проверяем вход: перезагрузка в expectSignedIn могла оборвать неотправленный запрос (#28, 7679839650).
+    const passwordSet = page
+      .waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/recover/password', { timeout: 15_000 })
+      .then(() => undefined);
+    const leftRecover = page
+      .waitForURL((u) => u.pathname !== RECOVER, { timeout: 15_000 })
+      .then(() => undefined);
+    await page.getByTestId('recover-set-password').click();
+    await Promise.any([passwordSet, leftRecover]).catch(() => {
+      throw new Error('после «Сохранить пароль» нет ни ответа POST /api/recover/password, ни ухода с /recover');
+    });
+    await expectSignedIn(page);
+    writeState({ ...readState(), password, currentCode: newCode, pendingPassword: undefined });
+
+    // Вход с правами Мастера: это та самая учётка Мастера — новый пароль пускает по его почте.
+    // (Видимые признаки прав Мастера — плитка «Система» — проверяются тестами карточки 1.5.)
+    const context = await browser.newContext({ baseURL: baseUrl() });
+    try {
+      const again = await context.newPage();
+      await submitLogin(again, state.email, password);
+      await expectSignedIn(again);
+    } finally {
+      await context.close();
+    }
   });
-  await expectSignedIn(page);
-  writeState({ ...readState(), password, currentCode: newCode, pendingPassword: undefined });
-
-  // Вход с правами Мастера: это та самая учётка Мастера — новый пароль пускает по его почте.
-  // (Видимые признаки прав Мастера — плитка «Система» — проверяются тестами карточки 1.5.)
-  const context = await browser.newContext({ baseURL: baseUrl() });
-  try {
-    const again = await context.newPage();
-    await submitLogin(again, state.email, password);
-    await expectSignedIn(again);
-  } finally {
-    await context.close();
-  }
 });
