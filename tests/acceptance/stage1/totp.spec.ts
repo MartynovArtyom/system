@@ -45,11 +45,24 @@ function totp(secret: string, at = Date.now()): string {
   return String(n % 1_000_000).padStart(6, '0');
 }
 
-/** Код, до смены которого осталось не меньше 5 с (чтобы не попасть на границу окна). */
+/** Окно (30 с) последнего введённого в Систему кода: использованный код второй раз не принимается (карточка 1.8, #68 7679850384). */
+let lastUsedWindow = -1;
+
+/**
+ * Код для ввода: из окна новее последнего введённого (иначе ждём следующего окна)
+ * и с запасом не меньше 5 с до смены окна. Окно запоминается как использованное.
+ */
 async function freshCode(secret: string): Promise<string> {
-  const left = 30_000 - (Date.now() % 30_000);
-  if (left < 5_000) await new Promise((r) => setTimeout(r, left + 200));
-  return totp(secret);
+  for (;;) {
+    const now = Date.now();
+    const window = Math.floor(now / 30_000);
+    const left = 30_000 - (now % 30_000);
+    if (window > lastUsedWindow && left >= 5_000) {
+      lastUsedWindow = window;
+      return totp(secret, now);
+    }
+    await new Promise((r) => setTimeout(r, left + 200));
+  }
 }
 
 /** Секрет из ссылки otpauth:// или из текста элемента. */
@@ -90,6 +103,7 @@ async function passwordStep(browser: Browser): Promise<Page> {
 }
 
 test.afterAll(async ({ browser }) => {
+  test.setTimeout(90_000); // ожидание следующего окна кода — до 30 с
   // Страховка: переключатель не должен остаться включённым после файла.
   if (!masterSession) return;
   try {
@@ -119,6 +133,7 @@ test('Т03.10: в свежей установке код из приложени
 });
 
 test('Т03.10: после включения Мастером вход без кода не проходит, с кодом из приложения проходит', async ({ browser }) => {
+  test.setTimeout(120_000); // два кода подряд: второй ждёт следующего 30-секундного окна
   expect(masterSession, 'нет сессии Мастера из предыдущего теста').toBeTruthy();
   await setSwitch(masterSession!, true);
 
@@ -141,7 +156,7 @@ test('Т03.10: после включения Мастером вход без к
   await expect(noCode.getByTestId('home'), 'вошёл паролем без кода').toHaveCount(0);
 
   const wrong = await passwordStep(browser);
-  const good = await freshCode(secret);
+  const good = totp(secret);
   await wrong.getByTestId('login-totp-code').fill(good === '000000' ? '111111' : '000000');
   await wrong.getByTestId('login-totp-submit').click();
   await wrong.goto(HOME);
