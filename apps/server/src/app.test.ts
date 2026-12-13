@@ -9,8 +9,15 @@ const SHA = '0123456789abcdef0123456789abcdef01234567';
 /** Подставная база для модульных тестов: настоящая проверяется в packages/db (интеграционные тесты). */
 function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigration?: boolean } = {}): Database & { migrations: number } {
   let left = opts.failMigrations ?? 0;
+  const tiles = new Map<string, string[]>();
   const db = {
     migrations: 0,
+    tiles: {
+      get: async (id: string) => tiles.get(id),
+      set: async (id: string, order: readonly string[]) => {
+        tiles.set(id, [...order]);
+      },
+    },
     async migrate() {
       db.migrations++;
       if (opts.brokenMigration) throw new Error('syntax error at or near "nope"');

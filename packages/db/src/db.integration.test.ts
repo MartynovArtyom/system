@@ -136,3 +136,39 @@ describe.skipIf(url === '')('шов к базе на настоящем PostgreS
     }
   });
 });
+
+describe.skipIf(url === '')('плитки главного экрана в базе (карточка 1.5)', () => {
+  const admin = new pg.Client({ connectionString: url });
+  beforeAll(async () => {
+    await admin.connect();
+    await admin.query('DROP SCHEMA public CASCADE');
+    await admin.query('CREATE SCHEMA public');
+  });
+  afterAll(async () => {
+    await admin.end();
+  });
+
+  it('порядок плиток сохраняется у своего человека и перезаписывается целиком', async () => {
+    const db = openDatabase({ connectionString: url }, { log: quiet });
+    try {
+      await db.migrate();
+      const a = '6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d01';
+      const b = '6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d02';
+      const person = (id: string, email: string) =>
+        admin.query(`INSERT INTO "user" (id, name, email, "emailVerified") VALUES ($1, $2, $2, false)`, [id, email]);
+      await person(a, 'a@example.test');
+      await person(b, 'b@example.test');
+      expect(await db.tiles.get(a)).toBeUndefined();
+      await db.tiles.set(a, ['cabinet', 'knowledge', 'comp']);
+      await db.tiles.set(a, ['knowledge', 'cabinet']);
+      expect(await db.tiles.get(a)).toEqual(['knowledge', 'cabinet']);
+      expect(await db.tiles.get(b)).toBeUndefined();
+      // Плитки — только у существующего человека (внешний ключ на "user").
+      await expect(db.tiles.set('6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d03', ['cabinet'])).rejects.toThrow();
+      await admin.query(`DELETE FROM "user" WHERE id = $1`, [a]);
+      expect(await db.tiles.get(a)).toBeUndefined();
+    } finally {
+      await db.close();
+    }
+  });
+});

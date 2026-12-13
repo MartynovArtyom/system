@@ -12,6 +12,8 @@
     "react-dom": "19.3.1"
   },
   "devDependencies": {
+    "@system/db": "workspace:*",
+    "@system/server": "workspace:*",
     "@types/react": "19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "6.3.1",
