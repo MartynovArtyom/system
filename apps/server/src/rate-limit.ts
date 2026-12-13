@@ -16,6 +16,8 @@ export const RULES = {
   recoverPerIp: { max: 5, windowMs: 60_000 },
   /** …и 10 в час на всю Систему (код у Мастера один, перебор с многих адресов тоже упирается). */
   recoverGlobal: { max: 10, windowMs: 60 * 60_000 },
+  /** Приглашения: 30 в час от одного приглашающего (письма уходят с почты компании; карточка 1.4). */
+  invite: { max: 30, windowMs: 60 * 60_000 },
 } as const satisfies Record<string, RateRule>;
 
 export class RateLimiter {

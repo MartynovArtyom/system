@@ -1,10 +1,15 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { Auth, Database } from '@system/db';
+import type { Auth, Database, People } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler, migrateWithRetry, renderVersionPage, resolveVersion, startServer } from './app.js';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
+
+/** Люди этим тестам не нужны: любой вызов — ошибка. */
+const unusedPeople = new Proxy({} as People, {
+  get: () => () => Promise.reject(new Error('люди в этом тесте не используются')),
+});
 
 /** Подставная база для модульных тестов: настоящая проверяется в packages/db (интеграционные тесты). */
 function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigration?: boolean } = {}): Database & { migrations: number } {
@@ -31,8 +36,10 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
         redeemRecoveryCode: async () => ({ ok: false }),
         setPasswordWithResetToken: async () => null,
         currentUser: async () => null,
+        signIn: async () => new Response(null, { status: 401 }),
       };
     },
+    openPeople: () => unusedPeople,
     async close() {},
   };
   return db;

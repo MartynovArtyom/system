@@ -5,13 +5,18 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Auth, CreateMasterResult } from '@system/db';
+import type { Auth, CreateMasterResult, People } from '@system/db';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
 import { RateLimiter, RULES } from './rate-limit.js';
 import { createRoutes } from './routes.js';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
+
+/** Люди этим тестам не нужны (их маршруты — в people.test.ts): любой вызов — ошибка. */
+const unusedPeople = new Proxy({} as People, {
+  get: () => () => Promise.reject(new Error('люди в этом тесте не используются')),
+});
 
 /** Подставной вход: помнит, что его спрашивали. */
 function fakeAuth() {
@@ -49,6 +54,9 @@ function fakeAuth() {
     async currentUser() {
       return null;
     },
+    async signIn() {
+      return new Response(null, { status: 401 });
+    },
   };
   return { auth, calls };
 }
@@ -71,7 +79,7 @@ describe('маршруты входа', () => {
 
   beforeEach(async () => {
     fake = fakeAuth();
-    server = createServer(createHandler(SHA, async () => true, createRoutes({ auth: fake.auth, webRoot })));
+    server = createServer(createHandler(SHA, async () => true, createRoutes({ auth: fake.auth, people: unusedPeople, webRoot })));
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     return () => new Promise<void>((resolve) => server.close(() => resolve()));
@@ -152,7 +160,7 @@ describe('маршруты входа', () => {
 
   it('чужие адреса /api/* маршруты входа пропускают дальше', async () => {
     const seen: string[] = [];
-    const routes = createRoutes({ auth: fake.auth, webRoot });
+    const routes = createRoutes({ auth: fake.auth, people: unusedPeople, webRoot });
     const res = { writeHead: () => undefined, end: () => undefined } as never;
     for (const path of ['/api/me', '/api/tiles', '/api/brand', '/api/recover']) {
       if (!routes({} as never, res, path, 'GET')) seen.push(path);
