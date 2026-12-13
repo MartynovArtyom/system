@@ -24,7 +24,16 @@ const SECURITY_HEADERS = {
   'Referrer-Policy': 'no-referrer',
 };
 
-export function serveSpaIndex(webDir: string, res: ServerResponse, head: boolean): void {
+/**
+ * Язык страницы в самом HTML (<html lang>): экран сразу на нужном языке, ещё до запросов интерфейса (Т04.21–Т04.23).
+ * Язык — только из словаря языков интерфейса; иное значение не подставляется.
+ */
+export function withPageLanguage(html: Buffer, lang: string | undefined): Buffer {
+  if (lang !== 'en' && lang !== 'uk') return html;
+  return Buffer.from(html.toString('utf8').replace(/<html lang="[^"]*">/, `<html lang="${lang}">`), 'utf8');
+}
+
+export function serveSpaIndex(webDir: string, res: ServerResponse, head: boolean, lang?: string): void {
   const file = join(webDir, 'index.html');
   if (!existsSync(file)) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -32,7 +41,7 @@ export function serveSpaIndex(webDir: string, res: ServerResponse, head: boolean
     return;
   }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
-  res.end(head ? undefined : readFileSync(file));
+  res.end(head ? undefined : withPageLanguage(readFileSync(file), lang));
 }
 
 /** Отдаёт файл из webDir/assets. Путь за пределы папки и неизвестные типы — не отдаются (false). */

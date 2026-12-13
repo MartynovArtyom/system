@@ -307,9 +307,10 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     if (webDir !== undefined && isSpaPath(path)) {
       // Разделы — только после входа: без сессии сразу на экран входа (Э01), адрес ровно /login.
       ctx.whoAmI(req)
-        .then((user) => {
+        .then(async (user) => {
           if (user) {
-            serveSpaIndex(webDir, res, method === 'HEAD');
+            // Страница сразу на языке человека (Т04.23), ещё до запросов интерфейса.
+            serveSpaIndex(webDir, res, method === 'HEAD', await languageFor(ctx.languages, ctx.appearance, user.id));
             return;
           }
           res.writeHead(302, { Location: '/login', 'Cache-Control': 'no-store' });
@@ -385,14 +386,16 @@ export async function startServer(
   await migrateWithRetry(db, options);
   const auth = await db.openAuth();
   const webRoot = options.webRoot ?? resolveWebRoot(env);
-  const routes = createRoutes({ auth, webRoot });
+  const appearanceStore = dbAppearanceStore(db);
+  // Экраны входа сразу на языке встречи (Т04.22).
+  const routes = createRoutes({ auth, webRoot, pageLanguage: async () => (await appearanceStore.get()).language });
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
     createHandler(version, () => db.isReady(), routes, {
       webDir: webRoot,
       whoAmI: whoAmIFromSession(auth),
       tileStore: dbTileStore(db),
-      appearanceStore: dbAppearanceStore(db),
+      appearanceStore,
       userLanguageStore: dbUserLanguageStore(db),
     }),
   );

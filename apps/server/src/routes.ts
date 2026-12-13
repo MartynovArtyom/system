@@ -6,6 +6,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, join, normalize, sep } from 'node:path';
 import { AUTH_BASE_PATH, type Auth } from '@system/db';
 import { RateLimiter, RULES } from './rate-limit.js';
+import { withPageLanguage } from './static.js';
 
 /** Адреса экранов, которые отдают страницу интерфейса (совпадают с tests/acceptance/stage1/support/paths.ts). */
 export const PAGES = ['/install', '/login', '/recover'] as const;
@@ -31,6 +32,8 @@ export interface RoutesOptions {
   /** Папка собранного интерфейса (apps/web/dist): index.html и assets/. */
   readonly webRoot: string;
   readonly now?: () => number;
+  /** Язык экранов входа — язык встречи установки (Т04.22, карточка 1.6). Без него страница отдаётся как собрана. */
+  readonly pageLanguage?: () => Promise<string>;
 }
 
 /** Обработчик маршрутов: true — запрос обработан (или обрабатывается), false — не наш адрес. */
@@ -144,13 +147,14 @@ export function createRoutes(options: RoutesOptions): Routes {
     }
   }
 
-  async function serveFile(res: ServerResponse, file: string, method: string, cache: string): Promise<boolean> {
+  async function serveFile(res: ServerResponse, file: string, method: string, cache: string, lang?: string): Promise<boolean> {
     let body: Buffer;
     try {
       body = await readFile(file);
     } catch {
       return false;
     }
+    if (extname(file) === '.html') body = withPageLanguage(body, lang);
     res.writeHead(200, {
       'Content-Type': TYPES[extname(file)] ?? 'application/octet-stream',
       'Cache-Control': cache,
@@ -165,7 +169,8 @@ export function createRoutes(options: RoutesOptions): Routes {
     // Экраны входа: одна страница интерфейса, экран выбирает сам интерфейс по адресу.
     if ((PAGES as readonly string[]).includes(path)) {
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, { error: 'method' }, { Allow: 'GET, HEAD' });
-      if (!(await serveFile(res, join(webRootNorm, 'index.html'), method, 'no-store'))) throw new HttpError(503, { error: 'web-not-built' });
+      const lang = options.pageLanguage ? await options.pageLanguage() : undefined;
+      if (!(await serveFile(res, join(webRootNorm, 'index.html'), method, 'no-store', lang))) throw new HttpError(503, { error: 'web-not-built' });
       return;
     }
 

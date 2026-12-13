@@ -3,7 +3,7 @@ import { getBrand, getMe, getTiles, NotSignedIn, putLanguage, putTiles, type Bra
 import { AppContext, type AppState } from './app-context';
 import { INSTALL_PATH, InstallScreen, LOGIN_PATH, LoginScreen, RECOVER_PATH, RecoverScreen } from './auth/screens';
 import { applyBrand, applyLanguage } from './brand';
-import { t, type Lang } from './i18n';
+import { isLang, t, type Lang } from './i18n';
 import { replace, usePath } from './router';
 import {
   AppearanceScreen,
@@ -20,8 +20,17 @@ import type { Tile, TileId } from './tiles';
 
 type Load = { state: 'loading' } | { state: 'error'; signedOut: boolean } | { state: 'ready'; me: Me; tiles: Tile[] };
 
-/** Язык до загрузки: язык встречи придёт с /api/brand. */
+/** Язык, если сервер его не подставил: английский (язык встречи по умолчанию, решение тимлида в #40). */
 const FALLBACK_LANG: Lang = 'en';
+
+/**
+ * Язык страницы сервер подставляет в <html lang> ещё в HTML: вошедшему — его язык (Т04.23),
+ * на экранах входа — язык встречи (Т04.22). Интерфейс начинает с него и не мигает другим языком.
+ */
+function initialLang(): Lang {
+  const fromPage = document.documentElement.lang.toLowerCase().split('-')[0];
+  return isLang(fromPage) ? fromPage : FALLBACK_LANG;
+}
 
 function route(path: string, me: Me): ReactNode {
   switch (path) {
@@ -50,18 +59,17 @@ function route(path: string, me: Me): ReactNode {
 
 /** Экраны интерфейса по адресу. Экраны входа — карточка 1.3; главный экран и разделы — карточка 1.5. */
 export function App(): ReactNode {
-  const [lang, setLangState] = useState<Lang>(FALLBACK_LANG);
+  const [lang, setLangState] = useState<Lang>(initialLang);
   const [brand, setBrand] = useState<Brand | null>(null);
   const path = usePath();
 
-  // Оформление и язык встречи открыты и до входа (/api/brand): экран входа идёт на языке установки (Т04.22).
+  // Оформление открыто и до входа (/api/brand): цвет и логотип есть и на экране входа (Т04.19).
   useEffect(() => {
     let alive = true;
     getBrand()
       .then((b) => {
         if (!alive) return;
         setBrand(b);
-        setLangState(b.language);
       })
       .catch(() => {
         if (alive) setBrand({ language: FALLBACK_LANG, primary: null, logo: null });

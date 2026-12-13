@@ -13,7 +13,7 @@ const files = readdirSync(SRC, { recursive: true, encoding: 'utf8' })
 
 describe('без 3D и декоративных анимаций (Т04.20)', () => {
   it('нет canvas, WebGL, 3D-библиотек, @keyframes, animation и requestAnimationFrame', () => {
-    const banned = /<canvas|getContext\(|webgl|from ['"]three|@keyframes|\banimation(-name)?\s*:|requestAnimationFrame|\.animate\(/i;
+    const banned = /\x3ccanvas|getContext\(|webgl|from ['"]three|@keyframes|\banimation(-name)?\s*:|requestAnimationFrame|\.animate\(/i;
     expect(files.filter((f) => banned.test(f.text)).map((f) => f.name)).toEqual([]);
   });
 
