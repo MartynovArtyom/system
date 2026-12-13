@@ -1,0 +1,170 @@
+/**
+ * Словарь интерфейса: все строки только отсюда (решение тимлида по карточке 1.5),
+ * чтобы язык и оформление (карточка 1.6) ничего не переписывали. Языки — EN и UK (два языка по умолчанию, решение Артёма 08.12).
+ * Названия разделов рабочие, как в UX-документе.
+ */
+export const LANGS = ['en', 'uk'] as const;
+export type Lang = (typeof LANGS)[number];
+
+/** Ключ выбранного языка в браузере (до входа и для экранов входа). */
+export const LANG_KEY = 'system-lang';
+
+const dict = {
+  appName: { en: 'System', uk: 'Система' },
+  loading: { en: 'Loading…', uk: 'Завантаження…' },
+  loadError: { en: 'Could not load. Try again.', uk: 'Не вдалося завантажити. Спробуйте ще раз.' },
+  retry: { en: 'Try again', uk: 'Спробувати ще раз' },
+  saveFailed: { en: 'The change was not saved. Try again.', uk: 'Зміну не збережено. Спробуйте ще раз.' },
+
+  // Коридор и возврат (UX: «Общие элементы»)
+  corridor: { en: 'Corridor', uk: 'Коридор' },
+  home: { en: 'Home', uk: 'Додому' },
+  pinnedByYou: { en: 'Pinned by you', uk: 'Закріплено вами' },
+  settings: { en: 'Settings', uk: 'Налаштування' },
+  back: { en: '← Back', uk: '← Назад' },
+  path: { en: 'Path', uk: 'Шлях' },
+
+  // Э10
+  homeTitle: { en: 'Home', uk: 'Головний екран' },
+  groupBuiltin: { en: 'Out of the box', uk: 'З коробки' },
+  groupPinned: { en: 'Pinned by you', uk: 'Закріплено вами' },
+  unpin: { en: 'Unpin', uk: 'Відкріпити' },
+  unpinned: { en: 'Unpinned', uk: 'Відкріплено' },
+  restore: { en: 'Restore', uk: 'Повернути' },
+  customizeTiles: { en: 'Customize tiles', uk: 'Налаштувати плитки' },
+  language: { en: 'Language', uk: 'Мова' },
+
+  // Плитки и разделы
+  tile_cabinet: { en: 'My cabinet', uk: 'Мій кабінет' },
+  tile_knowledge: { en: 'Knowledge base', uk: 'База знань' },
+  tile_system: { en: 'System', uk: 'Система' },
+  tile_desk: { en: 'Desk', uk: 'Стіл' },
+  tile_comp: { en: 'Computer', uk: 'Комп' },
+  tile_shelf: { en: 'Shelf', uk: 'Полиця' },
+  tile_project: { en: 'Project', uk: 'Проєкт' },
+  tile_agent: { en: 'Chat/agent', uk: 'Чат/агент' },
+  tile_process: { en: 'Process', uk: 'Процес' },
+
+  // Э11
+  tilesTitle: { en: 'Customize home screen', uk: 'Налаштування головного екрана' },
+  addTile: { en: 'Add tile', uk: 'Додати плитку' },
+  nothingToAdd: { en: 'Everything is already added.', uk: 'Усе вже додано.' },
+  tileMenu: { en: 'Tile menu', uk: 'Меню плитки' },
+  moveLeft: { en: 'Move left', uk: 'Перемістити ліворуч' },
+  moveRight: { en: 'Move right', uk: 'Перемістити праворуч' },
+  remove: { en: 'Remove', uk: 'Прибрати' },
+  builtinHint: { en: 'This is an out-of-the-box tile', uk: 'Це плитка з коробки' },
+  done: { en: 'Done', uk: 'Готово' },
+  backToSettings: { en: 'Back to settings', uk: 'Назад до налаштувань' },
+
+  // Э20
+  cabinetTitle: { en: 'My cabinet', uk: 'Мій кабінет' },
+  zoneDesk: { en: 'Desk', uk: 'Стіл' },
+  zoneDeskEmpty: { en: 'No new reports', uk: 'Нових звітів немає' },
+  zoneComp: { en: 'Computer', uk: 'Комп' },
+  zoneShelf: { en: 'Shelf', uk: 'Полиця' },
+  zoneSettings: { en: 'Settings', uk: 'Налаштування' },
+  backToCabinet: { en: 'Back to cabinet', uk: 'Назад у кабінет' },
+
+  // Э23 (заглушка компа)
+  compTitle: { en: 'Computer', uk: 'Комп' },
+  compChats: { en: 'Shared chats', uk: 'Спільні чати' },
+  compProjects: { en: 'Projects', uk: 'Проєкти' },
+  compProcesses: { en: 'Process creation', uk: 'Створення процесів' },
+
+  // Э50
+  shelfTitle: { en: 'Shelf', uk: 'Полиця' },
+  shelfSkills: { en: 'Skills', uk: 'Скіли' },
+  shelfSkillsEmpty: { en: 'Your saved skills will appear here.', uk: 'Тут з’являться ваші збережені скіли.' },
+
+  // Э95
+  settingsTitle: { en: 'Cabinet settings', uk: 'Налаштування кабінету' },
+  settingsHome: { en: 'Home screen', uk: 'Головний екран' },
+
+  // Э80
+  systemTitle: { en: 'System', uk: 'Система' },
+  systemGroupPeople: { en: 'People and rights', uk: 'Люди і права' },
+  systemGroupHow: { en: 'How the System works', uk: 'Як працює Система' },
+  systemGroupOrder: { en: 'Order and look', uk: 'Порядок і вигляд' },
+  room_people: { en: 'People', uk: 'Люди' },
+  room_roles: { en: 'Roles', uk: 'Ролі' },
+  room_baseAccess: { en: 'Base access', uk: 'Доступ до бази' },
+  room_security: { en: 'Security', uk: 'Безпека' },
+  room_services: { en: 'Third-party services', uk: 'Сторонні сервіси' },
+  room_serviceProcesses: { en: 'Service processes', uk: 'Службові процеси' },
+  room_systemAgents: { en: 'System agents', uk: 'Агенти Системи' },
+  room_data: { en: 'Data', uk: 'Дані' },
+  room_trash: { en: 'Trash', uk: 'Кошик' },
+  room_journal: { en: 'Journal', uk: 'Журнал' },
+  room_appearance: { en: 'Appearance', uk: 'Оформлення' },
+  systemVersion: { en: 'Installed version', uk: 'Встановлена версія' },
+
+  // Заглушка раздела
+  stubNotFound: { en: 'No such section.', uk: 'Такого розділу немає.' },
+
+  // Экраны входа (карточка 1.3: Э01, Э03, Э04); слов регистрации нет (Т03.07)
+  error: { en: 'Something went wrong. Try again.', uk: 'Щось пішло не так. Спробуйте ще раз.' },
+  tooMany: { en: 'Too many attempts. Wait a minute and try again.', uk: 'Забагато спроб. Зачекайте хвилину і спробуйте ще раз.' },
+  email: { en: 'Email', uk: 'Пошта' },
+  password: { en: 'Password', uk: 'Пароль' },
+  passwordHint: { en: 'At least 12 characters.', uk: 'Щонайменше 12 символів.' },
+  badEmail: { en: 'Enter a valid email.', uk: 'Введіть правильну пошту.' },
+  badPassword: { en: 'The password must be at least 12 characters.', uk: 'Пароль має бути не коротшим за 12 символів.' },
+  codeSaved: { en: 'I have saved the code', uk: 'Я зберіг код' },
+  codeShownOnce: {
+    en: 'Recovery code for the Master. It is shown only once: save it somewhere safe. It restores Master access if the password is lost.',
+    uk: 'Запасний код Майстра. Його показано лише один раз: збережіть його в надійному місці. Він повертає доступ Майстра, якщо пароль втрачено.',
+  },
+
+  // Э01 Вход
+  loginTitle: { en: 'Sign in', uk: 'Вхід' },
+  loginSubmit: { en: 'Sign in', uk: 'Увійти' },
+  loginError: { en: 'Wrong email or password.', uk: 'Неправильна пошта або пароль.' },
+  loginRecover: { en: 'Restore Master access', uk: 'Відновити доступ Майстра' },
+
+  // Э03 Восстановление доступа Мастера кодом
+  recoverTitle: { en: 'Restore Master access', uk: 'Відновлення доступу Майстра' },
+  recoverCode: { en: 'Recovery code', uk: 'Запасний код' },
+  recoverCheck: { en: 'Check', uk: 'Перевірити' },
+  recoverError: { en: 'The code is wrong.', uk: 'Код неправильний.' },
+  recoverRestored: { en: 'Access restored. Set a new password.', uk: 'Доступ повернуто. Задайте новий пароль.' },
+  recoverNewCode: {
+    en: 'Your new recovery code. The old one no longer works. It is shown only once: save it.',
+    uk: 'Ваш новий запасний код. Старий більше не діє. Його показано лише один раз: збережіть його.',
+  },
+  recoverNewPassword: { en: 'New password', uk: 'Новий пароль' },
+  recoverSetPassword: { en: 'Set new password', uk: 'Задати новий пароль' },
+  recoverExpired: { en: 'Time is up. Enter the new recovery code again.', uk: 'Час минув. Введіть новий запасний код ще раз.' },
+  backToLogin: { en: 'Back to sign in', uk: 'Назад до входу' },
+
+  // Э04 Установщик
+  installTitle: { en: 'Installation', uk: 'Встановлення' },
+  installStepMaster: { en: 'Step 1 of 3: Master', uk: 'Крок 1 з 3: Майстер' },
+  installStepCode: { en: 'Step 2 of 3: recovery code', uk: 'Крок 2 з 3: запасний код' },
+  installStepDone: { en: 'Step 3 of 3: done', uk: 'Крок 3 з 3: готово' },
+  installCreate: { en: 'Create Master', uk: 'Створити Майстра' },
+  installNext: { en: 'Next', uk: 'Далі' },
+  installDone: { en: 'The System is installed. The Master can sign in.', uk: 'Систему встановлено. Майстер може увійти.' },
+  installGoLogin: { en: 'Go to sign in', uk: 'Перейти до входу' },
+  installClosed: { en: 'The System is already installed.', uk: 'Систему вже встановлено.' },
+} as const satisfies Record<string, Record<Lang, string>>;
+
+export type Key = keyof typeof dict;
+
+export function t(lang: Lang, key: Key): string {
+  return dict[key][lang];
+}
+
+export function isKey(value: string): value is Key {
+  return Object.hasOwn(dict, value);
+}
+
+export function isLang(value: unknown): value is Lang {
+  return value === 'en' || value === 'uk';
+}
+
+/** Все ключи словаря — для проверки, что у каждого есть оба языка. */
+export const KEYS = Object.keys(dict) as Key[];
+export function entry(key: Key): Record<Lang, string> {
+  return dict[key];
+}

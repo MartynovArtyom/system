@@ -1,0 +1,222 @@
+// Обход всех видимых элементов управления на экранах карточки 1.5 (Э10, Э11, Э20, Э80, Э95 и то, куда они ведут):
+// каждый клик должен что-то сделать — сменить адрес или содержимое страницы. «Готово, когда» карточки 1.5.
+// Собирает интерфейс Vite во временную папку, поднимает настоящий сервер с заглушкой входа, ходит Chromium-ом.
+import { mkdtempSync, rmSync } from 'node:fs';
+import type { Server } from 'node:http';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium, type Browser, type Page } from '@playwright/test';
+import { build } from 'vite';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createHandler } from '../../server/src/app';
+import { stubWhoAmI } from '../../server/src/whoami-stub.test';
+
+const SHA = '0123456789abcdef0123456789abcdef01234567';
+const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/system'];
+const CLICKABLE = 'a[href], button, [role="menuitem"]';
+
+let outDir: string;
+let server: Server;
+let base: string;
+let browser: Browser;
+
+beforeAll(async () => {
+  outDir = mkdtempSync(join(tmpdir(), 'web-crawl-'));
+  await build({
+    root: fileURLToPath(new URL('..', import.meta.url)),
+    logLevel: 'error',
+    build: { outDir, emptyOutDir: true },
+  });
+  server = createServer(createHandler(SHA, async () => true, undefined, { webDir: outDir, whoAmI: stubWhoAmI }));
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  // В CI модульные тесты идут до установки браузера Playwright; тогда берётся Chrome, который уже стоит на машине.
+  browser = await chromium.launch().catch(() => chromium.launch({ channel: 'chrome' }));
+}, 60_000);
+
+afterAll(async () => {
+  await browser?.close();
+  await new Promise<void>((r) => server?.close(() => r()));
+  rmSync(outDir, { recursive: true, force: true });
+});
+
+interface Control {
+  key: string;
+  label: string;
+}
+
+async function controls(page: Page): Promise<Control[]> {
+  return page.$$eval(CLICKABLE, (els) =>
+    // Номер элемента — среди ВСЕХ совпадений CLICKABLE, как у page.locator(CLICKABLE).nth() в clickByKey:
+    // отфильтрованные отметки не должны сдвигать номера остальных.
+    els
+      .map((el, i) => ({ el, i }))
+      .filter(({ el }) => {
+        const r = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        // Уже выбранный вариант переключателя (aria-pressed=true) и ссылка «вы здесь» (aria-current=page) — отметки, а не действия.
+        return (
+          r.width > 0 &&
+          r.height > 0 &&
+          style.visibility !== 'hidden' &&
+          el.getAttribute('aria-pressed') !== 'true' &&
+          el.getAttribute('aria-current') !== 'page'
+        );
+      })
+      .map(({ el, i }) => ({
+        key: el.getAttribute('data-testid') ?? `#${i}:${(el.textContent ?? '').trim()}`,
+        label: (el.getAttribute('aria-label') ?? el.textContent ?? '').trim(),
+      })),
+  );
+}
+
+/** Вид элемента без конкретной плитки: «tile-menu-desk» и «tile-menu-comp» — один вид. Так обход не перебирает все сочетания плиток. */
+const kind = (key: string): string =>
+  key.startsWith('#')
+    ? key.slice(key.indexOf(':'))
+    : key.replace(/-(cabinet|knowledge|system|desk|comp|shelf|project|agent|process)$/, '-*');
+
+async function snapshot(page: Page): Promise<string> {
+  return `${page.url()}\n${await page.locator('#root').innerHTML()}`;
+}
+
+/** Два набора плиток: свежий (по умолчанию) и со всеми закреплёнными — чтобы были видны ✕, коридор, «Усе вже додано». */
+type Seed = 'fresh' | 'full';
+const ALL_PINNED = ['cabinet', 'knowledge', 'system', 'desk', 'comp', 'shelf', 'project', 'agent', 'process'];
+let userSeq = 0;
+
+/** Каждый проход начинается с нового человека: состояние сервера не тянется от прошлого клика. */
+async function open(page: Page, role: string, seed: Seed, url: string, path: string[]): Promise<void> {
+  const value = `${role}:u${++userSeq}`;
+  await page.context().addCookies([{ name: 'system-stub-user', value, url: base }]);
+  if (seed === 'full') {
+    const res = await page.request.put(`${base}/api/tiles`, {
+      headers: { 'Content-Type': 'application/json', cookie: `system-stub-user=${value}` },
+      data: { order: ALL_PINNED },
+    });
+    expect(res.ok()).toBe(true);
+  }
+  await page.goto(base + url);
+  await page.waitForSelector('main');
+  for (const key of path) await clickByKey(page, key);
+}
+
+async function clickByKey(page: Page, key: string): Promise<void> {
+  if (key.startsWith('#')) {
+    const idx = Number(key.slice(1, key.indexOf(':')));
+    await page.locator(CLICKABLE).nth(idx).click();
+  } else {
+    await page.getByTestId(key).first().click();
+  }
+  await page.waitForTimeout(20);
+}
+
+async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicked: number }> {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  page.setDefaultTimeout(5_000);
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  const dead: string[] = [];
+  let clicked = 0;
+  // Состояние = адрес + набор видимых элементов. Глубже идём, только если клик открыл новые элементы (меню, строка «Повернути»).
+  const seen = new Set<string>();
+  const queued = new Set<string>(START);
+  const queue: { url: string; path: string[] }[] = START.map((url) => ({ url, path: [] }));
+
+  for (let item = queue.shift(); item !== undefined; item = queue.shift()) {
+    await open(page, role, seed, item.url, item.path);
+    const list = await controls(page);
+    const keys = new Set(list.map((c) => kind(c.key)));
+    const stateKey = `${item.url}|${[...keys].sort().join(',')}`;
+    if (seen.has(stateKey)) continue;
+    seen.add(stateKey);
+    if (process.env['CRAWL_LOG']) console.error(`[crawl] ${role}/${seed} ${item.url} ${item.path.join('>')} · ${list.length} элементов · очередь ${queue.length}`);
+    for (const c of list) {
+      await open(page, role, seed, item.url, item.path);
+      const before = await snapshot(page);
+      clicked++;
+      try {
+        await clickByKey(page, c.key);
+      } catch (err) {
+        dead.push(`${role}/${seed} ${item.url} [${item.path.join(' > ')}]: «${c.label}» не нажимается: ${String(err).split('\n')[0]}`);
+        continue;
+      }
+      const after = await snapshot(page);
+      const newUrl = new URL(page.url()).pathname;
+      if (after === before) {
+        dead.push(`${role}/${seed} ${item.url} [${item.path.join(' > ')}]: «${c.label}» (${c.key})`);
+      } else if (newUrl !== item.url) {
+        if (!queued.has(newUrl)) {
+          queued.add(newUrl);
+          queue.push({ url: newUrl, path: [] });
+        }
+      } else if (item.path.length < 2) {
+        const revealed = (await controls(page)).some((x) => !keys.has(kind(x.key)));
+        const pathKey = `${item.url}|${[...item.path, c.key].join('>')}`;
+        if (revealed && !queued.has(pathKey)) {
+          queued.add(pathKey);
+          queue.push({ url: item.url, path: [...item.path, c.key] });
+        }
+      }
+    }
+  }
+  await context.close();
+  expect(errors, 'ошибки в консоли страницы').toEqual([]);
+  return { dead, clicked };
+}
+
+describe('обход элементов управления (карточка 1.5)', () => {
+  it.each([
+    ['master', 'fresh'],
+    ['master', 'full'],
+    ['employee', 'fresh'],
+  ] as const)('%s, плитки %s: мёртвых элементов нет', async (role, seed) => {
+    const { dead, clicked } = await crawl(role, seed);
+    expect(clicked).toBeGreaterThan(20);
+    expect(dead).toEqual([]);
+  }, 600_000);
+});
+
+describe('права и сбои в интерфейсе (карточка 1.5)', () => {
+  it('Т04.11: у сотрудника нет плитки «Система», а адрес /system уводит на главный экран', async () => {
+    const context = await browser.newContext();
+    try {
+      await context.addCookies([{ name: 'system-stub-user', value: 'employee:t0411', url: base }]);
+      const page = await context.newPage();
+      await page.goto(`${base}/home`);
+      await page.getByTestId('home').waitFor();
+      expect(await page.getByTestId('tile-system').count()).toBe(0);
+      await page.goto(`${base}/system`);
+      await page.getByTestId('home').waitFor();
+      expect(new URL(page.url()).pathname).toBe('/home');
+      expect(await page.getByTestId('system-section').count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  }, 60_000);
+
+  it('сервер не принял порядок плиток: видно сообщение, плитка на месте, строки «Вернуть» нет', async () => {
+    const context = await browser.newContext();
+    try {
+      await context.addCookies([{ name: 'system-stub-user', value: 'employee:savefail', url: base }]);
+      const page = await context.newPage();
+      await page.goto(`${base}/home/tiles`);
+      await page.getByTestId('tiles-add-desk').click();
+      await page.goto(`${base}/home`);
+      await page.getByTestId('tile-pinned-desk').waitFor();
+      await page.route('**/api/tiles', (route) =>
+        route.request().method() === 'PUT' ? route.fulfill({ status: 500, body: '{"error":"internal"}' }) : route.continue(),
+      );
+      await page.getByTestId('unpin-desk').click();
+      await page.getByTestId('save-error').waitFor();
+      expect(await page.getByTestId('tile-pinned-desk').count()).toBe(1);
+      expect(await page.getByTestId('unpinned-row').count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  }, 60_000);
+});

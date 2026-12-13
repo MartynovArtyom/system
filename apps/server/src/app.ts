@@ -1,9 +1,12 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { fileURLToPath } from 'node:url';
 // Только тип: клиент базы и SQL живут в @system/db (шов, карточка 1.1); здесь — функции, которые он отдаёт.
 import type { Database } from '@system/db';
+import { canOpenSystem, nobody, whoAmIFromSession, type WhoAmI } from './auth.js';
 import { createRoutes, type Routes } from './routes.js';
+import { isSpaPath, serveStatic, serveSpaIndex } from './static.js';
+import { dbTileStore, memoryTileStore, saveTiles, tilesFor, type TileStore } from './tiles.js';
 
 /** Полный хеш правки git: SHA-1 (40 знаков) или SHA-256 (64 знака), строчные hex. */
 export const FULL_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -54,14 +57,130 @@ export type Handler = (req: IncomingMessage, res: ServerResponse) => void;
 /** Готова ли Система принимать запросы: база отвечает и миграции применены. Не бросает. */
 export type Readiness = () => Promise<boolean>;
 
-export function createHandler(version: string, isReady: Readiness, routes?: Routes): Handler {
+export interface HandlerOptions {
+  /** Папка собранного интерфейса (apps/web/dist). Без неё интерфейс не отдаётся (404). */
+  webDir?: string | undefined;
+  /** «Кто вошёл и какая у него роль» (карточка 1.3). Без неё никто не вошёл. */
+  whoAmI?: WhoAmI;
+  /** Набор и порядок плиток: на сервере — в базе через шов; в модульных тестах — в памяти. */
+  tileStore?: TileStore;
+}
+
+const MAX_BODY = 16 * 1024;
+
+/** Адреса API каркаса (карточка 1.5). */
+const API_PATHS = new Set(['/api/me', '/api/tiles']);
+
+function sendJson(res: ServerResponse, status: number, body: unknown, head: boolean): void {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(head ? undefined : JSON.stringify(body));
+}
+
+class BodyTooLarge extends Error {}
+
+/** Тело JSON до MAX_BODY. Больше — BodyTooLarge: дальше не читаем, отвечает вызывающий (413). */
+function readJson(req: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    const onData = (chunk: Buffer): void => {
+      size += chunk.length;
+      if (size > MAX_BODY) {
+        req.off('data', onData);
+        req.off('end', onEnd);
+        reject(new BodyTooLarge());
+        return;
+      }
+      chunks.push(chunk);
+    };
+    const onEnd = (): void => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    };
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', reject);
+  });
+}
+
+async function handleApi(
+  req: IncomingMessage,
+  res: ServerResponse,
+  path: string,
+  method: string,
+  version: string,
+  whoAmI: WhoAmI,
+  store: TileStore,
+): Promise<void> {
+  const head = method === 'HEAD';
+  const user = await whoAmI(req);
+  if (!user) {
+    sendJson(res, 401, { error: 'not-signed-in' }, head);
+    return;
+  }
+  if (path === '/api/me' && (method === 'GET' || head)) {
+    sendJson(res, 200, { user: { id: user.id, role: user.role }, canOpenSystem: canOpenSystem(user), version }, head);
+    return;
+  }
+  if (path === '/api/tiles' && (method === 'GET' || head)) {
+    sendJson(res, 200, { tiles: await tilesFor(store, user) }, head);
+    return;
+  }
+  if (path === '/api/tiles' && method === 'PUT') {
+    // Только JSON: форма с чужого сайта не может прислать application/json без разрешения CORS.
+    if (!(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) {
+      sendJson(res, 415, { error: 'json-only' }, false);
+      return;
+    }
+    let body: unknown;
+    try {
+      body = await readJson(req);
+    } catch (err) {
+      if (err instanceof BodyTooLarge) {
+        // Ответ уходит до закрытия соединения; остаток тела не читаем.
+        res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' });
+        res.end(JSON.stringify({ error: 'too-large' }), () => req.destroy());
+        return;
+      }
+      sendJson(res, 400, { error: 'bad-json' }, false);
+      return;
+    }
+    const order = (body as { order?: unknown } | null)?.order;
+    if (!Array.isArray(order)) {
+      sendJson(res, 400, { error: 'order-required' }, false);
+      return;
+    }
+    sendJson(res, 200, { tiles: await saveTiles(store, user, order) }, false);
+    return;
+  }
+  res.writeHead(405, { Allow: path === '/api/tiles' ? 'GET, HEAD, PUT' : 'GET, HEAD', 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('Method Not Allowed');
+}
+
+export function createHandler(version: string, isReady: Readiness, routes?: Routes, options: HandlerOptions = {}): Handler {
   const page = renderVersionPage(version);
+  const whoAmI = options.whoAmI ?? nobody;
+  const store = options.tileStore ?? memoryTileStore();
+  const webDir = options.webDir;
   return (req, res) => {
     const path = new URL(req.url ?? '/', 'http://localhost').pathname;
     const method = req.method ?? 'GET';
 
     // Вход, установщик, восстановление и статика интерфейса (карточка 1.3).
     if (routes?.(req, res, path, method)) return;
+
+    // Только свои адреса API; прочих адресов нет вовсе (POST — 405, GET — 404 ниже), вход для этого не нужен.
+    if (API_PATHS.has(path)) {
+      handleApi(req, res, path, method, version, whoAmI, store).catch((err: unknown) => {
+        console.error(err);
+        if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+        else res.end();
+      });
+      return;
+    }
 
     if (method !== 'GET' && method !== 'HEAD') {
       res.writeHead(405, { Allow: 'GET, HEAD', 'Content-Type': 'text/plain; charset=utf-8' });
@@ -83,6 +202,29 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     if (path === '/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(method === 'HEAD' ? undefined : page);
+      return;
+    }
+
+    if (webDir !== undefined && isSpaPath(path)) {
+      // Разделы — только после входа: без сессии сразу на экран входа (Э01), адрес ровно /login.
+      whoAmI(req)
+        .then((user) => {
+          if (user) {
+            serveSpaIndex(webDir, res, method === 'HEAD');
+            return;
+          }
+          res.writeHead(302, { Location: '/login', 'Cache-Control': 'no-store' });
+          res.end();
+        })
+        .catch((err: unknown) => {
+          console.error(err);
+          if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+          else res.end();
+        });
+      return;
+    }
+
+    if (webDir !== undefined && path.startsWith('/assets/') && serveStatic(webDir, path, res, method === 'HEAD')) {
       return;
     }
 
@@ -143,9 +285,16 @@ export async function startServer(
   const version = resolveVersion(env);
   await migrateWithRetry(db, options);
   const auth = await db.openAuth();
-  const routes = createRoutes({ auth, webRoot: options.webRoot ?? resolveWebRoot(env) });
+  const webRoot = options.webRoot ?? resolveWebRoot(env);
+  const routes = createRoutes({ auth, webRoot });
   const port = Number(env['PORT'] ?? 3000);
-  const server = createServer(createHandler(version, () => db.isReady(), routes));
+  const server = createServer(
+    createHandler(version, () => db.isReady(), routes, {
+      webDir: webRoot,
+      whoAmI: whoAmIFromSession(auth),
+      tileStore: dbTileStore(db),
+    }),
+  );
   server.listen(port, env['HOST']);
   await once(server, 'listening');
   return { server, version };

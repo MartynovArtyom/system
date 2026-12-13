@@ -58,7 +58,17 @@ export interface DatabaseOptions {
   readonly log?: (message: string) => void;
 }
 
+/** Плитки главного экрана человека: порядок идентификаторов плиток (карточка 1.5). */
+export interface TileRepository {
+  /** Сохранённый порядок или undefined, если человек плитки ещё не менял. */
+  get(userId: string): Promise<string[] | undefined>;
+  /** Записать порядок целиком. */
+  set(userId: string, order: readonly string[]): Promise<void>;
+}
+
 export interface Database {
+  /** Плитки главного экрана (карточка 1.5). */
+  readonly tiles: TileRepository;
   /**
    * Применить новые миграции. Повторный запуск ничего не меняет. Возвращает имена применённых сейчас.
    * Нет соединения с базой — ошибка с code = DB_UNAVAILABLE; ошибка миграции — как есть.
@@ -89,6 +99,19 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
   pool.on('error', (err) => log(`база: соединение оборвалось: ${err.message}`));
 
   return {
+    tiles: {
+      async get(userId) {
+        const r = await pool.query<{ tile_order: string[] }>('SELECT tile_order FROM user_tiles WHERE user_id = $1', [userId]);
+        return r.rows[0]?.tile_order;
+      },
+      async set(userId, order) {
+        await pool.query(
+          'INSERT INTO user_tiles (user_id, tile_order) VALUES ($1, $2) ON CONFLICT (user_id) DO UPDATE SET tile_order = EXCLUDED.tile_order, updated_at = now()',
+          [userId, [...order]],
+        );
+      },
+    },
+
     async migrate() {
       let client: pg.PoolClient;
       try {

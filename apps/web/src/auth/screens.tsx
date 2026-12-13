@@ -5,10 +5,10 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { navigate } from '../router';
 import { checkRecoveryCode, createMaster, installStatus, setNewPassword, signIn, type ApiResult } from './api';
-import { LANGS, t, type Lang } from './i18n';
+import { LANGS, t, type Lang } from '../i18n';
 
-/** Куда человек попадает после входа. Главный экран (Э10) делает карточка 1.5 и меняет этот адрес на свой. */
-export const AFTER_SIGN_IN = '/';
+/** Куда человек попадает после входа: главный экран Э10 (карточка 1.5). */
+export const AFTER_SIGN_IN = '/home';
 
 export const LOGIN_PATH = '/login';
 export const RECOVER_PATH = '/recover';
