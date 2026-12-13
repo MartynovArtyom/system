@@ -1,29 +1,9 @@
 import { useState, type ReactNode } from 'react';
 import { useApp } from './app-context';
-import { LANGS, type Key } from './i18n';
+import type { Key } from './i18n';
 import { Link, Page } from './layout';
 import { navigate } from './router';
 import { add, addable, move, remove, restoreAt, TILE_TARGET, type Tile, type TileId } from './tiles';
-
-/** Переключатель EN / UK (Э10 в углу; Э95 «язык»). */
-function LangSwitch(): ReactNode {
-  const { lang, setLang, tr } = useApp();
-  return (
-    <div className="lang" role="group" aria-label={tr('language')} data-testid="lang-switch">
-      {LANGS.map((l) => (
-        <button
-          key={l}
-          type="button"
-          aria-pressed={lang === l}
-          data-testid={`lang-${l}`}
-          onClick={() => setLang(l)}
-        >
-          {l.toUpperCase()}
-        </button>
-      ))}
-    </div>
-  );
-}
 
 const CABINET: Key = 'cabinetTitle';
 
@@ -37,7 +17,6 @@ export function HomeScreen(): ReactNode {
   ];
   return (
     <Page testId="home" title={tr('homeTitle')}>
-      <LangSwitch />
       {groups.map(({ key, group }) => {
         const list = tiles.filter((x) => x.group === group);
         if (list.length === 0) return null;
@@ -280,10 +259,6 @@ export function SettingsScreen(): ReactNode {
       title={tr('settingsTitle')}
       back={{ fallback: '/cabinet', crumbs: [{ label: CABINET, to: '/cabinet' }, { label: 'settingsTitle' }] }}
     >
-      <section className="block">
-        <h2>{tr('language')}</h2>
-        <LangSwitch />
-      </section>
       <section className="block">
         <Link to="/home/tiles" testId="settings-home-screen">
           {tr('settingsHome')}

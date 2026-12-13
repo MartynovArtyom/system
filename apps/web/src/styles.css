@@ -42,8 +42,6 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .backbar { display: flex; align-items: center; gap: 12px; }
 .crumbs { color: var(--text-muted); font-size: var(--fs-s); }
 
-.lang { display: inline-flex; gap: 4px; }
-.lang button[aria-pressed='true'] { background: var(--accent); color: var(--surface); border-color: var(--accent); }
 
 .tiles { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 16px; }
 .tile { position: relative; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-l); min-height: 112px; }
