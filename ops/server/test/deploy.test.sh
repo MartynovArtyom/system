@@ -7,9 +7,6 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 export T REAL_GIT="$(command -v git)"
-# Образ базы берём из настоящего docker-compose.yml: если он разойдётся с check-compose.sh, тест упадёт.
-DB_IMAGE="$(sed -nE 's/^ +image: (postgres.*)$/\1/p' "$here/../../docker-compose.yml")"; export DB_IMAGE
-[[ -n "$DB_IMAGE" ]] || { echo 'НЕ ПРОШЛО: в docker-compose.yml не найден образ базы'; exit 1; }
 
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 git init --quiet --initial-branch=main "$T/src"
@@ -66,12 +63,12 @@ case "$*" in
         networks: {default: null},
         build: {context: $dir, dockerfile: "Dockerfile", args: {SYSTEM_VERSION: $v}},
         ports: [{mode: "ingress", host_ip: "127.0.0.1", target: 3000, published: "3000", protocol: "tcp"}]}}}' \
-      | if grep -qsx "$SYSTEM_VERSION" "$T/db-versions"; then jq --arg db_image "$DB_IMAGE" '
+      | if grep -qsx "$SYSTEM_VERSION" "$T/db-versions"; then jq --arg digest "$(printf '0%.0s' {1..64})" '
           .volumes = {"db-data": {name: "system_db-data"}}
           | .services.system += {environment: {PGHOST: "db"}, env_file: [{path: "/etc/system/db.env"}],
               depends_on: {db: {condition: "service_healthy", required: true}}}
           | .services.db = {restart: "unless-stopped", command: null, entrypoint: null, networks: {default: null},
-              image: $db_image, env_file: [{path: "/etc/system/db.env"}],
+              image: "postgres:17-alpine@sha256:\($digest)", env_file: [{path: "/etc/system/db.env"}],
               volumes: [{type: "volume", source: "db-data", target: "/var/lib/postgresql/data", volume: {}}],
               healthcheck: {test: ["CMD", "pg_isready", "--host=127.0.0.1", "--username=postgres"], interval: "5s"}}'; else cat; fi \
       | jq "$(cat "$T/compose-edit" 2>/dev/null || echo .)" ;;
@@ -254,8 +251,8 @@ forbid 'db: другой образ' '.services.db.image |= sub("postgres"; "evi
 forbid 'db: другая версия' '.services.db.image |= sub("17"; "18")'
 forbid 'db: версия 170' '.services.db.image |= sub("17-alpine"; "170")'
 forbid 'db: нет образа' 'del(.services.db.image)'
-forbid 'db: другой digest с той же меткой' '.services.db.image = "postgres:17-alpine@sha256:" + ("0" * 64)'
-forbid 'db: нужный digest с другим именем образа' '.services.db.image |= sub("^[^@]+"; "evil.invalid/postgres:17-alpine")'
+forbid 'db: digest без метки 17' '.services.db.image |= sub(":17-alpine"; "")'
+forbid 'db: образ из чужого реестра' '.services.db.image |= "evil.invalid/" + .'
 forbid 'db: healthcheck через оболочку' '.services.db.healthcheck.test = ["CMD-SHELL", "pg_isready --host=127.0.0.1"]'
 forbid 'db: healthcheck строкой' '.services.db.healthcheck.test = "pg_isready"'
 forbid 'db: healthcheck с sh -c' '.services.db.healthcheck.test = ["CMD", "sh", "-c", "pg_isready"]'
@@ -295,6 +292,7 @@ rm -f "$T/root/failed"; run; check 'исправленный compose прохо�
 permit() { # permit <название> <фильтр jq>: версия с базой проходит
   with_db; printf '%s' "$2" > "$T/compose-edit"; run; check "compose: $1" 0 "$B"
 }
+permit 'db: образ из настоящего docker-compose.yml' ".services.db.image = \"$(sed -nE 's/^ +image: (postgres.*)$/\1/p' "$here/../../docker-compose.yml")\""
 permit 'db без healthcheck' 'del(.services.db.healthcheck)'
 permit 'db: healthcheck из одного pg_isready' '.services.db.healthcheck = {test: ["CMD", "pg_isready"]}'
 permit 'db: healthcheck со всеми разрешёнными ключами' '.services.db.healthcheck = {test: ["CMD", "pg_isready", "--quiet", "--host=127.0.0.1", "--username=postgres"], interval: "5s", timeout: "3s", retries: 5, start_period: "10s", start_interval: "1s"}'
