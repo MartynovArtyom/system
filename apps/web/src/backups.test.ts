@@ -208,6 +208,30 @@ describe('Э90 «Данные»: блок «Копии»', () => {
     }
   });
 
+  it('копия удачна, но старые не удалены: строка с причиной, data-ok остаётся true (#131, комментарий 7707133629)', async () => {
+    const fake = new FakeBackups();
+    fake.state = {
+      ...fake.state,
+      last: { at: '2026-12-14T03:00:00.000Z', name: '20261214T030000Z-0123456.dump', sizeBytes: 2048, ok: true, cleanupError: 'AccessDenied: delete not allowed' },
+    };
+    const { context, page } = await masterPage(fake);
+    try {
+      await page.goto(`${base}/system/data`);
+      const last = page.getByTestId('backup-last');
+      await last.waitFor();
+      expect(await last.getAttribute('data-ok')).toBe('true');
+      expect(await last.textContent()).toContain('succeeded');
+      expect(await page.getByTestId('backup-cleanup-error').textContent()).toBe('old backups were not removed: AccessDenied: delete not allowed');
+      // Без cleanupError строки нет.
+      fake.state = { ...fake.state, last: { at: '2026-12-14T03:00:00.000Z', name: 'x.dump', sizeBytes: 1, ok: true } };
+      await page.reload();
+      await page.getByTestId('backup-last').waitFor();
+      expect(await page.getByTestId('backup-cleanup-error').count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+
   it('человек без права не видит пункта «Данные» и по прямому адресу экран не открывает', async () => {
     const context = await browser.newContext();
     try {

@@ -117,6 +117,11 @@ function LastBackup(props: { last: BackupInfo | null }): ReactNode {
         <strong className={last.ok ? 'ok' : 'bad'}>{tr(last.ok ? 'backupOk' : 'backupFailed')}</strong>
         {!last.ok && last.error ? `: ${last.error}` : null}
       </dd>
+      {last.cleanupError !== undefined && (
+        <dd className="bad" data-testid="backup-cleanup-error">
+          {tr('backupCleanupFailed')}: {last.cleanupError}
+        </dd>
+      )}
     </dl>
   );
 }
