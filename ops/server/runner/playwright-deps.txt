@@ -1,0 +1,8 @@
+# Системные пакеты браузера Chromium для приёмочных тестов (карточка 0.9): ставит root через apt-get, без npx.
+# Список — из playwright-core 1.63.0 (версия из package.json), lib/coreBundle.js, "ubuntu26.04-x64": tools + chromium.
+# Меняется вместе с версией @playwright/test: сверить заново тот же список.
+xvfb fonts-noto-color-emoji fonts-unifont libfontconfig1 libfreetype6 xfonts-cyrillic xfonts-scalable
+fonts-liberation fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf fonts-freefont-ttf
+libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2
+libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6
+libxfixes3 libxkbcommon0 libxrandr2

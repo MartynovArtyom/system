@@ -1,0 +1,14 @@
+# Правила nftables для gha-ci (карточка 0.9): без них исполнитель ci не запускается (Requires= в его службе).
+[Unit]
+Description=nftables rules for the ci runner user (card 0.9)
+Before=system-runner-ci.service
+After=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /usr/local/lib/system-runner/ci-net.nft
+ExecStop=/usr/sbin/nft delete table inet system_runner
+
+[Install]
+WantedBy=multi-user.target

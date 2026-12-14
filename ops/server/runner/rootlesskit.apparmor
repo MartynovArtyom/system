@@ -1,0 +1,10 @@
+# Ubuntu (с 23.10) запрещает непривилегированные пространства имён пользователей без профиля AppArmor.
+# Профиль из документации Docker для rootless (docs.docker.com/engine/security/rootless/): разрешает userns только rootlesskit.
+abi <abi/4.0>,
+include <tunables/global>
+
+"/usr/bin/rootlesskit" flags=(unconfined) {
+  userns,
+
+  include if exists <local/usr.bin.rootlesskit>
+}
