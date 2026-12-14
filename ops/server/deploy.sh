@@ -29,6 +29,7 @@ PROJECT=system
 MAX_ATTEMPTS=3
 KEEP_BACKUPS=10
 DB_ENV=/etc/system/db.env
+JOURNAL_DB=system_journal # журнал живёт только в рабочей базе, в копию не входит (Т13.19)
 
 REPO="$ROOT/repo"
 RELEASES="$ROOT/releases"
@@ -101,13 +102,15 @@ backup_data() {
   local file old
   file="$BACKUPS/$(date -u +%Y%m%dT%H%M%SZ)-$1.sql"
   mkdir -p "$BACKUPS" && chmod 700 "$BACKUPS" || return 1
-  if ! (umask 077; compose "$1" exec -T db pg_dumpall --username=postgres </dev/null >"$file.new") || [[ ! -s "$file.new" ]]; then
+  # Без --clean: подъём из копии ничего не удаляет. Если базы журнала ещё нет, исключение ничего не меняет.
+  if ! (umask 077; compose "$1" exec -T db pg_dumpall --username=postgres --exclude-database="$JOURNAL_DB" </dev/null >"$file.new") \
+    || [[ ! -s "$file.new" ]]; then
     rm -f "$file.new"; return 1
   fi
   mv -f "$file.new" "$file" || return 1
   old=("$BACKUPS"/*.sql)
   if (( ${#old[@]} > KEEP_BACKUPS )); then rm -f "${old[@]:0:${#old[@]}-KEEP_BACKUPS}"; fi
-  log "копия данных: $(basename "$file")"
+  log "копия данных: $(basename "$file"), без базы журнала $JOURNAL_DB"
 }
 
 # run_candidate <хеш> <описание compose>: те же переменные и та же база, что у сервиса system, но без томов.
