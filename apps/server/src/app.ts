@@ -22,6 +22,8 @@ import { isSpaPath, serveStatic, serveSpaIndex } from './static.js';
 import { dbTileStore, memoryTileStore, saveTiles, tilesFor, type TileStore } from './tiles.js';
 import { handleJournal, isJournalPath, type JournalReader } from './journal.js';
 import { defineSelftest, handleJobs, isJobsPath } from './jobs.js';
+import { DEFAULT_BACKUP_DIR } from './backup-store.js';
+import { defineBackupJob, handleBackups, isBackupsPath, scheduleBackups, type BackupDeps } from './backups.js';
 
 /** Полный хеш правки git: SHA-1 (40 знаков) или SHA-256 (64 знака), строчные hex. */
 export const FULL_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -60,6 +62,8 @@ export interface HandlerOptions {
   journal?: JournalReader;
   /** Очередь заданий (карточка 2.3); без неё /api/system/jobs отвечает 503. */
   jobs?: JobQueue;
+  /** Резервные копии (карточка 2.5); без них /api/system/backups отвечает 503. */
+  backups?: BackupDeps;
   /** Прошла ли установка (есть Мастер). Без неё установка считается прошедшей. */
   installed?: () => Promise<boolean>;
 }
@@ -279,6 +283,16 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
       return;
     }
 
+    // Резервные копии: место, итог, «сделать сейчас», только Мастер (карточка 2.5).
+    if (isBackupsPath(path)) {
+      handleBackups(req, res, path, method, ctx.whoAmI, options.backups, options.jobs).catch((err: unknown) => {
+        console.error(err);
+        if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+        else res.end();
+      });
+      return;
+    }
+
     // Только свои адреса API; прочих адресов нет вовсе (POST — 405, GET — 404 ниже), вход для этого не нужен.
     if (API_PATHS.has(path)) {
       handleApi(req, res, path, method, ctx).catch((err: unknown) => {
@@ -455,7 +469,11 @@ export async function startServer(
   // Очередь заданий (карточка 2.3): схема уже стоит (migrate), задания берутся с момента старта.
   const jobs = db.openJobs(journal);
   defineSelftest(jobs);
+  // Резервные копии (карточка 2.5): задание очереди и расписание раз в сутки; папка места server — том backups.
+  const backups: BackupDeps = { backups: db.openBackups(journal), version, dir: env['SYSTEM_BACKUP_DIR']?.trim() || DEFAULT_BACKUP_DIR };
+  defineBackupJob(jobs, backups);
   await jobs.start();
+  await scheduleBackups(jobs);
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
     createHandler(version, async () => (await db.isReady()) && (await journal.isReady()), routes, {
@@ -466,6 +484,7 @@ export async function startServer(
       userLanguageStore: dbUserLanguageStore(db),
       journal,
       jobs,
+      backups,
       installed: () => auth.hasMaster(),
     }),
   );

@@ -30,6 +30,11 @@ COPY --from=build /out/dist ./dist
 COPY --from=build /out/node_modules ./node_modules
 # Собранный интерфейс (экраны входа): только статика, без исходников и зависимостей сборки.
 COPY --from=build /app/apps/web/dist ./web
+# Резервные копии (карточка 2.5): pg_dump и pg_restore той же основной версии, что база (postgres:17 в compose);
+# папка копий места server — том backups; команда подъёма из копии: restore --from <имя | путь> [--force].
+RUN apk add --no-cache postgresql17-client \
+ && mkdir -p /var/lib/system/backups && chown node:node /var/lib/system/backups \
+ && printf '#!/bin/sh\nexec node /app/dist/restore.js "$@"\n' > /usr/local/bin/restore && chmod 755 /usr/local/bin/restore
 USER node
 EXPOSE 3000
 # Готов — когда база доступна и миграции применены (/health отвечает 200 только тогда); миграции идут до приёма запросов.

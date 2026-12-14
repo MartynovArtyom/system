@@ -1,0 +1,211 @@
+// Интеграционные тесты резервных копий на настоящем PostgreSQL (карточка 2.5, #130 «Готово, когда»):
+// копия и подъём на пустой базе дают те же данные; отказ restore на непустой базе без --force и при работающем
+// сервере; копия прежней версии поднимается на новой и догоняется миграциями; место копий — только Мастер,
+// секрет наружу не отдаётся, смена места и итог копии — в журнале. Нужны pg_dump и pg_restore в PATH.
+import { copyFile, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import pg from 'pg';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { BACKUP_SECRET, RestoreRefusedError, restoreDatabase } from './backups.js';
+import { DEFAULT_MIGRATIONS_DIR, openDatabase, type Database } from './index.js';
+import { memoryJournal } from './memory-journal.test.js';
+
+const url = process.env['TEST_DATABASE_URL'] ?? '';
+if (url === '' && process.env['CI']) {
+  throw new Error('TEST_DATABASE_URL не задан: в CI интеграционные тесты базы обязаны идти на настоящем PostgreSQL');
+}
+
+const quiet = () => undefined;
+const PASSWORD = 'p'.repeat(16);
+const SOURCE = 'system_backup_src_test';
+const TARGET = 'system_backup_dst_test';
+const urlOf = (db: string): string => {
+  const u = new URL(url);
+  u.pathname = `/${db}`;
+  return u.toString();
+};
+
+describe.skipIf(url === '')('резервные копии на настоящем PostgreSQL', () => {
+  const server = new pg.Client({ connectionString: url });
+  let work: string;
+
+  async function fresh(name: string): Promise<void> {
+    await server.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+    await server.query(`CREATE DATABASE ${name}`);
+  }
+
+  async function withDb<T>(name: string, fn: (db: Database) => Promise<T>, options: Parameters<typeof openDatabase>[1] = {}): Promise<T> {
+    const db = openDatabase({ connectionString: urlOf(name) }, { log: quiet, ...options });
+    try {
+      return await fn(db);
+    } finally {
+      await db.close();
+    }
+  }
+
+  async function count(name: string, sql: string): Promise<number> {
+    const c = new pg.Client({ connectionString: urlOf(name) });
+    await c.connect();
+    try {
+      const r = await c.query<{ n: string }>(sql);
+      return Number(r.rows[0]?.n ?? 0);
+    } finally {
+      await c.end();
+    }
+  }
+
+  /** Источник: установка с Мастером и вторым человеком, снятая копия в файл. */
+  async function sourceWithDump(file: string, migrationsDir?: string): Promise<{ masterId: string }> {
+    await fresh(SOURCE);
+    return withDb(
+      SOURCE,
+      async (db) => {
+        await db.migrate();
+        const auth = await db.openAuth(memoryJournal());
+        const m = await auth.createMaster('master@example.com', PASSWORD);
+        if (!m.ok) throw new Error('установщик не прошёл');
+        await db.openBackups(memoryJournal()).dump(file);
+        return { masterId: m.userId };
+      },
+      migrationsDir ? { migrationsDir } : {},
+    );
+  }
+
+  beforeAll(async () => {
+    await server.connect();
+    work = await mkdtemp(join(tmpdir(), 'system-backup-test-'));
+  });
+  afterAll(async () => {
+    await server.query(`DROP DATABASE IF EXISTS ${SOURCE} WITH (FORCE)`);
+    await server.query(`DROP DATABASE IF EXISTS ${TARGET} WITH (FORCE)`);
+    await server.end();
+    await rm(work, { recursive: true, force: true });
+  });
+
+  it('копия поднимается на пустой базе без миграций: те же люди и установка, миграции догонять нечего', async () => {
+    const file = join(work, 'a.dump');
+    const { masterId } = await sourceWithDump(file);
+    await fresh(TARGET);
+    await restoreDatabase({ connectionString: urlOf(TARGET) }, file);
+    expect(await withDb(TARGET, (db) => db.migrate())).toEqual([]);
+    expect(await count(TARGET, `SELECT count(*) AS n FROM "installation" WHERE "masterUserId" = '${masterId}'`)).toBe(1);
+    expect(await count(TARGET, 'SELECT count(*) AS n FROM "user"')).toBe(await count(SOURCE, 'SELECT count(*) AS n FROM "user"'));
+    // Вход прежним Мастером работает: пароль и ключи — из копии.
+    const signedIn = await withDb(TARGET, async (db) => (await db.openAuth(memoryJournal())).signIn('master@example.com', PASSWORD, new Headers()));
+    expect(signedIn.status).toBe(200);
+    // Очередь поднята вместе с данными (схема pgboss и отметка её миграции).
+    expect(await count(TARGET, 'SELECT count(*) AS n FROM queue_migration')).toBe(1);
+  });
+
+  it('пустая база после миграций (установка не завершена) тоже годится', async () => {
+    const file = join(work, 'b.dump');
+    await sourceWithDump(file);
+    await fresh(TARGET);
+    await withDb(TARGET, (db) => db.migrate());
+    await restoreDatabase({ connectionString: urlOf(TARGET) }, file);
+    expect(await count(TARGET, 'SELECT count(*) AS n FROM "installation"')).toBe(1);
+  });
+
+  it('на непустой базе без --force отказ, с --force — подъём', async () => {
+    const file = join(work, 'c.dump');
+    await sourceWithDump(file);
+    await fresh(TARGET);
+    await withDb(TARGET, async (db) => {
+      await db.migrate();
+      const auth = await db.openAuth(memoryJournal());
+      await auth.createMaster('other@example.com', PASSWORD);
+    });
+    const refused = await restoreDatabase({ connectionString: urlOf(TARGET) }, file).catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(RestoreRefusedError);
+    expect((refused as RestoreRefusedError).reason).toBe('not-empty');
+    // Данные не тронуты.
+    expect(await count(TARGET, `SELECT count(*) AS n FROM "user" WHERE "email" = 'other@example.com'`)).toBe(1);
+    await restoreDatabase({ connectionString: urlOf(TARGET) }, file, { force: true });
+    expect(await count(TARGET, `SELECT count(*) AS n FROM "user" WHERE "email" = 'other@example.com'`)).toBe(0);
+    expect(await count(TARGET, `SELECT count(*) AS n FROM "user" WHERE "email" = 'master@example.com'`)).toBe(1);
+  });
+
+  it('пока к базе подключён работающий сервер — отказ даже с --force', async () => {
+    const file = join(work, 'd.dump');
+    await sourceWithDump(file);
+    await fresh(TARGET);
+    await withDb(TARGET, async (db) => {
+      await db.migrate();
+      // Пул Системы держит соединение (application_name system), как живой сервер.
+      expect(await db.isReady()).toBe(true);
+      const refused = await restoreDatabase({ connectionString: urlOf(TARGET) }, file, { force: true }).catch((e: unknown) => e);
+      expect(refused).toBeInstanceOf(RestoreRefusedError);
+      expect((refused as RestoreRefusedError).reason).toBe('server-running');
+    });
+  });
+
+  it('копия прежней версии поднимается на новой: миграции догоняют без ручных правок (Н.11)', async () => {
+    // Прежняя версия — без миграций очереди и копий (до карточек 2.3 и 2.5).
+    const old = join(work, 'old-migrations');
+    await rm(old, { recursive: true, force: true });
+    await import('node:fs/promises').then((fs) => fs.mkdir(old));
+    for (const f of await readdir(DEFAULT_MIGRATIONS_DIR)) {
+      if (f < '1797160000000') await copyFile(join(DEFAULT_MIGRATIONS_DIR, f), join(old, f));
+    }
+    const file = join(work, 'old.dump');
+    await sourceWithDump(file, old);
+    expect(await count(SOURCE, `SELECT count(*) AS n FROM pg_tables WHERE tablename = 'backup_target'`)).toBe(0);
+    await fresh(TARGET);
+    await restoreDatabase({ connectionString: urlOf(TARGET) }, file);
+    const applied = await withDb(TARGET, (db) => db.migrate());
+    expect(applied).toEqual(['1797160000000_job_checkpoint', '1797170000000_backups', '1797160000000_pgboss_v49']);
+    expect(await withDb(TARGET, (db) => db.isReady())).toBe(true);
+    const signedIn = await withDb(TARGET, async (db) => (await db.openAuth(memoryJournal())).signIn('master@example.com', PASSWORD, new Headers()));
+    expect(signedIn.status).toBe(200);
+  });
+
+  it('место копий: только Мастер, секрет наружу не отдаётся, смена и итог — в журнале', async () => {
+    await fresh(TARGET);
+    await withDb(TARGET, async (db) => {
+      await db.migrate();
+      const auth = await db.openAuth(memoryJournal());
+      const m = await auth.createMaster('master@example.com', PASSWORD);
+      if (!m.ok) throw new Error('установщик не прошёл');
+      const journal = memoryJournal();
+      const backups = db.openBackups(journal);
+      const master = { id: m.userId, email: 'master@example.com' };
+      expect(await backups.viewTarget(master)).toEqual({ kind: 'server', hasSecret: false });
+      expect(await backups.last(master)).toBeNull();
+      await expect(backups.viewTarget({ id: crypto.randomUUID() })).rejects.toMatchObject({ code: 'BACKUPS_FORBIDDEN' });
+      await expect(
+        backups.saveTarget({ kind: 's3', endpoint: 'https://s3.example.com', bucket: 'b1', prefix: 'p', accessKeyId: 'AK' }, master),
+      ).rejects.toThrow(/секрет/);
+      const saved = await backups.saveTarget(
+        { kind: 's3', endpoint: 'https://s3.example.com', bucket: 'b1', prefix: 'p', accessKeyId: 'AK', secretAccessKey: 'SECRET-1' },
+        master,
+      );
+      expect(saved).toEqual({ kind: 's3', endpoint: 'https://s3.example.com', bucket: 'b1', prefix: 'p', accessKeyId: 'AK', hasSecret: true });
+      expect(JSON.stringify(saved)).not.toContain('SECRET-1');
+      expect(await backups.loadTarget()).toMatchObject({ kind: 's3', secretAccessKey: 'SECRET-1' });
+      // Без секрета остаётся прежний.
+      await backups.saveTarget({ kind: 's3', endpoint: 'https://s3.example.com', bucket: 'b2', prefix: 'p', accessKeyId: 'AK' }, master);
+      expect(await backups.loadTarget()).toMatchObject({ bucket: 'b2', secretAccessKey: 'SECRET-1' });
+      const changes = journal.records.filter((r) => r.action === 'settings.changed');
+      expect(changes).toHaveLength(2);
+      expect(changes[0]?.object).toEqual({ type: 'setting', id: 'backup-target' });
+      expect(changes[0]?.change?.['backup-kind']).toEqual({ before: 'server', after: 's3' });
+      expect(changes[0]?.change?.['backup-secret']).toEqual({ before: 'none', after: 'replaced' });
+      expect(changes[1]?.change).toEqual({ 'backup-bucket': { before: 'b1', after: 'b2' } });
+      expect(JSON.stringify(journal.records)).not.toContain('SECRET-1');
+      // Обратно на сервер: секрет удаляется.
+      expect(await backups.saveTarget({ kind: 'server' }, master)).toEqual({ kind: 'server', hasSecret: false });
+      expect(await count(TARGET, `SELECT count(*) AS n FROM system_secret WHERE name = '${BACKUP_SECRET}'`)).toBe(0);
+      // Итог копии: удача и неудача — в журнал и в «последнюю».
+      await backups.recordResult({ name: 'x.dump', sizeBytes: 10, ok: true }, { kind: 'system' });
+      await backups.recordResult({ name: 'y.dump', sizeBytes: null, ok: false, error: 'нет места' }, { kind: 'person', ...master });
+      expect(await backups.last(master)).toMatchObject({ name: 'y.dump', ok: false, error: 'нет места', sizeBytes: null });
+      const done = journal.records.filter((r) => r.action.startsWith('backup.'));
+      expect(done.map((r) => [r.action, r.person.label])).toEqual([
+        ['backup.completed', 'system'],
+        ['backup.failed', 'master@example.com'],
+      ]);
+      expect(done[1]?.change?.['reason']).toEqual({ after: 'нет места' });
+    });
+  });
+});
