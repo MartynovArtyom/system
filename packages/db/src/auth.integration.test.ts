@@ -119,6 +119,12 @@ describe.skipIf(url === '')('вход на настоящем PostgreSQL', () =>
     expect(next).not.toBeNull();
     if (next === null) return;
     expect(next).not.toBe(r.recoveryCode);
+    // Журнал (карточка 2.2): перевыпуск записан ровно раз, без самого кода; поддельный токен записи не даёт.
+    const reissued = journal.records.filter((e) => e.action === 'install.recovery-code-reissued');
+    expect(reissued).toHaveLength(1);
+    expect(reissued[0]?.person.label).toBe('master@example.com');
+    expect(reissued[0]?.change).toEqual({ backup: { before: 'valid', after: 'replaced' } });
+    expect(JSON.stringify(journal.records)).not.toContain(next);
     // В базе ни токена, ни кода открытым текстом.
     const dump = JSON.stringify([
       ...(await admin.query('SELECT * FROM "verification"')).rows,
@@ -132,6 +138,16 @@ describe.skipIf(url === '')('вход на настоящем PostgreSQL', () =>
     expect(await auth.installPending(r.installToken)).toBe(false);
     expect(await auth.reissueInstallCode(r.installToken)).toBeNull();
     expect((await auth.redeemRecoveryCode(next)).ok).toBe(true);
+  });
+
+  it('журнал недоступен — запасной код не перевыпускается, прежний в силе (карточка 2.2)', async () => {
+    const r = await auth.createMaster('master@example.com', 'p'.repeat(16));
+    if (!r.ok) throw new Error('установщик не прошёл');
+    journal.down = true;
+    await expect(auth.reissueInstallCode(r.installToken)).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+    journal.down = false;
+    await auth.confirmInstallCode(r.installToken);
+    expect((await auth.redeemRecoveryCode(r.recoveryCode)).ok).toBe(true);
   });
 
   it('установщик (карточка 1.12): шаг с кодом помнится не дольше часа', async () => {

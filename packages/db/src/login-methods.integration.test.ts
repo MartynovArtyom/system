@@ -14,6 +14,8 @@ if (url === '' && process.env['CI']) {
 
 const ORIGIN = 'http://system.test';
 const EMAIL = 'master@example.com';
+/** Кто меняет настройки в этих тестах (для записей журнала; журнал здесь в памяти). */
+const MASTER = { id: '00000000-0000-4000-8000-000000000001', email: EMAIL };
 const PASSWORD = 'p'.repeat(16);
 const quiet = () => undefined;
 
@@ -96,7 +98,7 @@ describe.skipIf(url === '')('код из приложения и службы в
   });
 
   it('после включения: первый вход показывает секрет, без верного кода сессии нет; с кодом — есть', async () => {
-    await auth.setTotpEnabled(true);
+    await auth.setTotpEnabled(true, MASTER);
     const res = await signIn();
     expect(res.status).toBe(200);
     const body = (await res.json()) as { loginCode: { mode: string; secret: string; otpauth: string } };
@@ -117,6 +119,12 @@ describe.skipIf(url === '')('код из приложения и службы в
     // Журнал (карточка 2.2): пока кода нет, входа нет и записи о входе нет.
     const signIns = (): number => journal.records.filter((r) => r.action === 'auth.sign-in').length;
     expect(signIns()).toBe(0);
+    // Неверный код — неудачный вход того, кто прошёл пароль, с причиной кодом (карточка 2.2).
+    const failed = journal.records.filter((r) => r.action === 'auth.sign-in-failed');
+    expect(failed).toHaveLength(1);
+    expect(failed[0]?.person.label).toBe(EMAIL);
+    expect(failed[0]?.change).toEqual({ reason: { after: 'wrong-login-code' } });
+    expect(JSON.stringify(failed)).not.toMatch(/\b\d{6}\b/);
 
     const ok = await auth.handle(post('/api/auth/login-code/verify', { code: codeFor(body.loginCode.secret) }, header(jar)));
     expect(ok.status).toBe(200);
@@ -131,7 +139,7 @@ describe.skipIf(url === '')('код из приложения и службы в
   });
 
   it('подтверждённый секрет больше не показывается; использованный код второй раз не проходит', async () => {
-    await auth.setTotpEnabled(true);
+    await auth.setTotpEnabled(true, MASTER);
     const first = (await (await signIn()).json()) as { loginCode: { secret: string } };
     const secret = first.loginCode.secret;
     // Подтверждение — по свежему ожиданию (первый ответ выдал секрет того же ожидания, берём его cookie).
@@ -151,7 +159,7 @@ describe.skipIf(url === '')('код из приложения и службы в
   });
 
   it(`после ${LOGIN_CODE_MAX_ATTEMPTS} неверных кодов ожидание гаснет — снова пароль`, async () => {
-    await auth.setTotpEnabled(true);
+    await auth.setTotpEnabled(true, MASTER);
     const res = await signIn();
     const { loginCode } = (await res.json()) as { loginCode: { secret: string } };
     const jar = header(cookiesOf(res));
@@ -165,7 +173,7 @@ describe.skipIf(url === '')('код из приложения и службы в
   });
 
   it(`одновременные попытки с одним cookie не обходят предел ${LOGIN_CODE_MAX_ATTEMPTS} кодов`, async () => {
-    await auth.setTotpEnabled(true);
+    await auth.setTotpEnabled(true, MASTER);
     const res = await signIn();
     const { loginCode } = (await res.json()) as { loginCode: { secret: string } };
     const jar = header(cookiesOf(res));
@@ -182,10 +190,42 @@ describe.skipIf(url === '')('код из приложения и службы в
     expect(hasSession(cookiesOf(late))).toBe(false);
   });
 
+  it('журнал: переключатель второго шага — запись на каждое изменение, повтор без изменения записи не даёт (карточка 2.2)', async () => {
+    const settings = () => journal.records.filter((r) => r.action === 'settings.changed');
+    await auth.setTotpEnabled(true, MASTER);
+    await auth.setTotpEnabled(true, MASTER);
+    await auth.setTotpEnabled(false, MASTER);
+    expect(settings().map((r) => r.change)).toEqual([
+      { 'second-step': { before: 'off', after: 'on' } },
+      { 'second-step': { before: 'on', after: 'off' } },
+    ]);
+    expect(settings().every((r) => r.person.label === EMAIL && r.object?.id === 'login')).toBe(true);
+  });
+
+  it('журнал: службы входа — client id как есть, секрет только «задан / заменён» (карточка 2.2)', async () => {
+    await auth.setProvider('google', 'gid', 'gsecret-value', MASTER);
+    await auth.setProvider('google', 'gid2', '', MASTER);
+    await auth.setProvider('google', '', '', MASTER);
+    const changes = journal.records.filter((r) => r.action === 'settings.changed').map((r) => r.change);
+    expect(changes).toEqual([
+      { 'google-client-id': { before: null, after: 'gid' }, 'google-secret': { before: 'none', after: 'replaced' } },
+      { 'google-client-id': { before: 'gid', after: 'gid2' } },
+      { 'google-client-id': { before: 'gid2', after: null }, 'google-secret': { before: 'set', after: 'none' } },
+    ]);
+    expect(JSON.stringify(journal.records)).not.toContain('gsecret-value');
+  });
+
+  it('журнал недоступен — переключатель не меняется, ответ «недоступно» (карточка 2.2)', async () => {
+    journal.down = true;
+    await expect(auth.setTotpEnabled(true, MASTER)).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+    journal.down = false;
+    expect((await auth.loginSettings()).totp).toBe(false);
+  });
+
   it('после выключения вход снова без кода; секрет человека не удаляется', async () => {
-    await auth.setTotpEnabled(true);
+    await auth.setTotpEnabled(true, MASTER);
     await signIn();
-    await auth.setTotpEnabled(false);
+    await auth.setTotpEnabled(false, MASTER);
     const res = await signIn();
     expect(hasSession(cookiesOf(res))).toBe(true);
     expect((await admin.query(`SELECT 1 FROM "system_secret" WHERE "name" LIKE 'totp.%'`)).rowCount).toBe(1);
@@ -195,7 +235,7 @@ describe.skipIf(url === '')('код из приложения и службы в
     const master = await admin.query<{ id: string }>('SELECT "id" FROM "user"');
     const created = await admin.query('SELECT 1 FROM "recovery_code"');
     expect(created.rowCount).toBe(1);
-    await auth.setTotpEnabled(true);
+    await auth.setTotpEnabled(true, MASTER);
     // Код Мастера неизвестен тесту: ставим свой через тот же путь, что установщик (хеш в базе).
     const { hashRecoveryCode } = await import('./auth.js');
     await admin.query('UPDATE "recovery_code" SET "codeHash" = $1 WHERE "userId" = $2', [hashRecoveryCode('AAAA-BBBB'), master.rows[0]?.id]);
@@ -211,24 +251,24 @@ describe.skipIf(url === '')('код из приложения и службы в
 
   it('службы входа: без настройки кнопок нет; secret не отдаётся наружу; пустой client id выключает', async () => {
     expect(await auth.loginProviders()).toEqual({ google: false, microsoft: false });
-    expect(await auth.setProvider('google', 'bad id', 's')).toBe('bad-client-id');
-    expect(await auth.setProvider('google', 'gid', '')).toBe('bad-secret');
-    expect(await auth.setProvider('google', 'gid', 'gsecret')).toBe('ok');
+    expect(await auth.setProvider('google', 'bad id', 's', MASTER)).toBe('bad-client-id');
+    expect(await auth.setProvider('google', 'gid', '', MASTER)).toBe('bad-secret');
+    expect(await auth.setProvider('google', 'gid', 'gsecret', MASTER)).toBe('ok');
     expect(await auth.loginProviders()).toEqual({ google: true, microsoft: false });
     const settings = await auth.loginSettings();
     expect(settings.google).toEqual({ clientId: 'gid', hasSecret: true });
     expect(JSON.stringify(settings)).not.toContain('gsecret');
     // Новый client id без secret — прежний secret остаётся.
-    expect(await auth.setProvider('google', 'gid2', '')).toBe('ok');
+    expect(await auth.setProvider('google', 'gid2', '', MASTER)).toBe('ok');
     expect((await auth.loginSettings()).google).toEqual({ clientId: 'gid2', hasSecret: true });
-    expect(await auth.setProvider('google', '', '')).toBe('ok');
+    expect(await auth.setProvider('google', '', '', MASTER)).toBe('ok');
     expect(await auth.loginProviders()).toEqual({ google: false, microsoft: false });
     expect((await admin.query(`SELECT 1 FROM "system_secret" WHERE "name" = 'google.client_secret'`)).rowCount).toBe(0);
   });
 
   it('кнопка поставщика ведёт на его вход: client_id, redirect_uri на Систему, state; Google без hd, Microsoft — common', async () => {
-    await auth.setProvider('google', 'gid', 'gsecret');
-    await auth.setProvider('microsoft', 'mid', 'msecret');
+    await auth.setProvider('google', 'gid', 'gsecret', MASTER);
+    await auth.setProvider('microsoft', 'mid', 'msecret', MASTER);
     for (const [provider, host] of [
       ['google', 'accounts.google.com'],
       ['microsoft', 'login.microsoftonline.com'],
@@ -248,7 +288,7 @@ describe.skipIf(url === '')('код из приложения и службы в
   });
 
   it('ответ поставщика с чужим state не впускает', async () => {
-    await auth.setProvider('google', 'gid', 'gsecret');
+    await auth.setProvider('google', 'gid', 'gsecret', MASTER);
     const res = await auth.handle(get('/api/auth/callback/google?code=abc&state=forged'));
     expect(hasSession(cookiesOf(res))).toBe(false);
     expect([302, 400, 401, 403]).toContain(res.status);

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { DB_UNAVAILABLE, DEFAULT_MIGRATIONS_DIR, listMigrations, openDatabase } from './index.js';
+import { memoryJournal } from './memory-journal.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
 if (url === '' && process.env['CI']) {
@@ -234,7 +235,7 @@ describe.skipIf(url === '')('язык и оформление в базе (ка�
       expect(await db.userLanguage.get(id)).toBeUndefined();
 
       // Т04.32 (карточка 1.14): выбор на входе записывается, только если своего языка ещё нет.
-      const fresh = '6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d06';
+      const fresh = '6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d07';
       await admin.query(`INSERT INTO "user" (id, name, email, "emailVerified") VALUES ($1, $2, $2, false)`, [fresh, 'f@example.test']);
       expect(await db.userLanguage.setIfAbsent(fresh, 'uk')).toBe('uk');
       expect(await db.userLanguage.get(fresh)).toBe('uk');
@@ -243,15 +244,31 @@ describe.skipIf(url === '')('язык и оформление в базе (ка�
       await expect(db.userLanguage.setIfAbsent(fresh, 'ru')).rejects.toThrow();
       await admin.query(`DELETE FROM "user" WHERE id = $1`, [fresh]);
 
-      expect(await db.appearance.get()).toBeUndefined();
+      const journal = memoryJournal();
+      const appearance = db.openAppearance(journal);
+      const master = { id: '6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d06', email: 'm@example.test' };
+      expect(await appearance.get()).toBeUndefined();
       const logo = { type: 'image/png', bytes: Buffer.from([137, 80, 78, 71]), version: '6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d04' };
-      await db.appearance.set({ language: 'en', primary: '#1f6f5c', logo });
-      expect(await db.appearance.get()).toEqual({ language: 'en', primary: '#1f6f5c', logo });
-      await db.appearance.set({ language: 'uk', primary: null, logo: null });
-      expect(await db.appearance.get()).toEqual({ language: 'uk', primary: null, logo: null });
+      await appearance.set({ language: 'en', primary: '#1f6f5c', logo }, master);
+      expect(await appearance.get()).toEqual({ language: 'en', primary: '#1f6f5c', logo });
+      await appearance.set({ language: 'uk', primary: null, logo: null }, master);
+      expect(await appearance.get()).toEqual({ language: 'uk', primary: null, logo: null });
       // Оформление одно на установку: повторное сохранение перезаписывает ту же запись.
       expect((await admin.query('SELECT count(*)::int AS n FROM installation_appearance')).rows[0]).toEqual({ n: 1 });
-      await expect(db.appearance.set({ language: 'en', primary: null, logo: { ...logo, bytes: Buffer.alloc(524289) } })).rejects.toThrow();
+      await expect(appearance.set({ language: 'en', primary: null, logo: { ...logo, bytes: Buffer.alloc(524289) } }, master)).rejects.toThrow();
+      // Журнал (2.2, Т13.02, Т13.04): settings.changed, кто — Мастер, только изменённые поля, самого файла нет.
+      const entry = (change: object) => ({ action: 'settings.changed', person: { id: master.id, label: master.email }, object: { type: 'setting', id: 'appearance' }, change });
+      expect(journal.records).toEqual([
+        entry({ 'meeting-language': { before: null, after: 'en' }, 'brand-color': { before: null, after: '#1f6f5c' }, logo: { before: 'none', after: 'set' } }),
+        entry({ 'meeting-language': { before: 'en', after: 'uk' }, 'brand-color': { before: '#1f6f5c', after: null }, logo: { before: 'set', after: 'none' } }),
+      ]);
+      // То же самое ещё раз — ничего не изменилось, записи нет.
+      await appearance.set({ language: 'uk', primary: null, logo: null }, master);
+      expect(journal.records).toHaveLength(2);
+      // Журнал недоступен — оформление не сохраняется (действие отклоняется).
+      journal.down = true;
+      await expect(appearance.set({ language: 'en', primary: null, logo: null }, master)).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+      expect(await appearance.get()).toEqual({ language: 'uk', primary: null, logo: null });
     } finally {
       await db.close();
     }

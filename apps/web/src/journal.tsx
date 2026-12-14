@@ -17,6 +17,7 @@ export const JOURNAL_ACTIONS = [
   'invite.accepted',
   'settings.changed',
   'auth.recovered',
+  'install.recovery-code-reissued',
 ] as const;
 
 /**
@@ -24,7 +25,33 @@ export const JOURNAL_ACTIONS = [
  * их значения, виды объектов и «через кого». Экран переводит их по словарю (EN и UK); то, что ввёл человек
  * (почта, имя), показывается как есть; кода без перевода показывается сам код.
  */
-export const JOURNAL_FIELDS = ['session', 'sessions', 'master', 'installer', 'access', 'backup', 'reason'] as const;
+export const JOURNAL_FIELDS = [
+  'session',
+  'sessions',
+  'master',
+  'installer',
+  'access',
+  'backup',
+  'reason',
+  'invitee',
+  'invitation',
+  'previous-invitation',
+  'account',
+  'mail-host',
+  'mail-port',
+  'mail-user',
+  'mail-from',
+  'mail-certificate',
+  'mail-key',
+  'second-step',
+  'google-client-id',
+  'google-secret',
+  'microsoft-client-id',
+  'microsoft-secret',
+  'meeting-language',
+  'brand-color',
+  'logo',
+] as const;
 export const JOURNAL_VALUES = [
   'none',
   'open',
@@ -35,8 +62,20 @@ export const JOURNAL_VALUES = [
   'valid',
   'replaced',
   'wrong-email-or-password',
+  'wrong-login-code',
+  'too-many-attempts',
+  'used',
+  'revoked',
+  'created',
+  'set',
+  'on',
+  'off',
+  'en',
+  'uk',
 ] as const;
-export const JOURNAL_OBJECTS = ['session', 'installation', 'user'] as const;
+export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting'] as const;
+/** Какая настройка установки изменена (объект «настройка», его код). */
+export const JOURNAL_SETTINGS = ['mail', 'login', 'login-google', 'login-microsoft', 'appearance'] as const;
 export const JOURNAL_VIA = ['agent', 'process', 'system'] as const;
 /** Так хранилище журнала заменяет секрет (HIDDEN в @system/db). */
 export const JOURNAL_HIDDEN = '[hidden]';
@@ -76,12 +115,19 @@ export function toFilters(i: Inputs): JournalFilters {
 type Tr = (k: Key) => string;
 
 /** Код из закрытого списка → строка на языке человека; нет перевода — сам код. */
-export function label(tr: Tr, kind: 'action' | 'field' | 'value' | 'object' | 'via', code: string): string {
+export function label(tr: Tr, kind: 'action' | 'field' | 'value' | 'object' | 'via' | 'setting', code: string): string {
   const key = `${kind}.${code}`;
   return isKey(key) ? tr(key) : code;
 }
 
 const actionLabel = (tr: Tr, action: string): string => label(tr, 'action', action);
+
+/** Объект записи: вид переводится; у настройки переводится и её код, у остальных id показывается как есть. */
+export function objectLabel(tr: Tr, object: { type: string; id: string | null }): string {
+  const kind = label(tr, 'object', object.type);
+  if (object.id === null || object.id === '') return kind;
+  return `${kind}: ${object.type === 'setting' ? label(tr, 'setting', object.id) : object.id}`;
+}
 
 /** Значение «было → стало»: код закрытого списка переводится, введённое человеком — как есть. */
 export function showValue(tr: Tr, value: unknown): string {
@@ -124,7 +170,7 @@ function Detail(props: { entry: JournalEntry }): ReactNode {
         {e.object && (
           <>
             <dt>{tr('journalObject')}</dt>
-            <dd>{`${label(tr, 'object', e.object.type)}${e.object.id ? ` ${e.object.id}` : ''}`}</dd>
+            <dd>{objectLabel(tr, e.object)}</dd>
           </>
         )}
         <dt>{tr('journalChange')}</dt>

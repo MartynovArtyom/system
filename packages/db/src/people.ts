@@ -3,6 +3,7 @@
 import type pg from 'pg';
 import { hashPassword } from 'better-auth/crypto';
 import { isValidEmail, isValidPassword, normalizeEmail } from './auth.js';
+import type { FieldChange, Journal, JournalActor } from './journal.js';
 import { INVITE_TTL_MS, hashInviteToken, inviteState, isWellFormedToken, newInviteToken, type InviteState } from './invite-token.js';
 
 /** Имя ключа почтового сервиса за швом секретов ("system_secret"), рядом с ключом подписи сессий из 1.3. */
@@ -71,28 +72,59 @@ export interface People {
   pendingInvitations(): Promise<PendingInvitation[]>;
   /**
    * Новое приглашение. Прежние действующие на тот же адрес гаснут. Адрес уже есть среди людей — 'exists'.
-   * Право приглашать проверяет сервер (этап 1: только Мастер).
+   * Право приглашать проверяет сервер (этап 1: только Мастер). Пишется в журнал (invite.created) до фиксации.
    */
-  createInvitation(email: string, invitedBy: string): Promise<CreateInvitationResult>;
+  createInvitation(email: string, invitedBy: JournalActor): Promise<CreateInvitationResult>;
   /** Э02: что за ссылка. */
   lookupInvitation(token: string): Promise<InvitationLookup>;
   /**
    * Э02: задать пароль по ссылке. Ссылка гаснет в той же транзакции, где создаётся учётка: второй раз
    * по ней не войти даже двумя одновременными запросами. Вход после этого делает сервер.
+   * Пишется в журнал (invite.accepted) до фиксации.
    */
   acceptInvitation(token: string, password: string): Promise<AcceptInvitationResult>;
   /** Э84: настройки почты для экрана; null — почтовый сервис не подключён. */
   mailSettings(): Promise<MailSettingsView | null>;
   /** Настройки почты с ключом — для отправки; null — сервис не подключён. Читается при каждом письме (Т01.14). */
   mailSettingsForSend(): Promise<MailSettingsForSend | null>;
-  /** Сохранить настройки почты. Проверку полей делает сервер (@system/mail). */
-  saveMailSettings(input: MailSettingsInput): Promise<void>;
+  /**
+   * Сохранить настройки почты. Проверку полей делает сервер (@system/mail). Изменение пишется в журнал
+   * (settings.changed: что было → что стало, ключ — без значения) до фиксации; без изменений записи нет.
+   */
+  saveMailSettings(input: MailSettingsInput, by: JournalActor): Promise<void>;
+}
+
+/**
+ * «Было → стало» настроек почты для журнала: только изменённые поля. Сертификат — «задан / нет» (длинный PEM
+ * в журнал не идёт), ключ — только то, что он задан или заменён: значение имени поля «mail-key» журнал скрывает.
+ */
+export function mailChange(
+  prev: { host: string; port: number; user: string; from: string; ca: string } | null,
+  next: MailSettingsInput,
+  hadKey: boolean,
+): Record<string, FieldChange> {
+  const out: Record<string, FieldChange> = {};
+  const was = (v: string | number | undefined): string | number | null => (v === undefined || v === '' ? null : v);
+  const pairs: [string, string | number | undefined, string | number][] = [
+    ['mail-host', prev?.host, next.host],
+    ['mail-port', prev?.port, next.port],
+    ['mail-user', prev?.user, next.user],
+    ['mail-from', prev?.from, next.from],
+  ];
+  for (const [field, before, after] of pairs) {
+    if (was(before) !== was(after)) out[field] = { before: was(before), after: was(after) };
+  }
+  const caBefore = prev !== null && prev.ca !== '' ? 'set' : 'none';
+  const caAfter = next.ca !== '' ? 'set' : 'none';
+  if (caBefore !== caAfter || (prev !== null && prev.ca !== next.ca)) out['mail-certificate'] = { before: caBefore, after: caAfter };
+  if (next.key !== undefined && next.key !== '') out['mail-key'] = { before: hadKey ? 'set' : 'none', after: 'replaced' };
+  return out;
 }
 
 /** Ключ замка на адрес: два одновременных приглашения на один адрес не оставляют двух действующих ссылок. */
 const INVITE_LOCK_SPACE = 1_797_110_001;
 
-export function createPeople(pool: pg.Pool): People {
+export function createPeople(pool: pg.Pool, journal: Journal): People {
   async function inTransaction<T>(work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
     const client = await pool.connect();
     try {
@@ -142,16 +174,26 @@ export function createPeople(pool: pg.Pool): People {
         const existing = await client.query('SELECT 1 FROM "user" WHERE lower("email") = $1', [email]);
         if (existing.rowCount !== 0) return { ok: false, error: 'exists' };
         // Повторное приглашение на тот же адрес гасит прежнюю ссылку (карточка 1.4, п. 3).
-        await client.query(
+        const revoked = await client.query(
           'UPDATE "invitation" SET "revokedAt" = now() WHERE "email" = $1 AND "usedAt" IS NULL AND "revokedAt" IS NULL',
           [email],
         );
-        const r = await client.query<{ createdAt: Date }>(
-          'INSERT INTO "invitation" ("email", "tokenHash", "invitedBy") VALUES ($1, $2, $3) RETURNING "createdAt"',
-          [email, hash, invitedBy],
+        const r = await client.query<{ id: string; createdAt: Date }>(
+          'INSERT INTO "invitation" ("email", "tokenHash", "invitedBy") VALUES ($1, $2, $3) RETURNING "id", "createdAt"',
+          [email, hash, invitedBy.id],
         );
-        const createdAt = r.rows[0]?.createdAt;
-        if (createdAt === undefined) throw new Error('приглашение: база не вернула запись');
+        const row = r.rows[0];
+        if (row === undefined) throw new Error('приглашение: база не вернула запись');
+        const createdAt = row.createdAt;
+        // Запись в журнал — до фиксации: не записалось — приглашения нет и письмо не уходит (Т13.02). Ссылка не пишется.
+        const change: Record<string, FieldChange> = { invitee: { after: email }, invitation: { before: 'none', after: 'valid' } };
+        if ((revoked.rowCount ?? 0) > 0) change['previous-invitation'] = { before: 'valid', after: 'revoked' };
+        await journal.record({
+          action: 'invite.created',
+          person: { id: invitedBy.id, label: invitedBy.email },
+          object: { type: 'invitation', id: row.id },
+          change,
+        });
         return { ok: true, token, email, expiresAt: new Date(createdAt.getTime() + INVITE_TTL_MS) };
       });
     },
@@ -205,6 +247,13 @@ export function createPeople(pool: pg.Pool): People {
           [userId, 'credential', userId, passwordHash],
         );
         await client.query('UPDATE "invitation" SET "usedAt" = now(), "userId" = $2 WHERE "id" = $1', [inv.id, userId]);
+        // Кто — сам приглашённый (его адрес из приглашения); пароль не пишется.
+        await journal.record({
+          action: 'invite.accepted',
+          person: { id: userId, label: inv.email },
+          object: { type: 'invitation', id: inv.id },
+          change: { invitation: { before: 'valid', after: 'used' }, account: { before: 'none', after: 'created' } },
+        });
         return { ok: true, userId, email: inv.email };
       });
     },
@@ -228,8 +277,15 @@ export function createPeople(pool: pg.Pool): People {
       return r.rows[0] ?? null;
     },
 
-    async saveMailSettings(input) {
+    async saveMailSettings(input, by) {
       await inTransaction(async (client) => {
+        // Прежние значения — под замком строки, чтобы «было» в журнале совпадало с тем, что заменили.
+        const prev = await client.query<{ host: string; port: number; user: string; from: string; ca: string }>(
+          'SELECT "host", "port", "user", "from", "ca" FROM "mail_settings" FOR UPDATE',
+        );
+        const hadKey = await client.query<{ value: string }>('SELECT "value" FROM "system_secret" WHERE "name" = $1 FOR UPDATE', [
+          MAIL_KEY_SECRET,
+        ]);
         await client.query(
           `INSERT INTO "mail_settings" ("host", "port", "user", "from", "ca", "updatedAt") VALUES ($1, $2, $3, $4, $5, now())
            ON CONFLICT ("single") DO UPDATE SET "host" = EXCLUDED."host", "port" = EXCLUDED."port", "user" = EXCLUDED."user",
@@ -242,6 +298,15 @@ export function createPeople(pool: pg.Pool): People {
              ON CONFLICT ("name") DO UPDATE SET "value" = EXCLUDED."value"`,
             [MAIL_KEY_SECRET, input.key],
           );
+        }
+        const change = mailChange(prev.rows[0] ?? null, input, (hadKey.rows[0]?.value ?? '') !== '');
+        if (Object.keys(change).length > 0) {
+          await journal.record({
+            action: 'settings.changed',
+            person: { id: by.id, label: by.email },
+            object: { type: 'setting', id: 'mail' },
+            change,
+          });
         }
       });
     },

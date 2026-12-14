@@ -64,6 +64,8 @@ export interface AppearanceInput {
   logo?: { type: string; data: string };
 }
 export const putAppearance = (input: AppearanceInput): Promise<Brand> => putJson<Brand>('/api/appearance', input);
+/** Данные экрана Э89 — с проверкой права на сервере (только Мастер, Т11.03), а не из открытого /api/brand. */
+export const getAppearance = (): Promise<Brand> => call<Brand>('/api/appearance');
 
 /** Запись журнала (карточка 2.2), как её отдаёт GET /api/journal. */
 export interface JournalEntry {

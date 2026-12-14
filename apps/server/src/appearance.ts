@@ -1,4 +1,4 @@
-import type { Database } from '@system/db';
+import type { AppearanceRepository, Database, JournalActor } from '@system/db';
 import { sanitizeSvg } from './svg.js';
 
 /**
@@ -31,7 +31,8 @@ export interface Appearance {
 
 export interface AppearanceStore {
   get(): Promise<Appearance>;
-  set(next: Appearance): Promise<void>;
+  /** Сохранить; кто сохранил — в журнал (карточка 2.2). */
+  set(next: Appearance, by: JournalActor): Promise<void>;
 }
 
 export interface UserLanguageStore {
@@ -131,17 +132,17 @@ export function dbUserLanguageStore(db: Pick<Database, 'userLanguage'>): UserLan
   };
 }
 
-/** Язык встречи и оформление в базе; пока Мастер ничего не сохранял — значения по умолчанию. */
-export function dbAppearanceStore(db: Pick<Database, 'appearance'>): AppearanceStore {
+/** Язык встречи и оформление в базе; пока Мастер ничего не сохранял — значения по умолчанию. Изменения пишутся в журнал. */
+export function dbAppearanceStore(repo: AppearanceRepository): AppearanceStore {
   return {
     get: async () => {
-      const v = await db.appearance.get();
+      const v = await repo.get();
       if (!v) return { language: DEFAULT_LANGUAGE, primary: null, logo: null };
       const t = v.logo?.type;
       const logo: Logo | null =
         v.logo && (t === 'image/png' || t === 'image/svg+xml') ? { type: t, bytes: v.logo.bytes, version: v.logo.version } : null;
       return { language: isLanguage(v.language) ? v.language : DEFAULT_LANGUAGE, primary: v.primary, logo };
     },
-    set: (next) => db.appearance.set(next),
+    set: (next, by) => repo.set(next, by),
   };
 }

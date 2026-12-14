@@ -79,7 +79,7 @@ export function createPeopleRoutes(options: PeopleRoutesOptions): PeopleRoute {
       if (!sendLimit.take(user.id)) {
         throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': String(sendLimit.retryAfterSeconds(user.id)) });
       }
-      const created = await people.createInvitation(str(body['email']), user.id);
+      const created = await people.createInvitation(str(body['email']), { id: user.id, email: user.email });
       if (!created.ok) throw new HttpError(created.error === 'exists' ? 409 : 400, { error: created.error });
       const link = `${requestOrigin(req)}${INVITE_PAGE_PREFIX}${created.token}`;
       const mail = await people.mailSettingsForSend();
@@ -137,7 +137,7 @@ export function createPeopleRoutes(options: PeopleRoutesOptions): PeopleRoute {
         return true;
       }
       const body = await readJson(req);
-      await master(req);
+      const user = await master(req);
       const parsed = parseMailSettings(body);
       if (!parsed.ok) throw new HttpError(400, { error: parsed.error });
       const { key, ...rest } = parsed.value;
@@ -145,7 +145,7 @@ export function createPeopleRoutes(options: PeopleRoutesOptions): PeopleRoute {
         // Имя без ключа и ключа ещё нет — письмо всё равно не уйдёт.
         throw new HttpError(400, { error: 'key-required' });
       }
-      await people.saveMailSettings({ ...rest, key });
+      await people.saveMailSettings({ ...rest, key }, { id: user.id, email: user.email });
       sendJson(res, 200, { settings: await people.mailSettings() });
       return true;
     }
