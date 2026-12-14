@@ -30,7 +30,7 @@ const put = (body: unknown, cookie = 'system-stub-user=employee:p1', type = 'app
   fetch(`${base}/api/tiles`, { method: 'PUT', headers: { 'Content-Type': type, cookie }, body: JSON.stringify(body) });
 
 describe('API интерфейса', () => {
-  it('/api/me отдаёт роль, право на «Систему» и версию', async () => {
+  it('/api/me отдаёт роль и право на «Систему»; версию — только при праве на «Систему»', async () => {
     const res = await fetch(`${base}/api/me`, { headers: { cookie: 'system-stub-user=employee:x' } });
     // Версия — только тому, кому открыт раздел «Система» (Т01.18).
     expect(await res.json()).toEqual({ user: { id: 'x', role: 'employee' }, canOpenSystem: false });
