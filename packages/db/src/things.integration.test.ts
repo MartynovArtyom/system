@@ -29,7 +29,15 @@ interface Person {
   email: string;
 }
 
-describe.skipIf(url === '')('вещи и «кто открывает» на настоящем PostgreSQL', () => {
+/**
+ * Предел каждого теста вещей (карточка 2.11, #142). Тест делает несколько десятков запросов к настоящему
+ * PostgreSQL (вещи, категории, роли, списки и поиск на каждую проверку), а эту базу в тот же момент грузят
+ * остальные файлы набора, которые идут параллельно. Шёл до 0,7 с при сборке рядом и до 2,6 с при полной
+ * загрузке машины; общий предел 5 с однажды не выдержал. 30 с — запас больше 10 раз.
+ */
+const THINGS_TEST_TIMEOUT_MS = 30_000;
+
+describe.skipIf(url === '')('вещи и «кто открывает» на настоящем PostgreSQL', { timeout: THINGS_TEST_TIMEOUT_MS }, () => {
   const server = new pg.Client({ connectionString: url });
   let admin: pg.Client;
   let db: Database;

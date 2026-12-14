@@ -1,7 +1,8 @@
 // Интеграционные тесты шва на настоящем PostgreSQL (карточка 1.1, п. 6).
 // Адрес тестовой базы — TEST_DATABASE_URL (в CI — сервис postgres задачи ci). В CI без него тесты
 // падают, а не пропускаются; локально без него пропускаются с пометкой.
-import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +17,19 @@ if (url === '' && process.env['CI']) {
 }
 
 const quiet = () => undefined;
+
+/** Список слияния миграций (migration-order.txt): по нему тест обновления проходит каждое прежнее состояние. */
+const MIGRATION_ORDER = readFileSync(fileURLToPath(new URL('../migration-order.txt', import.meta.url)), 'utf8')
+  .split('\n')
+  .map((l) => l.trim())
+  .filter((l) => l !== '' && !l.startsWith('#'));
+/**
+ * Предел теста обновления (карточка 2.11, #142). Тест на каждое из N−1 прежних состояний пересоздаёт схему и
+ * дважды прогоняет миграции, то есть его время растёт с числом миграций. Общий предел 5 с он уже перерос:
+ * 12 состояний шли 4,5 с при сборке рядом и 5,4 с при полной загрузке машины (около 0,45 с на состояние).
+ * Поэтому предел считается на состояние: 5 с на каждое (запас больше 10 раз) плюс 10 с на подъём.
+ */
+const UPGRADE_TIMEOUT_MS = 10_000 + 5_000 * MIGRATION_ORDER.length;
 
 describe.skipIf(url === '')('шов к базе на настоящем PostgreSQL', () => {
   const admin = new pg.Client({ connectionString: url });
@@ -91,11 +105,7 @@ describe.skipIf(url === '')('шов к базе на настоящем PostgreS
   // Карточка 1.13: живая установка обновляется. Порядок — как миграции сливались в main (packages/db/migration-order.txt):
   // база на каждом прежнем состоянии списка (в том числе «все, кроме последней») поднимается на текущей сборке.
   it('обновление живой установки: с каждого прежнего состояния списка слияния применяются только новые миграции', async () => {
-    const orderText = await readFile(fileURLToPath(new URL('../migration-order.txt', import.meta.url)), 'utf8');
-    const order = orderText
-      .split('\n')
-      .map((l) => l.trim())
-      .filter((l) => l !== '' && !l.startsWith('#'));
+    const order = MIGRATION_ORDER;
     expect(order.length).toBeGreaterThan(1);
     for (let k = order.length - 1; k >= 1; k--) {
       await resetSchema();
@@ -120,7 +130,7 @@ describe.skipIf(url === '')('шов к базе на настоящем PostgreS
         await rm(dir, { recursive: true, force: true });
       }
     }
-  });
+  }, UPGRADE_TIMEOUT_MS);
 
   describe('новая миграция в папке', () => {
     let dir: string;

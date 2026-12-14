@@ -50,6 +50,20 @@ describe.skipIf(url === '')('очередь заданий на настояще
     return { queue, journal };
   }
 
+  /**
+   * Дождаться, чтобы до конца текущей минуты по часам базы оставалось не меньше needSeconds; ждёт не дольше
+   * needSeconds + 0,5 с. Строка в консоли — с какой секунды начал и сколько ждал: по ней видно, какие минуты
+   * выпали в прогонах и проходила ли ветка ожидания.
+   */
+  async function inOneMinute(needSeconds: number): Promise<void> {
+    const r = await admin.query<{ s: number }>('SELECT extract(second FROM now())::float8 AS s');
+    const second = Number(r.rows[0]?.s ?? 0);
+    const left = 60 - second;
+    const waitMs = left < needSeconds ? Math.ceil(left * 1000) + 500 : 0;
+    console.info(`очередь: секунда минуты по часам базы ${second.toFixed(1)}, ждём ${waitMs} мс`);
+    if (waitMs > 0) await sleep(waitMs);
+  }
+
   beforeAll(async () => {
     await server.connect();
     await server.query(`DROP DATABASE IF EXISTS ${OWN_DB} WITH (FORCE)`);
@@ -243,6 +257,12 @@ describe.skipIf(url === '')('очередь заданий на настояще
           runs += 1;
         },
       });
+    // Запуски расписания привязаны к минутам часов базы: на границе минуты законно приходит следующий запуск,
+    // и тогда заданий честно два (так тест падал под нагрузкой, карточка 2.11, #142). Пачка от простоя —
+    // это 30 заданий сразу, а не второе через минуту. Поэтому весь тест, от постановки расписания до проверки,
+    // держим внутри одной минуты по часам базы: если до её конца меньше 20 с, ждём начала следующей.
+    // Тест идёт около 4 с даже при полной загрузке машины, так что 20 с — запас 5 раз.
+    await inOneMinute(20);
     const a = await executor(define);
     await a.queue.schedule('test.tick', { everyMinutes: 1 });
     await a.queue.stop();
@@ -257,6 +277,8 @@ describe.skipIf(url === '')('очередь заданий на настояще
     expect(runs).toBe(1);
     // Поставлено расписанием — от имени Системы.
     expect(b.journal.records.find((r) => r.action === 'job.queued')).toMatchObject({ person: { id: null, label: 'system' }, change: { schedule: { after: 'on' } } });
+    // Предел 60 с: до 20,5 с ожидания начала минуты (inOneMinute) плюс сам тест — около 4 с даже при полной
+    // загрузке машины; остаётся запас больше 10 раз на работу теста.
   }, 60_000);
 
   it('журнал недоступен — задание не поставлено; список — только Мастеру', async () => {
