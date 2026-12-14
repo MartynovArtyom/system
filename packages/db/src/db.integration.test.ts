@@ -1,9 +1,10 @@
 // Интеграционные тесты шва на настоящем PostgreSQL (карточка 1.1, п. 6).
 // Адрес тестовой базы — TEST_DATABASE_URL (в CI — сервис postgres задачи ci). В CI без него тесты
 // падают, а не пропускаются; локально без него пропускаются с пометкой.
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { DB_UNAVAILABLE, DEFAULT_MIGRATIONS_DIR, listMigrations, openDatabase } from './index.js';
@@ -79,6 +80,39 @@ describe.skipIf(url === '')('шов к базе на настоящем PostgreS
     } finally {
       await a.close();
       await b.close();
+    }
+  });
+
+  // Карточка 1.13: живая установка обновляется. Порядок — как миграции сливались в main (packages/db/migration-order.txt):
+  // база на каждом прежнем состоянии списка (в том числе «все, кроме последней») поднимается на текущей сборке.
+  it('обновление живой установки: с каждого прежнего состояния списка слияния применяются только новые миграции', async () => {
+    const orderText = await readFile(fileURLToPath(new URL('../migration-order.txt', import.meta.url)), 'utf8');
+    const order = orderText
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l !== '' && !l.startsWith('#'));
+    expect(order.length).toBeGreaterThan(1);
+    for (let k = order.length - 1; k >= 1; k--) {
+      await resetSchema();
+      const dir = await mkdtemp(join(tmpdir(), 'system-upgrade-'));
+      try {
+        for (const name of order.slice(0, k)) await copyFile(join(DEFAULT_MIGRATIONS_DIR, `${name}.sql`), join(dir, `${name}.sql`));
+        const before = openDatabase({ connectionString: url }, { migrationsDir: dir, log: quiet });
+        try {
+          expect(await before.migrate()).toEqual(order.slice(0, k));
+        } finally {
+          await before.close();
+        }
+        const after = openDatabase({ connectionString: url }, { log: quiet });
+        try {
+          expect(await after.migrate(), `обновление со списка из ${k}`).toEqual(order.slice(k));
+          expect(await after.isReady()).toBe(true);
+        } finally {
+          await after.close();
+        }
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     }
   });
 
