@@ -34,6 +34,9 @@ function fakeAuth(): Auth & { signIns: string[] } {
     handle: async () => new Response(null, { status: 404 }),
     hasMaster: async () => true,
     createMaster: async () => ({ ok: false, error: 'installed' }),
+    installPending: async () => false,
+    reissueInstallCode: async () => null,
+    confirmInstallCode: async () => undefined,
     redeemRecoveryCode: async () => ({ ok: false }),
     setPasswordWithResetToken: async () => null,
     async currentUser(headers) {
