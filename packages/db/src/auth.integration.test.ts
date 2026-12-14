@@ -3,6 +3,7 @@
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { openDatabase, type Auth, type Database } from './index.js';
+import { memoryJournal } from './memory-journal.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
 if (url === '' && process.env['CI']) {
@@ -42,6 +43,7 @@ describe.skipIf(url === '')('вход на настоящем PostgreSQL', () =>
   let admin: pg.Client;
   let db: Database;
   let auth: Auth;
+  let journal: ReturnType<typeof memoryJournal>;
 
   async function signIn(email: string, password: string): Promise<Response> {
     return auth.handle(json('/api/auth/sign-in/email', { email, password }));
@@ -64,7 +66,8 @@ describe.skipIf(url === '')('вход на настоящем PostgreSQL', () =>
     await admin.query('CREATE SCHEMA public');
     db = openDatabase({ connectionString: ownUrl() }, { log: quiet });
     await db.migrate();
-    auth = await db.openAuth();
+    journal = memoryJournal();
+    auth = await db.openAuth(journal);
     return async () => {
       await db.close();
     };
@@ -103,6 +106,45 @@ describe.skipIf(url === '')('вход на настоящем PostgreSQL', () =>
     expect(stored.rows[0]?.codeHash).not.toContain(r.recoveryCode.replaceAll('-', ''));
     const dump = JSON.stringify((await admin.query('SELECT * FROM "recovery_code"')).rows);
     expect(dump).not.toContain(r.recoveryCode);
+  });
+
+  it('установщик (карточка 1.12): до «код сохранён» тот же браузер получает новый код, прежний гаснет', async () => {
+    const r = await auth.createMaster('master@example.com', 'p'.repeat(16));
+    if (!r.ok) throw new Error('установщик не прошёл');
+    expect(await auth.installPending(r.installToken)).toBe(true);
+    expect(await auth.installPending('forged-token-0123456789')).toBe(false);
+    expect(await auth.installPending('')).toBe(false);
+    expect(await auth.reissueInstallCode('forged-token-0123456789')).toBeNull();
+    const next = await auth.reissueInstallCode(r.installToken);
+    expect(next).not.toBeNull();
+    if (next === null) return;
+    expect(next).not.toBe(r.recoveryCode);
+    // В базе ни токена, ни кода открытым текстом.
+    const dump = JSON.stringify([
+      ...(await admin.query('SELECT * FROM "verification"')).rows,
+      ...(await admin.query('SELECT * FROM "recovery_code"')).rows,
+    ]);
+    expect(dump).not.toContain(r.installToken);
+    expect(dump).not.toContain(next);
+    // Прежний код не работает, новый — работает.
+    expect((await auth.redeemRecoveryCode(r.recoveryCode)).ok).toBe(false);
+    await auth.confirmInstallCode(r.installToken);
+    expect(await auth.installPending(r.installToken)).toBe(false);
+    expect(await auth.reissueInstallCode(r.installToken)).toBeNull();
+    expect((await auth.redeemRecoveryCode(next)).ok).toBe(true);
+  });
+
+  it('установщик (карточка 1.12): шаг с кодом помнится не дольше часа', async () => {
+    const r = await auth.createMaster('master@example.com', 'p'.repeat(16));
+    if (!r.ok) throw new Error('установщик не прошёл');
+    const left = await admin.query<{ s: number }>(
+      `SELECT EXTRACT(EPOCH FROM ("expiresAt" - now()))::int AS s FROM "verification" WHERE "identifier" LIKE 'install-pending:%'`,
+    );
+    expect(left.rows[0]?.s).toBeGreaterThan(3500);
+    expect(left.rows[0]?.s).toBeLessThanOrEqual(3600);
+    await admin.query(`UPDATE "verification" SET "expiresAt" = now() - interval '1 second' WHERE "identifier" LIKE 'install-pending:%'`);
+    expect(await auth.installPending(r.installToken)).toBe(false);
+    expect(await auth.reissueInstallCode(r.installToken)).toBeNull();
   });
 
   it('Мастер входит по почте и паролю (Т03.01); неверный пароль не пускает; сессия знает Мастера', async () => {
@@ -181,8 +223,82 @@ describe.skipIf(url === '')('вход на настоящем PostgreSQL', () =>
   it('ключ подписи сессий создаётся один раз и переживает перезапуск', async () => {
     const before = await admin.query<{ value: string }>('SELECT "value" FROM "system_secret"');
     expect(before.rowCount).toBe(1);
-    await db.openAuth();
+    await db.openAuth(journal);
     const after = await admin.query<{ value: string }>('SELECT "value" FROM "system_secret"');
     expect(after.rows).toEqual(before.rows);
+  });
+  describe('каждое действие входа пишется в журнал (карточка 2.2, Т13.02, Т13.01)', () => {
+    const PASSWORD = 'p'.repeat(16);
+    const signOut = (cookie: string): Promise<Response> =>
+      auth.handle(json('/api/auth/sign-out', {}, { cookie }));
+    const actions = (): string[] => journal.records.map((r) => r.action);
+
+    it('установка, вход, неудачный вход, выход и восстановление дают записи; секретов в записях нет', async () => {
+      const r = await auth.createMaster('master@example.com', PASSWORD);
+      if (!r.ok) throw new Error('установщик не прошёл');
+      expect(journal.records[0]).toMatchObject({ action: 'install.completed', person: { id: r.userId, label: 'master@example.com' } });
+
+      expect((await signIn(' Typed@Example.com ', 'x'.repeat(16))).status).toBeGreaterThanOrEqual(400);
+      const failed = journal.records.at(-1);
+      expect(failed).toMatchObject({ action: 'auth.sign-in-failed', person: { id: null, label: 'Typed@Example.com' } });
+
+      const ok = await signIn('master@example.com', PASSWORD);
+      expect(ok.status).toBe(200);
+      expect(journal.records.at(-1)).toMatchObject({ action: 'auth.sign-in', person: { id: r.userId, label: 'master@example.com' } });
+
+      expect((await signOut(cookieOf(ok))).status).toBe(200);
+      expect(journal.records.at(-1)).toMatchObject({ action: 'auth.sign-out', person: { id: r.userId, label: 'master@example.com' } });
+
+      const redeemed = await auth.redeemRecoveryCode(r.recoveryCode);
+      if (!redeemed.ok) throw new Error('код не принят');
+      const res = await auth.setPasswordWithResetToken(redeemed.resetToken, 'n'.repeat(16), new Headers({ origin: ORIGIN }));
+      expect(res).toBeInstanceOf(Response);
+      expect(actions()).toEqual([
+        'install.completed',
+        'auth.sign-in-failed',
+        'auth.sign-in',
+        'auth.sign-out',
+        'auth.recovered',
+        'auth.recovered',
+        'auth.sign-in',
+      ]);
+      // Пароли, коды и токены не попадают в записи (#76 п. 3).
+      const dump = JSON.stringify(journal.records);
+      for (const secret of [PASSWORD, 'x'.repeat(16), 'n'.repeat(16), r.recoveryCode, redeemed.newCode, redeemed.resetToken]) {
+        expect(dump).not.toContain(secret);
+      }
+    });
+
+    it('журнал недоступен — установка не проходит', async () => {
+      journal.down = true;
+      await expect(auth.createMaster('master@example.com', PASSWORD)).rejects.toThrow();
+      expect(await auth.hasMaster()).toBe(false);
+      expect((await admin.query('SELECT 1 FROM "user"')).rowCount).toBe(0);
+    });
+
+    it('журнал недоступен — вход, неудачный вход и выход отклоняются, сессия не меняется', async () => {
+      await auth.createMaster('master@example.com', PASSWORD);
+      const ok = await signIn('master@example.com', PASSWORD);
+      expect(ok.status).toBe(200);
+      const sessions = async (): Promise<number> => (await admin.query('SELECT 1 FROM "session"')).rowCount ?? 0;
+      expect(await sessions()).toBe(1);
+
+      journal.down = true;
+      expect((await signIn('master@example.com', PASSWORD)).status).toBe(503);
+      expect(await sessions()).toBe(1);
+      expect((await signIn('master@example.com', 'x'.repeat(16))).status).toBe(503);
+      expect((await signOut(cookieOf(ok))).status).toBe(503);
+      expect(await sessions()).toBe(1);
+      expect(await auth.currentUser(new Headers({ cookie: cookieOf(ok) }))).not.toBeNull();
+    });
+
+    it('журнал недоступен — запасной код не тратится', async () => {
+      const r = await auth.createMaster('master@example.com', PASSWORD);
+      if (!r.ok) throw new Error('установщик не прошёл');
+      journal.down = true;
+      await expect(auth.redeemRecoveryCode(r.recoveryCode)).rejects.toThrow();
+      journal.down = false;
+      expect((await auth.redeemRecoveryCode(r.recoveryCode)).ok).toBe(true);
+    });
   });
 });

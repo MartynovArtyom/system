@@ -1,13 +1,26 @@
 import { once } from 'node:events';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { fileURLToPath } from 'node:url';
-// Только тип: клиент базы и SQL живут в @system/db (шов, карточка 1.1); здесь — функции, которые он отдаёт.
-import type { Database } from '@system/db';
+import { randomUUID } from 'node:crypto';
+import {
+  dbAppearanceStore,
+  dbUserLanguageStore,
+  isLanguage,
+  languageFor,
+  memoryAppearanceStore,
+  memoryUserLanguageStore,
+  parseBrand,
+  type AppearanceStore,
+  type UserLanguageStore,
+} from './appearance.js';
+// Клиент базы и SQL живут в @system/db (шов, карточка 1.1); здесь — функции и типы, которые он отдаёт.
+import { journalOptionsFromEnv, type Database } from '@system/db';
 import { canOpenSystem, nobody, whoAmIFromSession, type WhoAmI } from './auth.js';
 import { createRoutes, type Routes } from './routes.js';
 import { DEFAULT_BRAND, sendManifest, sendServiceWorker } from './pwa.js';
 import { isSpaPath, serveStatic, serveSpaIndex } from './static.js';
 import { dbTileStore, memoryTileStore, saveTiles, tilesFor, type TileStore } from './tiles.js';
+import { handleJournal, isJournalPath, type JournalReader } from './journal.js';
 
 /** Полный хеш правки git: SHA-1 (40 знаков) или SHA-256 (64 знака), строчные hex. */
 export const FULL_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -26,33 +39,6 @@ export function resolveVersion(env: NodeJS.ProcessEnv = process.env): string {
   return raw;
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
-}
-
-export function renderVersionPage(version: string): string {
-  const v = escapeHtml(version);
-  return [
-    '<!DOCTYPE html>',
-    '<html lang="ru">',
-    '<head>',
-    '<meta charset="utf-8">',
-    '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    `<title>Система, версия ${v}</title>`,
-    '</head>',
-    '<body>',
-    `<h1>Система, версия <span data-testid="system-version">${v}</span></h1>`,
-    '</body>',
-    '</html>',
-    '',
-  ].join('\n');
-}
-
 export type Handler = (req: IncomingMessage, res: ServerResponse) => void;
 
 /** Готова ли Система принимать запросы: база отвечает и миграции применены. Не бросает. */
@@ -65,12 +51,30 @@ export interface HandlerOptions {
   whoAmI?: WhoAmI;
   /** Набор и порядок плиток: на сервере — в базе через шов; в модульных тестах — в памяти. */
   tileStore?: TileStore;
+  /** Язык встречи и оформление установки (карточка 1.6). */
+  appearanceStore?: AppearanceStore;
+  /** Язык, выбранный человеком (карточка 1.6). */
+  userLanguageStore?: UserLanguageStore;
+  /** Чтение журнала (карточка 2.2); без него /api/journal отвечает 503. */
+  journal?: JournalReader;
+  /** Прошла ли установка (есть Мастер). Без неё установка считается прошедшей. */
+  installed?: () => Promise<boolean>;
+}
+
+interface Ctx {
+  version: string;
+  whoAmI: WhoAmI;
+  tiles: TileStore;
+  appearance: AppearanceStore;
+  languages: UserLanguageStore;
 }
 
 const MAX_BODY = 16 * 1024;
+/** Оформление с логотипом до 512 КБ в base64 (+⅓) и полями. */
+const MAX_BRAND_BODY = 720 * 1024;
 
-/** Адреса API каркаса (карточка 1.5). */
-const API_PATHS = new Set(['/api/me', '/api/tiles']);
+/** Адреса API каркаса (карточка 1.5) и языка и оформления (карточка 1.6). */
+const API_PATHS = new Set(['/api/me', '/api/tiles', '/api/brand', '/api/me/language', '/api/appearance']);
 
 function sendJson(res: ServerResponse, status: number, body: unknown, head: boolean): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -79,14 +83,14 @@ function sendJson(res: ServerResponse, status: number, body: unknown, head: bool
 
 class BodyTooLarge extends Error {}
 
-/** Тело JSON до MAX_BODY. Больше — BodyTooLarge: дальше не читаем, отвечает вызывающий (413). */
-function readJson(req: IncomingMessage): Promise<unknown> {
+/** Тело JSON до limit. Больше — BodyTooLarge: дальше не читаем, отвечает вызывающий (413). */
+function readJson(req: IncomingMessage, limit = MAX_BODY): Promise<unknown> {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks: Buffer[] = [];
     const onData = (chunk: Buffer): void => {
       size += chunk.length;
-      if (size > MAX_BODY) {
+      if (size > limit) {
         req.off('data', onData);
         req.off('end', onEnd);
         reject(new BodyTooLarge());
@@ -107,65 +111,136 @@ function readJson(req: IncomingMessage): Promise<unknown> {
   });
 }
 
-async function handleApi(
-  req: IncomingMessage,
-  res: ServerResponse,
-  path: string,
-  method: string,
-  version: string,
-  whoAmI: WhoAmI,
-  store: TileStore,
-): Promise<void> {
-  const head = method === 'HEAD';
-  const user = await whoAmI(req);
-  if (!user) {
-    sendJson(res, 401, { error: 'not-signed-in' }, head);
-    return;
-  }
-  if (path === '/api/me' && (method === 'GET' || head)) {
-    sendJson(res, 200, { user: { id: user.id, role: user.role }, canOpenSystem: canOpenSystem(user), version }, head);
-    return;
-  }
-  if (path === '/api/tiles' && (method === 'GET' || head)) {
-    sendJson(res, 200, { tiles: await tilesFor(store, user) }, head);
-    return;
-  }
-  if (path === '/api/tiles' && method === 'PUT') {
-    // Только JSON: форма с чужого сайта не может прислать application/json без разрешения CORS.
-    if (!(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) {
-      sendJson(res, 415, { error: 'json-only' }, false);
-      return;
-    }
-    let body: unknown;
-    try {
-      body = await readJson(req);
-    } catch (err) {
-      if (err instanceof BodyTooLarge) {
-        // Ответ уходит до закрытия соединения; остаток тела не читаем.
-        res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' });
-        res.end(JSON.stringify({ error: 'too-large' }), () => req.destroy());
-        return;
-      }
-      sendJson(res, 400, { error: 'bad-json' }, false);
-      return;
-    }
-    const order = (body as { order?: unknown } | null)?.order;
-    if (!Array.isArray(order)) {
-      sendJson(res, 400, { error: 'order-required' }, false);
-      return;
-    }
-    sendJson(res, 200, { tiles: await saveTiles(store, user, order) }, false);
-    return;
-  }
-  res.writeHead(405, { Allow: path === '/api/tiles' ? 'GET, HEAD, PUT' : 'GET, HEAD', 'Content-Type': 'text/plain; charset=utf-8' });
+function methodNotAllowed(res: ServerResponse, allow: string): void {
+  res.writeHead(405, { Allow: allow, 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Method Not Allowed');
 }
 
+/** Тело JSON или ответ с ошибкой (415/413/400) и undefined. Форма с чужого сайта не пришлёт application/json без CORS. */
+async function jsonBody(req: IncomingMessage, res: ServerResponse, limit = MAX_BODY): Promise<Record<string, unknown> | undefined> {
+  if (!(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) {
+    sendJson(res, 415, { error: 'json-only' }, false);
+    return undefined;
+  }
+  try {
+    const body = await readJson(req, limit);
+    if (body !== null && typeof body === 'object' && !Array.isArray(body)) return body as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof BodyTooLarge) {
+      // Ответ уходит до закрытия соединения; остаток тела не читаем.
+      res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' });
+      res.end(JSON.stringify({ error: 'too-large' }), () => req.destroy());
+      return undefined;
+    }
+    // ниже: 400
+  }
+  sendJson(res, 400, { error: 'bad-json' }, false);
+  return undefined;
+}
+
+/** Публичное: язык встречи и оформление нужны и экрану входа (Т04.19, Т04.22). Логотип — отдельным адресом. */
+async function brandInfo(ctx: Ctx): Promise<{ language: string; primary: string | null; logo: string | null }> {
+  const a = await ctx.appearance.get();
+  return { language: a.language, primary: a.primary, logo: a.logo ? `/brand/logo?v=${a.logo.version}` : null };
+}
+
+async function serveLogo(ctx: Ctx, res: ServerResponse, head: boolean): Promise<void> {
+  const { logo } = await ctx.appearance.get();
+  if (!logo) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not Found');
+    return;
+  }
+  res.writeHead(200, {
+    'Content-Type': logo.type,
+    'Cache-Control': 'no-cache',
+    'X-Content-Type-Options': 'nosniff',
+    // SVG открыт напрямую — ничего не исполняет и никуда не ходит.
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+    'Content-Disposition': 'inline; filename="logo"',
+  });
+  res.end(head ? undefined : logo.bytes);
+}
+
+async function handleApi(req: IncomingMessage, res: ServerResponse, path: string, method: string, ctx: Ctx): Promise<void> {
+  const head = method === 'HEAD';
+  const read = method === 'GET' || head;
+
+  if (path === '/api/brand') {
+    if (!read) return methodNotAllowed(res, 'GET, HEAD');
+    return sendJson(res, 200, await brandInfo(ctx), head);
+  }
+
+  const user = await ctx.whoAmI(req);
+  if (!user) return sendJson(res, 401, { error: 'not-signed-in' }, head);
+
+  switch (path) {
+    case '/api/me': {
+      if (!read) return methodNotAllowed(res, 'GET, HEAD');
+      const language = await languageFor(ctx.languages, ctx.appearance, user.id);
+      const system = canOpenSystem(user);
+      return sendJson(
+        res,
+        200,
+        // Версию работающей сборки видит только тот, кому открыт раздел «Система» (Т01.18, карточка 1.11).
+        { user: { id: user.id, role: user.role }, canOpenSystem: system, ...(system ? { version: ctx.version } : {}), language },
+        head,
+      );
+    }
+    case '/api/me/language': {
+      if (method !== 'PUT') return methodNotAllowed(res, 'PUT');
+      const body = await jsonBody(req, res);
+      if (!body) return;
+      if (!isLanguage(body['language'])) return sendJson(res, 400, { error: 'bad-language' }, false);
+      await ctx.languages.set(user.id, body['language']);
+      return sendJson(res, 200, { language: body['language'] }, false);
+    }
+    case '/api/tiles': {
+      if (read) return sendJson(res, 200, { tiles: await tilesFor(ctx.tiles, user) }, head);
+      if (method !== 'PUT') return methodNotAllowed(res, 'GET, HEAD, PUT');
+      const body = await jsonBody(req, res);
+      if (!body) return;
+      const order = body['order'];
+      if (!Array.isArray(order)) return sendJson(res, 400, { error: 'order-required' }, false);
+      return sendJson(res, 200, { tiles: await saveTiles(ctx.tiles, user, order) }, false);
+    }
+    case '/api/appearance': {
+      // Э89: язык встречи и оформление задаёт Мастер (Т04.22); у остальных — отказ.
+      if (!canOpenSystem(user)) return sendJson(res, 403, { error: 'forbidden' }, head);
+      if (read) return sendJson(res, 200, await brandInfo(ctx), head);
+      if (method !== 'PUT') return methodNotAllowed(res, 'GET, HEAD, PUT');
+      const body = await jsonBody(req, res, MAX_BRAND_BODY);
+      if (!body) return;
+      const current = await ctx.appearance.get();
+      let language = current.language;
+      if (body['language'] !== undefined) {
+        if (!isLanguage(body['language'])) return sendJson(res, 400, { error: 'bad-language' }, false);
+        language = body['language'];
+      }
+      const brand = parseBrand({ primary: body['primary'], logo: body['logo'] }, current, randomUUID());
+      if (!brand.ok) return sendJson(res, 400, { error: brand.error }, false);
+      await ctx.appearance.set({ language, primary: brand.primary, logo: brand.logo });
+      return sendJson(res, 200, await brandInfo(ctx), false);
+    }
+  }
+  sendJson(res, 404, { error: 'not-found' }, head);
+}
+
+async function rootTarget(req: IncomingMessage, installed: () => Promise<boolean>, whoAmI: WhoAmI): Promise<'/install' | '/home' | '/login'> {
+  if (!(await installed())) return '/install';
+  return (await whoAmI(req)) ? '/home' : '/login';
+}
+
 export function createHandler(version: string, isReady: Readiness, routes?: Routes, options: HandlerOptions = {}): Handler {
-  const page = renderVersionPage(version);
-  const whoAmI = options.whoAmI ?? nobody;
-  const store = options.tileStore ?? memoryTileStore();
+  const ctx: Ctx = {
+    version,
+    whoAmI: options.whoAmI ?? nobody,
+    tiles: options.tileStore ?? memoryTileStore(),
+    appearance: options.appearanceStore ?? memoryAppearanceStore(),
+    languages: options.userLanguageStore ?? memoryUserLanguageStore(),
+  };
   const webDir = options.webDir;
+  const installed = options.installed ?? (async () => true);
   return (req, res) => {
     const path = new URL(req.url ?? '/', 'http://localhost').pathname;
     const method = req.method ?? 'GET';
@@ -173,9 +248,19 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     // Вход, установщик, восстановление и статика интерфейса (карточка 1.3).
     if (routes?.(req, res, path, method)) return;
 
+    // Журнал: только чтение и только по праву (карточка 2.2).
+    if (isJournalPath(path)) {
+      handleJournal(req, res, path, method, ctx.whoAmI, options.journal).catch((err: unknown) => {
+        console.error(err);
+        if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+        else res.end();
+      });
+      return;
+    }
+
     // Только свои адреса API; прочих адресов нет вовсе (POST — 405, GET — 404 ниже), вход для этого не нужен.
     if (API_PATHS.has(path)) {
-      handleApi(req, res, path, method, version, whoAmI, store).catch((err: unknown) => {
+      handleApi(req, res, path, method, ctx).catch((err: unknown) => {
         console.error(err);
         if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
         else res.end();
@@ -186,6 +271,15 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     if (method !== 'GET' && method !== 'HEAD') {
       res.writeHead(405, { Allow: 'GET, HEAD', 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Method Not Allowed');
+      return;
+    }
+
+    if (path === '/brand/logo') {
+      serveLogo(ctx, res, method === 'HEAD').catch((err: unknown) => {
+        console.error(err);
+        if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+        else res.end();
+      });
       return;
     }
 
@@ -202,7 +296,20 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
 
     if (path === '/manifest.webmanifest') {
       // Установка как приложение (карточка 1.7, Н.02): манифест открыт и до входа — его читает и экран входа.
-      sendManifest(res, DEFAULT_BRAND, method === 'HEAD');
+      // Имя на языке встречи, цвет и логотип компании — из оформления установки (карточка 1.6).
+      ctx.appearance
+        .get()
+        .then((a) =>
+          sendManifest(
+            res,
+            { language: a.language, primary: a.primary, logo: a.logo ? { src: `/brand/logo?v=${a.logo.version}`, type: a.logo.type } : null },
+            method === 'HEAD',
+          ),
+        )
+        .catch((err: unknown) => {
+          console.error(err);
+          sendManifest(res, DEFAULT_BRAND, method === 'HEAD');
+        });
       return;
     }
 
@@ -222,17 +329,28 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     }
 
     if (path === '/') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(method === 'HEAD' ? undefined : page);
+      // Открытой страницы версии больше нет (карточка 1.11): версия — в /health и в разделе «Система».
+      // Свежая установка — на установщик, вошедший — на главный экран, остальные — на вход. Адрес ровно один из трёх.
+      rootTarget(req, installed, ctx.whoAmI)
+        .then((location) => {
+          res.writeHead(302, { Location: location, 'Cache-Control': 'no-store' });
+          res.end();
+        })
+        .catch((err: unknown) => {
+          console.error(err);
+          if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+          else res.end();
+        });
       return;
     }
 
     if (webDir !== undefined && isSpaPath(path)) {
       // Разделы — только после входа: без сессии сразу на экран входа (Э01), адрес ровно /login.
-      whoAmI(req)
-        .then((user) => {
+      ctx.whoAmI(req)
+        .then(async (user) => {
           if (user) {
-            serveSpaIndex(webDir, res, method === 'HEAD');
+            // Страница сразу на языке человека (Т04.23), ещё до запросов интерфейса.
+            serveSpaIndex(webDir, res, method === 'HEAD', await languageFor(ctx.languages, ctx.appearance, user.id));
             return;
           }
           res.writeHead(302, { Location: '/login', 'Cache-Control': 'no-store' });
@@ -306,15 +424,23 @@ export async function startServer(
 ): Promise<{ server: Server; version: string }> {
   const version = resolveVersion(env);
   await migrateWithRetry(db, options);
-  const auth = await db.openAuth();
+  // Журнал — до входа: действие входа без записи в журнал невозможно (карточка 2.2).
+  const journal = await db.openJournal(journalOptionsFromEnv(env));
+  const auth = await db.openAuth(journal);
   const webRoot = options.webRoot ?? resolveWebRoot(env);
-  const routes = createRoutes({ auth, webRoot });
+  const appearanceStore = dbAppearanceStore(db);
+  // Экраны входа сразу на языке встречи (Т04.22).
+  const routes = createRoutes({ auth, people: db.openPeople(), webRoot, pageLanguage: async () => (await appearanceStore.get()).language });
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
-    createHandler(version, () => db.isReady(), routes, {
+    createHandler(version, async () => (await db.isReady()) && (await journal.isReady()), routes, {
       webDir: webRoot,
       whoAmI: whoAmIFromSession(auth),
       tileStore: dbTileStore(db),
+      appearanceStore,
+      userLanguageStore: dbUserLanguageStore(db),
+      journal,
+      installed: () => auth.hasMaster(),
     }),
   );
   server.listen(port, env['HOST']);

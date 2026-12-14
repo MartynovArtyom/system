@@ -5,7 +5,8 @@
 // Вход приглашённого человека (не Мастера) — signInAsInvitedUser в support/people.ts (карточка 1.4).
 
 import type { Browser, BrowserContext, Page } from '@playwright/test';
-import { loginAsMaster } from './install';
+import { browserFetch } from './browser-api';
+import { holdMasterSession, loginAsMaster } from './install';
 import { HOME } from './paths';
 
 // Cookie входа Мастера в этом процессе: чтобы не упираться в ограничение частоты входов,
@@ -15,10 +16,12 @@ let masterCookies: Awaited<ReturnType<BrowserContext['cookies']>> | undefined;
 /** Вход Мастера; страница остаётся там, куда привёл вход (fresh: заново через Э01, иначе — сразу на Э10). */
 export async function signInAsMaster(page: Page, browser: Browser, { fresh = false } = {}): Promise<void> {
   if (masterCookies && !fresh) {
+    await holdMasterSession(page.context());
     await page.context().addCookies(masterCookies);
     await page.goto(HOME);
-    // Сессию мог погасить тест выхода (Т04.23): тогда входим заново.
-    if (!(await page.getByTestId('login-form').isVisible())) return;
+    // Сессию мог погасить выход (Т04.23) или восстановление запасным кодом: проверяем по серверу, иначе входим заново.
+    const me = await browserFetch(page, '/api/me');
+    if (me.status >= 200 && me.status < 300) return;
   }
   await loginAsMaster(page, browser);
   masterCookies = await page.context().cookies();

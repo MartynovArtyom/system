@@ -32,10 +32,11 @@ export function Link(props: { to: string; className?: string; testId?: string; c
  * Поиска и «Уведомлений» на этом этапе нет (договор в карточке 1.5).
  */
 function Corridor(): ReactNode {
-  const { tr, tiles } = useApp();
+  const { tr, tiles, brand } = useApp();
   const pinned = tiles.filter((x) => x.group === 'pinned');
   return (
     <nav className="corridor" aria-label={tr('corridor')} data-testid="corridor">
+      {brand.logo && <img className="brand-logo" src={brand.logo} alt={tr('logoAlt')} data-testid="brand-logo" />}
       <Link to="/home" className="corridor-home" testId="nav-home">
         {tr('home')}
       </Link>

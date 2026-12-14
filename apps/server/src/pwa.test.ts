@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
+import { memoryAppearanceStore } from './appearance.js';
 import { renderManifest } from './pwa.js';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
@@ -37,6 +38,22 @@ describe('установка как приложение (Н.02, карточк�
     const m = renderManifest({ language: 'uk', primary: '#1f6f5c', logo: { src: '/brand/logo?v=1', type: 'image/png' } });
     expect(m).toMatchObject({ name: 'Система', lang: 'uk', theme_color: '#1f6f5c' });
     expect((m['icons'] as { src: string }[])[0]?.src).toBe('/brand/logo?v=1');
+  });
+
+  it('сервер берёт для манифеста оформление, заданное Мастером в Э89', async () => {
+    const appearanceStore = memoryAppearanceStore();
+    await appearanceStore.set({ language: 'uk', primary: '#1f6f5c', logo: { type: 'image/svg+xml', bytes: Buffer.from('<svg/>'), version: 'v7' } });
+    const s = createServer(createHandler(SHA, async () => true, undefined, { appearanceStore }));
+    await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+    try {
+      const m = (await (await fetch(`http://127.0.0.1:${(s.address() as AddressInfo).port}/manifest.webmanifest`)).json()) as Record<string, unknown> & {
+        icons: { src: string; type: string }[];
+      };
+      expect(m).toMatchObject({ name: 'Система', lang: 'uk', theme_color: '#1f6f5c' });
+      expect(m.icons[0]).toMatchObject({ src: '/brand/logo?v=v7', type: 'image/svg+xml' });
+    } finally {
+      await new Promise<void>((r) => s.close(() => r()));
+    }
   });
 
   it('service worker отдаётся с версией работающей сборки и без кэша', async () => {

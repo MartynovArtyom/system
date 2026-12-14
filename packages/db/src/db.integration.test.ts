@@ -1,9 +1,10 @@
 // Интеграционные тесты шва на настоящем PostgreSQL (карточка 1.1, п. 6).
 // Адрес тестовой базы — TEST_DATABASE_URL (в CI — сервис postgres задачи ci). В CI без него тесты
 // падают, а не пропускаются; локально без него пропускаются с пометкой.
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { DB_UNAVAILABLE, DEFAULT_MIGRATIONS_DIR, listMigrations, openDatabase } from './index.js';
@@ -79,6 +80,39 @@ describe.skipIf(url === '')('шов к базе на настоящем PostgreS
     } finally {
       await a.close();
       await b.close();
+    }
+  });
+
+  // Карточка 1.13: живая установка обновляется. Порядок — как миграции сливались в main (packages/db/migration-order.txt):
+  // база на каждом прежнем состоянии списка (в том числе «все, кроме последней») поднимается на текущей сборке.
+  it('обновление живой установки: с каждого прежнего состояния списка слияния применяются только новые миграции', async () => {
+    const orderText = await readFile(fileURLToPath(new URL('../migration-order.txt', import.meta.url)), 'utf8');
+    const order = orderText
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l !== '' && !l.startsWith('#'));
+    expect(order.length).toBeGreaterThan(1);
+    for (let k = order.length - 1; k >= 1; k--) {
+      await resetSchema();
+      const dir = await mkdtemp(join(tmpdir(), 'system-upgrade-'));
+      try {
+        for (const name of order.slice(0, k)) await copyFile(join(DEFAULT_MIGRATIONS_DIR, `${name}.sql`), join(dir, `${name}.sql`));
+        const before = openDatabase({ connectionString: url }, { migrationsDir: dir, log: quiet });
+        try {
+          expect(await before.migrate()).toEqual(order.slice(0, k));
+        } finally {
+          await before.close();
+        }
+        const after = openDatabase({ connectionString: url }, { log: quiet });
+        try {
+          expect(await after.migrate(), `обновление со списка из ${k}`).toEqual(order.slice(k));
+          expect(await after.isReady()).toBe(true);
+        } finally {
+          await after.close();
+        }
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     }
   });
 
@@ -167,6 +201,47 @@ describe.skipIf(url === '')('плитки главного экрана в ба�
       await expect(db.tiles.set('6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d03', ['cabinet'])).rejects.toThrow();
       await admin.query(`DELETE FROM "user" WHERE id = $1`, [a]);
       expect(await db.tiles.get(a)).toBeUndefined();
+    } finally {
+      await db.close();
+    }
+  });
+});
+
+describe.skipIf(url === '')('язык и оформление в базе (карточка 1.6)', () => {
+  const admin = new pg.Client({ connectionString: url });
+  beforeAll(async () => {
+    await admin.connect();
+    await admin.query('DROP SCHEMA public CASCADE');
+    await admin.query('CREATE SCHEMA public');
+  });
+  afterAll(async () => {
+    await admin.end();
+  });
+
+  it('язык человека и оформление установки сохраняются; база не берёт чужой язык и большой логотип', async () => {
+    const db = openDatabase({ connectionString: url }, { log: quiet });
+    try {
+      await db.migrate();
+      const id = '6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d03';
+      await admin.query(`INSERT INTO "user" (id, name, email, "emailVerified") VALUES ($1, $2, $2, false)`, [id, 'l@example.test']);
+      expect(await db.userLanguage.get(id)).toBeUndefined();
+      await db.userLanguage.set(id, 'uk');
+      expect(await db.userLanguage.get(id)).toBe('uk');
+      await expect(db.userLanguage.set(id, 'ru')).rejects.toThrow();
+      // Язык — только у существующего человека (внешний ключ на "user"), уходит вместе с ним.
+      await expect(db.userLanguage.set('6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d05', 'uk')).rejects.toThrow();
+      await admin.query(`DELETE FROM "user" WHERE id = $1`, [id]);
+      expect(await db.userLanguage.get(id)).toBeUndefined();
+
+      expect(await db.appearance.get()).toBeUndefined();
+      const logo = { type: 'image/png', bytes: Buffer.from([137, 80, 78, 71]), version: '6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d04' };
+      await db.appearance.set({ language: 'en', primary: '#1f6f5c', logo });
+      expect(await db.appearance.get()).toEqual({ language: 'en', primary: '#1f6f5c', logo });
+      await db.appearance.set({ language: 'uk', primary: null, logo: null });
+      expect(await db.appearance.get()).toEqual({ language: 'uk', primary: null, logo: null });
+      // Оформление одно на установку: повторное сохранение перезаписывает ту же запись.
+      expect((await admin.query('SELECT count(*)::int AS n FROM installation_appearance')).rows[0]).toEqual({ n: 1 });
+      await expect(db.appearance.set({ language: 'en', primary: null, logo: { ...logo, bytes: Buffer.alloc(524289) } })).rejects.toThrow();
     } finally {
       await db.close();
     }

@@ -4,10 +4,12 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Browser, BrowserContext } from '@playwright/test';
+import type { Browser, BrowserContext, Request as PwRequest } from '@playwright/test';
 import { expect, test } from '../../support/test';
+import { browserFetch, expectSessionCarried } from './support/browser-api';
 import { expectSignedIn, newPassword, runInstaller, submitLogin, type MasterState } from './support/install';
-import { HOME, SYSTEM_PEOPLE } from './support/paths';
+import { HOME, INSTALL, LOGIN, SYSTEM_PEOPLE } from './support/paths';
+import { JOURNAL_API } from '../stage2/support/paths';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -37,6 +39,10 @@ type Install = { name: string; port: number; base: string; envDir: string; maste
 const suffix = randomBytes(3).toString('hex');
 const A: Install = { name: `system-a-${suffix}`, port: 3101, base: 'http://127.0.0.1:3101', envDir: '' };
 const B: Install = { name: `system-b-${suffix}`, port: 3102, base: 'http://127.0.0.1:3102', envDir: '' };
+// Третья, отдельная свежая установка — только для теста карточки 1.12 (установщик при обновлении страницы).
+const C: Install = { name: `system-c-${suffix}`, port: 3103, base: 'http://127.0.0.1:3103', envDir: '' };
+// Четвёртая свежая установка — только для теста записи журнала о перевыпуске запасного кода (карточка 2.0).
+const D: Install = { name: `system-d-${suffix}`, port: 3104, base: 'http://127.0.0.1:3104', envDir: '' };
 
 // Идентификатор записи: UUID или длинный шестнадцатеричный/числовой код. В пути — только сегмент целиком.
 const ID_IN_PATH = /\/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\d+)(?:\/|$)/i;
@@ -115,7 +121,7 @@ function bothInstalls(browser: Browser): Promise<void> {
 }
 
 test.afterAll(() => {
-  for (const inst of [A, B]) {
+  for (const inst of [A, B, C, D]) {
     try {
       down(inst);
     } catch (e) {
@@ -228,7 +234,16 @@ test('Т01.04: из установки А нельзя найти или отк�
     const dataB = new Set<string>();
     const idPathsB = new Set<string>();
     const idsB = new Set<string>();
-    const reads: Promise<void>[] = [];
+    // Тела ответов читаются по странице: после перехода и networkidle ждём все чтения этой страницы, и только
+    // потом идём дальше, так что тело не обрывается следующим переходом (зависание в run 49165829216).
+    // Чтение не гонится с таймером: оно кончается либо телом, либо событием requestfailed этого запроса
+    // (тело оборвано). Непрочитанные тела считаются и пишутся в отчёт; тело ответа по адресу с id обязано
+    // быть прочитано. Если чтение не кончилось за 30 с — тест падает, а не идёт дальше без него.
+    type Read = { path: string; done: Promise<'read' | 'failed'> };
+    let reads: Read[] = [];
+    const unread: string[] = [];
+    const failedSignals = new Map<PwRequest, () => void>();
+    pageB.on('requestfailed', (req) => failedSignals.get(req)?.());
     pageB.on('response', (r) => {
       const u = new URL(r.url());
       const kind = r.request().resourceType();
@@ -237,22 +252,42 @@ test('Т01.04: из установки А нельзя найти или отк�
       const path = u.pathname + u.search;
       dataB.add(path);
       if (ID_IN_PATH.test(u.pathname)) idPathsB.add(path);
-      reads.push(
-        r.text().then(
-          (body) => {
-            for (const m of body.matchAll(ID_IN_BODY)) idsB.add(m[0].toLowerCase());
-          },
-          () => undefined,
-        ),
+      const failed = new Promise<'failed'>((resolve) => failedSignals.set(r.request(), () => resolve('failed')));
+      const body = r.text().then(
+        (text) => {
+          for (const m of text.matchAll(ID_IN_BODY)) idsB.add(m[0].toLowerCase());
+          return 'read' as const;
+        },
+        () => 'failed' as const,
       );
+      reads.push({ path, done: Promise.race([body, failed]) });
     });
+    const settleReads = async () => {
+      const batch = reads;
+      reads = [];
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      const outcome = await Promise.race([
+        Promise.all(batch.map(async (r) => ({ path: r.path, how: await r.done }))),
+        new Promise<null>((resolve) => {
+          deadline = setTimeout(() => resolve(null), 30_000);
+        }),
+      ]).finally(() => clearTimeout(deadline));
+      expect(outcome, `чтение тел ответов ${B.name} не закончилось за 30 с: ${batch.map((r) => r.path).join(', ')}`).not.toBeNull();
+      for (const r of outcome!) if (r.how === 'failed') unread.push(r.path);
+    };
     await submitLogin(pageB, B.master!.email, B.master!.password);
     await expectSignedIn(pageB);
+    await pageB.waitForLoadState('networkidle');
+    await settleReads();
     for (const path of [HOME, SYSTEM_PEOPLE]) {
       await pageB.goto(path);
       await pageB.waitForLoadState('networkidle');
+      await settleReads();
     }
-    await Promise.all(reads);
+    test.info().annotations.push({ type: 'непрочитанные тела', description: `${unread.length}${unread.length ? `: ${unread.join(', ')}` : ''}` });
+    console.log(`Т01.04: непрочитанных тел ответов ${B.name}: ${unread.length}${unread.length ? ` (${unread.join(', ')})` : ''}`);
+    const unreadWithId = unread.filter((path) => idPathsB.has(path));
+    expect(unreadWithId, `тела ответов ${B.name} по адресам с идентификатором не прочитаны — их утечку не проверить`).toEqual([]);
     expect(dataB.size, `интерфейс ${B.name} не сделал ни одного запроса данных (fetch/xhr) на ${HOME} и ${SYSTEM_PEOPLE}`).toBeGreaterThan(0);
     expect(idsB.size, `в ответах данных ${B.name} нет ни одного идентификатора записи — проверять нечего`).toBeGreaterThan(0);
 
@@ -267,12 +302,17 @@ test('Т01.04: из установки А нельзя найти или отк�
       const pageA = await ctxA.newPage();
       await submitLogin(pageA, A.master!.email, A.master!.password);
       await expectSignedIn(pageA);
+      // Запросы — из страницы А (browserFetch): клиент запросов Playwright по http не шлёт cookie сессии
+      // с признаком Secure, и ответ «не вошёл» скрыл бы утечку. Сначала свой разрешённый запрос А проходит.
+      await expectSessionCarried(pageA, `Мастер ${A.name}`, async () => {
+        await pageA.goto(`${A.base}${HOME}`);
+      });
       for (const path of dataB) {
-        const answer = await ctxA.request.get(`${A.base}${path}`, { failOnStatusCode: false, maxRedirects: 0 });
+        const answer = await browserFetch(pageA, `${A.base}${path}`);
         if (idPathsB.has(path)) {
-          expect([403, 404], `${A.name} отдал запись ${B.name} по ${path}: ${answer.status()}`).toContain(answer.status());
+          expect([403, 404], `${A.name} отдал запись ${B.name} по ${path}: ${answer.status}`).toContain(answer.status);
         }
-        const body = (await answer.text()).toLowerCase();
+        const body = answer.text.toLowerCase();
         const leaked = [...idsB].filter((id) => body.includes(id));
         expect(leaked, `${A.name} по ${path} вернул идентификаторы записей ${B.name}`).toEqual([]);
       }
@@ -281,5 +321,150 @@ test('Т01.04: из установки А нельзя найти или отк�
     }
   } finally {
     await ctxB.close();
+  }
+});
+
+// Карточка 1.12 (#89): на шаге 2 установщика (запасной код) обновление страницы или повторное открытие /install
+// тем же браузером, пока Мастер не отметил «код сохранён», возвращает на шаг с кодом: код виден снова или выпущен
+// новый, а прежний тогда не работает. Без сессии Мастера /install отвечает «уже установлено» и кода не показывает.
+// Идёт на своей свежей установке C (тот же образ и тот же способ подъёма), поэтому в этом файле и под TWO_INSTALLS=1.
+// Пометка «ждём падения» — в tests/expected-fail.json под карточкой 1.12.
+test('Т01.13–Т01.15: пока Мастер не подтвердил запасной код, обновление и повторное открытие установщика возвращают шаг с кодом; без сессии Мастера установщик закрыт', async ({ browser }) => {
+  test.setTimeout(300_000);
+  expect(SHA, 'EXPECTED_SHA должен быть полным хешем образа system:<хеш>').toMatch(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
+  up(C);
+  const ctx = await context(browser, C);
+  try {
+    const page = await ctx.newPage();
+    await page.goto(INSTALL);
+    await expect(page.getByTestId('installer-create'), 'на свежей установке нет формы создания Мастера').toBeVisible();
+    const email = `master-${randomBytes(4).toString('hex')}@example.com`;
+    await page.getByTestId('installer-email').fill(email);
+    await page.getByTestId('installer-password').fill(newPassword());
+    await page.getByTestId('installer-create').click();
+    const codeBox = page.getByTestId('recovery-code');
+    await expect(codeBox, 'после «Создать Мастера» нет запасного кода').toBeVisible();
+    const shown = [(await codeBox.innerText()).trim()];
+    expect(shown[0], 'запасной код пустой').not.toBe('');
+
+    // Не отмечая «код сохранён»: обновить страницу, затем открыть /install заново.
+    for (const [how, go] of [
+      ['обновления страницы', () => page.reload()],
+      ['повторного открытия /install', () => page.goto(INSTALL)],
+    ] as const) {
+      await go();
+      await expect(page.getByTestId('installer-closed'), `после ${how} установщик ответил «уже установлено», шаг с кодом потерян`).toHaveCount(0);
+      await expect(codeBox, `после ${how} нет шага с запасным кодом`).toBeVisible();
+      const code = (await codeBox.innerText()).trim();
+      expect(code, `после ${how} запасной код пустой`).not.toBe('');
+      shown.push(code);
+    }
+
+    // Без сессии Мастера: «уже установлено», кода нет.
+    const anon = await context(browser, C);
+    try {
+      const other = await anon.newPage();
+      await other.goto(INSTALL);
+      await expect(other.getByTestId('installer-closed'), 'без сессии Мастера /install не ответил «уже установлено»').toBeVisible();
+      await expect(other.getByTestId('recovery-code'), 'без сессии Мастера /install показал запасной код').toHaveCount(0);
+    } finally {
+      await anon.close();
+    }
+
+    // Мастер подтверждает последний показанный код, установщик доходит до «готово».
+    await page.getByTestId('recovery-code-saved').check();
+    await page.getByTestId('installer-next').click();
+    await expect(page.getByTestId('installer-done'), 'после подтверждения кода нет шага «готово»').toBeVisible();
+
+    // Прежние коды, если вместо них выпущен новый, не работают; последний показанный — работает.
+    const last = shown[shown.length - 1]!;
+    const tryCode = async (code: string) => {
+      const c = await context(browser, C);
+      try {
+        const p = await c.newPage();
+        await p.goto(LOGIN);
+        await p.getByTestId('login-recover-link').click();
+        await p.getByTestId('recover-code').fill(code);
+        await p.getByTestId('recover-check').click();
+        const ok = p.getByTestId('recover-new-password');
+        const err = p.getByTestId('recover-error');
+        await expect(ok.or(err), 'восстановление по коду не дало ни шага нового пароля, ни ошибки').toBeVisible();
+        return await ok.isVisible();
+      } finally {
+        await c.close();
+      }
+    };
+    for (const old of new Set(shown.filter((c) => c !== last))) {
+      expect(await tryCode(old), 'вместо прежнего кода выпущен новый, а прежний всё ещё восстанавливает доступ').toBe(false);
+    }
+    expect(await tryCode(last), 'последний показанный установщиком запасной код не восстанавливает доступ').toBe(true);
+  } finally {
+    await ctx.close();
+  }
+});
+
+// Карточка 2.0 (#74), запись журнала install.recovery-code-reissued (код — вторая часть журнала, карточка 2.2):
+// установщик при возврате на шаг с кодом (обновление страницы, повторное открытие /install) выпускает новый запасной
+// код — это действие пишется в журнал: кто — Мастер, объект — его учётная запись (user), изменение «backup»:
+// valid → replaced; самого кода (ни прежнего, ни нового) в записи нет. Сценарий тот же, что в тесте 1.12, но на своей
+// свежей установке D: установщик проходится один раз на установку. Журнал читается запросом из страницы Мастера
+// (cookie Secure: только browserFetch), формат — GET /api/journal → { entries: JournalEntry[] } (packages/db/src/journal.ts).
+// Пометка «ждём падения» — в tests/expected-fail.json под карточкой 2.2.
+test('Т13.02, Т13.04: перевыпуск запасного кода в установщике даёт запись журнала — кто Мастер, объект его учётная запись, код действовал → заменён, самого кода в записи нет', async ({ browser }) => {
+  test.setTimeout(300_000);
+  expect(SHA, 'EXPECTED_SHA должен быть полным хешем образа system:<хеш>').toMatch(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
+  up(D);
+  const ctx = await context(browser, D);
+  try {
+    const page = await ctx.newPage();
+    await page.goto(INSTALL);
+    await expect(page.getByTestId('installer-create'), 'на свежей установке нет формы создания Мастера').toBeVisible();
+    const email = `master-${randomBytes(4).toString('hex')}@example.com`;
+    await page.getByTestId('installer-email').fill(email);
+    await page.getByTestId('installer-password').fill(newPassword());
+    await page.getByTestId('installer-create').click();
+    const codeBox = page.getByTestId('recovery-code');
+    await expect(codeBox, 'после «Создать Мастера» нет запасного кода').toBeVisible();
+    const shown = [(await codeBox.innerText()).trim()];
+    for (const go of [() => page.reload(), () => page.goto(INSTALL)]) {
+      await go();
+      await expect(codeBox, 'после возврата на установщик нет шага с запасным кодом').toBeVisible();
+      shown.push((await codeBox.innerText()).trim());
+    }
+    const reissued = shown.slice(1).filter((code, i) => code !== shown[i]).length;
+    expect(reissued, 'при возврате на шаг с кодом установщик не выпустил новый код — записи перевыпуска нечего проверять').toBeGreaterThan(0);
+    await page.getByTestId('recovery-code-saved').check();
+    await page.getByTestId('installer-next').click();
+    await expect(page.getByTestId('installer-done'), 'после подтверждения кода нет шага «готово»').toBeVisible();
+
+    // Записи журнала глазами Мастера (его сессия — из установщика).
+    type Entry = { action?: string; who?: string; object?: { type?: string; id?: string | null } | null; change?: Record<string, { before?: unknown; after?: unknown }> };
+    const read = async (query: string): Promise<{ text: string; entries: Entry[] }> => {
+      const res = await browserFetch(page, `${JOURNAL_API}${query}`);
+      expect(res.status, `GET ${JOURNAL_API}${query} от Мастера не отдал записи`).toBe(200);
+      const body = JSON.parse(res.text) as { entries?: Entry[] } | Entry[];
+      return { text: res.text, entries: Array.isArray(body) ? body : (body.entries ?? []) };
+    };
+    const action = 'install.recovery-code-reissued';
+    let found: Entry[] = [];
+    const deadline = Date.now() + 20_000;
+    do {
+      found = (await read(`?action=${encodeURIComponent(action)}&pageSize=100`)).entries.filter((e) => e.action === action);
+      if (found.length >= reissued) break;
+      await page.waitForTimeout(1_000);
+    } while (Date.now() < deadline);
+    expect(found.length, `в журнале записей «${action}» не столько, сколько раз установщик выпустил новый код (${reissued})`).toBe(reissued);
+    for (const e of found) {
+      expect(e.who ?? '', `в записи «${action}» кто — не Мастер`).toContain(email);
+      expect(e.object?.type, `в записи «${action}» объект — не учётная запись (user)`).toBe('user');
+      expect(e.change?.backup, `в записи «${action}» нет изменения «backup»: valid → replaced`).toEqual({ before: 'valid', after: 'replaced' });
+    }
+    // Самого кода нет ни в одной записи журнала: ни прежних, ни последнего.
+    const all = await read('?pageSize=100');
+    for (const code of new Set(shown)) {
+      expect(all.text.includes(code), 'запасной код попал в журнал').toBe(false);
+    }
+  } finally {
+    await ctx.close();
   }
 });

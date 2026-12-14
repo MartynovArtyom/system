@@ -15,8 +15,34 @@ import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
-const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/system'];
+const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/system', '/system/appearance'];
 const CLICKABLE = 'a[href], button, [role="menuitem"]';
+
+/** Журнал с одной записью (карточка 2.2): у экрана Э87 есть что открыть. Право проверяют тесты сервера и ядра. */
+const fakeJournal = {
+  async list() {
+    return {
+      entries: [
+        {
+          id: '11111111-1111-4111-8111-111111111111',
+          when: '2026-12-13T10:00:00.000Z',
+          action: 'auth.sign-in',
+          who: 'master@example.com',
+          whoId: null,
+          via: null,
+          object: null,
+          change: { session: { before: 'none', after: 'open' } },
+        },
+      ],
+      total: 1,
+      page: 1,
+      pageSize: 50,
+    };
+  },
+  async get() {
+    return null;
+  },
+};
 
 let outDir: string;
 let server: Server;
@@ -30,7 +56,7 @@ beforeAll(async () => {
     logLevel: 'error',
     build: { outDir, emptyOutDir: true },
   });
-  server = createServer(createHandler(SHA, async () => true, undefined, { webDir: outDir, whoAmI: stubWhoAmI }));
+  server = createServer(createHandler(SHA, async () => true, undefined, { webDir: outDir, whoAmI: stubWhoAmI, journal: fakeJournal }));
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   // В CI модульные тесты идут до установки браузера Playwright; тогда берётся Chrome, который уже стоит на машине.
@@ -211,6 +237,33 @@ describe('телефон (Э99, Т04.31, карточка 1.7)', () => {
   }, 120_000);
 });
 
+describe('версия в разделе «Система» (Т01.18, карточка 1.11)', () => {
+  it('Мастер видит полный хеш в «Системе»; у сотрудника его нет ни на одной странице', async () => {
+    const context = await browser.newContext();
+    try {
+      await context.addCookies([{ name: 'system-stub-user', value: 'master', url: base }]);
+      const page = await context.newPage();
+      await page.goto(`${base}/system`);
+      expect(await page.getByTestId('system-version').innerText()).toContain(SHA);
+    } finally {
+      await context.close();
+    }
+    const other = await browser.newContext();
+    try {
+      await other.addCookies([{ name: 'system-stub-user', value: 'employee:t0118', url: base }]);
+      const page = await other.newPage();
+      for (const path of ['/home', '/cabinet', '/cabinet/settings', '/system']) {
+        await page.goto(base + path);
+        await page.getByTestId('home').or(page.locator('main')).first().waitFor();
+        expect(await page.getByTestId('system-version').count(), path).toBe(0);
+        expect(await page.content(), path).not.toContain(SHA);
+      }
+    } finally {
+      await other.close();
+    }
+  }, 60_000);
+});
+
 describe('права и сбои в интерфейсе (карточка 1.5)', () => {
   it('Т04.11: у сотрудника нет плитки «Система», а адрес /system уводит на главный экран', async () => {
     const context = await browser.newContext();
@@ -249,4 +302,32 @@ describe('права и сбои в интерфейсе (карточка 1.5)'
       await context.close();
     }
   }, 60_000);
+});
+
+describe('язык на всех экранах (Т04.21)', () => {
+  it('в английском нет кириллицы, в украинском она есть и текст другой; ключей словаря в сыром виде нет', async () => {
+    const context = await browser.newContext();
+    await context.addCookies([{ name: 'system-stub-user', value: 'master:lang-check', url: base }]);
+    const page = await context.newPage();
+    const texts: Record<string, string> = {};
+    for (const lang of ['en', 'uk'] as const) {
+      await page.goto(`${base}/home`);
+      await page.getByTestId(`lang-${lang}`).click();
+      await expect.poll(() => page.evaluate(() => document.documentElement.lang)).toBe(lang);
+      for (const url of START) {
+        await page.goto(base + url);
+        await page.waitForSelector('main');
+        expect(await page.evaluate(() => document.documentElement.lang), url).toBe(lang);
+        const text = (await page.locator('body').innerText()).replace(/\s+/g, ' ');
+        if (lang === 'en') expect(text, url).not.toMatch(/[А-Яа-яЁёІіЇїЄєҐґ]/);
+        else {
+          expect(text, url).toMatch(/[А-Яа-яЁёІіЇїЄєҐґ]/);
+          expect(text, url).not.toBe(texts[url]);
+        }
+        expect(text, url).not.toMatch(/(^|\s)[a-z][a-z0-9_]*(\.[a-z0-9_]+)+(\s|$)/i);
+        texts[url] = text;
+      }
+    }
+    await context.close();
+  }, 120_000);
 });

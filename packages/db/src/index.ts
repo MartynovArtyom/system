@@ -6,19 +6,66 @@ import pg from 'pg';
 import { runner } from 'node-pg-migrate';
 import { toPoolConfig, type DatabaseConfig } from './config.js';
 import { createAuth, type Auth } from './auth.js';
+import { isUuid, openJournalStore, type Journal, type JournalOptions } from './journal.js';
+import { createPeople, type People } from './people.js';
 
 export { databaseConfigFromEnv, type DatabaseConfig } from './config.js';
 export {
   AUTH_BASE_PATH,
+  INSTALL_PENDING_TTL_MS,
+  LOGIN_PROVIDERS,
   MAX_PASSWORD_LENGTH,
+  SOCIAL_CALLBACK,
+  SOCIAL_ERROR_CALLBACK,
   MIN_PASSWORD_LENGTH,
   isValidEmail,
   isValidPassword,
   type Auth,
   type CreateMasterResult,
+  type LoginProvider,
+  type LoginSettings,
   type RedeemResult,
   type SignedInUser,
 } from './auth.js';
+export {
+  DEFAULT_PAGE_SIZE,
+  HIDDEN,
+  JOURNAL_ACTIONS,
+  JOURNAL_APP_ROLE,
+  JOURNAL_DATABASE,
+  JOURNAL_FORBIDDEN,
+  JOURNAL_UNAVAILABLE,
+  MAX_PAGE_SIZE,
+  JournalForbiddenError,
+  JournalUnavailableError,
+  isJournalAction,
+  isUuid,
+  journalOptionsFromEnv,
+  sanitizeChange,
+  type FieldChange,
+  type Journal,
+  type JournalAction,
+  type JournalEntry,
+  type JournalOptions,
+  type JournalPage,
+  type JournalQuery,
+  type JournalRecord,
+  type JournalViewer,
+  type JsonValue,
+} from './journal.js';
+export {
+  MAIL_KEY_SECRET,
+  type AcceptInvitationResult,
+  type CreateInvitationResult,
+  type InvitationLookup,
+  type MailSettingsForSend,
+  type MailSettingsInput,
+  type MailSettingsView,
+  type PendingInvitation,
+  type People,
+  type Person,
+} from './people.js';
+export { INVITE_TTL_MS, type InviteState } from './invite-token.js';
 
 /** Таблица, где node-pg-migrate отмечает применённые миграции. */
 const MIGRATIONS_TABLE = 'pgmigrations';
@@ -66,9 +113,32 @@ export interface TileRepository {
   set(userId: string, order: readonly string[]): Promise<void>;
 }
 
+/** Язык, выбранный человеком (карточка 1.6). */
+export interface UserLanguageRepository {
+  get(userId: string): Promise<string | undefined>;
+  set(userId: string, language: string): Promise<void>;
+}
+
+/** Язык встречи и оформление установки (карточка 1.6). Проверку значений делает сервер; база держит ограничения. */
+export interface StoredAppearance {
+  readonly language: string;
+  readonly primary: string | null;
+  readonly logo: { readonly type: string; readonly bytes: Buffer; readonly version: string } | null;
+}
+
+export interface AppearanceRepository {
+  /** undefined — Мастер ещё ничего не сохранял. */
+  get(): Promise<StoredAppearance | undefined>;
+  set(value: StoredAppearance): Promise<void>;
+}
+
 export interface Database {
   /** Плитки главного экрана (карточка 1.5). */
   readonly tiles: TileRepository;
+  /** Язык человека (карточка 1.6). */
+  readonly userLanguage: UserLanguageRepository;
+  /** Язык встречи и оформление установки (карточка 1.6). */
+  readonly appearance: AppearanceRepository;
   /**
    * Применить новые миграции. Повторный запуск ничего не меняет. Возвращает имена применённых сейчас.
    * Нет соединения с базой — ошибка с code = DB_UNAVAILABLE; ошибка миграции — как есть.
@@ -76,8 +146,16 @@ export interface Database {
   migrate(): Promise<string[]>;
   /** База отвечает и все миграции из папки применены. Не бросает: при любой ошибке — false. */
   isReady(): Promise<boolean>;
-  /** Вход, установщик и запасной код (карточка 1.3). Вызывать после migrate(). */
-  openAuth(): Promise<Auth>;
+  /**
+   * Журнал действий (карточка 2.2): создать базу журнала, если её нет, применить её миграции, открыть под
+   * учётной записью приложения (только INSERT и SELECT). Вызывать после migrate(). Не хватает прав — ошибка.
+   * Право читать журнал — у Мастера (проверка внутри, Т11.03).
+   */
+  openJournal(options?: JournalOptions): Promise<Journal>;
+  /** Вход, установщик и запасной код (карточка 1.3); каждое действие пишется в журнал. Вызывать после migrate(). */
+  openAuth(journal: Journal): Promise<Auth>;
+  /** Люди, приглашения и почтовый сервис (карточка 1.4). Вызывать после migrate(). */
+  openPeople(): People;
   /** Закрыть соединения. */
   close(): Promise<void>;
 }
@@ -108,6 +186,44 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
         await pool.query(
           'INSERT INTO user_tiles (user_id, tile_order) VALUES ($1, $2) ON CONFLICT (user_id) DO UPDATE SET tile_order = EXCLUDED.tile_order, updated_at = now()',
           [userId, [...order]],
+        );
+      },
+    },
+
+    userLanguage: {
+      async get(userId) {
+        const r = await pool.query<{ language: string }>('SELECT language FROM user_language WHERE user_id = $1', [userId]);
+        return r.rows[0]?.language;
+      },
+      async set(userId, language) {
+        await pool.query(
+          'INSERT INTO user_language (user_id, language) VALUES ($1, $2) ON CONFLICT (user_id) DO UPDATE SET language = EXCLUDED.language, updated_at = now()',
+          [userId, language],
+        );
+      },
+    },
+
+    appearance: {
+      async get() {
+        const r = await pool.query<{
+          language: string;
+          primary_color: string | null;
+          logo_type: string | null;
+          logo: Buffer | null;
+          logo_version: string | null;
+        }>('SELECT language, primary_color, logo_type, logo, logo_version FROM installation_appearance WHERE singleton');
+        const row = r.rows[0];
+        if (!row) return undefined;
+        const logo = row.logo && row.logo_type && row.logo_version ? { type: row.logo_type, bytes: row.logo, version: row.logo_version } : null;
+        return { language: row.language, primary: row.primary_color, logo };
+      },
+      async set(value) {
+        await pool.query(
+          `INSERT INTO installation_appearance (language, primary_color, logo_type, logo, logo_version)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (singleton) DO UPDATE SET language = EXCLUDED.language, primary_color = EXCLUDED.primary_color,
+             logo_type = EXCLUDED.logo_type, logo = EXCLUDED.logo, logo_version = EXCLUDED.logo_version, updated_at = now()`,
+          [value.language, value.primary, value.logo?.type ?? null, value.logo?.bytes ?? null, value.logo?.version ?? null],
         );
       },
     },
@@ -154,8 +270,22 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
       }
     },
 
-    openAuth() {
-      return createAuth(pool);
+    openJournal(journalOptions = {}) {
+      // Право на журнал на этапе 2 — Мастер, тот, кого создал установщик (роли с правами — этап 10).
+      const isMaster = async (viewer: { id: string }): Promise<boolean> => {
+        if (!isUuid(viewer.id)) return false;
+        const r = await pool.query('SELECT 1 FROM "installation" WHERE "masterUserId" = $1', [viewer.id]);
+        return r.rowCount !== 0;
+      };
+      return openJournalStore(config, pool, isMaster, journalOptions, log);
+    },
+
+    openAuth(journal) {
+      return createAuth(pool, journal);
+    },
+
+    openPeople() {
+      return createPeople(pool);
     },
 
     async close() {
