@@ -70,6 +70,9 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     },
     openPeople: () => unusedPeople,
     openThings: () => unusedThings,
+    openPersonalKeys: () => {
+      throw new Error("ключ личного в этом тесте не нужен");
+    },
     openJobs: () => ({
       define: () => undefined,
       start: async () => undefined,
