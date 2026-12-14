@@ -112,15 +112,28 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 
+/** Почта из тела входа для ключа предела (без учёта регистра); тело не JSON или без почты — пустая строка. */
+function emailOf(raw: Buffer): string {
+  try {
+    const value: unknown = JSON.parse(raw.toString('utf8'));
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      return str((value as Record<string, unknown>)['email']).trim().toLowerCase().slice(0, 320);
+    }
+  } catch {
+    // ниже — пустая строка
+  }
+  return '';
+}
+
 /** Запрос Node → Request для Better Auth. */
-async function toRequest(req: IncomingMessage, method: string): Promise<Request> {
+async function toRequest(req: IncomingMessage, method: string, raw?: Buffer): Promise<Request> {
   const headers = new Headers();
   for (const [name, value] of Object.entries(req.headers)) {
     if (value === undefined) continue;
     if (Array.isArray(value)) for (const v of value) headers.append(name, v);
     else headers.set(name, value);
   }
-  const body = method === 'GET' || method === 'HEAD' ? undefined : new Uint8Array(await readBody(req));
+  const body = method === 'GET' || method === 'HEAD' ? undefined : new Uint8Array(raw ?? (await readBody(req)));
   return new Request(new URL(req.url ?? '/', requestOrigin(req)), { method, headers, ...(body ? { body } : {}) });
 }
 
@@ -149,6 +162,8 @@ export function createRoutes(options: RoutesOptions): Routes {
   const { auth, webRoot } = options;
   const now = options.now ?? Date.now;
   const signInLimit = new RateLimiter(RULES.signIn, now);
+  const signInIpLimit = new RateLimiter(RULES.signInPerIp, now);
+  const signInCodeLimit = new RateLimiter(RULES.signInCode, now);
   const recoverIpLimit = new RateLimiter(RULES.recoverPerIp, now);
   const recoverGlobalLimit = new RateLimiter(RULES.recoverGlobal, now);
   const webRootNorm = normalize(webRoot.endsWith(sep) ? webRoot : webRoot + sep);
@@ -272,11 +287,19 @@ export function createRoutes(options: RoutesOptions): Routes {
     if (path === AUTH_BASE_PATH || path.startsWith(`${AUTH_BASE_PATH}/`)) {
       // Регистрации нет (Т03.07): адреса Better Auth, кроме входа, выхода, сессии, поставщиков и шага кода, закрыты.
       if (!AUTH_ALLOWED.has(path)) throw new HttpError(404, { error: 'not-found' });
-      const signInLike =
-        method === 'POST' &&
-        (path === `${AUTH_BASE_PATH}/sign-in/email` || path === `${AUTH_BASE_PATH}/sign-in/social` || path === `${AUTH_BASE_PATH}/login-code/verify`);
-      // Код из приложения — с тем же пределом попыток, что пароль (карточка 1.8).
-      if (signInLike) limit(signInLimit, clientIp(req));
+      const signInEmail = method === 'POST' && path === `${AUTH_BASE_PATH}/sign-in/email`;
+      const signInCode =
+        method === 'POST' && (path === `${AUTH_BASE_PATH}/sign-in/social` || path === `${AUTH_BASE_PATH}/login-code/verify`);
+      if (signInEmail || signInCode) limit(signInIpLimit, clientIp(req));
+      // Код из приложения и поставщик — 20 в минуту с адреса (карточка 1.8).
+      if (signInCode) limit(signInCodeLimit, clientIp(req));
+      if (signInEmail) {
+        // Пароль — 20 в минуту на пару «адрес + почта»; тело читается один раз и уходит в Better Auth как есть.
+        const raw = await readBody(req);
+        limit(signInLimit, `${clientIp(req)}\n${emailOf(raw)}`);
+        await sendResponse(res, await auth.handle(await toRequest(req, method, raw)));
+        return;
+      }
       if (path === `${AUTH_BASE_PATH}/sign-in/social`) {
         if (method !== 'POST') throw new HttpError(405, { error: 'method' }, { Allow: 'POST' });
         // От интерфейса берётся только поставщик; куда вернуть браузер, задаёт сервер.

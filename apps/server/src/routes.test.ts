@@ -168,11 +168,30 @@ describe('маршруты входа', () => {
     expect(fake.calls.filter((c) => c === 'redeem')).toHaveLength(RULES.recoverPerIp.max);
   });
 
-  it('частота: вход — 20 в минуту с адреса; адрес человека берётся из CF-Connecting-IP', async () => {
+  it('частота: вход по паролю — 20 в минуту на пару «адрес + почта»; адрес человека берётся из CF-Connecting-IP', async () => {
     const body = { email: 'm@example.com', password: 'p'.repeat(16) };
     for (let i = 0; i < RULES.signIn.max; i++) expect((await post('/api/auth/sign-in/email', body)).status).toBe(200);
-    expect((await post('/api/auth/sign-in/email', body)).status).toBe(429);
+    const limited = await post('/api/auth/sign-in/email', body);
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get('retry-after'))).toBeGreaterThan(0);
+    // Та же учётка в другом регистре — та же пара.
+    expect((await post('/api/auth/sign-in/email', { ...body, email: ' M@Example.com ' })).status).toBe(429);
+    // Другой человек с того же адреса входит.
+    expect((await post('/api/auth/sign-in/email', { ...body, email: 'e@example.com' })).status).toBe(200);
+    // Та же учётка с другого адреса входит.
     expect((await post('/api/auth/sign-in/email', body, { 'cf-connecting-ip': '203.0.113.7' })).status).toBe(200);
+    // Тело уходит в Better Auth без изменений.
+    expect(JSON.parse(fake.bodies.at(-1) ?? 'null')).toEqual(body);
+  });
+
+  it('частота: общий потолок входа с одного адреса — 120 в минуту на всех людей', async () => {
+    const password = 'p'.repeat(16);
+    for (let i = 0; i < RULES.signInPerIp.max; i++) {
+      expect((await post('/api/auth/sign-in/email', { email: `u${i}@example.com`, password })).status).toBe(200);
+    }
+    expect((await post('/api/auth/sign-in/email', { email: 'new@example.com', password })).status).toBe(429);
+    expect((await post('/api/auth/login-code/verify', { code: '000000' })).status).toBe(429);
+    expect((await post('/api/auth/sign-in/email', { email: 'new@example.com', password }, { 'cf-connecting-ip': '203.0.113.7' })).status).toBe(200);
   });
 
   it('чужие адреса /api/* маршруты входа пропускают дальше', async () => {
@@ -196,10 +215,10 @@ describe('маршруты входа', () => {
     expect((await post('/api/auth/login-code/verify', { code: '123456' })).status).toBe(200);
   });
 
-  it('код из приложения и вход через поставщика — с тем же пределом попыток, что пароль', async () => {
-    for (let i = 0; i < RULES.signIn.max; i++) expect((await post('/api/auth/login-code/verify', { code: '000000' })).status).toBe(200);
+  it('код из приложения и вход через поставщика — 20 в минуту с адреса, общие на двоих', async () => {
+    for (let i = 0; i < RULES.signInCode.max; i++) expect((await post('/api/auth/login-code/verify', { code: '000000' })).status).toBe(200);
     expect((await post('/api/auth/login-code/verify', { code: '000000' })).status).toBe(429);
-    expect((await post('/api/auth/sign-in/email', { email: 'm@example.com', password: 'p'.repeat(16) })).status).toBe(429);
+    expect((await post('/api/auth/sign-in/social', { provider: 'google' })).status).toBe(429);
   });
 
   it('кнопки поставщиков на входе — без входа; настройки входа — только Мастеру и без секретов', async () => {
