@@ -234,6 +234,16 @@ describe.skipIf(url === '')('язык и оформление в базе (ка�
       await admin.query(`DELETE FROM "user" WHERE id = $1`, [id]);
       expect(await db.userLanguage.get(id)).toBeUndefined();
 
+      // Т04.32 (карточка 1.14): выбор на входе записывается, только если своего языка ещё нет.
+      const fresh = '6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d07';
+      await admin.query(`INSERT INTO "user" (id, name, email, "emailVerified") VALUES ($1, $2, $2, false)`, [fresh, 'f@example.test']);
+      expect(await db.userLanguage.setIfAbsent(fresh, 'uk')).toBe('uk');
+      expect(await db.userLanguage.get(fresh)).toBe('uk');
+      expect(await db.userLanguage.setIfAbsent(fresh, 'en')).toBe('uk');
+      expect(await db.userLanguage.get(fresh)).toBe('uk');
+      await expect(db.userLanguage.setIfAbsent(fresh, 'ru')).rejects.toThrow();
+      await admin.query(`DELETE FROM "user" WHERE id = $1`, [fresh]);
+
       const journal = memoryJournal();
       const appearance = db.openAppearance(journal);
       const master = { id: '6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d06', email: 'm@example.test' };
