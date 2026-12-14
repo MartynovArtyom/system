@@ -121,6 +121,8 @@ export interface BackupInfo {
   sizeBytes: number;
   ok: boolean;
   error?: string;
+  /** Копия удачна, но старые копии убрать не удалось — почему (#131, комментарий 7707133629). */
+  cleanupError?: string;
 }
 export interface Backups {
   target: BackupTarget;

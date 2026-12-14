@@ -151,6 +151,7 @@ const dict = {
   backupNone: { en: 'No backups yet.', uk: 'Копій ще не було.' },
   backupOk: { en: 'succeeded', uk: 'вдалося' },
   backupFailed: { en: 'failed', uk: 'не вдалося' },
+  backupCleanupFailed: { en: 'old backups were not removed', uk: 'старі копії не видалено' },
   backupRun: { en: 'Make a backup now', uk: 'Зробити копію зараз' },
   backupRunning: { en: 'Making a backup…', uk: 'Копія робиться…' },
   backupRunFailed: { en: 'Could not start the backup. Try again.', uk: 'Не вдалося запустити копію. Спробуйте ще раз.' },
