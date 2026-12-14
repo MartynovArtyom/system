@@ -386,7 +386,7 @@ test('Т01.13–Т01.15: пока Мастер не подтвердил зап�
         const ok = p.getByTestId('recover-new-password');
         const err = p.getByTestId('recover-error');
         await expect(ok.or(err), 'восстановление по коду не дало ни шага нового пароля, ни ошибки').toBeVisible();
-        return ok.isVisible();
+        return await ok.isVisible();
       } finally {
         await c.close();
       }
