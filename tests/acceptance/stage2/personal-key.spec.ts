@@ -14,7 +14,7 @@ test.use({ actionTimeout: 5_000, navigationTimeout: 15_000 });
 // Код личного на общей установке тест не создаёт и хранилище не перезапускает: это делает тест на своей установке H
 // в stage1/two-installs.spec.ts. Пометка «ждём падения» — в tests/expected-fail.json под «2.4».
 
-test('Т08.29, Т11.03: адреса кода личного — только Мастер: человек без этого права получает 403, без входа 401', async ({ browser, page }) => {
+test('Т08.29: адреса кода личного — только Мастер: человек без этого права получает 403, без входа 401', async ({ browser, page }) => {
   await ensureInstalled(browser);
   await signInAsInvitedUser(page, browser);
   const requests = [
