@@ -8,9 +8,11 @@
 // направляет почту Системы на свой приёмник и только потом приглашает.
 
 import { randomBytes } from 'node:crypto';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 import { expect } from '../../../support/test';
-import { baseUrl, expectSignedIn, newPassword, submitLogin, withLock } from './install';
+import { baseUrl, expectSignedIn, newPassword, stateDir, submitLogin, withLock } from './install';
 import { SYSTEM, SYSTEM_PEOPLE, SYSTEM_SERVICES } from './paths';
 import { signInAsMaster } from './session';
 import { linkFrom, startReceiver, type Mail, type Receiver } from './smtp';
@@ -42,12 +44,39 @@ export async function openMailService(page: Page): Promise<void> {
   await expect(page.getByTestId('mail-host'), 'не открылась форма почтового сервиса').toBeVisible();
 }
 
+// Куда сейчас направлена почта Системы: пишет configureMail под замком «mail» (сначала «неизвестно»,
+// после сохранения — адрес приёмника). По этой записи inviteLink приглашает один раз, а не два:
+// предел приглашений Мастера (30 в час) на весь прогон общий, лишнее приглашение его съедает.
+const MAIL_TARGET = () => join(stateDir(), 'mail-target.json');
+type MailTarget = { pid: number; host: string; port: number; cert: string } | { unknown: true };
+
+function writeJson(path: string, value: unknown): void {
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
+  renameSync(tmp, path);
+}
+
+function readJson<T>(path: string): T | undefined {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8')) as T;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Почта Системы направлена на приёмник этого процесса и с его сертификатом (по записи configureMail). */
+function mailIsMine(rx: Receiver | undefined): boolean {
+  const target = readJson<MailTarget>(MAIL_TARGET());
+  return !!rx && !!target && !('unknown' in target) && target.pid === process.pid && target.host === rx.host && target.port === rx.port && target.cert === rx.certPem;
+}
+
 /**
  * Направляет почту Системы на приёмник (по умолчанию — приёмник этого процесса). Вызывать под замком «mail».
  * В поле «сертификат сервера (PEM)» (Т01.19) идёт сертификат приёмника; cert = '' оставляет поле пустым.
  */
 export async function configureMail(page: Page, settings: MailSettings, rx?: Receiver, cert?: string): Promise<void> {
   const target = rx ?? (await getReceiver());
+  writeJson(MAIL_TARGET(), { unknown: true } satisfies MailTarget);
   await openMailService(page);
   await page.getByTestId('mail-host').fill(target.host);
   await page.getByTestId('mail-port').fill(String(target.port));
@@ -57,6 +86,7 @@ export async function configureMail(page: Page, settings: MailSettings, rx?: Rec
   await page.getByTestId('mail-server-cert').fill(cert ?? target.certPem);
   await page.getByTestId('mail-save').click();
   await expect(page.getByTestId('mail-saved'), 'настройки почты не сохранились').toBeVisible();
+  writeJson(MAIL_TARGET(), { pid: process.pid, host: target.host, port: target.port, cert: cert ?? target.certPem } satisfies MailTarget);
 }
 
 /** Э81: «Пригласить» на адрес. */
@@ -98,9 +128,20 @@ export function toBase(link: string): string {
   return new URL(u.pathname + u.search + u.hash, baseUrl()).toString();
 }
 
-/** Ссылка приглашения любым из двух путей карточки 1.4 (см. начало файла). */
+/**
+ * Ссылка приглашения любым из двух путей карточки 1.4 (см. начало файла), одним приглашением:
+ * если почта уже подключена (кем-то в прогоне), сначала направляет её на свой приёмник, потом приглашает.
+ * Запасной путь — когда записи нет, а Система всё же шлёт письмо — стоит второго приглашения.
+ */
 export async function inviteLink(page: Page, email: string): Promise<string> {
   return withLock('mail', async () => {
+    if (readJson<MailTarget>(MAIL_TARGET())) {
+      const rx = await getReceiver();
+      if (!mailIsMine(rx)) await configureMail(page, newMailSettings());
+      const since = rx.mails.length;
+      await invite(page, email);
+      return linkFrom(await rx.waitFor(email, since), baseUrl());
+    }
     await invite(page, email);
     const shown = await shownInviteLink(page);
     if (shown) return toBase(shown);
@@ -156,10 +197,23 @@ export async function newInvitedPerson(browser: Browser, prefix = 'person'): Pro
 }
 
 let invited: Person | undefined;
+const INVITED = () => join(stateDir(), 'invited.json');
 
-/** Вход приглашённого человека без права на раздел «Система» (один на процесс). Страница — после входа. */
+/**
+ * Вход приглашённого человека без права на раздел «Система». Страница — после входа.
+ * Человек один на весь прогон (общий для процессов, запись в каталоге прогона): правило #28 —
+ * новое приглашение делает только тест самого приглашения, остальным нужен готовый человек.
+ * Человек общий, поэтому его настройки не меняет никто, кроме Т04.32 (appearance.spec: первый случай ждёт,
+ * что своего языка у него ещё нет, второй задаёт EN).
+ */
 export async function signInAsInvitedUser(page: Page, browser: Browser): Promise<Person> {
-  invited ??= await newInvitedPerson(browser, 'invited');
+  invited ??= await withLock('invited', async () => {
+    const saved = readJson<Person>(INVITED());
+    if (saved) return saved;
+    const person = await newInvitedPerson(browser, 'invited');
+    writeJson(INVITED(), person);
+    return person;
+  });
   await submitLogin(page, invited.email, invited.password);
   await expectSignedIn(page);
   return invited;
