@@ -10,7 +10,7 @@ import { add, addable, move, remove, restoreAt, TILE_TARGET, type Tile, type Til
 
 /** Переключатель EN / UK (Э10; Э95 «язык»). Выбор хранится за человеком на сервере (Т04.23). */
 function LangSwitch(): ReactNode {
-  const { lang, setLang, tr } = useApp();
+  const { lang, setLang, langFailed, tr } = useApp();
   return (
     <div className="lang" role="group" aria-label={tr('language')} data-testid="lang-switch">
       {LANGS.map((l) => (
@@ -18,6 +18,11 @@ function LangSwitch(): ReactNode {
           {l.toUpperCase()}
         </button>
       ))}
+      {langFailed && (
+        <p role="alert" data-testid="lang-error">
+          {tr('langSaveFailed')}
+        </p>
+      )}
     </div>
   );
 }

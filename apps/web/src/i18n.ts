@@ -116,6 +116,7 @@ const dict = {
   langName_uk: { en: 'Ukrainian', uk: 'Українська' },
   logout: { en: 'Sign out', uk: 'Вийти' },
   logoutFailed: { en: 'Could not sign out. Try again.', uk: 'Не вдалося вийти. Спробуйте ще раз.' },
+  langSaveFailed: { en: 'Could not save the language. Try again.', uk: 'Не вдалося зберегти мову. Спробуйте ще раз.' },
   backToSystem: { en: 'Back to System', uk: 'Назад до Системи' },
   logoAlt: { en: 'Company logo', uk: 'Логотип компанії' },
 

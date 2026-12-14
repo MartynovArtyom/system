@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { getBrand, getMe, getTiles, NotSignedIn, putLanguage, putTiles, type Brand, type Me } from './api';
+import { switchLanguage } from './language';
 import { AppContext, type AppState } from './app-context';
 import { INSTALL_PATH, InstallScreen, LOGIN_PATH, LoginScreen, RECOVER_PATH, RecoverScreen } from './auth/screens';
 import { applyBrand, applyLanguage } from './brand';
@@ -100,10 +101,14 @@ export function App(): ReactNode {
   const setLocalLang = useCallback((l: Lang) => setLangState(l), []);
 
   // Вошедшему: выбор хранится за человеком на сервере (Т04.23), не в браузере.
-  const setLang = useCallback((l: Lang) => {
-    setLangState(l);
-    void putLanguage(l);
-  }, []);
+  // Сервер не принял выбор — язык на экране возвращается прежний и видно сообщение (иначе экран и сервер расходятся).
+  const [langFailed, setLangFailed] = useState(false);
+  const setLang = useCallback(
+    (l: Lang) => {
+      void switchLanguage(lang, l, putLanguage, setLangState).then((ok) => setLangFailed(!ok));
+    },
+    [lang],
+  );
 
   if (!brand) return <p className="status">{t(lang, 'loading')}</p>;
 
@@ -136,13 +141,14 @@ export function App(): ReactNode {
       </>
     );
   }
-  return <Shell path={path} lang={lang} setLang={setLang} onMeLang={setLangState} brand={brand} setBrand={setBrand} />;
+  return <Shell path={path} lang={lang} setLang={setLang} langFailed={langFailed} onMeLang={setLangState} brand={brand} setBrand={setBrand} />;
 }
 
 interface ShellProps {
   path: string;
   lang: Lang;
   setLang: (l: Lang) => void;
+  langFailed: boolean;
   /** Язык вошедшего человека с сервера (без записи обратно). */
   onMeLang: (l: Lang) => void;
   brand: Brand;
@@ -150,7 +156,7 @@ interface ShellProps {
 }
 
 /** Главный экран и разделы: только после входа. */
-function Shell({ path, lang, setLang, onMeLang, brand, setBrand }: ShellProps): ReactNode {
+function Shell({ path, lang, setLang, langFailed, onMeLang, brand, setBrand }: ShellProps): ReactNode {
   const [load, setLoad] = useState<Load>({ state: 'loading' });
   const [saveFailed, setSaveFailed] = useState(false);
 
@@ -182,9 +188,9 @@ function Shell({ path, lang, setLang, onMeLang, brand, setBrand }: ShellProps): 
   const ctx = useMemo<AppState | null>(
     () =>
       load.state === 'ready'
-        ? { lang, setLang, tr: (k) => t(lang, k), me: load.me, tiles: load.tiles, saveOrder, saveFailed, brand, setBrand }
+        ? { lang, setLang, langFailed, tr: (k) => t(lang, k), me: load.me, tiles: load.tiles, saveOrder, saveFailed, brand, setBrand }
         : null,
-    [lang, setLang, load, saveOrder, saveFailed, brand, setBrand],
+    [lang, setLang, langFailed, load, saveOrder, saveFailed, brand, setBrand],
   );
 
   const screen = ctx ? route(path, ctx.me) : null;

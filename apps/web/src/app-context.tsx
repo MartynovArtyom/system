@@ -6,6 +6,8 @@ import type { Tile, TileId } from './tiles';
 export interface AppState {
   lang: Lang;
   setLang: (lang: Lang) => void;
+  /** Последний выбор языка сервер не принял: на экране прежний язык и сообщение. */
+  langFailed: boolean;
   tr: (key: Key) => string;
   me: Me;
   tiles: Tile[];

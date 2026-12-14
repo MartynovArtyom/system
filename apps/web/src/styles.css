@@ -52,6 +52,7 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .tile.editing { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 16px; }
 /* Меню плитки стоит в самой плитке, а не поверх соседей: иначе оно перекрывает их кнопки. */
 .tile .menu { flex-basis: 100%; display: grid; gap: 4px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-m); }
+.hint { color: var(--text-muted); font-size: var(--fs-s); }
 .tiles-edit { display: grid; grid-template-columns: 1fr 220px; gap: 24px; }
 .add-list ul { list-style: none; padding: 0; display: grid; gap: 8px; }
 .toast { margin-top: 16px; }
