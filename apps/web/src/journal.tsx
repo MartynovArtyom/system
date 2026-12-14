@@ -1,0 +1,292 @@
+// Э87 Журнал (карточка 2.2; Т13.03, Т13.04, Т13.07): лента, поиск, фильтры «кто», «что», «когда», запись справа.
+// Только просмотр: на экране нет действий правки, удаления и отката. «Объяснение» и ссылки в транскрипт — этап 3.
+// Договор data-testid с приёмочными тестами: #74, комментарии 7680251131 и 7680255927.
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { getJournal, type JournalEntry, type JournalFilters } from './api';
+import { useApp } from './app-context';
+import { isKey, type Key } from './i18n';
+import { Page } from './layout';
+
+/** Виды действий этапа 2 — значения фильтра «что» (как JOURNAL_ACTIONS в @system/db). */
+export const JOURNAL_ACTIONS = [
+  'install.completed',
+  'auth.sign-in',
+  'auth.sign-out',
+  'auth.sign-in-failed',
+  'invite.created',
+  'invite.accepted',
+  'settings.changed',
+  'auth.recovered',
+] as const;
+
+/**
+ * Закрытые списки Системы, которые журнал хранит кодами (решение тимлида по #76): имена полей «было → стало»,
+ * их значения, виды объектов и «через кого». Экран переводит их по словарю (EN и UK); то, что ввёл человек
+ * (почта, имя), показывается как есть; кода без перевода показывается сам код.
+ */
+export const JOURNAL_FIELDS = ['session', 'sessions', 'master', 'installer', 'access', 'backup', 'reason'] as const;
+export const JOURNAL_VALUES = [
+  'none',
+  'open',
+  'closed',
+  'lost',
+  'recovering',
+  'restored',
+  'valid',
+  'replaced',
+  'wrong-email-or-password',
+] as const;
+export const JOURNAL_OBJECTS = ['session', 'installation', 'user'] as const;
+export const JOURNAL_VIA = ['agent', 'process', 'system'] as const;
+/** Так хранилище журнала заменяет секрет (HIDDEN в @system/db). */
+export const JOURNAL_HIDDEN = '[hidden]';
+
+interface Inputs {
+  search: string;
+  who: string;
+  action: string;
+  from: string;
+  to: string;
+}
+
+const EMPTY: Inputs = { search: '', who: '', action: '', from: '', to: '' };
+
+/** Поле date или datetime-local (время браузера) → ISO; «по» — до конца минуты или дня включительно. */
+export function toIso(value: string, end: boolean): string | undefined {
+  if (value.trim() === '') return undefined;
+  const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(value);
+  const d = new Date(dateOnly ? `${value}T00:00` : value);
+  if (Number.isNaN(d.getTime())) return undefined;
+  if (end) d.setTime(d.getTime() + (dateOnly ? 86_400_000 : 60_000) - 1);
+  return d.toISOString();
+}
+
+export function toFilters(i: Inputs): JournalFilters {
+  const f: JournalFilters = {};
+  if (i.search.trim()) f.search = i.search.trim();
+  if (i.who.trim()) f.who = i.who.trim();
+  if (i.action) f.action = i.action;
+  const from = toIso(i.from, false);
+  const to = toIso(i.to, true);
+  if (from) f.from = from;
+  if (to) f.to = to;
+  return f;
+}
+
+type Tr = (k: Key) => string;
+
+/** Код из закрытого списка → строка на языке человека; нет перевода — сам код. */
+export function label(tr: Tr, kind: 'action' | 'field' | 'value' | 'object' | 'via', code: string): string {
+  const key = `${kind}.${code}`;
+  return isKey(key) ? tr(key) : code;
+}
+
+const actionLabel = (tr: Tr, action: string): string => label(tr, 'action', action);
+
+/** Значение «было → стало»: код закрытого списка переводится, введённое человеком — как есть. */
+export function showValue(tr: Tr, value: unknown): string {
+  if (value === undefined || value === null || value === '') return tr('journalNothing');
+  if (value === JOURNAL_HIDDEN) return tr('journalHidden');
+  if (typeof value === 'string') return label(tr, 'value', value);
+  return JSON.stringify(value);
+}
+
+function When(props: { iso: string; testId: string; lang: string }): ReactNode {
+  const d = new Date(props.iso);
+  return (
+    <time dateTime={props.iso} data-testid={props.testId}>
+      {d.toLocaleString(props.lang === 'uk' ? 'uk-UA' : 'en-GB')}
+    </time>
+  );
+}
+
+/** Запись справа: что изменилось, кто, когда. Только текст — ни кнопок, ни полей. */
+function Detail(props: { entry: JournalEntry }): ReactNode {
+  const { tr, lang } = useApp();
+  const e = props.entry;
+  const fields = Object.entries(e.change);
+  return (
+    <aside className="journal-detail" data-testid="journal-detail" aria-live="polite">
+      <h2 data-testid="journal-detail-what">{actionLabel(tr, e.action)}</h2>
+      <dl>
+        <dt>{tr('journalWho')}</dt>
+        <dd data-testid="journal-detail-who">{e.who}</dd>
+        {e.via && (
+          <>
+            <dt>{tr('journalVia')}</dt>
+            <dd>{`${label(tr, 'via', e.via.kind)}: ${e.via.label ?? e.via.id ?? ''}`}</dd>
+          </>
+        )}
+        <dt>{tr('journalWhen')}</dt>
+        <dd>
+          <When iso={e.when} testId="journal-detail-when" lang={lang} />
+        </dd>
+        {e.object && (
+          <>
+            <dt>{tr('journalObject')}</dt>
+            <dd>{`${label(tr, 'object', e.object.type)}${e.object.id ? ` ${e.object.id}` : ''}`}</dd>
+          </>
+        )}
+        <dt>{tr('journalChange')}</dt>
+        <dd data-testid="journal-detail-change">
+          {fields.length === 0 ? (
+            <p>{tr('journalNothing')}</p>
+          ) : (
+            <ul className="journal-fields">
+              {fields.map(([name, c]) => (
+                <li key={name}>
+                  {label(tr, 'field', name)}: {showValue(tr, c.before)} → {showValue(tr, c.after)}
+                </li>
+              ))}
+            </ul>
+          )}
+        </dd>
+      </dl>
+    </aside>
+  );
+}
+
+export function JournalScreen(): ReactNode {
+  const { tr, lang } = useApp();
+  const [inputs, setInputs] = useState<Inputs>(EMPTY);
+  const [applied, setApplied] = useState<JournalFilters>({});
+  const [entries, setEntries] = useState<JournalEntry[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [selected, setSelected] = useState<string | null>(null);
+  // Ответ на устаревший запрос (фильтр сменился, пока шёл прошлый) не показывается.
+  const seq = useRef(0);
+
+  const load = useCallback((filters: JournalFilters, p: number) => {
+    const my = ++seq.current;
+    setState('loading');
+    getJournal({ ...filters, ...(p > 1 ? { page: p } : {}) })
+      .then((res) => {
+        if (my !== seq.current) return;
+        setEntries((prev) => (p > 1 ? [...prev, ...res.entries] : res.entries));
+        setTotal(res.total);
+        setPage(p);
+        setState('ready');
+      })
+      .catch(() => {
+        if (my === seq.current) setState('error');
+      });
+  }, []);
+
+  useEffect(() => load(applied, 1), [applied, load]);
+
+  const apply = (next: Inputs): void => {
+    setInputs(next);
+    setSelected(null);
+    // Старая лента уходит сразу: пока идёт новый запрос, на экране нет строк, которые фильтр уже отсёк.
+    setEntries([]);
+    setTotal(0);
+    setApplied(toFilters(next));
+  };
+  const onSubmit = (ev: FormEvent): void => {
+    ev.preventDefault();
+    apply(inputs);
+  };
+  // «Найти» — только когда введённое ещё не применено (Enter в поле делает то же).
+  const dirty = JSON.stringify(toFilters(inputs)) !== JSON.stringify(applied);
+  const filtered = Object.keys(applied).length > 0 || Object.values(inputs).some((v) => v !== '');
+  const current = entries.find((e) => e.id === selected);
+
+  return (
+    <Page
+      testId="journal-page"
+      title={tr('journalTitle')}
+      back={{ fallback: '/system', crumbs: [{ label: 'systemTitle', to: '/system' }, { label: 'journalTitle' }] }}
+    >
+      <form className="journal-filters" role="search" onSubmit={onSubmit}>
+        <label className="journal-search">
+          <span>{tr('journalSearch')}</span>
+          <input
+            type="search"
+            data-testid="journal-search"
+            value={inputs.search}
+            onChange={(e) => setInputs({ ...inputs, search: e.target.value })}
+          />
+        </label>
+        <label>
+          <span>{tr('journalWho')}</span>
+          <input
+            type="text"
+            inputMode="email"
+            placeholder={tr('journalWhoHint')}
+            data-testid="journal-filter-who"
+            value={inputs.who}
+            onChange={(e) => setInputs({ ...inputs, who: e.target.value })}
+          />
+        </label>
+        <label>
+          <span>{tr('journalWhat')}</span>
+          <select data-testid="journal-filter-what" value={inputs.action} onChange={(e) => apply({ ...inputs, action: e.target.value })}>
+            <option value="">{tr('journalWhatAll')}</option>
+            {JOURNAL_ACTIONS.map((a) => (
+              <option key={a} value={a}>
+                {actionLabel(tr, a)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          <span>{tr('journalFrom')}</span>
+          <input type="datetime-local" data-testid="journal-filter-from" value={inputs.from} onChange={(e) => apply({ ...inputs, from: e.target.value })} />
+        </label>
+        <label>
+          <span>{tr('journalTo')}</span>
+          <input type="datetime-local" data-testid="journal-filter-to" value={inputs.to} onChange={(e) => apply({ ...inputs, to: e.target.value })} />
+        </label>
+        {dirty && (
+          <button type="submit" className="primary" data-testid="journal-apply">
+            {tr('journalApply')}
+          </button>
+        )}
+        {filtered && (
+          <button type="button" data-testid="journal-filter-reset" onClick={() => apply(EMPTY)}>
+            {tr('journalReset')}
+          </button>
+        )}
+      </form>
+      <p className="hint">{tr('journalReadOnly')}</p>
+
+      <div className="journal">
+        <section className="journal-feed" aria-busy={state === 'loading'}>
+          {state === 'error' && (
+            <p role="alert" className="save-error" data-testid="journal-error">
+              {tr('loadError')}
+            </p>
+          )}
+          {state === 'ready' && entries.length === 0 && (
+            <p className="empty" data-testid="journal-empty">
+              {tr('journalEmpty')}
+            </p>
+          )}
+          <ul className="journal-list">
+            {entries.map((e) => (
+              <li key={e.id} data-testid="journal-entry" data-id={e.id} data-action={e.action} className={e.id === selected ? 'selected' : undefined}>
+                <button type="button" aria-expanded={e.id === selected} onClick={() => setSelected(e.id === selected ? null : e.id)}>
+                  <span className="journal-what" data-testid="journal-entry-what">
+                    {actionLabel(tr, e.action)}
+                  </span>
+                  <span className="journal-who" data-testid="journal-entry-who">
+                    {e.who}
+                  </span>
+                  <When iso={e.when} testId="journal-entry-when" lang={lang} />
+                </button>
+              </li>
+            ))}
+          </ul>
+          {state === 'ready' && entries.length < total && (
+            <button type="button" data-testid="journal-more" onClick={() => load(applied, page + 1)}>
+              {tr('journalMore')}
+            </button>
+          )}
+        </section>
+        {current ? <Detail entry={current} /> : <p className="journal-pick hint">{tr('journalPick')}</p>}
+      </div>
+    </Page>
+  );
+}

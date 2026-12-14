@@ -3,6 +3,7 @@
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { MAIL_KEY_SECRET, openDatabase, type Auth, type Database, type People } from './index.js';
+import { memoryJournal } from './memory-journal.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
 if (url === '' && process.env['CI']) {
@@ -47,7 +48,7 @@ describe.skipIf(url === '')('приглашения и почта на наст�
     await admin.query('CREATE SCHEMA public');
     db = openDatabase({ connectionString: ownUrl() }, { log: quiet });
     await db.migrate();
-    auth = await db.openAuth();
+    auth = await db.openAuth(memoryJournal());
     people = db.openPeople();
     const m = await auth.createMaster('master@example.com', PASSWORD);
     if (!m.ok) throw new Error('установщик не прошёл');

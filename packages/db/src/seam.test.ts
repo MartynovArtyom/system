@@ -97,4 +97,16 @@ describe('миграции только добавляющие', () => {
   ])('ловит файл: %s', (_n, path) => {
     expect(migrationViolations(path, ok)).toHaveLength(1);
   });
+
+  it('миграции журнала — то же правило; события триггера правкой не считаются (карточка 2.2)', () => {
+    const j = 'packages/db/journal-migrations/1000_x.sql';
+    expect(migrationViolations(j, ok)).toEqual([]);
+    expect(migrationViolations(j, '-- Up Migration\nDELETE FROM t;').length).toBeGreaterThan(0);
+    expect(migrationViolations(j, '-- Up Migration\nTRUNCATE t;').length).toBeGreaterThan(0);
+    const trigger =
+      '-- Up Migration\nCREATE TRIGGER a BEFORE UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION f();\n' +
+      'CREATE TRIGGER b BEFORE TRUNCATE ON t FOR EACH STATEMENT EXECUTE FUNCTION f();\n';
+    expect(migrationViolations(j, trigger)).toEqual([]);
+    expect(migrationViolations('packages/db/journal-migrations/a/1000_x.sql', ok)).toHaveLength(1);
+  });
 });

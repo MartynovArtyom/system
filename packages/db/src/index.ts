@@ -6,6 +6,7 @@ import pg from 'pg';
 import { runner } from 'node-pg-migrate';
 import { toPoolConfig, type DatabaseConfig } from './config.js';
 import { createAuth, type Auth } from './auth.js';
+import { isUuid, openJournalStore, type Journal, type JournalOptions } from './journal.js';
 import { createPeople, type People } from './people.js';
 
 export { databaseConfigFromEnv, type DatabaseConfig } from './config.js';
@@ -25,6 +26,32 @@ export {
   type RedeemResult,
   type SignedInUser,
 } from './auth.js';
+export {
+  DEFAULT_PAGE_SIZE,
+  HIDDEN,
+  JOURNAL_ACTIONS,
+  JOURNAL_APP_ROLE,
+  JOURNAL_DATABASE,
+  JOURNAL_FORBIDDEN,
+  JOURNAL_UNAVAILABLE,
+  MAX_PAGE_SIZE,
+  JournalForbiddenError,
+  JournalUnavailableError,
+  isJournalAction,
+  isUuid,
+  journalOptionsFromEnv,
+  sanitizeChange,
+  type FieldChange,
+  type Journal,
+  type JournalAction,
+  type JournalEntry,
+  type JournalOptions,
+  type JournalPage,
+  type JournalQuery,
+  type JournalRecord,
+  type JournalViewer,
+  type JsonValue,
+} from './journal.js';
 export {
   MAIL_KEY_SECRET,
   type AcceptInvitationResult,
@@ -118,8 +145,14 @@ export interface Database {
   migrate(): Promise<string[]>;
   /** База отвечает и все миграции из папки применены. Не бросает: при любой ошибке — false. */
   isReady(): Promise<boolean>;
-  /** Вход, установщик и запасной код (карточка 1.3). Вызывать после migrate(). */
-  openAuth(): Promise<Auth>;
+  /**
+   * Журнал действий (карточка 2.2): создать базу журнала, если её нет, применить её миграции, открыть под
+   * учётной записью приложения (только INSERT и SELECT). Вызывать после migrate(). Не хватает прав — ошибка.
+   * Право читать журнал — у Мастера (проверка внутри, Т11.03).
+   */
+  openJournal(options?: JournalOptions): Promise<Journal>;
+  /** Вход, установщик и запасной код (карточка 1.3); каждое действие пишется в журнал. Вызывать после migrate(). */
+  openAuth(journal: Journal): Promise<Auth>;
   /** Люди, приглашения и почтовый сервис (карточка 1.4). Вызывать после migrate(). */
   openPeople(): People;
   /** Закрыть соединения. */
@@ -236,8 +269,18 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
       }
     },
 
-    openAuth() {
-      return createAuth(pool);
+    openJournal(journalOptions = {}) {
+      // Право на журнал на этапе 2 — Мастер, тот, кого создал установщик (роли с правами — этап 10).
+      const isMaster = async (viewer: { id: string }): Promise<boolean> => {
+        if (!isUuid(viewer.id)) return false;
+        const r = await pool.query('SELECT 1 FROM "installation" WHERE "masterUserId" = $1', [viewer.id]);
+        return r.rowCount !== 0;
+      };
+      return openJournalStore(config, pool, isMaster, journalOptions, log);
+    },
+
+    openAuth(journal) {
+      return createAuth(pool, journal);
     },
 
     openPeople() {

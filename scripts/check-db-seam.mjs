@@ -2,7 +2,7 @@
 // Проверка шва к базе (карточка 1.1, п. 3 и 4). Запуск: node scripts/check-db-seam.mjs [<корень репозитория>]
 // 1. Вне packages/db нет клиента базы: ни импорта, ни require, ни import() пакетов-клиентов PostgreSQL и ORM.
 // 2. Вне packages/db нет строк SQL (в строковых литералах и шаблонах кода) и файлов .sql.
-// 3. Миграции packages/db/migrations только добавляющие (expand): только .sql, без «-- Down Migration»,
+// 3. Миграции packages/db/migrations и packages/db/journal-migrations только добавляющие (expand): только .sql, без «-- Down Migration»,
 //    без DROP, RENAME, TRUNCATE, DELETE, UPDATE, смены типа и NOT NULL у столбца.
 // Код читается разбором TypeScript (строки и импорты, не комментарии). Проверяются файлы под git.
 // В CI проверку запускает тест packages/db/src/seam.test.ts (идёт в «Модульные тесты»).
@@ -14,6 +14,10 @@ import ts from 'typescript';
 
 export const SEAM_DIR = 'packages/db/';
 export const MIGRATIONS_DIR = 'packages/db/migrations/';
+/** Миграции базы журнала (карточка 2.2): то же правило «только добавляющие». */
+export const JOURNAL_MIGRATIONS_DIR = 'packages/db/journal-migrations/';
+const MIGRATION_DIRS = [MIGRATIONS_DIR, JOURNAL_MIGRATIONS_DIR];
+const migrationDir = (path) => MIGRATION_DIRS.find((d) => path.startsWith(d));
 const CODE_EXT = /\.(?:[cm]?[jt]s|tsx|jsx)$/;
 
 /** Этот скрипт и его тест сами содержат примеры нарушений. */
@@ -96,17 +100,24 @@ const CONTRACT = [
   [/\bset\s+not\s+null\b/i, 'SET NOT NULL'],
 ];
 
+/**
+ * События триггера («BEFORE UPDATE OR DELETE ON», «BEFORE TRUNCATE ON») — не правка данных: их не считаем.
+ * Так журнал объявляет запрет правки (карточка 2.2).
+ */
+const TRIGGER_EVENTS = /\b(?:before|after|instead\s+of)\s+(?:insert|update|delete|truncate)(?:\s+or\s+(?:insert|update|delete|truncate))*\s+on\b/gi;
+
 /** Нарушения правила «только добавляющие миграции» в одном файле папки миграций. */
 export function migrationViolations(path, source) {
-  if (!path.startsWith(MIGRATIONS_DIR)) return [];
-  const name = path.slice(MIGRATIONS_DIR.length);
+  const dir = migrationDir(path);
+  if (dir === undefined) return [];
+  const name = path.slice(dir.length);
   if (name.includes('/')) return [`${path}: в папке миграций не должно быть подпапок`];
   if (!name.endsWith('.sql')) return [`${path}: миграция — только файл .sql`];
   if (!/^\d+_[a-z0-9_-]+\.sql$/.test(name)) return [`${path}: имя миграции — <число>_<имя>.sql строчными латинскими`];
   const out = [];
   if (/^\s*--[\s-]*down\s+migration/im.test(source)) out.push(`${path}: на этапе нет обратных миграций (-- Down Migration)`);
   if (!/^\s*--[\s-]*up\s+migration/im.test(source)) out.push(`${path}: нет отметки «-- Up Migration»`);
-  const body = stripSqlComments(source);
+  const body = stripSqlComments(source).replace(TRIGGER_EVENTS, ' ');
   for (const [re, what] of CONTRACT) if (re.test(body)) out.push(`${path}: только добавляющие миграции, а здесь ${what}`);
   return out;
 }
@@ -115,7 +126,7 @@ export function migrationViolations(path, source) {
 export function checkFiles(files) {
   const out = [];
   for (const f of files) {
-    if (f.path.startsWith(MIGRATIONS_DIR)) {
+    if (migrationDir(f.path) !== undefined) {
       out.push(...migrationViolations(f.path, f.read()));
     } else if (f.path.endsWith('.sql') && !f.path.startsWith(SEAM_DIR)) {
       out.push(`${f.path}: файл SQL вне ${SEAM_DIR}`);

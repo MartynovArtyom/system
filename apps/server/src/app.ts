@@ -13,12 +13,13 @@ import {
   type AppearanceStore,
   type UserLanguageStore,
 } from './appearance.js';
-// Только тип: клиент базы и SQL живут в @system/db (шов, карточка 1.1); здесь — функции, которые он отдаёт.
-import type { Database } from '@system/db';
+// Клиент базы и SQL живут в @system/db (шов, карточка 1.1); здесь — функции и типы, которые он отдаёт.
+import { journalOptionsFromEnv, type Database } from '@system/db';
 import { canOpenSystem, nobody, whoAmIFromSession, type WhoAmI } from './auth.js';
 import { createRoutes, type Routes } from './routes.js';
 import { isSpaPath, serveStatic, serveSpaIndex } from './static.js';
 import { dbTileStore, memoryTileStore, saveTiles, tilesFor, type TileStore } from './tiles.js';
+import { handleJournal, isJournalPath, type JournalReader } from './journal.js';
 
 /** Полный хеш правки git: SHA-1 (40 знаков) или SHA-256 (64 знака), строчные hex. */
 export const FULL_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -53,6 +54,8 @@ export interface HandlerOptions {
   appearanceStore?: AppearanceStore;
   /** Язык, выбранный человеком (карточка 1.6). */
   userLanguageStore?: UserLanguageStore;
+  /** Чтение журнала (карточка 2.2); без него /api/journal отвечает 503. */
+  journal?: JournalReader;
   /** Прошла ли установка (есть Мастер). Без неё установка считается прошедшей. */
   installed?: () => Promise<boolean>;
 }
@@ -244,6 +247,16 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     // Вход, установщик, восстановление и статика интерфейса (карточка 1.3).
     if (routes?.(req, res, path, method)) return;
 
+    // Журнал: только чтение и только по праву (карточка 2.2).
+    if (isJournalPath(path)) {
+      handleJournal(req, res, path, method, ctx.whoAmI, options.journal).catch((err: unknown) => {
+        console.error(err);
+        if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+        else res.end();
+      });
+      return;
+    }
+
     // Только свои адреса API; прочих адресов нет вовсе (POST — 405, GET — 404 ниже), вход для этого не нужен.
     if (API_PATHS.has(path)) {
       handleApi(req, res, path, method, ctx).catch((err: unknown) => {
@@ -376,19 +389,22 @@ export async function startServer(
 ): Promise<{ server: Server; version: string }> {
   const version = resolveVersion(env);
   await migrateWithRetry(db, options);
-  const auth = await db.openAuth();
+  // Журнал — до входа: действие входа без записи в журнал невозможно (карточка 2.2).
+  const journal = await db.openJournal(journalOptionsFromEnv(env));
+  const auth = await db.openAuth(journal);
   const webRoot = options.webRoot ?? resolveWebRoot(env);
   const appearanceStore = dbAppearanceStore(db);
   // Экраны входа сразу на языке встречи (Т04.22).
   const routes = createRoutes({ auth, people: db.openPeople(), webRoot, pageLanguage: async () => (await appearanceStore.get()).language });
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
-    createHandler(version, () => db.isReady(), routes, {
+    createHandler(version, async () => (await db.isReady()) && (await journal.isReady()), routes, {
       webDir: webRoot,
       whoAmI: whoAmIFromSession(auth),
       tileStore: dbTileStore(db),
       appearanceStore,
       userLanguageStore: dbUserLanguageStore(db),
+      journal,
       installed: () => auth.hasMaster(),
     }),
   );

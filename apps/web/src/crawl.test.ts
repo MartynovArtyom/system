@@ -18,6 +18,32 @@ const SHA = '0123456789abcdef0123456789abcdef01234567';
 const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/system', '/system/appearance'];
 const CLICKABLE = 'a[href], button, [role="menuitem"]';
 
+/** Журнал с одной записью (карточка 2.2): у экрана Э87 есть что открыть. Право проверяют тесты сервера и ядра. */
+const fakeJournal = {
+  async list() {
+    return {
+      entries: [
+        {
+          id: '11111111-1111-4111-8111-111111111111',
+          when: '2026-12-13T10:00:00.000Z',
+          action: 'auth.sign-in',
+          who: 'master@example.com',
+          whoId: null,
+          via: null,
+          object: null,
+          change: { session: { before: 'none', after: 'open' } },
+        },
+      ],
+      total: 1,
+      page: 1,
+      pageSize: 50,
+    };
+  },
+  async get() {
+    return null;
+  },
+};
+
 let outDir: string;
 let server: Server;
 let base: string;
@@ -30,7 +56,7 @@ beforeAll(async () => {
     logLevel: 'error',
     build: { outDir, emptyOutDir: true },
   });
-  server = createServer(createHandler(SHA, async () => true, undefined, { webDir: outDir, whoAmI: stubWhoAmI }));
+  server = createServer(createHandler(SHA, async () => true, undefined, { webDir: outDir, whoAmI: stubWhoAmI, journal: fakeJournal }));
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   // В CI модульные тесты идут до установки браузера Playwright; тогда берётся Chrome, который уже стоит на машине.

@@ -332,6 +332,7 @@ const ROOM_PAGES: Record<string, string> = {
   security: '/system/security', // Э88, карточка 1.8
   services: '/system/services', // Э84, карточка 1.8 (почта — карточка 1.4)
   appearance: '/system/appearance', // Э89, карточка 1.6
+  journal: '/system/journal', // Э87, карточка 2.2
 };
 
 /** Э80 Система: комнаты раздела в трёх группах, номер версии (Т01.18); настройки Системы — отсюда (Т04.29). */
