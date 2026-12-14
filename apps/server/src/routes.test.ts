@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import type { Auth, CreateMasterResult, People, SignedInUser } from '@system/db';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
-import { RateLimiter, RULES } from './rate-limit.js';
+import { MAX_KEYS, RateLimiter, RULES } from './rate-limit.js';
 import { createRoutes } from './routes.js';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
@@ -176,11 +176,44 @@ describe('маршруты входа', () => {
     expect(fake.calls.filter((c) => c === 'redeem')).toHaveLength(RULES.recoverPerIp.max);
   });
 
-  it('частота: вход — 20 в минуту с адреса; адрес человека берётся из CF-Connecting-IP', async () => {
+  it('частота: вход по паролю — 20 в минуту на пару «адрес + почта»; адрес человека берётся из CF-Connecting-IP', async () => {
     const body = { email: 'm@example.com', password: 'p'.repeat(16) };
     for (let i = 0; i < RULES.signIn.max; i++) expect((await post('/api/auth/sign-in/email', body)).status).toBe(200);
-    expect((await post('/api/auth/sign-in/email', body)).status).toBe(429);
+    const limited = await post('/api/auth/sign-in/email', body);
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get('retry-after'))).toBeGreaterThan(0);
+    // Та же учётка в другом регистре — та же пара.
+    expect((await post('/api/auth/sign-in/email', { ...body, email: ' M@Example.com ' })).status).toBe(429);
+    // Другой человек с того же адреса входит.
+    expect((await post('/api/auth/sign-in/email', { ...body, email: 'e@example.com' })).status).toBe(200);
+    // Та же учётка с другого адреса входит.
     expect((await post('/api/auth/sign-in/email', body, { 'cf-connecting-ip': '203.0.113.7' })).status).toBe(200);
+    // Тело уходит в Better Auth без изменений.
+    expect(JSON.parse(fake.bodies.at(-1) ?? 'null')).toEqual(body);
+  });
+
+  it('вход по паролю: пустое и не-JSON тело уходят в Better Auth как есть и считаются по адресу с пустой почтой; слишком большое — 413', async () => {
+    const raw = (body: string, headers: Record<string, string> = {}) =>
+      fetch(`${base}/api/auth/sign-in/email`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body });
+    expect((await raw('')).status).toBe(200);
+    expect(fake.bodies.at(-1)).toBe('');
+    expect((await raw('not json')).status).toBe(200);
+    expect(fake.bodies.at(-1)).toBe('not json');
+    for (let i = 2; i < RULES.signIn.max; i++) expect((await raw('[1]')).status).toBe(200);
+    expect((await raw('{"password":"x"}')).status).toBe(429);
+    const calls = fake.bodies.length;
+    expect((await raw(JSON.stringify({ email: 'm@example.com', password: 'p'.repeat(64 * 1024) }), { 'cf-connecting-ip': '203.0.113.9' })).status).toBe(413);
+    expect(fake.bodies.length).toBe(calls);
+  });
+
+  it('частота: общий потолок входа с одного адреса — 120 в минуту на всех людей', async () => {
+    const password = 'p'.repeat(16);
+    for (let i = 0; i < RULES.signInPerIp.max; i++) {
+      expect((await post('/api/auth/sign-in/email', { email: `u${i}@example.com`, password })).status).toBe(200);
+    }
+    expect((await post('/api/auth/sign-in/email', { email: 'new@example.com', password })).status).toBe(429);
+    expect((await post('/api/auth/login-code/verify', { code: '000000' })).status).toBe(429);
+    expect((await post('/api/auth/sign-in/email', { email: 'new@example.com', password }, { 'cf-connecting-ip': '203.0.113.7' })).status).toBe(200);
   });
 
   it('чужие адреса /api/* маршруты входа пропускают дальше', async () => {
@@ -204,10 +237,10 @@ describe('маршруты входа', () => {
     expect((await post('/api/auth/login-code/verify', { code: '123456' })).status).toBe(200);
   });
 
-  it('код из приложения и вход через поставщика — с тем же пределом попыток, что пароль', async () => {
-    for (let i = 0; i < RULES.signIn.max; i++) expect((await post('/api/auth/login-code/verify', { code: '000000' })).status).toBe(200);
+  it('код из приложения и вход через поставщика — 20 в минуту с адреса, общие на двоих', async () => {
+    for (let i = 0; i < RULES.signInCode.max; i++) expect((await post('/api/auth/login-code/verify', { code: '000000' })).status).toBe(200);
     expect((await post('/api/auth/login-code/verify', { code: '000000' })).status).toBe(429);
-    expect((await post('/api/auth/sign-in/email', { email: 'm@example.com', password: 'p'.repeat(16) })).status).toBe(429);
+    expect((await post('/api/auth/sign-in/social', { provider: 'google' })).status).toBe(429);
   });
 
   it('кнопки поставщиков на входе — без входа; настройки входа — только Мастеру и без секретов', async () => {
@@ -258,5 +291,13 @@ describe('RateLimiter', () => {
     expect(limiter.take('b')).toBe(true);
     now = 1000;
     expect(limiter.take('a')).toBe(true);
+  });
+
+  it('ключей в учёте не больше MAX_KEYS, даже если окно у всех ещё не истекло (перебор разных почт)', () => {
+    const limiter = new RateLimiter({ max: 1, windowMs: 60_000 }, () => 0);
+    for (let i = 0; i < MAX_KEYS * 3; i++) limiter.take(`k${i}`);
+    expect(limiter.size).toBeLessThanOrEqual(MAX_KEYS);
+    // Свежий ключ по-прежнему учитывается.
+    expect(limiter.take(`k${MAX_KEYS * 3 - 1}`)).toBe(false);
   });
 });

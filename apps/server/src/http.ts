@@ -33,7 +33,7 @@ export function requestOrigin(req: IncomingMessage): string {
   return `${proto}://${host}`;
 }
 
-async function readBody(req: IncomingMessage): Promise<Buffer> {
+export async function readBody(req: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
@@ -65,15 +65,28 @@ export async function readJson(req: IncomingMessage): Promise<Record<string, unk
 
 export const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 
-/** Запрос Node → Request для Better Auth. */
-export async function toRequest(req: IncomingMessage, method: string): Promise<Request> {
+/** Почта из тела входа для ключа предела (без учёта регистра); тело не JSON или без почты — пустая строка. */
+export function emailOf(raw: Buffer): string {
+  try {
+    const value: unknown = JSON.parse(raw.toString('utf8'));
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      return str((value as Record<string, unknown>)['email']).trim().toLowerCase().slice(0, 320);
+    }
+  } catch {
+    // ниже — пустая строка
+  }
+  return '';
+}
+
+/** Запрос Node → Request для Better Auth; `raw` — уже прочитанное тело (вход по паролю читает его сам для предела). */
+export async function toRequest(req: IncomingMessage, method: string, raw?: Buffer): Promise<Request> {
   const headers = new Headers();
   for (const [name, value] of Object.entries(req.headers)) {
     if (value === undefined) continue;
     if (Array.isArray(value)) for (const v of value) headers.append(name, v);
     else headers.set(name, value);
   }
-  const body = method === 'GET' || method === 'HEAD' ? undefined : new Uint8Array(await readBody(req));
+  const body = method === 'GET' || method === 'HEAD' ? undefined : new Uint8Array(raw ?? (await readBody(req)));
   return new Request(new URL(req.url ?? '/', requestOrigin(req)), { method, headers, ...(body ? { body } : {}) });
 }
 

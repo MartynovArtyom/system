@@ -15,6 +15,8 @@ import {
   sendResponse,
   str,
   toRequest,
+  emailOf,
+  readBody,
 } from './http.js';
 import { createPeopleRoutes, INVITE_PAGE_PREFIX, isPeoplePath, type SendInviteMail } from './people.js';
 import { RateLimiter, RULES } from './rate-limit.js';
@@ -78,6 +80,8 @@ export function createRoutes(options: RoutesOptions): Routes {
   const { auth, webRoot } = options;
   const now = options.now ?? Date.now;
   const signInLimit = new RateLimiter(RULES.signIn, now);
+  const signInIpLimit = new RateLimiter(RULES.signInPerIp, now);
+  const signInCodeLimit = new RateLimiter(RULES.signInCode, now);
   const recoverIpLimit = new RateLimiter(RULES.recoverPerIp, now);
   const recoverGlobalLimit = new RateLimiter(RULES.recoverGlobal, now);
   const webRootNorm = normalize(webRoot.endsWith(sep) ? webRoot : webRoot + sep);
@@ -209,11 +213,19 @@ export function createRoutes(options: RoutesOptions): Routes {
     if (path === AUTH_BASE_PATH || path.startsWith(`${AUTH_BASE_PATH}/`)) {
       // Регистрации нет (Т03.07): адреса Better Auth, кроме входа, выхода, сессии, поставщиков и шага кода, закрыты.
       if (!AUTH_ALLOWED.has(path)) throw new HttpError(404, { error: 'not-found' });
-      const signInLike =
-        method === 'POST' &&
-        (path === `${AUTH_BASE_PATH}/sign-in/email` || path === `${AUTH_BASE_PATH}/sign-in/social` || path === `${AUTH_BASE_PATH}/login-code/verify`);
-      // Код из приложения — с тем же пределом попыток, что пароль (карточка 1.8).
-      if (signInLike) limit(signInLimit, clientIp(req));
+      const signInEmail = method === 'POST' && path === `${AUTH_BASE_PATH}/sign-in/email`;
+      const signInCode =
+        method === 'POST' && (path === `${AUTH_BASE_PATH}/sign-in/social` || path === `${AUTH_BASE_PATH}/login-code/verify`);
+      if (signInEmail || signInCode) limit(signInIpLimit, clientIp(req));
+      // Код из приложения и поставщик — 20 в минуту с адреса (карточка 1.8).
+      if (signInCode) limit(signInCodeLimit, clientIp(req));
+      if (signInEmail) {
+        // Пароль — 20 в минуту на пару «адрес + почта»; тело читается один раз и уходит в Better Auth как есть.
+        const raw = await readBody(req);
+        limit(signInLimit, `${clientIp(req)}\n${emailOf(raw)}`);
+        await sendResponse(res, await auth.handle(await toRequest(req, method, raw)));
+        return;
+      }
       if (path === `${AUTH_BASE_PATH}/sign-in/social`) {
         if (method !== 'POST') throw new HttpError(405, { error: 'method' }, { Allow: 'POST' });
         // От интерфейса берётся только поставщик; куда вернуть браузер, задаёт сервер.
