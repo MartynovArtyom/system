@@ -333,6 +333,12 @@ const ROOM_PAGES: Record<string, string> = {
   services: '/system/services', // Э84, карточка 1.8 (почта — карточка 1.4)
   appearance: '/system/appearance', // Э89, карточка 1.6
   journal: '/system/journal', // Э87, карточка 2.2
+  data: '/system/data', // Э90, карточка 2.5э
+};
+
+/** Метки комнат по договору с тестировщиком, где он отличается от system-room-<комната> (#131). */
+const ROOM_TEST_IDS: Record<string, string> = {
+  data: 'system-data-link',
 };
 
 /** Э80 Система: комнаты раздела в трёх группах, номер версии (Т01.18); настройки Системы — отсюда (Т04.29). */
@@ -346,7 +352,7 @@ export function SystemScreen(): ReactNode {
           <ul className="list">
             {g.rooms.map((r) => (
               <li key={r}>
-                <Link to={ROOM_PAGES[r] ?? `/stub/system-${r}`} testId={`system-room-${r}`}>
+                <Link to={ROOM_PAGES[r] ?? `/stub/system-${r}`} testId={ROOM_TEST_IDS[r] ?? `system-room-${r}`}>
                   {tr(`room_${r}` as Key)}
                 </Link>
               </li>
