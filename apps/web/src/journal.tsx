@@ -18,6 +18,7 @@ export const JOURNAL_ACTIONS = [
   'settings.changed',
   'auth.recovered',
   'install.recovery-code-reissued',
+  'auth.recovery-code-revoked',
 ] as const;
 
 /**

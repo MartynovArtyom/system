@@ -4,7 +4,7 @@
 // Секретов здесь нет: сервер отдаёт только client id и «secret задан».
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { useApp } from './app-context';
-import { getLoginSettings, saveProvider, setTotpEnabled, type LoginSettings, type Provider } from './auth/api';
+import { getLoginSettings, revokeRecoveryCode, saveProvider, setTotpEnabled, type LoginSettings, type Provider } from './auth/api';
 import { Page } from './layout';
 import { MailServiceBlock } from './people/screens';
 
@@ -91,7 +91,60 @@ export function SecurityScreen(): ReactNode {
           )}
         </section>
       )}
+      {load.state === 'ready' && <RecoveryCodeBlock />}
     </Page>
+  );
+}
+
+type Revoke = { state: 'idle' } | { state: 'busy' } | { state: 'shown'; code: string } | { state: 'failed' };
+
+/**
+ * Т03.12 (карточка 1.15): Мастер отзывает запасной код. Прежний гаснет сразу, новый показывается один раз —
+ * до «Я сохранил код» → «Готово»; после этого его на экране нет и сервер его больше не отдаёт.
+ */
+function RecoveryCodeBlock(): ReactNode {
+  const { tr } = useApp();
+  const [revoke, setRevoke] = useState<Revoke>({ state: 'idle' });
+  const [saved, setSaved] = useState(false);
+
+  async function run(): Promise<void> {
+    setRevoke({ state: 'busy' });
+    setSaved(false);
+    const r = await revokeRecoveryCode();
+    setRevoke(r.ok ? { state: 'shown', code: r.data.recoveryCode } : { state: 'failed' });
+  }
+
+  return (
+    <section className="block" data-testid="security-recovery">
+      <h2>{tr('recoveryTitle')}</h2>
+      {revoke.state === 'shown' ? (
+        <>
+          <p>{tr('recoveryRevoked')}</p>
+          <p className="auth-code" data-testid="security-recovery-new-code">
+            {revoke.code}
+          </p>
+          <label className="auth-check">
+            <input type="checkbox" data-testid="security-recovery-new-code-saved" checked={saved} onChange={(e) => setSaved(e.target.checked)} />
+            {tr('codeSaved')}
+          </label>
+          <button type="button" className="primary" data-testid="security-recovery-done" disabled={!saved} onClick={() => setRevoke({ state: 'idle' })}>
+            {tr('done')}
+          </button>
+        </>
+      ) : (
+        <>
+          <p className="hint">{tr('recoveryExplain')}</p>
+          <button type="button" data-testid="security-recovery-revoke" disabled={revoke.state === 'busy'} onClick={() => void run()}>
+            {revoke.state === 'busy' ? tr('saving') : tr('recoveryRevoke')}
+          </button>
+          {revoke.state === 'failed' && (
+            <p className="save-error" role="alert">
+              {tr('saveFailed')}
+            </p>
+          )}
+        </>
+      )}
+    </section>
   );
 }
 

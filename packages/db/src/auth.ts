@@ -68,6 +68,13 @@ export interface Auth {
   loginProviders(): Promise<Record<LoginProvider, boolean>>;
   /** Настройки входа для Э88/Э84 — без секретов: только «секрет задан». */
   loginSettings(): Promise<LoginSettings>;
+  /**
+   * Отзыв запасного кода Мастера (Т03.12, Э88): прежний код и всё, что из него выдано (разрешение задать пароль,
+   * повторная выдача кода установщиком), гаснут сразу; новый код возвращается один раз и хранится только хешем.
+   * Действие пишется в журнал (кто, чей код, «действовал → заменён»; самого кода в записи нет).
+   * null — установки ещё нет.
+   */
+  revokeRecoveryCode(by: JournalActor): Promise<string | null>;
   /** Переключатель «код из приложения» на всю установку (Э88, вкладка «Вход»); изменение пишется в журнал. */
   setTotpEnabled(on: boolean, by: JournalActor): Promise<void>;
   /**
@@ -577,6 +584,35 @@ export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth>
         google: { clientId: r.rows[0]?.googleClientId ?? '', hasSecret: creds.google !== undefined },
         microsoft: { clientId: r.rows[0]?.microsoftClientId ?? '', hasSecret: creds.microsoft !== undefined },
       };
+    },
+
+    async revokeRecoveryCode(by) {
+      const code = generateRecoveryCode();
+      const masterId = await inTransaction(async (client) => {
+        // Одним запросом: код Мастера этой установки заменяется новым — прежний перестаёт действовать сразу.
+        const r = await client.query<{ userId: string }>(
+          `UPDATE "recovery_code" AS rc SET "codeHash" = $1, "createdAt" = now()
+           FROM "installation" AS i WHERE rc."userId" = i."masterUserId" RETURNING rc."userId"`,
+          [hashRecoveryCode(code)],
+        );
+        const id = r.rows[0]?.userId;
+        if (id === undefined) return undefined;
+        // Выданное по прежнему коду тоже гаснет: разрешение задать пароль и повторная выдача кода установщиком.
+        await client.query('DELETE FROM "verification" WHERE "value" = $1 AND ("identifier" LIKE $2 OR "identifier" LIKE $3)', [
+          id,
+          `${RESET_PREFIX}%`,
+          `${INSTALL_PENDING_PREFIX}%`,
+        ]);
+        // Запись до фиксации (самого кода в ней нет): не записалось — прежний код в силе.
+        await journal.record({
+          action: 'auth.recovery-code-revoked',
+          person: { id: by.id, label: by.email },
+          object: { type: 'user', id },
+          change: { backup: { before: 'valid', after: 'replaced' } },
+        });
+        return id;
+      });
+      return masterId === undefined ? null : code;
     },
 
     async setTotpEnabled(on, by) {

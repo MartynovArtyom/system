@@ -97,6 +97,9 @@ export const getLoginSettings = (): Promise<ApiResult<LoginSettings>> => call('/
 const put = <T>(path: string, data: unknown): Promise<ApiResult<T>> =>
   call<T>(path, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
 
+/** Э88, Т03.12: отозвать запасной код Мастера — прежний гаснет, новый в ответе один раз. */
+export const revokeRecoveryCode = (): Promise<ApiResult<{ recoveryCode: string }>> => post('/api/system/login-settings/recovery-code', {});
+
 export const setTotpEnabled = (on: boolean): Promise<ApiResult<LoginSettings>> => put('/api/system/login-settings/totp', { on });
 
 export const saveProvider = (provider: Provider, clientId: string, clientSecret: string): Promise<ApiResult<LoginSettings>> =>

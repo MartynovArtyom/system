@@ -150,6 +150,44 @@ describe.skipIf(url === '')('вход на настоящем PostgreSQL', () =>
     expect((await auth.redeemRecoveryCode(r.recoveryCode)).ok).toBe(true);
   });
 
+  it('отзыв запасного кода Мастером (Т03.12, карточка 1.15): прежний и выданное по нему гаснут, новый работает', async () => {
+    expect(await auth.revokeRecoveryCode({ id: 'nobody', email: 'n@example.com' })).toBeNull();
+    const r = await auth.createMaster('master@example.com', 'p'.repeat(16));
+    if (!r.ok) throw new Error('установщик не прошёл');
+    // Выданное по прежнему коду: шаг установщика и разрешение задать пароль после восстановления.
+    const redeemed = await auth.redeemRecoveryCode(r.recoveryCode);
+    if (!redeemed.ok) throw new Error('восстановление не прошло');
+    const by = { id: r.userId, email: 'master@example.com' };
+    const fresh = await auth.revokeRecoveryCode(by);
+    expect(fresh).not.toBeNull();
+    if (fresh === null) return;
+    expect(fresh).not.toBe(redeemed.newCode);
+    expect((await auth.redeemRecoveryCode(redeemed.newCode)).ok).toBe(false);
+    expect(await auth.setPasswordWithResetToken(redeemed.resetToken, 'n'.repeat(16), new Headers())).toBeNull();
+    expect(await auth.installPending(r.installToken)).toBe(false);
+    expect(await auth.reissueInstallCode(r.installToken)).toBeNull();
+    // Журнал: кто, чей код, «действовал → заменён»; самого кода нет ни в журнале, ни в базе.
+    const revoked = journal.records.filter((e) => e.action === 'auth.recovery-code-revoked');
+    expect(revoked).toHaveLength(1);
+    expect(revoked[0]?.person).toEqual({ id: r.userId, label: 'master@example.com' });
+    expect(revoked[0]?.object).toEqual({ type: 'user', id: r.userId });
+    expect(revoked[0]?.change).toEqual({ backup: { before: 'valid', after: 'replaced' } });
+    expect(JSON.stringify(journal.records)).not.toContain(fresh);
+    expect(JSON.stringify((await admin.query('SELECT * FROM "recovery_code"')).rows)).not.toContain(fresh);
+    // Новый код один и работает.
+    expect((await admin.query('SELECT count(*)::int AS n FROM "recovery_code"')).rows[0]).toEqual({ n: 1 });
+    expect((await auth.redeemRecoveryCode(fresh)).ok).toBe(true);
+  });
+
+  it('журнал недоступен — запасной код не отзывается, прежний в силе (карточка 1.15)', async () => {
+    const r = await auth.createMaster('master@example.com', 'p'.repeat(16));
+    if (!r.ok) throw new Error('установщик не прошёл');
+    journal.down = true;
+    await expect(auth.revokeRecoveryCode({ id: r.userId, email: 'master@example.com' })).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+    journal.down = false;
+    expect((await auth.redeemRecoveryCode(r.recoveryCode)).ok).toBe(true);
+  });
+
   it('установщик (карточка 1.12): шаг с кодом помнится не дольше часа', async () => {
     const r = await auth.createMaster('master@example.com', 'p'.repeat(16));
     if (!r.ok) throw new Error('установщик не прошёл');

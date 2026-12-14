@@ -27,6 +27,7 @@ function fakeAuth() {
   let reissued = 0;
   let user: SignedInUser | null = null;
   let totp = false;
+  let installed = true;
   const auth: Auth = {
     async handle(request) {
       calls.push(`handle ${new URL(request.url).pathname}`);
@@ -77,6 +78,10 @@ function fakeAuth() {
     async loginSettings() {
       return { totp, google: { clientId: 'gid', hasSecret: true }, microsoft: { clientId: '', hasSecret: false } };
     },
+    async revokeRecoveryCode(by) {
+      calls.push(`revoke ${by.id} ${by.email}`);
+      return installed ? 'NEW-RECOVERY-CODE' : null;
+    },
     async setTotpEnabled(on) {
       calls.push(`totp ${on}`);
       totp = on;
@@ -95,6 +100,9 @@ function fakeAuth() {
     bodies,
     signIn(u: SignedInUser | null) {
       user = u;
+    },
+    setInstalled(v: boolean) {
+      installed = v;
     },
   };
 }
@@ -299,6 +307,38 @@ describe('маршруты входа', () => {
     expect((await fetch(`${base}/api/system/login-settings/totp`)).status).toBe(405);
     expect(fake.calls).toContain('totp true');
     expect(fake.calls).toContain('provider microsoft mid ms');
+  });
+
+  it('отзыв запасного кода (Т03.12, карточка 1.15) — только Мастеру, POST с JSON своего источника; новый код без кеша', async () => {
+    const post = (body: unknown, headers: Record<string, string> = {}) =>
+      fetch(`${base}/api/system/login-settings/recovery-code`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: JSON.stringify(body),
+      });
+    fake.signIn(null);
+    expect((await post({})).status).toBe(401);
+    fake.signIn({ id: 'u1', email: 'e@example.com', isMaster: false });
+    expect((await post({})).status).toBe(403);
+    expect(fake.calls.some((c) => c.startsWith('revoke'))).toBe(false);
+    fake.signIn({ id: 'm1', email: 'm@example.com', isMaster: true });
+    expect((await fetch(`${base}/api/system/login-settings/recovery-code`)).status).toBe(405);
+    expect((await post({}, { origin: 'https://evil.example' })).status).toBe(403);
+    expect(
+      (await fetch(`${base}/api/system/login-settings/recovery-code`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: '{}' })).status,
+    ).toBe(415);
+    expect(fake.calls.some((c) => c.startsWith('revoke'))).toBe(false);
+    const res = await post({});
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(await res.json()).toEqual({ recoveryCode: 'NEW-RECOVERY-CODE' });
+    expect(fake.calls).toContain('revoke m1 m@example.com');
+    // Установки нет (кода Мастера нет) — 409, кода в ответе нет.
+    fake.setInstalled(false);
+    const none = await post({});
+    expect(none.status).toBe(409);
+    expect(await none.json()).toEqual({ error: 'not-installed' });
+    fake.setInstalled(true);
   });
 
   it('экраны входа и статика интерфейса', async () => {

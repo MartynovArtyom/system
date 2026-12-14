@@ -60,6 +60,7 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
         signIn: async () => new Response(null, { status: 401 }),
         loginProviders: async () => ({ google: false, microsoft: false }),
         loginSettings: async () => ({ totp: false, google: { clientId: '', hasSecret: false }, microsoft: { clientId: '', hasSecret: false } }),
+        revokeRecoveryCode: async () => null,
         setTotpEnabled: async () => undefined,
         setProvider: async () => 'ok' as const,
       };
