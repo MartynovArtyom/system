@@ -309,13 +309,6 @@ export async function restoreDatabase(config: DatabaseConfig, file: string, opti
   const client = new pg.Client({ ...toPoolConfig(config), application_name: 'system-restore' });
   await client.connect();
   try {
-    const running = await client.query<{ n: string }>(
-      'SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND application_name = ANY($1) AND pid <> pg_backend_pid()',
-      [SERVER_APP_NAMES],
-    );
-    if (Number(running.rows[0]?.n ?? 0) > 0) {
-      throw new RestoreRefusedError('server-running', 'к базе подключён работающий сервер Системы: остановите его и повторите');
-    }
     // Пустая (решение тимлида #130 7701152559): установка не завершена и людей нет, в том числе база без миграций.
     let notEmpty = false;
     for (const table of ['installation', 'user']) {
@@ -326,6 +319,14 @@ export async function restoreDatabase(config: DatabaseConfig, file: string, opti
     }
     if (notEmpty && !options.force) {
       throw new RestoreRefusedError('not-empty', 'база не пустая (есть установка или люди): подъём из копии сотрёт её данные; повторите с --force');
+    }
+    // Работающий сервер — после проверки пустоты: на непустой базе без --force ответ всегда «не пустая» (код 2).
+    const running = await client.query<{ n: string }>(
+      'SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND application_name = ANY($1) AND pid <> pg_backend_pid()',
+      [SERVER_APP_NAMES],
+    );
+    if (Number(running.rows[0]?.n ?? 0) > 0) {
+      throw new RestoreRefusedError('server-running', 'к базе подключён работающий сервер Системы: остановите его и повторите');
     }
     await client.query('DROP SCHEMA IF EXISTS pgboss CASCADE');
     await client.query('DROP SCHEMA IF EXISTS public CASCADE');
