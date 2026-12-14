@@ -4,7 +4,7 @@ import { baseUrl, ensureInstalled, withLock } from '../stage1/support/install';
 import { configureMail, externalEmail, invite, masterPage, newMailSettings, signInAsInvitedUser } from '../stage1/support/people';
 import { CABINET, HOME, LOGIN, SYSTEM_APPEARANCE, SYSTEM_PEOPLE, SYSTEM_SERVICES } from '../stage1/support/paths';
 import { SYSTEM_JOURNAL } from './support/paths';
-import { browserFetch, expectSessionCarried, OPEN_API_PREFIXES } from '../stage1/support/browser-api';
+import { browserFetch, expectSessionCarried } from '../stage1/support/browser-api';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -23,8 +23,8 @@ test.use({ actionTimeout: 5_000, navigationTimeout: 15_000 });
 
 type Recorded = { screen: string; method: string; path: string; body: string | null; contentType: string | undefined };
 
-/** Пути, открытые без входа по строке: вход, установка, восстановление — общий список. */
-const OPEN_PREFIXES = OPEN_API_PREFIXES;
+/** Пути, открытые без входа по строке: вход, установка, восстановление. */
+const OPEN_PREFIXES = ['/api/auth/', '/api/install', '/api/recover'];
 
 function isApi(req: Request): boolean {
   return ['fetch', 'xhr'].includes(req.resourceType()) && new URL(req.url()).pathname.startsWith('/api/');
