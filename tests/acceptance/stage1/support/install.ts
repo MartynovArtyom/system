@@ -11,11 +11,11 @@
 // повторный прогон на той же, уже установленной Системе честно падает «установка не свежая».
 
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Browser, Page } from '@playwright/test';
-import { expect } from '../../../support/test';
+import type { Browser, BrowserContext, Page } from '@playwright/test';
+import { expect, test } from '../../../support/test';
 import { INSTALL, LOGIN, RECOVER } from './paths';
 
 export type MasterState = {
@@ -72,6 +72,7 @@ export async function withLock<T>(name: string, fn: () => Promise<T>): Promise<T
   for (;;) {
     try {
       mkdirSync(lock);
+      writeFileSync(join(lock, 'owner'), String(process.pid));
       break;
     } catch {
       try {
@@ -88,6 +89,92 @@ export async function withLock<T>(name: string, fn: () => Promise<T>): Promise<T
   } finally {
     rmSync(lock, { recursive: true, force: true });
   }
+}
+
+const MASTER_CREDENTIALS = 'master-credentials';
+const READERS = () => join(stateDir(), 'master-readers');
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Кто держит замок: pid; -1 — замок взят, держатель ещё не записан; undefined — замка нет. */
+function lockOwner(name: string): number | undefined {
+  const lock = join(stateDir(), `${name}.lock`);
+  if (!existsSync(lock)) return undefined;
+  try {
+    return Number(readFileSync(join(lock, 'owner'), 'utf8')) || -1;
+  } catch {
+    return existsSync(lock) ? -1 : undefined;
+  }
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Сессии Мастера, открытые в этом процессе (по контексту браузера). Восстановление запасным кодом
+// гасит ВСЕ сессии Мастера (revokeSessionsOnPasswordReset), и в соседних процессах тоже, поэтому
+// сессия Мастера и восстановление — замок «читатели/писатель»: см. holdMasterSession и withMasterCredentials.
+const heldContexts = new WeakSet<BrowserContext>();
+let openReaders = 0;
+let readerSeq = 0;
+
+/**
+ * Доля читателя: пока контекст открыт, восстановление в другом процессе ждёт. Новая доля ждёт,
+ * пока идёт чужое восстановление (если у процесса уже есть открытая доля — не ждёт, иначе взаимная блокировка).
+ * Порядок: сначала файл доли, потом проверка замка — писатель берёт замок, потом смотрит доли.
+ */
+export async function holdMasterSession(context: BrowserContext): Promise<void> {
+  if (heldContexts.has(context)) return;
+  heldContexts.add(context);
+  mkdirSync(READERS(), { recursive: true });
+  const file = join(READERS(), `${process.pid}-${++readerSeq}`);
+  let closed = false;
+  context.once('close', () => {
+    closed = true;
+    rmSync(file, { force: true });
+    openReaders -= 1;
+  });
+  openReaders += 1;
+  const deadline = Date.now() + 60_000;
+  for (;;) {
+    writeFileSync(file, '');
+    const owner = lockOwner(MASTER_CREDENTIALS);
+    if (closed) rmSync(file, { force: true });
+    if (closed || owner === undefined || owner === process.pid || openReaders > 1) return;
+    rmSync(file, { force: true });
+    if (Date.now() > deadline) throw new Error('восстановление Мастера в другом процессе не закончилось за 60 с');
+    await sleep(200);
+  }
+}
+
+/**
+ * Писатель: меняет пароль и запасной код Мастера (восстановление гасит все его сессии).
+ * Берёт замок «master-credentials», затем ждёт, пока закроются сессии Мастера в других процессах.
+ */
+export async function withMasterCredentials<T>(fn: () => Promise<T>): Promise<T> {
+  test.info().setTimeout(test.info().timeout + 60_000);
+  return withLock(MASTER_CREDENTIALS, async () => {
+    const lock = join(stateDir(), `${MASTER_CREDENTIALS}.lock`);
+    const deadline = Date.now() + 60_000;
+    for (;;) {
+      const foreign = existsSync(READERS())
+        ? readdirSync(READERS()).filter((f) => {
+            const pid = Number(f.split('-')[0]);
+            return pid !== process.pid && alive(pid);
+          })
+        : [];
+      if (foreign.length === 0) break;
+      if (Date.now() > deadline) throw new Error(`сессии Мастера в других процессах не закрылись за 60 с: ${foreign.length}`);
+      const now = new Date();
+      utimesSync(lock, now, now); // замок жив: не даём считать его брошенным
+      await sleep(200);
+    }
+    return fn();
+  });
 }
 
 /** Пароль по правилу карточки 1.3: не короче 12 знаков, без правил состава. */
@@ -222,6 +309,7 @@ async function loginOutcome(page: Page): Promise<'error' | 'ok' | 'none'> {
  */
 export async function loginAsMaster(page: Page, browser: Browser): Promise<MasterState> {
   let state = await ensureInstalled(browser);
+  await holdMasterSession(page.context());
   await submitLogin(page, state.email, state.password);
   const deadline = Date.now() + 20_000;
   while ((await loginOutcome(page)) !== 'ok' && Date.now() < deadline) {

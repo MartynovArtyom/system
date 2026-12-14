@@ -1,5 +1,5 @@
 import { expect, test } from '../../support/test';
-import { baseUrl, ensureInstalled, expectSignedIn, loginAsMaster, newPassword, readState, submitLogin, withLock, writeState } from './support/install';
+import { baseUrl, ensureInstalled, expectSignedIn, loginAsMaster, newPassword, readState, submitLogin, withMasterCredentials, writeState } from './support/install';
 import { INSTALL, LOGIN, RECOVER } from './support/paths';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
@@ -81,8 +81,8 @@ test('Т03.07: без приглашения зарегистрироватьс�
 
 test('Т03.06: при утраченном пароле ввод запасного кода возвращает вход с правами Мастера', async ({ browser, page }) => {
   await ensureInstalled(browser);
-  // Под замком «master-credentials»: тест журнала этапа 2 тоже проходит восстановление (меняет пароль и код).
-  await withLock('master-credentials', async () => {
+  // Писатель «master-credentials»: восстановление гасит все сессии Мастера, поэтому ждёт, пока сессии Мастера в других процессах закроются (support/install.ts).
+  await withMasterCredentials(async () => {
     const state = readState();
 
     // Э01 → «Восстановить доступ Мастера» → Э03.
