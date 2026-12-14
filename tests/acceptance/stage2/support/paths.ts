@@ -6,3 +6,15 @@
 export const SYSTEM_JOURNAL = '/system/journal';
 /** Записи журнала на сервере: список; одна запись — `${JOURNAL_API}/<id>`. */
 export const JOURNAL_API = '/api/journal';
+
+// Вещи и категории — договор карточки 2.1 (#125, тело и комментарий тимлида 7699443350).
+/** Вещи: список и создание; одна вещь — `${THINGS_API}/<id>`, доступ — `${THINGS_API}/<id>/access/<personId>`. */
+export const THINGS_API = '/api/things';
+/** Категории: список и создание (только Мастер). */
+export const CATEGORIES_API = '/api/categories';
+
+// Очередь заданий — договор карточки 2.3 (#126, тело и комментарий тимлида 7699443708).
+/** Задания очереди: список (только Мастер). */
+export const JOBS_API = '/api/system/jobs';
+/** Поставить тестовое задание selftest.count (только Мастер) → 202 { id }. */
+export const JOBS_SELFTEST_API = '/api/system/jobs/selftest';
