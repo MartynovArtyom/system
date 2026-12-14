@@ -6,11 +6,13 @@ import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { navigate } from '../router';
 import {
   checkRecoveryCode,
+  confirmInstallCode,
   createMaster,
   installStatus,
   loginCodeOf,
   loginCodeState,
   loginProviders,
+  reissueInstallCode,
   setNewPassword,
   signIn,
   startProviderSignIn,
@@ -466,13 +468,30 @@ export function InstallScreen({ lang }: ScreenProps): ReactNode {
 
   useEffect(() => {
     let alive = true;
-    void installStatus().then((r) => {
-      if (alive) setState(r.ok ? (r.data.open ? { step: 'master' } : { step: 'closed' }) : { step: 'error' });
-    });
+    void (async () => {
+      const r = await installStatus();
+      if (!alive) return;
+      if (!r.ok) return setState({ step: 'error' });
+      if (r.data.open) return setState({ step: 'master' });
+      if (r.data.pending !== true) return setState({ step: 'closed' });
+      // Этот браузер создал Мастера, но не отметил «код сохранён» (карточка 1.12): показанный код не хранится,
+      // поэтому выпускается новый, а прежний гаснет.
+      const code = await reissueInstallCode();
+      if (alive) setState(code.ok ? { step: 'code', code: code.data.recoveryCode } : { step: 'closed' });
+    })();
     return () => {
       alive = false;
     };
   }, []);
+
+  async function confirmSaved(): Promise<void> {
+    setBusy(true);
+    setError('');
+    const r = await confirmInstallCode();
+    setBusy(false);
+    if (r.ok) setState({ step: 'done' });
+    else setError(failureText(lang, r));
+  }
 
   async function create(e: FormEvent): Promise<void> {
     e.preventDefault();
@@ -543,7 +562,12 @@ export function InstallScreen({ lang }: ScreenProps): ReactNode {
           <p>{t(lang, 'codeShownOnce')}</p>
           <CodeBox code={state.code} testId="recovery-code" />
           <SavedCheckbox lang={lang} checked={saved} onChange={setSaved} testId="recovery-code-saved" />
-          <button className="primary" type="button" data-testid="installer-next" disabled={!saved} onClick={() => setState({ step: 'done' })}>
+          {error !== '' && (
+            <p className="auth-error" role="alert">
+              {error}
+            </p>
+          )}
+          <button className="primary" type="button" data-testid="installer-next" disabled={!saved || busy} onClick={() => void confirmSaved()}>
             {t(lang, 'installNext')}
           </button>
         </Card>

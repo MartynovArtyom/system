@@ -108,6 +108,45 @@ describe.skipIf(url === '')('вход на настоящем PostgreSQL', () =>
     expect(dump).not.toContain(r.recoveryCode);
   });
 
+  it('установщик (карточка 1.12): до «код сохранён» тот же браузер получает новый код, прежний гаснет', async () => {
+    const r = await auth.createMaster('master@example.com', 'p'.repeat(16));
+    if (!r.ok) throw new Error('установщик не прошёл');
+    expect(await auth.installPending(r.installToken)).toBe(true);
+    expect(await auth.installPending('forged-token-0123456789')).toBe(false);
+    expect(await auth.installPending('')).toBe(false);
+    expect(await auth.reissueInstallCode('forged-token-0123456789')).toBeNull();
+    const next = await auth.reissueInstallCode(r.installToken);
+    expect(next).not.toBeNull();
+    if (next === null) return;
+    expect(next).not.toBe(r.recoveryCode);
+    // В базе ни токена, ни кода открытым текстом.
+    const dump = JSON.stringify([
+      ...(await admin.query('SELECT * FROM "verification"')).rows,
+      ...(await admin.query('SELECT * FROM "recovery_code"')).rows,
+    ]);
+    expect(dump).not.toContain(r.installToken);
+    expect(dump).not.toContain(next);
+    // Прежний код не работает, новый — работает.
+    expect((await auth.redeemRecoveryCode(r.recoveryCode)).ok).toBe(false);
+    await auth.confirmInstallCode(r.installToken);
+    expect(await auth.installPending(r.installToken)).toBe(false);
+    expect(await auth.reissueInstallCode(r.installToken)).toBeNull();
+    expect((await auth.redeemRecoveryCode(next)).ok).toBe(true);
+  });
+
+  it('установщик (карточка 1.12): шаг с кодом помнится не дольше часа', async () => {
+    const r = await auth.createMaster('master@example.com', 'p'.repeat(16));
+    if (!r.ok) throw new Error('установщик не прошёл');
+    const left = await admin.query<{ s: number }>(
+      `SELECT EXTRACT(EPOCH FROM ("expiresAt" - now()))::int AS s FROM "verification" WHERE "identifier" LIKE 'install-pending:%'`,
+    );
+    expect(left.rows[0]?.s).toBeGreaterThan(3500);
+    expect(left.rows[0]?.s).toBeLessThanOrEqual(3600);
+    await admin.query(`UPDATE "verification" SET "expiresAt" = now() - interval '1 second' WHERE "identifier" LIKE 'install-pending:%'`);
+    expect(await auth.installPending(r.installToken)).toBe(false);
+    expect(await auth.reissueInstallCode(r.installToken)).toBeNull();
+  });
+
   it('Мастер входит по почте и паролю (Т03.01); неверный пароль не пускает; сессия знает Мастера', async () => {
     await auth.createMaster('master@example.com', 'p'.repeat(16));
     expect((await signIn('master@example.com', 'x'.repeat(16))).status).toBe(401);
