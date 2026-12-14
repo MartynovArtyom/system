@@ -179,6 +179,7 @@ const dict = {
   'action.invite.created': { en: 'Invitation created', uk: 'Запрошення створено' },
   'action.invite.accepted': { en: 'Invitation accepted', uk: 'Запрошення прийнято' },
   'action.settings.changed': { en: 'Installation setting changed', uk: 'Налаштування встановлення змінено' },
+  'action.install.recovery-code-reissued': { en: 'Recovery code reissued during installation', uk: 'Запасний код перевипущено під час встановлення' },
   'action.auth.recovered': { en: 'Access recovered with the recovery code', uk: 'Доступ відновлено запасним кодом' },
 
   // Заглушка раздела

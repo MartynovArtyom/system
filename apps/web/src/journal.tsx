@@ -17,6 +17,7 @@ export const JOURNAL_ACTIONS = [
   'invite.accepted',
   'settings.changed',
   'auth.recovered',
+  'install.recovery-code-reissued',
 ] as const;
 
 /**

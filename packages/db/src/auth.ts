@@ -453,14 +453,27 @@ export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth>
     async reissueInstallCode(installToken) {
       if (installToken === '') return null;
       const code = generateRecoveryCode();
-      // Одним запросом: код меняется только у Мастера этой установки и только при живом неподтверждённом шаге.
-      const r = await pool.query(
-        `UPDATE "recovery_code" AS rc SET "codeHash" = $2, "createdAt" = now()
-         FROM "verification" AS v, "installation" AS i
-         WHERE v."identifier" = $1 AND v."expiresAt" > now() AND rc."userId" = i."masterUserId" AND v."value" = rc."userId"::text`,
-        [INSTALL_PENDING_PREFIX + hashToken(installToken), hashRecoveryCode(code)],
-      );
-      return r.rowCount === 1 ? code : null;
+      const userId = await inTransaction(async (client) => {
+        // Одним запросом: код меняется только у Мастера этой установки и только при живом неподтверждённом шаге.
+        const r = await client.query<{ userId: string }>(
+          `UPDATE "recovery_code" AS rc SET "codeHash" = $2, "createdAt" = now()
+           FROM "verification" AS v, "installation" AS i
+           WHERE v."identifier" = $1 AND v."expiresAt" > now() AND rc."userId" = i."masterUserId" AND v."value" = rc."userId"::text
+           RETURNING rc."userId"`,
+          [INSTALL_PENDING_PREFIX + hashToken(installToken), hashRecoveryCode(code)],
+        );
+        const id = r.rows[0]?.userId;
+        if (id === undefined) return undefined;
+        // Перевыпуск запасного кода — в журнал до фиксации (сам код — нет): не записалось — прежний код в силе.
+        await journal.record({
+          action: 'install.recovery-code-reissued',
+          person: { id, label: await emailOf(id, client) },
+          object: { type: 'user', id },
+          change: { backup: { before: 'valid', after: 'replaced' } },
+        });
+        return id;
+      });
+      return userId === undefined ? null : code;
     },
 
     async confirmInstallCode(installToken) {
