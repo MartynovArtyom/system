@@ -64,3 +64,15 @@ describe('журнал: фильтры', () => {
     expect(f).toEqual({ search: 'x', who: 'a@b.c', action: 'auth.sign-in' });
   });
 });
+
+describe('журнал: списки экрана и хранилища совпадают', () => {
+  it('виды действий фильтра «что» — те же, что JOURNAL_ACTIONS в @system/db', async () => {
+    // Экран не зависит от пакета базы, поэтому список продублирован; тест ловит расхождение по исходнику хранилища.
+    const { readFile } = await import('node:fs/promises');
+    const source = await readFile(new URL('../../../packages/db/src/journal.ts', import.meta.url), 'utf8');
+    const block = /export const JOURNAL_ACTIONS = \[([\s\S]*?)\] as const;/.exec(source)?.[1] ?? '';
+    const db = [...block.matchAll(/'([^']+)'/g)].map((m) => m[1]);
+    expect(db.length).toBeGreaterThan(0);
+    expect([...JOURNAL_ACTIONS]).toEqual(db);
+  });
+});
