@@ -19,6 +19,7 @@ import {
   PERSONAL_KEY_API,
   PERSONAL_KEY_OPEN_API,
   PERSONAL_KEY_SELFTEST_API,
+  SYSTEM_DATA,
   THINGS_API,
 } from '../stage2/support/paths';
 import { startS3Stub } from '../stage2/support/s3stub';
@@ -62,6 +63,8 @@ const F: Install = { name: `system-f-${suffix}`, port: 3106, base: 'http://127.0
 const G: Install = { name: `system-g-${suffix}`, port: 3107, base: 'http://127.0.0.1:3107', envDir: '' };
 // Восьмая — только для теста кода личного (карточка 2.0, блок 3б): тест перезапускает её хранилище ключей.
 const H: Install = { name: `system-h-${suffix}`, port: 3108, base: 'http://127.0.0.1:3108', envDir: '' };
+// Девятая — только для теста экрана «Код личного» (карточка 2.0, блок 3в): тест перезапускает её хранилище ключей.
+const I: Install = { name: `system-i-${suffix}`, port: 3109, base: 'http://127.0.0.1:3109', envDir: '' };
 
 // Идентификатор записи: UUID или длинный шестнадцатеричный/числовой код. В пути — только сегмент целиком.
 const ID_IN_PATH = /\/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\d+)(?:\/|$)/i;
@@ -144,7 +147,7 @@ function bothInstalls(browser: Browser): Promise<void> {
 }
 
 test.afterAll(() => {
-  for (const inst of [A, B, C, D, E, F, G, H]) {
+  for (const inst of [A, B, C, D, E, F, G, H, I]) {
     try {
       down(inst);
     } catch (e) {
@@ -829,6 +832,78 @@ test('Т08.29, Т01.16: код личного создаётся один раз
       expect(actions, `в журнале нет записи ${a}`).toContain(a);
     }
     expect(journal.text.includes(code), 'код личного попал в журнал').toBe(false);
+  } finally {
+    await ctx.close();
+  }
+});
+
+// Карточка 2.0, блок 3в (#74, задание тимлида 7702382892): экран «Код личного» на «Система → Данные» — карточка 2.4э
+// (#137, метки там; договор сервера #133 с комментариями 7701738744 и 7701829379). Строка ТЗ: Т08.29.
+// На своей установке I, в браузере: состояние absent → «Создать код» → код показан один раз; после флажка и «Готово»
+// кода на странице нет, состояние open. `docker compose restart keys` → после обновления страницы closed (опрос
+// до 60 с, как в 3б — #74 7701938033); неверный код → personal-key-error, состояние прежнее; верный (тест сохранил
+// его при создании) → open, ошибки нет. Права не-Мастера на экран покрыты в блоке 3а. Пометка «ждём падения» — «2.4э».
+test('Т08.29: экран «Код личного» — Мастер создаёт код и видит его один раз; после перезапуска хранилища экран показывает «закрыто», неверный код даёт ошибку, верный открывает', async ({ browser }) => {
+  test.setTimeout(400_000);
+  expect(SHA, 'EXPECTED_SHA должен быть полным хешем образа system:<хеш>').toMatch(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
+  up(I);
+  const master = await runInstaller(browser, I.base);
+  const ctx = await context(browser, I);
+  try {
+    const page = await ctx.newPage();
+    await submitLogin(page, master.email, master.password);
+    await expectSignedIn(page);
+    const stateBox = page.getByTestId('personal-key-state');
+    const screenState = async (): Promise<string> => {
+      await page.goto(SYSTEM_DATA);
+      await stateBox.waitFor({ state: 'visible', timeout: 10_000 }).catch(() => undefined);
+      return (await stateBox.getAttribute('data-state').catch(() => null)) ?? '';
+    };
+
+    await page.goto(SYSTEM_DATA);
+    await expect(stateBox, 'на «Система → Данные» нет блока «Код личного»').toBeVisible({ timeout: 10_000 });
+    await expect(stateBox, 'до создания кода состояние на экране не absent').toHaveAttribute('data-state', 'absent');
+
+    // Создание: код показан один раз, после «Готово» его на странице нет.
+    await page.getByTestId('personal-key-create').click();
+    const codeBox = page.getByTestId('personal-key-code');
+    await expect(codeBox, 'после «Создать код» код не показан').toBeVisible({ timeout: 30_000 });
+    const tag = await codeBox.evaluate((el) => el.tagName.toLowerCase());
+    const code = (tag === 'input' || tag === 'textarea' ? await codeBox.inputValue() : await codeBox.innerText()).trim();
+    expect(code.length, 'показанный код пуст').toBeGreaterThan(0);
+    await page.getByTestId('personal-key-saved').check();
+    await page.getByTestId('personal-key-done').click();
+    await expect(codeBox, 'после «Готово» код ещё на экране').toHaveCount(0);
+    expect(await page.content(), 'после «Готово» код остался в странице').not.toContain(code);
+    await expect(stateBox, 'после создания кода состояние на экране не open').toHaveAttribute('data-state', 'open');
+    await page.reload();
+    await expect(stateBox).toHaveAttribute('data-state', 'open');
+    expect(await page.content(), 'после обновления страницы код снова показан').not.toContain(code);
+    await expect(page.getByTestId('personal-key-create'), 'после создания кнопка «Создать код» осталась').toHaveCount(0);
+
+    // Перезапуск хранилища: экран показывает «закрыто».
+    compose(I, ['restart', 'keys']);
+    await expect.poll(screenState, { message: 'после перезапуска хранилища экран не показал closed за 60 с', timeout: 60_000, intervals: [1_000, 2_000] }).toBe('closed');
+
+    // Неверный код: ошибка у поля, состояние прежнее.
+    const input = page.getByTestId('personal-key-input');
+    await expect(input, 'в состоянии closed нет поля кода').toBeVisible();
+    await expect(input, 'поле кода не скрывает ввод').toHaveAttribute('type', 'password');
+    await expect(page.getByTestId('personal-key-error'), 'ошибка видна до ввода кода').toHaveCount(0);
+    await input.fill(`${code}x`);
+    await page.getByTestId('personal-key-open').click();
+    await expect(page.getByTestId('personal-key-error'), 'неверный код не дал ошибки').toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId('personal-key-error')).toHaveAttribute('role', 'alert');
+    await expect(stateBox, 'после неверного кода состояние изменилось').toHaveAttribute('data-state', 'closed');
+    const api = await browserFetch(page, PERSONAL_KEY_API);
+    expect((JSON.parse(api.text) as { state?: string }).state, 'после неверного кода сервер не closed').toBe('closed');
+
+    // Верный код открывает личное.
+    await input.fill(code);
+    await page.getByTestId('personal-key-open').click();
+    await expect(stateBox, 'верный код не открыл личное').toHaveAttribute('data-state', 'open', { timeout: 60_000 });
+    await expect(page.getByTestId('personal-key-error'), 'после верного кода осталась ошибка').toHaveCount(0);
+    await expect.poll(screenState, { message: 'после обновления страницы личное не open', timeout: 60_000 }).toBe('open');
   } finally {
     await ctx.close();
   }
