@@ -44,6 +44,9 @@ describe('журнал: перевод кодов', () => {
     expect(label(uk, 'action', 'future.action')).toBe('future.action');
     expect(showValue(uk, JOURNAL_HIDDEN)).toBe(t('uk', 'journalHidden'));
     expect(showValue(uk, null)).toBe(t('uk', 'journalNothing'));
+    // Названия категорий вещи (карточка 2.1) — через запятую, как ввёл человек.
+    expect(showValue(uk, ['Продажі', 'public'])).toBe('Продажі, public');
+    expect(showValue(uk, [])).toBe(t('uk', 'journalNothing'));
   });
 });
 

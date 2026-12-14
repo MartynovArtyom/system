@@ -19,6 +19,11 @@ export const JOURNAL_ACTIONS = [
   'auth.recovered',
   'install.recovery-code-reissued',
   'auth.recovery-code-revoked',
+  'thing.created',
+  'thing.changed',
+  'thing.access-granted',
+  'thing.access-revoked',
+  'category.created',
   'job.queued',
   'job.failed',
   'job.completed',
@@ -55,6 +60,13 @@ export const JOURNAL_FIELDS = [
   'meeting-language',
   'brand-color',
   'logo',
+  'kind',
+  'title',
+  'visibility',
+  'categories',
+  'shared-with',
+  'name',
+  'parent',
   'job',
   'state',
   'attempt',
@@ -80,13 +92,24 @@ export const JOURNAL_VALUES = [
   'off',
   'en',
   'uk',
+  'record',
+  'file',
+  'chat',
+  'project',
+  'process',
+  'skill',
+  'artifact',
+  'agent',
+  'personal',
+  'public',
+  'hidden',
   'active',
   'retry',
   'failed',
   'completed',
   'interrupted',
 ] as const;
-export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'job'] as const;
+export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */
 export const JOURNAL_SETTINGS = ['mail', 'login', 'login-google', 'login-microsoft', 'appearance'] as const;
 export const JOURNAL_VIA = ['agent', 'process', 'system'] as const;
@@ -147,6 +170,10 @@ export function showValue(tr: Tr, value: unknown): string {
   if (value === undefined || value === null || value === '') return tr('journalNothing');
   if (value === JOURNAL_HIDDEN) return tr('journalHidden');
   if (typeof value === 'string') return label(tr, 'value', value);
+  // Список введённого человеком (названия категорий вещи) — через запятую, как есть.
+  if (Array.isArray(value) && value.every((v) => typeof v === 'string')) {
+    return value.length === 0 ? tr('journalNothing') : value.join(', ');
+  }
   return JSON.stringify(value);
 }
 

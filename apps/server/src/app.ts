@@ -451,7 +451,7 @@ export async function startServer(
   const webRoot = options.webRoot ?? resolveWebRoot(env);
   const appearanceStore = dbAppearanceStore(db.openAppearance(journal));
   // Экраны входа сразу на языке встречи (Т04.22).
-  const routes = createRoutes({ auth, people: db.openPeople(journal), webRoot, pageLanguage: async () => (await appearanceStore.get()).language });
+  const routes = createRoutes({ auth, people: db.openPeople(journal), things: db.openThings(journal), webRoot, pageLanguage: async () => (await appearanceStore.get()).language });
   // Очередь заданий (карточка 2.3): схема уже стоит (migrate), задания берутся с момента старта.
   const jobs = db.openJobs(journal);
   defineSelftest(jobs);
