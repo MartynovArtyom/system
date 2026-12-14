@@ -171,6 +171,17 @@ class ReplyReader {
     this.socket.removeAllListeners('data');
     this.socket.removeAllListeners('error');
     this.socket.removeAllListeners('close');
+    // CVE-2011-0411: всё, что пришло открытым каналом после ответа на STARTTLS, могло быть дописано посредником.
+    // Такое не переносится в шифрованный сеанс: отказ.
+    const leftover = this.buffer.length > 0 || this.lines.length > 0;
+    this.buffer = '';
+    this.lines.length = 0;
+    if (leftover) this.fail(new SmtpError('лишние данные после ответа на STARTTLS'));
+  }
+
+  /** Не случилось ли отказа (после detach — до перехода на TLS). */
+  throwIfFailed(): void {
+    if (this.failure !== undefined) throw this.failure;
   }
 
   private fail(err: Error): void {
@@ -313,6 +324,7 @@ async function deliver(settings: SmtpSettings, message: MailMessage, options: Se
     if (!encrypted && hasExtension(ehlo, 'STARTTLS')) {
       await command('STARTTLS', [220], 'STARTTLS');
       reader.detach();
+      reader.throwIfFailed();
       const plain = socket;
       socket = tls.connect({
         socket: plain,

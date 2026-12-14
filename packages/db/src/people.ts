@@ -172,7 +172,6 @@ export function createPeople(pool: pg.Pool): People {
     async acceptInvitation(token, password) {
       if (!isWellFormedToken(token)) return { ok: false, error: 'invalid' };
       if (!isValidPassword(password)) return { ok: false, error: 'bad-password' };
-      const passwordHash = await hashPassword(password);
       return inTransaction(async (client): Promise<AcceptInvitationResult> => {
         const r = await client.query<{
           id: string;
@@ -192,6 +191,8 @@ export function createPeople(pool: pg.Pool): People {
         if (state !== 'valid') return { ok: false, error: 'invalid' };
         const existing = await client.query('SELECT 1 FROM "user" WHERE lower("email") = $1', [inv.email]);
         if (existing.rowCount !== 0) return { ok: false, error: 'exists' };
+        // Пароль хешируется только по действующей ссылке (scrypt дорогой; выдуманный код его не запускает).
+        const passwordHash = await hashPassword(password);
         const u = await client.query<{ id: string }>(
           'INSERT INTO "user" ("name", "email", "emailVerified") VALUES ($1, $1, true) RETURNING "id"',
           [inv.email],

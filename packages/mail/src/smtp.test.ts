@@ -41,6 +41,8 @@ interface ServerOptions {
   rcptReply?: string;
   /** Сырые строки вместо ответа на EHLO. */
   ehloRaw?: string;
+  /** Дописать в открытый канал сразу за «220» на STARTTLS (как активный посредник, CVE-2011-0411). */
+  starttlsInject?: string;
 }
 
 interface Session {
@@ -96,7 +98,7 @@ async function startServer(opts: ServerOptions = {}): Promise<{ port: number; se
           break;
         }
         case 'STARTTLS': {
-          reply('220 go ahead');
+          socket.write(`220 go ahead\r\n${opts.starttlsInject ?? ''}`);
           socket.removeAllListeners('data');
           const secure = new tls.TLSSocket(socket, { isServer: true, cert, key });
           socket = secure;
@@ -223,6 +225,24 @@ describe('STARTTLS и вход', () => {
       const token = (s.commands.find((c) => c.startsWith('AUTH PLAIN ')) ?? '').slice('AUTH PLAIN '.length);
       expect(Buffer.from(token, 'base64').toString('utf8')).toBe(`\0mailer\0${SECRET}`);
       expect(decodeBody(s.data)).toContain('https://system.example/invite/abc');
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('лишние строки в открытом канале за ответом на STARTTLS — отказ, ключ не отправлен (CVE-2011-0411)', async () => {
+    const srv = await startServer({ starttls: true, auth: ['PLAIN'], starttlsInject: '250 AUTH PLAIN\r\n' });
+    try {
+      const err = await sendMail({ host: '127.0.0.1', port: srv.port, from: FROM, user: 'mailer', key: SECRET }, msg, { ca: cert }).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(SmtpError);
+      expect(String((err as Error).message)).toContain('STARTTLS');
+      expect(String((err as Error).message)).not.toContain(SECRET);
+      const s = last(srv);
+      expect(s.commands.some((c) => c.startsWith('AUTH'))).toBe(false);
+      expect(s.commands.filter((c) => c.startsWith('EHLO'))).toHaveLength(1);
     } finally {
       await srv.close();
     }
