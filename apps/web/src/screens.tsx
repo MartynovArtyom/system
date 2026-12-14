@@ -370,10 +370,7 @@ export const STUBS: Record<string, { title: Key; parent?: { label: Key; to: stri
   ...Object.fromEntries(
     ROOM_GROUPS.flatMap((g) => g.rooms)
       .filter((r) => !(r in ROOM_PAGES))
-      .map((r) => [
-      `system-${r}`,
-      { title: `room_${r}` as Key, parent: { label: 'systemTitle' as Key, to: '/system' } },
-    ]),
+      .map((r) => [`system-${r}`, { title: `room_${r}` as Key, parent: { label: 'systemTitle' as Key, to: '/system' } }]),
   ),
 };
 
@@ -419,25 +416,42 @@ export function AppearanceScreen(): ReactNode {
   const [primary, setPrimary] = useState(
     () => brand.primary ?? getComputedStyle(document.documentElement).getPropertyValue('--brand-primary').trim(),
   );
+  // Цвет уходит на сервер, только если Мастер его менял: иначе сохранение логотипа закрепило бы цвет по умолчанию.
+  const [colorChanged, setColorChanged] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [status, setStatus] = useState<'idle' | 'saved' | Key>('idle');
 
-  const save = async (input: Parameters<typeof putAppearance>[0]): Promise<void> => {
+  const save = async (input: Parameters<typeof putAppearance>[0]): Promise<boolean> => {
     setStatus('idle');
     try {
       setBrand(await putAppearance(input));
       setStatus('saved');
+      return true;
     } catch (err) {
       setStatus(err instanceof ApiError && err.code === 'logo-too-large' ? 'appearanceLogoTooLarge' : 'appearanceRejected');
+      return false;
     }
   };
 
   const saveBrand = async (): Promise<void> => {
-    if (!file) return save({ primary });
+    const color = colorChanged ? { primary } : {};
+    if (!file) {
+      if (await save(color)) setColorChanged(false);
+      return;
+    }
     if (file.size > MAX_LOGO) return setStatus('appearanceLogoTooLarge');
     const type = file.type === 'image/png' || file.type === 'image/svg+xml' ? file.type : null;
     if (!type) return setStatus('appearanceLogoType');
-    return save({ primary, logo: { type, data: await readBase64(file) } });
+    if (await save({ ...color, logo: { type, data: await readBase64(file) } })) setColorChanged(false);
+  };
+
+  // Сброс цвета компании: на сервере primary = null, на экране снова цвет по умолчанию из стиля.
+  const resetColor = async (): Promise<void> => {
+    if (!(await save({ primary: null }))) return;
+    const root = document.documentElement;
+    root.style.removeProperty('--brand-primary');
+    setPrimary(getComputedStyle(root).getPropertyValue('--brand-primary').trim());
+    setColorChanged(false);
   };
 
   return (
@@ -450,8 +464,21 @@ export function AppearanceScreen(): ReactNode {
         <h2>{tr('appearanceBrand')}</h2>
         <label className="field">
           <span>{tr('appearanceColor')}</span>
-          <input type="color" value={primary} data-testid="appearance-color-primary" onChange={(e) => setPrimary(e.target.value)} />
+          <input
+            type="color"
+            value={primary}
+            data-testid="appearance-color-primary"
+            onChange={(e) => {
+              setPrimary(e.target.value);
+              setColorChanged(true);
+            }}
+          />
         </label>
+        {brand.primary !== null && (
+          <button type="button" data-testid="appearance-color-reset" onClick={() => void resetColor()}>
+            {tr('appearanceColorReset')}
+          </button>
+        )}
         <label className="field">
           <span>{tr('appearanceLogo')}</span>
           <input

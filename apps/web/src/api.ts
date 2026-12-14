@@ -50,7 +50,8 @@ export const putTiles = async (order: TileId[]): Promise<Tile[]> => (await putJs
 
 export interface AppearanceInput {
   language?: Lang;
-  primary?: string;
+  /** null — сбросить цвет компании к значению по умолчанию. */
+  primary?: string | null;
   logo?: { type: string; data: string };
 }
 export const putAppearance = (input: AppearanceInput): Promise<Brand> => putJson<Brand>('/api/appearance', input);

@@ -103,6 +103,7 @@ const dict = {
   appearanceTitle: { en: 'Appearance and language', uk: 'Оформлення і мова' },
   appearanceBrand: { en: 'Appearance', uk: 'Оформлення' },
   appearanceColor: { en: 'Main colour', uk: 'Основний колір' },
+  appearanceColorReset: { en: 'Reset to default colour', uk: 'Повернути типовий колір' },
   appearanceLogo: { en: 'Logo (PNG or SVG, up to 512 KB)', uk: 'Логотип (PNG або SVG, до 512 КБ)' },
   appearanceLogoTooLarge: { en: 'The logo is larger than 512 KB.', uk: 'Логотип більший за 512 КБ.' },
   appearanceLogoType: { en: 'Only PNG or SVG.', uk: 'Лише PNG або SVG.' },
