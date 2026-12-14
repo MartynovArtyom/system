@@ -30,6 +30,8 @@ describe.skipIf(url === '')('приглашения и почта на наст�
   let auth: Auth;
   let people: People;
   let masterId: string;
+  let master: { id: string; email: string };
+  let journal: ReturnType<typeof memoryJournal>;
 
   beforeAll(async () => {
     await server.connect();
@@ -48,24 +50,26 @@ describe.skipIf(url === '')('приглашения и почта на наст�
     await admin.query('CREATE SCHEMA public');
     db = openDatabase({ connectionString: ownUrl() }, { log: quiet });
     await db.migrate();
-    auth = await db.openAuth(memoryJournal());
-    people = db.openPeople();
+    journal = memoryJournal();
+    auth = await db.openAuth(journal);
+    people = db.openPeople(journal);
     const m = await auth.createMaster('master@example.com', PASSWORD);
     if (!m.ok) throw new Error('установщик не прошёл');
     masterId = m.userId;
+    master = { id: masterId, email: 'master@example.com' };
     return async () => {
       await db.close();
     };
   });
 
   async function invite(email: string): Promise<string> {
-    const r = await people.createInvitation(email, masterId);
+    const r = await people.createInvitation(email, master);
     if (!r.ok) throw new Error(`приглашение не создано: ${r.error}`);
     return r.token;
   }
 
   it('в базе только хеш кода ссылки; запись с UUID; срок 7 дней', async () => {
-    const r = await people.createInvitation('Guest@Gmail.com', masterId);
+    const r = await people.createInvitation('Guest@Gmail.com', master);
     if (!r.ok) throw new Error('приглашение не создано');
     expect(r.email).toBe('guest@gmail.com');
     const rows = await admin.query<{ id: string; tokenHash: string; createdAt: Date }>('SELECT * FROM "invitation"');
@@ -135,15 +139,65 @@ describe.skipIf(url === '')('приглашения и почта на наст�
     expect(await people.acceptInvitation(forged, PASSWORD)).toEqual({ ok: false, error: 'invalid' });
   });
 
+  it('журнал: приглашение создано (кто пригласил, кого) и принято (кто принял); ссылка и пароль не пишутся (карточка 2.2)', async () => {
+    const first = await invite('guest@example.net');
+    const token = await invite('guest@example.net');
+    const accepted = await people.acceptInvitation(token, PASSWORD);
+    if (!accepted.ok) throw new Error('приглашение не принято');
+    const created = journal.records.filter((r) => r.action === 'invite.created');
+    expect(created).toHaveLength(2);
+    expect(created[0]?.person).toEqual({ id: masterId, label: 'master@example.com' });
+    expect(created[0]?.change).toEqual({ invitee: { after: 'guest@example.net' }, invitation: { before: 'none', after: 'valid' } });
+    expect(created[1]?.change?.['previous-invitation']).toEqual({ before: 'valid', after: 'revoked' });
+    const acc = journal.records.filter((r) => r.action === 'invite.accepted');
+    expect(acc).toHaveLength(1);
+    expect(acc[0]?.person).toEqual({ id: accepted.userId, label: 'guest@example.net' });
+    const dump = JSON.stringify(journal.records);
+    expect(dump).not.toContain(first);
+    expect(dump).not.toContain(token);
+    expect(dump).not.toContain(PASSWORD);
+  });
+
+  it('журнал недоступен — приглашения нет и человек не заводится (карточка 2.2)', async () => {
+    journal.down = true;
+    await expect(people.createInvitation('nobody@example.net', master)).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+    expect((await admin.query('SELECT 1 FROM "invitation"')).rowCount).toBe(0);
+    journal.down = false;
+    const token = await invite('late@example.net');
+    journal.down = true;
+    await expect(people.acceptInvitation(token, PASSWORD)).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+    journal.down = false;
+    expect((await admin.query(`SELECT 1 FROM "user" WHERE "email" = 'late@example.net'`)).rowCount).toBe(0);
+    expect((await people.lookupInvitation(token)).state).toBe('valid');
+  });
+
+  it('журнал: настройки почты — только изменённые поля, ключ без значения, без изменений записи нет (карточка 2.2)', async () => {
+    const settings = () => journal.records.filter((r) => r.action === 'settings.changed');
+    await people.saveMailSettings({ host: 'a.example.com', port: 465, user: 'u', from: 's@example.com', ca: '', key: 'secret-k1' }, master);
+    await people.saveMailSettings({ host: 'a.example.com', port: 587, user: 'u', from: 's@example.com', ca: 'PEM', key: '' }, master);
+    await people.saveMailSettings({ host: 'a.example.com', port: 587, user: 'u', from: 's@example.com', ca: 'PEM', key: '' }, master);
+    expect(settings()).toHaveLength(2);
+    expect(settings()[0]?.change).toEqual({
+      'mail-host': { before: null, after: 'a.example.com' },
+      'mail-port': { before: null, after: 465 },
+      'mail-user': { before: null, after: 'u' },
+      'mail-from': { before: null, after: 's@example.com' },
+      'mail-key': { before: 'none', after: 'replaced' },
+    });
+    expect(settings()[1]?.change).toEqual({ 'mail-port': { before: 465, after: 587 }, 'mail-certificate': { before: 'none', after: 'set' } });
+    expect(settings().every((r) => r.person.label === 'master@example.com' && r.object?.id === 'mail')).toBe(true);
+    expect(JSON.stringify(journal.records)).not.toContain('secret-k1');
+  });
+
   it('адрес, который уже есть среди людей, не приглашается; кривой адрес — отказ', async () => {
-    expect(await people.createInvitation('Master@Example.com', masterId)).toEqual({ ok: false, error: 'exists' });
-    expect(await people.createInvitation('no-at-sign', masterId)).toEqual({ ok: false, error: 'bad-email' });
+    expect(await people.createInvitation('Master@Example.com', master)).toEqual({ ok: false, error: 'exists' });
+    expect(await people.createInvitation('no-at-sign', master)).toEqual({ ok: false, error: 'bad-email' });
   });
 
   it('почта: пока не подключена — null; ключ хранится за швом секретов и не отдаётся на экран (Т01.13, Т01.15)', async () => {
     expect(await people.mailSettings()).toBeNull();
     expect(await people.mailSettingsForSend()).toBeNull();
-    await people.saveMailSettings({ host: 'smtp.example.com', port: 587, user: 'robot', from: 'system@example.com', ca: '', key: 'k-1' });
+    await people.saveMailSettings({ host: 'smtp.example.com', port: 587, user: 'robot', from: 'system@example.com', ca: '', key: 'k-1' }, master);
     const view = await people.mailSettings();
     expect(view).toEqual({ host: 'smtp.example.com', port: 587, user: 'robot', from: 'system@example.com', ca: '', hasKey: true });
     expect(JSON.stringify(view)).not.toContain('k-1');
@@ -154,8 +208,8 @@ describe.skipIf(url === '')('приглашения и почта на наст�
   });
 
   it('почта: пустой ключ оставляет прежний, новый ключ заменяет его сразу (Т01.14)', async () => {
-    await people.saveMailSettings({ host: 'a.example.com', port: 465, user: 'u', from: 's@example.com', ca: '', key: 'old' });
-    await people.saveMailSettings({ host: 'b.example.com', port: 587, user: 'u2', from: 's2@example.com', ca: 'PEM', key: '' });
+    await people.saveMailSettings({ host: 'a.example.com', port: 465, user: 'u', from: 's@example.com', ca: '', key: 'old' }, master);
+    await people.saveMailSettings({ host: 'b.example.com', port: 587, user: 'u2', from: 's2@example.com', ca: 'PEM', key: '' }, master);
     expect(await people.mailSettingsForSend()).toEqual({
       host: 'b.example.com',
       port: 587,
@@ -164,7 +218,7 @@ describe.skipIf(url === '')('приглашения и почта на наст�
       ca: 'PEM',
       key: 'old',
     });
-    await people.saveMailSettings({ host: 'b.example.com', port: 587, user: 'u2', from: 's2@example.com', ca: 'PEM', key: 'new' });
+    await people.saveMailSettings({ host: 'b.example.com', port: 587, user: 'u2', from: 's2@example.com', ca: 'PEM', key: 'new' }, master);
     expect((await people.mailSettingsForSend())?.key).toBe('new');
     expect((await admin.query('SELECT 1 FROM "mail_settings"')).rowCount).toBe(1);
   });

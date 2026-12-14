@@ -74,3 +74,29 @@ describe('проверка логотипа', () => {
     expect(r.ok && r.logo?.bytes.toString()).toBe('<svg xmlns="http://www.w3.org/2000/svg"><circle r="1"/></svg>');
   });
 });
+
+describe('журнал: кто сохранил оформление (2.2, Т13.01)', () => {
+  it('в хранилище уходит тот, кто вошёл; без адреса — его id', async () => {
+    const store = memoryAppearanceStore();
+    const seen: { id: string; email: string }[] = [];
+    const recording = { get: store.get, set: async (next: Parameters<typeof store.set>[0], by: { id: string; email: string }) => {
+      seen.push(by);
+      await store.set(next, by);
+    } };
+    const s = createServer(
+      createHandler(SHA, async () => true, undefined, {
+        appearanceStore: recording,
+        whoAmI: async () => ({ id: 'm-1', role: 'master', email: 'm@example.test' }),
+      }),
+    );
+    await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${(s.address() as AddressInfo).port}/api/appearance`;
+    try {
+      const res = await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: '{"language":"uk"}' });
+      expect(res.status).toBe(200);
+      expect(seen).toEqual([{ id: 'm-1', email: 'm@example.test' }]);
+    } finally {
+      await new Promise<void>((r) => s.close(() => r()));
+    }
+  });
+});

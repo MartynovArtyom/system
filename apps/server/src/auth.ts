@@ -6,6 +6,8 @@ export type Role = 'master' | 'employee';
 export interface CurrentUser {
   id: string;
   role: Role;
+  /** Адрес для записи в журнал «кто» (карточка 2.2); есть у настоящего входа. */
+  email?: string;
 }
 
 /**
@@ -24,7 +26,7 @@ export const nobody: WhoAmI = async () => null;
 
 /** Что нужно от входа (карточка 1.3, интерфейс Auth в @system/db): кто вошёл по cookie запроса. */
 export interface SessionSource {
-  currentUser(headers: Headers): Promise<{ readonly id: string; readonly isMaster: boolean } | null>;
+  currentUser(headers: Headers): Promise<{ readonly id: string; readonly email?: string; readonly isMaster: boolean } | null>;
 }
 
 /** Шов «кто вошёл» поверх входа 1.3: Мастер — тот, кого создал установщик; роли с правами придут позже. */
@@ -36,6 +38,6 @@ export function whoAmIFromSession(source: SessionSource): WhoAmI {
       else if (Array.isArray(value)) for (const v of value) headers.append(name, v);
     }
     const user = await source.currentUser(headers);
-    return user ? { id: user.id, role: user.isMaster ? 'master' : 'employee' } : null;
+    return user ? { id: user.id, role: user.isMaster ? 'master' : 'employee', ...(user.email ? { email: user.email } : {}) } : null;
   };
 }

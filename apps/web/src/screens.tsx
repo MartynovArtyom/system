@@ -1,5 +1,5 @@
-import { useState, type ReactNode } from 'react';
-import { ApiError, putAppearance } from './api';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { ApiError, getAppearance, putAppearance } from './api';
 import { useApp } from './app-context';
 import { signOut } from './auth/api';
 import { LOGIN_PATH } from './auth/screens';
@@ -424,8 +424,29 @@ export function AppearanceScreen(): ReactNode {
   const [colorChanged, setColorChanged] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [status, setStatus] = useState<'idle' | 'saved' | Key>('idle');
+  const edited = useRef(false);
+
+  // Один раз при открытии: свои данные экран берёт запросом, который сервер пускает только с правом (Т11.03);
+  // открытый /api/brand — для экрана входа.
+  useEffect(() => {
+    let alive = true;
+    getAppearance()
+      .then((b) => {
+        if (!alive) return;
+        // Мастер уже что-то поменял или сохранил до ответа — ответ ничего не перетирает.
+        if (edited.current) return;
+        setBrand(b);
+        setLanguage(b.language);
+        if (b.primary) setPrimary(b.primary);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const save = async (input: Parameters<typeof putAppearance>[0]): Promise<boolean> => {
+    edited.current = true;
     setStatus('idle');
     try {
       setBrand(await putAppearance(input));
@@ -473,6 +494,7 @@ export function AppearanceScreen(): ReactNode {
             value={primary}
             data-testid="appearance-color-primary"
             onChange={(e) => {
+              edited.current = true;
               setPrimary(e.target.value);
               setColorChanged(true);
             }}
@@ -504,7 +526,10 @@ export function AppearanceScreen(): ReactNode {
           value={language}
           data-testid="appearance-language"
           onChange={(e) => {
-            if (isLang(e.target.value)) setLanguage(e.target.value);
+            if (isLang(e.target.value)) {
+              edited.current = true;
+              setLanguage(e.target.value);
+            }
           }}
         >
           {LANGS.map((l) => (
