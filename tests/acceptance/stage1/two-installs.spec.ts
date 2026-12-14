@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Browser, BrowserContext } from '@playwright/test';
 import { expect, test } from '../../support/test';
+import { browserFetch, expectSessionCarried } from './support/browser-api';
 import { expectSignedIn, newPassword, runInstaller, submitLogin, type MasterState } from './support/install';
 import { HOME, SYSTEM_PEOPLE } from './support/paths';
 
@@ -237,13 +238,21 @@ test('Т01.04: из установки А нельзя найти или отк�
       const path = u.pathname + u.search;
       dataB.add(path);
       if (ID_IN_PATH.test(u.pathname)) idPathsB.add(path);
+      // Тело ответа, оборванного переходом на следующую страницу, Playwright может не отдать никогда
+      // (зависание в run 49165829216): чтение каждого тела ограничено 5 с; непрочитанное просто не даёт id.
+      let timer: ReturnType<typeof setTimeout> | undefined;
       reads.push(
-        r.text().then(
-          (body) => {
-            for (const m of body.matchAll(ID_IN_BODY)) idsB.add(m[0].toLowerCase());
-          },
-          () => undefined,
-        ),
+        Promise.race([
+          r.text().then(
+            (body) => {
+              for (const m of body.matchAll(ID_IN_BODY)) idsB.add(m[0].toLowerCase());
+            },
+            () => undefined,
+          ),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 5_000);
+          }),
+        ]).finally(() => clearTimeout(timer)),
       );
     });
     await submitLogin(pageB, B.master!.email, B.master!.password);
@@ -267,12 +276,17 @@ test('Т01.04: из установки А нельзя найти или отк�
       const pageA = await ctxA.newPage();
       await submitLogin(pageA, A.master!.email, A.master!.password);
       await expectSignedIn(pageA);
+      // Запросы — из страницы А (browserFetch): клиент запросов Playwright по http не шлёт cookie сессии
+      // с признаком Secure, и ответ «не вошёл» скрыл бы утечку. Сначала свой разрешённый запрос А проходит.
+      await expectSessionCarried(pageA, `Мастер ${A.name}`, async () => {
+        await pageA.goto(`${A.base}${HOME}`);
+      });
       for (const path of dataB) {
-        const answer = await ctxA.request.get(`${A.base}${path}`, { failOnStatusCode: false, maxRedirects: 0 });
+        const answer = await browserFetch(pageA, `${A.base}${path}`);
         if (idPathsB.has(path)) {
-          expect([403, 404], `${A.name} отдал запись ${B.name} по ${path}: ${answer.status()}`).toContain(answer.status());
+          expect([403, 404], `${A.name} отдал запись ${B.name} по ${path}: ${answer.status}`).toContain(answer.status);
         }
-        const body = (await answer.text()).toLowerCase();
+        const body = answer.text.toLowerCase();
         const leaked = [...idsB].filter((id) => body.includes(id));
         expect(leaked, `${A.name} по ${path} вернул идентификаторы записей ${B.name}`).toEqual([]);
       }

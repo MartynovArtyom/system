@@ -4,6 +4,7 @@ import { baseUrl, ensureInstalled, withLock } from '../stage1/support/install';
 import { configureMail, externalEmail, invite, masterPage, newMailSettings, signInAsInvitedUser } from '../stage1/support/people';
 import { CABINET, HOME, LOGIN, SYSTEM_APPEARANCE, SYSTEM_PEOPLE, SYSTEM_SERVICES } from '../stage1/support/paths';
 import { SYSTEM_JOURNAL } from './support/paths';
+import { browserFetch, expectSessionCarried } from '../stage1/support/browser-api';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -135,12 +136,17 @@ test('Т11.03: прямые запросы в обход интерфейса к
   const unique = [...new Map(recorded.filter((r) => !OPEN_PREFIXES.some((p) => r.path.startsWith(p))).map((r) => [key(r), r])).values()];
 
   // Человек без права: отказ на каждый запрос, кроме открытых ему самому.
+  // Запросы идут из его страницы (fetch в браузере): клиент запросов Playwright по http не шлёт cookie
+  // сессии с признаком Secure, и отказ был бы просто «не вошёл», а не «нет права».
+  await expectSessionCarried(page, 'человек без права', async () => {
+    await page.goto(HOME);
+  });
   const refusedInvited: string[] = [];
   await withLock('mail', async () => {
     for (const r of unique) {
       if (own(r)) continue;
-      const res = await replay(page.request, r);
-      if (![401, 403].includes(res.status())) refusedInvited.push(`${key(r)} → ${res.status()} (${r.screen})`);
+      const res = await browserFetch(page, r.path, { method: r.method, contentType: r.contentType, body: r.body });
+      if (![401, 403].includes(res.status)) refusedInvited.push(`${key(r)} → ${res.status} (${r.screen})`);
     }
   });
   expect(refusedInvited, 'человек без права получил не отказ (401/403) на прямой запрос').toEqual([]);

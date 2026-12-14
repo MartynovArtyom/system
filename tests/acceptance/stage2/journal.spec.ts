@@ -1,12 +1,13 @@
 import { randomBytes } from 'node:crypto';
-import type { APIRequestContext, Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
 import { expect, test } from '../../support/test';
 import { baseUrl, ensureInstalled, loginAsMaster, submitLogin, withLock } from '../stage1/support/install';
 import { acceptInvitation, configureMail, externalEmail, inviteLink, masterPage, newMailSettings, signInAsInvitedUser } from '../stage1/support/people';
-import { CABINET_SETTINGS, SYSTEM } from '../stage1/support/paths';
+import { CABINET_SETTINGS, HOME, SYSTEM } from '../stage1/support/paths';
 import { ACTION, applyFilters, expectWhatWhoWhen, findEntry, openJournal, readEntries } from './support/journal';
 import { JOURNAL_API, SYSTEM_JOURNAL } from './support/paths';
 import { recoverMaster } from './support/recover';
+import { browserFetch, expectSessionCarried } from '../stage1/support/browser-api';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -162,10 +163,10 @@ test('Т13.03: Мастер находит запись поиском и фил
 });
 
 /** Ответ сервера журнала: JSON со списком записей (массив или поле entries/items). */
-async function journalIds(request: APIRequestContext): Promise<string[]> {
-  const res = await request.get(JOURNAL_API);
-  expect(res.status(), `GET ${JOURNAL_API} от Мастера не отдал записи`).toBe(200);
-  const body = (await res.json()) as unknown;
+async function journalIds(page: Page): Promise<string[]> {
+  const res = await browserFetch(page, JOURNAL_API);
+  expect(res.status, `GET ${JOURNAL_API} от Мастера не отдал записи`).toBe(200);
+  const body = JSON.parse(res.text) as unknown;
   const list = (Array.isArray(body) ? body : ((body as { entries?: unknown[]; items?: unknown[] }).entries ?? (body as { items?: unknown[] }).items ?? [])) as {
     id?: string;
   }[];
@@ -178,7 +179,7 @@ test('Т13.03: человек без права на журнал не види�
   const master = await masterPage(browser);
   let someId: string | undefined;
   try {
-    someId = (await journalIds(master.page.request))[0];
+    someId = (await journalIds(master.page))[0];
   } finally {
     await master.context.close();
   }
@@ -190,9 +191,12 @@ test('Т13.03: человек без права на журнал не види�
   await page.goto(SYSTEM_JOURNAL);
   await expect(page.getByTestId('journal-page'), 'человек без права открыл журнал по прямому адресу').toHaveCount(0);
   await expect(page.getByTestId('journal-entry'), 'человеку без права видны записи журнала').toHaveCount(0);
+  await expectSessionCarried(page, 'человек без права', async () => {
+    await page.goto(HOME);
+  });
   for (const path of [JOURNAL_API, `${JOURNAL_API}/${someId}`]) {
-    const res = await page.request.get(path);
-    expect([401, 403], `GET ${path} от человека без права: ${res.status()}`).toContain(res.status());
+    const res = await browserFetch(page, path);
+    expect([401, 403], `GET ${path} от человека без права: ${res.status}`).toContain(res.status);
   }
 });
 
@@ -214,21 +218,21 @@ test('Т13.07, Т13.10: в журнале нет действий правки �
     await expect(detail.locator('input, textarea, select, [contenteditable=""], [contenteditable="true"]'), 'в записи журнала есть поле для правки').toHaveCount(0);
     await expect(detail.locator('button, [role="button"]'), 'в записи журнала есть кнопки действий').toHaveCount(0);
 
-    const id = (await journalIds(p.request))[0];
+    const id = (await journalIds(p))[0];
     expect(id, 'сервер журнала не отдал ни одной записи').toBeTruthy();
     const path = `${JOURNAL_API}/${id}`;
-    const before = await p.request.get(path);
-    expect(before.status(), `GET ${path} от Мастера`).toBe(200);
-    const original = await before.text();
+    const before = await browserFetch(p, path);
+    expect(before.status, `GET ${path} от Мастера`).toBe(200);
+    const original = before.text;
     const forged = { action: 'auth.sign-in', who: 'forged@example.org', change: 'подделка', when: '2001-01-01T00:00:00Z' };
     for (const method of ['PUT', 'PATCH', 'DELETE'] as const) {
-      const res = await p.request.fetch(path, { method, data: method === 'DELETE' ? undefined : forged });
-      expect(res.status(), `${method} ${path} от Мастера не отклонён: ${res.status()}`).toBeGreaterThanOrEqual(400);
-      expect(res.status(), `${method} ${path}: ошибка сервера вместо отказа`).toBeLessThan(500);
+      const res = await browserFetch(p, path, method === 'DELETE' ? { method } : { method, contentType: 'application/json', body: JSON.stringify(forged) });
+      expect(res.status, `${method} ${path} от Мастера не отклонён: ${res.status}`).toBeGreaterThanOrEqual(400);
+      expect(res.status, `${method} ${path}: ошибка сервера вместо отказа`).toBeLessThan(500);
     }
-    const after = await p.request.get(path);
-    expect(after.status(), `после попыток правки запись ${id} пропала`).toBe(200);
-    expect(await after.text(), `после попыток правки запись ${id} изменилась`).toBe(original);
+    const after = await browserFetch(p, path);
+    expect(after.status, `после попыток правки запись ${id} пропала`).toBe(200);
+    expect(after.text, `после попыток правки запись ${id} изменилась`).toBe(original);
   } finally {
     await master.context.close();
   }
