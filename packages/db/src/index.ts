@@ -9,6 +9,7 @@ import { createAuth, type Auth } from './auth.js';
 import { isUuid, openJournalStore, type Journal, type JournalOptions } from './journal.js';
 import { createPeople, type People } from './people.js';
 import { createAppearance, type AppearanceRepository } from './appearance.js';
+import { createThings, type Things } from './things.js';
 
 export { databaseConfigFromEnv, type DatabaseConfig } from './config.js';
 export {
@@ -69,6 +70,29 @@ export {
 } from './people.js';
 export { INVITE_TTL_MS, type InviteState } from './invite-token.js';
 export { appearanceChange, type AppearanceRepository, type StoredAppearance } from './appearance.js';
+export {
+  DEFAULT_VISIBILITY,
+  MAX_CATEGORY_NAME,
+  MAX_LIST,
+  MAX_TITLE,
+  THING_KINDS,
+  THING_VISIBILITIES,
+  isThingKind,
+  isVisibility,
+  typeOfKind,
+  type Category,
+  type NewThing,
+  type SystemMarks,
+  type Thing,
+  type ThingError,
+  type ThingKind,
+  type ThingListItem,
+  type ThingPatch,
+  type ThingResult,
+  type ThingTitle,
+  type ThingVisibility,
+  type Things,
+} from './things.js';
 
 /** Таблица, где node-pg-migrate отмечает применённые миграции. */
 const MIGRATIONS_TABLE = 'pgmigrations';
@@ -151,6 +175,8 @@ export interface Database {
   openPeople(journal: Journal): People;
   /** Язык встречи и оформление установки (карточка 1.6); изменения пишутся в журнал (2.2). */
   openAppearance(journal: Journal): AppearanceRepository;
+  /** Вещи, категории и доступ (карточка 2.1); правило «кто открывает» внутри; действия пишутся в журнал (2.2). */
+  openThings(journal: Journal): Things;
   /** Закрыть соединения. */
   close(): Promise<void>;
 }
@@ -276,6 +302,10 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
     openAppearance(journal) {
       return createAppearance(pool, journal);
+    },
+
+    openThings(journal) {
+      return createThings(pool, journal);
     },
 
     async close() {

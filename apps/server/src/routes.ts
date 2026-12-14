@@ -4,7 +4,7 @@
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, join, normalize, sep } from 'node:path';
-import { AUTH_BASE_PATH, INSTALL_PENDING_TTL_MS, LOGIN_PROVIDERS, SOCIAL_CALLBACK, SOCIAL_ERROR_CALLBACK, type Auth, type LoginProvider, type People } from '@system/db';
+import { AUTH_BASE_PATH, INSTALL_PENDING_TTL_MS, LOGIN_PROVIDERS, SOCIAL_CALLBACK, SOCIAL_ERROR_CALLBACK, type Auth, type LoginProvider, type People, type Things } from '@system/db';
 import {
   clientIp,
   HttpError,
@@ -19,6 +19,7 @@ import {
   readBody,
 } from './http.js';
 import { createPeopleRoutes, INVITE_PAGE_PREFIX, isPeoplePath, type SendInviteMail } from './people.js';
+import { createThingRoutes, isThingsPath } from './things.js';
 import { RateLimiter, RULES } from './rate-limit.js';
 import { withPageLanguage } from './static.js';
 
@@ -62,6 +63,8 @@ export interface RoutesOptions {
   readonly auth: Auth;
   /** Люди, приглашения и почта (карточка 1.4). */
   readonly people: People;
+  /** Вещи и категории (карточка 2.1); без них /api/things и /api/categories отвечают 503. */
+  readonly things?: Things;
   /** Отправка письма; подменяется только в тестах. */
   readonly send?: SendInviteMail;
   /** Папка собранного интерфейса (apps/web/dist): index.html и assets/. */
@@ -119,6 +122,8 @@ export function createRoutes(options: RoutesOptions): Routes {
     now,
     ...(options.send ? { send: options.send } : {}),
   });
+
+  const thingRoute = createThingRoutes({ auth, ...(options.things ? { things: options.things } : {}) });
 
   function limit(limiter: RateLimiter, key: string): void {
     if (!limiter.take(key)) {
@@ -228,6 +233,7 @@ export function createRoutes(options: RoutesOptions): Routes {
     }
 
     if (await peopleRoute(req, res, path, method)) return;
+    if (await thingRoute(req, res, path, method)) return;
     if (path === LOGIN_PROVIDERS_PATH) {
       if (method !== 'GET') throw new HttpError(405, { error: 'method' }, { Allow: 'GET' });
       // Э01: кнопки только настроенных служб входа (Т03.02).
@@ -318,6 +324,7 @@ export function createRoutes(options: RoutesOptions): Routes {
       path === '/api/install/saved' ||
       path.startsWith('/api/recover/') ||
       isPeoplePath(path) ||
+      isThingsPath(path) ||
       path === LOGIN_PROVIDERS_PATH ||
       path === LOGIN_SETTINGS_PATH ||
       path.startsWith(`${LOGIN_SETTINGS_PATH}/`) ||
