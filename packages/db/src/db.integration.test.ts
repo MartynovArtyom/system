@@ -233,6 +233,16 @@ describe.skipIf(url === '')('язык и оформление в базе (ка�
       await admin.query(`DELETE FROM "user" WHERE id = $1`, [id]);
       expect(await db.userLanguage.get(id)).toBeUndefined();
 
+      // Т04.32 (карточка 1.14): выбор на входе записывается, только если своего языка ещё нет.
+      const fresh = '6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d06';
+      await admin.query(`INSERT INTO "user" (id, name, email, "emailVerified") VALUES ($1, $2, $2, false)`, [fresh, 'f@example.test']);
+      expect(await db.userLanguage.setIfAbsent(fresh, 'uk')).toBe('uk');
+      expect(await db.userLanguage.get(fresh)).toBe('uk');
+      expect(await db.userLanguage.setIfAbsent(fresh, 'en')).toBe('uk');
+      expect(await db.userLanguage.get(fresh)).toBe('uk');
+      await expect(db.userLanguage.setIfAbsent(fresh, 'ru')).rejects.toThrow();
+      await admin.query(`DELETE FROM "user" WHERE id = $1`, [fresh]);
+
       expect(await db.appearance.get()).toBeUndefined();
       const logo = { type: 'image/png', bytes: Buffer.from([137, 80, 78, 71]), version: '6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d04' };
       await db.appearance.set({ language: 'en', primary: '#1f6f5c', logo });

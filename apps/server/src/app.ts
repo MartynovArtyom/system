@@ -73,7 +73,7 @@ const MAX_BODY = 16 * 1024;
 const MAX_BRAND_BODY = 720 * 1024;
 
 /** Адреса API каркаса (карточка 1.5) и языка и оформления (карточка 1.6). */
-const API_PATHS = new Set(['/api/me', '/api/tiles', '/api/brand', '/api/me/language', '/api/appearance']);
+const API_PATHS = new Set(['/api/me', '/api/tiles', '/api/brand', '/api/me/language', '/api/me/language/initial', '/api/appearance']);
 
 function sendJson(res: ServerResponse, status: number, body: unknown, head: boolean): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -193,6 +193,14 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, path: string
       if (!isLanguage(body['language'])) return sendJson(res, 400, { error: 'bad-language' }, false);
       await ctx.languages.set(user.id, body['language']);
       return sendJson(res, 200, { language: body['language'] }, false);
+    }
+    case '/api/me/language/initial': {
+      // Т04.32: язык, выбранный на экране входа, становится языком человека, только если своего у него ещё нет.
+      if (method !== 'POST') return methodNotAllowed(res, 'POST');
+      const body = await jsonBody(req, res);
+      if (!body) return;
+      if (!isLanguage(body['language'])) return sendJson(res, 400, { error: 'bad-language' }, false);
+      return sendJson(res, 200, { language: await ctx.languages.setIfAbsent(user.id, body['language']) }, false);
     }
     case '/api/tiles': {
       if (read) return sendJson(res, 200, { tiles: await tilesFor(ctx.tiles, user) }, head);

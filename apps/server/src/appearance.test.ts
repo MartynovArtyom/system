@@ -32,6 +32,35 @@ describe('язык человека (Т04.23)', () => {
   });
 });
 
+describe('язык, выбранный на входе (Т04.32, карточка 1.14)', () => {
+  const initial = (who: string, body: unknown, method = 'POST'): Promise<Response> =>
+    as(who, '/api/me/language/initial', { method, body: JSON.stringify(body) });
+  const lang = async (who: string): Promise<string> => ((await (await as(who, '/api/me')).json()) as { language: string }).language;
+
+  it('своего языка нет — выбор со входа становится языком человека и остаётся при следующем входе', async () => {
+    const r = await initial('employee:i1', { language: 'uk' });
+    expect(r.status).toBe(200);
+    expect(await r.json()).toEqual({ language: 'uk' });
+    expect(await lang('employee:i1')).toBe('uk');
+  });
+
+  it('свой язык сохранён — выбор со входа его не меняет, в ответе действующий язык', async () => {
+    expect((await as('employee:i2', '/api/me/language', { method: 'PUT', body: JSON.stringify({ language: 'en' }) })).status).toBe(200);
+    const r = await initial('employee:i2', { language: 'uk' });
+    expect(r.status).toBe(200);
+    expect(await r.json()).toEqual({ language: 'en' });
+    expect(await lang('employee:i2')).toBe('en');
+  });
+
+  it('без входа, чужой язык, не тот метод — отказ, язык не записан', async () => {
+    // Значение подмены «кто вошёл» вне образца — никто не вошёл.
+    expect((await initial('nobody', { language: 'uk' })).status).toBe(401);
+    expect((await initial('employee:i3', { language: 'ru' })).status).toBe(400);
+    expect((await initial('employee:i3', { language: 'uk' }, 'PUT')).status).toBe(405);
+    expect(await lang('employee:i3')).toBe('en');
+  });
+});
+
 describe('Э89: язык встречи и оформление (Т04.19, Т04.22)', () => {
   it('не-Мастер не читает и не меняет', async () => {
     expect((await as('employee:x', '/api/appearance')).status).toBe(403);

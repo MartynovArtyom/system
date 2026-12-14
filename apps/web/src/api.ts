@@ -44,6 +44,15 @@ const putJson = <T>(path: string, body: unknown): Promise<T> =>
 export const getMe = (): Promise<Me> => call<Me>('/api/me');
 export const getBrand = (): Promise<Brand> => call<Brand>('/api/brand');
 export const putLanguage = (language: Lang): Promise<unknown> => putJson('/api/me/language', { language });
+/** Т04.32: выбор со входа — языком человека, если своего нет; в ответе действующий язык. */
+export const postLoginLanguage = async (language: Lang): Promise<Lang> =>
+  (
+    await call<{ language: Lang }>('/api/me/language/initial', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ language }),
+    })
+  ).language;
 
 export const getTiles = async (): Promise<Tile[]> => (await call<{ tiles: Tile[] }>('/api/tiles')).tiles;
 export const putTiles = async (order: TileId[]): Promise<Tile[]> => (await putJson<{ tiles: Tile[] }>('/api/tiles', { order })).tiles;

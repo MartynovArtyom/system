@@ -37,6 +37,8 @@ export interface AppearanceStore {
 export interface UserLanguageStore {
   get(userId: string): Promise<Language | undefined>;
   set(userId: string, language: Language): Promise<void>;
+  /** Выбор на входе (Т04.32): записать, только если своего языка ещё нет; вернуть действующий язык. */
+  setIfAbsent(userId: string, language: Language): Promise<Language>;
 }
 
 export function memoryAppearanceStore(): AppearanceStore {
@@ -55,6 +57,12 @@ export function memoryUserLanguageStore(): UserLanguageStore {
     get: async (id) => data.get(id),
     set: async (id, language) => {
       data.set(id, language);
+    },
+    setIfAbsent: async (id, language) => {
+      const saved = data.get(id);
+      if (saved !== undefined) return saved;
+      data.set(id, language);
+      return language;
     },
   };
 }
@@ -115,6 +123,11 @@ export function dbUserLanguageStore(db: Pick<Database, 'userLanguage'>): UserLan
       return isLanguage(v) ? v : undefined;
     },
     set: (id, language) => db.userLanguage.set(id, language),
+    setIfAbsent: async (id, language) => {
+      const v = await db.userLanguage.setIfAbsent(id, language);
+      // Сохранённое раньше значение вне списка языков (не должно быть: база держит ограничение) — действует выбор со входа.
+      return isLanguage(v) ? v : language;
+    },
   };
 }
 
