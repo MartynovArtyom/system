@@ -4,6 +4,7 @@ import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { openDatabase, type Auth, type Database } from './index.js';
 import { LOGIN_CODE_MAX_ATTEMPTS } from './login-code.js';
+import { memoryJournal } from './memory-journal.test.js';
 import { decodeBase32, totpCode, totpStep } from './totp.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
@@ -52,6 +53,7 @@ describe.skipIf(url === '')('код из приложения и службы в
   let admin: pg.Client;
   let db: Database;
   let auth: Auth;
+  let journal: ReturnType<typeof memoryJournal>;
 
   const signIn = (password = PASSWORD) => auth.handle(post('/api/auth/sign-in/email', { email: EMAIL, password }));
 
@@ -77,7 +79,8 @@ describe.skipIf(url === '')('код из приложения и службы в
     await admin.query('CREATE SCHEMA public');
     db = openDatabase({ connectionString: ownUrl() }, { log: quiet });
     await db.migrate();
-    auth = await db.openAuth();
+    journal = memoryJournal();
+    auth = await db.openAuth(journal);
     expect((await auth.createMaster(EMAIL, PASSWORD)).ok).toBe(true);
     return async () => {
       await db.close();
@@ -111,9 +114,14 @@ describe.skipIf(url === '')('код из приложения и службы в
     expect(wrong.status).toBe(401);
     expect(hasSession(cookiesOf(wrong))).toBe(false);
 
+    // Журнал (карточка 2.2): пока кода нет, входа нет и записи о входе нет.
+    const signIns = (): number => journal.records.filter((r) => r.action === 'auth.sign-in').length;
+    expect(signIns()).toBe(0);
+
     const ok = await auth.handle(post('/api/auth/login-code/verify', { code: codeFor(body.loginCode.secret) }, header(jar)));
     expect(ok.status).toBe(200);
     expect(hasSession(cookiesOf(ok))).toBe(true);
+    expect(signIns()).toBe(1);
     const session = await auth.handle(get('/api/auth/get-session', header(cookiesOf(ok))));
     expect(((await session.json()) as { user: { email: string } }).user.email).toBe(EMAIL);
 

@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { Auth, Database, People } from '@system/db';
+import type { Auth, Database, Journal, People } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler, migrateWithRetry, resolveVersion, startServer } from './app.js';
 
@@ -34,6 +34,15 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     },
     async isReady() {
       return opts.ready ?? true;
+    },
+    async openJournal(): Promise<Journal> {
+      return {
+        record: async () => ({ id: '00000000-0000-4000-8000-000000000001' }),
+        list: async () => ({ entries: [], total: 0, page: 1, pageSize: 50 }),
+        get: async () => null,
+        isReady: async () => true,
+        close: async () => undefined,
+      };
     },
     async openAuth(): Promise<Auth> {
       return {

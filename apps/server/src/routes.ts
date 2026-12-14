@@ -317,6 +317,11 @@ export function createRoutes(options: RoutesOptions): Routes {
         sendJson(res, err.status, err.body, err.headers);
         return;
       }
+      // Журнал недоступен — действие отклонено (карточка 2.2): не «внутренняя ошибка», а «служба недоступна».
+      if ((err as { code?: unknown } | null)?.code === 'JOURNAL_UNAVAILABLE') {
+        sendJson(res, 503, { error: 'journal-unavailable' });
+        return;
+      }
       console.error('вход: ошибка обработки запроса', err instanceof Error ? err.message : err);
       sendJson(res, 500, { error: 'internal' });
     });
