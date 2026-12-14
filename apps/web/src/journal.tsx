@@ -48,6 +48,9 @@ export const JOURNAL_FIELDS = [
   'google-secret',
   'microsoft-client-id',
   'microsoft-secret',
+  'meeting-language',
+  'brand-color',
+  'logo',
 ] as const;
 export const JOURNAL_VALUES = [
   'none',
@@ -67,10 +70,12 @@ export const JOURNAL_VALUES = [
   'set',
   'on',
   'off',
+  'en',
+  'uk',
 ] as const;
 export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */
-export const JOURNAL_SETTINGS = ['mail', 'login', 'login-google', 'login-microsoft'] as const;
+export const JOURNAL_SETTINGS = ['mail', 'login', 'login-google', 'login-microsoft', 'appearance'] as const;
 export const JOURNAL_VIA = ['agent', 'process', 'system'] as const;
 /** Так хранилище журнала заменяет секрет (HIDDEN в @system/db). */
 export const JOURNAL_HIDDEN = '[hidden]';
