@@ -120,6 +120,11 @@ export interface TileRepository {
 export interface UserLanguageRepository {
   get(userId: string): Promise<string | undefined>;
   set(userId: string, language: string): Promise<void>;
+  /**
+   * Записать язык, только если у человека его ещё нет (карточка 1.14, Т04.32: выбор на входе).
+   * Возвращает язык, который теперь действует: записанный или уже сохранённый раньше.
+   */
+  setIfAbsent(userId: string, language: string): Promise<string>;
 }
 
 export interface Database {
@@ -190,6 +195,22 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
           'INSERT INTO user_language (user_id, language) VALUES ($1, $2) ON CONFLICT (user_id) DO UPDATE SET language = EXCLUDED.language, updated_at = now()',
           [userId, language],
         );
+      },
+      async setIfAbsent(userId, language) {
+        // Одним запросом: вставка без перезаписи; при конфликте — уже сохранённый язык.
+        const r = await pool.query<{ language: string }>(
+          `WITH ins AS (
+             INSERT INTO user_language (user_id, language) VALUES ($1, $2) ON CONFLICT (user_id) DO NOTHING RETURNING language
+           )
+           SELECT language FROM ins
+           UNION ALL
+           SELECT language FROM user_language WHERE user_id = $1
+           LIMIT 1`,
+          [userId, language],
+        );
+        const effective = r.rows[0]?.language;
+        if (effective === undefined) throw new Error('язык: база не вернула язык человека');
+        return effective;
       },
     },
 

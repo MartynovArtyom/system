@@ -364,6 +364,9 @@ export function SystemScreen(): ReactNode {
 /** Честные заглушки разделов: только название и возврат (решение тимлида по карточке 1.5). */
 export const STUBS: Record<string, { title: Key; parent?: { label: Key; to: string } }> = {
   knowledge: { title: 'tile_knowledge' },
+  // Поиск (Э65) и «Уведомления» (Э22) — пункты нижней полосы на телефоне (Э99); сами экраны — в других этапах.
+  search: { title: 'search' },
+  notifications: { title: 'notifications' },
   desk: { title: 'tile_desk', parent: { label: CABINET, to: '/cabinet' } },
   chats: { title: 'compChats', parent: { label: 'compTitle', to: '/cabinet/comp' } },
   projects: { title: 'compProjects', parent: { label: 'compTitle', to: '/cabinet/comp' } },

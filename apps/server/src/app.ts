@@ -17,6 +17,7 @@ import {
 import { journalOptionsFromEnv, type Database } from '@system/db';
 import { canOpenSystem, nobody, whoAmIFromSession, type WhoAmI } from './auth.js';
 import { createRoutes, type Routes } from './routes.js';
+import { DEFAULT_BRAND, sendManifest, sendServiceWorker } from './pwa.js';
 import { isSpaPath, serveStatic, serveSpaIndex } from './static.js';
 import { dbTileStore, memoryTileStore, saveTiles, tilesFor, type TileStore } from './tiles.js';
 import { handleJournal, isJournalPath, type JournalReader } from './journal.js';
@@ -73,7 +74,7 @@ const MAX_BODY = 16 * 1024;
 const MAX_BRAND_BODY = 720 * 1024;
 
 /** Адреса API каркаса (карточка 1.5) и языка и оформления (карточка 1.6). */
-const API_PATHS = new Set(['/api/me', '/api/tiles', '/api/brand', '/api/me/language', '/api/appearance']);
+const API_PATHS = new Set(['/api/me', '/api/tiles', '/api/brand', '/api/me/language', '/api/me/language/initial', '/api/appearance']);
 
 function sendJson(res: ServerResponse, status: number, body: unknown, head: boolean): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -194,6 +195,14 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, path: string
       await ctx.languages.set(user.id, body['language']);
       return sendJson(res, 200, { language: body['language'] }, false);
     }
+    case '/api/me/language/initial': {
+      // Т04.32: язык, выбранный на экране входа, становится языком человека, только если своего у него ещё нет.
+      if (method !== 'POST') return methodNotAllowed(res, 'POST');
+      const body = await jsonBody(req, res);
+      if (!body) return;
+      if (!isLanguage(body['language'])) return sendJson(res, 400, { error: 'bad-language' }, false);
+      return sendJson(res, 200, { language: await ctx.languages.setIfAbsent(user.id, body['language']) }, false);
+    }
     case '/api/tiles': {
       if (read) return sendJson(res, 200, { tiles: await tilesFor(ctx.tiles, user) }, head);
       if (method !== 'PUT') return methodNotAllowed(res, 'GET, HEAD, PUT');
@@ -289,6 +298,40 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
         .then((ready) => {
           res.writeHead(ready ? 200 : 503, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
           res.end(method === 'HEAD' ? undefined : JSON.stringify({ status: ready ? 'ok' : 'unavailable', version }));
+        });
+      return;
+    }
+
+    if (path === '/manifest.webmanifest') {
+      // Установка как приложение (карточка 1.7, Н.02): манифест открыт и до входа — его читает и экран входа.
+      // Имя на языке встречи, цвет и логотип компании — из оформления установки (карточка 1.6).
+      ctx.appearance
+        .get()
+        .then((a) =>
+          sendManifest(
+            res,
+            { language: a.language, primary: a.primary, logo: a.logo ? { src: `/brand/logo?v=${a.logo.version}`, type: a.logo.type } : null },
+            method === 'HEAD',
+          ),
+        )
+        .catch((err: unknown) => {
+          console.error(err);
+          sendManifest(res, DEFAULT_BRAND, method === 'HEAD');
+        });
+      return;
+    }
+
+    if (path === '/sw.js' && webDir !== undefined) {
+      sendServiceWorker(webDir, version, res, method === 'HEAD')
+        .then((sent) => {
+          if (sent) return;
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Not Found');
+        })
+        .catch((err: unknown) => {
+          console.error(err);
+          if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+          else res.end();
         });
       return;
     }
