@@ -1,7 +1,7 @@
 // Интеграционные тесты резервных копий на настоящем PostgreSQL (карточка 2.5, #130 «Готово, когда»):
 // копия и подъём на пустой базе дают те же данные; отказ restore на непустой базе без --force и при работающем
 // сервере; копия прежней версии поднимается на новой и догоняется миграциями; место копий — только Мастер,
-// секрет наружу не отдаётся, смена места и итог копии — в журнале. Нужны pg_dump и pg_restore в PATH.
+// секрет наружу не отдаётся, смена места и итог копии — в журнале. pg_dump и pg_restore — версии базы (pg-tools.test.ts).
 import { copyFile, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { BACKUP_SECRET, RestoreRefusedError, restoreDatabase } from './backups.js';
 import { DEFAULT_MIGRATIONS_DIR, openDatabase, type Database } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
+import { ensurePgTools } from './pg-tools.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
 if (url === '' && process.env['CI']) {
@@ -75,7 +76,9 @@ describe.skipIf(url === '')('резервные копии на настояще
   beforeAll(async () => {
     await server.connect();
     work = await mkdtemp(join(tmpdir(), 'system-backup-test-'));
-  });
+    // pg_dump/pg_restore той же основной версии, что база (#130 7707705218): иначе — из образа базы через docker.
+    await ensurePgTools(url, work);
+  }, 360_000);
   afterAll(async () => {
     await server.query(`DROP DATABASE IF EXISTS ${SOURCE} WITH (FORCE)`);
     await server.query(`DROP DATABASE IF EXISTS ${TARGET} WITH (FORCE)`);
