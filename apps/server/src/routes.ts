@@ -42,6 +42,8 @@ export const AUTH_ALLOWED = new Set([
 /** Настройки входа для Мастера (Э88 «Вход», Э84 службы входа) и кнопки поставщиков на Э01. */
 export const LOGIN_PROVIDERS_PATH = '/api/login/providers';
 export const LOGIN_SETTINGS_PATH = '/api/system/login-settings';
+/** Э88, вкладка «Вход»: отзыв запасного кода Мастера (Т03.12) — `${LOGIN_SETTINGS_PATH}/recovery-code`. */
+const RECOVERY_CODE_NAME = 'recovery-code';
 
 const isProvider = (v: unknown): v is LoginProvider => typeof v === 'string' && (LOGIN_PROVIDERS as readonly string[]).includes(v);
 
@@ -244,8 +246,17 @@ export function createRoutes(options: RoutesOptions): Routes {
         sendJson(res, 200, await auth.loginSettings());
         return;
       }
-      if (method !== 'PUT') throw new HttpError(405, { error: 'method' }, { Allow: 'PUT' });
       const name = path.slice(LOGIN_SETTINGS_PATH.length + 1);
+      if (name === RECOVERY_CODE_NAME) {
+        // Т03.12: отзыв запасного кода Мастера — прежний гаснет, новый показывается один раз (только в этом ответе).
+        if (method !== 'POST') throw new HttpError(405, { error: 'method' }, { Allow: 'POST' });
+        await readJson(req);
+        const recoveryCode = await auth.revokeRecoveryCode({ id: user.id, email: user.email });
+        if (recoveryCode === null) throw new HttpError(409, { error: 'not-installed' });
+        sendJson(res, 200, { recoveryCode });
+        return;
+      }
+      if (method !== 'PUT') throw new HttpError(405, { error: 'method' }, { Allow: 'PUT' });
       const body = await readJson(req);
       if (name === 'totp') {
         if (typeof body['on'] !== 'boolean') throw new HttpError(400, { error: 'bad-on' });

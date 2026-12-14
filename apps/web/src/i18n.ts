@@ -212,6 +212,7 @@ const dict = {
   'action.invite.accepted': { en: 'Invitation accepted', uk: 'Запрошення прийнято' },
   'action.settings.changed': { en: 'Installation setting changed', uk: 'Налаштування встановлення змінено' },
   'action.install.recovery-code-reissued': { en: 'Recovery code reissued during installation', uk: 'Запасний код перевипущено під час встановлення' },
+  'action.auth.recovery-code-revoked': { en: 'Recovery code revoked and replaced', uk: 'Запасний код відкликано й замінено' },
   'action.auth.recovered': { en: 'Access recovered with the recovery code', uk: 'Доступ відновлено запасним кодом' },
 
   // Заглушка раздела
@@ -346,6 +347,17 @@ const dict = {
   totpOff: { en: 'Off', uk: 'Вимкнено' },
   totpEnable: { en: 'Turn on code from the app', uk: 'Увімкнути код із застосунку' },
   totpDisable: { en: 'Turn off code from the app', uk: 'Вимкнути код із застосунку' },
+  // Карточка 1.15: отзыв запасного кода Мастера (Т03.12)
+  recoveryTitle: { en: 'Master recovery code', uk: 'Запасний код Майстра' },
+  recoveryExplain: {
+    en: 'Revoke the code if it may be known to someone else. The old code stops working at once; a new one is shown here once.',
+    uk: 'Відкличте код, якщо він міг стати відомим комусь іншому. Старий код одразу перестає діяти; новий буде показано тут один раз.',
+  },
+  recoveryRevoke: { en: 'Revoke and issue a new code', uk: 'Відкликати й видати новий код' },
+  recoveryRevoked: {
+    en: 'The old code no longer works. New recovery code, shown only once: save it somewhere safe.',
+    uk: 'Старий код більше не діє. Новий запасний код, показано лише один раз: збережіть його в надійному місці.',
+  },
   settingsLoadError: { en: 'Could not load the settings. Reload the page.', uk: 'Не вдалося завантажити налаштування. Оновіть сторінку.' },
 
   // Карточка 1.8: Э84 «Сторонние сервисы», службы входа
