@@ -19,6 +19,9 @@ export const JOURNAL_ACTIONS = [
   'auth.recovered',
   'install.recovery-code-reissued',
   'auth.recovery-code-revoked',
+  'job.queued',
+  'job.failed',
+  'job.completed',
 ] as const;
 
 /**
@@ -52,6 +55,10 @@ export const JOURNAL_FIELDS = [
   'meeting-language',
   'brand-color',
   'logo',
+  'job',
+  'state',
+  'attempt',
+  'schedule',
 ] as const;
 export const JOURNAL_VALUES = [
   'none',
@@ -73,8 +80,13 @@ export const JOURNAL_VALUES = [
   'off',
   'en',
   'uk',
+  'active',
+  'retry',
+  'failed',
+  'completed',
+  'interrupted',
 ] as const;
-export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting'] as const;
+export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'job'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */
 export const JOURNAL_SETTINGS = ['mail', 'login', 'login-google', 'login-microsoft', 'appearance'] as const;
 export const JOURNAL_VIA = ['agent', 'process', 'system'] as const;

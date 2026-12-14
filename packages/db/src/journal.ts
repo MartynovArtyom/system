@@ -32,6 +32,9 @@ export const JOURNAL_ACTIONS = [
   'auth.recovered',
   'install.recovery-code-reissued',
   'auth.recovery-code-revoked',
+  'job.queued',
+  'job.failed',
+  'job.completed',
 ] as const;
 export type JournalAction = (typeof JOURNAL_ACTIONS)[number];
 

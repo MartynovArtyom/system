@@ -14,13 +14,18 @@ try {
   process.exit(1);
 }
 
-const { server, version } = started;
+const { server, version, jobs } = started;
 console.log(`Система, версия ${version}: слушаю ${JSON.stringify(server.address())}`);
 
 function shutdown(signal: string): void {
   console.log(`${signal}: останавливаюсь`);
+  // Идущие задания прерываются на ближайшем шаге и потом продолжаются с точки (карточка 2.3); затем база.
   server.close(() => {
-    void (db?.close() ?? Promise.resolve()).finally(() => process.exit(0));
+    void jobs
+      .stop()
+      .catch((err: unknown) => console.error(err instanceof Error ? err.message : err))
+      .then(() => db?.close())
+      .finally(() => process.exit(0));
   });
 }
 
