@@ -25,6 +25,9 @@ export const RULES = {
   recoverGlobal: { max: 10, windowMs: 60 * 60_000 },
 } as const satisfies Record<string, RateRule>;
 
+/** Предел числа ключей в учёте одного ограничителя. */
+export const MAX_KEYS = 10_000;
+
 export class RateLimiter {
   private readonly hits = new Map<string, { count: number; resetAt: number }>();
 
@@ -38,7 +41,8 @@ export class RateLimiter {
     const t = this.now();
     const entry = this.hits.get(key);
     if (entry === undefined || t >= entry.resetAt) {
-      if (this.hits.size > 10_000) this.prune(t);
+      if (this.hits.size >= MAX_KEYS) this.prune(t);
+      this.hits.delete(key);
       this.hits.set(key, { count: 1, resetAt: t + this.rule.windowMs });
       return true;
     }
@@ -53,7 +57,20 @@ export class RateLimiter {
     return entry === undefined ? 0 : Math.max(1, Math.ceil((entry.resetAt - this.now()) / 1000));
   }
 
+  /** Сколько ключей сейчас в учёте (для тестов). */
+  get size(): number {
+    return this.hits.size;
+  }
+
+  /**
+   * Убрать истёкшие; если ключей всё ещё не меньше MAX_KEYS (ключ входа несёт почту от клиента), убрать самые старые,
+   * чтобы перебор разных почт не раздувал память сервера.
+   */
   private prune(t: number): void {
     for (const [key, entry] of this.hits) if (t >= entry.resetAt) this.hits.delete(key);
+    for (const key of this.hits.keys()) {
+      if (this.hits.size < MAX_KEYS) break;
+      this.hits.delete(key);
+    }
   }
 }

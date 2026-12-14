@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import type { Auth, CreateMasterResult, SignedInUser } from '@system/db';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
-import { RateLimiter, RULES } from './rate-limit.js';
+import { MAX_KEYS, RateLimiter, RULES } from './rate-limit.js';
 import { createRoutes } from './routes.js';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
@@ -184,6 +184,20 @@ describe('маршруты входа', () => {
     expect(JSON.parse(fake.bodies.at(-1) ?? 'null')).toEqual(body);
   });
 
+  it('вход по паролю: пустое и не-JSON тело уходят в Better Auth как есть и считаются по адресу с пустой почтой; слишком большое — 413', async () => {
+    const raw = (body: string, headers: Record<string, string> = {}) =>
+      fetch(`${base}/api/auth/sign-in/email`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body });
+    expect((await raw('')).status).toBe(200);
+    expect(fake.bodies.at(-1)).toBe('');
+    expect((await raw('not json')).status).toBe(200);
+    expect(fake.bodies.at(-1)).toBe('not json');
+    for (let i = 2; i < RULES.signIn.max; i++) expect((await raw('[1]')).status).toBe(200);
+    expect((await raw('{"password":"x"}')).status).toBe(429);
+    const calls = fake.bodies.length;
+    expect((await raw(JSON.stringify({ email: 'm@example.com', password: 'p'.repeat(64 * 1024) }), { 'cf-connecting-ip': '203.0.113.9' })).status).toBe(413);
+    expect(fake.bodies.length).toBe(calls);
+  });
+
   it('частота: общий потолок входа с одного адреса — 120 в минуту на всех людей', async () => {
     const password = 'p'.repeat(16);
     for (let i = 0; i < RULES.signInPerIp.max; i++) {
@@ -269,5 +283,13 @@ describe('RateLimiter', () => {
     expect(limiter.take('b')).toBe(true);
     now = 1000;
     expect(limiter.take('a')).toBe(true);
+  });
+
+  it('ключей в учёте не больше MAX_KEYS, даже если окно у всех ещё не истекло (перебор разных почт)', () => {
+    const limiter = new RateLimiter({ max: 1, windowMs: 60_000 }, () => 0);
+    for (let i = 0; i < MAX_KEYS * 3; i++) limiter.take(`k${i}`);
+    expect(limiter.size).toBeLessThanOrEqual(MAX_KEYS);
+    // Свежий ключ по-прежнему учитывается.
+    expect(limiter.take(`k${MAX_KEYS * 3 - 1}`)).toBe(false);
   });
 });
