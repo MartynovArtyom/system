@@ -108,12 +108,14 @@ test('Т11.03: прямые запросы в обход интерфейса к
         await m.goto(path);
       });
     }
+    // Сначала почта, потом приглашение: почта Системы могла остаться направленной на приёмник процесса,
+    // которого уже нет (Playwright перезапускает процесс после чужого падения), и приглашение получило бы 502. Порядок записей в recorded не проверяется (#28, 7697601273, «б»).
     await withLock('mail', async () => {
-      await record(m, 'приглашение', recorded, async () => {
-        await invite(m, externalEmail('rights'));
-      });
       await record(m, 'почтовый сервис', recorded, async () => {
         await configureMail(m, newMailSettings());
+      });
+      await record(m, 'приглашение', recorded, async () => {
+        await invite(m, externalEmail('rights'));
       });
     });
   } finally {
