@@ -9,6 +9,7 @@ import { expect, test } from '../../support/test';
 import { browserFetch, expectSessionCarried } from './support/browser-api';
 import { expectSignedIn, newPassword, runInstaller, submitLogin, type MasterState } from './support/install';
 import { HOME, INSTALL, LOGIN, SYSTEM_PEOPLE } from './support/paths';
+import { JOURNAL_API } from '../stage2/support/paths';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -40,6 +41,8 @@ const A: Install = { name: `system-a-${suffix}`, port: 3101, base: 'http://127.0
 const B: Install = { name: `system-b-${suffix}`, port: 3102, base: 'http://127.0.0.1:3102', envDir: '' };
 // Третья, отдельная свежая установка — только для теста карточки 1.12 (установщик при обновлении страницы).
 const C: Install = { name: `system-c-${suffix}`, port: 3103, base: 'http://127.0.0.1:3103', envDir: '' };
+// Четвёртая свежая установка — только для теста записи журнала о перевыпуске запасного кода (карточка 2.0).
+const D: Install = { name: `system-d-${suffix}`, port: 3104, base: 'http://127.0.0.1:3104', envDir: '' };
 
 // Идентификатор записи: UUID или длинный шестнадцатеричный/числовой код. В пути — только сегмент целиком.
 const ID_IN_PATH = /\/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\d+)(?:\/|$)/i;
@@ -118,7 +121,7 @@ function bothInstalls(browser: Browser): Promise<void> {
 }
 
 test.afterAll(() => {
-  for (const inst of [A, B, C]) {
+  for (const inst of [A, B, C, D]) {
     try {
       down(inst);
     } catch (e) {
@@ -395,6 +398,72 @@ test('Т01.13–Т01.15: пока Мастер не подтвердил зап�
       expect(await tryCode(old), 'вместо прежнего кода выпущен новый, а прежний всё ещё восстанавливает доступ').toBe(false);
     }
     expect(await tryCode(last), 'последний показанный установщиком запасной код не восстанавливает доступ').toBe(true);
+  } finally {
+    await ctx.close();
+  }
+});
+
+// Карточка 2.0 (#74), запись журнала install.recovery-code-reissued (код — вторая часть журнала, карточка 2.2):
+// установщик при возврате на шаг с кодом (обновление страницы, повторное открытие /install) выпускает новый запасной
+// код — это действие пишется в журнал: кто — Мастер, объект — его учётная запись (user), изменение «backup»:
+// valid → replaced; самого кода (ни прежнего, ни нового) в записи нет. Сценарий тот же, что в тесте 1.12, но на своей
+// свежей установке D: установщик проходится один раз на установку. Журнал читается запросом из страницы Мастера
+// (cookie Secure: только browserFetch), формат — GET /api/journal → { entries: JournalEntry[] } (packages/db/src/journal.ts).
+// Пометка «ждём падения» — в tests/expected-fail.json под карточкой 2.2.
+test('Т13.02, Т13.04: перевыпуск запасного кода в установщике даёт запись журнала — кто Мастер, объект его учётная запись, код действовал → заменён, самого кода в записи нет', async ({ browser }) => {
+  test.setTimeout(300_000);
+  expect(SHA, 'EXPECTED_SHA должен быть полным хешем образа system:<хеш>').toMatch(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
+  up(D);
+  const ctx = await context(browser, D);
+  try {
+    const page = await ctx.newPage();
+    await page.goto(INSTALL);
+    await expect(page.getByTestId('installer-create'), 'на свежей установке нет формы создания Мастера').toBeVisible();
+    const email = `master-${randomBytes(4).toString('hex')}@example.com`;
+    await page.getByTestId('installer-email').fill(email);
+    await page.getByTestId('installer-password').fill(newPassword());
+    await page.getByTestId('installer-create').click();
+    const codeBox = page.getByTestId('recovery-code');
+    await expect(codeBox, 'после «Создать Мастера» нет запасного кода').toBeVisible();
+    const shown = [(await codeBox.innerText()).trim()];
+    for (const go of [() => page.reload(), () => page.goto(INSTALL)]) {
+      await go();
+      await expect(codeBox, 'после возврата на установщик нет шага с запасным кодом').toBeVisible();
+      shown.push((await codeBox.innerText()).trim());
+    }
+    const reissued = shown.slice(1).filter((code, i) => code !== shown[i]).length;
+    expect(reissued, 'при возврате на шаг с кодом установщик не выпустил новый код — записи перевыпуска нечего проверять').toBeGreaterThan(0);
+    await page.getByTestId('recovery-code-saved').check();
+    await page.getByTestId('installer-next').click();
+    await expect(page.getByTestId('installer-done'), 'после подтверждения кода нет шага «готово»').toBeVisible();
+
+    // Записи журнала глазами Мастера (его сессия — из установщика).
+    type Entry = { action?: string; who?: string; object?: { type?: string; id?: string | null } | null; change?: Record<string, { before?: unknown; after?: unknown }> };
+    const read = async (query: string): Promise<{ text: string; entries: Entry[] }> => {
+      const res = await browserFetch(page, `${JOURNAL_API}${query}`);
+      expect(res.status, `GET ${JOURNAL_API}${query} от Мастера не отдал записи`).toBe(200);
+      const body = JSON.parse(res.text) as { entries?: Entry[] } | Entry[];
+      return { text: res.text, entries: Array.isArray(body) ? body : (body.entries ?? []) };
+    };
+    const action = 'install.recovery-code-reissued';
+    let found: Entry[] = [];
+    const deadline = Date.now() + 20_000;
+    do {
+      found = (await read(`?action=${encodeURIComponent(action)}&pageSize=100`)).entries.filter((e) => e.action === action);
+      if (found.length >= reissued) break;
+      await page.waitForTimeout(1_000);
+    } while (Date.now() < deadline);
+    expect(found.length, `в журнале записей «${action}» не столько, сколько раз установщик выпустил новый код (${reissued})`).toBe(reissued);
+    for (const e of found) {
+      expect(e.who ?? '', `в записи «${action}» кто — не Мастер`).toContain(email);
+      expect(e.object?.type, `в записи «${action}» объект — не учётная запись (user)`).toBe('user');
+      expect(e.change?.backup, `в записи «${action}» нет изменения «backup»: valid → replaced`).toEqual({ before: 'valid', after: 'replaced' });
+    }
+    // Самого кода нет ни в одной записи журнала: ни прежних, ни последнего.
+    const all = await read('?pageSize=100');
+    for (const code of new Set(shown)) {
+      expect(all.text.includes(code), 'запасной код попал в журнал').toBe(false);
+    }
   } finally {
     await ctx.close();
   }
