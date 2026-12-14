@@ -164,6 +164,24 @@ describe.skipIf(url === '')('код из приложения и службы в
     expect(hasSession(cookiesOf(late))).toBe(false);
   });
 
+  it(`одновременные попытки с одним cookie не обходят предел ${LOGIN_CODE_MAX_ATTEMPTS} кодов`, async () => {
+    await auth.setTotpEnabled(true);
+    const res = await signIn();
+    const { loginCode } = (await res.json()) as { loginCode: { secret: string } };
+    const jar = header(cookiesOf(res));
+    const bad = codeFor(loginCode.secret) === '000000' ? '111111' : '000000';
+    const answers = await Promise.all(
+      Array.from({ length: LOGIN_CODE_MAX_ATTEMPTS * 4 }, () => auth.handle(post('/api/auth/login-code/verify', { code: bad }, jar))),
+    );
+    const codes = await Promise.all(answers.map(async (r) => ((await r.json()) as { code?: string }).code));
+    // Проверок кода ровно столько, сколько попыток: BAD_CODE у всех, кроме последней, остальные — отказ без проверки.
+    expect(answers.every((r) => r.status === 401)).toBe(true);
+    expect(codes.filter((c) => c === 'BAD_CODE')).toHaveLength(LOGIN_CODE_MAX_ATTEMPTS - 1);
+    const late = await auth.handle(post('/api/auth/login-code/verify', { code: codeFor(loginCode.secret) }, jar));
+    expect(late.status).toBe(401);
+    expect(hasSession(cookiesOf(late))).toBe(false);
+  });
+
   it('после выключения вход снова без кода; секрет человека не удаляется', async () => {
     await auth.setTotpEnabled(true);
     await signIn();
