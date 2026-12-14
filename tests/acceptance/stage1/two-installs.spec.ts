@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +9,8 @@ import { expect, test } from '../../support/test';
 import { browserFetch, expectSessionCarried } from './support/browser-api';
 import { expectSignedIn, newPassword, runInstaller, submitLogin, type MasterState } from './support/install';
 import { HOME, INSTALL, LOGIN, SYSTEM_PEOPLE } from './support/paths';
-import { JOBS_API, JOBS_SELFTEST_API, JOURNAL_API } from '../stage2/support/paths';
+import { BACKUPS_API, BACKUPS_RUN_API, BACKUPS_TARGET_API, JOBS_API, JOBS_SELFTEST_API, JOURNAL_API, THINGS_API } from '../stage2/support/paths';
+import { startS3Stub } from '../stage2/support/s3stub';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -45,6 +46,9 @@ const C: Install = { name: `system-c-${suffix}`, port: 3103, base: 'http://127.0
 const D: Install = { name: `system-d-${suffix}`, port: 3104, base: 'http://127.0.0.1:3104', envDir: '' };
 // Пятая свежая установка — только для теста очереди заданий (карточка 2.0, блок 2б): тест останавливает её сервер.
 const E: Install = { name: `system-e-${suffix}`, port: 3105, base: 'http://127.0.0.1:3105', envDir: '' };
+// Шестая и седьмая — только для теста подъёма из копии (карточка 2.0, блок 3а): F — откуда копия, G — куда поднимаем.
+const F: Install = { name: `system-f-${suffix}`, port: 3106, base: 'http://127.0.0.1:3106', envDir: '' };
+const G: Install = { name: `system-g-${suffix}`, port: 3107, base: 'http://127.0.0.1:3107', envDir: '' };
 
 // Идентификатор записи: UUID или длинный шестнадцатеричный/числовой код. В пути — только сегмент целиком.
 const ID_IN_PATH = /\/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\d+)(?:\/|$)/i;
@@ -64,10 +68,14 @@ function compose(inst: Install, args: string[]): string {
   });
 }
 
-function up(inst: Install): void {
-  // Свой файл пароля базы у каждой установки: общих секретов нет (карточка 1.9, «Нельзя»).
+/** Свой файл пароля базы у каждой установки: общих секретов нет (карточка 1.9, «Нельзя»). */
+function prepare(inst: Install): void {
   inst.envDir = mkdtempSync(join(tmpdir(), `${inst.name}-`));
   writeFileSync(join(inst.envDir, 'db.env'), `POSTGRES_PASSWORD=${randomBytes(24).toString('hex')}\n`, { mode: 0o600 });
+}
+
+function up(inst: Install): void {
+  prepare(inst);
   compose(inst, ['up', '-d', '--no-build', '--wait', '--wait-timeout', '120']);
 }
 
@@ -123,7 +131,7 @@ function bothInstalls(browser: Browser): Promise<void> {
 }
 
 test.afterAll(() => {
-  for (const inst of [A, B, C, D, E]) {
+  for (const inst of [A, B, C, D, E, F, G]) {
     try {
       down(inst);
     } catch (e) {
@@ -563,5 +571,150 @@ test('Т01.16: задание очереди, прерванное остано�
     expect(last, 'после подъёма задание начато с шага, которого не было').toBeLessThan(5);
   } finally {
     await ctx.close();
+  }
+});
+
+// Карточка 2.0, блок 3а (#74, задание тимлида 7701033320; уточнения 7701153246): подъём Системы из копии —
+// карточка 2.5 (#130). Строки ТЗ: Т01.16 (подъём из копии), Т01.12, Т13.19 (журнал в копию не входит).
+// На своей установке F Мастер приглашает человека (почты нет — ссылка на экране), создаёт вещь, сохраняет место
+// копий — заглушку S3 теста — и делает копию «сейчас». Файл копии тест берёт из заглушки.
+// `restore` на заполненной F без --force отказывает кодом 2, данные F целы. Новая установка G: поднимается только
+// база (сервер не запускался, миграций нет — база пустая), `docker compose run … system restore --from <файл>`,
+// затем установка целиком. На G входят прежний Мастер и человек, вещь та же, место копий то же; в журнале G нет
+// ни одной записи о действиях на F (журнал в копию не входит), записи после подъёма (вход) допустимы.
+// Копию прежней версии на новой (Т01.08, Т01.09, Н.11) приёмка не проверяет: образ в прогоне один, это
+// интеграционные тесты карточки. Пометка «ждём падения» — в tests/expected-fail.json под «2.5».
+test('Т01.16, Т13.19: Систему поднимают из копии одной командой на пустой базе — люди, вещь и настройки на месте, журнала из копии нет; на непустой базе без --force отказ', async ({ browser }) => {
+  test.setTimeout(600_000);
+  expect(SHA, 'EXPECTED_SHA должен быть полным хешем образа system:<хеш>').toMatch(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
+  const stub = await startS3Stub();
+  const dumpDir = mkdtempSync(join(tmpdir(), 'system-restore-'));
+  chmodSync(dumpDir, 0o755);
+  try {
+    up(F);
+    const master = await runInstaller(browser, F.base);
+    const person = { email: `kept-${randomBytes(3).toString('hex')}@outside.example.net`, password: newPassword() };
+    const title = `вещь до копии ${randomBytes(4).toString('hex')}`;
+    const bucket = `restore-${randomBytes(4).toString('hex')}`;
+    const prefix = 'copies';
+    stub.ensureBucket(bucket);
+    let thingId = '';
+    let name = '';
+    let target: Record<string, unknown> = {};
+
+    const ctxF = await context(browser, F);
+    try {
+      const page = await ctxF.newPage();
+      await submitLogin(page, master.email, master.password);
+      await expectSignedIn(page);
+
+      // Человек: приглашение по ссылке на экране (почты на F нет).
+      await page.goto(SYSTEM_PEOPLE);
+      await page.getByTestId('people-invite-email').fill(person.email);
+      await page.getByTestId('people-invite').click();
+      const link = page.getByTestId('people-invite-link');
+      await expect(link, 'на F без почты нет ссылки приглашения').toBeVisible();
+      const tag = await link.evaluate((el) => el.tagName.toLowerCase());
+      const href = new URL(tag === 'input' || tag === 'textarea' ? await link.inputValue() : await link.innerText(), F.base);
+      const invited = await context(browser, F);
+      try {
+        const p = await invited.newPage();
+        await p.goto(href.pathname + href.search);
+        await p.getByTestId('invite-password').fill(person.password);
+        await p.getByTestId('invite-submit').click();
+        await expectSignedIn(p);
+      } finally {
+        await invited.close();
+      }
+
+      // Вещь.
+      const created = await browserFetch(page, THINGS_API, { method: 'POST', contentType: 'application/json', body: JSON.stringify({ kind: 'record', title }) });
+      expect(created.status, `на F не создана вещь (${created.text.slice(0, 200)})`).toBe(201);
+      thingId = (JSON.parse(created.text) as { id: string }).id;
+
+      // Место копий и копия «сейчас».
+      const saved = await browserFetch(page, BACKUPS_TARGET_API, {
+        method: 'PUT', contentType: 'application/json',
+        body: JSON.stringify({ kind: 's3', endpoint: stub.endpoint, bucket, prefix, accessKeyId: 'AKRESTORE', secretAccessKey: `secret-${randomBytes(12).toString('hex')}` }),
+      });
+      expect(saved.status, `на F не сохранено место копий (${saved.text.slice(0, 300)})`).toBe(200);
+      target = (JSON.parse(saved.text) as { target: Record<string, unknown> }).target;
+      const run = await browserFetch(page, BACKUPS_RUN_API, { method: 'POST', contentType: 'application/json', body: '{}' });
+      expect(run.status, `на F не поставлена копия (${run.text.slice(0, 200)})`).toBe(202);
+      const jobId = (JSON.parse(run.text) as { jobId?: string }).jobId ?? '';
+      let state = '';
+      const deadline = Date.now() + 90_000;
+      do {
+        const jobs = await browserFetch(page, JOBS_API);
+        const job = ((JSON.parse(jobs.text) as { items?: { id: string; state: string; finishedAt: string | null }[] }).items ?? []).find((j) => j.id === jobId);
+        state = job?.state ?? '';
+        if (job?.finishedAt) break;
+        await page.waitForTimeout(1_000);
+      } while (Date.now() < deadline);
+      expect(state, 'копия на F не завершилась за 90 с').toBe('completed');
+      const last = (JSON.parse((await browserFetch(page, BACKUPS_API)).text) as { last: { name: string; ok: boolean } | null }).last;
+      expect(last?.ok, 'последняя копия на F не удалась').toBe(true);
+      name = last!.name;
+      const obj = stub.get(bucket, `${prefix}/${name}`);
+      expect(obj, `копии ${prefix}/${name} нет в хранилище; есть: ${stub.keys(bucket).join(', ') || 'ничего'}`).toBeTruthy();
+      writeFileSync(join(dumpDir, name), obj!.body, { mode: 0o644 });
+
+      // На заполненной базе без --force — отказ кодом 2, данные на месте.
+      let refused: { status?: number | null } | undefined;
+      try {
+        compose(F, ['run', '--rm', '-T', '-v', `${dumpDir}:/restore:ro`, 'system', 'restore', '--from', `/restore/${name}`]);
+      } catch (e) {
+        refused = e as { status?: number | null };
+      }
+      expect(refused, 'restore на непустой базе без --force прошёл').toBeTruthy();
+      expect(refused?.status, 'restore на непустой базе без --force вышел не с кодом 2').toBe(2);
+      const still = await browserFetch(page, `${THINGS_API}/${thingId}`);
+      expect(still.status, 'после отказа restore вещи на F нет').toBe(200);
+    } finally {
+      await ctxF.close();
+    }
+
+    // Новая установка G: только база, подъём из копии, затем установка целиком.
+    prepare(G);
+    compose(G, ['up', '-d', '--no-build', '--wait', '--wait-timeout', '120', 'db']);
+    compose(G, ['run', '--rm', '-T', '-v', `${dumpDir}:/restore:ro`, 'system', 'restore', '--from', `/restore/${name}`]);
+    compose(G, ['up', '-d', '--no-build', '--wait', '--wait-timeout', '120']);
+
+    const ctxG = await context(browser, G);
+    try {
+      const page = await ctxG.newPage();
+      await page.goto(INSTALL);
+      await expect(page.getByTestId('installer-create'), 'поднятая из копии G предлагает установщик, как пустая').toHaveCount(0);
+      await submitLogin(page, master.email, master.password);
+      await expectSignedIn(page);
+      const thing = await browserFetch(page, `${THINGS_API}/${thingId}`);
+      expect(thing.status, 'на G нет вещи из копии').toBe(200);
+      expect((JSON.parse(thing.text) as { title: string }).title, 'вещь на G не та').toBe(title);
+      const backups = JSON.parse((await browserFetch(page, BACKUPS_API)).text) as { target: Record<string, unknown> };
+      expect(backups.target, 'место копий на G не то, что было на F').toEqual(target);
+
+      const journal = await browserFetch(page, `${JOURNAL_API}?pageSize=100`);
+      expect(journal.status, 'Мастер на G не читает журнал').toBe(200);
+      const body = JSON.parse(journal.text) as { entries?: { action?: string }[] } | { action?: string }[];
+      const entries = Array.isArray(body) ? body : (body.entries ?? []);
+      const fromF = entries.filter((e) => ['install.completed', 'invite.created', 'invite.accepted', 'settings.changed'].includes(e.action ?? '') || (e.action ?? '').startsWith('thing.') || (e.action ?? '').startsWith('backup.'));
+      expect(fromF.map((e) => e.action), 'в журнале G есть записи о действиях на F — журнал попал в копию').toEqual([]);
+      expect(journal.text.includes(thingId), 'в журнале G есть запись о вещи с F').toBe(false);
+      expect(journal.text.includes(person.email), 'в журнале G есть запись о человеке с F').toBe(false);
+
+      const personCtx = await context(browser, G);
+      try {
+        const p = await personCtx.newPage();
+        await submitLogin(p, person.email, person.password);
+        await expectSignedIn(p);
+      } finally {
+        await personCtx.close();
+      }
+    } finally {
+      await ctxG.close();
+    }
+  } finally {
+    await stub.close();
+    rmSync(dumpDir, { recursive: true, force: true });
   }
 });
