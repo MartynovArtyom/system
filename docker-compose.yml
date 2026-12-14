@@ -17,6 +17,9 @@ services:
       - ${SYSTEM_DB_ENV_FILE:-/etc/system/db.env}
     environment:
       PGHOST: db
+    # Копии места server (карточка 2.5): свой том, выкатка его не удаляет.
+    volumes:
+      - backups:/var/lib/system/backups
     depends_on:
       - db
     restart: unless-stopped
@@ -33,3 +36,4 @@ services:
 
 volumes:
   db-data:
+  backups:

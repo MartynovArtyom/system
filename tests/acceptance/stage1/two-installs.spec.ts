@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +9,20 @@ import { expect, test } from '../../support/test';
 import { browserFetch, expectSessionCarried } from './support/browser-api';
 import { expectSignedIn, newPassword, runInstaller, submitLogin, type MasterState } from './support/install';
 import { HOME, INSTALL, LOGIN, SYSTEM_PEOPLE } from './support/paths';
-import { JOBS_API, JOBS_SELFTEST_API, JOURNAL_API } from '../stage2/support/paths';
+import {
+  BACKUPS_API,
+  BACKUPS_RUN_API,
+  BACKUPS_TARGET_API,
+  JOBS_API,
+  JOBS_SELFTEST_API,
+  JOURNAL_API,
+  PERSONAL_KEY_API,
+  PERSONAL_KEY_OPEN_API,
+  PERSONAL_KEY_SELFTEST_API,
+  SYSTEM_DATA,
+  THINGS_API,
+} from '../stage2/support/paths';
+import { startS3Stub } from '../stage2/support/s3stub';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -45,6 +58,13 @@ const C: Install = { name: `system-c-${suffix}`, port: 3103, base: 'http://127.0
 const D: Install = { name: `system-d-${suffix}`, port: 3104, base: 'http://127.0.0.1:3104', envDir: '' };
 // Пятая свежая установка — только для теста очереди заданий (карточка 2.0, блок 2б): тест останавливает её сервер.
 const E: Install = { name: `system-e-${suffix}`, port: 3105, base: 'http://127.0.0.1:3105', envDir: '' };
+// Шестая и седьмая — только для теста подъёма из копии (карточка 2.0, блок 3а): F — откуда копия, G — куда поднимаем.
+const F: Install = { name: `system-f-${suffix}`, port: 3106, base: 'http://127.0.0.1:3106', envDir: '' };
+const G: Install = { name: `system-g-${suffix}`, port: 3107, base: 'http://127.0.0.1:3107', envDir: '' };
+// Восьмая — только для теста кода личного (карточка 2.0, блок 3б): тест перезапускает её хранилище ключей.
+const H: Install = { name: `system-h-${suffix}`, port: 3108, base: 'http://127.0.0.1:3108', envDir: '' };
+// Девятая — только для теста экрана «Код личного» (карточка 2.0, блок 3в): тест перезапускает её хранилище ключей.
+const I: Install = { name: `system-i-${suffix}`, port: 3109, base: 'http://127.0.0.1:3109', envDir: '' };
 
 // Идентификатор записи: UUID или длинный шестнадцатеричный/числовой код. В пути — только сегмент целиком.
 const ID_IN_PATH = /\/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\d+)(?:\/|$)/i;
@@ -64,10 +84,14 @@ function compose(inst: Install, args: string[]): string {
   });
 }
 
-function up(inst: Install): void {
-  // Свой файл пароля базы у каждой установки: общих секретов нет (карточка 1.9, «Нельзя»).
+/** Свой файл пароля базы у каждой установки: общих секретов нет (карточка 1.9, «Нельзя»). */
+function prepare(inst: Install): void {
   inst.envDir = mkdtempSync(join(tmpdir(), `${inst.name}-`));
   writeFileSync(join(inst.envDir, 'db.env'), `POSTGRES_PASSWORD=${randomBytes(24).toString('hex')}\n`, { mode: 0o600 });
+}
+
+function up(inst: Install): void {
+  prepare(inst);
   compose(inst, ['up', '-d', '--no-build', '--wait', '--wait-timeout', '120']);
 }
 
@@ -123,7 +147,7 @@ function bothInstalls(browser: Browser): Promise<void> {
 }
 
 test.afterAll(() => {
-  for (const inst of [A, B, C, D, E]) {
+  for (const inst of [A, B, C, D, E, F, G, H, I]) {
     try {
       down(inst);
     } catch (e) {
@@ -561,6 +585,325 @@ test('Т01.16: задание очереди, прерванное остано�
     expect(last, `после подъёма задание начато с начала, а не с точки (starts = ${JSON.stringify(starts)})`).toBeGreaterThan(0);
     expect(last, `после подъёма задание начато раньше шага ${seen}, который был сделан до остановки`).toBeGreaterThanOrEqual(seen);
     expect(last, 'после подъёма задание начато с шага, которого не было').toBeLessThan(5);
+  } finally {
+    await ctx.close();
+  }
+});
+
+// Карточка 2.0, блок 3а (#74, задание тимлида 7701033320; уточнения 7701153246): подъём Системы из копии —
+// карточка 2.5 (#130). Строки ТЗ: Т01.16 (подъём из копии), Т01.12, Т13.19 (журнал в копию не входит).
+// На своей установке F Мастер приглашает человека (почты нет — ссылка на экране), создаёт вещь, сохраняет место
+// копий — заглушку S3 теста — и делает копию «сейчас». Файл копии тест берёт из заглушки.
+// `restore` на заполненной F без --force отказывает кодом 2, данные F целы. Новая установка G: поднимается только
+// база (сервер не запускался, миграций нет — база пустая), `docker compose run … system restore --from <файл>`,
+// затем установка целиком. На G входят прежний Мастер и человек, вещь та же, место копий то же; в журнале G нет
+// ни одной записи о действиях на F (журнал в копию не входит), записи после подъёма (вход) допустимы.
+// Копию прежней версии на новой (Т01.08, Т01.09, Н.11) приёмка не проверяет: образ в прогоне один, это
+// интеграционные тесты карточки. Пометка «ждём падения» — в tests/expected-fail.json под «2.5».
+test('Т01.16, Т13.19: Систему поднимают из копии одной командой на пустой базе — люди, вещь и настройки на месте, журнала из копии нет; на непустой базе без --force отказ', async ({ browser }) => {
+  test.setTimeout(600_000);
+  expect(SHA, 'EXPECTED_SHA должен быть полным хешем образа system:<хеш>').toMatch(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
+  const stub = await startS3Stub();
+  const dumpDir = mkdtempSync(join(tmpdir(), 'system-restore-'));
+  chmodSync(dumpDir, 0o755);
+  try {
+    up(F);
+    const master = await runInstaller(browser, F.base);
+    const person = { email: `kept-${randomBytes(3).toString('hex')}@outside.example.net`, password: newPassword() };
+    const title = `вещь до копии ${randomBytes(4).toString('hex')}`;
+    const bucket = `restore-${randomBytes(4).toString('hex')}`;
+    const prefix = 'copies';
+    stub.ensureBucket(bucket);
+    let thingId = '';
+    let name = '';
+    let target: Record<string, unknown> = {};
+
+    const ctxF = await context(browser, F);
+    try {
+      const page = await ctxF.newPage();
+      await submitLogin(page, master.email, master.password);
+      await expectSignedIn(page);
+
+      // Человек: приглашение по ссылке на экране (почты на F нет).
+      await page.goto(SYSTEM_PEOPLE);
+      await page.getByTestId('people-invite-email').fill(person.email);
+      await page.getByTestId('people-invite').click();
+      const link = page.getByTestId('people-invite-link');
+      await expect(link, 'на F без почты нет ссылки приглашения').toBeVisible();
+      const tag = await link.evaluate((el) => el.tagName.toLowerCase());
+      const href = new URL(tag === 'input' || tag === 'textarea' ? await link.inputValue() : await link.innerText(), F.base);
+      const invited = await context(browser, F);
+      try {
+        const p = await invited.newPage();
+        await p.goto(href.pathname + href.search);
+        await p.getByTestId('invite-password').fill(person.password);
+        await p.getByTestId('invite-submit').click();
+        await expectSignedIn(p);
+      } finally {
+        await invited.close();
+      }
+
+      // Вещь.
+      const created = await browserFetch(page, THINGS_API, { method: 'POST', contentType: 'application/json', body: JSON.stringify({ kind: 'record', title }) });
+      expect(created.status, `на F не создана вещь (${created.text.slice(0, 200)})`).toBe(201);
+      thingId = (JSON.parse(created.text) as { id: string }).id;
+
+      // Место копий и копия «сейчас».
+      const saved = await browserFetch(page, BACKUPS_TARGET_API, {
+        method: 'PUT', contentType: 'application/json',
+        body: JSON.stringify({ kind: 's3', endpoint: stub.endpoint, bucket, prefix, accessKeyId: 'AKRESTORE', secretAccessKey: `secret-${randomBytes(12).toString('hex')}` }),
+      });
+      expect(saved.status, `на F не сохранено место копий (${saved.text.slice(0, 300)})`).toBe(200);
+      target = (JSON.parse(saved.text) as { target: Record<string, unknown> }).target;
+      const run = await browserFetch(page, BACKUPS_RUN_API, { method: 'POST', contentType: 'application/json', body: '{}' });
+      expect(run.status, `на F не поставлена копия (${run.text.slice(0, 200)})`).toBe(202);
+      const jobId = (JSON.parse(run.text) as { jobId?: string }).jobId ?? '';
+      let state = '';
+      const deadline = Date.now() + 90_000;
+      do {
+        const jobs = await browserFetch(page, JOBS_API);
+        const job = ((JSON.parse(jobs.text) as { items?: { id: string; state: string; finishedAt: string | null }[] }).items ?? []).find((j) => j.id === jobId);
+        state = job?.state ?? '';
+        if (job?.finishedAt) break;
+        await page.waitForTimeout(1_000);
+      } while (Date.now() < deadline);
+      expect(state, 'копия на F не завершилась за 90 с').toBe('completed');
+      const last = (JSON.parse((await browserFetch(page, BACKUPS_API)).text) as { last: { name: string; ok: boolean } | null }).last;
+      expect(last?.ok, 'последняя копия на F не удалась').toBe(true);
+      name = last!.name;
+      const obj = stub.get(bucket, `${prefix}/${name}`);
+      expect(obj, `копии ${prefix}/${name} нет в хранилище; есть: ${stub.keys(bucket).join(', ') || 'ничего'}`).toBeTruthy();
+      writeFileSync(join(dumpDir, name), obj!.body, { mode: 0o644 });
+
+      // На заполненной базе без --force — отказ кодом 2, данные на месте.
+      let refused: { status?: number | null } | undefined;
+      try {
+        compose(F, ['run', '--rm', '-T', '-v', `${dumpDir}:/restore:ro`, 'system', 'restore', '--from', `/restore/${name}`]);
+      } catch (e) {
+        refused = e as { status?: number | null };
+      }
+      expect(refused, 'restore на непустой базе без --force прошёл').toBeTruthy();
+      expect(refused?.status, 'restore на непустой базе без --force вышел не с кодом 2').toBe(2);
+      const still = await browserFetch(page, `${THINGS_API}/${thingId}`);
+      expect(still.status, 'после отказа restore вещи на F нет').toBe(200);
+    } finally {
+      await ctxF.close();
+    }
+
+    // Новая установка G: только база, подъём из копии, затем установка целиком.
+    prepare(G);
+    compose(G, ['up', '-d', '--no-build', '--wait', '--wait-timeout', '120', 'db']);
+    compose(G, ['run', '--rm', '-T', '-v', `${dumpDir}:/restore:ro`, 'system', 'restore', '--from', `/restore/${name}`]);
+    compose(G, ['up', '-d', '--no-build', '--wait', '--wait-timeout', '120']);
+
+    const ctxG = await context(browser, G);
+    try {
+      const page = await ctxG.newPage();
+      await page.goto(INSTALL);
+      await expect(page.getByTestId('installer-create'), 'поднятая из копии G предлагает установщик, как пустая').toHaveCount(0);
+      await submitLogin(page, master.email, master.password);
+      await expectSignedIn(page);
+      const thing = await browserFetch(page, `${THINGS_API}/${thingId}`);
+      expect(thing.status, 'на G нет вещи из копии').toBe(200);
+      expect((JSON.parse(thing.text) as { title: string }).title, 'вещь на G не та').toBe(title);
+      const backups = JSON.parse((await browserFetch(page, BACKUPS_API)).text) as { target: Record<string, unknown> };
+      expect(backups.target, 'место копий на G не то, что было на F').toEqual(target);
+
+      const journal = await browserFetch(page, `${JOURNAL_API}?pageSize=100`);
+      expect(journal.status, 'Мастер на G не читает журнал').toBe(200);
+      const body = JSON.parse(journal.text) as { entries?: { action?: string }[] } | { action?: string }[];
+      const entries = Array.isArray(body) ? body : (body.entries ?? []);
+      const fromF = entries.filter((e) => ['install.completed', 'invite.created', 'invite.accepted', 'settings.changed'].includes(e.action ?? '') || (e.action ?? '').startsWith('thing.') || (e.action ?? '').startsWith('backup.'));
+      expect(fromF.map((e) => e.action), 'в журнале G есть записи о действиях на F — журнал попал в копию').toEqual([]);
+      expect(journal.text.includes(thingId), 'в журнале G есть запись о вещи с F').toBe(false);
+      expect(journal.text.includes(person.email), 'в журнале G есть запись о человеке с F').toBe(false);
+
+      const personCtx = await context(browser, G);
+      try {
+        const p = await personCtx.newPage();
+        await submitLogin(p, person.email, person.password);
+        await expectSignedIn(p);
+      } finally {
+        await personCtx.close();
+      }
+    } finally {
+      await ctxG.close();
+    }
+  } finally {
+    await stub.close();
+    rmSync(dumpDir, { recursive: true, force: true });
+  }
+});
+
+// Карточка 2.0, блок 3б (#74, задание тимлида 7701198585): код личного — карточка 2.4 (#133, уточнения 7701738744).
+// Строки ТЗ: Т08.29, Т01.16 (личное после перезапуска закрыто до ввода кода — в части состояния).
+// На своей установке H (общую установку тест не трогает): до создания — absent, пробное шифрование и ввод кода 409;
+// Мастер создаёт код (201, состояние open), второе создание 409, пробное шифрование 200. `docker compose restart keys`
+// → состояние closed, пробное шифрование 423 personal-closed, но вход, вещи и копии отвечают как обычно; неверный код
+// → 400 wrong-code, состояние прежнее; верный → open, пробное шифрование 200. Пересоздание одного сервиса system
+// (как при выкатке) личное не закрывает. В журнале есть personal-key.created, .open-failed, .opened; кода в журнале нет.
+// Права не-Мастера и без входа — в stage2/personal-key.spec.ts на общей установке. Пометка «ждём падения» — «2.4».
+test('Т08.29, Т01.16: код личного создаётся один раз; после перезапуска хранилища личное закрыто до ввода кода, остальное работает; выкатка system личное не закрывает', async ({ browser }) => {
+  test.setTimeout(400_000);
+  expect(SHA, 'EXPECTED_SHA должен быть полным хешем образа system:<хеш>').toMatch(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
+  up(H);
+  const master = await runInstaller(browser, H.base);
+  const ctx = await context(browser, H);
+  try {
+    const page = await ctx.newPage();
+    await submitLogin(page, master.email, master.password);
+    await expectSignedIn(page);
+    const post = (path: string, body: unknown = {}) => browserFetch(page, path, { method: 'POST', contentType: 'application/json', body: JSON.stringify(body) });
+    const state = async (): Promise<string> => {
+      const res = await browserFetch(page, PERSONAL_KEY_API);
+      expect(res.status, `Мастер: GET ${PERSONAL_KEY_API} не ответил (${res.text.slice(0, 200)})`).toBe(200);
+      return (JSON.parse(res.text) as { state?: string }).state ?? '';
+    };
+    const waitState = async (want: string, why: string): Promise<void> => {
+      await expect.poll(state, { message: why, timeout: 60_000, intervals: [500, 1_000] }).toBe(want);
+    };
+
+    // До создания: личного ещё нет.
+    expect(await state(), 'до создания кода состояние не absent').toBe('absent');
+    const early = await post(PERSONAL_KEY_SELFTEST_API);
+    expect(early.status, 'пробное шифрование до создания кода не 409').toBe(409);
+    expect((JSON.parse(early.text) as { error?: string }).error).toBe('not-created');
+    expect((await post(PERSONAL_KEY_OPEN_API, { code: 'x' })).status, 'ввод кода до создания не 409').toBe(409);
+
+    // Создание: один раз.
+    const created = await post(PERSONAL_KEY_API);
+    expect(created.status, `код личного не создан (${created.text.slice(0, 200)})`).toBe(201);
+    const code = (JSON.parse(created.text) as { code?: string }).code ?? '';
+    expect(code.length, 'в ответе создания нет кода').toBeGreaterThan(0);
+    expect(await state(), 'после создания кода состояние не open').toBe('open');
+    const twice = await post(PERSONAL_KEY_API);
+    expect(twice.status, 'код личного создан второй раз').toBe(409);
+    expect(twice.text, 'повторное создание выдало код').not.toContain(code);
+    const ok = await post(PERSONAL_KEY_SELFTEST_API);
+    expect(ok.status, `пробное шифрование при открытом личном не прошло (${ok.text.slice(0, 200)})`).toBe(200);
+    expect(JSON.parse(ok.text)).toEqual({ ok: true });
+
+    // Перезапуск хранилища: личное закрыто, остальное работает.
+    compose(H, ['restart', 'keys']);
+    await waitState('closed', 'после перезапуска хранилища ключей личное не закрылось за 60 с');
+    const locked = await post(PERSONAL_KEY_SELFTEST_API);
+    expect(locked.status, 'пробное шифрование при закрытом личном не 423').toBe(423);
+    expect((JSON.parse(locked.text) as { error?: string }).error).toBe('personal-closed');
+    for (const path of ['/api/me', THINGS_API, BACKUPS_API]) {
+      const res = await browserFetch(page, path);
+      expect(res.status, `при закрытом личном GET ${path} не отвечает как обычно`).toBe(200);
+    }
+    const fresh = await context(browser, H);
+    try {
+      const p = await fresh.newPage();
+      await submitLogin(p, master.email, master.password);
+      await expectSignedIn(p);
+    } finally {
+      await fresh.close();
+    }
+
+    // Неверный код — отказ, состояние прежнее; верный — open.
+    const wrong = await post(PERSONAL_KEY_OPEN_API, { code: `${code}x` });
+    expect(wrong.status, 'неверный код принят').toBe(400);
+    expect((JSON.parse(wrong.text) as { error?: string }).error).toBe('wrong-code');
+    expect(await state(), 'после неверного кода состояние изменилось').toBe('closed');
+    const opened = await post(PERSONAL_KEY_OPEN_API, { code });
+    expect(opened.status, `верный код не открыл личное (${opened.text.slice(0, 200)})`).toBe(200);
+    expect(JSON.parse(opened.text)).toEqual({ state: 'open' });
+    expect(await state()).toBe('open');
+    expect((await post(PERSONAL_KEY_SELFTEST_API)).status, 'после ввода кода пробное шифрование не проходит').toBe(200);
+
+    // Выкатка: пересоздаётся только system, хранилище остаётся открытым.
+    compose(H, ['up', '-d', '--no-build', '--no-deps', '--force-recreate', '--wait', '--wait-timeout', '120', 'system']);
+    await page.goto('/');
+    if ((await browserFetch(page, '/api/me')).status !== 200) {
+      await submitLogin(page, master.email, master.password);
+      await expectSignedIn(page);
+    }
+    await waitState('open', 'пересоздание сервиса system закрыло личное');
+    expect((await post(PERSONAL_KEY_SELFTEST_API)).status, 'после пересоздания system пробное шифрование не проходит').toBe(200);
+
+    // Журнал: создание, неудачный и удачный ввод; самого кода нет.
+    const journal = await browserFetch(page, `${JOURNAL_API}?pageSize=100`);
+    expect(journal.status, 'Мастер на H не читает журнал').toBe(200);
+    const body = JSON.parse(journal.text) as { entries?: { action?: string }[] } | { action?: string }[];
+    const actions = (Array.isArray(body) ? body : (body.entries ?? [])).map((e) => e.action ?? '');
+    for (const a of ['personal-key.created', 'personal-key.open-failed', 'personal-key.opened']) {
+      expect(actions, `в журнале нет записи ${a}`).toContain(a);
+    }
+    expect(journal.text.includes(code), 'код личного попал в журнал').toBe(false);
+  } finally {
+    await ctx.close();
+  }
+});
+
+// Карточка 2.0, блок 3в (#74, задание тимлида 7702382892): экран «Код личного» на «Система → Данные» — карточка 2.4э
+// (#137, метки там; договор сервера #133 с комментариями 7701738744 и 7701829379). Строка ТЗ: Т08.29.
+// На своей установке I, в браузере: состояние absent → «Создать код» → код показан один раз; после флажка и «Готово»
+// кода на странице нет, состояние open. `docker compose restart keys` → после обновления страницы closed (опрос
+// до 60 с, как в 3б — #74 7701938033); неверный код → personal-key-error, состояние прежнее; верный (тест сохранил
+// его при создании) → open, ошибки нет. Права не-Мастера на экран покрыты в блоке 3а. Пометка «ждём падения» — «2.4э».
+test('Т08.29: экран «Код личного» — Мастер создаёт код и видит его один раз; после перезапуска хранилища экран показывает «закрыто», неверный код даёт ошибку, верный открывает', async ({ browser }) => {
+  test.setTimeout(400_000);
+  expect(SHA, 'EXPECTED_SHA должен быть полным хешем образа system:<хеш>').toMatch(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
+  up(I);
+  const master = await runInstaller(browser, I.base);
+  const ctx = await context(browser, I);
+  try {
+    const page = await ctx.newPage();
+    await submitLogin(page, master.email, master.password);
+    await expectSignedIn(page);
+    const stateBox = page.getByTestId('personal-key-state');
+    const screenState = async (): Promise<string> => {
+      await page.goto(SYSTEM_DATA);
+      await stateBox.waitFor({ state: 'visible', timeout: 10_000 }).catch(() => undefined);
+      return (await stateBox.getAttribute('data-state').catch(() => null)) ?? '';
+    };
+
+    await page.goto(SYSTEM_DATA);
+    await expect(stateBox, 'на «Система → Данные» нет блока «Код личного»').toBeVisible({ timeout: 10_000 });
+    await expect(stateBox, 'до создания кода состояние на экране не absent').toHaveAttribute('data-state', 'absent');
+
+    // Создание: код показан один раз, после «Готово» его на странице нет.
+    await page.getByTestId('personal-key-create').click();
+    const codeBox = page.getByTestId('personal-key-code');
+    await expect(codeBox, 'после «Создать код» код не показан').toBeVisible({ timeout: 30_000 });
+    const tag = await codeBox.evaluate((el) => el.tagName.toLowerCase());
+    const code = (tag === 'input' || tag === 'textarea' ? await codeBox.inputValue() : await codeBox.innerText()).trim();
+    expect(code.length, 'показанный код пуст').toBeGreaterThan(0);
+    await page.getByTestId('personal-key-saved').check();
+    await page.getByTestId('personal-key-done').click();
+    await expect(codeBox, 'после «Готово» код ещё на экране').toHaveCount(0);
+    expect(await page.content(), 'после «Готово» код остался в странице').not.toContain(code);
+    await expect(stateBox, 'после создания кода состояние на экране не open').toHaveAttribute('data-state', 'open');
+    await page.reload();
+    await expect(stateBox).toHaveAttribute('data-state', 'open');
+    expect(await page.content(), 'после обновления страницы код снова показан').not.toContain(code);
+    await expect(page.getByTestId('personal-key-create'), 'после создания кнопка «Создать код» осталась').toHaveCount(0);
+
+    // Перезапуск хранилища: экран показывает «закрыто».
+    compose(I, ['restart', 'keys']);
+    await expect.poll(screenState, { message: 'после перезапуска хранилища экран не показал closed за 60 с', timeout: 60_000, intervals: [1_000, 2_000] }).toBe('closed');
+
+    // Неверный код: ошибка у поля, состояние прежнее.
+    const input = page.getByTestId('personal-key-input');
+    await expect(input, 'в состоянии closed нет поля кода').toBeVisible();
+    await expect(input, 'поле кода не скрывает ввод').toHaveAttribute('type', 'password');
+    await expect(page.getByTestId('personal-key-error'), 'ошибка видна до ввода кода').toHaveCount(0);
+    await input.fill(`${code}x`);
+    await page.getByTestId('personal-key-open').click();
+    await expect(page.getByTestId('personal-key-error'), 'неверный код не дал ошибки').toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId('personal-key-error')).toHaveAttribute('role', 'alert');
+    await expect(stateBox, 'после неверного кода состояние изменилось').toHaveAttribute('data-state', 'closed');
+    const api = await browserFetch(page, PERSONAL_KEY_API);
+    expect((JSON.parse(api.text) as { state?: string }).state, 'после неверного кода сервер не closed').toBe('closed');
+
+    // Верный код открывает личное.
+    await input.fill(code);
+    await page.getByTestId('personal-key-open').click();
+    await expect(stateBox, 'верный код не открыл личное').toHaveAttribute('data-state', 'open', { timeout: 60_000 });
+    await expect(page.getByTestId('personal-key-error'), 'после верного кода осталась ошибка').toHaveCount(0);
+    await expect.poll(screenState, { message: 'после обновления страницы личное не open', timeout: 60_000 }).toBe('open');
   } finally {
     await ctx.close();
   }

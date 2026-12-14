@@ -78,6 +78,14 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
       schedule: async () => undefined,
       list: async () => [],
     }),
+    openBackups: () => ({
+      viewTarget: async () => ({ kind: 'server' as const, hasSecret: false as const }),
+      last: async () => null,
+      loadTarget: async () => ({ kind: 'server' as const }),
+      saveTarget: async () => ({ kind: 'server' as const, hasSecret: false as const }),
+      recordResult: async () => undefined,
+      dump: async () => undefined,
+    }),
     async close() {},
   };
   return db;

@@ -18,3 +18,21 @@ export const CATEGORIES_API = '/api/categories';
 export const JOBS_API = '/api/system/jobs';
 /** Поставить тестовое задание selftest.count (только Мастер) → 202 { id }. */
 export const JOBS_SELFTEST_API = '/api/system/jobs/selftest';
+
+// Резервные копии — договор карточки 2.5 (#130) и экран 2.5э (#131); уточнения — #74, комментарий 7701153246.
+/** Э90 «Система → Данные» (блок «Копии»). */
+export const SYSTEM_DATA = '/system/data';
+/** Место копий, расписание и последняя копия (только Мастер). */
+export const BACKUPS_API = '/api/system/backups';
+/** Сохранить место копий (PUT). */
+export const BACKUPS_TARGET_API = '/api/system/backups/target';
+/** «Сделать копию сейчас» (POST) → 202 { jobId }. */
+export const BACKUPS_RUN_API = '/api/system/backups/run';
+
+// Код личного — договор карточки 2.4 (#133, тело и комментарий тимлида 7701738744).
+/** Состояние личного (GET) и создание кода (POST → 201 { code }). */
+export const PERSONAL_KEY_API = '/api/system/personal-key';
+/** Ввод кода: POST { code }. */
+export const PERSONAL_KEY_OPEN_API = '/api/system/personal-key/open';
+/** Пробное шифрование для приёмки: POST → 200 { ok: true } или 423 при закрытом личном. */
+export const PERSONAL_KEY_SELFTEST_API = '/api/system/personal-key/selftest';

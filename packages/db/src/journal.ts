@@ -40,6 +40,8 @@ export const JOURNAL_ACTIONS = [
   'job.queued',
   'job.failed',
   'job.completed',
+  'backup.completed',
+  'backup.failed',
 ] as const;
 export type JournalAction = (typeof JOURNAL_ACTIONS)[number];
 
