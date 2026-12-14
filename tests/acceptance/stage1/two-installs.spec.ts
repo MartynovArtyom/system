@@ -237,8 +237,9 @@ test('Т01.04: из установки А нельзя найти или отк�
     // Тела ответов читаются по документу: после каждого перехода и networkidle ждём все чтения этого документа,
     // и только потом делаем следующий переход, так что документ с недочитанным телом не заменяется (Playwright
     // зависает на чтении тела заменённого документа: run 49165829216, run 49233586231, #28 7691238415).
-    // Вход разложен на шаги: страница входа дочитывается до «Войти» (после входа интерфейс сам делает полный
-    // переход на главный экран), главный экран — до перезагрузки, перезагрузка — до следующего перехода.
+    // Вход через те же submitLogin/expectSignedIn с шагами между действиями: страница входа дочитывается до «Войти»
+    // (после входа интерфейс сам делает полный переход на главный экран), главный экран — до перезагрузки,
+    // перезагрузка — до следующего перехода.
     // Тела заменённых документов не пропускаются: если такое чтение повисло, тест падает по сроку 30 с.
     // Чтение не гонится с таймером: оно кончается либо телом, либо событием requestfailed этого запроса
     // (тело оборвано). Непрочитанные тела считаются и пишутся в отчёт; тело ответа по адресу с id обязано
@@ -279,24 +280,15 @@ test('Т01.04: из установки А нельзя найти или отк�
       expect(outcome, `чтение тел ответов ${B.name} не закончилось за 30 с: ${batch.map((r) => r.path).join(', ')}`).not.toBeNull();
       for (const r of outcome!) if (r.how === 'failed') unread.push(r.path);
     };
-    // Шаги submitLogin и expectSignedIn, между которыми тела дочитываются.
-    await pageB.goto(LOGIN);
-    await expect(pageB.getByTestId('login-form'), `нет формы входа ${B.name}`).toBeVisible();
-    await pageB.waitForLoadState('networkidle');
-    await settleReads();
-    await pageB.getByTestId('login-email').fill(B.master!.email);
-    await pageB.getByTestId('login-password').fill(B.master!.password);
-    await pageB.getByTestId('login-submit').click();
-    await expect(pageB.getByTestId('login-form'), `после входа в ${B.name} всё ещё видна форма входа`).toBeHidden();
-    await expect
-      .poll(() => new URL(pageB.url()).pathname, { message: `после входа в ${B.name} адрес остался на странице входа` })
-      .not.toBe(LOGIN);
-    await pageB.waitForLoadState('networkidle');
-    await settleReads();
-    await pageB.reload();
-    await expect(pageB.getByTestId('login-form'), `после перезагрузки ${B.name} снова форма входа: сессия не держится`).toBeHidden();
-    await pageB.waitForLoadState('networkidle');
-    await settleReads();
+    // Те же помощники входа, что везде; между их действиями документ дочитывается до следующего перехода.
+    const settle = async () => {
+      await pageB.waitForLoadState('networkidle');
+      await settleReads();
+    };
+    await submitLogin(pageB, B.master!.email, B.master!.password, { beforeSubmit: settle });
+    await expectSignedIn(pageB, { beforeReload: settle });
+    await expect(pageB.getByTestId('home'), `после перезагрузки ${B.name} нет главного экрана`).toBeVisible();
+    await settle();
     for (const path of [HOME, SYSTEM_PEOPLE]) {
       await pageB.goto(path);
       await pageB.waitForLoadState('networkidle');
