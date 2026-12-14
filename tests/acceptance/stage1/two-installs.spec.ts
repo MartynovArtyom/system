@@ -94,8 +94,8 @@ function resources(inst: Install): { containers: string[]; networks: Set<string>
   return { containers, networks, volumes };
 }
 
-async function context(browser: Browser, inst: Install): Promise<BrowserContext> {
-  return browser.newContext({ baseURL: inst.base });
+async function context(browser: Browser, inst: Install, serviceWorkers: 'allow' | 'block' = 'allow'): Promise<BrowserContext> {
+  return browser.newContext({ baseURL: inst.base, serviceWorkers });
 }
 
 test.skip(process.env.TWO_INSTALLS !== '1', 'тест двух установок идёт отдельным шагом CI с TWO_INSTALLS=1 (нужны docker и собранный образ)');
@@ -228,7 +228,10 @@ test('Т01.04: из установки А нельзя найти или отк�
   // Тест собирает запросы данных интерфейса Б (fetch/xhr, не статику) и идентификаторы записей из их
   // ответов, чтобы повторить запросы в А. Ожидание к коду 1.9: экраны HOME и SYSTEM_PEOPLE получают данные
   // запросами fetch/xhr, а в ответах есть идентификаторы записей (хотя бы учётной записи Мастера).
-  const ctxB = await context(browser, B);
+  // Тела ответов читаются из событий страницы. С service worker карточки 1.7 (fetch-обработчик, clients.claim)
+  // чтение тел у страницы, которую он взял под себя, в CI зависало (#105, запуск 49233586231). Т01.04 проверяет
+  // данные, а не установку как приложение (это Н.02 в mobile.spec), поэтому service worker здесь выключен.
+  const ctxB = await context(browser, B, 'block');
   try {
     const pageB = await ctxB.newPage();
     const dataB = new Set<string>();
