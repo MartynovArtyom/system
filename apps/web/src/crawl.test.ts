@@ -231,6 +231,42 @@ describe('телефон (Э99, Т04.31, карточка 1.7)', () => {
       expect(await page.getByTestId('mobile-pinned-sheet').count()).toBe(0);
       await page.getByTestId('mobile-nav-search').tap();
       await page.getByTestId('screen-stub-search').waitFor();
+
+      // «Настройки» достижимы с телефона, как с компьютера: из листа «Закреплённое» и из кабинета (зона «Настройки»).
+      await page.goto(`${base}/home`);
+      await page.getByTestId('mobile-nav-pinned').tap();
+      await page.getByTestId('mobile-settings').tap();
+      await page.getByTestId('cabinet-settings-page').waitFor();
+      expect(await page.getByTestId('mobile-pinned-sheet').count()).toBe(0);
+      await page.goto(`${base}/home`);
+      await page.getByTestId('tile-cabinet').tap();
+      await page.getByTestId('cabinet-settings').tap();
+      await page.getByTestId('cabinet-settings-page').waitFor();
+    } finally {
+      await context.close();
+    }
+  }, 120_000);
+
+  it('планшет 768×1024: без горизонтальной прокрутки, коридор слева, полосы снизу нет, кнопки не мельче 44 по высоте', async () => {
+    const context = await browser.newContext({ viewport: { width: 768, height: 1024 }, isMobile: true, hasTouch: true });
+    try {
+      await context.addCookies([{ name: 'system-stub-user', value: 'master:tablet', url: base }]);
+      const page = await context.newPage();
+      for (const url of START) {
+        await page.goto(base + url);
+        await page.waitForSelector('main');
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+        expect(overflow, url).toBeLessThanOrEqual(1);
+        expect(await page.getByTestId('corridor').isVisible(), url).toBe(true);
+        expect(await page.getByTestId('mobile-nav').isVisible(), url).toBe(false);
+        const small = await page.evaluate(() =>
+          [...document.querySelectorAll('main button')]
+            .filter((el) => (el as HTMLElement).offsetParent !== null)
+            .filter((el) => el.getBoundingClientRect().height < 44)
+            .map((el) => el.getAttribute('data-testid') ?? el.textContent),
+        );
+        expect(small, url).toEqual([]);
+      }
     } finally {
       await context.close();
     }

@@ -132,6 +132,13 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .sheet-head h2 { margin: 0; }
 .sheet .list a { display: flex; align-items: center; min-height: 44px; }
+.sheet-settings { margin: 12px 0 0; padding-top: 12px; border-top: 1px solid var(--border); }
+.sheet-settings a { display: flex; align-items: center; min-height: 44px; }
+
+/* Касание пальцем (телефон и планшет, Т04.31): кнопки не ниже 44 px; раскладка планшета — как у компьютера. */
+@media (pointer: coarse) {
+  button { min-height: 44px; }
+}
 
 @media (max-width: 640px) {
   .shell { display: block; }

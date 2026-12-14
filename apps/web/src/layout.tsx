@@ -109,6 +109,12 @@ function MobileNav(): ReactNode {
                 ))}
               </ul>
             )}
+            {/* Как в коридоре слева: «Домой», закреплённое и «Настройки» (вход в настройки виден, не спрятан). */}
+            <p className="sheet-settings" onClick={() => setSheet(false)}>
+              <Link to="/cabinet/settings" testId="mobile-settings">
+                {tr('settingsTitle')}
+              </Link>
+            </p>
           </section>
         </div>
       )}

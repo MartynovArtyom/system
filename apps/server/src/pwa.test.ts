@@ -75,12 +75,76 @@ describe('установка как приложение (Н.02, карточк�
   });
 });
 
-describe('service worker сборки (apps/web/public/sw.js)', () => {
-  it('кэширует только /assets/, ответы /api/ и страницы не трогает', async () => {
+describe('service worker сборки (apps/web/public/sw.js): поведение', () => {
+  type Handler = (event: Record<string, unknown>) => void;
+
+  /** Запускает sw.js в песочнице с поддельными caches и fetch; возвращает обработчики и журнал сети и кэша. */
+  async function loadWorker(version: string) {
     const { readFile } = await import('node:fs/promises');
-    const text = await readFile(new URL('../../web/public/sw.js', import.meta.url), 'utf8');
-    expect(text).toContain("url.pathname.startsWith('/assets/')");
-    expect(text).toContain('__SYSTEM_VERSION__');
-    expect(text).not.toContain('cache.addAll');
+    const { runInNewContext } = await import('node:vm');
+    const text = (await readFile(new URL('../../web/public/sw.js', import.meta.url), 'utf8')).replaceAll('__SYSTEM_VERSION__', version);
+    const handlers: Record<string, Handler> = {};
+    const stores = new Map<string, Map<string, string>>([['system-assets-old', new Map()], [`system-assets-${version}`, new Map()]]);
+    const network: string[] = [];
+    const caches = {
+      keys: async () => [...stores.keys()],
+      delete: async (k: string) => stores.delete(k),
+      open: async (k: string) => {
+        if (!stores.has(k)) stores.set(k, new Map());
+        const store = stores.get(k) as Map<string, string>;
+        return {
+          match: async (req: { url: string }) => (store.has(req.url) ? { ok: true, body: store.get(req.url), fromCache: true } : undefined),
+          put: async (req: { url: string }, res: { body: string }) => void store.set(req.url, res.body),
+        };
+      },
+    };
+    const fetchStub = async (req: { url: string }) => {
+      network.push(req.url);
+      const res = { ok: true, body: `net:${req.url}`, clone: () => ({ body: `net:${req.url}` }) };
+      return res;
+    };
+    const self = {
+      location: { origin: 'https://sys.example' },
+      caches,
+      clients: { claim: async () => undefined },
+      skipWaiting: async () => undefined,
+      addEventListener: (type: string, fn: Handler) => (handlers[type] = fn),
+    };
+    runInNewContext(text, { globalThis: self, fetch: fetchStub, URL, Promise });
+    return { handlers, stores, network };
+  }
+
+  async function dispatchFetch(handlers: Record<string, Handler>, url: string, method = 'GET') {
+    let responded: Promise<unknown> | undefined;
+    handlers['fetch']?.({ request: { url, method }, respondWith: (p: Promise<unknown>) => (responded = p) });
+    return responded === undefined ? undefined : await responded;
+  }
+
+  it('/api/ и страницы с данными человека идут в сеть мимо service worker', async () => {
+    const { handlers, network } = await loadWorker(SHA);
+    for (const url of ['/api/me', '/api/tiles', '/home', '/cabinet/settings', '/', '/login', '/brand/logo?v=1']) {
+      expect(await dispatchFetch(handlers, `https://sys.example${url}`), url).toBeUndefined();
+    }
+    expect(await dispatchFetch(handlers, 'https://sys.example/assets/app.js', 'POST')).toBeUndefined();
+    expect(await dispatchFetch(handlers, 'https://other.example/assets/app.js')).toBeUndefined();
+    expect(network).toEqual([]);
+  });
+
+  it('/assets/ берётся из сети один раз, дальше из кэша этой версии', async () => {
+    const { handlers, stores, network } = await loadWorker(SHA);
+    const first = (await dispatchFetch(handlers, 'https://sys.example/assets/app.js')) as { body: string };
+    const second = (await dispatchFetch(handlers, 'https://sys.example/assets/app.js')) as { body: string; fromCache?: boolean };
+    expect(first.body).toBe('net:https://sys.example/assets/app.js');
+    expect(second.fromCache).toBe(true);
+    expect(network).toEqual(['https://sys.example/assets/app.js']);
+    expect([...(stores.get(`system-assets-${SHA}`)?.keys() ?? [])]).toEqual(['https://sys.example/assets/app.js']);
+  });
+
+  it('при включении новой версии кэш прежних версий удаляется', async () => {
+    const { handlers, stores } = await loadWorker(SHA);
+    let done: Promise<unknown> | undefined;
+    handlers['activate']?.({ waitUntil: (p: Promise<unknown>) => (done = p) });
+    await done;
+    expect([...stores.keys()]).toEqual([`system-assets-${SHA}`]);
   });
 });
