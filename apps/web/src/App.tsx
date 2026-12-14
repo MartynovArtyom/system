@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { getBrand, getMe, getTiles, NotSignedIn, putLanguage, putTiles, type Brand, type Me } from './api';
-import { switchLanguage } from './language';
+import { getBrand, getMe, getTiles, NotSignedIn, postLoginLanguage, putLanguage, putTiles, type Brand, type Me } from './api';
+import { applyLoginChoice, rememberLoginChoice, switchLanguage } from './language';
 import { AppContext, type AppState } from './app-context';
 import { INSTALL_PATH, InstallScreen, LOGIN_PATH, LoginScreen, RECOVER_PATH, RecoverScreen } from './auth/screens';
 import { applyBrand, applyLanguage } from './brand';
@@ -101,8 +101,11 @@ export function App(): ReactNode {
     if (brand) applyBrand(brand);
   }, [brand]);
 
-  // Пока человек не вошёл, переключатель меняет язык только на этой странице.
-  const setLocalLang = useCallback((l: Lang) => setLangState(l), []);
+  // Пока человек не вошёл, переключатель меняет язык этой страницы; выбор запоминается до входа (Т04.32).
+  const setLocalLang = useCallback((l: Lang) => {
+    setLangState(l);
+    rememberLoginChoice(l);
+  }, []);
 
   // Вошедшему: выбор хранится за человеком на сервере (Т04.23), не в браузере.
   // Сервер не принял выбор — язык на экране возвращается прежний и видно сообщение (иначе экран и сервер расходятся).
@@ -166,7 +169,9 @@ function Shell({ path, lang, setLang, langFailed, onMeLang, brand, setBrand }: S
 
   const fetchAll = useCallback(() => {
     setLoad({ state: 'loading' });
-    Promise.all([getMe(), getTiles()])
+    // Сначала выбор со входа (Т04.32): иначе /api/me вернёт язык встречи, а не выбранный.
+    applyLoginChoice(postLoginLanguage, isLang, (err) => err instanceof NotSignedIn)
+      .then(() => Promise.all([getMe(), getTiles()]))
       .then(([me, tiles]) => {
         onMeLang(me.language);
         setLoad({ state: 'ready', me, tiles });
