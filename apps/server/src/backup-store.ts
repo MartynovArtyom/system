@@ -38,20 +38,60 @@ export interface BackupStore {
   probe(signal?: AbortSignal): Promise<void>;
 }
 
-/** Ошибка места копий: причина для человека (без секретов). */
-export class TargetError extends Error {}
+/**
+ * Коды причин, по которым место копий недоступно или копия не легла (карточка 2.12): экран показывает текст
+ * на языке человека по коду, техническая подробность (код ошибки системы, ответ хранилища) — отдельным полем.
+ */
+export const TARGET_REASON_CODES = [
+  'folder-not-writable',
+  'folder-mismatch',
+  'storage-no-answer',
+  'storage-access-denied',
+  'storage-no-bucket',
+  'storage-refused',
+  'storage-mismatch',
+] as const;
+export type TargetReasonCode = (typeof TARGET_REASON_CODES)[number];
+
+/** Ошибка места копий: код причины, фраза для журнала (без секретов) и техническая подробность. */
+export class TargetError extends Error {
+  constructor(
+    readonly reasonCode: TargetReasonCode,
+    message: string,
+    readonly detail?: string,
+  ) {
+    super(detail ? `${message} (${detail})` : message);
+  }
+}
+
+const errnoOf = (err: unknown): string => (err as NodeJS.ErrnoException | null)?.code ?? 'error';
+
+/** Сбой файловой операции папки копий → TargetError folder-not-writable с кодом ошибки системы. */
+function folderError(err: unknown, what: string): TargetError {
+  return err instanceof TargetError ? err : new TargetError('folder-not-writable', what, errnoOf(err));
+}
+
+/** Отказ хранилища S3 по коду HTTP и коду S3 → код причины. */
+export function storageRefusal(what: string, status: number, s3Code: string | undefined): TargetError {
+  const detail = `${status}${s3Code ? ` ${s3Code}` : ''}`;
+  if (s3Code === 'NoSuchBucket') return new TargetError('storage-no-bucket', what, detail);
+  if (status === 401 || status === 403 || s3Code === 'AccessDenied' || s3Code === 'InvalidAccessKeyId' || s3Code === 'SignatureDoesNotMatch') {
+    return new TargetError('storage-access-denied', what, detail);
+  }
+  return new TargetError('storage-refused', what, detail);
+}
 
 export function folderStore(dir: string): BackupStore {
   return {
     async put(name, file) {
-      await mkdir(dir, { recursive: true });
       const part = join(dir, `.${name}.part`);
       try {
+        await mkdir(dir, { recursive: true });
         await pipeline(createReadStream(file), createWriteStream(part, { mode: 0o600 }));
         await rename(part, join(dir, name));
       } catch (err) {
-        await rm(part, { force: true });
-        throw err;
+        await rm(part, { force: true }).catch(() => undefined);
+        throw folderError(err, 'копия не записана в папку');
       }
     },
     async list() {
@@ -60,16 +100,22 @@ export function folderStore(dir: string): BackupStore {
         names = await readdir(dir);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
-        throw err;
+        throw folderError(err, 'список копий в папке не прочитан');
       }
       const out: StoredBackup[] = [];
-      for (const name of names.filter((n) => BACKUP_NAME.test(n))) {
-        out.push({ name, sizeBytes: (await stat(join(dir, name))).size });
+      try {
+        for (const name of names.filter((n) => BACKUP_NAME.test(n))) {
+          out.push({ name, sizeBytes: (await stat(join(dir, name))).size });
+        }
+      } catch (err) {
+        throw folderError(err, 'список копий в папке не прочитан');
       }
       return out.sort((a, b) => a.name.localeCompare(b.name));
     },
     async remove(name) {
-      await rm(join(dir, name), { force: true });
+      await rm(join(dir, name), { force: true }).catch((err: unknown) => {
+        throw folderError(err, 'старая копия не удалена из папки');
+      });
     },
     async probe() {
       const probe = join(dir, `.probe-${randomBytes(6).toString('hex')}`);
@@ -77,10 +123,9 @@ export function folderStore(dir: string): BackupStore {
         await mkdir(dir, { recursive: true });
         const body = randomBytes(16).toString('hex');
         await writeFile(probe, body, { mode: 0o600 });
-        if ((await readFile(probe, 'utf8')) !== body) throw new TargetError('папка: прочитано не то, что записано');
+        if ((await readFile(probe, 'utf8')) !== body) throw new TargetError('folder-mismatch', 'папка: прочитано не то, что записано');
       } catch (err) {
-        if (err instanceof TargetError) throw err;
-        throw new TargetError(`папка недоступна для записи: ${(err as NodeJS.ErrnoException).code ?? 'ошибка'}`);
+        throw folderError(err, 'папка недоступна для записи');
       } finally {
         await rm(probe, { force: true }).catch(() => undefined);
       }
@@ -104,18 +149,22 @@ function isPrivateLiteral(host: string): boolean {
  * Проверка адреса хранилища (решение #130 7701152559, п. 7): https — любой; http — только localhost и частные сети
  * числом. Без пользователя и пароля в адресе, без запроса и якоря. Ошибка — причина для 400.
  */
-export function checkEndpoint(raw: string): string | null {
+export type EndpointProblem = { readonly code: 'endpoint-unreadable' | 'endpoint-credentials' | 'endpoint-query' | 'endpoint-http-public' | 'endpoint-scheme'; readonly reason: string };
+
+export function checkEndpoint(raw: string): EndpointProblem | null {
   let url: URL;
   try {
     url = new URL(raw);
   } catch {
-    return 'адрес хранилища не читается';
+    return { code: 'endpoint-unreadable', reason: 'адрес хранилища не читается' };
   }
-  if (url.username || url.password) return 'в адресе хранилища не должно быть имени и пароля';
-  if (url.search || url.hash) return 'в адресе хранилища не должно быть запроса и якоря';
+  if (url.username || url.password) return { code: 'endpoint-credentials', reason: 'в адресе хранилища не должно быть имени и пароля' };
+  if (url.search || url.hash) return { code: 'endpoint-query', reason: 'в адресе хранилища не должно быть запроса и якоря' };
   if (url.protocol === 'https:') return null;
-  if (url.protocol === 'http:') return isPrivateLiteral(url.hostname) ? null : 'http допускается только для localhost и частной сети числом; нужен https';
-  return 'адрес хранилища должен начинаться с https://';
+  if (url.protocol === 'http:') {
+    return isPrivateLiteral(url.hostname) ? null : { code: 'endpoint-http-public', reason: 'http допускается только для localhost и частной сети числом; нужен https' };
+  }
+  return { code: 'endpoint-scheme', reason: 'адрес хранилища должен начинаться с https://' };
 }
 
 /** Регион для подписи: из имени узла вида s3.<регион>.… или s3-<регион>.…, иначе us-east-1. */
@@ -168,8 +217,8 @@ function sendFile(url: string, headers: Record<string, string>, file: string, si
       res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
       res.on('error', reject);
     });
-    req.on('timeout', () => req.destroy(new TargetError('хранилище не отвечает (timeout)')));
-    req.on('error', (err) => reject(err instanceof TargetError ? err : new TargetError(`хранилище не отвечает (${(err as NodeJS.ErrnoException).code ?? 'ошибка'})`)));
+    req.on('timeout', () => req.destroy(new TargetError('storage-no-answer', 'хранилище не отвечает', 'timeout')));
+    req.on('error', (err) => reject(err instanceof TargetError ? err : new TargetError('storage-no-answer', 'хранилище не отвечает', errnoOf(err))));
     createReadStream(file).on('error', (err) => req.destroy(err)).pipe(req);
   });
 }
@@ -192,8 +241,8 @@ export function s3Store(target: Extract<BackupTarget, { kind: 's3' }>, fetchImpl
     try {
       res = await fetchImpl(req, { signal });
     } catch (err) {
-      const cause = (err as { cause?: { code?: string } }).cause?.code;
-      throw new TargetError(`хранилище не отвечает${cause ? ` (${cause})` : ''}`);
+      const cause = (err as { cause?: { code?: string } }).cause?.code ?? (timeout.aborted ? 'timeout' : undefined);
+      throw new TargetError('storage-no-answer', 'хранилище не отвечает', cause);
     }
     return res;
   }
@@ -201,7 +250,7 @@ export function s3Store(target: Extract<BackupTarget, { kind: 's3' }>, fetchImpl
   async function fail(res: Response, what: string): Promise<never> {
     const text = (await res.text().catch(() => '')).slice(0, 2000);
     const code = /<Code>([^<]{1,64})<\/Code>/.exec(text)?.[1];
-    throw new TargetError(`${what}: хранилище ответило ${res.status}${code ? ` ${code}` : ''}`);
+    throw storageRefusal(`${what}: хранилище ответило`, res.status, code);
   }
 
   const urlOf = (name: string): string => `${base}/${encodeKey(objectKey(target.prefix, name))}`;
@@ -223,7 +272,7 @@ export function s3Store(target: Extract<BackupTarget, { kind: 's3' }>, fetchImpl
       const res = await sendFile(url, headers, file, signal);
       if (res.status < 200 || res.status >= 300) {
         const code = /<Code>([^<]{1,64})<\/Code>/.exec(res.body)?.[1];
-        throw new TargetError(`копия не записана: хранилище ответило ${res.status}${code ? ` ${code}` : ''}`);
+        throw storageRefusal('копия не записана: хранилище ответило', res.status, code);
       }
     },
 
@@ -263,7 +312,7 @@ export function s3Store(target: Extract<BackupTarget, { kind: 's3' }>, fetchImpl
       try {
         const get = await call('GET', urlOf(name), signal ? { signal } : {});
         if (!get.ok) await fail(get, 'пробное чтение не прошло');
-        if ((await get.text()) !== body) throw new TargetError('пробное чтение: прочитано не то, что записано');
+        if ((await get.text()) !== body) throw new TargetError('storage-mismatch', 'пробное чтение: прочитано не то, что записано');
       } finally {
         await call('DELETE', urlOf(name), signal ? { signal } : {})
           .then((r) => r.body?.cancel())

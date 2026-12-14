@@ -64,6 +64,12 @@ export interface BackupLast {
   readonly error: string | null;
   /** Копия удалась, но старые не удалились (решение тимлида #130 7707133231): причина очистки, иначе null. */
   readonly cleanupError: string | null;
+  /** Код причины неудачи и техническая подробность (карточка 2.12); у удачной — null. */
+  readonly errorCode: string | null;
+  readonly errorDetail: string | null;
+  /** Код причины сбоя очистки и подробность; без сбоя — null. */
+  readonly cleanupErrorCode: string | null;
+  readonly cleanupErrorDetail: string | null;
 }
 
 export interface BackupResult {
@@ -73,6 +79,11 @@ export interface BackupResult {
   readonly error?: string;
   /** Копия записана, но старые не удалились: копия удалась, причина очистки — в журнал (поле cleanup-error). */
   readonly cleanupError?: string;
+  /** Код причины (карточка 2.12) и техническая подробность — для экрана; фраза error/cleanupError — для журнала. */
+  readonly errorCode?: string;
+  readonly errorDetail?: string;
+  readonly cleanupErrorCode?: string;
+  readonly cleanupErrorDetail?: string;
 }
 
 export class BackupsForbiddenError extends Error {
@@ -172,8 +183,20 @@ export function createBackups(
 
     async last(viewer) {
       await requireMaster(viewer);
-      const r = await pool.query<{ at: Date; name: string; size_bytes: string | null; ok: boolean; error: string | null; cleanup_error: string | null }>(
-        'SELECT "at", "name", "size_bytes", "ok", "error", "cleanup_error" FROM "backup_last"',
+      const r = await pool.query<{
+        at: Date;
+        name: string;
+        size_bytes: string | null;
+        ok: boolean;
+        error: string | null;
+        cleanup_error: string | null;
+        error_code: string | null;
+        error_detail: string | null;
+        cleanup_error_code: string | null;
+        cleanup_error_detail: string | null;
+      }>(
+        `SELECT "at", "name", "size_bytes", "ok", "error", "cleanup_error", "error_code", "error_detail", "cleanup_error_code", "cleanup_error_detail"
+         FROM "backup_last"`,
       );
       const row = r.rows[0];
       if (!row) return null;
@@ -184,6 +207,10 @@ export function createBackups(
         ok: row.ok,
         error: row.error,
         cleanupError: row.cleanup_error,
+        errorCode: row.error_code,
+        errorDetail: row.error_detail,
+        cleanupErrorCode: row.cleanup_error_code,
+        cleanupErrorDetail: row.cleanup_error_detail,
       };
     },
 
@@ -257,12 +284,27 @@ export function createBackups(
         object: { type: 'backup', id: result.name },
         change,
       });
-      const cleanupError = result.ok && result.cleanupError ? result.cleanupError.slice(0, 500) : null;
+      const cut = (v: string | undefined, n: number): string | null => (v ? v.slice(0, n) : null);
+      const failed = !result.ok;
+      const cleanup = result.ok && Boolean(result.cleanupError);
       await pool.query(
-        `INSERT INTO "backup_last" ("at", "name", "size_bytes", "ok", "error", "cleanup_error") VALUES (now(), $1, $2, $3, $4, $5)
+        `INSERT INTO "backup_last" ("at", "name", "size_bytes", "ok", "error", "cleanup_error", "error_code", "error_detail", "cleanup_error_code", "cleanup_error_detail")
+         VALUES (now(), $1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT ("single") DO UPDATE SET "at" = now(), "name" = EXCLUDED."name", "size_bytes" = EXCLUDED."size_bytes",
-           "ok" = EXCLUDED."ok", "error" = EXCLUDED."error", "cleanup_error" = EXCLUDED."cleanup_error"`,
-        [result.name, result.sizeBytes, result.ok, result.ok ? null : (result.error ?? 'unknown').slice(0, 500), cleanupError],
+           "ok" = EXCLUDED."ok", "error" = EXCLUDED."error", "cleanup_error" = EXCLUDED."cleanup_error",
+           "error_code" = EXCLUDED."error_code", "error_detail" = EXCLUDED."error_detail",
+           "cleanup_error_code" = EXCLUDED."cleanup_error_code", "cleanup_error_detail" = EXCLUDED."cleanup_error_detail"`,
+        [
+          result.name,
+          result.sizeBytes,
+          result.ok,
+          failed ? (result.error ?? 'unknown').slice(0, 500) : null,
+          cleanup ? cut(result.cleanupError, 500) : null,
+          failed ? cut(result.errorCode ?? 'failed', 64) : null,
+          failed ? cut(result.errorDetail, 500) : null,
+          cleanup ? cut(result.cleanupErrorCode ?? 'failed', 64) : null,
+          cleanup ? cut(result.cleanupErrorDetail, 500) : null,
+        ],
       );
     },
 

@@ -25,6 +25,10 @@ export class ApiError extends Error {
     readonly code: string,
     /** Пояснение сервера к отказу, если он его дал (например, reason у target-unreachable). */
     readonly reason?: string,
+    /** Код причины отказа (карточка 2.12): экран переводит его на язык человека. */
+    readonly reasonCode?: string,
+    /** Техническая подробность отказа (код ошибки системы, ответ хранилища). */
+    readonly detail?: string,
   ) {
     super(`${status} ${code}`);
   }
@@ -34,8 +38,9 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, { credentials: 'same-origin', ...init });
   if (res.status === 401) throw new NotSignedIn();
   if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { error?: string; reason?: unknown };
-    throw new ApiError(res.status, body.error ?? 'error', typeof body.reason === 'string' ? body.reason : undefined);
+    const body = (await res.json().catch(() => ({}))) as { error?: string; reason?: unknown; reasonCode?: unknown; detail?: unknown };
+    const text = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+    throw new ApiError(res.status, body.error ?? 'error', text(body.reason), text(body.reasonCode), text(body.detail));
   }
   return (await res.json()) as T;
 }
@@ -123,6 +128,11 @@ export interface BackupInfo {
   error?: string;
   /** Копия удачна, но старые копии убрать не удалось — почему (#131, комментарий 7707133629). */
   cleanupError?: string;
+  /** Коды причин и технические подробности (карточка 2.12): экран показывает текст по коду. */
+  errorCode?: string;
+  errorDetail?: string | null;
+  cleanupErrorCode?: string;
+  cleanupErrorDetail?: string | null;
 }
 export interface Backups {
   target: BackupTarget;

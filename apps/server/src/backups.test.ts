@@ -8,7 +8,7 @@ import type { BackupLast, BackupResult, BackupTarget, BackupTargetInput, BackupT
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
 import { TargetError, backupName, folderStore, type BackupStore } from './backup-store.js';
-import { BACKUP_JOB, defineBackupJob, parseTarget, runBackup, scheduleBackups, type BackupDeps } from './backups.js';
+import { BACKUP_JOB, INVALID_REASON_CODES, defineBackupJob, parseTarget, runBackup, scheduleBackups, type BackupDeps } from './backups.js';
 import { EXIT, main as restoreMain, parseArgs, resolveSource } from './restore.js';
 import { stubWhoAmI } from './whoami-stub.test.js';
 
@@ -58,6 +58,10 @@ function fakeBackups(): Backups & {
         ok: result.ok,
         error: result.error ?? null,
         cleanupError: result.cleanupError ?? null,
+        errorCode: result.errorCode ?? null,
+        errorDetail: result.errorDetail ?? null,
+        cleanupErrorCode: result.cleanupErrorCode ?? null,
+        cleanupErrorDetail: result.cleanupErrorDetail ?? null,
       };
     },
     async dump(file: string) {
@@ -69,7 +73,7 @@ function fakeBackups(): Backups & {
 describe('адреса копий (Т11.03, Т01.11)', () => {
   const backups = fakeBackups();
   const probes: BackupTarget[] = [];
-  let probeFails: string | null = null;
+  let probeFails: TargetError | Error | null = null;
   const enqueued: { name: string; actor: JobActor }[] = [];
   const queue: JobQueue = {
     define: () => undefined,
@@ -92,7 +96,7 @@ describe('адреса копий (Т11.03, Т01.11)', () => {
       remove: async () => undefined,
       probe: async () => {
         probes.push(target);
-        if (probeFails) throw new TargetError(probeFails);
+        if (probeFails) throw probeFails;
       },
     }),
   };
@@ -128,14 +132,23 @@ describe('адреса копий (Т11.03, Т01.11)', () => {
     expect((await as('master:m1', '/api/system/backups', { method: 'POST' })).status).toBe(405);
   });
 
-  it('GET: у удачной копии со сбоем очистки — cleanupError, error нет', async () => {
-    await backups.recordResult({ name: 'n.dump', sizeBytes: 5, ok: true, cleanupError: 'не удалено' }, { kind: 'system' });
-    const res = await as('master:m1', '/api/system/backups');
-    expect(((await res.json()) as { last: unknown }).last).toEqual({ at: '2026-12-14T03:00:09.000Z', name: 'n.dump', sizeBytes: 5, ok: true, cleanupError: 'не удалено' });
-    await backups.recordResult({ name: 'f.dump', sizeBytes: null, ok: false, error: 'нет места' }, { kind: 'system' });
-    expect(((await (await as('master:m1', '/api/system/backups')).json()) as { last: unknown }).last).toEqual({
-      at: '2026-12-14T03:00:09.000Z', name: 'f.dump', sizeBytes: null, ok: false, error: 'нет места',
+  it('GET: у удачной копии со сбоем очистки — cleanupError с кодом, error нет; у неудачной — код и подробность', async () => {
+    const lastOf = async (): Promise<unknown> => ((await (await as('master:m1', '/api/system/backups')).json()) as { last: unknown }).last;
+    const at = '2026-12-14T03:00:09.000Z';
+    await backups.recordResult(
+      { name: 'n.dump', sizeBytes: 5, ok: true, cleanupError: 'не удалено', cleanupErrorCode: 'storage-access-denied', cleanupErrorDetail: '403 AccessDenied' },
+      { kind: 'system' },
+    );
+    expect(await lastOf()).toEqual({
+      at, name: 'n.dump', sizeBytes: 5, ok: true, cleanupError: 'не удалено', cleanupErrorCode: 'storage-access-denied', cleanupErrorDetail: '403 AccessDenied',
     });
+    await backups.recordResult({ name: 'f.dump', sizeBytes: null, ok: false, error: 'нет места', errorCode: 'folder-not-writable', errorDetail: 'ENOSPC' }, { kind: 'system' });
+    expect(await lastOf()).toEqual({ at, name: 'f.dump', sizeBytes: null, ok: false, error: 'нет места', errorCode: 'folder-not-writable', errorDetail: 'ENOSPC' });
+    // Итог, записанный до 2.12 (без кода): общий код failed, фраза — подробностью.
+    await backups.recordResult({ name: 'g.dump', sizeBytes: null, ok: false, error: 'старая причина' }, { kind: 'system' });
+    expect(await lastOf()).toEqual({ at, name: 'g.dump', sizeBytes: null, ok: false, error: 'старая причина', errorCode: 'failed', errorDetail: 'старая причина' });
+    await backups.recordResult({ name: 'h.dump', sizeBytes: 1, ok: true, cleanupError: 'старая очистка' }, { kind: 'system' });
+    expect(await lastOf()).toEqual({ at, name: 'h.dump', sizeBytes: 1, ok: true, cleanupError: 'старая очистка', cleanupErrorCode: 'failed', cleanupErrorDetail: 'старая очистка' });
     backups.lastValue = null;
   });
 
@@ -162,30 +175,59 @@ describe('адреса копий (Т11.03, Т01.11)', () => {
     expect(probes.at(-1)).toMatchObject({ bucket: 'bk2', secretAccessKey: 'SECRET-9' });
   });
 
-  it('недоступное место не сохраняется: 400 target-unreachable с причиной', async () => {
+  it('недоступное место не сохраняется: 400 target-unreachable с кодом причины и подробностью', async () => {
     const before = backups.saved.length;
-    probeFails = 'хранилище не отвечает (ECONNREFUSED)';
-    const res = await json('master:m1', '/api/system/backups/target', 'PUT', { kind: 's3', endpoint: 'https://s3.example.com', bucket: 'zz9', accessKeyId: 'A', secretAccessKey: 'S' });
-    probeFails = null;
+    const put = (): Promise<Response> =>
+      json('master:m1', '/api/system/backups/target', 'PUT', { kind: 's3', endpoint: 'https://s3.example.com', bucket: 'zz9', accessKeyId: 'A', secretAccessKey: 'S' });
+    probeFails = new TargetError('storage-no-answer', 'хранилище не отвечает', 'ECONNREFUSED');
+    let res = await put();
     expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({ error: 'target-unreachable', reason: 'хранилище не отвечает (ECONNREFUSED)' });
+    expect(await res.json()).toEqual({ error: 'target-unreachable', reasonCode: 'storage-no-answer', reason: 'хранилище не отвечает (ECONNREFUSED)', detail: 'ECONNREFUSED' });
+    probeFails = new TargetError('storage-mismatch', 'прочитано не то');
+    res = await put();
+    expect(await res.json()).toEqual({ error: 'target-unreachable', reasonCode: 'storage-mismatch', reason: 'прочитано не то' });
+    probeFails = new Error('что-то иное');
+    res = await put();
+    expect(await res.json()).toEqual({ error: 'target-unreachable', reasonCode: 'failed', reason: 'место недоступно' });
+    probeFails = null;
     expect(backups.saved).toHaveLength(before);
   });
 
-  it('неполные и плохие поля — 400; http на внешний адрес — 400', async () => {
-    for (const body of [
-      {},
-      { kind: 'ftp' },
-      { kind: 's3', bucket: 'bk', accessKeyId: 'A', secretAccessKey: 'S' },
-      { kind: 's3', endpoint: 'https://s3.example.com', accessKeyId: 'A', secretAccessKey: 'S' },
-      { kind: 's3', endpoint: 'https://s3.example.com', bucket: 'bk' },
-      { kind: 's3', endpoint: 'http://storage.example.com', bucket: 'bk', accessKeyId: 'A', secretAccessKey: 'S' },
-      { kind: 's3', endpoint: 'https://s3.example.com', bucket: 'BK_bad', accessKeyId: 'A', secretAccessKey: 'S' },
-    ]) {
+  it('неполные и плохие поля — 400 invalid с кодом причины на каждый случай', async () => {
+    const ok = { kind: 's3', endpoint: 'https://s3.example.com', bucket: 'bkt', accessKeyId: 'A', secretAccessKey: 'S' };
+    const cases: [unknown, string][] = [
+      [{}, 'kind-invalid'],
+      [{ kind: 'ftp' }, 'kind-invalid'],
+      [{ ...ok, endpoint: undefined }, 'endpoint-missing'],
+      [{ ...ok, endpoint: 'not a url' }, 'endpoint-unreadable'],
+      [{ ...ok, endpoint: 'https://u:p@s3.example.com' }, 'endpoint-credentials'],
+      [{ ...ok, endpoint: 'https://s3.example.com/?x=1' }, 'endpoint-query'],
+      [{ ...ok, endpoint: 'http://storage.example.com' }, 'endpoint-http-public'],
+      [{ ...ok, endpoint: 'ftp://s3.example.com' }, 'endpoint-scheme'],
+      [{ ...ok, bucket: undefined }, 'bucket-invalid'],
+      [{ ...ok, bucket: 'BK_bad' }, 'bucket-invalid'],
+      [{ ...ok, accessKeyId: undefined }, 'access-id-missing'],
+      [{ ...ok, prefix: 'p'.repeat(513) }, 'prefix-invalid'],
+      [{ ...ok, secretAccessKey: '' }, 'secret-invalid'],
+    ];
+    for (const [body, code] of cases) {
       const res = await json('master:m1', '/api/system/backups/target', 'PUT', body);
       expect(res.status, JSON.stringify(body)).toBe(400);
+      const got = (await res.json()) as { error: string; reasonCode: string; reason: string };
+      expect(got.error, JSON.stringify(body)).toBe('invalid');
+      expect(got.reasonCode, JSON.stringify(body)).toBe(code);
+      expect(got.reason.length, JSON.stringify(body)).toBeGreaterThan(0);
     }
+    expect(new Set(cases.map(([, c]) => c)).size).toBe(INVALID_REASON_CODES.length - 1);
     expect((await as('master:m1', '/api/system/backups/target', { method: 'PUT', body: 'kind=server' })).status).toBe(415);
+  });
+
+  it('s3 без секрета и без прежнего — 400 invalid secret-missing', async () => {
+    const server = await json('master:m1', '/api/system/backups/target', 'PUT', { kind: 'server' });
+    expect(server.status).toBe(200);
+    const res = await json('master:m1', '/api/system/backups/target', 'PUT', { kind: 's3', endpoint: 'https://s3.example.com', bucket: 'bkt', accessKeyId: 'A' });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'invalid', reasonCode: 'secret-missing', reason: 'нет секрета ключа' });
   });
 
   it('«сделать сейчас»: 202 { jobId }, задание backup.run от имени Мастера', async () => {
@@ -249,11 +291,17 @@ describe('задание backup.run (Т01.12)', () => {
     await writeFile(src, 'old');
     for (let i = 0; i < 12; i++) await store.put(backupName(new Date(Date.UTC(2026, 10, 1 + i, 3)), SHA), src);
     await rm(src);
-    const broken: BackupStore = { ...store, put: async () => Promise.reject(new TargetError('копия не записана: хранилище ответило 507')) };
+    const broken: BackupStore = { ...store, put: async () => Promise.reject(new TargetError('storage-refused', 'копия не записана: хранилище ответило', '507')) };
     await expect(
       runBackup({ backups, version: SHA, dir, storeFor: () => broken }, { actor: { kind: 'person', id: 'm1', email: 'm@example.com' }, signal }),
     ).rejects.toThrow(/507/);
-    expect(backups.results[0]?.result).toMatchObject({ ok: false, error: 'копия не записана: хранилище ответило 507', sizeBytes: 10 });
+    expect(backups.results[0]?.result).toMatchObject({
+      ok: false,
+      error: 'копия не записана: хранилище ответило (507)',
+      errorCode: 'storage-refused',
+      errorDetail: '507',
+      sizeBytes: 10,
+    });
     expect(backups.results[0]?.actor).toEqual({ kind: 'person', id: 'm1', email: 'm@example.com' });
     expect(await store.list()).toHaveLength(12);
   });
@@ -265,22 +313,50 @@ describe('задание backup.run (Т01.12)', () => {
     await writeFile(src, 'old');
     for (let i = 0; i < 11; i++) await store.put(backupName(new Date(Date.UTC(2026, 9, 1 + i, 3)), SHA), src);
     await rm(src);
-    const stuck: BackupStore = { ...store, remove: async () => Promise.reject(new TargetError('старая копия не удалена: хранилище ответило 403')) };
+    const stuck: BackupStore = {
+      ...store,
+      remove: async () => Promise.reject(new TargetError('storage-access-denied', 'старая копия не удалена: хранилище ответило', '403 AccessDenied')),
+    };
     const now = new Date('2026-12-14T03:00:00Z');
     await runBackup({ backups, version: SHA, dir, now: () => now, storeFor: () => stuck }, { actor: { kind: 'system' }, signal });
+    const cleanupError = 'старая копия не удалена: хранилище ответило (403 AccessDenied)';
     expect(backups.results).toEqual([
-      { result: { name: backupName(now, SHA), sizeBytes: 10, ok: true, cleanupError: 'старая копия не удалена: хранилище ответило 403' }, actor: { kind: 'system' } },
+      {
+        result: { name: backupName(now, SHA), sizeBytes: 10, ok: true, cleanupError, cleanupErrorCode: 'storage-access-denied', cleanupErrorDetail: '403 AccessDenied' },
+        actor: { kind: 'system' },
+      },
     ]);
     expect(await store.list()).toHaveLength(12);
-    expect(await backups.last({ id: 'm1' })).toMatchObject({ ok: true, error: null, cleanupError: 'старая копия не удалена: хранилище ответило 403' });
+    expect(await backups.last({ id: 'm1' })).toMatchObject({ ok: true, error: null, cleanupError, cleanupErrorCode: 'storage-access-denied' });
+  });
+
+  it('сбой pg_dump — dump-failed с подробностью; прерывание — interrupted; незнакомый сбой записи — failed', async () => {
+    const backups = fakeBackups();
+    backups.dump = async () => Promise.reject(new Error('pg_dump: код 1: connection refused'));
+    await expect(runBackup({ backups, version: SHA, dir }, { actor: { kind: 'system' }, signal })).rejects.toThrow(/pg_dump/);
+    expect(backups.results.at(-1)?.result).toMatchObject({ ok: false, errorCode: 'dump-failed', errorDetail: 'pg_dump: код 1: connection refused', sizeBytes: null });
+
+    const stop = new AbortController();
+    backups.dump = async () => {
+      stop.abort();
+      throw new Error('aborted');
+    };
+    await expect(runBackup({ backups, version: SHA, dir }, { actor: { kind: 'system' }, signal: stop.signal })).rejects.toThrow();
+    expect(backups.results.at(-1)?.result).toMatchObject({ ok: false, error: 'interrupted', errorCode: 'interrupted' });
+    expect(backups.results.at(-1)?.result).not.toHaveProperty('errorDetail');
+
+    const plain = fakeBackups();
+    const odd: BackupStore = { ...folderStore(dir), put: async () => Promise.reject(new Error('странное')) };
+    await expect(runBackup({ backups: plain, version: SHA, dir, storeFor: () => odd }, { actor: { kind: 'system' }, signal })).rejects.toThrow('странное');
+    expect(plain.results.at(-1)?.result).toMatchObject({ ok: false, error: 'странное', errorCode: 'failed', errorDetail: 'странное' });
   });
 
   it('сбой записи итога неудачи не прячет исходную причину', async () => {
     const backups = fakeBackups();
     backups.recordResult = async () => Promise.reject(new Error('журнал недоступен'));
-    const broken: BackupStore = { ...folderStore(dir), put: async () => Promise.reject(new TargetError('копия не записана: хранилище ответило 500')) };
+    const broken: BackupStore = { ...folderStore(dir), put: async () => Promise.reject(new TargetError('storage-refused', 'копия не записана: хранилище ответило', '500')) };
     await expect(runBackup({ backups, version: SHA, dir, storeFor: () => broken }, { actor: { kind: 'system' }, signal })).rejects.toThrow(
-      'копия не записана: хранилище ответило 500',
+      'копия не записана: хранилище ответило (500)',
     );
   });
 
