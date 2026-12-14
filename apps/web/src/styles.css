@@ -91,3 +91,12 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .service-form { padding: 0 16px 16px; max-width: 520px; }
 .auth-providers { display: grid; gap: 8px; margin-top: 16px; }
 .auth-or { text-align: center; color: var(--text-muted); font-size: var(--fs-s); margin: 16px 0 0; }
+
+/* Люди, почтовый сервис (карточка 1.4); рамка блока сервиса — общая с 1.8 (.service) */
+.form-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
+.form-row label, .invite-link label { display: grid; gap: 4px; }
+.form-row input, .invite-link input, .service-form textarea { font: inherit; min-height: 36px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); color: var(--text); }
+.form-row input { min-width: 280px; }
+.invite-link { display: grid; gap: 8px; max-width: 640px; margin-top: 12px; }
+.invite-link input { width: 100%; font-family: var(--mono); }
+.service-form textarea { padding: 8px 12px; font-family: var(--mono); font-size: var(--fs-s); }

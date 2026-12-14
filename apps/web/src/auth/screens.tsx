@@ -39,7 +39,7 @@ interface ScreenProps {
   lang: Lang;
 }
 
-function Card({ title, children }: { title: string; children: ReactNode }): ReactNode {
+export function Card({ title, children }: { title: string; children: ReactNode }): ReactNode {
   return (
     <main className="auth">
       <section className="auth-card">

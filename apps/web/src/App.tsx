@@ -3,6 +3,7 @@ import { getMe, getTiles, NotSignedIn, putTiles, type Me } from './api';
 import { AppContext, type AppState } from './app-context';
 import { INSTALL_PATH, InstallScreen, LOGIN_PATH, LoginScreen, RECOVER_PATH, RecoverScreen } from './auth/screens';
 import { isLang, LANG_KEY, t, type Lang } from './i18n';
+import { INVITE_PREFIX, InviteScreen, PEOPLE_PATH, PeopleScreen } from './people/screens';
 import { replace, usePath } from './router';
 import {
   CabinetScreen,
@@ -41,6 +42,8 @@ function route(path: string, me: Me): ReactNode {
     case '/system':
       // У роли без права раздела нет (Т04.11): адрес ведёт на главный экран.
       return me.canOpenSystem ? <SystemScreen /> : null;
+    case PEOPLE_PATH:
+      return me.canOpenSystem ? <PeopleScreen /> : null;
     case '/system/security':
       return me.canOpenSystem ? <SecurityScreen /> : null;
     case '/system/services':
@@ -74,6 +77,8 @@ export function App(): ReactNode {
     case INSTALL_PATH:
       return <InstallScreen lang={lang} />;
   }
+  // Э02: ссылка приглашения — до входа (карточка 1.4).
+  if (path.startsWith(INVITE_PREFIX)) return <InviteScreen lang={lang} token={path.slice(INVITE_PREFIX.length)} />;
   return <Shell path={path} lang={lang} setLang={setLang} />;
 }
 

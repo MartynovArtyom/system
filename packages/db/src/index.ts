@@ -6,6 +6,7 @@ import pg from 'pg';
 import { runner } from 'node-pg-migrate';
 import { toPoolConfig, type DatabaseConfig } from './config.js';
 import { createAuth, type Auth } from './auth.js';
+import { createPeople, type People } from './people.js';
 
 export { databaseConfigFromEnv, type DatabaseConfig } from './config.js';
 export {
@@ -25,6 +26,19 @@ export {
   type RedeemResult,
   type SignedInUser,
 } from './auth.js';
+export {
+  MAIL_KEY_SECRET,
+  type AcceptInvitationResult,
+  type CreateInvitationResult,
+  type InvitationLookup,
+  type MailSettingsForSend,
+  type MailSettingsInput,
+  type MailSettingsView,
+  type PendingInvitation,
+  type People,
+  type Person,
+} from './people.js';
+export { INVITE_TTL_MS, type InviteState } from './invite-token.js';
 
 /** Таблица, где node-pg-migrate отмечает применённые миграции. */
 const MIGRATIONS_TABLE = 'pgmigrations';
@@ -84,6 +98,8 @@ export interface Database {
   isReady(): Promise<boolean>;
   /** Вход, установщик и запасной код (карточка 1.3). Вызывать после migrate(). */
   openAuth(): Promise<Auth>;
+  /** Люди, приглашения и почтовый сервис (карточка 1.4). Вызывать после migrate(). */
+  openPeople(): People;
   /** Закрыть соединения. */
   close(): Promise<void>;
 }
@@ -162,6 +178,10 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
     openAuth() {
       return createAuth(pool);
+    },
+
+    openPeople() {
+      return createPeople(pool);
     },
 
     async close() {

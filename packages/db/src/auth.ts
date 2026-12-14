@@ -60,6 +60,8 @@ export interface Auth {
   setPasswordWithResetToken(token: string, password: string, headers: Headers): Promise<Response | null | 'bad-password'>;
   /** Кто вошёл по cookie запроса; null — никто. */
   currentUser(headers: Headers): Promise<SignedInUser | null>;
+  /** Вход по почте и паролю тем же путём, что с формы: ответ Better Auth с cookie сессии (после приглашения, 1.4). */
+  signIn(email: string, password: string, headers: Headers): Promise<Response>;
   /** Какие кнопки поставщиков показать на входе (Э01): только настроенные (карточка 1.8). */
   loginProviders(): Promise<Record<LoginProvider, boolean>>;
   /** Настройки входа для Э88/Э84 — без секретов: только «секрет задан». */
@@ -385,6 +387,10 @@ export async function createAuth(pool: pg.Pool): Promise<Auth> {
       if (!session) return null;
       const master = await masterUserId();
       return { id: session.user.id, email: session.user.email, isMaster: master === session.user.id };
+    },
+
+    signIn(email, password, headers) {
+      return auth.api.signInEmail({ body: { email, password }, headers, asResponse: true });
     },
 
     async loginProviders() {
