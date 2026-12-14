@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Page } from '@playwright/test';
 import { expect, test } from '../../support/test';
-import { baseUrl, loginAsMaster } from './support/install';
-import { acceptInvitation, externalEmail, inviteLink, masterPage, signInAsInvitedUser } from './support/people';
+import { baseUrl, expectSignedIn, loginAsMaster, submitLogin } from './support/install';
+import { acceptInvitation, externalEmail, inviteLink, masterPage, signInAsInvitedUser, type Person } from './support/people';
 import {
   CABINET,
   CABINET_COMP,
@@ -142,6 +142,103 @@ test('Т04.22: после выбора языка встречи экран вх
     }
   } finally {
     await master.context.close();
+  }
+});
+
+// Карточка 1.14 (#101), Т04.32 (ТЗ rev 536): язык, выбранный на экране входа, становится языком человека, если
+// своего языка у него ещё нет; если есть — действует сохранённый, а выбор на входе меняет только экран входа.
+// Переключатель на входе (Э01) — кнопки «EN» / «UK» с aria-pressed. Язык встречи меняют только тесты этого файла,
+// а файл идёт в одном процессе по порядку, поэтому установка языка встречи здесь соседям не мешает.
+// Пометка «ждём падения» под «1.14» — только у первого случая: второй (сохранённый язык не меняется выбором на входе)
+// уже выполняется до кода 1.14 и стережёт, чтобы 1.14 его не сломала.
+
+/** Э01: выбрать язык переключателем на экране входа и убедиться, что экран входа на нём. */
+async function chooseOnLogin(page: Page, to: 'en' | 'uk'): Promise<void> {
+  await page.goto(LOGIN);
+  await expect(page.getByTestId('login-form'), 'нет экрана входа').toBeVisible();
+  await page.getByRole('button', { name: to.toUpperCase(), exact: true }).click();
+  await expect.poll(() => lang(page), { message: `переключатель на входе не сменил язык экрана входа на ${to}` }).toBe(to);
+}
+
+// Человек для обоих случаев Т04.32 — тот же приглашённый, что у остальных тестов процесса (signInAsInvitedUser):
+// новое приглашение не тратится — приглашения Мастера ограничены (30 в час), и полный прогон уже на пределе.
+// Свой язык этому человеку никто, кроме второго случая, не задаёт; случаи идут по порядку, первый — раньше.
+async function langPerson(browser: Parameters<typeof masterPage>[0]): Promise<Person> {
+  const context = await browser.newContext({ baseURL: baseUrl() });
+  try {
+    return await signInAsInvitedUser(await context.newPage(), browser);
+  } finally {
+    await context.close();
+  }
+}
+
+/** Вход человека по почте и паролю в новом браузере; onLogin — что сделать на экране входа до «Войти». */
+async function signInFresh(
+  browser: Parameters<typeof masterPage>[0],
+  person: Person,
+  onLogin?: (page: Page) => Promise<void>,
+): Promise<{ close: () => Promise<void>; page: Page }> {
+  const context = await browser.newContext({ baseURL: baseUrl() });
+  const page = await context.newPage();
+  await page.goto(LOGIN);
+  if (onLogin) await onLogin(page);
+  await submitLogin(page, person.email, person.password);
+  await expectSignedIn(page);
+  return { close: () => context.close(), page };
+}
+
+test('Т04.32: новый человек без своего языка выбрал UK на входе при приветствии EN — после входа и при следующем входе UK', async ({ browser }) => {
+  test.setTimeout(90_000);
+  const master = await masterPage(browser);
+  try {
+    await setInstallLanguage(master.page, 'en');
+  } finally {
+    await master.context.close();
+  }
+  const person = await langPerson(browser);
+
+  const first = await signInFresh(browser, person, async (page) => {
+    expect(await lang(page), 'приветствие (язык встречи) не EN — случай не проверить').toBe('en');
+    await chooseOnLogin(page, 'uk');
+  });
+  try {
+    await first.page.goto(HOME);
+    await expectLanguage(first.page, 'uk', 'главный экран после входа с выбором UK');
+  } finally {
+    await first.close();
+  }
+
+  // Следующий вход в новом браузере, на входе ничего не выбираем.
+  const next = await signInFresh(browser, person);
+  try {
+    await next.page.goto(HOME);
+    await expectLanguage(next.page, 'uk', 'главный экран при следующем входе без выбора');
+  } finally {
+    await next.close();
+  }
+});
+
+test('Т04.32: у человека сохранён EN, на входе выбрал UK — экран входа UK, внутри EN', async ({ browser }) => {
+  test.setTimeout(90_000);
+  const person = await langPerson(browser);
+  // Сохранить EN за человеком выбором на главном экране (Т04.23): сначала UK, потом EN — выбор точно записан.
+  const own = await signInFresh(browser, person);
+  try {
+    await switchLanguage(own.page, 'uk');
+    await switchLanguage(own.page, 'en');
+  } finally {
+    await own.close();
+  }
+
+  const again = await signInFresh(browser, person, async (page) => {
+    await chooseOnLogin(page, 'uk');
+    await expectLanguage(page, 'uk', 'экран входа после выбора UK');
+  });
+  try {
+    await again.page.goto(HOME);
+    await expectLanguage(again.page, 'en', 'главный экран у человека с сохранённым EN после выбора UK на входе');
+  } finally {
+    await again.close();
   }
 });
 
