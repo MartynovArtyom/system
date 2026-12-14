@@ -503,7 +503,7 @@ export async function startServer(
       },
       mail: () => people.mailSettingsForSend(),
       send: sendMail,
-    });
+    }).catch(() => console.error('ключ личного: проверка после старта оборвалась, письма не будет'));
   }
   await scheduleBackups(jobs);
   const port = Number(env['PORT'] ?? 3000);

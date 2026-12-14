@@ -58,6 +58,8 @@ export interface PersonalKeys {
   deletePersonalKey(personId: string): Promise<void>;
   /** Письмо «личное закрыто» после старта: true — ещё не отправлено за это закрытие; отметка ставится сразу. */
   claimClosedNotice(): Promise<boolean>;
+  /** Снять отметку письма: письмо не ушло, при следующем старте его пробуют снова. */
+  releaseClosedNotice(): Promise<void>;
 }
 
 export interface PersonalKeysOptions {
@@ -369,6 +371,10 @@ export function createPersonalKeys(pool: pg.Pool, journal: Journal, options: Per
     async claimClosedNotice() {
       const r = await pool.query('INSERT INTO "personal_key_notice" ("single") VALUES (TRUE) ON CONFLICT ("single") DO NOTHING');
       return (r.rowCount ?? 0) === 1;
+    },
+
+    async releaseClosedNotice() {
+      await pool.query('DELETE FROM "personal_key_notice"');
     },
   };
 }

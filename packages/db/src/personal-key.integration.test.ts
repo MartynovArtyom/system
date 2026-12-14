@@ -217,6 +217,9 @@ describe.skipIf(url === '')('ключ личного на настоящих Pos
     await restartKeys();
     expect(await keys.open(code, MASTER)).toEqual({ ok: true });
     expect(await keys.claimClosedNotice()).toBe(true);
+    // Письмо не ушло — отметку снимают, и следующая попытка снова получает право отправить.
+    await keys.releaseClosedNotice();
+    expect(await keys.claimClosedNotice()).toBe(true);
   }, 60_000);
 
   it('удаление ключа человека: зашифрованное им больше не расшифровать; ключа нет — не ошибка', async () => {

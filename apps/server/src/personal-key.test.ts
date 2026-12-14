@@ -16,6 +16,7 @@ class FakeKeys implements PersonalKeys {
   calls: string[] = [];
   actors: JournalActor[] = [];
   notice = false;
+  noticeFails = false;
   async state(by?: JournalActor): Promise<PersonalKeyState> {
     if (by) this.actors.push(by);
     if (this.current === 'unavailable') throw new KeysUnavailableError('не отвечает');
@@ -55,9 +56,13 @@ class FakeKeys implements PersonalKeys {
     this.guard();
   }
   async claimClosedNotice() {
+    if (this.noticeFails) throw new Error('база: отметка письма недоступна');
     if (this.notice) return false;
     this.notice = true;
     return true;
+  }
+  async releaseClosedNotice() {
+    this.notice = false;
   }
 }
 
@@ -260,12 +265,38 @@ describe('письмо после старта (#133 п. 9)', () => {
     const k = new FakeKeys();
     k.current = 'closed';
     const log = vi.fn();
-    const send = vi.fn(async () => {
+    const send = vi.fn(async (): Promise<void> => {
       throw new Error('SMTP: соединение отклонено');
     });
     expect(await notifyIfPersonalClosed({ keys: k, master, mail: async () => MAIL, send, log })).toBe('failed');
     const text = log.mock.calls.flat().join(' ');
     expect(text).toContain('соединение отклонено');
     expect(text).not.toContain(CODE);
+    // Отметка снята: при следующем старте письмо пробуют снова.
+    send.mockImplementation(async () => undefined);
+    expect(await notifyIfPersonalClosed({ keys: k, master, mail: async () => MAIL, send, log })).toBe('sent');
+  });
+
+  it('отказ базы на Мастере, почте или отметке письма — не исключение, а failed; в логе только факт', async () => {
+    const down = async (): Promise<never> => {
+      throw new Error('база: соединение оборвано, пароль x');
+    };
+    for (const variant of ['master', 'mail', 'claim'] as const) {
+      const k = new FakeKeys();
+      k.current = 'closed';
+      k.noticeFails = variant === 'claim';
+      const log = vi.fn();
+      const send = vi.fn(async () => undefined);
+      const result = await notifyIfPersonalClosed({
+        keys: k,
+        master: variant === 'master' ? down : master,
+        mail: variant === 'mail' ? down : async () => MAIL,
+        send,
+        log,
+      });
+      expect(result, variant).toBe('failed');
+      expect(send, variant).not.toHaveBeenCalled();
+      expect(log.mock.calls.flat().join(' '), variant).not.toContain('пароль');
+    }
   });
 });

@@ -130,9 +130,17 @@ export async function notifyIfPersonalClosed(options: ClosedNoticeOptions): Prom
     }
   }
   if (state !== 'closed') return 'not-needed';
-  const [master, mail] = await Promise.all([options.master(), options.mail()]);
-  if (master === null || mail === null) return 'not-needed';
-  if (!(await options.keys.claimClosedNotice())) return 'not-needed';
+  // Мастер, почта и отметка письма — запросы к базе: их отказ не должен ронять сервер на старте (в лог только факт).
+  let master: Awaited<ReturnType<ClosedNoticeOptions['master']>>;
+  let mail: Awaited<ReturnType<ClosedNoticeOptions['mail']>>;
+  try {
+    [master, mail] = await Promise.all([options.master(), options.mail()]);
+    if (master === null || mail === null) return 'not-needed';
+    if (!(await options.keys.claimClosedNotice())) return 'not-needed';
+  } catch {
+    log('ключ личного: Мастер, почта или отметка письма недоступны, письма не будет');
+    return 'failed';
+  }
   const { subject, text } = personalClosedMail(master.language);
   try {
     await options.send(
@@ -143,6 +151,8 @@ export async function notifyIfPersonalClosed(options: ClosedNoticeOptions): Prom
     return 'sent';
   } catch (err) {
     log(`ключ личного: письмо о закрытом личном не ушло: ${err instanceof Error ? err.message : String(err)}`);
+    // Отметку снимаем: письмо за это закрытие ещё не ушло, при следующем старте попробуем снова.
+    await options.keys.releaseClosedNotice().catch(() => log('ключ личного: отметку письма снять не удалось'));
     return 'failed';
   }
 }
