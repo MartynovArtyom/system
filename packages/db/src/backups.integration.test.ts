@@ -157,7 +157,7 @@ describe.skipIf(url === '')('резервные копии на настояще
     await fresh(TARGET);
     await restoreDatabase({ connectionString: urlOf(TARGET) }, file);
     const applied = await withDb(TARGET, (db) => db.migrate());
-    expect(applied).toEqual(['1797160000000_job_checkpoint', '1797170000000_backups', '1797180000000_personal_key', '1797160000000_pgboss_v49']);
+    expect(applied).toEqual(['1797160000000_job_checkpoint', '1797170000000_backups', '1797180000000_personal_key', '1797190000000_backup_reason_codes', '1797160000000_pgboss_v49']);
     expect(await withDb(TARGET, (db) => db.isReady())).toBe(true);
     const signedIn = await withDb(TARGET, async (db) => (await db.openAuth(memoryJournal())).signIn('master@example.com', PASSWORD, new Headers()));
     expect(signedIn.status).toBe(200);
@@ -213,6 +213,18 @@ describe.skipIf(url === '')('резервные копии на настояще
       // Копия записана, старые не удалились: удача с причиной очистки, error пуст (#130 7707133231).
       await backups.recordResult({ name: 'z.dump', sizeBytes: 7, ok: true, cleanupError: 'старые не удалены' }, { kind: 'system' });
       expect(await backups.last(master)).toMatchObject({ name: 'z.dump', ok: true, error: null, cleanupError: 'старые не удалены' });
+      // Коды причин и подробности (карточка 2.12): у удачной копии кодов неудачи нет, у неудачной — нет кодов очистки.
+      expect(await backups.last(master)).toMatchObject({ errorCode: null, errorDetail: null, cleanupErrorCode: 'failed', cleanupErrorDetail: null });
+      await backups.recordResult(
+        { name: 'w.dump', sizeBytes: null, ok: false, error: 'хранилище не отвечает', errorCode: 'storage-no-answer', errorDetail: 'ECONNREFUSED', cleanupErrorCode: 'x' },
+        { kind: 'system' },
+      );
+      expect(await backups.last(master)).toMatchObject({ errorCode: 'storage-no-answer', errorDetail: 'ECONNREFUSED', cleanupError: null, cleanupErrorCode: null });
+      await backups.recordResult(
+        { name: 'v.dump', sizeBytes: 3, ok: true, cleanupError: 'старые не удалены', cleanupErrorCode: 'storage-access-denied', cleanupErrorDetail: '403 AccessDenied' },
+        { kind: 'system' },
+      );
+      expect(await backups.last(master)).toMatchObject({ error: null, errorCode: null, cleanupErrorCode: 'storage-access-denied', cleanupErrorDetail: '403 AccessDenied' });
       const last = journal.records.at(-1);
       expect(last?.action).toBe('backup.completed');
       expect(last?.change?.['cleanup-error']).toEqual({ after: 'старые не удалены' });

@@ -4,8 +4,42 @@ import type { AddressInfo } from 'node:net';
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { BACKUP_NAME, backupName, checkEndpoint, folderStore, objectKey, parseListV2, regionOf, s3Store } from './backup-store.js';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  BACKUP_NAME,
+  TARGET_REASON_CODES,
+  TargetError,
+  backupName,
+  checkEndpoint,
+  folderStore,
+  objectKey,
+  parseListV2,
+  regionOf,
+  s3Store,
+  storageRefusal,
+} from './backup-store.js';
+
+// Подмена чтения пробного файла — только для проверки кода folder-mismatch; иначе — настоящее чтение.
+const fsSwap = vi.hoisted(() => ({ probeReadsGarbage: false }));
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...real,
+    readFile: (async (...args: Parameters<typeof real.readFile>) =>
+      fsSwap.probeReadsGarbage && String(args[0]).includes('.probe-') ? 'не то' : real.readFile(...args)) as typeof real.readFile,
+  };
+});
+
+/** Код причины, подробность и фраза отказа (карточка 2.12). */
+async function reasonOf(p: Promise<unknown>): Promise<{ code: string; detail: string | undefined; message: string }> {
+  const err = await p.then(
+    () => null,
+    (e: unknown) => e,
+  );
+  expect(err).toBeInstanceOf(TargetError);
+  const t = err as TargetError;
+  return { code: t.reasonCode, detail: t.detail, message: t.message };
+}
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 
@@ -38,13 +72,14 @@ describe('адрес хранилища (#130 7701152559, п. 7)', () => {
     expect(checkEndpoint('http://10.1.2.3')).toBeNull();
     expect(checkEndpoint('http://192.168.0.5')).toBeNull();
     expect(checkEndpoint('http://[::1]:9000')).toBeNull();
-    expect(checkEndpoint('http://172.32.0.1')).toMatch(/https/);
-    expect(checkEndpoint('http://storage.example.com')).toMatch(/https/);
-    expect(checkEndpoint('http://8.8.8.8')).toMatch(/https/);
-    expect(checkEndpoint('ftp://x')).toMatch(/https/);
-    expect(checkEndpoint('https://u:p@s3.example.com')).toMatch(/имени и пароля/);
-    expect(checkEndpoint('https://s3.example.com/?x=1')).toMatch(/запроса/);
-    expect(checkEndpoint('не адрес')).toMatch(/не читается/);
+    expect(checkEndpoint('http://172.32.0.1')).toMatchObject({ code: 'endpoint-http-public', reason: expect.stringMatching(/https/) });
+    expect(checkEndpoint('http://storage.example.com')?.code).toBe('endpoint-http-public');
+    expect(checkEndpoint('http://8.8.8.8')?.code).toBe('endpoint-http-public');
+    expect(checkEndpoint('ftp://x')).toMatchObject({ code: 'endpoint-scheme', reason: expect.stringMatching(/https/) });
+    expect(checkEndpoint('https://u:p@s3.example.com')).toMatchObject({ code: 'endpoint-credentials', reason: expect.stringMatching(/имени и пароля/) });
+    expect(checkEndpoint('https://s3.example.com/?x=1')).toMatchObject({ code: 'endpoint-query', reason: expect.stringMatching(/запроса/) });
+    expect(checkEndpoint('https://s3.example.com/#x')?.code).toBe('endpoint-query');
+    expect(checkEndpoint('не адрес')).toMatchObject({ code: 'endpoint-unreadable', reason: expect.stringMatching(/не читается/) });
   });
 
   it('регион подписи из имени узла, иначе us-east-1', () => {
@@ -88,7 +123,7 @@ describe('папка на сервере', () => {
   it('сбой записи не оставляет копию под её именем', async () => {
     const store = folderStore(join(dir, 'b2'));
     const name = backupName(new Date('2026-12-14T04:00:00Z'), SHA);
-    await expect(store.put(name, join(dir, 'нет-такого'))).rejects.toThrow();
+    expect(await reasonOf(store.put(name, join(dir, 'нет-такого')))).toMatchObject({ code: 'folder-not-writable', detail: 'ENOENT' });
     expect(await store.list()).toEqual([]);
     expect(await readdir(join(dir, 'b2'))).toEqual([]);
   });
@@ -97,9 +132,24 @@ describe('папка на сервере', () => {
     // На месте папки — файл: создать папку нельзя никому, даже root.
     const blocked = join(dir, 'blocked');
     await writeFile(blocked, 'x');
-    await expect(folderStore(join(blocked, 'inner')).probe()).rejects.toThrow(/папка недоступна для записи: ENOTDIR/);
+    expect(await reasonOf(folderStore(join(blocked, 'inner')).probe())).toEqual({
+      code: 'folder-not-writable',
+      detail: 'ENOTDIR',
+      message: 'папка недоступна для записи (ENOTDIR)',
+    });
+    expect(await reasonOf(folderStore(join(blocked, 'inner')).list())).toMatchObject({ code: 'folder-not-writable', detail: 'ENOTDIR' });
     await expect(folderStore(join(dir, 'ok')).probe()).resolves.toBeUndefined();
     expect(await readdir(join(dir, 'ok'))).toEqual([]);
+  });
+
+  it('пробная запись: прочитано не то, что записано — folder-mismatch', async () => {
+    fsSwap.probeReadsGarbage = true;
+    try {
+      expect(await reasonOf(folderStore(join(dir, 'mm')).probe())).toMatchObject({ code: 'folder-mismatch', detail: undefined });
+    } finally {
+      fsSwap.probeReadsGarbage = false;
+    }
+    expect(await readdir(join(dir, 'mm'))).toEqual([]);
   });
 });
 
@@ -107,6 +157,8 @@ describe('хранилище S3 (заглушка по пути, подпись 
   const objects = new Map<string, Buffer>();
   const seen: { method: string; url: string; auth: string; length: string | undefined; sha: string | undefined }[] = [];
   let fail: number | null = null;
+  let failCode = 'AccessDenied';
+  let garbleReads = false;
   let server: Server;
   let endpoint: string;
 
@@ -123,11 +175,14 @@ describe('хранилище S3 (заглушка по пути, подпись 
       seen.push({ method: req.method ?? '', url: u.pathname + u.search, auth: String(req.headers.authorization ?? ''), length: req.headers['content-length'], sha: req.headers['x-amz-content-sha256'] as string | undefined });
       if (fail !== null) {
         res.writeHead(fail, { 'content-type': 'application/xml' });
-        return res.end('<Error><Code>AccessDenied</Code></Error>');
+        return res.end(`<Error><Code>${failCode}</Code></Error>`);
       }
       const [, bucket, ...rest] = decodeURIComponent(u.pathname).split('/');
       const key = rest.join('/');
-      if (bucket !== 'bk') return res.writeHead(404).end();
+      if (bucket !== 'bk') {
+        res.writeHead(404, { 'content-type': 'application/xml' });
+        return res.end('<Error><Code>NoSuchBucket</Code></Error>');
+      }
       if (req.method === 'PUT') {
         objects.set(key, await body(req));
         return res.writeHead(200).end();
@@ -141,6 +196,7 @@ describe('хранилище S3 (заглушка по пути, подпись 
       }
       if (req.method === 'GET') {
         const v = objects.get(key);
+        if (v && garbleReads) return res.writeHead(200).end('не то');
         return v ? res.writeHead(200).end(v) : res.writeHead(404).end();
       }
       if (req.method === 'DELETE') {
@@ -176,12 +232,45 @@ describe('хранилище S3 (заглушка по пути, подпись 
     await rm(dir, { recursive: true, force: true });
   });
 
-  it('отказ хранилища и недоступный адрес — понятная причина', async () => {
-    fail = 403;
+  it('отказ хранилища и недоступный адрес — код причины и подробность', async () => {
     const store = s3Store({ kind: 's3', endpoint, bucket: 'bk', prefix: '', accessKeyId: 'AKID', secretAccessKey: 'SECRET' });
-    await expect(store.probe()).rejects.toThrow(/пробная запись не прошла: хранилище ответило 403 AccessDenied/);
+    fail = 403;
+    expect(await reasonOf(store.probe())).toEqual({
+      code: 'storage-access-denied',
+      detail: '403 AccessDenied',
+      message: 'пробная запись не прошла: хранилище ответило (403 AccessDenied)',
+    });
+    fail = 500;
+    failCode = 'InternalError';
+    expect(await reasonOf(store.probe())).toMatchObject({ code: 'storage-refused', detail: '500 InternalError' });
     fail = null;
+    failCode = 'AccessDenied';
+    const other = s3Store({ kind: 's3', endpoint, bucket: 'nobkt', prefix: '', accessKeyId: 'AKID', secretAccessKey: 'SECRET' });
+    expect(await reasonOf(other.probe())).toMatchObject({ code: 'storage-no-bucket', detail: '404 NoSuchBucket' });
+    garbleReads = true;
+    try {
+      expect(await reasonOf(store.probe())).toMatchObject({ code: 'storage-mismatch', detail: undefined });
+    } finally {
+      garbleReads = false;
+    }
     const dead = s3Store({ kind: 's3', endpoint: 'http://127.0.0.1:1', bucket: 'bk', prefix: '', accessKeyId: 'A', secretAccessKey: 'S' });
-    await expect(dead.probe()).rejects.toThrow(/хранилище не отвечает/);
+    expect(await reasonOf(dead.probe())).toMatchObject({ code: 'storage-no-answer', message: expect.stringMatching(/хранилище не отвечает/) });
+    const dir = await mkdtemp(join(tmpdir(), 's3-dead-'));
+    await writeFile(join(dir, 'f'), 'x');
+    expect(await reasonOf(dead.put(backupName(new Date(), SHA), join(dir, 'f')))).toMatchObject({ code: 'storage-no-answer', detail: 'ECONNREFUSED' });
+    fail = 403;
+    expect(await reasonOf(store.put(backupName(new Date(), SHA), join(dir, 'f')))).toMatchObject({ code: 'storage-access-denied', detail: '403 AccessDenied' });
+    fail = null;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('код отказа по ответу S3: доступ, корзина, прочее', () => {
+    expect(storageRefusal('x', 403, undefined).reasonCode).toBe('storage-access-denied');
+    expect(storageRefusal('x', 401, undefined).reasonCode).toBe('storage-access-denied');
+    expect(storageRefusal('x', 400, 'InvalidAccessKeyId').reasonCode).toBe('storage-access-denied');
+    expect(storageRefusal('x', 403, 'SignatureDoesNotMatch').reasonCode).toBe('storage-access-denied');
+    expect(storageRefusal('x', 404, 'NoSuchBucket')).toMatchObject({ reasonCode: 'storage-no-bucket', detail: '404 NoSuchBucket' });
+    expect(storageRefusal('x', 503, undefined)).toMatchObject({ reasonCode: 'storage-refused', detail: '503' });
+    expect(TARGET_REASON_CODES).toHaveLength(7);
   });
 });
