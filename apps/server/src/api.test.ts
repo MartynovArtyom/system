@@ -14,7 +14,7 @@ let base: string;
 beforeAll(async () => {
   const web = mkdtempSync(join(tmpdir(), 'web-'));
   mkdirSync(join(web, 'assets'));
-  writeFileSync(join(web, 'index.html'), '<!DOCTYPE html><div id="root"></div>');
+  writeFileSync(join(web, 'index.html'), '<!DOCTYPE html><html lang="en"><div id="root"></div></html>');
   writeFileSync(join(web, 'assets', 'app.js'), 'console.log(1)');
   writeFileSync(join(web, 'secret.txt'), 'no');
   server = createServer(createHandler(SHA, async () => true, undefined, { webDir: web, whoAmI: stubWhoAmI }));
@@ -33,9 +33,21 @@ describe('API интерфейса', () => {
   it('/api/me отдаёт роль и право на «Систему»; версию — только при праве на «Систему»', async () => {
     const res = await fetch(`${base}/api/me`, { headers: { cookie: 'system-stub-user=employee:x' } });
     // Версия — только тому, кому открыт раздел «Система» (Т01.18).
-    expect(await res.json()).toEqual({ user: { id: 'x', role: 'employee' }, canOpenSystem: false });
+    expect(await res.json()).toEqual({ user: { id: 'x', role: 'employee' }, canOpenSystem: false, language: 'en' });
     const master = await fetch(`${base}/api/me`, { headers: { cookie: 'system-stub-user=master' } });
     expect(((await master.json()) as { version?: string }).version).toBe(SHA);
+  });
+
+  it('страница раздела приходит сразу на языке человека (Т04.23)', async () => {
+    const cookie = 'system-stub-user=employee:lang-page';
+    expect(await (await fetch(`${base}/home`, { headers: { cookie } })).text()).toContain('<html lang="en">');
+    const saved = await fetch(`${base}/api/me/language`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify({ language: 'uk' }),
+    });
+    expect(saved.status).toBe(200);
+    expect(await (await fetch(`${base}/home`, { headers: { cookie } })).text()).toContain('<html lang="uk">');
   });
 
   it('без входа — 401', async () => {

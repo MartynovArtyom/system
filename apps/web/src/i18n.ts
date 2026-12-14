@@ -99,6 +99,27 @@ const dict = {
   room_appearance: { en: 'Appearance', uk: 'Оформлення' },
   systemVersion: { en: 'Installed version', uk: 'Встановлена версія' },
 
+  // Э89
+  appearanceTitle: { en: 'Appearance and language', uk: 'Оформлення і мова' },
+  appearanceBrand: { en: 'Appearance', uk: 'Оформлення' },
+  appearanceColor: { en: 'Main colour', uk: 'Основний колір' },
+  appearanceColorReset: { en: 'Reset to default colour', uk: 'Повернути типовий колір' },
+  appearanceLogo: { en: 'Logo (PNG or SVG, up to 512 KB)', uk: 'Логотип (PNG або SVG, до 512 КБ)' },
+  appearanceLogoTooLarge: { en: 'The logo is larger than 512 KB.', uk: 'Логотип більший за 512 КБ.' },
+  appearanceLogoType: { en: 'Only PNG or SVG.', uk: 'Лише PNG або SVG.' },
+  appearanceRejected: { en: 'Not saved: the file or colour was not accepted.', uk: 'Не збережено: файл або колір не прийнято.' },
+  appearanceLanguage: { en: 'Greeting language', uk: 'Мова зустрічі' },
+  appearanceLanguageHint: {
+    en: 'The sign-in screen and a new person’s first visit use this language until they choose their own.',
+    uk: 'Цією мовою йдуть екран входу і перший вхід нової людини, доки вона не обере свою.',
+  },
+  langName_en: { en: 'English', uk: 'Англійська' },
+  langName_uk: { en: 'Ukrainian', uk: 'Українська' },
+  logout: { en: 'Sign out', uk: 'Вийти' },
+  logoutFailed: { en: 'Could not sign out. Try again.', uk: 'Не вдалося вийти. Спробуйте ще раз.' },
+  langSaveFailed: { en: 'Could not save the language. Try again.', uk: 'Не вдалося зберегти мову. Спробуйте ще раз.' },
+  backToSystem: { en: 'Back to System', uk: 'Назад до Системи' },
+  logoAlt: { en: 'Company logo', uk: 'Логотип компанії' },
   // Э87 Журнал (карточка 2.2)
   journalTitle: { en: 'Journal', uk: 'Журнал' },
   journalSearch: { en: 'Search the journal', uk: 'Пошук у журналі' },

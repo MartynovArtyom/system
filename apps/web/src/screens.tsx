@@ -1,9 +1,31 @@
 import { useState, type ReactNode } from 'react';
+import { ApiError, putAppearance } from './api';
 import { useApp } from './app-context';
-import type { Key } from './i18n';
+import { signOut } from './auth/api';
+import { LOGIN_PATH } from './auth/screens';
+import { LANGS, isLang, type Key, type Lang } from './i18n';
 import { Link, Page } from './layout';
 import { navigate } from './router';
 import { add, addable, move, remove, restoreAt, TILE_TARGET, type Tile, type TileId } from './tiles';
+
+/** Переключатель EN / UK (Э10; Э95 «язык»). Выбор хранится за человеком на сервере (Т04.23). */
+function LangSwitch(): ReactNode {
+  const { lang, setLang, langFailed, tr } = useApp();
+  return (
+    <div className="lang" role="group" aria-label={tr('language')} data-testid="lang-switch">
+      {LANGS.map((l) => (
+        <button key={l} type="button" aria-pressed={lang === l} data-testid={`lang-${l}`} onClick={() => setLang(l)}>
+          {l.toUpperCase()}
+        </button>
+      ))}
+      {langFailed && (
+        <p role="alert" data-testid="lang-error">
+          {tr('langSaveFailed')}
+        </p>
+      )}
+    </div>
+  );
+}
 
 const CABINET: Key = 'cabinetTitle';
 
@@ -17,6 +39,7 @@ export function HomeScreen(): ReactNode {
   ];
   return (
     <Page testId="home" title={tr('homeTitle')}>
+      <LangSwitch />
       {groups.map(({ key, group }) => {
         const list = tiles.filter((x) => x.group === group);
         if (list.length === 0) return null;
@@ -256,12 +279,24 @@ export function ShelfScreen(): ReactNode {
 /** Э95 Настройки кабинета: открываются из кабинета (Т04.27); сейчас язык и главный экран. */
 export function SettingsScreen(): ReactNode {
   const { tr } = useApp();
+  const [logoutFailed, setLogoutFailed] = useState(false);
+  const logout = async (): Promise<void> => {
+    setLogoutFailed(false);
+    const result = await signOut();
+    // Полная загрузка экрана входа: состояние вошедшего на странице не остаётся.
+    if (result.ok) window.location.assign(LOGIN_PATH);
+    else setLogoutFailed(true);
+  };
   return (
     <Page
       testId="cabinet-settings-page"
       title={tr('settingsTitle')}
       back={{ fallback: '/cabinet', crumbs: [{ label: CABINET, to: '/cabinet' }, { label: 'settingsTitle' }] }}
     >
+      <section className="block">
+        <h2>{tr('language')}</h2>
+        <LangSwitch />
+      </section>
       <section className="block">
         <Link to="/home/tiles" testId="settings-home-screen">
           {tr('settingsHome')}
@@ -270,6 +305,17 @@ export function SettingsScreen(): ReactNode {
       <Link to="/cabinet" testId="settings-back-to-cabinet">
         {tr('backToCabinet')}
       </Link>
+      {/* «Выйти» — только внизу настроек, не в меню в углу (Э95). */}
+      <section className="block settings-logout">
+        <button type="button" data-testid="settings-logout" onClick={() => void logout()}>
+          {tr('logout')}
+        </button>
+        {logoutFailed && (
+          <p role="alert" data-testid="logout-error">
+            {tr('logoutFailed')}
+          </p>
+        )}
+      </section>
     </Page>
   );
 }
@@ -285,6 +331,7 @@ const ROOM_PAGES: Record<string, string> = {
   people: '/system/people', // Э81, карточка 1.4
   security: '/system/security', // Э88, карточка 1.8
   services: '/system/services', // Э84, карточка 1.8 (почта — карточка 1.4)
+  appearance: '/system/appearance', // Э89, карточка 1.6
   journal: '/system/journal', // Э87, карточка 2.2
 };
 
@@ -322,10 +369,9 @@ export const STUBS: Record<string, { title: Key; parent?: { label: Key; to: stri
   projects: { title: 'compProjects', parent: { label: 'compTitle', to: '/cabinet/comp' } },
   processes: { title: 'compProcesses', parent: { label: 'compTitle', to: '/cabinet/comp' } },
   ...Object.fromEntries(
-    ROOM_GROUPS.flatMap((g) => g.rooms).map((r) => [
-      `system-${r}`,
-      { title: `room_${r}` as Key, parent: { label: 'systemTitle' as Key, to: '/system' } },
-    ]),
+    ROOM_GROUPS.flatMap((g) => g.rooms)
+      .filter((r) => !(r in ROOM_PAGES))
+      .map((r) => [`system-${r}`, { title: `room_${r}` as Key, parent: { label: 'systemTitle' as Key, to: '/system' } }]),
   ),
 };
 
@@ -345,6 +391,142 @@ export function StubScreen(props: { name: string }): ReactNode {
   return (
     <Page testId={`screen-stub-${props.name}`} titleTestId="stub-title" title={tr(stub.title)} back={{ fallback: stub.parent?.to ?? '/home', crumbs }}>
       {null}
+    </Page>
+  );
+}
+
+const MAX_LOGO = 512 * 1024;
+
+function readBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).replace(/^data:[^,]*,/, ''));
+    reader.onerror = () => reject(reader.error ?? new Error('read'));
+    reader.readAsDataURL(file);
+  });
+}
+
+/**
+ * Э89 Оформление, язык (без «правил пользования» — другие этапы; без «Взять из брендбука» — артефактов ещё нет).
+ * Мастер задаёт цвета и логотип (Т04.19) и язык встречи (Т04.22).
+ */
+export function AppearanceScreen(): ReactNode {
+  const { tr, brand, setBrand } = useApp();
+  const [language, setLanguage] = useState<Lang>(brand.language);
+  // Без заданного цвета поле показывает текущее значение токена --brand-primary.
+  const [primary, setPrimary] = useState(
+    () => brand.primary ?? getComputedStyle(document.documentElement).getPropertyValue('--brand-primary').trim(),
+  );
+  // Цвет уходит на сервер, только если Мастер его менял: иначе сохранение логотипа закрепило бы цвет по умолчанию.
+  const [colorChanged, setColorChanged] = useState(false);
+  const [file, setFile] = useState<File | null>(null);
+  const [status, setStatus] = useState<'idle' | 'saved' | Key>('idle');
+
+  const save = async (input: Parameters<typeof putAppearance>[0]): Promise<boolean> => {
+    setStatus('idle');
+    try {
+      setBrand(await putAppearance(input));
+      setStatus('saved');
+      return true;
+    } catch (err) {
+      setStatus(err instanceof ApiError && err.code === 'logo-too-large' ? 'appearanceLogoTooLarge' : 'appearanceRejected');
+      return false;
+    }
+  };
+
+  const saveBrand = async (): Promise<void> => {
+    const color = colorChanged ? { primary } : {};
+    if (!file) {
+      if (await save(color)) setColorChanged(false);
+      return;
+    }
+    if (file.size > MAX_LOGO) return setStatus('appearanceLogoTooLarge');
+    const type = file.type === 'image/png' || file.type === 'image/svg+xml' ? file.type : null;
+    if (!type) return setStatus('appearanceLogoType');
+    if (await save({ ...color, logo: { type, data: await readBase64(file) } })) setColorChanged(false);
+  };
+
+  // Сброс цвета компании: на сервере primary = null, на экране снова цвет по умолчанию из стиля.
+  const resetColor = async (): Promise<void> => {
+    if (!(await save({ primary: null }))) return;
+    const root = document.documentElement;
+    root.style.removeProperty('--brand-primary');
+    setPrimary(getComputedStyle(root).getPropertyValue('--brand-primary').trim());
+    setColorChanged(false);
+  };
+
+  return (
+    <Page
+      testId="appearance-page"
+      title={tr('appearanceTitle')}
+      back={{ fallback: '/system', crumbs: [{ label: 'systemTitle', to: '/system' }, { label: 'appearanceTitle' }] }}
+    >
+      <section className="block">
+        <h2>{tr('appearanceBrand')}</h2>
+        <label className="field">
+          <span>{tr('appearanceColor')}</span>
+          <input
+            type="color"
+            value={primary}
+            data-testid="appearance-color-primary"
+            onChange={(e) => {
+              setPrimary(e.target.value);
+              setColorChanged(true);
+            }}
+          />
+        </label>
+        {brand.primary !== null && (
+          <button type="button" data-testid="appearance-color-reset" onClick={() => void resetColor()}>
+            {tr('appearanceColorReset')}
+          </button>
+        )}
+        <label className="field">
+          <span>{tr('appearanceLogo')}</span>
+          <input
+            type="file"
+            accept="image/png,image/svg+xml"
+            data-testid="appearance-logo"
+            onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+          />
+        </label>
+        <button type="button" className="primary" data-testid="appearance-save" onClick={() => void saveBrand()}>
+          {tr('save')}
+        </button>
+      </section>
+      <section className="block">
+        <h2>{tr('appearanceLanguage')}</h2>
+        <p className="hint">{tr('appearanceLanguageHint')}</p>
+        <select
+          aria-label={tr('appearanceLanguage')}
+          value={language}
+          data-testid="appearance-language"
+          onChange={(e) => {
+            if (isLang(e.target.value)) setLanguage(e.target.value);
+          }}
+        >
+          {LANGS.map((l) => (
+            <option key={l} value={l}>
+              {tr(`langName_${l}`)}
+            </option>
+          ))}
+        </select>{' '}
+        <button type="button" data-testid="appearance-language-save" onClick={() => void save({ language })}>
+          {tr('save')}
+        </button>
+      </section>
+      {status === 'saved' && (
+        <p role="status" data-testid="appearance-saved">
+          {tr('saved')}
+        </p>
+      )}
+      {status !== 'saved' && status !== 'idle' && (
+        <p role="alert" data-testid="appearance-error">
+          {tr(status)}
+        </p>
+      )}
+      <Link to="/system" testId="appearance-back-to-system">
+        {tr('backToSystem')}
+      </Link>
     </Page>
   );
 }

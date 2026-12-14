@@ -317,6 +317,23 @@ describe('маршруты входа', () => {
     expect(root.headers.get('location')).toBe('/login');
     expect(await root.text()).not.toContain(SHA);
   });
+
+  it('экраны входа отдаются сразу на языке встречи (Т04.22, карточка 1.6)', async () => {
+    await writeFile(join(webRoot, 'index.html'), '<!DOCTYPE html><html lang="en"><div id="root"></div></html>');
+    let language = 'uk';
+    const s = createServer(createHandler(SHA, async () => true, createRoutes({ auth: fake.auth, people: unusedPeople, webRoot, pageLanguage: async () => language })));
+    await new Promise<void>((resolve) => s.listen(0, '127.0.0.1', resolve));
+    const url = `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
+    try {
+      for (const path of ['/install', '/login', '/recover']) expect(await (await fetch(url + path)).text(), path).toContain('<html lang="uk">');
+      // Значение не из словаря языков не подставляется.
+      language = '"><script>';
+      expect(await (await fetch(`${url}/login`)).text()).toContain('<html lang="en">');
+    } finally {
+      await new Promise<void>((resolve) => s.close(() => resolve()));
+      await writeFile(join(webRoot, 'index.html'), '<!DOCTYPE html><div id="root"></div>');
+    }
+  });
 });
 
 describe('RateLimiter', () => {
