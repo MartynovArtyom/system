@@ -101,7 +101,7 @@ export async function findEntry(page: Page, action: string, who: string, since: 
   }
   throw new Error(
     `в журнале нет записи «${action}» от ${who} после ${since.toISOString()}; видно: ` +
-      (seen.map((e) => `${e.action}/${e.who}/${e.when.toISOString?.() ?? '?'}`).join(', ') || 'ничего'),
+      (seen.map((e) => `${e.action}/${e.who}/${Number.isNaN(e.when.getTime()) ? '?' : e.when.toISOString()}`).join(', ') || 'ничего'),
   );
 }
 
