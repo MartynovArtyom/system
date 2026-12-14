@@ -155,6 +155,31 @@ const dict = {
   backupRunning: { en: 'Making a backup…', uk: 'Копія робиться…' },
   backupRunFailed: { en: 'Could not start the backup. Try again.', uk: 'Не вдалося запустити копію. Спробуйте ще раз.' },
   backupLoadFailed: { en: 'Could not load the backup settings.', uk: 'Не вдалося завантажити налаштування копій.' },
+  // Э90 «Данные», блок «Код личного» (карточка 2.4э; Т08.29)
+  personalKeyTitle: { en: 'Personal data code', uk: 'Код особистого' },
+  personalKeyExplain: {
+    en: 'The code opens personal data after a server restart; the System does not keep it, and a lost code cannot be recovered.',
+    uk: 'Код відкриває особисте після перезавантаження сервера; Система його не зберігає, а втрачений код не відновити.',
+  },
+  personalKeyCreate: { en: 'Create code', uk: 'Створити код' },
+  personalKeyShownOnce: {
+    en: 'This is the only time the code is shown. Save it somewhere safe.',
+    uk: 'Код показано лише цей раз. Збережіть його в надійному місці.',
+  },
+  personalKeyCopy: { en: 'Copy', uk: 'Скопіювати' },
+  personalKeyCopied: { en: 'Copied.', uk: 'Скопійовано.' },
+  personalKeyOpen: { en: 'Personal data is open.', uk: 'Особисте відкрито.' },
+  personalKeyClosed: { en: 'Personal data is closed until the code is entered.', uk: 'Особисте закрито до введення коду.' },
+  personalKeyInput: { en: 'Code', uk: 'Код' },
+  personalKeyOpenButton: { en: 'Open', uk: 'Відкрити' },
+  personalKeyWrong: { en: 'Wrong code.', uk: 'Невірний код.' },
+  personalKeyTooOften: { en: 'Too many attempts. Wait a minute and try again.', uk: 'Забагато спроб. Зачекайте хвилину й спробуйте ще раз.' },
+  personalKeyFailed: { en: 'Something went wrong. Try again.', uk: 'Щось пішло не так. Спробуйте ще раз.' },
+  personalKeyForeign: {
+    en: 'The key storage was not created by the System. Personal data is closed.',
+    uk: 'Сховище ключів створено не Системою. Особисте закрито.',
+  },
+  personalKeyLoadFailed: { en: 'Could not load the state of the code.', uk: 'Не вдалося завантажити стан коду.' },
   // Э87 Журнал (карточка 2.2)
   journalTitle: { en: 'Journal', uk: 'Журнал' },
   journalSearch: { en: 'Search the journal', uk: 'Пошук у журналі' },
