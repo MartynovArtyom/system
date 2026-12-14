@@ -3,7 +3,8 @@ import type { Tile, TileId } from './tiles';
 export interface Me {
   user: { id: string; role: 'master' | 'employee' };
   canOpenSystem: boolean;
-  version: string;
+  /** Полный хеш работающей версии — только при праве на раздел «Система» (Т01.18). */
+  version?: string;
 }
 
 export class NotSignedIn extends Error {}

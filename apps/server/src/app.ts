@@ -25,33 +25,6 @@ export function resolveVersion(env: NodeJS.ProcessEnv = process.env): string {
   return raw;
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
-}
-
-export function renderVersionPage(version: string): string {
-  const v = escapeHtml(version);
-  return [
-    '<!DOCTYPE html>',
-    '<html lang="ru">',
-    '<head>',
-    '<meta charset="utf-8">',
-    '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    `<title>Система, версия ${v}</title>`,
-    '</head>',
-    '<body>',
-    `<h1>Система, версия <span data-testid="system-version">${v}</span></h1>`,
-    '</body>',
-    '</html>',
-    '',
-  ].join('\n');
-}
-
 export type Handler = (req: IncomingMessage, res: ServerResponse) => void;
 
 /** Готова ли Система принимать запросы: база отвечает и миграции применены. Не бросает. */
@@ -64,6 +37,8 @@ export interface HandlerOptions {
   whoAmI?: WhoAmI;
   /** Набор и порядок плиток: на сервере — в базе через шов; в модульных тестах — в памяти. */
   tileStore?: TileStore;
+  /** Прошла ли установка (есть Мастер). Без неё установка считается прошедшей. */
+  installed?: () => Promise<boolean>;
 }
 
 const MAX_BODY = 16 * 1024;
@@ -122,7 +97,9 @@ async function handleApi(
     return;
   }
   if (path === '/api/me' && (method === 'GET' || head)) {
-    sendJson(res, 200, { user: { id: user.id, role: user.role }, canOpenSystem: canOpenSystem(user), version }, head);
+    // Версию работающей сборки видит только тот, кому открыт раздел «Система» (Т01.18, карточка 1.11).
+    const system = canOpenSystem(user);
+    sendJson(res, 200, { user: { id: user.id, role: user.role }, canOpenSystem: system, ...(system ? { version } : {}) }, head);
     return;
   }
   if (path === '/api/tiles' && (method === 'GET' || head)) {
@@ -160,11 +137,16 @@ async function handleApi(
   res.end('Method Not Allowed');
 }
 
+async function rootTarget(req: IncomingMessage, installed: () => Promise<boolean>, whoAmI: WhoAmI): Promise<'/install' | '/home' | '/login'> {
+  if (!(await installed())) return '/install';
+  return (await whoAmI(req)) ? '/home' : '/login';
+}
+
 export function createHandler(version: string, isReady: Readiness, routes?: Routes, options: HandlerOptions = {}): Handler {
-  const page = renderVersionPage(version);
   const whoAmI = options.whoAmI ?? nobody;
   const store = options.tileStore ?? memoryTileStore();
   const webDir = options.webDir;
+  const installed = options.installed ?? (async () => true);
   return (req, res) => {
     const path = new URL(req.url ?? '/', 'http://localhost').pathname;
     const method = req.method ?? 'GET';
@@ -200,8 +182,18 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     }
 
     if (path === '/') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(method === 'HEAD' ? undefined : page);
+      // Открытой страницы версии больше нет (карточка 1.11): версия — в /health и в разделе «Система».
+      // Свежая установка — на установщик, вошедший — на главный экран, остальные — на вход. Адрес ровно один из трёх.
+      rootTarget(req, installed, whoAmI)
+        .then((location) => {
+          res.writeHead(302, { Location: location, 'Cache-Control': 'no-store' });
+          res.end();
+        })
+        .catch((err: unknown) => {
+          console.error(err);
+          if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+          else res.end();
+        });
       return;
     }
 
@@ -293,6 +285,7 @@ export async function startServer(
       webDir: webRoot,
       whoAmI: whoAmIFromSession(auth),
       tileStore: dbTileStore(db),
+      installed: () => auth.hasMaster(),
     }),
   );
   server.listen(port, env['HOST']);

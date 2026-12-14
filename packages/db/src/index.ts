@@ -11,12 +11,17 @@ import { createPeople, type People } from './people.js';
 export { databaseConfigFromEnv, type DatabaseConfig } from './config.js';
 export {
   AUTH_BASE_PATH,
+  LOGIN_PROVIDERS,
   MAX_PASSWORD_LENGTH,
+  SOCIAL_CALLBACK,
+  SOCIAL_ERROR_CALLBACK,
   MIN_PASSWORD_LENGTH,
   isValidEmail,
   isValidPassword,
   type Auth,
   type CreateMasterResult,
+  type LoginProvider,
+  type LoginSettings,
   type RedeemResult,
   type SignedInUser,
 } from './auth.js';

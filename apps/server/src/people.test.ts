@@ -42,6 +42,10 @@ function fakeAuth(): Auth & { signIns: string[] } {
       if (who === 'who=user') return { id: '00000000-0000-4000-8000-000000000002', email: 'user@example.com', isMaster: false };
       return null;
     },
+    loginProviders: async () => ({ google: false, microsoft: false }),
+    loginSettings: async () => ({ totp: false, google: { clientId: '', hasSecret: false }, microsoft: { clientId: '', hasSecret: false } }),
+    setTotpEnabled: async () => undefined,
+    setProvider: async () => 'ok' as const,
     async signIn(email, password) {
       signIns.push(`${email} ${password}`);
       return new Response('{}', { status: 200, headers: { 'content-type': 'application/json', 'set-cookie': 'session=1; HttpOnly' } });

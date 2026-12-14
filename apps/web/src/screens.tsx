@@ -274,17 +274,18 @@ export function SettingsScreen(): ReactNode {
   );
 }
 
-/** Комнаты, у которых уже есть свой экран; остальные пока ведут на честную заглушку. */
-const ROOM_PATHS: Partial<Record<string, string>> = {
-  people: '/system/people', // Э81, карточка 1.4
-  services: '/system/services', // Э84, карточка 1.4
-};
-
 const ROOM_GROUPS: { key: Key; rooms: string[] }[] = [
   { key: 'systemGroupPeople', rooms: ['people', 'roles', 'baseAccess', 'security'] },
   { key: 'systemGroupHow', rooms: ['services', 'serviceProcesses', 'systemAgents', 'data'] },
   { key: 'systemGroupOrder', rooms: ['trash', 'journal', 'appearance'] },
 ];
+
+/** Комнаты, у которых уже есть свой экран; остальные ведут на честную заглушку. */
+const ROOM_PAGES: Record<string, string> = {
+  people: '/system/people', // Э81, карточка 1.4
+  security: '/system/security', // Э88, карточка 1.8
+  services: '/system/services', // Э84, карточка 1.8 (почта — карточка 1.4)
+};
 
 /** Э80 Система: комнаты раздела в трёх группах, номер версии (Т01.18); настройки Системы — отсюда (Т04.29). */
 export function SystemScreen(): ReactNode {
@@ -297,7 +298,7 @@ export function SystemScreen(): ReactNode {
           <ul className="list">
             {g.rooms.map((r) => (
               <li key={r}>
-                <Link to={ROOM_PATHS[r] ?? `/stub/system-${r}`} testId={`system-room-${r}`}>
+                <Link to={ROOM_PAGES[r] ?? `/stub/system-${r}`} testId={`system-room-${r}`}>
                   {tr(`room_${r}` as Key)}
                 </Link>
               </li>
@@ -305,7 +306,7 @@ export function SystemScreen(): ReactNode {
           </ul>
         </section>
       ))}
-      <p className="version" data-testid="system-installed-version">
+      <p className="version" data-testid="system-version">
         {tr('systemVersion')}: <code>{me.version}</code>
       </p>
     </Page>

@@ -5,6 +5,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type pg from 'pg';
 import { betterAuth } from 'better-auth';
 import { hashPassword } from 'better-auth/crypto';
+import { loginCodePlugin, totpEnabled } from './login-code.js';
 
 /** Пароль: не короче 12 знаков, без правил состава (ASVS 5.0, уровень 2; решение тимлида в 1.3). */
 export const MIN_PASSWORD_LENGTH = 12;
@@ -50,6 +51,35 @@ export interface Auth {
   currentUser(headers: Headers): Promise<SignedInUser | null>;
   /** Вход по почте и паролю тем же путём, что с формы: ответ Better Auth с cookie сессии (после приглашения, 1.4). */
   signIn(email: string, password: string, headers: Headers): Promise<Response>;
+  /** Какие кнопки поставщиков показать на входе (Э01): только настроенные (карточка 1.8). */
+  loginProviders(): Promise<Record<LoginProvider, boolean>>;
+  /** Настройки входа для Э88/Э84 — без секретов: только «секрет задан». */
+  loginSettings(): Promise<LoginSettings>;
+  /** Переключатель «код из приложения» на всю установку (Э88, вкладка «Вход»). */
+  setTotpEnabled(on: boolean): Promise<void>;
+  /** Client id и secret поставщика (Э84). Пустой client id — служба выключена, секрет удаляется. */
+  setProvider(provider: LoginProvider, clientId: string, clientSecret: string): Promise<'ok' | 'bad-client-id' | 'bad-secret'>;
+}
+
+/** Поставщики входа (Т03.02, Т03.03). */
+export const LOGIN_PROVIDERS = ['google', 'microsoft'] as const;
+export type LoginProvider = (typeof LOGIN_PROVIDERS)[number];
+
+export interface LoginSettings {
+  readonly totp: boolean;
+  readonly google: { readonly clientId: string; readonly hasSecret: boolean };
+  readonly microsoft: { readonly clientId: string; readonly hasSecret: boolean };
+}
+
+/** Client id и secret поставщика: непустые, без пробелов и управляющих знаков, разумной длины. */
+const CREDENTIAL = /^[\x21-\x7e]{1,512}$/;
+
+const providerSecretName = (p: LoginProvider): string => `${p}.client_secret`;
+
+/** Настроенные службы входа: client id из таблицы настроек, secret — за швом секретов. */
+export interface ProviderCredentials {
+  readonly google?: { readonly clientId: string; readonly clientSecret: string };
+  readonly microsoft?: { readonly clientId: string; readonly clientSecret: string };
 }
 
 /** Код: 20 случайных байт (160 бит) в base32 Крокфорда, группами по 4 через дефис. */
@@ -118,8 +148,27 @@ async function loadSecret(pool: pg.Pool): Promise<string> {
   return value;
 }
 
+/** Куда Better Auth ведёт браузер после входа через поставщика и при отказе. */
+export const SOCIAL_CALLBACK = '/home';
+export const SOCIAL_ERROR_CALLBACK = '/login?error=provider';
+
+/**
+ * Службы входа для Better Auth. Войти через поставщика может только тот, у кого уже есть учётная запись
+ * (приглашён): disableSignUp. Привязка к записи — по почте, и только если поставщик подтвердил почту
+ * (email_verified): без trustedProviders, иначе чужой тенант Microsoft мог бы назвать себя чужой почтой.
+ * Google — без ограничения домена (hd), Microsoft — тенант common (личные аккаунты тоже, Т03.03).
+ */
+export function socialProvidersOptions(creds: ProviderCredentials) {
+  return {
+    ...(creds.google ? { google: { clientId: creds.google.clientId, clientSecret: creds.google.clientSecret, disableSignUp: true } } : {}),
+    ...(creds.microsoft
+      ? { microsoft: { clientId: creds.microsoft.clientId, clientSecret: creds.microsoft.clientSecret, tenantId: 'common', disableSignUp: true } }
+      : {}),
+  };
+}
+
 /** Настройки Better Auth. Отдельно — чтобы модульный тест проверял их без базы. */
-export function betterAuthOptions(pool: pg.Pool, secret: string) {
+export function betterAuthOptions(pool: pg.Pool, secret: string, creds: ProviderCredentials = {}) {
   return {
     database: pool,
     secret,
@@ -136,6 +185,10 @@ export function betterAuthOptions(pool: pg.Pool, secret: string) {
       autoSignIn: false,
       revokeSessionsOnPasswordReset: true,
     },
+    socialProviders: socialProvidersOptions(creds),
+    account: { accountLinking: { enabled: true, trustedProviders: [] as string[] } },
+    // Шаг «код из приложения» после пароля и после поставщика (карточка 1.8).
+    plugins: [loginCodePlugin(pool)],
     // Частоту попыток ограничивает сервер (apps/server, свой учёт по адресу человека).
     rateLimit: { enabled: false },
     telemetry: { enabled: false },
@@ -152,7 +205,26 @@ export function betterAuthOptions(pool: pg.Pool, secret: string) {
 /** Собрать вход поверх пула шва. Вызывается после миграций. */
 export async function createAuth(pool: pg.Pool): Promise<Auth> {
   const secret = await loadSecret(pool);
-  const auth = betterAuth(betterAuthOptions(pool, secret));
+  await pool.query('INSERT INTO "login_settings" DEFAULT VALUES ON CONFLICT ("single") DO NOTHING');
+
+  async function loadCredentials(): Promise<ProviderCredentials> {
+    const r = await pool.query<{ googleClientId: string; microsoftClientId: string }>(
+      'SELECT "googleClientId", "microsoftClientId" FROM "login_settings"',
+    );
+    const ids = r.rows[0];
+    const secrets = await pool.query<{ name: string; value: string }>('SELECT "name", "value" FROM "system_secret" WHERE "name" = ANY($1)', [
+      LOGIN_PROVIDERS.map(providerSecretName),
+    ]);
+    const secretOf = (p: LoginProvider) => secrets.rows.find((x) => x.name === providerSecretName(p))?.value ?? '';
+    const creds: { google?: { clientId: string; clientSecret: string }; microsoft?: { clientId: string; clientSecret: string } } = {};
+    if (ids?.googleClientId && secretOf('google')) creds.google = { clientId: ids.googleClientId, clientSecret: secretOf('google') };
+    if (ids?.microsoftClientId && secretOf('microsoft')) creds.microsoft = { clientId: ids.microsoftClientId, clientSecret: secretOf('microsoft') };
+    return creds;
+  }
+
+  // Службы входа задаёт Мастер на ходу (Э84), а Better Auth берёт их при сборке: после изменения — пересборка.
+  const build = async () => betterAuth(betterAuthOptions(pool, secret, await loadCredentials()));
+  let auth = await build();
 
   async function masterUserId(): Promise<string | null> {
     const r = await pool.query<{ masterUserId: string }>('SELECT "masterUserId" FROM "installation"');
@@ -274,6 +346,52 @@ export async function createAuth(pool: pg.Pool): Promise<Auth> {
 
     signIn(email, password, headers) {
       return auth.api.signInEmail({ body: { email, password }, headers, asResponse: true });
+    },
+
+    async loginProviders() {
+      const creds = await loadCredentials();
+      return { google: creds.google !== undefined, microsoft: creds.microsoft !== undefined };
+    },
+
+    async loginSettings() {
+      const r = await pool.query<{ googleClientId: string; microsoftClientId: string }>(
+        'SELECT "googleClientId", "microsoftClientId" FROM "login_settings"',
+      );
+      const creds = await loadCredentials();
+      return {
+        totp: await totpEnabled(pool),
+        google: { clientId: r.rows[0]?.googleClientId ?? '', hasSecret: creds.google !== undefined },
+        microsoft: { clientId: r.rows[0]?.microsoftClientId ?? '', hasSecret: creds.microsoft !== undefined },
+      };
+    },
+
+    async setTotpEnabled(on) {
+      // Выключение секреты людей не удаляет: включили снова — подтверждённым секрет не показывается.
+      await pool.query('UPDATE "login_settings" SET "totpEnabled" = $1, "updatedAt" = now()', [on]);
+    },
+
+    async setProvider(provider, rawClientId, clientSecret) {
+      const clientId = rawClientId.trim();
+      if (clientId !== '' && !CREDENTIAL.test(clientId)) return 'bad-client-id';
+      // Пустой secret при заданном client id — оставить прежний (поле секрета на экране не показывает сохранённый).
+      const keepSecret = clientId !== '' && clientSecret === '';
+      if (keepSecret && (await loadCredentials())[provider] === undefined) return 'bad-secret';
+      if (clientId !== '' && !keepSecret && !CREDENTIAL.test(clientSecret)) return 'bad-secret';
+      const column = provider === 'google' ? '"googleClientId"' : '"microsoftClientId"';
+      await inTransaction(async (client) => {
+        await client.query(`UPDATE "login_settings" SET ${column} = $1, "updatedAt" = now()`, [clientId]);
+        if (clientId === '') {
+          await client.query('DELETE FROM "system_secret" WHERE "name" = $1', [providerSecretName(provider)]);
+        } else if (!keepSecret) {
+          await client.query(
+            `INSERT INTO "system_secret" ("name", "value") VALUES ($1, $2) ON CONFLICT ("name") DO UPDATE SET "value" = EXCLUDED."value"`,
+            [providerSecretName(provider), clientSecret],
+          );
+        }
+        return true;
+      });
+      auth = await build();
+      return 'ok';
     },
   };
 }

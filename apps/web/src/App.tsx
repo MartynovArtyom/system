@@ -3,7 +3,7 @@ import { getMe, getTiles, NotSignedIn, putTiles, type Me } from './api';
 import { AppContext, type AppState } from './app-context';
 import { INSTALL_PATH, InstallScreen, LOGIN_PATH, LoginScreen, RECOVER_PATH, RecoverScreen } from './auth/screens';
 import { isLang, LANG_KEY, t, type Lang } from './i18n';
-import { INVITE_PREFIX, InviteScreen, PEOPLE_PATH, PeopleScreen, SERVICES_PATH, ServicesScreen } from './people/screens';
+import { INVITE_PREFIX, InviteScreen, PEOPLE_PATH, PeopleScreen } from './people/screens';
 import { replace, usePath } from './router';
 import {
   CabinetScreen,
@@ -15,6 +15,7 @@ import {
   SystemScreen,
   TilesScreen,
 } from './screens';
+import { SecurityScreen, ServicesScreen } from './system-login';
 import type { Tile, TileId } from './tiles';
 
 function initialLang(): Lang {
@@ -43,7 +44,9 @@ function route(path: string, me: Me): ReactNode {
       return me.canOpenSystem ? <SystemScreen /> : null;
     case PEOPLE_PATH:
       return me.canOpenSystem ? <PeopleScreen /> : null;
-    case SERVICES_PATH:
+    case '/system/security':
+      return me.canOpenSystem ? <SecurityScreen /> : null;
+    case '/system/services':
       return me.canOpenSystem ? <ServicesScreen /> : null;
   }
   if (path.startsWith('/stub/')) return <StubScreen name={path.slice('/stub/'.length)} />;

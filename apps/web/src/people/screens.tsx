@@ -9,7 +9,6 @@ import { navigate } from '../router';
 import { acceptInvite, checkInvite, getMail, getPeople, invitePerson, saveMail, type MailSettings, type PeopleList } from './api';
 
 export const PEOPLE_PATH = '/system/people';
-export const SERVICES_PATH = '/system/services';
 export const INVITE_PREFIX = '/invite/';
 
 const SYSTEM_CRUMB = { label: 'systemTitle' as Key, to: '/system' };
@@ -155,19 +154,6 @@ function InviteForm({ lang, onInvited }: { lang: Lang; onInvited: () => void }):
   );
 }
 
-/**
- * Э84 Сторонние сервисы. Каждый сервис — свой самостоятельный блок (решение тимлида в #68):
- * «Почтовый сервис» (1.4), рядом встанут блоки входа через Google и Microsoft (1.8).
- */
-export function ServicesScreen(): ReactNode {
-  const { tr } = useApp();
-  return (
-    <Page testId="system-services" title={tr('servicesTitle')} back={{ fallback: '/system', crumbs: [SYSTEM_CRUMB, { label: 'servicesTitle' }] }}>
-      <MailServiceBlock />
-    </Page>
-  );
-}
-
 const MAIL_ERRORS: Partial<Record<string, Key>> = {
   'bad-host': 'mailHost',
   'bad-port': 'mailPort',
@@ -178,7 +164,7 @@ const MAIL_ERRORS: Partial<Record<string, Key>> = {
   'bad-ca': 'mailServerCert',
 };
 
-/** «Почтовый сервис»: обычный SMTP (Т01.13). Ключ после сохранения на экран не возвращается (Т01.14). */
+/** Блок «Почтовый сервис» на Э84 (страница — карточка 1.8, system-login.tsx): обычный SMTP (Т01.13). Ключ после сохранения на экран не возвращается (Т01.14). */
 export function MailServiceBlock(): ReactNode {
   const { tr } = useApp();
   const [open, setOpen] = useState(false);
@@ -226,7 +212,7 @@ export function MailServiceBlock(): ReactNode {
   }
 
   return (
-    <section className="block service">
+    <section className="block service" data-testid="services-mail-block">
       <button type="button" className="service-head" data-testid="services-mail" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         <strong>{tr('servicesMail')}</strong>
         <span className="hint">{saved ? tr('servicesMailConnected') : tr('servicesMailNotConnected')}</span>

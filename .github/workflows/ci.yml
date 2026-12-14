@@ -132,6 +132,20 @@ jobs:
           TWO_INSTALLS: '1'
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
         run: pnpm exec playwright test tests/acceptance/stage1/two-installs.spec.ts
+      # Карточка 1.8: переключатель «код из приложения» общий на всю установку, поэтому тест Т03.10 идёт отдельно,
+      # одним исполнителем, на свежей установке: основная установка пересоздаётся с пустой базой (down -v),
+      # тест сам проходит установщик Э04, включает и в конце выключает переключатель.
+      - name: Приёмочный тест кода из приложения
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        env:
+          SYSTEM_VERSION: ${{ github.event.pull_request.head.sha }}
+          BASE_URL: http://127.0.0.1:3000
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+          TOTP_SWITCH: '1'
+        run: |
+          docker compose down -v
+          docker compose up -d --no-build --wait --wait-timeout 60
+          pnpm exec playwright test tests/acceptance/stage1/totp.spec.ts --workers=1
       - name: Журнал Системы при сбое
         if: ${{ failure() && steps.up.outcome != 'skipped' }}
         env:
