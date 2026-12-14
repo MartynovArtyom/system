@@ -28,3 +28,11 @@ export const BACKUPS_API = '/api/system/backups';
 export const BACKUPS_TARGET_API = '/api/system/backups/target';
 /** «Сделать копию сейчас» (POST) → 202 { jobId }. */
 export const BACKUPS_RUN_API = '/api/system/backups/run';
+
+// Код личного — договор карточки 2.4 (#133, тело и комментарий тимлида 7701738744).
+/** Состояние личного (GET) и создание кода (POST → 201 { code }). */
+export const PERSONAL_KEY_API = '/api/system/personal-key';
+/** Ввод кода: POST { code }. */
+export const PERSONAL_KEY_OPEN_API = '/api/system/personal-key/open';
+/** Пробное шифрование для приёмки: POST → 200 { ok: true } или 423 при закрытом личном. */
+export const PERSONAL_KEY_SELFTEST_API = '/api/system/personal-key/selftest';
