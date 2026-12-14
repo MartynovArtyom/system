@@ -12,8 +12,24 @@ import { build } from 'vite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
-import type { Backups, BackupTarget } from './api';
-import { formatSize, formatWhen, formFrom, jobFinished, MAX_POLL_ERRORS, MAX_POLL_MISSING, pollStep, targetInput, type PollCount } from './backups';
+import { TARGET_REASON_CODES } from '../../server/src/backup-store';
+import { INVALID_REASON_CODES, RESULT_ONLY_REASON_CODES } from '../../server/src/backups';
+import { ApiError, type Backups, type BackupTarget } from './api';
+import {
+  asSentence,
+  formatSize,
+  formatWhen,
+  formFrom,
+  jobFinished,
+  MAX_POLL_ERRORS,
+  MAX_POLL_MISSING,
+  pollStep,
+  reasonText,
+  saveError,
+  targetInput,
+  type PollCount,
+} from './backups';
+import { isKey, LANGS, t } from './i18n';
 
 describe('место копий: что уходит на сервер', () => {
   const s3 = { kind: 's3' as const, endpoint: ' https://s3.example.test ', bucket: 'b', prefix: '', accessKeyId: 'AK', secretAccessKey: '' };
@@ -41,6 +57,48 @@ describe('место копий: что уходит на сервер', () => {
     expect(jobFinished({ id: '1', name: 'backup.run', state: 'active', error: null })).toBe(false);
     expect(jobFinished({ id: '1', name: 'backup.run', state: 'completed', error: null })).toBe(true);
     expect(jobFinished({ id: '1', name: 'backup.run', state: 'failed', error: 'x' })).toBe(true);
+  });
+});
+
+describe('причины отказов на языке человека (карточка 2.12)', () => {
+  const ALL = [...INVALID_REASON_CODES, ...TARGET_REASON_CODES, ...RESULT_ONLY_REASON_CODES];
+
+  it('у каждого кода сервера — свой текст на EN и UK, тексты разные', () => {
+    expect(new Set(ALL).size).toBe(ALL.length);
+    for (const lang of LANGS) {
+      const texts = ALL.map((code) => {
+        const key = `backupReason.${code}`;
+        expect(isKey(key), `${lang}: нет текста для ${code}`).toBe(true);
+        return t(lang, key as Parameters<typeof t>[1]);
+      });
+      expect(new Set(texts).size, `${lang}: одинаковые тексты у разных кодов`).toBe(ALL.length);
+      for (const text of texts) expect(text).not.toMatch(/[ыэъёЫЭЪЁ]/); // не русская фраза сервера
+    }
+  });
+
+  it('подробность — в скобках; незнакомый код и код без перевода — общий текст', () => {
+    const tr = (k: Parameters<typeof t>[1]): string => t('en', k);
+    expect(reasonText(tr, 'bucket-invalid')).toMatch(/^bucket name: 3–63 characters/);
+    expect(reasonText(tr, 'storage-access-denied', '403 AccessDenied')).toBe(
+      'the storage refused access. Check the key ID, the secret and the key’s rights to the bucket. (403 AccessDenied)',
+    );
+    expect(reasonText(tr, 'something-new', 'x')).toBe('something went wrong. (x)');
+    expect(reasonText(tr, undefined)).toBe('something went wrong.');
+    expect(asSentence('the storage')).toBe('The storage');
+    expect(reasonText((k) => t('uk', k), 'storage-no-bucket', '404 NoSuchBucket')).toBe('у сховищі немає такого кошика. (404 NoSuchBucket)');
+  });
+
+  it('отказ сохранения: код и подробность из ответа; без кода — общий текст и фраза сервера', () => {
+    expect(saveError(new ApiError(400, 'invalid', 'имя корзины', 'bucket-invalid'))).toEqual({ kind: 'error', message: 'backupNotSaved', code: 'bucket-invalid', detail: undefined });
+    expect(saveError(new ApiError(400, 'target-unreachable', 'не отвечает', 'storage-no-answer', 'ECONNREFUSED'))).toEqual({
+      kind: 'error',
+      message: 'backupUnreachable',
+      code: 'storage-no-answer',
+      detail: 'ECONNREFUSED',
+    });
+    expect(saveError(new ApiError(400, 'target-unreachable', 'старая фраза'))).toEqual({ kind: 'error', message: 'backupUnreachable', code: 'failed', detail: 'старая фраза' });
+    expect(saveError(new ApiError(500, 'internal'))).toEqual({ kind: 'error', message: 'backupSaveFailed' });
+    expect(saveError(new Error('x'))).toEqual({ kind: 'error', message: 'backupSaveFailed' });
   });
 });
 
@@ -124,11 +182,16 @@ class FakeBackups {
     if (path === '/api/system/backups/target' && req.method() === 'PUT') {
       const body = req.postDataJSON() as { kind: string; secretAccessKey?: string; endpoint?: string; bucket?: string; accessKeyId?: string; prefix?: string };
       this.puts.push(body);
-      if (this.unreachable) return this.json(route, 400, { error: 'target-unreachable', reason: 'connect ECONNREFUSED' });
+      if (this.unreachable) {
+        return this.json(route, 400, { error: 'target-unreachable', reasonCode: 'storage-no-answer', reason: 'хранилище не отвечает (ECONNREFUSED)', detail: 'ECONNREFUSED' });
+      }
       let target: BackupTarget = { kind: 'server', hasSecret: false };
       if (body.kind === 's3') {
         const { endpoint, bucket, accessKeyId, prefix } = body;
-        if (!endpoint || !bucket || !accessKeyId) return this.json(route, 400, { error: 'bad-target' });
+        if (!endpoint || !accessKeyId) return this.json(route, 400, { error: 'invalid', reasonCode: 'endpoint-missing', reason: 'нет адреса хранилища' });
+        if (!bucket || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket)) {
+          return this.json(route, 400, { error: 'invalid', reasonCode: 'bucket-invalid', reason: 'имя корзины: 3–63 знака' });
+        }
         const hasSecret = body.secretAccessKey !== undefined || this.state.target.hasSecret;
         target = { kind: 's3', endpoint, bucket, accessKeyId, hasSecret, ...(prefix ? { prefix } : {}) };
       }
@@ -149,7 +212,18 @@ class FakeBackups {
       if (step === 'error') return this.json(route, 500, { error: 'internal' });
       if (step === 'missing') return this.json(route, 200, { items: [{ id: 'other', name: 'selftest.count', state: 'active', error: null }] });
       if (step === 'failed') {
-        this.state = { ...this.state, last: { at: '2026-12-14T07:00:00.000Z', name: '20261214T070000Z-0123456.dump', sizeBytes: 0, ok: false, error: 'pg_dump: connection refused' } };
+        this.state = {
+          ...this.state,
+          last: {
+            at: '2026-12-14T07:00:00.000Z',
+            name: '20261214T070000Z-0123456.dump',
+            sizeBytes: 0,
+            ok: false,
+            error: 'pg_dump: connection refused',
+            errorCode: 'dump-failed',
+            errorDetail: 'pg_dump: connection refused',
+          },
+        };
       }
       return this.json(route, 200, { items: [{ id: 'job-1', name: 'backup.run', state: step, error: step === 'failed' ? 'pg_dump: connection refused' : null }] });
     }
@@ -209,7 +283,9 @@ describe('Э90 «Данные»: блок «Копии»', () => {
       const error = page.getByTestId('backup-save-error');
       await error.waitFor();
       expect(await error.getAttribute('role')).toBe('alert');
-      expect(await error.textContent()).toContain('ECONNREFUSED');
+      expect(await error.textContent()).toBe(
+        'The place is unreachable, nothing was changed. The storage does not answer. Check the address and that the storage can be reached from the server. (ECONNREFUSED)',
+      );
       expect(await page.getByTestId('backup-s3-bucket').inputValue()).toBe('copies');
 
       fake.unreachable = false;
@@ -236,6 +312,42 @@ describe('Э90 «Данные»: блок «Копии»', () => {
       expect(fake.puts.at(-1)).not.toHaveProperty('secretAccessKey');
     } finally {
       await context.close();
+    }
+  });
+
+  it('недопустимое имя корзины и недоступный адрес — разные понятные тексты на EN и UK, без русской фразы сервера', async () => {
+    const want = {
+      en: {
+        bucket: 'Not saved. Bucket name: 3–63 characters, lowercase Latin letters, digits, dots and hyphens, starting and ending with a letter or digit.',
+        unreachable:
+          'The place is unreachable, nothing was changed. The storage does not answer. Check the address and that the storage can be reached from the server. (ECONNREFUSED)',
+      },
+      uk: {
+        bucket: 'Не збережено. Назва кошика: 3–63 символи, малі латинські літери, цифри, крапки й дефіси, на початку й у кінці — літера або цифра.',
+        unreachable: 'Місце недоступне, нічого не змінено. Сховище не відповідає. Перевірте адресу і чи досяжне сховище з сервера. (ECONNREFUSED)',
+      },
+    };
+    for (const lang of ['en', 'uk'] as const) {
+      const fake = new FakeBackups();
+      const { context, page } = await masterPage(fake, undefined, lang);
+      try {
+        await page.goto(`${base}/system/data`);
+        await page.getByTestId('backup-target-kind').selectOption('s3');
+        await page.getByTestId('backup-s3-endpoint').fill('https://s3.example.test');
+        await page.getByTestId('backup-s3-bucket').fill('Bad_Bucket');
+        await page.getByTestId('backup-s3-key-id').fill('AKIDEXAMPLE');
+        await page.getByTestId('backup-s3-secret').fill('secret-value');
+        await page.getByTestId('backup-save').click();
+        const error = page.getByTestId('backup-save-error');
+        await expect.poll(() => error.textContent()).toBe(want[lang].bucket);
+        fake.unreachable = true;
+        await page.getByTestId('backup-s3-bucket').fill('copies');
+        await page.getByTestId('backup-save').click();
+        await expect.poll(() => error.textContent()).toBe(want[lang].unreachable);
+        expect(await error.textContent()).not.toContain('хранилище');
+      } finally {
+        await context.close();
+      }
     }
   });
 
@@ -269,7 +381,7 @@ describe('Э90 «Данные»: блок «Копии»', () => {
       expect(await run.isDisabled()).toBe(true);
       expect(await page.getByTestId('backup-last').getAttribute('data-ok')).toBeNull();
       await expect.poll(() => page.getByTestId('backup-last').getAttribute('data-ok'), { timeout: 10_000 }).toBe('false');
-      expect(await page.getByTestId('backup-last').textContent()).toContain('pg_dump: connection refused');
+      expect(await page.getByTestId('backup-last').textContent()).toContain('failed: the database could not be read for the backup. (pg_dump: connection refused)');
       expect(await run.isDisabled()).toBe(false);
       expect(await page.getByTestId('backup-run-error').count()).toBe(0);
     } finally {
@@ -316,7 +428,15 @@ describe('Э90 «Данные»: блок «Копии»', () => {
     const fake = new FakeBackups();
     fake.state = {
       ...fake.state,
-      last: { at: '2026-12-14T03:00:00.000Z', name: '20261214T030000Z-0123456.dump', sizeBytes: 2048, ok: true, cleanupError: 'AccessDenied: delete not allowed' },
+      last: {
+        at: '2026-12-14T03:00:00.000Z',
+        name: '20261214T030000Z-0123456.dump',
+        sizeBytes: 2048,
+        ok: true,
+        cleanupError: 'старая копия не удалена: хранилище ответило (403 AccessDenied)',
+        cleanupErrorCode: 'storage-access-denied',
+        cleanupErrorDetail: '403 AccessDenied',
+      },
     };
     const { context, page } = await masterPage(fake);
     try {
@@ -325,7 +445,9 @@ describe('Э90 «Данные»: блок «Копии»', () => {
       await last.waitFor();
       expect(await last.getAttribute('data-ok')).toBe('true');
       expect(await last.textContent()).toContain('succeeded');
-      expect(await page.getByTestId('backup-cleanup-error').textContent()).toBe('old backups were not removed: AccessDenied: delete not allowed');
+      expect(await page.getByTestId('backup-cleanup-error').textContent()).toBe(
+        'old backups were not removed: the storage refused access. Check the key ID, the secret and the key’s rights to the bucket. (403 AccessDenied)',
+      );
       // Без cleanupError строки нет.
       fake.state = { ...fake.state, last: { at: '2026-12-14T03:00:00.000Z', name: 'x.dump', sizeBytes: 1, ok: true } };
       await page.reload();
@@ -359,14 +481,22 @@ describe('Э90 «Данные»: блок «Копии»', () => {
       fake.state = {
         ...fake.state,
         target: { kind: 's3', endpoint: 'https://s3.eu-central-1.example-storage.test', bucket: 'company-backups', accessKeyId: 'AKIDEXAMPLE', hasSecret: true },
-        last: { at: '2026-12-14T03:00:00.000Z', name: '20261214T030000Z-0123456789abcdef0123456789abcdef01234567.dump', sizeBytes: 3_500_000, ok: false, error: 'storage refused the write' },
+        last: {
+          at: '2026-12-14T03:00:00.000Z',
+          name: '20261214T030000Z-0123456789abcdef0123456789abcdef01234567.dump',
+          sizeBytes: 3_500_000,
+          ok: false,
+          error: 'копия не записана: хранилище ответило (507)',
+          errorCode: 'storage-refused',
+          errorDetail: '507',
+        },
       };
       const { context, page } = await masterPage(fake, viewport, 'uk');
       try {
         await page.goto(`${base}/system/data`);
         await page.getByTestId('backup-s3-endpoint').waitFor();
         expect(await page.getByTestId('backup-last').getAttribute('data-ok')).toBe('false');
-        expect(await page.getByTestId('backup-last').textContent()).toContain('не вдалося: storage refused the write');
+        expect(await page.getByTestId('backup-last').textContent()).toContain('не вдалося: сховище відхилило запит. (507)');
         expect(await page.getByTestId('backup-run').textContent()).toBe('Зробити копію зараз');
         const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
         expect(overflow, `горизонтальная прокрутка на ${viewport.width}px`).toBeLessThanOrEqual(0);

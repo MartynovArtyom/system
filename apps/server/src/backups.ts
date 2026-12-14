@@ -42,6 +42,45 @@ export interface BackupDeps {
   readonly now?: () => Date;
 }
 
+/**
+ * Коды причин (карточка 2.12, список — #143 7709770218). Экран показывает текст на языке человека по коду, техническую
+ * подробность — отдельным полем detail; фраза reason остаётся для журнала.
+ * 400 invalid — поля места копий; 400 target-unreachable и итог копии/очистки — TARGET_REASON_CODES из backup-store;
+ * только итог копии — dump-failed, interrupted, failed (незнакомая причина).
+ */
+export const INVALID_REASON_CODES = [
+  'kind-invalid',
+  'endpoint-missing',
+  'endpoint-unreadable',
+  'endpoint-credentials',
+  'endpoint-query',
+  'endpoint-http-public',
+  'endpoint-scheme',
+  'bucket-invalid',
+  'access-id-missing',
+  'prefix-invalid',
+  'secret-invalid',
+  'secret-missing',
+] as const;
+export type InvalidReasonCode = (typeof INVALID_REASON_CODES)[number];
+export const RESULT_ONLY_REASON_CODES = ['dump-failed', 'interrupted', 'failed'] as const;
+
+interface Reason {
+  readonly code: string;
+  readonly reason: string;
+  readonly detail?: string;
+}
+
+const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** Причина сбоя: TargetError несёт свой код; иное — код шага (dump-failed) или failed, сообщение — в подробность. */
+function reasonOf(err: unknown, fallback: 'dump-failed' | 'failed', aborted: boolean): Reason {
+  if (aborted) return { code: 'interrupted', reason: 'interrupted' };
+  if (err instanceof TargetError) return { code: err.reasonCode, reason: err.message, ...(err.detail ? { detail: err.detail } : {}) };
+  const message = messageOf(err);
+  return { code: fallback, reason: message, detail: message.slice(0, 500) };
+}
+
 const storeOf = (deps: BackupDeps, target: BackupTarget): BackupStore => (deps.storeFor ?? storeFor)(target, deps.dir);
 
 /**
@@ -56,29 +95,35 @@ export async function runBackup(deps: BackupDeps, run: Pick<JobRun, 'actor' | 's
     const file = join(work, name);
     let sizeBytes: number | null = null;
     let store: BackupStore;
+    let dumped = false;
     try {
       await deps.backups.dump(file, run.signal);
+      dumped = true;
       sizeBytes = (await stat(file)).size;
       store = storeOf(deps, await deps.backups.loadTarget());
       await store.put(name, file, run.signal);
     } catch (err) {
-      const reason = run.signal.aborted ? 'interrupted' : err instanceof Error ? err.message : String(err);
+      const why = reasonOf(err, dumped ? 'failed' : 'dump-failed', run.signal.aborted);
+      const result = { name, sizeBytes, ok: false, error: why.reason, errorCode: why.code, ...(why.detail ? { errorDetail: why.detail } : {}) };
       // Запись итога не должна прятать исходную причину: её сбой — в лог, наружу уходит причина копии.
-      await deps.backups.recordResult({ name, sizeBytes, ok: false, error: reason }, run.actor).catch((recordErr: unknown) => {
+      await deps.backups.recordResult(result, run.actor).catch((recordErr: unknown) => {
         console.error(`копии: итог неудачи не записан: ${recordErr instanceof Error ? recordErr.message : String(recordErr)}`);
       });
       throw err;
     }
-    let cleanupError: string | undefined;
+    let cleanup: Reason | undefined;
     try {
       const all = (await store.list(run.signal)).filter((b) => BACKUP_NAME.test(b.name));
       const old = all.slice(0, Math.max(0, all.length - BACKUP_KEEP)).filter((b) => b.name !== name);
       for (const b of old) await store.remove(b.name, run.signal);
     } catch (err) {
-      cleanupError = err instanceof Error ? err.message : String(err);
-      console.error(`копии: копия ${name} записана, старые не удалены: ${cleanupError}`);
+      cleanup = reasonOf(err, 'failed', run.signal.aborted);
+      console.error(`копии: копия ${name} записана, старые не удалены: ${cleanup.reason}`);
     }
-    await deps.backups.recordResult({ name, sizeBytes, ok: true, ...(cleanupError ? { cleanupError } : {}) }, run.actor);
+    const cleanupFields = cleanup
+      ? { cleanupError: cleanup.reason, cleanupErrorCode: cleanup.code, ...(cleanup.detail ? { cleanupErrorDetail: cleanup.detail } : {}) }
+      : {};
+    await deps.backups.recordResult({ name, sizeBytes, ok: true, ...cleanupFields }, run.actor);
   } finally {
     await rm(work, { recursive: true, force: true });
   }
@@ -101,9 +146,18 @@ function send(res: ServerResponse, status: number, body: unknown, head = false, 
 function lastView(last: BackupLast | null): Record<string, unknown> | null {
   if (!last) return null;
   const out: Record<string, unknown> = { at: last.at.toISOString(), name: last.name, sizeBytes: last.sizeBytes, ok: last.ok };
-  if (!last.ok && last.error) out['error'] = last.error;
+  if (!last.ok && last.error) {
+    out['error'] = last.error;
+    // Код причины для экрана (карточка 2.12); копия до 2.12 кода не имеет — экран покажет общий текст и фразу.
+    out['errorCode'] = last.errorCode ?? 'failed';
+    out['errorDetail'] = last.errorCode ? last.errorDetail : last.error;
+  }
   // Копия удалась, старые не удалились (#130 7707133231): отдельное поле, error — только у неудачной.
-  if (last.ok && last.cleanupError) out['cleanupError'] = last.cleanupError;
+  if (last.ok && last.cleanupError) {
+    out['cleanupError'] = last.cleanupError;
+    out['cleanupErrorCode'] = last.cleanupErrorCode ?? 'failed';
+    out['cleanupErrorDetail'] = last.cleanupErrorCode ? last.cleanupErrorDetail : last.cleanupError;
+  }
   return out;
 }
 
@@ -117,23 +171,23 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' ? v.trim(
 /** Ввод места копий: неполные или плохие поля — 400 с причиной. */
 export function parseTarget(body: unknown): BackupTargetInput {
   const b = (body ?? {}) as Record<string, unknown>;
-  const bad = (reason: string): never => {
-    throw new HttpError(400, { error: 'invalid', reason });
+  const bad = (reasonCode: InvalidReasonCode, reason: string): never => {
+    throw new HttpError(400, { error: 'invalid', reasonCode, reason });
   };
   if (b['kind'] === 'server') return { kind: 'server' };
-  if (b['kind'] !== 's3') return bad('kind: server или s3');
+  if (b['kind'] !== 's3') return bad('kind-invalid', 'kind: server или s3');
   const endpoint = str(b['endpoint']) ?? '';
   const bucket = str(b['bucket']) ?? '';
   const accessKeyId = str(b['accessKeyId']) ?? '';
   const prefix = b['prefix'] === undefined || b['prefix'] === null ? '' : str(b['prefix']);
   const secret = b['secretAccessKey'];
-  if (endpoint === '') bad('нет адреса хранилища');
+  if (endpoint === '') bad('endpoint-missing', 'нет адреса хранилища');
   const endpointProblem = checkEndpoint(endpoint);
-  if (endpointProblem) bad(endpointProblem);
-  if (!BUCKET.test(bucket)) bad('имя корзины: 3–63 знака, строчные латинские буквы, цифры, точка и дефис');
-  if (accessKeyId === '' || accessKeyId.length > 256) bad('нет идентификатора ключа');
-  if (prefix === undefined || prefix.length > 512) bad('префикс — строка до 512 знаков');
-  if (secret !== undefined && (typeof secret !== 'string' || secret === '' || secret.length > 512)) bad('секрет ключа — непустая строка');
+  if (endpointProblem) bad(endpointProblem.code, endpointProblem.reason);
+  if (!BUCKET.test(bucket)) bad('bucket-invalid', 'имя корзины: 3–63 знака, строчные латинские буквы, цифры, точка и дефис');
+  if (accessKeyId === '' || accessKeyId.length > 256) bad('access-id-missing', 'нет идентификатора ключа');
+  if (prefix === undefined || prefix.length > 512) bad('prefix-invalid', 'префикс — строка до 512 знаков');
+  if (secret !== undefined && (typeof secret !== 'string' || secret === '' || secret.length > 512)) bad('secret-invalid', 'секрет ключа — непустая строка');
   return {
     kind: 's3',
     endpoint: endpoint.replace(/\/+$/, ''),
@@ -175,7 +229,7 @@ export async function handleBackups(
       if (input.kind === 's3') {
         const current = await deps.backups.loadTarget();
         const secret = input.secretAccessKey ?? (current.kind === 's3' ? current.secretAccessKey : '');
-        if (secret === '') return send(res, 400, { error: 'invalid', reason: 'нет секрета ключа' });
+        if (secret === '') return send(res, 400, { error: 'invalid', reasonCode: 'secret-missing', reason: 'нет секрета ключа' });
         probeTarget = { kind: 's3', endpoint: input.endpoint, bucket: input.bucket, prefix: input.prefix, accessKeyId: input.accessKeyId, secretAccessKey: secret };
       } else {
         probeTarget = { kind: 'server' };
@@ -183,8 +237,8 @@ export async function handleBackups(
       try {
         await storeOf(deps, probeTarget).probe();
       } catch (err) {
-        const reason = err instanceof TargetError ? err.message : 'место недоступно';
-        return send(res, 400, { error: 'target-unreachable', reason });
+        const why = err instanceof TargetError ? { reasonCode: err.reasonCode, reason: err.message, ...(err.detail ? { detail: err.detail } : {}) } : { reasonCode: 'failed', reason: 'место недоступно' };
+        return send(res, 400, { error: 'target-unreachable', ...why });
       }
       const target = await deps.backups.saveTarget(input, { id: user.id, email: user.email ?? user.id });
       return send(res, 200, stateView(target, await deps.backups.last(viewer)));

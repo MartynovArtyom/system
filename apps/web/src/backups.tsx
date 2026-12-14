@@ -16,7 +16,7 @@ import {
   type JobView,
 } from './api';
 import { useApp } from './app-context';
-import type { Key } from './i18n';
+import { isKey, type Key } from './i18n';
 import { Link, Page } from './layout';
 
 export const DATA_PATH = '/system/data';
@@ -109,12 +109,27 @@ export function pollStep(count: PollCount, outcome: PollOutcome): { count: PollC
   return { count: next, verdict: lost ? 'lost' : 'wait' };
 }
 
-type SaveState = { kind: 'idle' } | { kind: 'saved' } | { kind: 'error'; message: Key; reason?: string | undefined };
+/**
+ * Причина отказа на языке человека (карточка 2.12, коды — #143 7709770218): известный код — свой текст, незнакомый —
+ * общий текст; техническая подробность (код ошибки системы, ответ хранилища) — в скобках, если сервер её дал.
+ */
+export function reasonText(tr: (k: Key) => string, code: string | undefined, detail?: string | null): string {
+  const key = `backupReason.${code ?? 'failed'}`;
+  const text = tr(isKey(key) ? key : 'backupReason.failed');
+  return detail ? `${text} (${detail})` : text;
+}
 
-function saveError(err: unknown): SaveState {
-  if (err instanceof ApiError && err.code === 'target-unreachable') return { kind: 'error', message: 'backupUnreachable', reason: err.reason };
-  if (err instanceof ApiError && err.status === 400) return { kind: 'error', message: 'backupFieldsMissing' };
-  return { kind: 'error', message: 'backupSaveFailed' };
+/** Причина отдельным предложением — с заглавной буквы. */
+export const asSentence = (text: string): string => text.charAt(0).toLocaleUpperCase() + text.slice(1);
+
+type SaveState = { kind: 'idle' } | { kind: 'saved' } | { kind: 'error'; message: Key; code?: string | undefined; detail?: string | undefined };
+
+export function saveError(err: unknown): SaveState {
+  if (!(err instanceof ApiError) || err.status !== 400) return { kind: 'error', message: 'backupSaveFailed' };
+  // Без кода (сервер старше 2.12) — общий текст, его фраза — подробностью.
+  const why = { code: err.reasonCode ?? 'failed', detail: err.reasonCode ? err.detail : err.reason };
+  if (err.code === 'target-unreachable') return { kind: 'error', message: 'backupUnreachable', ...why };
+  return { kind: 'error', message: 'backupNotSaved', ...why };
 }
 
 const POLL_MS = 1000;
@@ -140,11 +155,11 @@ function LastBackup(props: { last: BackupInfo | null }): ReactNode {
         {formatSize(last.sizeBytes, lang)}
         {' · '}
         <strong className={last.ok ? 'ok' : 'bad'}>{tr(last.ok ? 'backupOk' : 'backupFailed')}</strong>
-        {!last.ok && last.error ? `: ${last.error}` : null}
+        {!last.ok && last.error !== undefined ? `: ${reasonText(tr, last.errorCode, last.errorCode ? last.errorDetail : last.error)}` : null}
       </dd>
       {last.cleanupError !== undefined && (
         <dd className="bad" data-testid="backup-cleanup-error">
-          {tr('backupCleanupFailed')}: {last.cleanupError}
+          {tr('backupCleanupFailed')}: {reasonText(tr, last.cleanupErrorCode, last.cleanupErrorCode ? last.cleanupErrorDetail : last.cleanupError)}
         </dd>
       )}
     </dl>
@@ -346,8 +361,7 @@ export function DataScreen(): ReactNode {
             )}
             {save.kind === 'error' && (
               <p role="alert" className="save-error" data-testid="backup-save-error">
-                {tr(save.message)}
-                {save.reason ? ` ${save.reason}` : null}
+                {tr(save.message)} {asSentence(reasonText(tr, save.code, save.detail))}
               </p>
             )}
           </form>
