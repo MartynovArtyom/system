@@ -69,7 +69,7 @@ async function switchLanguage(page: Page, to: 'en' | 'uk'): Promise<void> {
   await page.goto(HOME);
   // Экран меняет язык сразу, а выбор пишет на сервер следом (Т04.23). Переход на другой адрес до ответа
   // обрывает запись, и сервер остаётся на прежнем языке, поэтому ждём ответ на запись выбора.
-  const saved = page.waitForResponse((r) => r.request().method() !== 'GET' && new URL(r.url()).pathname.startsWith('/api/'), { timeout: 10_000 });
+  const saved = page.waitForResponse((r) => r.request().method() === 'PUT' && new URL(r.url()).pathname === '/api/me/language', { timeout: 10_000 });
   await page.getByTestId(`lang-${to}`).click();
   await expect.poll(() => lang(page), { message: `переключатель на главном экране не сменил язык на ${to}` }).toBe(to);
   expect((await saved).ok(), `выбор языка ${to} не записан на сервере`).toBe(true);
