@@ -3,6 +3,7 @@ import { getMe, getTiles, NotSignedIn, putTiles, type Me } from './api';
 import { AppContext, type AppState } from './app-context';
 import { INSTALL_PATH, InstallScreen, LOGIN_PATH, LoginScreen, RECOVER_PATH, RecoverScreen } from './auth/screens';
 import { isLang, LANG_KEY, t, type Lang } from './i18n';
+import { JournalScreen } from './journal';
 import { INVITE_PREFIX, InviteScreen, PEOPLE_PATH, PeopleScreen } from './people/screens';
 import { replace, usePath } from './router';
 import {
@@ -48,6 +49,9 @@ function route(path: string, me: Me): ReactNode {
       return me.canOpenSystem ? <SecurityScreen /> : null;
     case '/system/services':
       return me.canOpenSystem ? <ServicesScreen /> : null;
+    case '/system/journal':
+      // Э87: право на журнал на этапе 2 — у Мастера (проверка — в ядре, здесь только экран).
+      return me.canOpenSystem ? <JournalScreen /> : null;
   }
   if (path.startsWith('/stub/')) return <StubScreen name={path.slice('/stub/'.length)} />;
   return null;

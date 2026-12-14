@@ -4,7 +4,9 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type pg from 'pg';
 import { betterAuth } from 'better-auth';
+import { APIError } from 'better-auth/api';
 import { hashPassword } from 'better-auth/crypto';
+import type { Journal } from './journal.js';
 import { loginCodePlugin, totpEnabled } from './login-code.js';
 
 /** Пароль: не короче 12 знаков, без правил состава (ASVS 5.0, уровень 2; решение тимлида в 1.3). */
@@ -148,6 +150,12 @@ async function loadSecret(pool: pg.Pool): Promise<string> {
   return value;
 }
 
+/**
+ * Что делать при открытии сессии (вход): запись в журнал до создания сессии (карточка 2.2).
+ * path — адрес Better Auth, на котором создаётся сессия (вход паролем, возврат от поставщика, шаг кода).
+ */
+export type BeforeSessionCreate = (session: { readonly userId: string }, path: string | undefined) => Promise<void>;
+
 /** Куда Better Auth ведёт браузер после входа через поставщика и при отказе. */
 export const SOCIAL_CALLBACK = '/home';
 export const SOCIAL_ERROR_CALLBACK = '/login?error=provider';
@@ -168,7 +176,12 @@ export function socialProvidersOptions(creds: ProviderCredentials) {
 }
 
 /** Настройки Better Auth. Отдельно — чтобы модульный тест проверял их без базы. */
-export function betterAuthOptions(pool: pg.Pool, secret: string, creds: ProviderCredentials = {}) {
+export function betterAuthOptions(
+  pool: pg.Pool,
+  secret: string,
+  creds: ProviderCredentials = {},
+  beforeSessionCreate?: BeforeSessionCreate,
+) {
   return {
     database: pool,
     secret,
@@ -192,6 +205,25 @@ export function betterAuthOptions(pool: pg.Pool, secret: string, creds: Provider
     // Частоту попыток ограничивает сервер (apps/server, свой учёт по адресу человека).
     rateLimit: { enabled: false },
     telemetry: { enabled: false },
+    // Вход без записи в журнал невозможен (Т13.02, #76 п. 2): запись идёт до создания сессии; не записалось —
+    // сессия не создаётся, вход отклонён.
+    ...(beforeSessionCreate
+      ? {
+          databaseHooks: {
+            session: {
+              create: {
+                before: async (session: { userId: string }, context: { path?: string } | null) => {
+                  try {
+                    await beforeSessionCreate(session, context?.path);
+                  } catch {
+                    throw new APIError('SERVICE_UNAVAILABLE', { message: 'journal-unavailable' });
+                  }
+                },
+              },
+            },
+          },
+        }
+      : {}),
     advanced: {
       // Идентификаторы записей — UUID (правило тимлида в #31): Better Auth отдаёт их выдачу базе.
       database: { generateId: 'uuid' as const },
@@ -202,9 +234,54 @@ export function betterAuthOptions(pool: pg.Pool, secret: string, creds: Provider
   };
 }
 
-/** Собрать вход поверх пула шва. Вызывается после миграций. */
-export async function createAuth(pool: pg.Pool): Promise<Auth> {
+const SIGN_IN_PATH = `${AUTH_BASE_PATH}/sign-in/email`;
+const SIGN_OUT_PATH = `${AUTH_BASE_PATH}/sign-out`;
+
+/** Ответ «журнал недоступен — действие отклонено». */
+function journalDown(): Response {
+  return new Response(JSON.stringify({ error: 'journal-unavailable' }), {
+    status: 503,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+  });
+}
+
+/** Введённый адрес из тела запроса входа (для записи о неудачном входе, Т13.01). */
+async function enteredEmail(request: Request): Promise<string> {
+  try {
+    const body = (await request.json()) as { email?: unknown } | null;
+    const email = typeof body?.email === 'string' ? body.email.trim() : '';
+    return email === '' ? '(empty)' : email;
+  } catch {
+    return '(unreadable)';
+  }
+}
+
+/**
+ * Собрать вход поверх пула шва. Вызывается после миграций. Каждое действие входа пишется в журнал
+ * в той же операции (карточка 2.2): журнал недоступен — действие отклоняется.
+ */
+export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth> {
   const secret = await loadSecret(pool);
+
+  async function emailOf(userId: string, client: pg.Pool | pg.PoolClient = pool): Promise<string> {
+    const r = await client.query<{ email: string }>('SELECT "email" FROM "user" WHERE "id" = $1', [userId]);
+    return r.rows[0]?.email ?? userId;
+  }
+
+  /**
+   * Вход пишется в журнал до создания сессии (карточка 2.2). Когда включён шаг кода (1.8), сессия после
+   * пароля или поставщика тут же гасится и создаётся снова после верного кода: записываем только её.
+   */
+  const recordSignIn: BeforeSessionCreate = async ({ userId }, path) => {
+    if ((path === '/sign-in/email' || path === '/callback/:id') && (await totpEnabled(pool))) return;
+    await journal.record({
+      action: 'auth.sign-in',
+      person: { id: userId, label: await emailOf(userId) },
+      object: { type: 'session', id: userId },
+      change: { session: { before: 'none', after: 'open' } },
+    });
+  };
+
   await pool.query('INSERT INTO "login_settings" DEFAULT VALUES ON CONFLICT ("single") DO NOTHING');
 
   async function loadCredentials(): Promise<ProviderCredentials> {
@@ -223,7 +300,7 @@ export async function createAuth(pool: pg.Pool): Promise<Auth> {
   }
 
   // Службы входа задаёт Мастер на ходу (Э84), а Better Auth берёт их при сборке: после изменения — пересборка.
-  const build = async () => betterAuth(betterAuthOptions(pool, secret, await loadCredentials()));
+  const build = async () => betterAuth(betterAuthOptions(pool, secret, await loadCredentials(), recordSignIn));
   let auth = await build();
 
   async function masterUserId(): Promise<string | null> {
@@ -247,7 +324,44 @@ export async function createAuth(pool: pg.Pool): Promise<Auth> {
   }
 
   return {
-    handle: (request) => auth.handler(request),
+    async handle(request) {
+      const path = new URL(request.url).pathname;
+      if (request.method === 'POST' && path === SIGN_OUT_PATH) {
+        // Выход: запись до закрытия сессии; не записалось — сессия остаётся, выход отклонён.
+        const session = await auth.api.getSession({ headers: request.headers });
+        if (session) {
+          try {
+            await journal.record({
+              action: 'auth.sign-out',
+              person: { id: session.user.id, label: session.user.email },
+              object: { type: 'session', id: session.user.id },
+              change: { session: { before: 'open', after: 'closed' } },
+            });
+          } catch {
+            return journalDown();
+          }
+        }
+        return auth.handler(request);
+      }
+      if (request.method === 'POST' && path === SIGN_IN_PATH) {
+        const copy = request.clone();
+        const response = await auth.handler(request);
+        if (response.status === 401 || response.status === 400) {
+          // Неудачный вход: человек не вошёл, в записи — введённый адрес (Т13.01). Пароль не пишется.
+          try {
+            await journal.record({
+              action: 'auth.sign-in-failed',
+              person: { id: null, label: await enteredEmail(copy) },
+              change: { reason: { after: 'wrong-email-or-password' } },
+            });
+          } catch {
+            return journalDown();
+          }
+        }
+        return response;
+      }
+      return auth.handler(request);
+    },
 
     async hasMaster() {
       return (await masterUserId()) !== null;
@@ -277,6 +391,13 @@ export async function createAuth(pool: pg.Pool): Promise<Auth> {
         );
         await client.query('INSERT INTO "installation" ("masterUserId") VALUES ($1)', [id]);
         await client.query('INSERT INTO "recovery_code" ("userId", "codeHash") VALUES ($1, $2)', [id, hashRecoveryCode(recoveryCode)]);
+        // Запись в журнал — до фиксации установки: не записалось — установка откатывается (Т13.18).
+        await journal.record({
+          action: 'install.completed',
+          person: { id, label: email },
+          object: { type: 'installation', id },
+          change: { master: { before: null, after: email }, installer: { before: 'open', after: 'closed' } },
+        });
         return id;
       });
       if (userId === undefined) return { ok: false, error: 'installed' };
@@ -301,6 +422,13 @@ export async function createAuth(pool: pg.Pool): Promise<Auth> {
           id,
           new Date(Date.now() + RESET_TTL_MS),
         ]);
+        // Код потрачен и заменён новым — это действие пишется в журнал до фиксации (сам код — нет).
+        await journal.record({
+          action: 'auth.recovered',
+          person: { id, label: await emailOf(id, client) },
+          object: { type: 'user', id },
+          change: { access: { before: 'lost', after: 'recovering' }, backup: { before: 'valid', after: 'replaced' } },
+        });
         return id;
       });
       if (userId === undefined) return { ok: false };
@@ -330,7 +458,16 @@ export async function createAuth(pool: pg.Pool): Promise<Auth> {
         // Пароль утрачен — значит, все прежние сессии гаснут.
         await client.query('DELETE FROM "session" WHERE "userId" = $1', [userId]);
         const u = await client.query<{ email: string }>('SELECT "email" FROM "user" WHERE "id" = $1', [userId]);
-        return u.rows[0]?.email;
+        const found = u.rows[0]?.email;
+        if (found !== undefined) {
+          await journal.record({
+            action: 'auth.recovered',
+            person: { id: userId, label: found },
+            object: { type: 'user', id: userId },
+            change: { access: { before: 'recovering', after: 'restored' }, sessions: { before: 'open', after: 'closed' } },
+          });
+        }
+        return found;
       });
       if (email === undefined) return null;
       // Вход тем же путём, что и с формы: Better Auth проверяет пароль и ставит cookie сессии.

@@ -1,6 +1,7 @@
 // Типы для scripts/check-db-seam.mjs (его тест — packages/db/src/seam.test.ts на TypeScript).
 export const SEAM_DIR: string;
 export const MIGRATIONS_DIR: string;
+export const JOURNAL_MIGRATIONS_DIR: string;
 export function isClientPackage(spec: string): boolean;
 export function looksLikeSql(text: string): boolean;
 export function codeViolations(path: string, source: string): string[];

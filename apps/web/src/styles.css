@@ -92,6 +92,22 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .auth-providers { display: grid; gap: 8px; margin-top: 16px; }
 .auth-or { text-align: center; color: var(--text-muted); font-size: var(--fs-s); margin: 16px 0 0; }
 
+/* Э87 Журнал (карточка 2.2) */
+.journal-filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+.journal-filters label { display: grid; gap: 4px; font-size: var(--fs-s); color: var(--text-muted); }
+.journal-filters input, .journal-filters select { font: inherit; min-height: 36px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); color: var(--text); }
+.journal-search input { min-width: 240px; }
+.journal { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 360px); gap: 24px; margin-top: 16px; }
+.journal-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 4px; }
+.journal-list button { width: 100%; display: grid; grid-template-columns: 1.2fr 1.4fr auto; gap: 12px; text-align: left; padding: 8px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-m); color: var(--text); }
+.journal-list li.selected button { border-color: var(--accent); }
+.journal-who { color: var(--text-muted); overflow-wrap: anywhere; }
+.journal-detail { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-l); padding: 16px; align-self: start; }
+.journal-detail dl { display: grid; gap: 4px; margin: 0; }
+.journal-detail dt { color: var(--text-muted); font-size: var(--fs-s); margin-top: 8px; }
+.journal-detail dd { margin: 0; overflow-wrap: anywhere; }
+.journal-fields { padding-left: 16px; margin: 4px 0 0; }
+@media (max-width: 800px) { .journal { grid-template-columns: 1fr; } }
 /* Люди, почтовый сервис (карточка 1.4); рамка блока сервиса — общая с 1.8 (.service) */
 .form-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
 .form-row label, .invite-link label { display: grid; gap: 4px; }
