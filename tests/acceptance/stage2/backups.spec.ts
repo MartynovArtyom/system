@@ -100,6 +100,11 @@ async function resetToServer(page: Page): Promise<void> {
   expect(res.status, 'Мастер не вернул место копий «на сервере установки»').toBe(200);
 }
 
+/** Возврат места «на сервере установки» после падения: без проверки ответа, чтобы причина падения осталась видна. */
+async function restoreServerQuietly(page: Page): Promise<void> {
+  await call(page, BACKUPS_TARGET_API, 'PUT', { kind: 'server' }).catch(() => undefined);
+}
+
 test('Т01.11, Т01.12: Мастер сохраняет место копий S3, «сделать сейчас» кладёт туда копию базы целиком; секрет ключа наружу не отдаётся', async ({ browser }) => {
   test.setTimeout(180_000);
   await ensureInstalled(browser);
@@ -108,47 +113,52 @@ test('Т01.11, Т01.12: Мастер сохраняет место копий S3
   try {
     await withLock('backup-target', async () => {
       const p = master.page;
-      const before = await backups(p);
-      expect(before.data.schedule?.everyDayAtUtc, 'расписание копий не «каждый день в 03:00 UTC»').toBe('03:00');
+      try {
+        const before = await backups(p);
+        expect(before.data.schedule?.everyDayAtUtc, 'расписание копий не «каждый день в 03:00 UTC»').toBe('03:00');
 
-      const bucket = `copies-${randomBytes(4).toString('hex')}`;
-      stub.ensureBucket(bucket);
-      const prefix = `system-${randomBytes(3).toString('hex')}`;
-      const secret = `secret-${randomBytes(16).toString('hex')}`;
-      const target = s3Target(stub, bucket, prefix, secret);
-      const saved = await call(p, BACKUPS_TARGET_API, 'PUT', target);
-      expect(saved.status, `место S3 не сохранено (${saved.text.slice(0, 300)})`).toBe(200);
-      expect(saved.text, 'ответ на сохранение места выдал секрет ключа').not.toContain(secret);
-      const got = json<Backups>(saved.text, `PUT ${BACKUPS_TARGET_API}`).target;
-      expect(got, 'сохранённое место не то, что ввёл Мастер').toMatchObject({
-        kind: 's3', endpoint: target.endpoint, bucket, prefix, accessKeyId: target.accessKeyId, hasSecret: true,
-      });
-      const read = await backups(p);
-      expect(read.text, 'GET копий выдал секрет ключа').not.toContain(secret);
-      expect(read.data.target).toMatchObject({ kind: 's3', bucket, prefix, hasSecret: true });
+        const bucket = `copies-${randomBytes(4).toString('hex')}`;
+        stub.ensureBucket(bucket);
+        const prefix = `system-${randomBytes(3).toString('hex')}`;
+        const secret = `secret-${randomBytes(16).toString('hex')}`;
+        const target = s3Target(stub, bucket, prefix, secret);
+        const saved = await call(p, BACKUPS_TARGET_API, 'PUT', target);
+        expect(saved.status, `место S3 не сохранено (${saved.text.slice(0, 300)})`).toBe(200);
+        expect(saved.text, 'ответ на сохранение места выдал секрет ключа').not.toContain(secret);
+        const got = json<Backups>(saved.text, `PUT ${BACKUPS_TARGET_API}`).target;
+        expect(got, 'сохранённое место не то, что ввёл Мастер').toMatchObject({
+          kind: 's3', endpoint: target.endpoint, bucket, prefix, accessKeyId: target.accessKeyId, hasSecret: true,
+        });
+        const read = await backups(p);
+        expect(read.text, 'GET копий выдал секрет ключа').not.toContain(secret);
+        expect(read.data.target).toMatchObject({ kind: 's3', bucket, prefix, hasSecret: true });
 
-      const ran = Date.now();
-      await runNow(p);
-      const last = (await backups(p)).data.last;
-      expect(last, 'после «сделать сейчас» нет последней копии').toBeTruthy();
-      expect(last?.ok, `последняя копия не удалась: ${JSON.stringify(last?.error ?? null)}`).toBe(true);
-      expect(new Date(last?.at ?? 0).getTime(), 'время последней копии раньше «сделать сейчас»').toBeGreaterThanOrEqual(ran - 60_000);
-      expect(last?.name ?? '', 'имя копии не «<время UTC>-<версия>.dump»').toMatch(new RegExp(`^\\d{8}T\\d{6}Z-${SHA || '[0-9a-f]{40}'}\\.dump$`));
+        const ran = Date.now();
+        await runNow(p);
+        const last = (await backups(p)).data.last;
+        expect(last, 'после «сделать сейчас» нет последней копии').toBeTruthy();
+        expect(last?.ok, `последняя копия не удалась: ${JSON.stringify(last?.error ?? null)}`).toBe(true);
+        expect(new Date(last?.at ?? 0).getTime(), 'время последней копии раньше «сделать сейчас»').toBeGreaterThanOrEqual(ran - 60_000);
+        expect(last?.name ?? '', 'имя копии не «<время UTC>-<версия>.dump»').toMatch(new RegExp(`^\\d{8}T\\d{6}Z-${SHA || '[0-9a-f]{40}'}\\.dump$`));
 
-      // Копия лежит в заглушке целиком: ключ = префикс + имя, размер совпадает, формат pg_dump (начало «PGDMP»).
-      const key = objectKey(prefix, last!.name);
-      const obj = stub.get(bucket, key);
-      expect(obj, `в хранилище нет объекта ${key}; есть: ${stub.keys(bucket).join(', ') || 'ничего'}`).toBeTruthy();
-      expect(obj!.body.length, 'размер объекта в хранилище не равен размеру последней копии').toBe(last!.sizeBytes);
-      expect(obj!.body.subarray(0, 5).toString('latin1'), 'объект копии не в пользовательском формате pg_dump').toBe('PGDMP');
-      expect(stub.keys(bucket, prefix).filter((k) => k !== key).every((k) => !k.endsWith('.dump')), 'кроме копии, в хранилище остался ещё один .dump (временное имя не убрано)').toBe(true);
+        // Копия лежит в заглушке целиком: ключ = префикс + имя, размер совпадает, формат pg_dump (начало «PGDMP»).
+        const key = objectKey(prefix, last!.name);
+        const obj = stub.get(bucket, key);
+        expect(obj, `в хранилище нет объекта ${key}; есть: ${stub.keys(bucket).join(', ') || 'ничего'}`).toBeTruthy();
+        expect(obj!.body.length, 'размер объекта в хранилище не равен размеру последней копии').toBe(last!.sizeBytes);
+        expect(obj!.body.subarray(0, 5).toString('latin1'), 'объект копии не в пользовательском формате pg_dump').toBe('PGDMP');
+        expect(stub.keys(bucket, prefix).filter((k) => k !== key).every((k) => !k.endsWith('.dump')), 'кроме копии, в хранилище остался ещё один .dump (временное имя не убрано)').toBe(true);
 
-      // Без нового секрета остаётся прежний (признак «задан»).
-      const again = await call(p, BACKUPS_TARGET_API, 'PUT', { ...target, secretAccessKey: undefined });
-      expect(again.status, 'место без нового секрета не сохранено').toBe(200);
-      expect(json<Backups>(again.text, `PUT ${BACKUPS_TARGET_API}`).target.hasSecret, 'без нового секрета прежний пропал').toBe(true);
-
-      await resetToServer(p);
+        // Без нового секрета остаётся прежний (признак «задан»).
+        const again = await call(p, BACKUPS_TARGET_API, 'PUT', { ...target, secretAccessKey: undefined });
+        expect(again.status, 'место без нового секрета не сохранено').toBe(200);
+        expect(json<Backups>(again.text, `PUT ${BACKUPS_TARGET_API}`).target.hasSecret, 'без нового секрета прежний пропал').toBe(true);
+        await resetToServer(p);
+      } finally {
+        // Место общее на установку: возвращается и при падении проверки, иначе на нём останется адрес закрытой заглушки.
+        // Здесь без своей проверки, чтобы не заслонить причину падения.
+        await restoreServerQuietly(p);
+      }
     });
   } finally {
     await master.context.close();
@@ -217,55 +227,58 @@ test('Т01.11, Т01.12: экран «Система → Данные» — Ма�
   try {
     await withLock('backup-target', async () => {
       const p = master.page;
-      await p.goto(SYSTEM);
-      const link = p.getByTestId('system-data-link');
-      await expect(link, 'в «Системе» нет пункта «Данные»').toBeVisible();
-      await link.click();
-      await expect(p, 'пункт «Данные» не ведёт на /system/data').toHaveURL(new RegExp(`${SYSTEM_DATA}$`));
-      await expect(p.getByTestId('backup-schedule'), 'на экране нет расписания 03:00 UTC').toContainText('03:00');
+      try {
+        await p.goto(SYSTEM);
+        const link = p.getByTestId('system-data-link');
+        await expect(link, 'в «Системе» нет пункта «Данные»').toBeVisible();
+        await link.click();
+        await expect(p, 'пункт «Данные» не ведёт на /system/data').toHaveURL(new RegExp(`${SYSTEM_DATA}$`));
+        await expect(p.getByTestId('backup-schedule'), 'на экране нет расписания 03:00 UTC').toContainText('03:00');
 
-      const bucket = `screen-${randomBytes(4).toString('hex')}`;
-      stub.ensureBucket(bucket);
-      const prefix = `screen-${randomBytes(3).toString('hex')}`;
-      const secret = `secret-${randomBytes(16).toString('hex')}`;
-      await p.getByTestId('backup-target-kind').selectOption('s3');
-      await p.getByTestId('backup-s3-endpoint').fill(stub.endpoint);
-      await p.getByTestId('backup-s3-bucket').fill(bucket);
-      await p.getByTestId('backup-s3-prefix').fill(prefix);
-      await p.getByTestId('backup-s3-key-id').fill('AKSCREEN');
-      await p.getByTestId('backup-s3-secret').fill(secret);
-      const saved = p.waitForResponse((r) => new URL(r.url()).pathname === BACKUPS_TARGET_API && r.request().method() === 'PUT');
-      await p.getByTestId('backup-save').click();
-      expect((await saved).status(), 'экран не сохранил место S3').toBe(200);
-      await expect(p.getByTestId('backup-save-error'), 'после удачного сохранения видна ошибка').toHaveCount(0);
-      expect((await backups(p)).data.target, 'сохранённое с экрана место не то').toMatchObject({ kind: 's3', endpoint: stub.endpoint, bucket, prefix, hasSecret: true });
-      await p.reload();
-      await expect(p.getByTestId('backup-target-kind'), 'после обновления экрана выбрано не сохранённое место S3').toHaveValue('s3');
-      await expect(p.getByTestId('backup-s3-secret'), 'поле секрета после сохранения не пустое').toHaveValue('');
-      expect(await p.content(), 'секрет ключа есть в странице').not.toContain(secret);
+        const bucket = `screen-${randomBytes(4).toString('hex')}`;
+        stub.ensureBucket(bucket);
+        const prefix = `screen-${randomBytes(3).toString('hex')}`;
+        const secret = `secret-${randomBytes(16).toString('hex')}`;
+        await p.getByTestId('backup-target-kind').selectOption('s3');
+        await p.getByTestId('backup-s3-endpoint').fill(stub.endpoint);
+        await p.getByTestId('backup-s3-bucket').fill(bucket);
+        await p.getByTestId('backup-s3-prefix').fill(prefix);
+        await p.getByTestId('backup-s3-key-id').fill('AKSCREEN');
+        await p.getByTestId('backup-s3-secret').fill(secret);
+        const saved = p.waitForResponse((r) => new URL(r.url()).pathname === BACKUPS_TARGET_API && r.request().method() === 'PUT');
+        await p.getByTestId('backup-save').click();
+        expect((await saved).status(), 'экран не сохранил место S3').toBe(200);
+        await expect(p.getByTestId('backup-save-error'), 'после удачного сохранения видна ошибка').toHaveCount(0);
+        expect((await backups(p)).data.target, 'сохранённое с экрана место не то').toMatchObject({ kind: 's3', endpoint: stub.endpoint, bucket, prefix, hasSecret: true });
+        await p.reload();
+        await expect(p.getByTestId('backup-target-kind'), 'после обновления экрана выбрано не сохранённое место S3').toHaveValue('s3');
+        await expect(p.getByTestId('backup-s3-secret'), 'поле секрета после сохранения не пустое').toHaveValue('');
+        expect(await p.content(), 'секрет ключа есть в странице').not.toContain(secret);
 
-      await p.getByTestId('backup-run').click();
-      let name = '';
-      await expect
-        .poll(async () => {
-          const last = (await backups(p)).data.last;
-          name = last?.ok && stub.get(bucket, objectKey(prefix, last.name)) ? last.name : '';
-          return name;
-        }, { message: 'после «Сделать копию сейчас» копия не появилась в хранилище за 60 с', timeout: 60_000 })
-        .not.toBe('');
-      const lastBox = p.getByTestId('backup-last');
-      await expect(lastBox, 'на экране нет имени последней копии').toContainText(name, { timeout: 15_000 });
-      await expect(lastBox, 'последняя копия на экране не отмечена удачной').toHaveAttribute('data-ok', 'true');
+        await p.getByTestId('backup-run').click();
+        let name = '';
+        await expect
+          .poll(async () => {
+            const last = (await backups(p)).data.last;
+            name = last?.ok && stub.get(bucket, objectKey(prefix, last.name)) ? last.name : '';
+            return name;
+          }, { message: 'после «Сделать копию сейчас» копия не появилась в хранилище за 60 с', timeout: 60_000 })
+          .not.toBe('');
+        const lastBox = p.getByTestId('backup-last');
+        await expect(lastBox, 'на экране нет имени последней копии').toContainText(name, { timeout: 15_000 });
+        await expect(lastBox, 'последняя копия на экране не отмечена удачной').toHaveAttribute('data-ok', 'true');
 
-      // Недоступное место: ошибка видна, сохранённое место прежнее.
-      const before = (await backups(p)).data.target;
-      await p.getByTestId('backup-s3-endpoint').fill(UNREACHABLE);
-      await p.getByTestId('backup-s3-secret').fill(secret);
-      await p.getByTestId('backup-save').click();
-      await expect(p.getByTestId('backup-save-error'), 'ошибка недоступного места не видна').toBeVisible({ timeout: 30_000 });
-      expect((await backups(p)).data.target, 'после ошибки место копий изменилось').toEqual(before);
-
-      await resetToServer(p);
+        // Недоступное место: ошибка видна, сохранённое место прежнее.
+        const before = (await backups(p)).data.target;
+        await p.getByTestId('backup-s3-endpoint').fill(UNREACHABLE);
+        await p.getByTestId('backup-s3-secret').fill(secret);
+        await p.getByTestId('backup-save').click();
+        await expect(p.getByTestId('backup-save-error'), 'ошибка недоступного места не видна').toBeVisible({ timeout: 30_000 });
+        expect((await backups(p)).data.target, 'после ошибки место копий изменилось').toEqual(before);
+        await resetToServer(p);
+      } finally {
+        await restoreServerQuietly(p);
+      }
     });
   } finally {
     await master.context.close();
