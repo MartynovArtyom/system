@@ -1,5 +1,5 @@
-// Э90 «Система → Данные» (карточка 2.5э; Т01.11, Т01.12): на этапе 2 один блок — «Копии».
-// Блоки «Выгрузки» и «Код личного» не показываются, пока их нет (выгрузки — не этап 2, код личного — карточка 2.4).
+// Э90 «Система → Данные» (карточка 2.5э; Т01.11, Т01.12): на этапе 2 блоки «Копии» и «Код личного» (карточка 2.4э).
+// Блока «Выгрузки» нет, пока нет выгрузок (не этап 2).
 // Адреса — договор карточки 2.5 (#130); метки data-testid — договор с тестировщиком (#131).
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
@@ -18,6 +18,7 @@ import {
 import { useApp } from './app-context';
 import { isKey, type Key } from './i18n';
 import { Link, Page } from './layout';
+import { PersonalKeyBlock } from './personal-key';
 
 export const DATA_PATH = '/system/data';
 
@@ -383,6 +384,7 @@ export function DataScreen(): ReactNode {
           </>
         )}
       </section>
+      <PersonalKeyBlock />
       <Link to="/system" testId="system-data-back">
         {tr('backToSystem')}
       </Link>
