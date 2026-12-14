@@ -95,15 +95,24 @@ const MASTER_CREDENTIALS = 'master-credentials';
 const READERS = () => join(stateDir(), 'master-readers');
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Кто держит замок: pid; -1 — замок взят, держатель ещё не записан; undefined — замка нет. */
+/**
+ * Кто держит замок: pid живого держателя; -1 — замок только что взят, держатель ещё не записан;
+ * undefined — замка нет или он брошен (держатель умер, либо держатель не записан дольше 3 минут —
+ * такой замок withLock снимает как брошенный).
+ */
 function lockOwner(name: string): number | undefined {
   const lock = join(stateDir(), `${name}.lock`);
-  if (!existsSync(lock)) return undefined;
+  let pid: number;
   try {
-    return Number(readFileSync(join(lock, 'owner'), 'utf8')) || -1;
+    pid = Number(readFileSync(join(lock, 'owner'), 'utf8'));
   } catch {
-    return existsSync(lock) ? -1 : undefined;
+    try {
+      return Date.now() - statSync(lock).mtimeMs > 180_000 ? undefined : -1;
+    } catch {
+      return undefined; // замка нет
+    }
   }
+  return pid > 0 && alive(pid) ? pid : undefined;
 }
 
 function alive(pid: number): boolean {
@@ -161,12 +170,15 @@ export async function withMasterCredentials<T>(fn: () => Promise<T>): Promise<T>
     const lock = join(stateDir(), `${MASTER_CREDENTIALS}.lock`);
     const deadline = Date.now() + 60_000;
     for (;;) {
-      const foreign = existsSync(READERS())
-        ? readdirSync(READERS()).filter((f) => {
-            const pid = Number(f.split('-')[0]);
-            return pid !== process.pid && alive(pid);
-          })
-        : [];
+      const foreign: string[] = [];
+      for (const f of existsSync(READERS()) ? readdirSync(READERS()) : []) {
+        const pid = Number(f.split('-')[0]);
+        if (pid === process.pid) continue;
+        // Доля упавшего процесса: удаляем. Процессы прогона живут весь прогон, а каталог состояния —
+        // свой у каждого прогона, так что чужой процесс с тем же pid сюда долю не пишет.
+        if (!alive(pid)) rmSync(join(READERS(), f), { force: true });
+        else foreign.push(f);
+      }
       if (foreign.length === 0) break;
       if (Date.now() > deadline) throw new Error(`сессии Мастера в других процессах не закрылись за 60 с: ${foreign.length}`);
       const now = new Date();
