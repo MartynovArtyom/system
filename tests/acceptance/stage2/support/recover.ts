@@ -27,11 +27,12 @@ export async function recoverMaster(browser: Browser): Promise<void> {
       const password = newPassword();
       await page.getByTestId('recover-new-password').fill(password);
       writeState({ ...readState(), pendingPassword: password });
+      // Сначала запас обращений: помощник может ждать окно предела, а ожидания ниже идут по 15 с с момента создания.
+      await spendRecover('password');
       const passwordSet = page
         .waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/recover/password', { timeout: 15_000 })
         .then(() => undefined);
       const leftRecover = page.waitForURL((u) => u.pathname !== RECOVER, { timeout: 15_000 }).then(() => undefined);
-      await spendRecover('password');
       await page.getByTestId('recover-set-password').click();
       await Promise.any([passwordSet, leftRecover]).catch(() => {
         throw new Error('после «Сохранить пароль» нет ни ответа POST /api/recover/password, ни ухода с /recover');

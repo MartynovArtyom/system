@@ -115,13 +115,14 @@ test('Т03.06: при утраченном пароле ввод запасно�
     writeState({ ...readState(), pendingPassword: password });
     // Ждём, пока смена пароля дойдёт до сервера (ответ POST /api/recover/password или уход с /recover),
     // и только потом проверяем вход: перезагрузка в expectSignedIn могла оборвать неотправленный запрос (#28, 7679839650).
+    // Сначала запас обращений: помощник может ждать окно предела, а ожидания ниже идут по 15 с с момента создания.
+    await spendRecover('password');
     const passwordSet = page
       .waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/recover/password', { timeout: 15_000 })
       .then(() => undefined);
     const leftRecover = page
       .waitForURL((u) => u.pathname !== RECOVER, { timeout: 15_000 })
       .then(() => undefined);
-    await spendRecover('password');
     await page.getByTestId('recover-set-password').click();
     await Promise.any([passwordSet, leftRecover]).catch(() => {
       throw new Error('после «Сохранить пароль» нет ни ответа POST /api/recover/password, ни ухода с /recover');

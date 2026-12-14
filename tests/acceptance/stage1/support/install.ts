@@ -143,6 +143,20 @@ const heldContexts = new WeakSet<BrowserContext>();
 let openReaders = 0;
 let readerSeq = 0;
 
+/** Сколько читатель ждёт чужое восстановление. */
+const READER_WAIT_MS = 150_000;
+
+/** Внутри теста или хука — даёт тесту время на ожидание; вне их test.info() бросает, тогда без продления. */
+function extendTestTimeout(ms: number): void {
+  let info: ReturnType<typeof test.info> | undefined;
+  try {
+    info = test.info();
+  } catch {
+    info = undefined;
+  }
+  info?.setTimeout(info.timeout + ms);
+}
+
 /**
  * Доля читателя: пока контекст открыт, восстановление в другом процессе ждёт. Новая доля ждёт,
  * пока идёт чужое восстановление (если у процесса уже есть открытая доля — не ждёт, иначе взаимная блокировка).
@@ -160,14 +174,21 @@ export async function holdMasterSession(context: BrowserContext): Promise<void> 
     openReaders -= 1;
   });
   openReaders += 1;
-  const deadline = Date.now() + 60_000;
+  // Писатель держит замок до 60 с на ожидание чужих сессий и до 65 с на окно предела восстановления
+  // (support/recover-budget.ts), поэтому читатель ждёт до 150 с и на это время продлевает тест.
+  const deadline = Date.now() + READER_WAIT_MS;
+  let extended = false;
   for (;;) {
     writeFileSync(file, '');
     const owner = lockOwner(MASTER_CREDENTIALS);
     if (closed) rmSync(file, { force: true });
     if (closed || owner === undefined || owner === process.pid || openReaders > 1) return;
     rmSync(file, { force: true });
-    if (Date.now() > deadline) throw new Error('восстановление Мастера в другом процессе не закончилось за 60 с');
+    if (Date.now() > deadline) throw new Error(`восстановление Мастера в другом процессе не закончилось за ${READER_WAIT_MS / 1000} с`);
+    if (!extended) {
+      extended = true;
+      extendTestTimeout(READER_WAIT_MS);
+    }
     await sleep(200);
   }
 }
@@ -177,14 +198,7 @@ export async function holdMasterSession(context: BrowserContext): Promise<void> 
  * Берёт замок «master-credentials», затем ждёт, пока закроются сессии Мастера в других процессах.
  */
 export async function withMasterCredentials<T>(fn: () => Promise<T>): Promise<T> {
-  // Внутри теста или хука — даём тесту время на ожидание; вне их test.info() бросает, тогда без продления.
-  let info: ReturnType<typeof test.info> | undefined;
-  try {
-    info = test.info();
-  } catch {
-    info = undefined;
-  }
-  info?.setTimeout(info.timeout + 60_000);
+  extendTestTimeout(60_000);
   return withLock(MASTER_CREDENTIALS, async () => {
     const lock = join(stateDir(), `${MASTER_CREDENTIALS}.lock`);
     const deadline = Date.now() + 60_000;
