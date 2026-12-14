@@ -6,6 +6,7 @@ import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { useApp } from './app-context';
 import { getLoginSettings, saveProvider, setTotpEnabled, type LoginSettings, type Provider } from './auth/api';
 import { Page } from './layout';
+import { MailServiceBlock } from './people/screens';
 
 const SYSTEM_CRUMB = { label: 'systemTitle', to: '/system' } as const;
 
@@ -184,7 +185,7 @@ function ProviderBlock({ provider, settings, onSaved }: { provider: Provider; se
   );
 }
 
-/** Э84 Сторонние сервисы: блоки служб входа; каждый блок открывает свою форму. */
+/** Э84 Сторонние сервисы: блоки служб входа (1.8) и почтового сервиса (1.4); каждый блок открывает свою форму. */
 export function ServicesScreen(): ReactNode {
   const { tr } = useApp();
   const [load, setSettings] = useLoginSettings();
@@ -204,6 +205,8 @@ export function ServicesScreen(): ReactNode {
           ))}
         </ul>
       </section>
+      {/* Почтовый сервис (карточка 1.4): самостоятельный блок рядом со службами входа. */}
+      <MailServiceBlock />
     </Page>
   );
 }

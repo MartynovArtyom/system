@@ -282,6 +282,7 @@ const ROOM_GROUPS: { key: Key; rooms: string[] }[] = [
 
 /** Комнаты, у которых уже есть свой экран; остальные ведут на честную заглушку. */
 const ROOM_PAGES: Record<string, string> = {
+  people: '/system/people', // Э81, карточка 1.4
   security: '/system/security', // Э88, карточка 1.8
   services: '/system/services', // Э84, карточка 1.8 (почта — карточка 1.4)
   journal: '/system/journal', // Э87, карточка 2.2

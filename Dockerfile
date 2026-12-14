@@ -1,17 +1,19 @@
-# Сборка: компилируем шов к базе и сервер, собираем рабочие зависимости сервера и интерфейс (apps/web).
+# Сборка: компилируем шов к базе, почту (SMTP-клиент, карточка 1.4) и сервер, собираем рабочие зависимости сервера и интерфейс (apps/web).
 FROM node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS build
 WORKDIR /app
 RUN npm install -g pnpm@10.28.0
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY apps/server/package.json apps/server/
 COPY packages/db/package.json packages/db/
+COPY packages/mail/package.json packages/mail/
 COPY apps/web/package.json apps/web/
 RUN pnpm install --frozen-lockfile
 COPY packages/db packages/db
+COPY packages/mail packages/mail
 COPY apps/server apps/server
 COPY apps/web apps/web
-RUN pnpm --filter @system/db build && pnpm --filter @system/server build && pnpm --filter @system/web build
-# Сервер с одними рабочими зависимостями (pg, node-pg-migrate, @system/db с миграциями), без dev и исходников.
+RUN pnpm --filter @system/db build && pnpm --filter @system/mail build && pnpm --filter @system/server build && pnpm --filter @system/web build
+# Сервер с одними рабочими зависимостями (pg, node-pg-migrate, @system/db с миграциями, @system/mail), без dev и исходников.
 RUN pnpm --filter @system/server deploy --legacy --prod /out
 
 # Запуск: только скомпилированный код и рабочие зависимости.
