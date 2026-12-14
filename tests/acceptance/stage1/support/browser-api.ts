@@ -1,6 +1,7 @@
 // Код внутри page.evaluate исполняется в браузере: для его типов подключена библиотека DOM.
 /// <reference lib="dom" />
-import { expect, type Page, type Response } from '@playwright/test';
+import { expect, request as playwrightRequest, type Page, type Response } from '@playwright/test';
+import { INSTALL, LOGIN, RECOVER } from './paths';
 
 // Запрос к серверу Системы из самой страницы (fetch в браузере), а не клиентом запросов Playwright.
 // Почему: cookie сессии ставится с признаком Secure (решение 1.3), и клиент запросов Playwright по http
@@ -35,10 +36,17 @@ export async function browserFetch(
   );
 }
 
+/** Пути /api/, открытые без входа: вход, установка, восстановление (общий список для тестов прав). */
+export const OPEN_API_PREFIXES = ['/api/auth/', '/api/install', '/api/recover', '/api/login/'];
+
 /**
- * Убедиться, что сессия страницы доходит до сервера через browserFetch: записать успешные запросы чтения
- * интерфейса к /api/ (fetch/xhr, тот же адрес) во время action и повторить первый — он обязан пройти (2xx).
- * Вызывается перед ожиданием отказа, чтобы отказ значил «нет права», а не «не вошёл».
+ * Убедиться, что сессия страницы доходит до сервера через browserFetch, перед ожиданием отказа, чтобы
+ * отказ значил «нет права», а не «не вошёл». Три опоры:
+ * 1) после action страница не на входе, установке или восстановлении;
+ * 2) из успешных запросов чтения интерфейса к /api/ во время action (fetch/xhr, тот же адрес) берутся
+ *    только закрытые: не из OPEN_API_PREFIXES и такие, что без cookie сервер отвечает 401/403
+ *    (так отсеиваются открытые пути вроде оформления экрана входа); /api/me — первым, если он есть;
+ * 3) этот запрос из страницы (browserFetch) обязан пройти (2xx).
  */
 export async function expectSessionCarried(page: Page, who: string, action: () => Promise<void>): Promise<void> {
   const seen: string[] = [];
@@ -46,7 +54,7 @@ export async function expectSessionCarried(page: Page, who: string, action: () =
     const req = r.request();
     const u = new URL(r.url());
     if (!['fetch', 'xhr'].includes(req.resourceType()) || req.method() !== 'GET' || !r.ok()) return;
-    if (!u.pathname.startsWith('/api/') || u.pathname.startsWith('/api/auth/')) return;
+    if (!u.pathname.startsWith('/api/') || OPEN_API_PREFIXES.some((p) => u.pathname.startsWith(p))) return;
     if (page.url() && u.origin !== new URL(page.url()).origin) return;
     seen.push(u.pathname + u.search);
   };
@@ -57,8 +65,25 @@ export async function expectSessionCarried(page: Page, who: string, action: () =
   } finally {
     page.off('response', onResponse);
   }
-  expect(seen.length, `${who}: интерфейс не сделал ни одного успешного запроса чтения к /api/ — не на чем проверить, что сессия доходит`).toBeGreaterThan(0);
-  const check = await browserFetch(page, seen[0]!);
-  expect(check.status, `${who}: свой разрешённый запрос ${seen[0]} из страницы не прошёл — сессия не дошла до сервера`).toBeGreaterThanOrEqual(200);
-  expect(check.status, `${who}: свой разрешённый запрос ${seen[0]} из страницы не прошёл — сессия не дошла до сервера`).toBeLessThan(300);
+  const at = new URL(page.url());
+  expect([LOGIN, INSTALL, RECOVER], `${who}: после перехода страница на ${at.pathname} — вход не сохранился`).not.toContain(at.pathname);
+
+  const candidates = [...new Set(seen)].sort((a, b) => Number(b.startsWith('/api/me')) - Number(a.startsWith('/api/me')));
+  const anon = await playwrightRequest.newContext({ baseURL: at.origin });
+  let closed: string | undefined;
+  try {
+    for (const path of candidates) {
+      const res = await anon.get(path, { maxRedirects: 0, failOnStatusCode: false });
+      if ([401, 403].includes(res.status())) {
+        closed = path;
+        break;
+      }
+    }
+  } finally {
+    await anon.dispose();
+  }
+  expect(closed, `${who}: среди запросов чтения интерфейса к /api/ (${candidates.join(', ') || 'нет'}) нет закрытого без входа — не на чем проверить, что сессия доходит`).toBeTruthy();
+  const check = await browserFetch(page, closed!);
+  expect(check.status, `${who}: свой разрешённый запрос ${closed} из страницы не прошёл — сессия не дошла до сервера`).toBeGreaterThanOrEqual(200);
+  expect(check.status, `${who}: свой разрешённый запрос ${closed} из страницы не прошёл — сессия не дошла до сервера`).toBeLessThan(300);
 }
