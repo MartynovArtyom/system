@@ -50,6 +50,13 @@ describe.skipIf(url === '')('очередь заданий на настояще
     return { queue, journal };
   }
 
+  /** Дождаться, чтобы до конца текущей минуты по часам базы оставалось не меньше needSeconds. */
+  async function inOneMinute(needSeconds: number): Promise<void> {
+    const r = await admin.query<{ s: number }>('SELECT extract(second FROM now())::float8 AS s');
+    const left = 60 - Number(r.rows[0]?.s ?? 0);
+    if (left < needSeconds) await sleep(Math.ceil(left * 1000) + 500);
+  }
+
   beforeAll(async () => {
     await server.connect();
     await server.query(`DROP DATABASE IF EXISTS ${OWN_DB} WITH (FORCE)`);
@@ -243,6 +250,12 @@ describe.skipIf(url === '')('очередь заданий на настояще
           runs += 1;
         },
       });
+    // Запуски расписания привязаны к минутам часов базы: на границе минуты законно приходит следующий запуск,
+    // и тогда заданий честно два (так тест падал под нагрузкой, карточка 2.11, #142). Пачка от простоя —
+    // это 30 заданий сразу, а не второе через минуту. Поэтому весь тест, от постановки расписания до проверки,
+    // держим внутри одной минуты по часам базы: если до её конца меньше 20 с, ждём начала следующей.
+    // Тест идёт около 4 с даже при полной загрузке машины, так что 20 с — запас 5 раз.
+    await inOneMinute(20);
     const a = await executor(define);
     await a.queue.schedule('test.tick', { everyMinutes: 1 });
     await a.queue.stop();

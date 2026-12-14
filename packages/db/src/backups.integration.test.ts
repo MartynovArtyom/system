@@ -27,7 +27,15 @@ const urlOf = (db: string): string => {
   return u.toString();
 };
 
-describe.skipIf(url === '')('резервные копии на настоящем PostgreSQL', () => {
+/**
+ * Предел каждого теста копий (карточка 2.11, #142). Тест поднимает установку (все миграции и Мастер с
+ * хешированием пароля), снимает копию pg_dump и поднимает её pg_restore; без местных инструментов версии базы
+ * каждый из них — отдельный docker run. Шёл до 2,1 с при сборке рядом и упирался в общий предел 5 с при полной
+ * загрузке машины. 60 с — запас больше 10 раз именно на эти тяжёлые шаги.
+ */
+const BACKUP_TEST_TIMEOUT_MS = 60_000;
+
+describe.skipIf(url === '')('резервные копии на настоящем PostgreSQL', { timeout: BACKUP_TEST_TIMEOUT_MS }, () => {
   const server = new pg.Client({ connectionString: url });
   let work: string;
 
