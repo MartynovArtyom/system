@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Browser, BrowserContext, Request as PwRequest } from '@playwright/test';
+import type { Browser, BrowserContext, Request as PwRequest, Response as PwResponse } from '@playwright/test';
 import { expect, test } from '../../support/test';
 import { browserFetch, expectSessionCarried } from './support/browser-api';
 import { expectSignedIn, newPassword, runInstaller, submitLogin, type MasterState } from './support/install';
@@ -244,12 +244,12 @@ test('Т01.04: из установки А нельзя найти или отк�
     // Чтение не гонится с таймером: оно кончается либо телом, либо событием requestfailed этого запроса
     // (тело оборвано). Непрочитанные тела считаются и пишутся в отчёт; тело ответа по адресу с id обязано
     // быть прочитано. Если чтение не кончилось за 30 с — тест падает, а не идёт дальше без него.
-    type Read = { path: string; done: Promise<'read' | 'failed'> };
+    type Read = { path: string; req: PwRequest; done: Promise<'read' | 'failed'> };
     let reads: Read[] = [];
     const unread: string[] = [];
     const failedSignals = new Map<PwRequest, () => void>();
     pageB.on('requestfailed', (req) => failedSignals.get(req)?.());
-    pageB.on('response', (r) => {
+    const onResponse = (r: PwResponse) => {
       const u = new URL(r.url());
       const kind = r.request().resourceType();
       if (u.origin !== new URL(B.base).origin || r.request().method() !== 'GET' || !r.ok()) return;
@@ -265,8 +265,9 @@ test('Т01.04: из установки А нельзя найти или отк�
         },
         () => 'failed' as const,
       );
-      reads.push({ path, done: Promise.race([body, failed]) });
-    });
+      reads.push({ path, req: r.request(), done: Promise.race([body, failed]) });
+    };
+    pageB.on('response', onResponse);
     const settleReads = async () => {
       const batch = reads;
       reads = [];
@@ -279,6 +280,7 @@ test('Т01.04: из установки А нельзя найти или отк�
       ]).finally(() => clearTimeout(deadline));
       expect(outcome, `чтение тел ответов ${B.name} не закончилось за 30 с: ${batch.map((r) => r.path).join(', ')}`).not.toBeNull();
       for (const r of outcome!) if (r.how === 'failed') unread.push(r.path);
+      for (const r of batch) failedSignals.delete(r.req);
     };
     // Те же помощники входа, что везде; между их действиями документ дочитывается до следующего перехода.
     const settle = async () => {
@@ -294,6 +296,9 @@ test('Т01.04: из установки А нельзя найти или отк�
       await pageB.waitForLoadState('networkidle');
       await settleReads();
     }
+    // Ответы, пришедшие после последнего дочитывания, тоже дочитываются; дальше страница Б не слушается.
+    pageB.off('response', onResponse);
+    await settleReads();
     test.info().annotations.push({ type: 'непрочитанные тела', description: `${unread.length}${unread.length ? `: ${unread.join(', ')}` : ''}` });
     console.log(`Т01.04: непрочитанных тел ответов ${B.name}: ${unread.length}${unread.length ? ` (${unread.join(', ')})` : ''}`);
     const unreadWithId = unread.filter((path) => idPathsB.has(path));
