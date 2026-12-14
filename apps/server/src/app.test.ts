@@ -70,6 +70,14 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     },
     openPeople: () => unusedPeople,
     openThings: () => unusedThings,
+    openJobs: () => ({
+      define: () => undefined,
+      start: async () => undefined,
+      stop: async () => undefined,
+      enqueue: async () => '00000000-0000-4000-8000-000000000002',
+      schedule: async () => undefined,
+      list: async () => [],
+    }),
     async close() {},
   };
   return db;

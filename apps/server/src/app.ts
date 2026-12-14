@@ -14,13 +14,14 @@ import {
   type UserLanguageStore,
 } from './appearance.js';
 // Клиент базы и SQL живут в @system/db (шов, карточка 1.1); здесь — функции и типы, которые он отдаёт.
-import { journalOptionsFromEnv, type Database } from '@system/db';
+import { journalOptionsFromEnv, type Database, type JobQueue } from '@system/db';
 import { canOpenSystem, nobody, whoAmIFromSession, type WhoAmI } from './auth.js';
 import { createRoutes, type Routes } from './routes.js';
 import { DEFAULT_BRAND, sendManifest, sendServiceWorker } from './pwa.js';
 import { isSpaPath, serveStatic, serveSpaIndex } from './static.js';
 import { dbTileStore, memoryTileStore, saveTiles, tilesFor, type TileStore } from './tiles.js';
 import { handleJournal, isJournalPath, type JournalReader } from './journal.js';
+import { defineSelftest, handleJobs, isJobsPath } from './jobs.js';
 
 /** Полный хеш правки git: SHA-1 (40 знаков) или SHA-256 (64 знака), строчные hex. */
 export const FULL_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -57,6 +58,8 @@ export interface HandlerOptions {
   userLanguageStore?: UserLanguageStore;
   /** Чтение журнала (карточка 2.2); без него /api/journal отвечает 503. */
   journal?: JournalReader;
+  /** Очередь заданий (карточка 2.3); без неё /api/system/jobs отвечает 503. */
+  jobs?: JobQueue;
   /** Прошла ли установка (есть Мастер). Без неё установка считается прошедшей. */
   installed?: () => Promise<boolean>;
 }
@@ -266,6 +269,16 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
       return;
     }
 
+    // Очередь заданий: список и тестовое задание, только Мастер (карточка 2.3).
+    if (isJobsPath(path)) {
+      handleJobs(req, res, path, method, ctx.whoAmI, options.jobs).catch((err: unknown) => {
+        console.error(err);
+        if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+        else res.end();
+      });
+      return;
+    }
+
     // Только свои адреса API; прочих адресов нет вовсе (POST — 405, GET — 404 ниже), вход для этого не нужен.
     if (API_PATHS.has(path)) {
       handleApi(req, res, path, method, ctx).catch((err: unknown) => {
@@ -429,7 +442,7 @@ export async function startServer(
   env: NodeJS.ProcessEnv,
   db: Database,
   options: StartOptions = {},
-): Promise<{ server: Server; version: string }> {
+): Promise<{ server: Server; version: string; jobs: JobQueue }> {
   const version = resolveVersion(env);
   await migrateWithRetry(db, options);
   // Журнал — до входа: действие входа без записи в журнал невозможно (карточка 2.2).
@@ -439,6 +452,10 @@ export async function startServer(
   const appearanceStore = dbAppearanceStore(db.openAppearance(journal));
   // Экраны входа сразу на языке встречи (Т04.22).
   const routes = createRoutes({ auth, people: db.openPeople(journal), things: db.openThings(journal), webRoot, pageLanguage: async () => (await appearanceStore.get()).language });
+  // Очередь заданий (карточка 2.3): схема уже стоит (migrate), задания берутся с момента старта.
+  const jobs = db.openJobs(journal);
+  defineSelftest(jobs);
+  await jobs.start();
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
     createHandler(version, async () => (await db.isReady()) && (await journal.isReady()), routes, {
@@ -448,10 +465,11 @@ export async function startServer(
       appearanceStore,
       userLanguageStore: dbUserLanguageStore(db),
       journal,
+      jobs,
       installed: () => auth.hasMaster(),
     }),
   );
   server.listen(port, env['HOST']);
   await once(server, 'listening');
-  return { server, version };
+  return { server, version, jobs };
 }

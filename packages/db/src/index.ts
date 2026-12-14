@@ -10,6 +10,7 @@ import { isUuid, openJournalStore, type Journal, type JournalOptions } from './j
 import { createPeople, type People } from './people.js';
 import { createAppearance, type AppearanceRepository } from './appearance.js';
 import { createThings, type Things } from './things.js';
+import { QUEUE_MIGRATIONS_DIR, createJobQueue, migrateQueue, queueMigrated, type JobQueue, type JobQueueOptions } from './queue.js';
 
 export { databaseConfigFromEnv, type DatabaseConfig } from './config.js';
 export {
@@ -69,6 +70,21 @@ export {
   type Person,
 } from './people.js';
 export { INVITE_TTL_MS, type InviteState } from './invite-token.js';
+export {
+  QUEUE_MIGRATIONS_DIR,
+  QUEUE_SCHEMA,
+  JobsForbiddenError,
+  cronFor,
+  listQueueMigrations,
+  type JobActor,
+  type JobDefinition,
+  type JobInfo,
+  type JobQueue,
+  type JobQueueOptions,
+  type JobRun,
+  type JobSchedule,
+  type JobState,
+} from './queue.js';
 export { appearanceChange, type AppearanceRepository, type StoredAppearance } from './appearance.js';
 export {
   DEFAULT_VISIBILITY,
@@ -128,6 +144,11 @@ function unavailable(err: unknown): Error {
 export interface DatabaseOptions {
   /** Папка миграций; по умолчанию миграции пакета. Другая — только для тестов. */
   readonly migrationsDir?: string;
+  /**
+   * Папка схемы очереди (pg-boss); null — не ставить. По умолчанию — папка пакета, а если задана своя
+   * migrationsDir (тесты с частью миграций) — не ставить.
+   */
+  readonly queueMigrationsDir?: string | null;
   /** Куда писать сообщения; по умолчанию console. */
   readonly log?: (message: string) => void;
 }
@@ -177,6 +198,11 @@ export interface Database {
   openAppearance(journal: Journal): AppearanceRepository;
   /** Вещи, категории и доступ (карточка 2.1); правило «кто открывает» внутри; действия пишутся в журнал (2.2). */
   openThings(journal: Journal): Things;
+  /**
+   * Очередь заданий (карточка 2.3): pg-boss за швом; схема — из migrate(). Постановка, сбой и завершение — в журнал.
+   * Список заданий — только Мастеру (проверка внутри).
+   */
+  openJobs(journal: Journal, options?: JobQueueOptions): JobQueue;
   /** Закрыть соединения. */
   close(): Promise<void>;
 }
@@ -192,10 +218,18 @@ export async function listMigrations(dir: string = DEFAULT_MIGRATIONS_DIR): Prom
 
 export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = {}): Database {
   const dir = options.migrationsDir ?? DEFAULT_MIGRATIONS_DIR;
+  const queueDir = options.queueMigrationsDir !== undefined ? options.queueMigrationsDir : options.migrationsDir ? null : QUEUE_MIGRATIONS_DIR;
   const log = options.log ?? ((m: string) => console.log(m));
   const pool = new pg.Pool(toPoolConfig(config));
   // Обрыв простаивающего соединения (база перезапустилась) не должен ронять сервер.
   pool.on('error', (err) => log(`база: соединение оборвалось: ${err.message}`));
+
+  // Право на журнал и список заданий на этапе 2 — Мастер, тот, кого создал установщик (роли с правами — этап 10).
+  const isMasterViewer = async (viewer: { id: string }): Promise<boolean> => {
+    if (!isUuid(viewer.id)) return false;
+    const r = await pool.query('SELECT 1 FROM "installation" WHERE "masterUserId" = $1', [viewer.id]);
+    return r.rowCount !== 0;
+  };
 
   return {
     tiles: {
@@ -260,6 +294,8 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
           log: () => undefined,
         });
         const names = done.map((m) => m.name);
+        // Схема очереди (pg-boss) — после основных миграций: таблицу отметок ставит основная миграция.
+        if (queueDir !== null) names.push(...(await migrateQueue(client, queueDir)));
         log(names.length === 0 ? 'база: новых миграций нет' : `база: применены миграции ${names.join(', ')}`);
         return names;
       } catch (err) {
@@ -276,20 +312,14 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
         if (table.rows[0]?.t == null) return false;
         const applied = await pool.query<{ name: string }>(`SELECT name FROM ${MIGRATIONS_TABLE}`);
         const have = new Set(applied.rows.map((r) => r.name));
-        return expected.every((name) => have.has(name));
+        return expected.every((name) => have.has(name)) && (queueDir === null || (await queueMigrated(pool, queueDir)));
       } catch {
         return false;
       }
     },
 
     openJournal(journalOptions = {}) {
-      // Право на журнал на этапе 2 — Мастер, тот, кого создал установщик (роли с правами — этап 10).
-      const isMaster = async (viewer: { id: string }): Promise<boolean> => {
-        if (!isUuid(viewer.id)) return false;
-        const r = await pool.query('SELECT 1 FROM "installation" WHERE "masterUserId" = $1', [viewer.id]);
-        return r.rowCount !== 0;
-      };
-      return openJournalStore(config, pool, isMaster, journalOptions, log);
+      return openJournalStore(config, pool, isMasterViewer, journalOptions, log);
     },
 
     openAuth(journal) {
@@ -306,6 +336,10 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
     openThings(journal) {
       return createThings(pool, journal);
+    },
+
+    openJobs(journal, jobOptions = {}) {
+      return createJobQueue(config, pool, journal, isMasterViewer, { log, ...jobOptions });
     },
 
     async close() {

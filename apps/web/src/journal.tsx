@@ -24,6 +24,9 @@ export const JOURNAL_ACTIONS = [
   'thing.access-granted',
   'thing.access-revoked',
   'category.created',
+  'job.queued',
+  'job.failed',
+  'job.completed',
 ] as const;
 
 /**
@@ -64,6 +67,10 @@ export const JOURNAL_FIELDS = [
   'shared-with',
   'name',
   'parent',
+  'job',
+  'state',
+  'attempt',
+  'schedule',
 ] as const;
 export const JOURNAL_VALUES = [
   'none',
@@ -96,8 +103,13 @@ export const JOURNAL_VALUES = [
   'personal',
   'public',
   'hidden',
+  'active',
+  'retry',
+  'failed',
+  'completed',
+  'interrupted',
 ] as const;
-export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category'] as const;
+export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */
 export const JOURNAL_SETTINGS = ['mail', 'login', 'login-google', 'login-microsoft', 'appearance'] as const;
 export const JOURNAL_VIA = ['agent', 'process', 'system'] as const;

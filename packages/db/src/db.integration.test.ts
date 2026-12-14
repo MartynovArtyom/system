@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { DB_UNAVAILABLE, DEFAULT_MIGRATIONS_DIR, listMigrations, openDatabase } from './index.js';
+import { DB_UNAVAILABLE, DEFAULT_MIGRATIONS_DIR, listMigrations, listQueueMigrations, openDatabase } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
@@ -21,6 +21,8 @@ describe.skipIf(url === '')('шов к базе на настоящем PostgreS
   const admin = new pg.Client({ connectionString: url });
 
   async function resetSchema(): Promise<void> {
+    // Схема очереди (pg-boss, карточка 2.3) живёт рядом с public и ставится той же migrate().
+    await admin.query('DROP SCHEMA IF EXISTS pgboss CASCADE');
     await admin.query('DROP SCHEMA public CASCADE');
     await admin.query('CREATE SCHEMA public');
   }
@@ -43,13 +45,15 @@ describe.skipIf(url === '')('шов к базе на настоящем PostgreS
     try {
       expect(await db.isReady()).toBe(false);
       const applied = await db.migrate();
-      expect(applied).toEqual(await listMigrations(DEFAULT_MIGRATIONS_DIR));
+      // Сначала основные миграции, затем схема очереди (pg-boss).
+      expect(applied).toEqual([...(await listMigrations(DEFAULT_MIGRATIONS_DIR)), ...(await listQueueMigrations())]);
       expect(await db.isReady()).toBe(true);
       // Т01.01: после установки нет ни одного пользовательского документа, подключения и чужой настройки.
       // С карточки 1.3 схема содержит таблицы входа; записей в них после миграций нет.
       expect(await tables()).toContain('pgmigrations');
       for (const table of await tables()) {
-        if (table === 'pgmigrations') continue;
+        // Учёт миграций: основных и схемы очереди.
+        if (table === 'pgmigrations' || table === 'queue_migration') continue;
         const rows = await admin.query(`SELECT 1 FROM "${table}"`);
         expect(rows.rowCount, table).toBe(0);
       }
@@ -76,7 +80,7 @@ describe.skipIf(url === '')('шов к базе на настоящем PostgreS
     const b = openDatabase({ connectionString: url }, { log: quiet });
     try {
       const [ra, rb] = await Promise.all([a.migrate(), b.migrate()]);
-      expect([...ra, ...rb].sort()).toEqual(await listMigrations(DEFAULT_MIGRATIONS_DIR));
+      expect([...ra, ...rb].sort()).toEqual([...(await listMigrations(DEFAULT_MIGRATIONS_DIR)), ...(await listQueueMigrations())].sort());
       expect(await a.isReady()).toBe(true);
     } finally {
       await a.close();
@@ -106,7 +110,8 @@ describe.skipIf(url === '')('шов к базе на настоящем PostgreS
         }
         const after = openDatabase({ connectionString: url }, { log: quiet });
         try {
-          expect(await after.migrate(), `обновление со списка из ${k}`).toEqual(order.slice(k));
+          // Схема очереди ставится, если её ещё нет (до карточки 2.3 её не было).
+          expect(await after.migrate(), `обновление со списка из ${k}`).toEqual([...order.slice(k), ...(await listQueueMigrations())]);
           expect(await after.isReady()).toBe(true);
         } finally {
           await after.close();

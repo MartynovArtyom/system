@@ -37,6 +37,9 @@ export const JOURNAL_ACTIONS = [
   'thing.access-granted',
   'thing.access-revoked',
   'category.created',
+  'job.queued',
+  'job.failed',
+  'job.completed',
 ] as const;
 export type JournalAction = (typeof JOURNAL_ACTIONS)[number];
 
