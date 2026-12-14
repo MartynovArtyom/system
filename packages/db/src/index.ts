@@ -10,6 +10,7 @@ import { createAuth, type Auth } from './auth.js';
 export { databaseConfigFromEnv, type DatabaseConfig } from './config.js';
 export {
   AUTH_BASE_PATH,
+  INSTALL_PENDING_TTL_MS,
   LOGIN_PROVIDERS,
   MAX_PASSWORD_LENGTH,
   SOCIAL_CALLBACK,

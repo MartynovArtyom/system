@@ -13,6 +13,8 @@ export const MIN_PASSWORD_LENGTH = 12;
 export const MAX_PASSWORD_LENGTH = 128;
 /** Сколько живёт разрешение задать новый пароль после верного запасного кода. */
 export const RESET_TTL_MS = 15 * 60 * 1000;
+/** Сколько установщик помнит неподтверждённый шаг «запасной код» (карточка 1.12). */
+export const INSTALL_PENDING_TTL_MS = 60 * 60 * 1000;
 /** Путь обработчика Better Auth. */
 export const AUTH_BASE_PATH = '/api/auth';
 
@@ -24,7 +26,7 @@ export interface SignedInUser {
 }
 
 export type CreateMasterResult =
-  | { readonly ok: true; readonly userId: string; readonly recoveryCode: string }
+  | { readonly ok: true; readonly userId: string; readonly recoveryCode: string; readonly installToken: string }
   | { readonly ok: false; readonly error: 'installed' | 'bad-email' | 'bad-password' };
 
 export type RedeemResult = { readonly ok: true; readonly resetToken: string; readonly newCode: string } | { readonly ok: false };
@@ -36,6 +38,15 @@ export interface Auth {
   hasMaster(): Promise<boolean>;
   /** Установщик: создать первого Мастера и выдать запасной код. Второй раз — отказ 'installed'. */
   createMaster(email: string, password: string): Promise<CreateMasterResult>;
+  /**
+   * Карточка 1.12: шаг «запасной код» установщика ещё не подтверждён в этом браузере (по installToken из createMaster).
+   * Пока не подтверждён и токен жив (INSTALL_PENDING_TTL_MS), установщик возвращает на шаг с кодом.
+   */
+  installPending(installToken: string): Promise<boolean>;
+  /** Возврат на шаг: выпускает новый запасной код, прежний гаснет. null — токен неверен, истёк или шаг подтверждён. */
+  reissueInstallCode(installToken: string): Promise<string | null>;
+  /** «Я сохранил код»: шаг подтверждён, токен гаснет. */
+  confirmInstallCode(installToken: string): Promise<void>;
   /**
    * Запасной код: верный код гасится, сразу выдаётся новый (показывается один раз) и разрешение
    * задать новый пароль. Неверный — { ok: false }.
@@ -131,6 +142,8 @@ export function isValidPassword(password: string): boolean {
 
 const SECRET_NAME = 'auth';
 const RESET_PREFIX = 'master-recovery-reset:';
+/** Неподтверждённый шаг «запасной код» установщика: в базе только хеш токена браузера, сам код — только хешем. */
+const INSTALL_PENDING_PREFIX = 'install-pending:';
 /** Замок установщика: два одновременных запроса не создают двух Мастеров. */
 const INSTALL_LOCK_KEY = 1_797_090_001;
 
@@ -258,6 +271,7 @@ export async function createAuth(pool: pg.Pool): Promise<Auth> {
       // Хеш — средствами Better Auth (тем же, которым он проверяет пароль при входе).
       const passwordHash = await hashPassword(password);
       const recoveryCode = generateRecoveryCode();
+      const installToken = randomBytes(32).toString('base64url');
       const userId = await inTransaction(async (client) => {
         await client.query('SELECT pg_advisory_xact_lock($1)', [INSTALL_LOCK_KEY]);
         const installed = await client.query('SELECT 1 FROM "installation"');
@@ -275,10 +289,41 @@ export async function createAuth(pool: pg.Pool): Promise<Auth> {
         );
         await client.query('INSERT INTO "installation" ("masterUserId") VALUES ($1)', [id]);
         await client.query('INSERT INTO "recovery_code" ("userId", "codeHash") VALUES ($1, $2)', [id, hashRecoveryCode(recoveryCode)]);
+        await client.query('INSERT INTO "verification" ("identifier", "value", "expiresAt") VALUES ($1, $2, $3)', [
+          INSTALL_PENDING_PREFIX + hashToken(installToken),
+          id,
+          new Date(Date.now() + INSTALL_PENDING_TTL_MS),
+        ]);
         return id;
       });
       if (userId === undefined) return { ok: false, error: 'installed' };
-      return { ok: true, userId, recoveryCode };
+      return { ok: true, userId, recoveryCode, installToken };
+    },
+
+    async installPending(installToken) {
+      if (installToken === '') return false;
+      const r = await pool.query('SELECT 1 FROM "verification" WHERE "identifier" = $1 AND "expiresAt" > now()', [
+        INSTALL_PENDING_PREFIX + hashToken(installToken),
+      ]);
+      return r.rowCount === 1;
+    },
+
+    async reissueInstallCode(installToken) {
+      if (installToken === '') return null;
+      const code = generateRecoveryCode();
+      // Одним запросом: код меняется только у Мастера этой установки и только при живом неподтверждённом шаге.
+      const r = await pool.query(
+        `UPDATE "recovery_code" AS rc SET "codeHash" = $2, "createdAt" = now()
+         FROM "verification" AS v, "installation" AS i
+         WHERE v."identifier" = $1 AND v."expiresAt" > now() AND rc."userId" = i."masterUserId" AND v."value" = rc."userId"::text`,
+        [INSTALL_PENDING_PREFIX + hashToken(installToken), hashRecoveryCode(code)],
+      );
+      return r.rowCount === 1 ? code : null;
+    },
+
+    async confirmInstallCode(installToken) {
+      if (installToken === '') return;
+      await pool.query('DELETE FROM "verification" WHERE "identifier" = $1', [INSTALL_PENDING_PREFIX + hashToken(installToken)]);
     },
 
     async redeemRecoveryCode(code) {

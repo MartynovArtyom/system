@@ -4,7 +4,7 @@
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, join, normalize, sep } from 'node:path';
-import { AUTH_BASE_PATH, LOGIN_PROVIDERS, SOCIAL_CALLBACK, SOCIAL_ERROR_CALLBACK, type Auth, type LoginProvider } from '@system/db';
+import { AUTH_BASE_PATH, INSTALL_PENDING_TTL_MS, LOGIN_PROVIDERS, SOCIAL_CALLBACK, SOCIAL_ERROR_CALLBACK, type Auth, type LoginProvider } from '@system/db';
 import { RateLimiter, RULES } from './rate-limit.js';
 
 /** Адреса экранов, которые отдают страницу интерфейса (совпадают с tests/acceptance/stage1/support/paths.ts). */
@@ -64,6 +64,28 @@ class HttpError extends Error {
 function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
   res.end(JSON.stringify(body));
+}
+
+/**
+ * Cookie неподтверждённого шага «запасной код» установщика (карточка 1.12): только для адресов установщика,
+ * недоступна скриптам страницы и чужим сайтам. В ней случайный токен; в базе — только его хеш.
+ */
+export const INSTALL_COOKIE = 'system_install';
+const INSTALL_PATH_PREFIX = '/api/install';
+
+function installCookie(value: string, maxAgeSeconds: number): string {
+  return `${INSTALL_COOKIE}=${value}; Path=${INSTALL_PATH_PREFIX}; Max-Age=${maxAgeSeconds}; HttpOnly; Secure; SameSite=Strict`;
+}
+
+function installToken(req: IncomingMessage): string {
+  for (const part of (req.headers.cookie ?? '').split(';')) {
+    const [name, ...rest] = part.trim().split('=');
+    if (name === INSTALL_COOKIE) {
+      const value = rest.join('=');
+      return /^[A-Za-z0-9_-]{20,100}$/.test(value) ? value : '';
+    }
+  }
+  return '';
 }
 
 /** Адрес человека: из CF-Connecting-IP (сервер доступен только через туннель Cloudflare), иначе адрес соединения. */
@@ -200,16 +222,39 @@ export function createRoutes(options: RoutesOptions): Routes {
 
     if (path === '/api/install') {
       if (method === 'GET') {
-        // Э04: открыт ли установщик (только пока нет ни одного Мастера).
-        sendJson(res, 200, { open: !(await auth.hasMaster()) });
+        // Э04: открыт ли установщик (только пока нет ни одного Мастера). pending — этот браузер создал Мастера
+        // и ещё не подтвердил «код сохранён»: установщик вернёт его на шаг с кодом (карточка 1.12).
+        const open = !(await auth.hasMaster());
+        sendJson(res, 200, !open && (await auth.installPending(installToken(req))) ? { open, pending: true } : { open });
         return;
       }
       if (method !== 'POST') throw new HttpError(405, { error: 'method' }, { Allow: 'GET, POST' });
       const body = await readJson(req);
       const result = await auth.createMaster(str(body['email']), str(body['password']));
       if (!result.ok) throw new HttpError(result.error === 'installed' ? 409 : 400, { error: result.error });
-      // Код уходит в ответ один раз и больше нигде не выводится (Т03.08).
-      sendJson(res, 201, { recoveryCode: result.recoveryCode });
+      // Код уходит в ответ один раз и больше нигде не выводится (Т03.08); в базе — только хеш.
+      sendJson(res, 201, { recoveryCode: result.recoveryCode }, {
+        'Set-Cookie': installCookie(result.installToken, Math.floor(INSTALL_PENDING_TTL_MS / 1000)),
+      });
+      return;
+    }
+
+    if (path === '/api/install/code') {
+      // Возврат на шаг с кодом тем же браузером: выпускается новый код, прежний гаснет (показанный не хранится).
+      if (method !== 'POST') throw new HttpError(405, { error: 'method' }, { Allow: 'POST' });
+      await readJson(req);
+      const code = await auth.reissueInstallCode(installToken(req));
+      if (code === null) throw new HttpError(409, { error: 'installed' });
+      sendJson(res, 200, { recoveryCode: code });
+      return;
+    }
+
+    if (path === '/api/install/saved') {
+      // «Я сохранил код»: шаг подтверждён, cookie установщика гаснет.
+      if (method !== 'POST') throw new HttpError(405, { error: 'method' }, { Allow: 'POST' });
+      await readJson(req);
+      await auth.confirmInstallCode(installToken(req));
+      sendJson(res, 200, { ok: true }, { 'Set-Cookie': installCookie('', 0) });
       return;
     }
 
@@ -304,6 +349,8 @@ export function createRoutes(options: RoutesOptions): Routes {
       (PAGES as readonly string[]).includes(path) ||
       path.startsWith('/assets/') ||
       path === '/api/install' ||
+      path === '/api/install/code' ||
+      path === '/api/install/saved' ||
       path.startsWith('/api/recover/') ||
       path === LOGIN_PROVIDERS_PATH ||
       path === LOGIN_SETTINGS_PATH ||

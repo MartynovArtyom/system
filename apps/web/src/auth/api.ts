@@ -26,7 +26,13 @@ const post = <T>(path: string, data: unknown): Promise<ApiResult<T>> =>
   call<T>(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
 
 /** Э04: открыт ли установщик (пока нет ни одного Мастера). */
-export const installStatus = (): Promise<ApiResult<{ open: boolean }>> => call('/api/install');
+export const installStatus = (): Promise<ApiResult<{ open: boolean; pending?: boolean }>> => call('/api/install');
+
+/** Э04, карточка 1.12: возврат на шаг «запасной код» тем же браузером — новый код, прежний гаснет. */
+export const reissueInstallCode = (): Promise<ApiResult<{ recoveryCode: string }>> => post('/api/install/code', {});
+
+/** Э04: «я сохранил код» — шаг подтверждён, установщик больше на него не вернёт. */
+export const confirmInstallCode = (): Promise<ApiResult<unknown>> => post('/api/install/saved', {});
 
 /** Э04, шаг 1: создать Мастера; в ответе — запасной код, один раз. */
 export const createMaster = (email: string, password: string): Promise<ApiResult<{ recoveryCode: string }>> =>

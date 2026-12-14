@@ -18,6 +18,8 @@ function fakeAuth() {
   const calls: string[] = [];
   const bodies: string[] = [];
   let master = false;
+  const pending = new Set<string>();
+  let reissued = 0;
   let user: SignedInUser | null = null;
   let totp = false;
   const auth: Auth = {
@@ -40,7 +42,18 @@ function fakeAuth() {
       calls.push('createMaster');
       if (master) return { ok: false, error: 'installed' };
       master = true;
-      return { ok: true, userId: '00000000-0000-4000-8000-000000000000', recoveryCode: 'AAAA-BBBB' };
+      pending.add('install-token-0123456789abcdef');
+      return { ok: true, userId: '00000000-0000-4000-8000-000000000000', recoveryCode: 'AAAA-BBBB', installToken: 'install-token-0123456789abcdef' };
+    },
+    async installPending(token) {
+      return pending.has(token);
+    },
+    async reissueInstallCode(token) {
+      calls.push('reissue');
+      return pending.has(token) ? `CODE-${++reissued}` : null;
+    },
+    async confirmInstallCode(token) {
+      pending.delete(token);
     },
     async redeemRecoveryCode(code) {
       calls.push('redeem');
@@ -139,6 +152,29 @@ describe('маршруты входа', () => {
     const second = await post('/api/install', { email: 'other@example.com', password: 'p'.repeat(16) });
     expect(second.status).toBe(409);
     expect(JSON.stringify(await second.json())).not.toContain('AAAA');
+  });
+
+  it('установщик (карточка 1.12): тот же браузер до «код сохранён» получает новый код, другой — нет', async () => {
+    const first = await post('/api/install', { email: 'm@example.com', password: 'p'.repeat(16) });
+    expect(first.status).toBe(201);
+    const setCookie = first.headers.get('set-cookie') ?? '';
+    expect(setCookie).toMatch(/^system_install=install-token-0123456789abcdef; Path=\/api\/install; Max-Age=3600; HttpOnly; Secure; SameSite=Strict$/);
+    const cookie = { cookie: 'system_install=install-token-0123456789abcdef' };
+    expect(await (await fetch(`${base}/api/install`, { headers: cookie })).json()).toEqual({ open: false, pending: true });
+    expect(await (await fetch(`${base}/api/install`)).json()).toEqual({ open: false });
+    // Без cookie и с чужой cookie — нового кода нет.
+    expect((await post('/api/install/code', {})).status).toBe(409);
+    expect((await post('/api/install/code', {}, { cookie: 'system_install=forged-token-0123456789abcdef' })).status).toBe(409);
+    const again = await post('/api/install/code', {}, cookie);
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual({ recoveryCode: 'CODE-1' });
+    // Чужой сайт не может попросить новый код от имени браузера.
+    expect((await post('/api/install/code', {}, { ...cookie, origin: 'https://evil.example' })).status).toBe(403);
+    const saved = await post('/api/install/saved', {}, cookie);
+    expect(saved.status).toBe(200);
+    expect(saved.headers.get('set-cookie')).toContain('system_install=; Path=/api/install; Max-Age=0');
+    expect(await (await fetch(`${base}/api/install`, { headers: cookie })).json()).toEqual({ open: false });
+    expect((await post('/api/install/code', {}, cookie)).status).toBe(409);
   });
 
   it('свой API берёт только JSON и только со своего адреса', async () => {
