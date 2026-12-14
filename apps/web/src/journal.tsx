@@ -81,6 +81,7 @@ export const JOURNAL_FIELDS = [
   'backup-prefix',
   'backup-access-id',
   'backup-secret',
+  'cleanup-error',
 ] as const;
 export const JOURNAL_VALUES = [
   'none',

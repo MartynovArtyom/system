@@ -206,6 +206,13 @@ describe.skipIf(url === '')('резервные копии на настояще
         ['backup.failed', 'master@example.com'],
       ]);
       expect(done[1]?.change?.['reason']).toEqual({ after: 'нет места' });
+      expect(await backups.last(master)).toMatchObject({ cleanupError: null });
+      // Копия записана, старые не удалились: удача с причиной очистки, error пуст (#130 7707133231).
+      await backups.recordResult({ name: 'z.dump', sizeBytes: 7, ok: true, cleanupError: 'старые не удалены' }, { kind: 'system' });
+      expect(await backups.last(master)).toMatchObject({ name: 'z.dump', ok: true, error: null, cleanupError: 'старые не удалены' });
+      const last = journal.records.at(-1);
+      expect(last?.action).toBe('backup.completed');
+      expect(last?.change?.['cleanup-error']).toEqual({ after: 'старые не удалены' });
     });
   });
 });

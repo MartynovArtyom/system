@@ -14,7 +14,12 @@ import { stubWhoAmI } from './whoami-stub.test.js';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 
-function fakeBackups(): Backups & { saved: BackupTargetInput[]; results: { result: BackupResult; actor: JobActor }[]; target: BackupTarget } {
+function fakeBackups(): Backups & {
+  saved: BackupTargetInput[];
+  results: { result: BackupResult; actor: JobActor }[];
+  target: BackupTarget;
+  lastValue: BackupLast | null;
+} {
   const state = {
     saved: [] as BackupTargetInput[],
     results: [] as { result: BackupResult; actor: JobActor }[],
@@ -46,7 +51,14 @@ function fakeBackups(): Backups & { saved: BackupTargetInput[]; results: { resul
     },
     async recordResult(result: BackupResult, actor: JobActor) {
       state.results.push({ result, actor });
-      state.lastValue = { at: new Date('2026-12-14T03:00:09Z'), name: result.name, sizeBytes: result.sizeBytes, ok: result.ok, error: result.error ?? null };
+      state.lastValue = {
+        at: new Date('2026-12-14T03:00:09Z'),
+        name: result.name,
+        sizeBytes: result.sizeBytes,
+        ok: result.ok,
+        error: result.error ?? null,
+        cleanupError: result.cleanupError ?? null,
+      };
     },
     async dump(file: string) {
       await writeFile(file, 'dump-bytes');
@@ -116,6 +128,17 @@ describe('адреса копий (Т11.03, Т01.11)', () => {
     expect((await as('master:m1', '/api/system/backups', { method: 'POST' })).status).toBe(405);
   });
 
+  it('GET: у удачной копии со сбоем очистки — cleanupError, error нет', async () => {
+    await backups.recordResult({ name: 'n.dump', sizeBytes: 5, ok: true, cleanupError: 'не удалено' }, { kind: 'system' });
+    const res = await as('master:m1', '/api/system/backups');
+    expect(((await res.json()) as { last: unknown }).last).toEqual({ at: '2026-12-14T03:00:09.000Z', name: 'n.dump', sizeBytes: 5, ok: true, cleanupError: 'не удалено' });
+    await backups.recordResult({ name: 'f.dump', sizeBytes: null, ok: false, error: 'нет места' }, { kind: 'system' });
+    expect(((await (await as('master:m1', '/api/system/backups')).json()) as { last: unknown }).last).toEqual({
+      at: '2026-12-14T03:00:09.000Z', name: 'f.dump', sizeBytes: null, ok: false, error: 'нет места',
+    });
+    backups.lastValue = null;
+  });
+
   it('PUT s3: пробная запись до сохранения, секрет не возвращается; без секрета — прежний', async () => {
     const res = await json('master:m1', '/api/system/backups/target', 'PUT', {
       kind: 's3',
@@ -176,7 +199,7 @@ describe('адреса копий (Т11.03, Т01.11)', () => {
   it('PUT server — пробная запись папки и сохранение', async () => {
     const res = await json('master:m1', '/api/system/backups/target', 'PUT', { kind: 'server' });
     expect(res.status).toBe(200);
-    expect((await res.json()).target).toEqual({ kind: 'server', hasSecret: false });
+    expect(((await res.json()) as { target: unknown }).target).toEqual({ kind: 'server', hasSecret: false });
     expect(probes.at(-1)).toEqual({ kind: 'server' });
   });
 });
@@ -233,6 +256,32 @@ describe('задание backup.run (Т01.12)', () => {
     expect(backups.results[0]?.result).toMatchObject({ ok: false, error: 'копия не записана: хранилище ответило 507', sizeBytes: 10 });
     expect(backups.results[0]?.actor).toEqual({ kind: 'person', id: 'm1', email: 'm@example.com' });
     expect(await store.list()).toHaveLength(12);
+  });
+
+  it('сбой очистки старых после записанной копии: копия удалась (cleanupError), без повтора, старые на месте', async () => {
+    const backups = fakeBackups();
+    const store = folderStore(dir);
+    const src = join(dir, '..', `seed3-${Date.now()}`);
+    await writeFile(src, 'old');
+    for (let i = 0; i < 11; i++) await store.put(backupName(new Date(Date.UTC(2026, 9, 1 + i, 3)), SHA), src);
+    await rm(src);
+    const stuck: BackupStore = { ...store, remove: async () => Promise.reject(new TargetError('старая копия не удалена: хранилище ответило 403')) };
+    const now = new Date('2026-12-14T03:00:00Z');
+    await runBackup({ backups, version: SHA, dir, now: () => now, storeFor: () => stuck }, { actor: { kind: 'system' }, signal });
+    expect(backups.results).toEqual([
+      { result: { name: backupName(now, SHA), sizeBytes: 10, ok: true, cleanupError: 'старая копия не удалена: хранилище ответило 403' }, actor: { kind: 'system' } },
+    ]);
+    expect(await store.list()).toHaveLength(12);
+    expect(await backups.last({ id: 'm1' })).toMatchObject({ ok: true, error: null, cleanupError: 'старая копия не удалена: хранилище ответило 403' });
+  });
+
+  it('сбой записи итога неудачи не прячет исходную причину', async () => {
+    const backups = fakeBackups();
+    backups.recordResult = async () => Promise.reject(new Error('журнал недоступен'));
+    const broken: BackupStore = { ...folderStore(dir), put: async () => Promise.reject(new TargetError('копия не записана: хранилище ответило 500')) };
+    await expect(runBackup({ backups, version: SHA, dir, storeFor: () => broken }, { actor: { kind: 'system' }, signal })).rejects.toThrow(
+      'копия не записана: хранилище ответило 500',
+    );
   });
 
   it('задание определено с повторами, расписание — раз в сутки в 03:00 UTC', async () => {

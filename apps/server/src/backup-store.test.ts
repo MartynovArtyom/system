@@ -15,6 +15,11 @@ describe('имя копии и ключ объекта', () => {
     expect(name).toBe(`20261214T030005Z-${SHA}.dump`);
     expect(BACKUP_NAME.test(name)).toBe(true);
     expect(BACKUP_NAME.test('20261214T030005Z-abc.dump')).toBe(false);
+    // Версия бывает и SHA-256 (64 знака, как FULL_SHA сервера): такая копия тоже своя.
+    const sha256 = 'ab'.repeat(32);
+    const long = backupName(new Date('2026-12-14T03:00:05Z'), sha256);
+    expect(BACKUP_NAME.test(long)).toBe(true);
+    expect(BACKUP_NAME.test(`20261214T030005Z-${'ab'.repeat(26)}.dump`)).toBe(false);
   });
 
   it('ключ = префикс без крайних слешей + / + имя', () => {

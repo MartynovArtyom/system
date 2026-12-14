@@ -14,8 +14,8 @@ import type { BackupTarget } from '@system/db';
 /** Папка копий на сервере (том backups в docker-compose.yml). */
 export const DEFAULT_BACKUP_DIR = '/var/lib/system/backups';
 
-/** Имя копии: YYYYMMDDTHHMMSSZ-<полный хеш версии>.dump (решение #130 7701152559, п. 8). */
-export const BACKUP_NAME = /^\d{8}T\d{6}Z-[0-9a-f]{40}\.dump$/;
+/** Имя копии: YYYYMMDDTHHMMSSZ-<полный хеш версии: 40 или 64 знака, как FULL_SHA сервера>.dump (решение #130 7701152559, п. 8). */
+export const BACKUP_NAME = /^\d{8}T\d{6}Z-[0-9a-f]{40}(?:[0-9a-f]{24})?\.dump$/;
 
 export function backupName(at: Date, version: string): string {
   const iso = at.toISOString(); // 2026-12-14T03:00:00.123Z

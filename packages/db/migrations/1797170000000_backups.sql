@@ -17,5 +17,6 @@ CREATE TABLE "backup_last" (
   "name" text NOT NULL,
   "size_bytes" bigint,
   "ok" boolean NOT NULL,
-  "error" text
+  "error" text,
+  "cleanup_error" text
 );

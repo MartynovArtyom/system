@@ -223,6 +223,7 @@ const dict = {
   'field.backup-prefix': { en: 'Prefix', uk: 'Префікс' },
   'field.backup-access-id': { en: 'Access key ID', uk: 'Ідентифікатор ключа' },
   'field.backup-secret': { en: 'Secret key', uk: 'Секрет ключа' },
+  'field.cleanup-error': { en: 'Old backups not removed', uk: 'Старі копії не видалено' },
   'value.server': { en: 'installation server', uk: 'сервер установки' },
   'value.s3': { en: 'S3 storage', uk: 'сховище S3' },
   'object.backup': { en: 'Backup', uk: 'Резервна копія' },

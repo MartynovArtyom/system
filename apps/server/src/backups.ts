@@ -44,27 +44,41 @@ export interface BackupDeps {
 
 const storeOf = (deps: BackupDeps, target: BackupTarget): BackupStore => (deps.storeFor ?? storeFor)(target, deps.dir);
 
-/** Снять копию и положить её в место; после успеха удалить всё старше последних BACKUP_KEEP. */
+/**
+ * Снять копию и положить её в место; после успеха удалить всё старше последних BACKUP_KEEP.
+ * Копия записана — значит удалась: сбой очистки старых не делает её неудачной и не ставит повтор,
+ * его причина идёт в журнал (cleanup-error) и в лог. Неудача записи — backup.failed и повтор очередью.
+ */
 export async function runBackup(deps: BackupDeps, run: Pick<JobRun, 'actor' | 'signal'>): Promise<void> {
   const name = backupName((deps.now ?? (() => new Date()))(), deps.version);
   const work = await mkdtemp(join(tmpdir(), 'system-backup-'));
   try {
     const file = join(work, name);
     let sizeBytes: number | null = null;
+    let store: BackupStore;
     try {
       await deps.backups.dump(file, run.signal);
       sizeBytes = (await stat(file)).size;
-      const store = storeOf(deps, await deps.backups.loadTarget());
+      store = storeOf(deps, await deps.backups.loadTarget());
       await store.put(name, file, run.signal);
+    } catch (err) {
+      const reason = run.signal.aborted ? 'interrupted' : err instanceof Error ? err.message : String(err);
+      // Запись итога не должна прятать исходную причину: её сбой — в лог, наружу уходит причина копии.
+      await deps.backups.recordResult({ name, sizeBytes, ok: false, error: reason }, run.actor).catch((recordErr: unknown) => {
+        console.error(`копии: итог неудачи не записан: ${recordErr instanceof Error ? recordErr.message : String(recordErr)}`);
+      });
+      throw err;
+    }
+    let cleanupError: string | undefined;
+    try {
       const all = (await store.list(run.signal)).filter((b) => BACKUP_NAME.test(b.name));
       const old = all.slice(0, Math.max(0, all.length - BACKUP_KEEP)).filter((b) => b.name !== name);
       for (const b of old) await store.remove(b.name, run.signal);
     } catch (err) {
-      const reason = run.signal.aborted ? 'interrupted' : err instanceof Error ? err.message : String(err);
-      await deps.backups.recordResult({ name, sizeBytes, ok: false, error: reason }, run.actor);
-      throw err;
+      cleanupError = err instanceof Error ? err.message : String(err);
+      console.error(`копии: копия ${name} записана, старые не удалены: ${cleanupError}`);
     }
-    await deps.backups.recordResult({ name, sizeBytes, ok: true }, run.actor);
+    await deps.backups.recordResult({ name, sizeBytes, ok: true, ...(cleanupError ? { cleanupError } : {}) }, run.actor);
   } finally {
     await rm(work, { recursive: true, force: true });
   }
@@ -88,6 +102,8 @@ function lastView(last: BackupLast | null): Record<string, unknown> | null {
   if (!last) return null;
   const out: Record<string, unknown> = { at: last.at.toISOString(), name: last.name, sizeBytes: last.sizeBytes, ok: last.ok };
   if (!last.ok && last.error) out['error'] = last.error;
+  // Копия удалась, старые не удалились (#130 7707133231): отдельное поле, error — только у неудачной.
+  if (last.ok && last.cleanupError) out['cleanupError'] = last.cleanupError;
   return out;
 }
 

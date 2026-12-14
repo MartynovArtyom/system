@@ -60,7 +60,10 @@ export interface BackupLast {
   readonly name: string;
   readonly sizeBytes: number | null;
   readonly ok: boolean;
+  /** Причина неудачной копии; у удачной — null. */
   readonly error: string | null;
+  /** Копия удалась, но старые не удалились (решение тимлида #130 7707133231): причина очистки, иначе null. */
+  readonly cleanupError: string | null;
 }
 
 export interface BackupResult {
@@ -68,6 +71,8 @@ export interface BackupResult {
   readonly sizeBytes: number | null;
   readonly ok: boolean;
   readonly error?: string;
+  /** Копия записана, но старые не удалились: копия удалась, причина очистки — в журнал (поле cleanup-error). */
+  readonly cleanupError?: string;
 }
 
 export class BackupsForbiddenError extends Error {
@@ -167,12 +172,19 @@ export function createBackups(
 
     async last(viewer) {
       await requireMaster(viewer);
-      const r = await pool.query<{ at: Date; name: string; size_bytes: string | null; ok: boolean; error: string | null }>(
-        'SELECT "at", "name", "size_bytes", "ok", "error" FROM "backup_last"',
+      const r = await pool.query<{ at: Date; name: string; size_bytes: string | null; ok: boolean; error: string | null; cleanup_error: string | null }>(
+        'SELECT "at", "name", "size_bytes", "ok", "error", "cleanup_error" FROM "backup_last"',
       );
       const row = r.rows[0];
       if (!row) return null;
-      return { at: row.at, name: row.name, sizeBytes: row.size_bytes === null ? null : Number(row.size_bytes), ok: row.ok, error: row.error };
+      return {
+        at: row.at,
+        name: row.name,
+        sizeBytes: row.size_bytes === null ? null : Number(row.size_bytes),
+        ok: row.ok,
+        error: row.error,
+        cleanupError: row.cleanup_error,
+      };
     },
 
     async loadTarget() {
@@ -237,6 +249,7 @@ export function createBackups(
       const change: Record<string, FieldChange> = { 'backup-name': { after: result.name } };
       if (result.sizeBytes !== null) change['backup-size'] = { after: result.sizeBytes };
       if (!result.ok) change['reason'] = { after: (result.error ?? 'unknown').slice(0, 500) };
+      if (result.ok && result.cleanupError) change['cleanup-error'] = { after: result.cleanupError.slice(0, 500) };
       await journal.record({
         action: result.ok ? 'backup.completed' : 'backup.failed',
         person: personOf(actor),
@@ -244,11 +257,12 @@ export function createBackups(
         object: { type: 'backup', id: result.name },
         change,
       });
+      const cleanupError = result.ok && result.cleanupError ? result.cleanupError.slice(0, 500) : null;
       await pool.query(
-        `INSERT INTO "backup_last" ("at", "name", "size_bytes", "ok", "error") VALUES (now(), $1, $2, $3, $4)
+        `INSERT INTO "backup_last" ("at", "name", "size_bytes", "ok", "error", "cleanup_error") VALUES (now(), $1, $2, $3, $4, $5)
          ON CONFLICT ("single") DO UPDATE SET "at" = now(), "name" = EXCLUDED."name", "size_bytes" = EXCLUDED."size_bytes",
-           "ok" = EXCLUDED."ok", "error" = EXCLUDED."error"`,
-        [result.name, result.sizeBytes, result.ok, result.ok ? null : (result.error ?? 'unknown').slice(0, 500)],
+           "ok" = EXCLUDED."ok", "error" = EXCLUDED."error", "cleanup_error" = EXCLUDED."cleanup_error"`,
+        [result.name, result.sizeBytes, result.ok, result.ok ? null : (result.error ?? 'unknown').slice(0, 500), cleanupError],
       );
     },
 
