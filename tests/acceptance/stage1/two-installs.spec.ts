@@ -9,7 +9,7 @@ import { expect, test } from '../../support/test';
 import { browserFetch, expectSessionCarried } from './support/browser-api';
 import { expectSignedIn, newPassword, runInstaller, submitLogin, type MasterState } from './support/install';
 import { HOME, INSTALL, LOGIN, SYSTEM_PEOPLE } from './support/paths';
-import { JOURNAL_API } from '../stage2/support/paths';
+import { JOBS_API, JOBS_SELFTEST_API, JOURNAL_API } from '../stage2/support/paths';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -43,6 +43,8 @@ const B: Install = { name: `system-b-${suffix}`, port: 3102, base: 'http://127.0
 const C: Install = { name: `system-c-${suffix}`, port: 3103, base: 'http://127.0.0.1:3103', envDir: '' };
 // Четвёртая свежая установка — только для теста записи журнала о перевыпуске запасного кода (карточка 2.0).
 const D: Install = { name: `system-d-${suffix}`, port: 3104, base: 'http://127.0.0.1:3104', envDir: '' };
+// Пятая свежая установка — только для теста очереди заданий (карточка 2.0, блок 2б): тест останавливает её сервер.
+const E: Install = { name: `system-e-${suffix}`, port: 3105, base: 'http://127.0.0.1:3105', envDir: '' };
 
 // Идентификатор записи: UUID или длинный шестнадцатеричный/числовой код. В пути — только сегмент целиком.
 const ID_IN_PATH = /\/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\d+)(?:\/|$)/i;
@@ -121,7 +123,7 @@ function bothInstalls(browser: Browser): Promise<void> {
 }
 
 test.afterAll(() => {
-  for (const inst of [A, B, C, D]) {
+  for (const inst of [A, B, C, D, E]) {
     try {
       down(inst);
     } catch (e) {
@@ -482,6 +484,83 @@ test('Т13.02, Т13.04: перевыпуск запасного кода в ус
     for (const code of new Set(shown)) {
       expect(all.text.includes(code), 'запасной код попал в журнал').toBe(false);
     }
+  } finally {
+    await ctx.close();
+  }
+});
+
+// Карточка 2.0, блок 2б (#74, решение тимлида 7699378679): очередь заданий, карточка 2.3 (#126). Договор —
+// тело #126 и комментарий тимлида 7699443708: тестовое задание selftest.count считает до 5, шаг в 1 с, точка
+// checkpoint = { step: число завершённых шагов, starts: [шаг, с которого начинался каждый запуск обработчика] }.
+// Тест на своей свежей установке E (общую установку не гасит): Мастер ставит задание, дожидается шага 1–4,
+// сервер установки убивается (docker compose kill system — без мягкой остановки, база остаётся) и поднимается снова.
+// После этого задание доходит до step = 5 и «завершено», запусков ≥ 2, последний начался не с нуля и не раньше
+// шага, который Мастер видел перед остановкой (точного шага в момент kill снаружи не прочесть: между чтением
+// и kill шаг может вырасти на один). Пометка «ждём падения» — в tests/expected-fail.json под «2.3».
+test('Т01.16: задание очереди, прерванное остановкой сервера, после подъёма продолжается с последней точки, а не с начала', async ({ browser }) => {
+  test.setTimeout(400_000);
+  expect(SHA, 'EXPECTED_SHA должен быть полным хешем образа system:<хеш>').toMatch(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
+  up(E);
+  const ctx = await context(browser, E);
+  try {
+    const page = await ctx.newPage();
+    const master = await runInstaller(browser, E.base);
+    await submitLogin(page, master.email, master.password);
+    await expectSignedIn(page);
+
+    type Job = { id: string; name: string; state: string; checkpoint: { step?: number; starts?: number[] } | null; finishedAt: string | null };
+    const readJob = async (id: string): Promise<Job | undefined> => {
+      const res = await browserFetch(page, JOBS_API);
+      expect(res.status, `Мастер: GET ${JOBS_API} не отдал задания (${res.text.slice(0, 200)})`).toBe(200);
+      return ((JSON.parse(res.text) as { items?: Job[] }).items ?? []).find((j) => j.id === id);
+    };
+
+    const posted = await browserFetch(page, JOBS_SELFTEST_API, { method: 'POST', contentType: 'application/json', body: '{}' });
+    expect(posted.status, `Мастер: POST ${JOBS_SELFTEST_API} не поставил задание (${posted.text.slice(0, 200)})`).toBe(202);
+    const id = (JSON.parse(posted.text) as { id?: string }).id ?? '';
+    expect(id, 'в ответе постановки нет id задания').toBeTruthy();
+
+    // Ждём, пока задание сделает хотя бы один шаг, но не закончит.
+    let seen = 0;
+    const startDeadline = Date.now() + 30_000;
+    while (Date.now() < startDeadline) {
+      const step = (await readJob(id))?.checkpoint?.step ?? 0;
+      if (step >= 1) {
+        seen = step;
+        break;
+      }
+      await page.waitForTimeout(150);
+    }
+    expect(seen, 'задание не сделало ни одного шага за 30 с').toBeGreaterThanOrEqual(1);
+    expect(seen, 'задание закончилось раньше, чем его успели прервать').toBeLessThan(5);
+
+    compose(E, ['kill', 'system']);
+    compose(E, ['up', '-d', '--no-build', '--wait', '--wait-timeout', '120']);
+
+    // Сессия Мастера переживает перезапуск сервера (она в базе); если нет — входим снова.
+    await page.goto('/');
+    if ((await browserFetch(page, '/api/me')).status !== 200) {
+      await submitLogin(page, master.email, master.password);
+      await expectSignedIn(page);
+    }
+
+    let job: Job | undefined;
+    const deadline = Date.now() + 120_000;
+    do {
+      job = await readJob(id);
+      if (job?.finishedAt) break;
+      await page.waitForTimeout(1_000);
+    } while (Date.now() < deadline);
+    expect(job?.name, 'имя задания не selftest.count').toBe('selftest.count');
+    expect(job?.state, 'прерванное задание не дошло до «завершено» за 120 с после подъёма').toBe('completed');
+    expect(job?.checkpoint?.step, 'задание завершено не на 5-м шаге').toBe(5);
+    const starts = job?.checkpoint?.starts ?? [];
+    expect(starts.length, `после остановки обработчик не запускался снова (starts = ${JSON.stringify(starts)})`).toBeGreaterThanOrEqual(2);
+    expect(starts[0], 'первый запуск начался не с шага 0').toBe(0);
+    const last = starts[starts.length - 1] ?? 0;
+    expect(last, `после подъёма задание начато с начала, а не с точки (starts = ${JSON.stringify(starts)})`).toBeGreaterThan(0);
+    expect(last, `после подъёма задание начато раньше шага ${seen}, который был сделан до остановки`).toBeGreaterThanOrEqual(seen);
+    expect(last, 'после подъёма задание начато с шага, которого не было').toBeLessThan(5);
   } finally {
     await ctx.close();
   }
