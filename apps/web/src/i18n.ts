@@ -155,6 +155,10 @@ const dict = {
   backupRun: { en: 'Make a backup now', uk: 'Зробити копію зараз' },
   backupRunning: { en: 'Making a backup…', uk: 'Копія робиться…' },
   backupRunFailed: { en: 'Could not start the backup. Try again.', uk: 'Не вдалося запустити копію. Спробуйте ще раз.' },
+  backupRunLost: {
+    en: 'Could not find out how the backup ended. Check the last backup later.',
+    uk: 'Не вдалося дізнатися, чим скінчилася копія. Перевірте останню копію пізніше.',
+  },
   backupLoadFailed: { en: 'Could not load the backup settings.', uk: 'Не вдалося завантажити налаштування копій.' },
   // Э87 Журнал (карточка 2.2)
   journalTitle: { en: 'Journal', uk: 'Журнал' },

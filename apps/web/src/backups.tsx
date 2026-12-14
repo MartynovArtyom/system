@@ -84,6 +84,31 @@ export function jobFinished(job: JobView | undefined): boolean {
   return job !== undefined && (job.state === 'completed' || job.state === 'failed' || job.state === 'cancelled');
 }
 
+/** Сколько опросов подряд может не прочитаться список заданий и сколько раз задания может не быть в списке. */
+export const MAX_POLL_ERRORS = 5;
+export const MAX_POLL_MISSING = 10;
+
+export interface PollCount {
+  errors: number;
+  missing: number;
+}
+export type PollOutcome = 'finished' | 'running' | 'missing' | 'error';
+export type PollVerdict = 'wait' | 'done' | 'lost';
+
+/**
+ * Один опрос задания копии. Сбой чтения списка и отсутствие задания в списке — повод спросить ещё раз,
+ * а не конец ожидания: кнопка недоступна, пока задание не закончилось. Но не бесконечно: после
+ * MAX_POLL_ERRORS сбоев подряд или MAX_POLL_MISSING опросов без задания экран перестаёт ждать и говорит,
+ * что исход копии узнать не удалось («lost»).
+ */
+export function pollStep(count: PollCount, outcome: PollOutcome): { count: PollCount; verdict: PollVerdict } {
+  if (outcome === 'finished') return { count: { errors: 0, missing: 0 }, verdict: 'done' };
+  if (outcome === 'running') return { count: { errors: 0, missing: 0 }, verdict: 'wait' };
+  const next = outcome === 'error' ? { ...count, errors: count.errors + 1 } : { errors: 0, missing: count.missing + 1 };
+  const lost = next.errors >= MAX_POLL_ERRORS || next.missing >= MAX_POLL_MISSING;
+  return { count: next, verdict: lost ? 'lost' : 'wait' };
+}
+
 type SaveState = { kind: 'idle' } | { kind: 'saved' } | { kind: 'error'; message: Key; reason?: string | undefined };
 
 function saveError(err: unknown): SaveState {
@@ -134,7 +159,7 @@ export function DataScreen(): ReactNode {
   const [save, setSave] = useState<SaveState>({ kind: 'idle' });
   const [saving, setSaving] = useState(false);
   const [jobId, setJobId] = useState<string | null>(null);
-  const [runFailed, setRunFailed] = useState(false);
+  const [runError, setRunError] = useState<Key | null>(null);
   const alive = useRef(true);
 
   useEffect(() => {
@@ -164,20 +189,29 @@ export function DataScreen(): ReactNode {
   useEffect(() => {
     if (!jobId) return;
     let stop = false;
+    let count: PollCount = { errors: 0, missing: 0 };
     const tick = async (): Promise<void> => {
       if (stop) return;
-      // Список не прочитался — дальше не ждём: «последняя копия» перечитается и покажет, что есть.
-      const done = await getJobs().then(
-        (jobs) => jobFinished(jobs.find((j) => j.id === jobId)),
-        () => true,
+      const outcome: PollOutcome = await getJobs().then(
+        (jobs) => {
+          const job = jobs.find((j) => j.id === jobId);
+          if (!job) return 'missing';
+          return jobFinished(job) ? 'finished' : 'running';
+        },
+        () => 'error',
       );
       if (stop) return;
-      if (done) {
-        await load(false);
-        if (alive.current) setJobId(null);
+      const step = pollStep(count, outcome);
+      count = step.count;
+      if (step.verdict === 'wait') {
+        timer = setTimeout(() => void tick(), POLL_MS);
         return;
       }
-      timer = setTimeout(() => void tick(), POLL_MS);
+      // Конец ожидания: задание закончилось или исход узнать не удалось. «Последняя копия» перечитывается в обоих случаях.
+      await load(false);
+      if (!alive.current) return;
+      if (step.verdict === 'lost') setRunError('backupRunLost');
+      setJobId(null);
     };
     let timer = setTimeout(() => void tick(), POLL_MS);
     return () => {
@@ -210,12 +244,12 @@ export function DataScreen(): ReactNode {
   };
 
   const onRun = async (): Promise<void> => {
-    setRunFailed(false);
+    setRunError(null);
     try {
       const id = await runBackup();
       if (alive.current) setJobId(id);
     } catch {
-      if (alive.current) setRunFailed(true);
+      if (alive.current) setRunError('backupRunFailed');
     }
   };
 
@@ -327,9 +361,9 @@ export function DataScreen(): ReactNode {
             <button type="button" data-testid="backup-run" disabled={jobId !== null} aria-busy={jobId !== null} onClick={() => void onRun()}>
               {tr(jobId !== null ? 'backupRunning' : 'backupRun')}
             </button>
-            {runFailed && (
+            {runError && (
               <p role="alert" className="save-error" data-testid="backup-run-error">
-                {tr('backupRunFailed')}
+                {tr(runError)}
               </p>
             )}
           </>
