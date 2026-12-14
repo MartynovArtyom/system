@@ -276,7 +276,6 @@ export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth>
       action: 'auth.sign-in',
       person: { id: userId, label: await emailOf(userId) },
       object: { type: 'session', id: userId },
-      summary: 'Signed in',
       change: { session: { before: 'none', after: 'open' } },
     });
   };
@@ -334,7 +333,6 @@ export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth>
               action: 'auth.sign-out',
               person: { id: session.user.id, label: session.user.email },
               object: { type: 'session', id: session.user.id },
-              summary: 'Signed out',
               change: { session: { before: 'open', after: 'closed' } },
             });
           } catch {
@@ -352,8 +350,7 @@ export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth>
             await journal.record({
               action: 'auth.sign-in-failed',
               person: { id: null, label: await enteredEmail(copy) },
-              summary: 'Sign-in failed: wrong email or password',
-              change: { session: { before: 'none', after: 'none' } },
+              change: { reason: { after: 'wrong-email-or-password' } },
             });
           } catch {
             return journalDown();
@@ -397,7 +394,6 @@ export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth>
           action: 'install.completed',
           person: { id, label: email },
           object: { type: 'installation', id },
-          summary: 'Installation completed: first Master created',
           change: { master: { before: null, after: email }, installer: { before: 'open', after: 'closed' } },
         });
         return id;
@@ -429,8 +425,7 @@ export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth>
           action: 'auth.recovered',
           person: { id, label: await emailOf(id, client) },
           object: { type: 'user', id },
-          summary: 'Master access recovered with the backup code; a new backup code was issued',
-          change: { access: { before: 'lost', after: 'restored' }, backup: { before: 'unused', after: 'used and replaced' } },
+          change: { access: { before: 'lost', after: 'recovering' }, backup: { before: 'valid', after: 'replaced' } },
         });
         return id;
       });
@@ -467,8 +462,7 @@ export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth>
             action: 'auth.recovered',
             person: { id: userId, label: found },
             object: { type: 'user', id: userId },
-            summary: 'Master access recovered: new password set, all previous sessions closed',
-            change: { access: { before: 'restored', after: 'new password set' }, sessions: { before: 'open', after: 'closed' } },
+            change: { access: { before: 'recovering', after: 'restored' }, sessions: { before: 'open', after: 'closed' } },
           });
         }
         return found;

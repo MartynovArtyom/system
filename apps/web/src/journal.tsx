@@ -19,6 +19,28 @@ export const JOURNAL_ACTIONS = [
   'auth.recovered',
 ] as const;
 
+/**
+ * Закрытые списки Системы, которые журнал хранит кодами (решение тимлида по #76): имена полей «было → стало»,
+ * их значения, виды объектов и «через кого». Экран переводит их по словарю (EN и UK); то, что ввёл человек
+ * (почта, имя), показывается как есть; кода без перевода показывается сам код.
+ */
+export const JOURNAL_FIELDS = ['session', 'sessions', 'master', 'installer', 'access', 'backup', 'reason'] as const;
+export const JOURNAL_VALUES = [
+  'none',
+  'open',
+  'closed',
+  'lost',
+  'recovering',
+  'restored',
+  'valid',
+  'replaced',
+  'wrong-email-or-password',
+] as const;
+export const JOURNAL_OBJECTS = ['session', 'installation', 'user'] as const;
+export const JOURNAL_VIA = ['agent', 'process', 'system'] as const;
+/** Так хранилище журнала заменяет секрет (HIDDEN в @system/db). */
+export const JOURNAL_HIDDEN = '[hidden]';
+
 interface Inputs {
   search: string;
   who: string;
@@ -51,14 +73,22 @@ export function toFilters(i: Inputs): JournalFilters {
   return f;
 }
 
-function actionLabel(tr: (k: Key) => string, action: string): string {
-  const key = `action.${action}`;
-  return isKey(key) ? tr(key) : action;
+type Tr = (k: Key) => string;
+
+/** Код из закрытого списка → строка на языке человека; нет перевода — сам код. */
+export function label(tr: Tr, kind: 'action' | 'field' | 'value' | 'object' | 'via', code: string): string {
+  const key = `${kind}.${code}`;
+  return isKey(key) ? tr(key) : code;
 }
 
-function show(value: unknown, nothing: string): string {
-  if (value === undefined || value === null || value === '') return nothing;
-  return typeof value === 'string' ? value : JSON.stringify(value);
+const actionLabel = (tr: Tr, action: string): string => label(tr, 'action', action);
+
+/** Значение «было → стало»: код закрытого списка переводится, введённое человеком — как есть. */
+export function showValue(tr: Tr, value: unknown): string {
+  if (value === undefined || value === null || value === '') return tr('journalNothing');
+  if (value === JOURNAL_HIDDEN) return tr('journalHidden');
+  if (typeof value === 'string') return label(tr, 'value', value);
+  return JSON.stringify(value);
 }
 
 function When(props: { iso: string; testId: string; lang: string }): ReactNode {
@@ -74,8 +104,7 @@ function When(props: { iso: string; testId: string; lang: string }): ReactNode {
 function Detail(props: { entry: JournalEntry }): ReactNode {
   const { tr, lang } = useApp();
   const e = props.entry;
-  const fields = Object.entries(e.change.fields);
-  const nothing = tr('journalNothing');
+  const fields = Object.entries(e.change);
   return (
     <aside className="journal-detail" data-testid="journal-detail" aria-live="polite">
       <h2 data-testid="journal-detail-what">{actionLabel(tr, e.action)}</h2>
@@ -85,7 +114,7 @@ function Detail(props: { entry: JournalEntry }): ReactNode {
         {e.via && (
           <>
             <dt>{tr('journalVia')}</dt>
-            <dd>{`${e.via.kind}: ${e.via.label ?? e.via.id ?? ''}`}</dd>
+            <dd>{`${label(tr, 'via', e.via.kind)}: ${e.via.label ?? e.via.id ?? ''}`}</dd>
           </>
         )}
         <dt>{tr('journalWhen')}</dt>
@@ -95,17 +124,18 @@ function Detail(props: { entry: JournalEntry }): ReactNode {
         {e.object && (
           <>
             <dt>{tr('journalObject')}</dt>
-            <dd>{`${e.object.type}${e.object.id ? ` ${e.object.id}` : ''}`}</dd>
+            <dd>{`${label(tr, 'object', e.object.type)}${e.object.id ? ` ${e.object.id}` : ''}`}</dd>
           </>
         )}
         <dt>{tr('journalChange')}</dt>
         <dd data-testid="journal-detail-change">
-          <p>{e.change.summary}</p>
-          {fields.length > 0 && (
+          {fields.length === 0 ? (
+            <p>{tr('journalNothing')}</p>
+          ) : (
             <ul className="journal-fields">
               {fields.map(([name, c]) => (
                 <li key={name}>
-                  <code>{name}</code>: {show(c.before, nothing)} → {show(c.after, nothing)}
+                  {label(tr, 'field', name)}: {showValue(tr, c.before)} → {showValue(tr, c.after)}
                 </li>
               ))}
             </ul>

@@ -25,10 +25,10 @@ export function memoryJournal(): Journal & { records: JournalRecord[]; down: boo
 describe('журнал в памяти для тестов', () => {
   it('пишет, а выключенный — бросает', async () => {
     const j = memoryJournal();
-    await j.record({ action: 'auth.sign-in', person: { id: null, label: 'a@b.c' }, summary: 's' });
+    await j.record({ action: 'auth.sign-in', person: { id: null, label: 'a@b.c' } });
     expect(j.records).toHaveLength(1);
     j.down = true;
-    await expect(j.record({ action: 'auth.sign-in', person: { id: null, label: 'a@b.c' }, summary: 's' })).rejects.toMatchObject({
+    await expect(j.record({ action: 'auth.sign-in', person: { id: null, label: 'a@b.c' } })).rejects.toMatchObject({
       code: 'JOURNAL_UNAVAILABLE',
     });
   });

@@ -36,7 +36,8 @@ export interface JournalEntry {
   who: string;
   via: { kind: string; id: string | null; label: string | null } | null;
   object: { type: string; id: string | null } | null;
-  change: { summary: string; fields: Record<string, { before?: unknown; after?: unknown }> };
+  /** Поля «было → стало»: имена и значения закрытых списков — кодами, введённое человеком — как есть. */
+  change: Record<string, { before?: unknown; after?: unknown }>;
 }
 
 export interface JournalPage {

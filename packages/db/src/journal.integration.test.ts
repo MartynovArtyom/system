@@ -123,12 +123,13 @@ describe.skipIf(url === '')('журнал на настоящем PostgreSQL', (
     expect(e.whoId).toBe(masterId);
     expect(e.id).toMatch(/^[0-9a-f-]{36}$/);
     expect(Number.isNaN(Date.parse(e.when))).toBe(false);
-    expect(e.change.summary).not.toBe('');
-    expect(Object.keys(e.change.fields).length).toBeGreaterThan(0);
+    expect(Object.keys(e.change).length).toBeGreaterThan(0);
+    // Данные, а не фраза: поля и значения закрытого списка — кодами, введённая почта — как есть.
+    expect(e.change).toEqual({ master: { before: null, after: 'master@example.com' }, installer: { before: 'open', after: 'closed' } });
   });
 
   it('Н.10: учётная запись приложения — отказ хранилища на UPDATE, DELETE и TRUNCATE по каждой видимой таблице', async () => {
-    await journal.record({ action: 'auth.sign-in-failed', person: { id: null, label: 'n10@example.com' }, summary: 'probe' });
+    await journal.record({ action: 'auth.sign-in-failed', person: { id: null, label: 'n10@example.com' } });
     const app = await appClient();
     try {
       const tables = await app.query<{ table_name: string }>(
@@ -159,12 +160,12 @@ describe.skipIf(url === '')('журнал на настоящем PostgreSQL', (
   it('Н.10: владелец таблицы тоже получает отказ — UPDATE, DELETE и TRUNCATE отклоняет триггер', async () => {
     const owner = await ownerClient();
     try {
-      const before = await owner.query('SELECT id, at, action, person_label, summary, change FROM journal_entry ORDER BY seq');
+      const before = await owner.query('SELECT id, at, action, person_label, change FROM journal_entry ORDER BY seq');
       expect(before.rowCount).toBeGreaterThan(0);
-      await expectRefused(owner, `UPDATE journal_entry SET summary = 'forged'`, 'UPDATE от владельца');
+      await expectRefused(owner, `UPDATE journal_entry SET person_label = 'forged'`, 'UPDATE от владельца');
       await expectRefused(owner, 'DELETE FROM journal_entry', 'DELETE от владельца');
       await expectRefused(owner, 'TRUNCATE journal_entry', 'TRUNCATE от владельца');
-      const after = await owner.query('SELECT id, at, action, person_label, summary, change FROM journal_entry ORDER BY seq');
+      const after = await owner.query('SELECT id, at, action, person_label, change FROM journal_entry ORDER BY seq');
       expect(after.rows).toEqual(before.rows);
     } finally {
       await owner.end();
@@ -184,12 +185,11 @@ describe.skipIf(url === '')('журнал на настоящем PostgreSQL', (
 
   it('поиск и фильтры «кто», «что», «когда», постранично (Т13.03)', async () => {
     const t0 = new Date(Date.now() - 1000);
-    await journal.record({ action: 'auth.sign-in-failed', person: { id: null, label: 'alice@example.com' }, summary: 'Sign-in failed' });
-    await journal.record({ action: 'auth.sign-in-failed', person: { id: null, label: 'bob_100%@example.com' }, summary: 'Sign-in failed' });
+    await journal.record({ action: 'auth.sign-in-failed', person: { id: null, label: 'alice@example.com' } });
+    await journal.record({ action: 'auth.sign-in-failed', person: { id: null, label: 'bob_100%@example.com' } });
     await journal.record({
       action: 'settings.changed',
       person: { id: masterId, label: 'master@example.com' },
-      summary: 'Default language changed',
       change: { defaultLanguage: { before: 'en', after: 'uk' } },
     });
     const m = { id: masterId };
@@ -221,14 +221,13 @@ describe.skipIf(url === '')('журнал на настоящем PostgreSQL', (
     const { id } = await journal.record({
       action: 'settings.changed',
       person: { id: masterId, label: 'master@example.com' },
-      summary: 'x'.repeat(2000),
-      change: { smtpPassword: { before: 'old-secret', after: 'new-secret' }, host: { before: 'a', after: { apiKey: 'k-secret', port: 25 } } },
+      change: { note: { after: 'x'.repeat(2000) }, smtpPassword: { before: 'old-secret', after: 'new-secret' }, host: { before: 'a', after: { apiKey: 'k-secret', port: 25 } } },
     });
     const e = await journal.get({ id: masterId }, id);
     const dump = JSON.stringify(e);
     expect(dump).not.toContain('secret');
-    expect(e?.change.summary.length).toBeLessThanOrEqual(500);
-    expect(e?.change.fields['host']).toEqual({ before: 'a', after: { apiKey: '[hidden]', port: 25 } });
+    expect(String(e?.change['note']?.after).length).toBeLessThanOrEqual(501);
+    expect(e?.change['host']).toEqual({ before: 'a', after: { apiKey: '[hidden]', port: 25 } });
   });
 
   it('повторный старт: журнал открывается снова, записи на месте, вторая учётная запись не заводится', async () => {
@@ -272,7 +271,7 @@ describe.skipIf(url === '')('журнал на настоящем PostgreSQL', (
     const broken = await db.openJournal({ database: JOURNAL_DB, appRole: APP_ROLE });
     await broken.close();
     await expect(
-      broken.record({ action: 'auth.sign-in-failed', person: { id: null, label: 'x@example.com' }, summary: 'x' }),
+      broken.record({ action: 'auth.sign-in-failed', person: { id: null, label: 'x@example.com' } }),
     ).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
     expect(await broken.isReady()).toBe(false);
   });

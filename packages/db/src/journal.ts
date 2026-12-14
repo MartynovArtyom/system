@@ -54,9 +54,12 @@ export interface JournalRecord {
   readonly via?: { readonly kind: 'agent' | 'process' | 'system'; readonly id: string; readonly label?: string };
   /** Что затронуто. */
   readonly object?: { readonly type: string; readonly id: string };
-  /** Короткий текст «что произошло» (по-английски, для поиска; экран показывает своё по коду вида). */
-  readonly summary: string;
-  /** Что изменилось: { поле: { before, after } }. Секреты сюда не попадают (см. sanitizeChange). */
+  /**
+   * Что изменилось: { поле: { before, after } }. Журнал не правится, поэтому здесь данные, а не готовая фраза
+   * (решение тимлида по #76): имя поля и значение из закрытого списка Системы — кодом (session, open, …),
+   * введённое человеком (почта, имя) — как есть. Фразу на языке человека собирает экран.
+   * Секреты сюда не попадают (см. sanitizeChange).
+   */
   readonly change?: Readonly<Record<string, FieldChange>>;
 }
 
@@ -70,8 +73,8 @@ export interface JournalEntry {
   readonly whoId: string | null;
   readonly via: { readonly kind: string; readonly id: string | null; readonly label: string | null } | null;
   readonly object: { readonly type: string; readonly id: string | null } | null;
-  /** Что изменилось: короткий текст и поля «было → стало». */
-  readonly change: { readonly summary: string; readonly fields: Readonly<Record<string, FieldChange>> };
+  /** Что изменилось: поля «было → стало» (коды и введённые значения; фразу собирает экран). */
+  readonly change: Readonly<Record<string, FieldChange>>;
 }
 
 export interface JournalQuery {
@@ -203,11 +206,10 @@ interface Row {
   actor_label: string | null;
   object_type: string | null;
   object_id: string | null;
-  summary: string;
   change: Record<string, FieldChange>;
 }
 
-const COLUMNS = 'id, at, action, person_id, person_label, actor_kind, actor_id, actor_label, object_type, object_id, summary, change';
+const COLUMNS = 'id, at, action, person_id, person_label, actor_kind, actor_id, actor_label, object_type, object_id, change';
 
 function toEntry(r: Row): JournalEntry {
   return {
@@ -218,7 +220,7 @@ function toEntry(r: Row): JournalEntry {
     whoId: r.person_id,
     via: r.actor_kind === 'person' ? null : { kind: r.actor_kind, id: r.actor_id, label: r.actor_label },
     object: r.object_type === null ? null : { type: r.object_type, id: r.object_id },
-    change: { summary: r.summary, fields: r.change },
+    change: r.change,
   };
 }
 
@@ -239,8 +241,8 @@ export function createJournal(pool: pg.Pool, canRead: JournalAccess): Journal {
       const personId = entry.person.id !== null && isUuid(entry.person.id) ? entry.person.id : null;
       try {
         const r = await pool.query<{ id: string }>(
-          `INSERT INTO journal_entry (action, person_id, person_label, actor_kind, actor_id, actor_label, object_type, object_id, summary, change)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
+          `INSERT INTO journal_entry (action, person_id, person_label, actor_kind, actor_id, actor_label, object_type, object_id, change)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
           [
             entry.action,
             personId,
@@ -250,7 +252,6 @@ export function createJournal(pool: pg.Pool, canRead: JournalAccess): Journal {
             entry.via?.label !== undefined ? clip(entry.via.label, MAX_LABEL) : null,
             entry.object ? clip(entry.object.type, 100) : null,
             entry.object ? clip(entry.object.id, MAX_LABEL) : null,
-            clip(entry.summary, MAX_TEXT),
             JSON.stringify(sanitizeChange(entry.change)),
           ],
         );
@@ -273,7 +274,7 @@ export function createJournal(pool: pg.Pool, canRead: JournalAccess): Journal {
       const to = query.to && !Number.isNaN(query.to.getTime()) ? query.to : null;
       const r = await pool.query<Row & { total: string }>(
         `SELECT ${COLUMNS}, count(*) OVER () AS total FROM journal_entry
-         WHERE ($1::text IS NULL OR person_label ILIKE $1 OR action ILIKE $1 OR summary ILIKE $1
+         WHERE ($1::text IS NULL OR person_label ILIKE $1 OR action ILIKE $1
                 OR coalesce(actor_label, '') ILIKE $1 OR change::text ILIKE $1)
            AND ($2::text IS NULL OR person_label ILIKE $2)
            AND ($3::text IS NULL OR action = $3)

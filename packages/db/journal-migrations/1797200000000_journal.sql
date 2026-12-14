@@ -23,8 +23,8 @@ CREATE TABLE journal_entry (
   -- Объект действия (что затронуто).
   object_type text,
   object_id text,
-  -- Что изменилось: короткий текст и структура «было → стало» { поле: { before, after } }.
-  summary text NOT NULL,
+  -- Что изменилось: «было → стало» { поле: { before, after } }. Хранятся данные, а не готовая фраза: запись
+  -- не правится никогда, а фразу на языке человека собирает экран (имена полей и значения закрытых списков — коды).
   change jsonb DEFAULT '{}'::jsonb NOT NULL CHECK (jsonb_typeof(change) = 'object')
 );
 

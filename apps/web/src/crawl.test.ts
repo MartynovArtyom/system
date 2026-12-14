@@ -31,7 +31,7 @@ const fakeJournal = {
           whoId: null,
           via: null,
           object: null,
-          change: { summary: 'Signed in', fields: { session: { before: 'none', after: 'open' } } },
+          change: { session: { before: 'none', after: 'open' } },
         },
       ],
       total: 1,

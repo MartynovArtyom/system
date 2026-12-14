@@ -17,7 +17,7 @@ const ENTRY: JournalEntry = {
   whoId: null,
   via: null,
   object: null,
-  change: { summary: 'Signed in', fields: { session: { before: 'none', after: 'open' } } },
+  change: { session: { before: 'none', after: 'open' } },
 };
 
 /** Подставной журнал: право — как в ядре, только у Мастера (id «master»); запоминает фильтры. */
