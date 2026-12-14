@@ -63,7 +63,7 @@ function fakePeople() {
       { id: 'i1', email: 'guest@example.net', createdAt: new Date(0), expiresAt: new Date(7 * 86_400_000) },
     ],
     async createInvitation(email, invitedBy): Promise<CreateInvitationResult> {
-      calls.push(`invite ${email} by ${invitedBy}`);
+      calls.push(`invite ${email} by ${invitedBy.id}`);
       if (email === 'master@example.com') return { ok: false, error: 'exists' };
       if (!email.includes('@')) return { ok: false, error: 'bad-email' };
       return { ok: true, token: TOKEN, email: email.toLowerCase(), expiresAt: new Date(0) };

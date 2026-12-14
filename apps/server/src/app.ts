@@ -293,7 +293,7 @@ export async function startServer(
   const journal = await db.openJournal(journalOptionsFromEnv(env));
   const auth = await db.openAuth(journal);
   const webRoot = options.webRoot ?? resolveWebRoot(env);
-  const routes = createRoutes({ auth, people: db.openPeople(), webRoot });
+  const routes = createRoutes({ auth, people: db.openPeople(journal), webRoot });
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
     createHandler(version, async () => (await db.isReady()) && (await journal.isReady()), routes, {

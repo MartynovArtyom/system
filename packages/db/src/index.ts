@@ -44,6 +44,7 @@ export {
   type FieldChange,
   type Journal,
   type JournalAction,
+  type JournalActor,
   type JournalEntry,
   type JournalOptions,
   type JournalPage,
@@ -130,8 +131,8 @@ export interface Database {
   openJournal(options?: JournalOptions): Promise<Journal>;
   /** Вход, установщик и запасной код (карточка 1.3); каждое действие пишется в журнал. Вызывать после migrate(). */
   openAuth(journal: Journal): Promise<Auth>;
-  /** Люди, приглашения и почтовый сервис (карточка 1.4). Вызывать после migrate(). */
-  openPeople(): People;
+  /** Люди, приглашения и почтовый сервис (карточка 1.4); приглашения и настройки почты пишутся в журнал (2.2). */
+  openPeople(journal: Journal): People;
   /** Закрыть соединения. */
   close(): Promise<void>;
 }
@@ -222,8 +223,8 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
       return createAuth(pool, journal);
     },
 
-    openPeople() {
-      return createPeople(pool);
+    openPeople(journal) {
+      return createPeople(pool, journal);
     },
 
     async close() {

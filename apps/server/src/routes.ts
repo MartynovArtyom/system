@@ -199,9 +199,9 @@ export function createRoutes(options: RoutesOptions): Routes {
       const body = await readJson(req);
       if (name === 'totp') {
         if (typeof body['on'] !== 'boolean') throw new HttpError(400, { error: 'bad-on' });
-        await auth.setTotpEnabled(body['on']);
+        await auth.setTotpEnabled(body['on'], { id: user.id, email: user.email });
       } else if (isProvider(name)) {
-        const result = await auth.setProvider(name, str(body['clientId']), str(body['clientSecret']));
+        const result = await auth.setProvider(name, str(body['clientId']), str(body['clientSecret']), { id: user.id, email: user.email });
         if (result !== 'ok') throw new HttpError(400, { error: result });
       } else {
         throw new HttpError(404, { error: 'not-found' });

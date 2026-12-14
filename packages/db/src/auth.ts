@@ -6,8 +6,8 @@ import type pg from 'pg';
 import { betterAuth } from 'better-auth';
 import { APIError } from 'better-auth/api';
 import { hashPassword } from 'better-auth/crypto';
-import type { Journal } from './journal.js';
-import { loginCodePlugin, totpEnabled } from './login-code.js';
+import type { FieldChange, Journal, JournalActor } from './journal.js';
+import { loginCodePlugin, totpEnabled, type OnBadLoginCode } from './login-code.js';
 
 /** Пароль: не короче 12 знаков, без правил состава (ASVS 5.0, уровень 2; решение тимлида в 1.3). */
 export const MIN_PASSWORD_LENGTH = 12;
@@ -57,10 +57,18 @@ export interface Auth {
   loginProviders(): Promise<Record<LoginProvider, boolean>>;
   /** Настройки входа для Э88/Э84 — без секретов: только «секрет задан». */
   loginSettings(): Promise<LoginSettings>;
-  /** Переключатель «код из приложения» на всю установку (Э88, вкладка «Вход»). */
-  setTotpEnabled(on: boolean): Promise<void>;
-  /** Client id и secret поставщика (Э84). Пустой client id — служба выключена, секрет удаляется. */
-  setProvider(provider: LoginProvider, clientId: string, clientSecret: string): Promise<'ok' | 'bad-client-id' | 'bad-secret'>;
+  /** Переключатель «код из приложения» на всю установку (Э88, вкладка «Вход»); изменение пишется в журнал. */
+  setTotpEnabled(on: boolean, by: JournalActor): Promise<void>;
+  /**
+   * Client id и secret поставщика (Э84). Пустой client id — служба выключена, секрет удаляется.
+   * Изменение пишется в журнал (client id — как есть, секрет — только «задан / заменён»).
+   */
+  setProvider(
+    provider: LoginProvider,
+    clientId: string,
+    clientSecret: string,
+    by: JournalActor,
+  ): Promise<'ok' | 'bad-client-id' | 'bad-secret'>;
 }
 
 /** Поставщики входа (Т03.02, Т03.03). */
@@ -181,6 +189,7 @@ export function betterAuthOptions(
   secret: string,
   creds: ProviderCredentials = {},
   beforeSessionCreate?: BeforeSessionCreate,
+  onBadLoginCode?: OnBadLoginCode,
 ) {
   return {
     database: pool,
@@ -201,7 +210,7 @@ export function betterAuthOptions(
     socialProviders: socialProvidersOptions(creds),
     account: { accountLinking: { enabled: true, trustedProviders: [] as string[] } },
     // Шаг «код из приложения» после пароля и после поставщика (карточка 1.8).
-    plugins: [loginCodePlugin(pool)],
+    plugins: [loginCodePlugin(pool, Date.now, onBadLoginCode)],
     // Частоту попыток ограничивает сервер (apps/server, свой учёт по адресу человека).
     rateLimit: { enabled: false },
     telemetry: { enabled: false },
@@ -300,7 +309,17 @@ export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth>
   }
 
   // Службы входа задаёт Мастер на ходу (Э84), а Better Auth берёт их при сборке: после изменения — пересборка.
-  const build = async () => betterAuth(betterAuthOptions(pool, secret, await loadCredentials(), recordSignIn));
+  /** Неверный код второго шага (или попытки кончились): неудачный вход того, кто прошёл пароль (карточка 2.2). */
+  const recordBadCode: OnBadLoginCode = async (userId, reason) => {
+    await journal.record({
+      action: 'auth.sign-in-failed',
+      person: { id: userId, label: await emailOf(userId) },
+      object: { type: 'session', id: userId },
+      change: { reason: { after: reason } },
+    });
+  };
+
+  const build = async () => betterAuth(betterAuthOptions(pool, secret, await loadCredentials(), recordSignIn, recordBadCode));
   let auth = await build();
 
   async function masterUserId(): Promise<string | null> {
@@ -502,12 +521,26 @@ export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth>
       };
     },
 
-    async setTotpEnabled(on) {
+    async setTotpEnabled(on, by) {
       // Выключение секреты людей не удаляет: включили снова — подтверждённым секрет не показывается.
-      await pool.query('UPDATE "login_settings" SET "totpEnabled" = $1, "updatedAt" = now()', [on]);
+      await inTransaction(async (client) => {
+        const r = await client.query<{ totpEnabled: boolean }>('SELECT "totpEnabled" FROM "login_settings" FOR UPDATE');
+        const was = r.rows[0]?.totpEnabled ?? false;
+        await client.query('UPDATE "login_settings" SET "totpEnabled" = $1, "updatedAt" = now()', [on]);
+        // Запись до фиксации; повторное нажатие без изменения записи не даёт.
+        if (was !== on) {
+          await journal.record({
+            action: 'settings.changed',
+            person: { id: by.id, label: by.email },
+            object: { type: 'setting', id: 'login' },
+            change: { 'second-step': { before: was ? 'on' : 'off', after: on ? 'on' : 'off' } },
+          });
+        }
+        return true;
+      });
     },
 
-    async setProvider(provider, rawClientId, clientSecret) {
+    async setProvider(provider, rawClientId, clientSecret, by) {
       const clientId = rawClientId.trim();
       if (clientId !== '' && !CREDENTIAL.test(clientId)) return 'bad-client-id';
       // Пустой secret при заданном client id — оставить прежний (поле секрета на экране не показывает сохранённый).
@@ -516,6 +549,8 @@ export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth>
       if (clientId !== '' && !keepSecret && !CREDENTIAL.test(clientSecret)) return 'bad-secret';
       const column = provider === 'google' ? '"googleClientId"' : '"microsoftClientId"';
       await inTransaction(async (client) => {
+        const prev = await client.query<{ clientId: string }>(`SELECT ${column} AS "clientId" FROM "login_settings" FOR UPDATE`);
+        const hadSecret = await client.query('SELECT 1 FROM "system_secret" WHERE "name" = $1 AND "value" <> \'\'', [providerSecretName(provider)]);
         await client.query(`UPDATE "login_settings" SET ${column} = $1, "updatedAt" = now()`, [clientId]);
         if (clientId === '') {
           await client.query('DELETE FROM "system_secret" WHERE "name" = $1', [providerSecretName(provider)]);
@@ -524,6 +559,21 @@ export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth>
             `INSERT INTO "system_secret" ("name", "value") VALUES ($1, $2) ON CONFLICT ("name") DO UPDATE SET "value" = EXCLUDED."value"`,
             [providerSecretName(provider), clientSecret],
           );
+        }
+        // Журнал: client id — как ввёл Мастер, секрет — только «задан / заменён / удалён» (имя поля журнал скрывает).
+        const before = prev.rows[0]?.clientId ?? '';
+        const change: Record<string, FieldChange> = {};
+        if (before !== clientId) change[`${provider}-client-id`] = { before: before === '' ? null : before, after: clientId === '' ? null : clientId };
+        const secretBefore = (hadSecret.rowCount ?? 0) > 0 ? 'set' : 'none';
+        const secretAfter: string = clientId === '' ? 'none' : keepSecret ? secretBefore : 'replaced';
+        if (secretAfter === 'replaced' || secretAfter !== secretBefore) change[`${provider}-secret`] = { before: secretBefore, after: secretAfter };
+        if (Object.keys(change).length > 0) {
+          await journal.record({
+            action: 'settings.changed',
+            person: { id: by.id, label: by.email },
+            object: { type: 'setting', id: `login-${provider}` },
+            change,
+          });
         }
         return true;
       });

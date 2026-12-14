@@ -63,6 +63,12 @@ export interface JournalRecord {
   readonly change?: Readonly<Record<string, FieldChange>>;
 }
 
+/** Кто действует: человек, вошедший в Систему (для записей «кто», Т13.01). */
+export interface JournalActor {
+  readonly id: string;
+  readonly email: string;
+}
+
 /** Запись журнала, как её отдаёт чтение. */
 export interface JournalEntry {
   readonly id: string;

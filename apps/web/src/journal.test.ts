@@ -6,6 +6,7 @@ import {
   JOURNAL_FIELDS,
   JOURNAL_HIDDEN,
   JOURNAL_OBJECTS,
+  JOURNAL_SETTINGS,
   JOURNAL_VALUES,
   JOURNAL_VIA,
   label,
@@ -20,6 +21,7 @@ const lists: [string, readonly string[]][] = [
   ['value', JOURNAL_VALUES],
   ['object', JOURNAL_OBJECTS],
   ['via', JOURNAL_VIA],
+  ['setting', JOURNAL_SETTINGS],
 ];
 
 describe('журнал: перевод кодов', () => {
