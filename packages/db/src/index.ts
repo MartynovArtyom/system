@@ -10,6 +10,8 @@ import { isUuid, openJournalStore, type Journal, type JournalOptions } from './j
 import { createPeople, type People } from './people.js';
 import { createAppearance, type AppearanceRepository } from './appearance.js';
 import { createThings, type Things } from './things.js';
+import { createPersonalKeys, type PersonalKeys, type PersonalKeysOptions } from './personal-key.js';
+import { createBackups, type Backups } from './backups.js';
 import { QUEUE_MIGRATIONS_DIR, createJobQueue, migrateQueue, queueMigrated, type JobQueue, type JobQueueOptions } from './queue.js';
 
 export { databaseConfigFromEnv, type DatabaseConfig } from './config.js';
@@ -85,6 +87,21 @@ export {
   type JobSchedule,
   type JobState,
 } from './queue.js';
+export {
+  BACKUP_KEEP,
+  BACKUP_SCHEDULE_UTC,
+  BACKUP_SECRET,
+  BackupsForbiddenError,
+  RestoreRefusedError,
+  backupTargetChange,
+  restoreDatabase,
+  type BackupLast,
+  type BackupResult,
+  type BackupTarget,
+  type BackupTargetInput,
+  type BackupTargetView,
+  type Backups,
+} from './backups.js';
 export { appearanceChange, type AppearanceRepository, type StoredAppearance } from './appearance.js';
 export {
   DEFAULT_VISIBILITY,
@@ -109,6 +126,22 @@ export {
   type ThingVisibility,
   type Things,
 } from './things.js';
+export {
+  createPersonalKeys,
+  PersonalClosedError,
+  PersonalAbsentError,
+  KeysUnavailableError,
+  PERSONAL_CLOSED,
+  PERSONAL_ABSENT,
+  KEYS_UNAVAILABLE,
+  ROLE_ID_SECRET,
+  SECRET_ID_SECRET,
+  type PersonalKeys,
+  type PersonalKeysOptions,
+  type PersonalKeyState,
+  type CreateResult as PersonalKeyCreateResult,
+  type OpenResult as PersonalKeyOpenResult,
+} from './personal-key.js';
 
 /** Таблица, где node-pg-migrate отмечает применённые миграции. */
 const MIGRATIONS_TABLE = 'pgmigrations';
@@ -203,6 +236,16 @@ export interface Database {
    * Список заданий — только Мастеру (проверка внутри).
    */
   openJobs(journal: Journal, options?: JobQueueOptions): JobQueue;
+  /**
+   * Ключ личного (карточка 2.4): хранилище ключей OpenBao по адресу options.address (SYSTEM_KEYS_ADDR).
+   * Шифрование личного — encryptPersonal / decryptPersonal; при закрытом личном — PersonalClosedError.
+   */
+  openPersonalKeys(journal: Journal, options: PersonalKeysOptions): PersonalKeys;
+  /**
+   * Резервные копии (карточка 2.5): место копий, итог последней, снятие копии (pg_dump). Журнал в копию не входит.
+   * Смена места, удача и неудача копии — в журнал; чтение и смена места — только Мастер (проверка внутри).
+   */
+  openBackups(journal: Journal): Backups;
   /** Закрыть соединения. */
   close(): Promise<void>;
 }
@@ -340,6 +383,14 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
     openJobs(journal, jobOptions = {}) {
       return createJobQueue(config, pool, journal, isMasterViewer, { log, ...jobOptions });
+    },
+
+    openPersonalKeys(journal, keyOptions) {
+      return createPersonalKeys(pool, journal, keyOptions);
+    },
+
+    openBackups(journal) {
+      return createBackups(config, pool, journal, isMasterViewer);
     },
 
     async close() {

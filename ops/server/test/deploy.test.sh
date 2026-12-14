@@ -306,6 +306,99 @@ permit 'db без healthcheck' 'del(.services.db.healthcheck)'
 permit 'db: healthcheck из одного pg_isready' '.services.db.healthcheck = {test: ["CMD", "pg_isready"]}'
 permit 'db: healthcheck со всеми разрешёнными ключами' '.services.db.healthcheck = {test: ["CMD", "pg_isready", "--quiet", "--host=127.0.0.1", "--username=postgres"], interval: "5s", timeout: "3s", retries: 5, start_period: "10s", start_interval: "1s"}'
 
+# Том копий у system и хранилище ключей keys (карточка 2.6, #132). Вид — как в выводе docker compose config 5.7.1:
+# mem_limit строкой в байтах, том с volume: {}, depends_on с условием.
+BACKUPS='.volumes.backups = {name: "system_backups"}
+  | .services.system.volumes = [{type: "volume", source: "backups", target: "/var/lib/system/backups", volume: {}}]'
+KEYS='.volumes["keys-data"] = {name: "system_keys-data"}
+  | .services.system.environment.SYSTEM_KEYS_ADDR = "http://keys:8200"
+  | .services.system.depends_on.keys = {condition: "service_started", required: true}
+  | .services.keys = {restart: "unless-stopped", command: ["server"], entrypoint: null, networks: {default: null},
+      image: "openbao/openbao:2.7.1@sha256:6d2b93856e3fcf7b18ad855a0b51eaba474dc8b79cf554379ea32034797d2acf",
+      environment: {BAO_LOCAL_CONFIG: "{\"storage\":{\"raft\":{\"path\":\"/openbao/file\",\"node_id\":\"keys\"}},\"listener\":[{\"tcp\":{\"address\":\"0.0.0.0:8200\",\"tls_disable\":true}}],\"api_addr\":\"http://keys:8200\",\"cluster_addr\":\"http://keys:8201\",\"ui\":false}"},
+      volumes: [{type: "volume", source: "keys-data", target: "/openbao/file", volume: {}}],
+      healthcheck: {test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8200/v1/sys/health?uninitcode=200&sealedcode=200"]},
+      mem_limit: "134217728", memswap_limit: "134217728"}'
+permit 'том копий у system без keys' "$BACKUPS"
+permit 'keys без тома копий' "$KEYS"
+permit 'keys и том копий' "$BACKUPS | $KEYS"
+permit 'keys без healthcheck' "$KEYS | del(.services.keys.healthcheck)"
+permit 'keys: healthcheck с разрешёнными ключами' "$KEYS | .services.keys.healthcheck += {interval: \"10s\", timeout: \"3s\", retries: 3, start_period: \"5s\"}"
+permit 'keys: образ основной версии 2 без точной метки' "$KEYS | .services.keys.image |= sub(\":2.7.1\"; \":2\")"
+permit 'keys без db' "$KEYS | del(.services.db, .volumes[\"db-data\"], .services.system.depends_on.db, .services.system.env_file)"
+
+forbid_with() { # forbid_with <название> <фильтр jq поверх годного описания>: отказ до сборки
+  with_db; printf '%s' "$2" > "$T/compose-edit"
+  run; check "compose: $1" 1 "$A"
+  grep -q 'compose: запрещено' "$T/out" || fail "$1: отказ не от проверки compose"
+  grep -Eq ' build$| up |^run ' "$T/docker.log" && fail "$1: сборка или запуск после отказа"
+  rm "$T/compose-edit"
+}
+forbid_with 'system: том копий в другой папке' "$BACKUPS | .services.system.volumes[0].target = \"/srv\""
+forbid_with 'system: второй том' "$BACKUPS | .services.system.volumes += [{type: \"volume\", source: \"db-data\", target: \"/db\", volume: {}}]"
+forbid_with 'system: том базы вместо копий' "$BACKUPS | .services.system.volumes[0].source = \"db-data\""
+forbid_with 'system: путь хоста вместо тома копий' "$BACKUPS | .services.system.volumes = [{type: \"bind\", source: \"/srv/system/backups\", target: \"/var/lib/system/backups\", bind: {}}]"
+forbid_with 'system: подпапка тома копий' "$BACKUPS | .services.system.volumes[0].volume = {subpath: \"x\"}"
+forbid_with 'system: том копий только для чтения' "$BACKUPS | .services.system.volumes[0].read_only = true"
+forbid_with 'том копий: другое имя' "$BACKUPS | .volumes.backups.name = \"system_db-data\""
+forbid_with 'том копий: путь хоста через driver_opts' "$BACKUPS | .volumes.backups.driver_opts = {type: \"none\", o: \"bind\", device: \"/\"}"
+forbid_with 'том копий без system.volumes' '.volumes.backups = {name: "system_backups"}'
+forbid_with 'system: том копий без объявления' "$BACKUPS | del(.volumes.backups)"
+forbid_with 'keys и третий сервис' "$KEYS | .services.two = .services.keys"
+forbid_with 'keys: cap_add' "$KEYS | .services.keys.cap_add = [\"IPC_LOCK\"]"
+forbid_with 'keys: privileged' "$KEYS | .services.keys.privileged = true"
+forbid_with 'keys: devices' "$KEYS | .services.keys.devices = [{source: \"/dev/vda\", target: \"/dev/vda\", permissions: \"rwm\"}]"
+forbid_with 'keys: network_mode' "$KEYS | .services.keys.network_mode = \"host\""
+forbid_with 'keys: pid' "$KEYS | .services.keys.pid = \"host\""
+forbid_with 'keys: security_opt' "$KEYS | .services.keys.security_opt = [\"seccomp:unconfined\"]"
+forbid_with 'keys: ports' "$KEYS | .services.keys.ports = [{host_ip: \"127.0.0.1\", target: 8200, published: \"8200\"}]"
+forbid_with 'keys: expose' "$KEYS | .services.keys.expose = [\"8200\"]"
+forbid_with 'keys: build' "$KEYS | .services.keys.build = .services.system.build"
+forbid_with 'keys: env_file' "$KEYS | .services.keys.env_file = [{path: \"/etc/system/db.env\"}]"
+forbid_with 'keys: user root' "$KEYS | .services.keys.user = \"root\""
+forbid_with 'keys: entrypoint' "$KEYS | .services.keys.entrypoint = [\"sh\"]"
+forbid_with 'keys: другая команда' "$KEYS | .services.keys.command = [\"server\", \"-dev\"]"
+forbid_with 'keys: нет команды' "$KEYS | .services.keys.command = null"
+forbid_with 'keys: команда строкой' "$KEYS | .services.keys.command = \"server\""
+forbid_with 'keys: образ без digest' "$KEYS | .services.keys.image = \"openbao/openbao:2.7.1\""
+forbid_with 'keys: короткий digest' "$KEYS | .services.keys.image |= sub(\"@sha256:.*\"; \"@sha256:abc\")"
+forbid_with 'keys: чужой образ' "$KEYS | .services.keys.image |= sub(\"openbao/openbao\"; \"evil/openbao\")"
+forbid_with 'keys: образ из чужого реестра' "$KEYS | .services.keys.image |= \"evil.invalid/\" + ."
+forbid_with 'keys: другая основная версия' "$KEYS | .services.keys.image |= sub(\":2.7.1\"; \":3.0.0\")"
+forbid_with 'keys: версия 20' "$KEYS | .services.keys.image |= sub(\":2.7.1\"; \":20.1\")"
+forbid_with 'keys: метка hsm' "$KEYS | .services.keys.image |= sub(\":2.7.1\"; \":2.7.1-hsm\")"
+forbid_with 'keys: нет образа' "$KEYS | del(.services.keys.image)"
+forbid_with 'keys: другая настройка' "$KEYS | .services.keys.environment.BAO_LOCAL_CONFIG |= sub(\"\\\"ui\\\":false\"; \"\\\"ui\\\":true\")"
+forbid_with 'keys: настройка с пробелом' "$KEYS | .services.keys.environment.BAO_LOCAL_CONFIG += \" \""
+forbid_with 'keys: нет настройки' "$KEYS | .services.keys.environment = {}"
+forbid_with 'keys: вторая переменная' "$KEYS | .services.keys.environment.BAO_DEV_ROOT_TOKEN_ID = \"x\""
+forbid_with 'keys: окружение null' "$KEYS | del(.services.keys.environment)"
+forbid_with 'keys: healthcheck через оболочку' "$KEYS | .services.keys.healthcheck.test = [\"CMD-SHELL\", \"wget -q -O /dev/null http://127.0.0.1:8200/v1/sys/health\"]"
+forbid_with 'keys: healthcheck на чужой адрес' "$KEYS | .services.keys.healthcheck.test[5] = \"http://evil.invalid/\""
+forbid_with 'keys: healthcheck с хвостом' "$KEYS | .services.keys.healthcheck.test += [\"; id\"]"
+forbid_with 'keys: healthcheck другой командой' "$KEYS | .services.keys.healthcheck.test[1] = \"bao\""
+forbid_with 'keys: healthcheck NONE' "$KEYS | .services.keys.healthcheck.test = [\"NONE\"]"
+forbid_with 'keys: healthcheck с незнакомым ключом' "$KEYS | .services.keys.healthcheck.disable = true"
+forbid_with 'keys: healthcheck не объект' "$KEYS | .services.keys.healthcheck = null"
+forbid_with 'keys: нет mem_limit' "$KEYS | del(.services.keys.mem_limit)"
+forbid_with 'keys: mem_limit не число' "$KEYS | .services.keys.mem_limit = \"-1\""
+forbid_with 'keys: нет memswap_limit' "$KEYS | del(.services.keys.memswap_limit)"
+forbid_with 'keys: memswap_limit больше mem_limit' "$KEYS | .services.keys.memswap_limit = \"268435456\""
+forbid_with 'keys: подкачка без предела' "$KEYS | .services.keys.memswap_limit = \"-1\""
+forbid_with 'keys: mem_swappiness' "$KEYS | .services.keys.mem_swappiness = 60"
+forbid_with 'keys: нет тома' "$KEYS | del(.services.keys.volumes)"
+forbid_with 'keys: том не в папке данных' "$KEYS | .services.keys.volumes[0].target = \"/data\""
+forbid_with 'keys: путь хоста' "$KEYS | .services.keys.volumes = [{type: \"bind\", source: \"/\", target: \"/openbao/file\", bind: {}}]"
+forbid_with 'keys: второй том' "$KEYS | .services.keys.volumes += [{type: \"bind\", source: \"/etc\", target: \"/openbao/config\", bind: {}}]"
+forbid_with 'keys: том базы' "$KEYS | .services.keys.volumes[0].source = \"db-data\""
+forbid_with 'keys: tmpfs' "$KEYS | .services.keys.tmpfs = [\"/openbao/config\"]"
+forbid_with 'keys: другая сеть' "$KEYS | .services.keys.networks = {other: null}"
+forbid_with 'keys: псевдоним в сети' "$KEYS | .services.keys.networks = {default: {aliases: [\"system\"]}}"
+forbid_with 'том keys: другое имя' "$KEYS | .volumes[\"keys-data\"].name = \"system_other\""
+forbid_with 'том keys: внешний' "$KEYS | .volumes[\"keys-data\"].external = true"
+forbid_with 'том keys без сервиса keys' "$KEYS | del(.services.keys)"
+forbid_with 'keys без объявления тома' "$KEYS | del(.volumes[\"keys-data\"])"
+
 reset_env
 answer 200 "$A"; run
 grep -E '^run ' "$T/docker.log" | grep -Eq -- '--volume|-v |--mount|--network|db\.env|TOKEN' && fail 'боковой запуск получил тома, токен или пароль базы'

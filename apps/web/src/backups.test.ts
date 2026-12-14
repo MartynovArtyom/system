@@ -13,7 +13,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 import type { Backups, BackupTarget } from './api';
-import { formatSize, formatWhen, formFrom, jobFinished, targetInput } from './backups';
+import { formatSize, formatWhen, formFrom, jobFinished, MAX_POLL_ERRORS, MAX_POLL_MISSING, pollStep, targetInput, type PollCount } from './backups';
 
 describe('место копий: что уходит на сервер', () => {
   const s3 = { kind: 's3' as const, endpoint: ' https://s3.example.test ', bucket: 'b', prefix: '', accessKeyId: 'AK', secretAccessKey: '' };
@@ -44,6 +44,39 @@ describe('место копий: что уходит на сервер', () => {
   });
 });
 
+describe('опрос задания копии: сбой и отсутствие — ждать дальше, но не бесконечно', () => {
+  const zero: PollCount = { errors: 0, missing: 0 };
+  const run = (outcomes: Parameters<typeof pollStep>[1][]) => {
+    let count = zero;
+    const verdicts = outcomes.map((o) => {
+      const step = pollStep(count, o);
+      count = step.count;
+      return step.verdict;
+    });
+    return verdicts;
+  };
+
+  it('конец задания — «готово»; идёт — ждать', () => {
+    expect(run(['finished'])).toEqual(['done']);
+    expect(run(['running', 'running', 'finished'])).toEqual(['wait', 'wait', 'done']);
+  });
+
+  it('сбой чтения списка — не конец: ждать, сбои подряд до предела, потом «не узнать»', () => {
+    expect(run(['error', 'running', 'finished'])).toEqual(['wait', 'wait', 'done']);
+    const errors = run(Array(MAX_POLL_ERRORS).fill('error'));
+    expect(errors.slice(0, -1).every((v) => v === 'wait')).toBe(true);
+    expect(errors.at(-1)).toBe('lost');
+    // Удачный опрос между сбоями обнуляет счёт.
+    expect(run([...Array(MAX_POLL_ERRORS - 1).fill('error'), 'running', ...Array(MAX_POLL_ERRORS - 1).fill('error')]).includes('lost')).toBe(false);
+  });
+
+  it('задания нет в списке — ждать до предела, потом «не узнать»', () => {
+    const missing = run(Array(MAX_POLL_MISSING).fill('missing'));
+    expect(missing.slice(0, -1).every((v) => v === 'wait')).toBe(true);
+    expect(missing.at(-1)).toBe('lost');
+  });
+});
+
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 let outDir: string;
 let server: Server;
@@ -71,6 +104,9 @@ class FakeBackups {
   puts: unknown[] = [];
   unreachable = false;
   jobPolls = 0;
+  /** Ответы опроса заданий по порядку; после конца списка — последний. Без списка — «идёт», потом «готово». */
+  jobScript: ('error' | 'active' | 'missing' | 'completed' | 'failed')[] | null = null;
+  runFails = false;
 
   async attach(context: BrowserContext): Promise<void> {
     await context.route('**/api/system/backups**', (route) => this.backups(route));
@@ -99,12 +135,24 @@ class FakeBackups {
       this.state = { ...this.state, target };
       return this.json(route, 200, this.state);
     }
-    if (path === '/api/system/backups/run' && req.method() === 'POST') return this.json(route, 202, { jobId: 'job-1' });
+    if (path === '/api/system/backups/run' && req.method() === 'POST') {
+      if (this.runFails) return this.json(route, 500, { error: 'internal' });
+      return this.json(route, 202, { jobId: 'job-1' });
+    }
     return this.json(route, 404, { error: 'not-found' });
   }
 
   private async jobs(route: Route): Promise<void> {
     this.jobPolls += 1;
+    if (this.jobScript) {
+      const step = this.jobScript[Math.min(this.jobPolls, this.jobScript.length) - 1];
+      if (step === 'error') return this.json(route, 500, { error: 'internal' });
+      if (step === 'missing') return this.json(route, 200, { items: [{ id: 'other', name: 'selftest.count', state: 'active', error: null }] });
+      if (step === 'failed') {
+        this.state = { ...this.state, last: { at: '2026-12-14T07:00:00.000Z', name: '20261214T070000Z-0123456.dump', sizeBytes: 0, ok: false, error: 'pg_dump: connection refused' } };
+      }
+      return this.json(route, 200, { items: [{ id: 'job-1', name: 'backup.run', state: step, error: step === 'failed' ? 'pg_dump: connection refused' : null }] });
+    }
     // Первый опрос — задание ещё идёт, второй — готово, и копия появилась.
     const done = this.jobPolls >= 2;
     if (done) this.state = { ...this.state, last: { at: '2026-12-14T07:00:00.000Z', name: '20261214T070000Z-0123456.dump', sizeBytes: 1536, ok: true } };
@@ -203,6 +251,62 @@ describe('Э90 «Данные»: блок «Копии»', () => {
       expect(await page.getByTestId('backup-last').textContent()).toContain('20261214T070000Z-0123456.dump');
       expect(await page.getByTestId('backup-last').textContent()).toContain('1.5 KB');
       expect(await run.isDisabled()).toBe(false);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('сбой опроса заданий: кнопка остаётся «делается», опрос повторяется; задание кончилось неудачей — причина в последней копии', async () => {
+    const fake = new FakeBackups();
+    fake.jobScript = ['error', 'error', 'active', 'failed'];
+    const { context, page } = await masterPage(fake);
+    try {
+      await page.goto(`${base}/system/data`);
+      const run = page.getByTestId('backup-run');
+      await run.click();
+      // После двух сбоев опроса задание ещё идёт: кнопка недоступна, «последняя копия» прежняя.
+      await expect.poll(() => fake.jobPolls, { timeout: 10_000 }).toBeGreaterThanOrEqual(3);
+      expect(await run.isDisabled()).toBe(true);
+      expect(await page.getByTestId('backup-last').getAttribute('data-ok')).toBeNull();
+      await expect.poll(() => page.getByTestId('backup-last').getAttribute('data-ok'), { timeout: 10_000 }).toBe('false');
+      expect(await page.getByTestId('backup-last').textContent()).toContain('pg_dump: connection refused');
+      expect(await run.isDisabled()).toBe(false);
+      expect(await page.getByTestId('backup-run-error').count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('задания нет в списке: после предела опросов кнопка снова доступна и сказано, что исход не узнать', async () => {
+    const fake = new FakeBackups();
+    fake.jobScript = ['missing'];
+    const { context, page } = await masterPage(fake);
+    try {
+      await page.goto(`${base}/system/data`);
+      const run = page.getByTestId('backup-run');
+      await run.click();
+      await expect.poll(() => run.isDisabled()).toBe(true);
+      const error = page.getByTestId('backup-run-error');
+      await error.waitFor({ timeout: (MAX_POLL_MISSING + 3) * 1000 });
+      expect(await error.getAttribute('role')).toBe('alert');
+      expect(await error.textContent()).toMatch(/could not find out how the backup ended/i);
+      expect(fake.jobPolls).toBe(MAX_POLL_MISSING);
+      expect(await run.isDisabled()).toBe(false);
+    } finally {
+      await context.close();
+    }
+  }, 30_000);
+
+  it('запуск копии отклонён: сообщение backup-run-error, кнопка доступна', async () => {
+    const fake = new FakeBackups();
+    fake.runFails = true;
+    const { context, page } = await masterPage(fake);
+    try {
+      await page.goto(`${base}/system/data`);
+      await page.getByTestId('backup-run').click();
+      await expect.poll(() => page.getByTestId('backup-run-error').textContent()).toMatch(/could not start the backup/i);
+      expect(await page.getByTestId('backup-run').isDisabled()).toBe(false);
+      expect(fake.jobPolls).toBe(0);
     } finally {
       await context.close();
     }

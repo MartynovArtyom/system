@@ -70,6 +70,9 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     },
     openPeople: () => unusedPeople,
     openThings: () => unusedThings,
+    openPersonalKeys: () => {
+      throw new Error("ключ личного в этом тесте не нужен");
+    },
     openJobs: () => ({
       define: () => undefined,
       start: async () => undefined,
@@ -77,6 +80,14 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
       enqueue: async () => '00000000-0000-4000-8000-000000000002',
       schedule: async () => undefined,
       list: async () => [],
+    }),
+    openBackups: () => ({
+      viewTarget: async () => ({ kind: 'server' as const, hasSecret: false as const }),
+      last: async () => null,
+      loadTarget: async () => ({ kind: 'server' as const }),
+      saveTarget: async () => ({ kind: 'server' as const, hasSecret: false as const }),
+      recordResult: async () => undefined,
+      dump: async () => undefined,
     }),
     async close() {},
   };

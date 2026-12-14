@@ -27,6 +27,12 @@ export const JOURNAL_ACTIONS = [
   'job.queued',
   'job.failed',
   'job.completed',
+  'personal-key.created',
+  'personal-key.opened',
+  'personal-key.open-failed',
+  'personal-key.foreign',
+  'backup.completed',
+  'backup.failed',
 ] as const;
 
 /**
@@ -71,6 +77,15 @@ export const JOURNAL_FIELDS = [
   'state',
   'attempt',
   'schedule',
+  'backup-name',
+  'backup-size',
+  'backup-kind',
+  'backup-endpoint',
+  'backup-bucket',
+  'backup-prefix',
+  'backup-access-id',
+  'backup-secret',
+  'cleanup-error',
 ] as const;
 export const JOURNAL_VALUES = [
   'none',
@@ -108,10 +123,14 @@ export const JOURNAL_VALUES = [
   'failed',
   'completed',
   'interrupted',
+  'absent',
+  'foreign',
+  'server',
+  's3',
 ] as const;
-export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job'] as const;
+export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */
-export const JOURNAL_SETTINGS = ['mail', 'login', 'login-google', 'login-microsoft', 'appearance'] as const;
+export const JOURNAL_SETTINGS = ['mail', 'login', 'login-google', 'login-microsoft', 'appearance', 'backup-target'] as const;
 export const JOURNAL_VIA = ['agent', 'process', 'system'] as const;
 /** Так хранилище журнала заменяет секрет (HIDDEN в @system/db). */
 export const JOURNAL_HIDDEN = '[hidden]';
