@@ -9,6 +9,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@system/db": "workspace:*"
+    "@system/db": "workspace:*",
+    "@system/mail": "workspace:*"
   }
 }
