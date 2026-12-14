@@ -6,6 +6,7 @@ import type { Browser } from '@playwright/test';
 import { expect } from '../../../support/test';
 import { baseUrl, ensureInstalled, expectSignedIn, newPassword, readState, withMasterCredentials, writeState } from '../../stage1/support/install';
 import { LOGIN, RECOVER } from '../../stage1/support/paths';
+import { spendRecover } from '../../stage1/support/recover-budget';
 
 /** Проходит Э03 с действующим кодом; состояние прогона (пароль, код) обновляет. */
 export async function recoverMaster(browser: Browser): Promise<void> {
@@ -18,6 +19,7 @@ export async function recoverMaster(browser: Browser): Promise<void> {
       await page.goto(LOGIN);
       await page.getByTestId('login-recover-link').click();
       await page.getByTestId('recover-code').fill(state.currentCode);
+      await spendRecover('check');
       await page.getByTestId('recover-check').click();
       await expect(page.getByTestId('recover-new-password'), 'запасной код не вернул доступ').toBeVisible();
       const newCode = (await page.getByTestId('recover-new-code').innerText()).trim();
@@ -29,6 +31,7 @@ export async function recoverMaster(browser: Browser): Promise<void> {
         .waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/recover/password', { timeout: 15_000 })
         .then(() => undefined);
       const leftRecover = page.waitForURL((u) => u.pathname !== RECOVER, { timeout: 15_000 }).then(() => undefined);
+      await spendRecover('password');
       await page.getByTestId('recover-set-password').click();
       await Promise.any([passwordSet, leftRecover]).catch(() => {
         throw new Error('после «Сохранить пароль» нет ни ответа POST /api/recover/password, ни ухода с /recover');
