@@ -42,7 +42,7 @@ describe('установка как приложение (Н.02, карточк�
 
   it('сервер берёт для манифеста оформление, заданное Мастером в Э89', async () => {
     const appearanceStore = memoryAppearanceStore();
-    await appearanceStore.set({ language: 'uk', primary: '#1f6f5c', logo: { type: 'image/svg+xml', bytes: Buffer.from('<svg/>'), version: 'v7' } });
+    await appearanceStore.set({ language: 'uk', primary: '#1f6f5c', logo: { type: 'image/svg+xml', bytes: Buffer.from('<svg/>'), version: 'v7' } }, { id: 'master', email: 'master@example.com' });
     const s = createServer(createHandler(SHA, async () => true, undefined, { appearanceStore }));
     await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
     try {
