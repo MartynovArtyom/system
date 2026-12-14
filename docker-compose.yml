@@ -17,11 +17,13 @@ services:
       - ${SYSTEM_DB_ENV_FILE:-/etc/system/db.env}
     environment:
       PGHOST: db
+      SYSTEM_KEYS_ADDR: http://keys:8200
     # Копии места server (карточка 2.5): свой том, выкатка его не удаляет.
     volumes:
       - backups:/var/lib/system/backups
     depends_on:
       - db
+      - keys
     restart: unless-stopped
 
   # База (карточка 1.1): официальный образ PostgreSQL 17, закреплён по digest; порт наружу не публикуется,
@@ -34,6 +36,27 @@ services:
       - db-data:/var/lib/postgresql/data
     restart: unless-stopped
 
+  # Хранилище ключей личного (карточка 2.4): официальный образ OpenBao 2, закреплён по digest; настройка — одной
+  # переменной без файлов с сервера (её целиком сверяет ops/server/check-compose.sh). Порт наружу не публикуется.
+  # После перезапуска хранилище заперто до ввода кода Мастером; обычная выкатка его не пересоздаёт.
+  # Подкачки нет (memswap_limit = mem_limit): OpenBao убрал mlock и велит работать без swap.
+  keys:
+    image: openbao/openbao:2.7.1@sha256:6d2b93856e3fcf7b18ad855a0b51eaba474dc8b79cf554379ea32034797d2acf
+    command: ["server"]
+    environment:
+      BAO_LOCAL_CONFIG: '{"storage":{"raft":{"path":"/openbao/file","node_id":"keys"}},"listener":[{"tcp":{"address":"0.0.0.0:8200","tls_disable":true}}],"api_addr":"http://keys:8200","cluster_addr":"http://keys:8201","ui":false}'
+    volumes:
+      - keys-data:/openbao/file
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8200/v1/sys/health?uninitcode=200&sealedcode=200"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    mem_limit: 128m
+    memswap_limit: 128m
+    restart: unless-stopped
+
 volumes:
   db-data:
+  keys-data:
   backups:

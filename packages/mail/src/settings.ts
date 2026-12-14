@@ -103,3 +103,34 @@ export function inviteMail(language: MailLanguage, link: string, days: number): 
     ].join('\n'),
   };
 }
+
+/**
+ * Письмо Мастеру после старта сервера, если личное закрыто (карточка 2.4, п. 9): одно за закрытие.
+ * Ни кода, ни адреса сервера в письме нет: Мастер открывает Систему так же, как обычно.
+ */
+export function personalClosedMail(language: MailLanguage): { subject: string; text: string } {
+  if (language === 'uk') {
+    return {
+      subject: 'Систему перезапущено: особисте закрите',
+      text: [
+        'Сервер Системи перезапустився.',
+        '',
+        'Особисте закрите, доки Майстер не введе код особистого.',
+        'Усе інше в Системі працює як звичайно.',
+        '',
+        'Щоб відкрити особисте, увійдіть до Системи як Майстер і введіть код.',
+      ].join('\n'),
+    };
+  }
+  return {
+    subject: 'The System restarted: personal data is closed',
+    text: [
+      'The System server has restarted.',
+      '',
+      'Personal data stays closed until the Master enters the personal data code.',
+      'Everything else in the System works as usual.',
+      '',
+      'To open personal data, sign in to the System as the Master and enter the code.',
+    ].join('\n'),
+  };
+}

@@ -16,6 +16,7 @@ export {
   parseMailSettings,
   isValidCa,
   inviteMail,
+  personalClosedMail,
   MAIL_FIELDS,
   type MailSettingsForm,
   type MailSettingsError,
