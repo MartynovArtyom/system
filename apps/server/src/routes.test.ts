@@ -27,6 +27,7 @@ function fakeAuth() {
   let reissued = 0;
   let user: SignedInUser | null = null;
   let totp = false;
+  let installed = true;
   const auth: Auth = {
     async handle(request) {
       calls.push(`handle ${new URL(request.url).pathname}`);
@@ -79,7 +80,7 @@ function fakeAuth() {
     },
     async revokeRecoveryCode(by) {
       calls.push(`revoke ${by.id} ${by.email}`);
-      return 'NEW-RECOVERY-CODE';
+      return installed ? 'NEW-RECOVERY-CODE' : null;
     },
     async setTotpEnabled(on) {
       calls.push(`totp ${on}`);
@@ -99,6 +100,9 @@ function fakeAuth() {
     bodies,
     signIn(u: SignedInUser | null) {
       user = u;
+    },
+    setInstalled(v: boolean) {
+      installed = v;
     },
   };
 }
@@ -329,6 +333,12 @@ describe('маршруты входа', () => {
     expect(res.headers.get('cache-control')).toBe('no-store');
     expect(await res.json()).toEqual({ recoveryCode: 'NEW-RECOVERY-CODE' });
     expect(fake.calls).toContain('revoke m1 m@example.com');
+    // Установки нет (кода Мастера нет) — 409, кода в ответе нет.
+    fake.setInstalled(false);
+    const none = await post({});
+    expect(none.status).toBe(409);
+    expect(await none.json()).toEqual({ error: 'not-installed' });
+    fake.setInstalled(true);
   });
 
   it('экраны входа и статика интерфейса', async () => {
