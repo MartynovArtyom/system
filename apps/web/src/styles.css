@@ -165,3 +165,10 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
   .auth { padding: 72px 16px 24px; }
   .auth-form input { min-height: 44px; }
 }
+
+/* Э90 «Данные» (карточка 2.5э): длинные имена копий и адреса хранилища переносятся, а не растягивают страницу. */
+.backups .field input, .backups .field select { width: 100%; box-sizing: border-box; }
+.backup-last { margin: 16px 0; }
+.backup-last dd { margin: 4px 0 0; }
+.backup-last code { overflow-wrap: anywhere; }
+.backup-last .bad { color: var(--danger); }
