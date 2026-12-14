@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import type { Browser, Page } from '@playwright/test';
 import { expect, test } from '../../support/test';
-import { baseUrl, expectSignedIn, readState, submitLogin } from './support/install';
+import { baseUrl, expectSignedIn, holdMasterSession, readState, submitLogin } from './support/install';
 import { HOME, SYSTEM, SYSTEM_SECURITY } from './support/paths';
 import { signInAsMaster } from './support/session';
 
@@ -97,6 +97,8 @@ let masterSession: Page | undefined;
 async function passwordStep(browser: Browser): Promise<Page> {
   const context = await browser.newContext({ baseURL: baseUrl() });
   const page = await context.newPage();
+  // Доля читателя до чтения пароля: восстановление в другом процессе меняет пароль и гасит сессии Мастера.
+  await holdMasterSession(context);
   const s = readState();
   await submitLogin(page, s.email, s.password);
   return page;

@@ -1,6 +1,6 @@
 import { devices, type Browser, type BrowserContext, type Page } from '@playwright/test';
 import { expect, test } from '../../support/test';
-import { baseUrl, ensureInstalled, expectSignedIn, readState, submitLogin } from './support/install';
+import { baseUrl, ensureInstalled, loginAsMaster } from './support/install';
 import { CABINET, CABINET_COMP, CABINET_SETTINGS, HOME, LOGIN, SYSTEM, SYSTEM_PEOPLE } from './support/paths';
 import { signInAsMaster } from './support/session';
 
@@ -54,11 +54,12 @@ test('Т04.31: на телефоне и планшете вход, главны�
   const page = await context.newPage();
   try {
     // Вход с телефона по почте и паролю.
-    const state = await ensureInstalled(browser);
+    // Вход Мастера — через помощник: доля читателя против восстановления в соседнем процессе (оно гасит
+    // все сессии Мастера и меняет пароль) и перебор действующего и ожидаемого пароля.
+    await ensureInstalled(browser);
     await page.goto(LOGIN);
     await expectFits(page, 'вход');
-    await submitLogin(page, readState().email, readState().password || state.password);
-    await expectSignedIn(page);
+    await loginAsMaster(page, browser);
     await page.goto(HOME);
     await expectFits(page, 'главный экран');
     await expectBottomNav(page, 'главный экран');
