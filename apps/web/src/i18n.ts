@@ -176,6 +176,57 @@ const dict = {
   installDone: { en: 'The System is installed. The Master can sign in.', uk: 'Систему встановлено. Майстер може увійти.' },
   installGoLogin: { en: 'Go to sign in', uk: 'Перейти до входу' },
   installClosed: { en: 'The System is already installed.', uk: 'Систему вже встановлено.' },
+
+  // Карточка 1.8: шаг кода из приложения и кнопки поставщиков на Э01
+  loginOr: { en: 'or', uk: 'або' },
+  loginWithGoogle: { en: 'Sign in with Google', uk: 'Увійти через Google' },
+  loginWithMicrosoft: { en: 'Sign in with Microsoft', uk: 'Увійти через Microsoft' },
+  providerError: {
+    en: 'Could not sign in with this account. It must belong to a person invited to the System.',
+    uk: 'Не вдалося увійти цим обліковим записом. Він має належати людині, запрошеній до Системи.',
+  },
+  codeTitle: { en: 'Code from the app', uk: 'Код із застосунку' },
+  codeEnrollHint: {
+    en: 'Add this key to your authenticator app, then enter the 6-digit code it shows.',
+    uk: 'Додайте цей ключ у застосунок-автентифікатор і введіть 6-значний код, який він покаже.',
+  },
+  codeKey: { en: 'Key for the app', uk: 'Ключ для застосунку' },
+  codeOpenApp: { en: 'Open in the app', uk: 'Відкрити в застосунку' },
+  codeHint: { en: 'Enter the 6-digit code from your authenticator app.', uk: 'Введіть 6-значний код із застосунку-автентифікатора.' },
+  codeLabel: { en: 'Code', uk: 'Код' },
+  codeSubmit: { en: 'Sign in', uk: 'Увійти' },
+  codeWrong: { en: 'Wrong code. Try again.', uk: 'Невірний код. Спробуйте ще раз.' },
+  codeExpired: { en: 'Sign-in timed out. Enter your password again.', uk: 'Час входу минув. Введіть пароль ще раз.' },
+
+  // Карточка 1.8: Э88 «Безопасность», вкладка «Вход»
+  securityTabLogin: { en: 'Sign-in', uk: 'Вхід' },
+  totpTitle: { en: 'Code from an authenticator app', uk: 'Код із застосунку-автентифікатора' },
+  totpExplain: {
+    en: 'When on, everyone, the Master included, enters a code from an authenticator app after the password. Each person sees their key at the next sign-in.',
+    uk: 'Коли увімкнено, кожен, зокрема Майстер, після пароля вводить код із застосунку-автентифікатора. Свій ключ людина побачить під час наступного входу.',
+  },
+  totpOn: { en: 'On', uk: 'Увімкнено' },
+  totpOff: { en: 'Off', uk: 'Вимкнено' },
+  totpEnable: { en: 'Turn on code from the app', uk: 'Увімкнути код із застосунку' },
+  totpDisable: { en: 'Turn off code from the app', uk: 'Вимкнути код із застосунку' },
+  settingsLoadError: { en: 'Could not load the settings. Reload the page.', uk: 'Не вдалося завантажити налаштування. Оновіть сторінку.' },
+
+  // Карточка 1.8: Э84 «Сторонние сервисы», службы входа
+  servicesLogin: { en: 'Sign-in services', uk: 'Служби входу' },
+  service_google: { en: 'Google', uk: 'Google' },
+  service_microsoft: { en: 'Microsoft', uk: 'Microsoft' },
+  serviceOn: { en: 'Set up', uk: 'Налаштовано' },
+  serviceOff: { en: 'Not set up', uk: 'Не налаштовано' },
+  clientId: { en: 'Client ID', uk: 'Client ID' },
+  clientSecret: { en: 'Client secret', uk: 'Client secret' },
+  clientSecretKeep: { en: 'Leave empty to keep the saved secret.', uk: 'Залиште порожнім, щоб лишити збережений секрет.' },
+  serviceRedirect: { en: 'Redirect address for the provider console', uk: 'Адреса повернення для консолі постачальника' },
+  serviceEmptyHint: { en: 'An empty Client ID removes the button from the sign-in screen.', uk: 'Порожній Client ID прибирає кнопку з екрана входу.' },
+  save: { en: 'Save', uk: 'Зберегти' },
+  saving: { en: 'Saving…', uk: 'Збереження…' },
+  saved: { en: 'Saved', uk: 'Збережено' },
+  badClientId: { en: 'Client ID: Latin letters, digits and signs only, up to 512.', uk: 'Client ID: лише латинські літери, цифри та знаки, до 512.' },
+  badSecret: { en: 'Enter the client secret.', uk: 'Введіть client secret.' },
 } as const satisfies Record<string, Record<Lang, string>>;
 
 export type Key = keyof typeof dict;

@@ -83,6 +83,15 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .auth-check { display: flex; gap: 8px; align-items: center; margin: 12px 0; }
 .hint { color: var(--text-muted); font-size: var(--fs-s); }
 
+/* Карточка 1.8: Э88 вкладки, Э84 службы входа, шаг кода на Э01 */
+.tabs { display: flex; gap: 4px; margin-bottom: 16px; }
+.tabs button[aria-pressed='true'] { background: var(--accent); color: var(--surface); border-color: var(--accent); }
+.service { border: 1px solid var(--border); border-radius: var(--radius-l); background: var(--surface); }
+.service-head { display: flex; width: 100%; justify-content: space-between; align-items: center; border: 0; background: transparent; min-height: 48px; padding: 0 16px; }
+.service-form { padding: 0 16px 16px; max-width: 520px; }
+.auth-providers { display: grid; gap: 8px; margin-top: 16px; }
+.auth-or { text-align: center; color: var(--text-muted); font-size: var(--fs-s); margin: 16px 0 0; }
+
 /* Э87 Журнал (карточка 2.2) */
 .journal-filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
 .journal-filters label { display: grid; gap: 4px; font-size: var(--fs-s); color: var(--text-muted); }

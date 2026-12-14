@@ -2,26 +2,8 @@
 // одноразовость запасного кода, отказ регистрации, UUID записей. Адрес базы — TEST_DATABASE_URL, как у шва (1.1).
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { openDatabase, type Auth, type Database, type Journal, type JournalRecord } from './index.js';
-
-/** Журнал в памяти: что вход записал; down = true — журнал недоступен. */
-function memoryJournal(): Journal & { records: JournalRecord[]; down: boolean } {
-  const records: JournalRecord[] = [];
-  const j = {
-    records,
-    down: false,
-    async record(entry: JournalRecord) {
-      if (j.down) throw Object.assign(new Error('журнал недоступен'), { code: 'JOURNAL_UNAVAILABLE' });
-      records.push(entry);
-      return { id: crypto.randomUUID() };
-    },
-    list: () => Promise.reject(new Error('не нужен')),
-    get: () => Promise.reject(new Error('не нужен')),
-    isReady: async () => !j.down,
-    close: async () => undefined,
-  };
-  return j;
-}
+import { openDatabase, type Auth, type Database } from './index.js';
+import { memoryJournal } from './memory-journal.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
 if (url === '' && process.env['CI']) {
