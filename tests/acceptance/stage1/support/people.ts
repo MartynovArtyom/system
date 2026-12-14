@@ -48,7 +48,7 @@ export async function openMailService(page: Page): Promise<void> {
 // после сохранения — адрес приёмника). По этой записи inviteLink приглашает один раз, а не два:
 // предел приглашений Мастера (30 в час) на весь прогон общий, лишнее приглашение его съедает.
 const MAIL_TARGET = () => join(stateDir(), 'mail-target.json');
-type MailTarget = { pid: number; host: string; port: number } | { unknown: true };
+type MailTarget = { pid: number; host: string; port: number; cert: string } | { unknown: true };
 
 function writeJson(path: string, value: unknown): void {
   const tmp = `${path}.${process.pid}.tmp`;
@@ -64,10 +64,10 @@ function readJson<T>(path: string): T | undefined {
   }
 }
 
-/** Почта Системы направлена на приёмник этого процесса (по записи configureMail). */
+/** Почта Системы направлена на приёмник этого процесса и с его сертификатом (по записи configureMail). */
 function mailIsMine(rx: Receiver | undefined): boolean {
   const target = readJson<MailTarget>(MAIL_TARGET());
-  return !!rx && !!target && !('unknown' in target) && target.pid === process.pid && target.host === rx.host && target.port === rx.port;
+  return !!rx && !!target && !('unknown' in target) && target.pid === process.pid && target.host === rx.host && target.port === rx.port && target.cert === rx.certPem;
 }
 
 /**
@@ -86,7 +86,7 @@ export async function configureMail(page: Page, settings: MailSettings, rx?: Rec
   await page.getByTestId('mail-server-cert').fill(cert ?? target.certPem);
   await page.getByTestId('mail-save').click();
   await expect(page.getByTestId('mail-saved'), 'настройки почты не сохранились').toBeVisible();
-  writeJson(MAIL_TARGET(), { pid: process.pid, host: target.host, port: target.port } satisfies MailTarget);
+  writeJson(MAIL_TARGET(), { pid: process.pid, host: target.host, port: target.port, cert: cert ?? target.certPem } satisfies MailTarget);
 }
 
 /** Э81: «Пригласить» на адрес. */
