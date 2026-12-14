@@ -2,6 +2,9 @@
 # этот файл из main, а не из PR. Код PR здесь не скачивается и не запускается: ревьюер читает PR как текст
 # (diff из API). У Claude нет инструментов; вердикт он отдаёт по схеме, комментарий пишет скрипт.
 # Вердикт = итог job с постоянным именем: review, security-review, independent-review (успех = «принято»).
+# Карточка 0.8 (#114): разбор «что трогает PR» идёт шагом задачи review, отдельной задачи classify нет;
+# security-review и independent-review запускаются, только если нужны (пропущенная задача минут не стоит).
+# Шаги ревьюера — .github/actions/claude-review (общие для всех трёх задач).
 # Имя запуска «review PR #<номер> @ <голова>» — итог запуска для merge.yml и сторожа (виден через API).
 name: review
 run-name: 'review PR #${{ github.event.pull_request.number }} @ ${{ github.event.pull_request.head.sha }}'
@@ -17,16 +20,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  classify:
-    name: classify
-    if: ${{ github.event.pull_request.draft == false }}
+  review:
+    name: review
+    # Карточка 0.10 (#118, публичный репозиторий): только PR владельца из этого же репозитория. PR из форка или
+    # от другого автора не разбирается: задача пропускается, секрет ревьюеров и лимит Claude не тратятся.
+    if: ${{ github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner && github.event.pull_request.user.type == 'User' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 20
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write
+      # карточка (issue по ссылке #N в описании PR) и её комментарии — для ревьюера; без этого 403 (PR #19, 12.12)
+      issues: read
+      # запуски review.yml этого PR — для переноса вердикта при том же diff (review-reuse.mjs, карточка 0.9)
+      actions: read
     outputs:
-      kinds: ${{ steps.kinds.outputs.kinds }}
+      extra: ${{ steps.kinds.outputs.extra }}
     steps:
       # pull_request_target берёт файлы из базы PR; базу открытого PR можно сменить.
       # Ревью считается только для PR в ветку по умолчанию.
@@ -43,94 +52,69 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Что трогает PR
-        id: facts
+      - name: Что трогает PR и текст PR для ревьюера
+        id: prompt
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: node .github/scripts/review-input.mjs
-      - name: Какие ревьюеры нужны
+        run: node .github/scripts/review-input.mjs review
+      # Решается до ревью: если ревьюер вернёт PR (задача упадёт), список нужных ревьюеров уже в выводе задачи.
+      - name: Какие ещё ревьюеры нужны
         id: kinds
         env:
-          NEEDS_SECURITY: ${{ steps.facts.outputs.needs_security }}
-          NEEDS_INDEPENDENT: ${{ steps.facts.outputs.needs_independent }}
+          NEEDS_SECURITY: ${{ steps.prompt.outputs.needs_security }}
+          NEEDS_INDEPENDENT: ${{ steps.prompt.outputs.needs_independent }}
         run: |
-          kinds='"review"'
-          if [ "$NEEDS_SECURITY" = "true" ]; then kinds="$kinds,\"security-review\""; fi
-          if [ "$NEEDS_INDEPENDENT" = "true" ]; then kinds="$kinds,\"independent-review\""; fi
-          echo "kinds=[$kinds]" >> "$GITHUB_OUTPUT"
-          echo "Ревьюеры: [$kinds]"
+          extra=''
+          if [ "$NEEDS_SECURITY" = "true" ]; then extra='"security-review"'; fi
+          if [ "$NEEDS_INDEPENDENT" = "true" ]; then extra="${extra:+$extra,}\"independent-review\""; fi
+          echo "extra=[$extra]" >> "$GITHUB_OUTPUT"
+          echo "Ещё ревьюеры: [$extra]"
+      - name: Ревьюер
+        uses: ./.github/actions/claude-review
+        with:
+          kind: review
+          prompt-file: ${{ steps.prompt.outputs.prompt_file }}
+          too-big: ${{ steps.prompt.outputs.too_big }}
+          oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github-token: ${{ github.token }}
+          pr-number: ${{ github.event.pull_request.number }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
 
   reviewer:
     name: ${{ matrix.kind }}
-    needs: classify
+    needs: review
+    # !cancelled(): ревьюер безопасности и независимый работают и тогда, когда review вернул PR.
+    # Пустой список (обычный PR) — задачи нет, минут она не стоит.
+    if: ${{ !cancelled() && needs.review.outputs.extra != '' && needs.review.outputs.extra != '[]' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
       pull-requests: write
-      # карточка (issue по ссылке #N в описании PR) и её комментарии — для ревьюера; без этого 403 (PR #19, 12.12)
       issues: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
-        kind: ${{ fromJSON(needs.classify.outputs.kinds) }}
+        kind: ${{ fromJSON(needs.review.outputs.extra) }}
     steps:
       - name: Файлы робота из main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Ключ ревьюеров есть?
-        env:
-          HAS_KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
-        run: |
-          if [ "$HAS_KEY" != "true" ]; then
-            echo "::error::ключа нет: секрет CLAUDE_CODE_OAUTH_TOKEN не задан, «принято» не ставлю"
-            echo "**ключа нет**: секрет CLAUDE_CODE_OAUTH_TOKEN не задан, «принято» не ставлю." >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
       - name: Текст PR для ревьюера
         id: prompt
         env:
           GITHUB_TOKEN: ${{ github.token }}
           KIND: ${{ matrix.kind }}
         run: node .github/scripts/review-input.mjs "$KIND"
-      - name: PR слишком большой для ревью?
-        if: ${{ steps.prompt.outputs.too_big == 'true' }}
-        run: |
-          echo "::error::diff больше 300 КБ или не получен: ревьюер его не прочтёт целиком, разбейте PR"
-          exit 1
-      # Claude Code ставится сам, закреплённой версией с проверкой sha512 (как integrity в реестре npm),
-      # а не через claude-code-action: та передаёт задание через переменную окружения, а в Linux одна
-      # строка env ≤ 128 КБ — PR больше ~128 КБ падал с «Argument list too long» (PR #12, 12.12).
-      # Обновлять версию и хеш только отдельным PR (сверка: npm view @anthropic-ai/claude-code-linux-x64@<версия> dist.integrity).
-      - name: Claude Code 2.1.346
-        env:
-          CC_URL: https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.346.tgz
-          CC_SHA512: 43aac5c418512f8b27175884b005640d719841b4840e38246c39a6b4206114762dd4ddefd24ec007447a31915baa4501bd17255f9443f650cd7d832aacfaccf3
-        run: |
-          mkdir -p "$RUNNER_TEMP/cc"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cc.tgz" "$CC_URL"
-          echo "$CC_SHA512  $RUNNER_TEMP/cc.tgz" | sha512sum -c -
-          tar xzf "$RUNNER_TEMP/cc.tgz" -C "$RUNNER_TEMP/cc"
-          "$RUNNER_TEMP/cc/package/claude" --version
-      - name: Claude читает PR
-        id: claude
-        timeout-minutes: 16
-        env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          CLAUDE_BIN: ${{ runner.temp }}/cc/package/claude
-          PROMPT_FILE: ${{ steps.prompt.outputs.prompt_file }}
-        run: node .github/scripts/review-run.mjs
-      # Какие инструменты получил Claude (init-сообщение): допустим только StructuredOutput.
-      # Любой другой, в том числе MCP-инструмент действия, — вердикт не засчитывается.
-      # Если у Claude окажутся лишние инструменты, чинить в ARGS review-run.mjs, а не расширением
-      # ALLOWED_TOOLS в review-verdict.mjs.
-      - name: Вердикт
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
-          VERDICT_FILE: ${{ steps.claude.outputs.verdict_file }}
-          REVIEW_KIND: ${{ matrix.kind }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: node .github/scripts/review-verdict.mjs
+      - name: Ревьюер
+        uses: ./.github/actions/claude-review
+        with:
+          kind: ${{ matrix.kind }}
+          prompt-file: ${{ steps.prompt.outputs.prompt_file }}
+          too-big: ${{ steps.prompt.outputs.too_big }}
+          oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github-token: ${{ github.token }}
+          pr-number: ${{ github.event.pull_request.number }}
+          head-sha: ${{ github.event.pull_request.head.sha }}

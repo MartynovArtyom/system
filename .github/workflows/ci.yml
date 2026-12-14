@@ -2,14 +2,18 @@
 # из самого PR, поэтому здесь нет ни одного секрета и права только на чтение. PR, который меняет
 # .github/, робот не сливает никогда (merge.yml), так что ослабить этот файл через PR нельзя.
 # Проверка «ci» — одна job: так она одна в списке обязательных и минуты не дробятся.
+# Карточка 0.8 (#114): PR, который меняет только тексты .md из docs/decisions/ или docs/reports/ (ни путь, ни имя
+# файла не встречаются в коде и тестах — .github/scripts/ci-scope.mjs), идёт коротким путём: поиск ключей, без сборки.
+# Проверка «ci» при этом есть и зелёная только по итогу этих шагов.
 name: ci
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
-permissions:
-  contents: read
+# Карточка 0.10 (#118): по умолчанию — никаких прав; задаче — только чтение кода. Секретов здесь нет:
+# для PR из форка GitHub их и не передаёт, а сам запуск форка ждёт одобрения владельца (настройка репозитория).
+permissions: {}
 
 concurrency:
   group: ci-${{ github.event.pull_request.number }}
@@ -20,6 +24,8 @@ jobs:
     name: ci
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
     env:
       # Проверяем ровно голову PR (не служебный merge-коммит): эту же правку сливает merge.yml,
       # и только если ветка не отстаёт от main.
@@ -48,16 +54,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Что меняет PR
+        id: scope
+        run: node .github/scripts/ci-scope.mjs "$BASE_SHA" "$HEAD_SHA"
+
       # Первым делом — сборка образа по Dockerfile как есть, SYSTEM_VERSION = полный хеш головы PR.
       - name: Сборка образа по Dockerfile как есть
         id: image
+        if: ${{ steps.scope.outputs.full == 'true' }}
         run: docker build --build-arg SYSTEM_VERSION="$HEAD_SHA" -t "system:$HEAD_SHA" .
 
       - name: pnpm
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.scope.outputs.full == 'true' }}
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - name: Node по .nvmrc
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.scope.outputs.full == 'true' }}
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
@@ -65,7 +76,7 @@ jobs:
 
       - name: Установка зависимостей
         id: install
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.scope.outputs.full == 'true' }}
         run: pnpm install --frozen-lockfile
 
       - name: Lint
@@ -83,7 +94,7 @@ jobs:
           pnpm test
           pnpm -r --if-present test
       - name: Модульные тесты робота
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.scope.outputs.full == 'true' }}
         run: node --test ".github/scripts/*.test.mjs"
       - name: Проверка лицензий
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
@@ -113,6 +124,19 @@ jobs:
           SYSTEM_VERSION: ${{ github.event.pull_request.head.sha }}
         # --no-build: compose берёт образ system:<хеш>, собранный выше, а не собирает свой.
         run: docker compose up -d --no-build --wait --wait-timeout 60
+      # Кэш браузера Playwright (карточка 0.8): скачивание пропускается, если версия та же; системные
+      # пакеты ставит install --with-deps как раньше. Ключ — версия @playwright/test из pnpm-lock.yaml.
+      # actions/cache v6.1.0 (MIT, GitHub), закреплён по полному SHA.
+      - name: Версия Playwright
+        id: pwver
+        if: ${{ !cancelled() && steps.up.outcome == 'success' && steps.install.outcome == 'success' }}
+        run: echo "version=$(node -p "require('./node_modules/@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Кэш браузера Playwright
+        if: ${{ !cancelled() && steps.pwver.outcome == 'success' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.pwver.outputs.version }}
       - name: Браузер для приёмочных тестов
         id: browser
         if: ${{ !cancelled() && steps.up.outcome == 'success' && steps.install.outcome == 'success' }}

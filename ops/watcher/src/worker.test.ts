@@ -517,6 +517,114 @@ describe('запуски робота во всех ветках', () => {
     expect(soft.map((x) => x.pr)).toEqual([77]);
   });
 
+  it('pull_request из форка (даже с secrets под .github/): не тревога, в KV foreign-runs (карточка 0.10)', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    const head = fakeSha('fork head');
+    w.commits.set(head, {
+      sha: head,
+      parents: [w.head],
+      date: new Date(w.now).toISOString(),
+      message: 'fork',
+      files: [{ filename: '.github/workflows/ci.yml', status: 'modified', sha: fakeSha('ci fork') }],
+    });
+    w.compares.set(head, [
+      { filename: '.github/workflows/ci.yml', status: 'modified', patch: '@@ -1 +1,2 @@\n+      t: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}' },
+    ]);
+    const sha = w.merge({
+      extraRuns: [
+        {
+          path: '.github/workflows/ci.yml',
+          event: 'pull_request',
+          head_sha: head,
+          head_branch: 'main',
+          pull_requests: [],
+          head_repository: { full_name: 'stranger/system' },
+        },
+      ],
+    });
+    await cron(w, env);
+    expect(JSON.parse((await kv.get(KEY_ALARM)) ?? '[]')).toHaveLength(0);
+    expect(w.issues).toEqual([]);
+    expect(await approvedOf(kv)).toBe(sha);
+    const soft = JSON.parse((await kv.get(KEY_FOREIGN)) ?? '[]') as { run: number }[];
+    expect(soft).toHaveLength(1);
+  });
+
+  it('pull_request_target из форка на нашу ветку: правила базы из main → мягкий; подменены, база менялась, нет PR → тревога (#118)', async () => {
+    for (const variant of ['trusted', 'evil-base', 'basechange', 'no-pr', 'own-branch'] as const) {
+      const w = new World();
+      const { kv, env } = setup(w);
+      await cron(w, env);
+      const forkHead = fakeSha(`fork target ${variant}`);
+      w.commits.set(forkHead, { sha: forkHead, parents: [w.head], date: new Date(w.now).toISOString(), message: 'fork', files: [{ filename: 'apps/x.ts', status: 'modified', sha: fakeSha('x') }] });
+      let base = w.head;
+      if (variant === 'evil-base') {
+        base = fakeSha('evil base');
+        w.commits.set(base, { sha: base, parents: [w.head], date: new Date(w.now).toISOString(), message: 'evil', files: [{ filename: '.github/workflows/review.yml', status: 'modified', sha: fakeSha('evil review') }] });
+      }
+      w.branches.set('claude/old', base);
+      if (variant !== 'no-pr') {
+        w.pulls.push({ number: 77, merged_at: null, merge_commit_sha: null, state: 'open', head: { sha: forkHead, ref: 'patch-1' }, base: { ref: 'claude/old' } });
+      }
+      if (variant === 'basechange') w.events.set(77, [{ event: 'base_ref_changed', created_at: new Date(w.now).toISOString() }]);
+      w.run({
+        path: '.github/workflows/review.yml',
+        event: 'pull_request_target',
+        head_sha: forkHead,
+        head_branch: 'patch-1',
+        display_title: `review PR #77 @ ${forkHead}`,
+        pull_requests: [],
+        head_repository: { full_name: variant === 'own-branch' ? REPO : 'stranger/system' },
+      });
+      const sha = w.merge();
+      await cron(w, env);
+      const alarms = JSON.parse((await kv.get(KEY_ALARM)) ?? '[]') as unknown[];
+      if (variant === 'trusted') {
+        expect(alarms, variant).toHaveLength(0);
+        expect(await approvedOf(kv)).toBe(sha);
+        expect(JSON.parse((await kv.get(KEY_FOREIGN)) ?? '[]')).toHaveLength(1);
+      } else {
+        expect(alarms, variant).toHaveLength(1);
+        expect(await approvedOf(kv)).not.toBe(sha);
+      }
+    }
+  });
+
+  it('форк-двойник (PR и запуски из форка на голове PR владельца, и удалённый форк) — не мешает: годно, без тревог (С1, С2)', async () => {
+    for (const forkRepo of [{ full_name: 'stranger/system' }, null]) {
+      const w = new World();
+      const { kv, env } = setup(w);
+      await cron(w, env);
+      const sha = w.merge({
+        extraRuns: [
+          { path: '.github/workflows/ci.yml', event: 'pull_request', head_branch: 'main', pull_requests: [], head_repository: forkRepo },
+          { path: '.github/workflows/review.yml', event: 'pull_request_target', head_branch: 'main', pull_requests: [], head_repository: forkRepo, display_title: 'review PR #98 @ x' },
+        ],
+      });
+      const pull = w.pulls.find((p) => p.merge_commit_sha === sha);
+      if (!pull) throw new Error('нет PR');
+      w.pulls.push({ number: 98, merged_at: null, merge_commit_sha: null, state: 'open', head: { sha: pull.head.sha, ref: 'main', repo: forkRepo }, base: { ref: 'main' } });
+      await cron(w, env);
+      expect(await approvedOf(kv), JSON.stringify(forkRepo)).toBe(sha);
+      expect(JSON.parse((await kv.get(KEY_ALARM)) ?? '[]')).toHaveLength(0);
+      expect(w.issues).toEqual([]);
+    }
+  });
+
+  it('запуск не pull_request с чужим head_repository (push) — по-старому: тревога', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    const head = fakeSha('fork push');
+    w.commits.set(head, { sha: head, parents: [w.head], date: new Date(w.now).toISOString(), message: 'x', files: [{ filename: '.github/workflows/steal.yml', status: 'added', sha: fakeSha('steal2') }] });
+    w.branches.set('claude/evil2', head);
+    w.run({ path: '.github/workflows/steal.yml@refs/heads/claude/evil2', event: 'push', head_branch: 'claude/evil2', head_sha: head, head_repository: { full_name: 'stranger/system' } });
+    await cron(w, env);
+    expect(JSON.parse((await kv.get(KEY_ALARM)) ?? '[]')).toHaveLength(1);
+  });
+
   it('pull_request без PR, с базой не main, со сменой базы или с secrets под .github/ → жёсткая тревога (W1, б, п. 2)', async () => {
     for (const variant of ['empty', 'develop', 'secrets', 'basechange'] as const) {
       const w = new World();

@@ -30,10 +30,10 @@
 
 1. В кабинете: Networking → Tunnels → Create a tunnel, имя `system-server`.
 2. На странице установки Cloudflare покажет команду с длинным токеном. Команду не запускать, скопировать в буфер только сам токен (длинная строка после `--token` или после `service install`).
-3. На своём ПК открыть PowerShell и выполнить одну строку. Она кладёт токен из буфера сразу на сервер и включает туннель:
+3. На своём ПК открыть PowerShell и выполнить одну строку, подставив вместо `АДРЕС_СЕРВЕРА` адрес сервера из кабинета хостинга (в репозитории его нет: репозиторий публичный). Строка кладёт токен из буфера сразу на сервер и включает туннель:
 
    ```powershell
-   Get-Clipboard | ssh root@85.9.204.33 "umask 077; tr -cd 'A-Za-z0-9+/=_-' > /etc/system/tunnel-token && systemctl enable --now system-tunnel.service && sleep 5 && systemctl is-active system-tunnel.service"
+   Get-Clipboard | ssh root@АДРЕС_СЕРВЕРА "umask 077; tr -cd 'A-Za-z0-9+/=_-' > /etc/system/tunnel-token && systemctl enable --now system-tunnel.service && sleep 5 && systemctl is-active system-tunnel.service"
    ```
 
    Должно появиться `active`.

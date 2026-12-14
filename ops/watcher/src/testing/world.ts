@@ -24,7 +24,7 @@ interface Pull {
   number: number;
   merged_at: string | null;
   merge_commit_sha: string | null;
-  head: { sha: string; ref: string };
+  head: { sha: string; ref: string; repo?: { full_name: string } | null };
   base: { ref: string };
   state?: string;
 }

@@ -143,10 +143,12 @@ export async function baseChanges(api, number) {
  * головой PR, и запуск создан не раньше коммита mainSha (дата коммиттера): база PR ни разу не менялась
  * (baseChanges, проверяет merge.mjs), значит файлы робота взяты из main на момент запуска, а не раньше
  * mainSha — ветка не отстаёт, позже mainSha в main ничего нет.
+ * Запуски из других репозиториев (форк, head_repository ≠ repo или null) не считаются.
  * Затем — успешная job с нужным именем в последней попытке запуска.
  * Возвращает {state: 'success' | 'pending' | 'failure', lines: [...]}.
  */
-export async function requiredChecksState(api, { number, headSha, mainSha, mainBranch = 'main' }, required, cache = new Map()) {
+export async function requiredChecksState(api, { number, headSha, mainSha, mainBranch = 'main', repo }, required, cache = new Map()) {
+  if (!repo) throw new Error('requiredChecksState: не указан репозиторий');
   const memo = async (key, fn) => {
     if (!cache.has(key)) cache.set(key, await fn());
     return cache.get(key);
@@ -165,6 +167,9 @@ export async function requiredChecksState(api, { number, headSha, mainSha, mainB
     const title = reviewRunTitle(number, headSha);
     const mine = runs
       .filter((r) => r.path === path && r.event === src.event)
+      // Карточка 0.10 (#118, С1): только запуски из этого репозитория. Запуск из форка на той же голове
+      // (голова PR владельца публична) не может ни подменить проверку, ни заслонить свой запуск.
+      .filter((r) => r.head_repository?.full_name === repo)
       .filter((r) => r.head_sha === headSha && (!src.titled || r.display_title === title))
       .sort((a, b) => b.id - a.id);
     if (mine.length === 0) {
@@ -212,10 +217,13 @@ export function apiFromEnv() {
   return makeApi({ token: process.env.GITHUB_TOKEN, repo: process.env.GITHUB_REPOSITORY });
 }
 
-/** Комментарий в PR, не чаще одного на голову и вид (метка в тексте). */
+/**
+ * Комментарий в PR, не чаще одного на голову и вид (метка в тексте). Считаются только комментарии самого робота
+ * (github-actions[bot]): чужой комментарий с той же меткой не заглушит робота (карточка 0.10, публичный репозиторий).
+ */
 export async function commentOnce(api, number, marker, body) {
   const comments = await api.all(`/issues/${number}/comments`);
-  if (comments.some((c) => c.body?.includes(marker))) return false;
+  if (comments.some((c) => c.user?.login === 'github-actions[bot]' && c.user?.type === 'Bot' && c.body?.includes(marker))) return false;
   await api.post(`/issues/${number}/comments`, { body: `${body}\n\n${marker}` });
   return true;
 }

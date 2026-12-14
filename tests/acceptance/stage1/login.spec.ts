@@ -1,6 +1,7 @@
 import { expect, test } from '../../support/test';
 import { baseUrl, ensureInstalled, expectSignedIn, loginAsMaster, newPassword, readState, submitLogin, withMasterCredentials, writeState } from './support/install';
 import { INSTALL, LOGIN, RECOVER } from './support/paths';
+import { spendRecover } from './support/recover-budget';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -92,11 +93,13 @@ test('Т03.06: при утраченном пароле ввод запасно�
 
     // Неверный код не пускает.
     await page.getByTestId('recover-code').fill(`${state.currentCode}x`);
+    await spendRecover('check');
     await page.getByTestId('recover-check').click();
     await expect(page.getByTestId('recover-error'), 'неверный код: нет сообщения').toBeVisible();
 
     // Верный код: доступ возвращён — новый пароль; показан новый запасной код с отметкой «я сохранил код» (Э03).
     await page.getByTestId('recover-code').fill(state.currentCode);
+    await spendRecover('check');
     await page.getByTestId('recover-check').click();
     await expect(page.getByTestId('recover-new-password'), 'верный код не вернул доступ: нет поля нового пароля').toBeVisible();
     const newCodeBox = page.getByTestId('recover-new-code');
@@ -118,6 +121,7 @@ test('Т03.06: при утраченном пароле ввод запасно�
     const leftRecover = page
       .waitForURL((u) => u.pathname !== RECOVER, { timeout: 15_000 })
       .then(() => undefined);
+    await spendRecover('password');
     await page.getByTestId('recover-set-password').click();
     await Promise.any([passwordSet, leftRecover]).catch(() => {
       throw new Error('после «Сохранить пароль» нет ни ответа POST /api/recover/password, ни ухода с /recover');
