@@ -3,6 +3,7 @@ import { expect, test } from '../../support/test';
 import { browserFetch } from './support/browser-api';
 import { baseUrl, ensureInstalled, expectSignedIn, loginAsMaster, newPassword, readState, withMasterCredentials, writeState } from './support/install';
 import { LOGIN, RECOVER, SYSTEM_SECURITY } from './support/paths';
+import { spendRecover } from './support/recover-budget';
 import { JOURNAL_API } from '../stage2/support/paths';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
@@ -72,12 +73,14 @@ test('Т03.12: Мастер отзывает запасной код в «Без
       await p.goto(LOGIN);
       await p.getByTestId('login-recover-link').click();
       await p.getByTestId('recover-code').fill(oldCode);
+      await spendRecover('check');
       await p.getByTestId('recover-check').click();
       await expect(p.getByTestId('recover-error'), 'отозванный код: нет сообщения об ошибке').toBeVisible();
       await expect(p.getByTestId('recover-new-password'), 'отозванный код вернул доступ').toHaveCount(0);
 
       // Новый код работает: доступ возвращён, задан новый пароль, показан следующий код.
       await p.getByTestId('recover-code').fill(revokedCode);
+      await spendRecover('check');
       await p.getByTestId('recover-check').click();
       await expect(p.getByTestId('recover-new-password'), 'новый код после отзыва не вернул доступ').toBeVisible();
       const nextCode = (await p.getByTestId('recover-new-code').innerText()).trim();
@@ -89,6 +92,7 @@ test('Т03.12: Мастер отзывает запасной код в «Без
         .waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/recover/password', { timeout: 15_000 })
         .then(() => undefined);
       const leftRecover = p.waitForURL((u) => u.pathname !== RECOVER, { timeout: 15_000 }).then(() => undefined);
+      await spendRecover('password');
       await p.getByTestId('recover-set-password').click();
       await Promise.any([passwordSet, leftRecover]).catch(() => {
         throw new Error('после «Сохранить пароль» нет ни ответа POST /api/recover/password, ни ухода с /recover');
