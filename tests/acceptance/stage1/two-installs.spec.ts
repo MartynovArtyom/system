@@ -407,9 +407,9 @@ test('Т01.13–Т01.15: пока Мастер не подтвердил зап�
 // установщик при возврате на шаг с кодом (обновление страницы, повторное открытие /install) выпускает новый запасной
 // код — это действие пишется в журнал: кто — Мастер, объект — его учётная запись (user), изменение «backup»:
 // valid → replaced; самого кода (ни прежнего, ни нового) в записи нет. Сценарий тот же, что в тесте 1.12, но на своей
-// свежей установке D: установщик проходится один раз на установку. Журнал читается запросом из страницы Мастера
-// (cookie Secure: только browserFetch), формат — GET /api/journal → { entries: JournalEntry[] } (packages/db/src/journal.ts).
-// Пометка «ждём падения» — в tests/expected-fail.json под карточкой 2.2.
+// свежей установке D: установщик проходится один раз на установку. Журнал читается запросом из страницы Мастера,
+// вошедшего после установщика (cookie Secure: только browserFetch), формат — GET /api/journal → { entries: JournalEntry[] }.
+// Запись делает карточка 2.2 (PR #104), пометка «ждём падения» снята.
 test('Т13.02, Т13.04: перевыпуск запасного кода в установщике даёт запись журнала — кто Мастер, объект его учётная запись, код действовал → заменён, самого кода в записи нет', async ({ browser }) => {
   test.setTimeout(300_000);
   expect(SHA, 'EXPECTED_SHA должен быть полным хешем образа system:<хеш>').toMatch(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
@@ -421,7 +421,8 @@ test('Т13.02, Т13.04: перевыпуск запасного кода в ус
     await expect(page.getByTestId('installer-create'), 'на свежей установке нет формы создания Мастера').toBeVisible();
     const email = `master-${randomBytes(4).toString('hex')}@example.com`;
     await page.getByTestId('installer-email').fill(email);
-    await page.getByTestId('installer-password').fill(newPassword());
+    const password = newPassword();
+    await page.getByTestId('installer-password').fill(password);
     await page.getByTestId('installer-create').click();
     const codeBox = page.getByTestId('recovery-code');
     await expect(codeBox, 'после «Создать Мастера» нет запасного кода').toBeVisible();
@@ -437,7 +438,9 @@ test('Т13.02, Т13.04: перевыпуск запасного кода в ус
     await page.getByTestId('installer-next').click();
     await expect(page.getByTestId('installer-done'), 'после подтверждения кода нет шага «готово»').toBeVisible();
 
-    // Записи журнала глазами Мастера (его сессия — из установщика).
+    // Записи журнала глазами Мастера: установщик сессию входа не создаёт, поэтому Мастер входит по почте и паролю.
+    await submitLogin(page, email, password);
+    await expectSignedIn(page);
     type Entry = { action?: string; who?: string; object?: { type?: string; id?: string | null } | null; change?: Record<string, { before?: unknown; after?: unknown }> };
     const read = async (query: string): Promise<{ text: string; entries: Entry[] }> => {
       const res = await browserFetch(page, `${JOURNAL_API}${query}`);
