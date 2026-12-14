@@ -1,3 +1,4 @@
+import { DATA_PATH, DataScreen } from './backups';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { getBrand, getMe, getTiles, NotSignedIn, postLoginLanguage, putLanguage, putTiles, type Brand, type Me } from './api';
 import { applyLoginChoice, rememberLoginChoice, switchLanguage } from './language';
@@ -62,6 +63,9 @@ function route(path: string, me: Me): ReactNode {
     case '/system/appearance':
       // Э89 — только Мастер и роли с правом (Т04.22).
       return me.canOpenSystem ? <AppearanceScreen /> : null;
+    case DATA_PATH:
+      // Э90 «Данные» (карточка 2.5э): место копий и последняя копия — только Мастер (Т01.11).
+      return me.canOpenSystem ? <DataScreen /> : null;
     case '/system/journal':
       // Э87: право на журнал на этапе 2 — у Мастера (проверка — в ядре, здесь только экран).
       return me.canOpenSystem ? <JournalScreen /> : null;

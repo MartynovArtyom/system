@@ -23,6 +23,8 @@ export class ApiError extends Error {
   constructor(
     readonly status: number,
     readonly code: string,
+    /** Пояснение сервера к отказу, если он его дал (например, reason у target-unreachable). */
+    readonly reason?: string,
   ) {
     super(`${status} ${code}`);
   }
@@ -32,8 +34,8 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, { credentials: 'same-origin', ...init });
   if (res.status === 401) throw new NotSignedIn();
   if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new ApiError(res.status, body.error ?? 'error');
+    const body = (await res.json().catch(() => ({}))) as { error?: string; reason?: unknown };
+    throw new ApiError(res.status, body.error ?? 'error', typeof body.reason === 'string' ? body.reason : undefined);
   }
   return (await res.json()) as T;
 }
@@ -101,3 +103,53 @@ export const getJournal = (f: JournalFilters): Promise<JournalPage> => {
   const qs = params.toString();
   return call<JournalPage>(`/api/journal${qs ? `?${qs}` : ''}`);
 };
+
+/** Место копий и последняя копия (карточка 2.5, договор адресов в #130). Только Мастер. */
+export type BackupTargetKind = 'server' | 's3';
+export interface BackupTarget {
+  kind: BackupTargetKind;
+  endpoint?: string;
+  bucket?: string;
+  prefix?: string;
+  accessKeyId?: string;
+  /** Секрет ключа наружу не отдаётся — только признак «задан». */
+  hasSecret: boolean;
+}
+export interface BackupInfo {
+  at: string;
+  name: string;
+  sizeBytes: number;
+  ok: boolean;
+  error?: string;
+  /** Копия удачна, но старые копии убрать не удалось — почему (#131, комментарий 7707133629). */
+  cleanupError?: string;
+}
+export interface Backups {
+  target: BackupTarget;
+  schedule: { everyDayAtUtc: string };
+  last: BackupInfo | null;
+}
+export type BackupTargetInput =
+  | { kind: 'server' }
+  | { kind: 's3'; endpoint: string; bucket: string; prefix?: string; accessKeyId: string; secretAccessKey?: string };
+
+export const BACKUPS_API = '/api/system/backups';
+export const getBackups = (): Promise<Backups> => call<Backups>(BACKUPS_API);
+export const putBackupTarget = (input: BackupTargetInput): Promise<Backups> => putJson<Backups>(`${BACKUPS_API}/target`, input);
+export const runBackup = async (): Promise<string> =>
+  (
+    await call<{ jobId: string }>(`${BACKUPS_API}/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    })
+  ).jobId;
+
+/** Задание очереди (карточка 2.3) — для состояния «делается» у копии по кнопке. */
+export interface JobView {
+  id: string;
+  name: string;
+  state: 'created' | 'retry' | 'active' | 'completed' | 'cancelled' | 'failed';
+  error: string | null;
+}
+export const getJobs = async (): Promise<JobView[]> => (await call<{ items: JobView[] }>('/api/system/jobs')).items;
