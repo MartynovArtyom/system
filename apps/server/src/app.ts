@@ -218,7 +218,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, path: string
       }
       const brand = parseBrand({ primary: body['primary'], logo: body['logo'] }, current, randomUUID());
       if (!brand.ok) return sendJson(res, 400, { error: brand.error }, false);
-      await ctx.appearance.set({ language, primary: brand.primary, logo: brand.logo });
+      await ctx.appearance.set({ language, primary: brand.primary, logo: brand.logo }, { id: user.id, email: user.email ?? user.id });
       return sendJson(res, 200, await brandInfo(ctx), false);
     }
   }
@@ -393,9 +393,9 @@ export async function startServer(
   const journal = await db.openJournal(journalOptionsFromEnv(env));
   const auth = await db.openAuth(journal);
   const webRoot = options.webRoot ?? resolveWebRoot(env);
-  const appearanceStore = dbAppearanceStore(db);
+  const appearanceStore = dbAppearanceStore(db.openAppearance(journal));
   // Экраны входа сразу на языке встречи (Т04.22).
-  const routes = createRoutes({ auth, people: db.openPeople(), webRoot, pageLanguage: async () => (await appearanceStore.get()).language });
+  const routes = createRoutes({ auth, people: db.openPeople(journal), webRoot, pageLanguage: async () => (await appearanceStore.get()).language });
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
     createHandler(version, async () => (await db.isReady()) && (await journal.isReady()), routes, {
