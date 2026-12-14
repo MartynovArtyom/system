@@ -304,20 +304,31 @@ export async function runInstaller(browser: Browser, base: string = baseUrl()): 
   }
 }
 
-/** Человек вошёл: формы входа нет, адрес ушёл со входа, и после перезагрузки вход не возвращается. */
-export async function expectSignedIn(page: Page): Promise<void> {
+/** Шаг между действиями помощников входа: тест может дочитать то, что пришло на текущий документ, до перехода. */
+type BetweenSteps = () => Promise<void>;
+
+/**
+ * Человек вошёл: формы входа нет, адрес ушёл со входа, и после перезагрузки вход не возвращается.
+ * beforeReload — шаг перед перезагрузкой (Т01.04 дочитывает тела ответов документа до его замены).
+ */
+export async function expectSignedIn(page: Page, steps: { beforeReload?: BetweenSteps } = {}): Promise<void> {
   await expect(page.getByTestId('login-form'), 'после входа всё ещё видна форма входа').toBeHidden();
   await expect
     .poll(() => [LOGIN, RECOVER].includes(new URL(page.url()).pathname), { message: 'после входа адрес остался на странице входа или восстановления' })
     .toBe(false);
+  await steps.beforeReload?.();
   await page.reload();
   await expect(page.getByTestId('login-form'), 'после перезагрузки снова форма входа: сессия не держится').toBeHidden();
 }
 
-/** Заполняет Э01 и жмёт «Войти». */
-export async function submitLogin(page: Page, email: string, password: string): Promise<void> {
+/**
+ * Заполняет Э01 и жмёт «Войти».
+ * beforeSubmit — шаг перед «Войти»: после входа интерфейс сам делает полный переход, и документ входа заменяется.
+ */
+export async function submitLogin(page: Page, email: string, password: string, steps: { beforeSubmit?: BetweenSteps } = {}): Promise<void> {
   await page.goto(LOGIN);
   await expect(page.getByTestId('login-form'), 'нет формы входа').toBeVisible();
+  await steps.beforeSubmit?.();
   await page.getByTestId('login-email').fill(email);
   await page.getByTestId('login-password').fill(password);
   await page.getByTestId('login-submit').click();
