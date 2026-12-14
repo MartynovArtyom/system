@@ -321,8 +321,13 @@ const ROOM_GROUPS: { key: Key; rooms: string[] }[] = [
   { key: 'systemGroupOrder', rooms: ['trash', 'journal', 'appearance'] },
 ];
 
-/** Комнаты, у которых уже есть своя страница; остальные пока ведут на заглушки. */
-const ROOM_PAGES: Record<string, string> = { appearance: '/system/appearance' };
+/** Комнаты, у которых уже есть свой экран; остальные ведут на честную заглушку. */
+const ROOM_PAGES: Record<string, string> = {
+  people: '/system/people', // Э81, карточка 1.4
+  security: '/system/security', // Э88, карточка 1.8
+  services: '/system/services', // Э84, карточка 1.8 (почта — карточка 1.4)
+  appearance: '/system/appearance', // Э89, карточка 1.6
+};
 
 /** Э80 Система: комнаты раздела в трёх группах, номер версии (Т01.18); настройки Системы — отсюда (Т04.29). */
 export function SystemScreen(): ReactNode {
@@ -343,7 +348,7 @@ export function SystemScreen(): ReactNode {
           </ul>
         </section>
       ))}
-      <p className="version" data-testid="system-installed-version">
+      <p className="version" data-testid="system-version">
         {tr('systemVersion')}: <code>{me.version}</code>
       </p>
     </Page>

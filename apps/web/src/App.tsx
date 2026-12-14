@@ -4,6 +4,7 @@ import { AppContext, type AppState } from './app-context';
 import { INSTALL_PATH, InstallScreen, LOGIN_PATH, LoginScreen, RECOVER_PATH, RecoverScreen } from './auth/screens';
 import { applyBrand, applyLanguage } from './brand';
 import { isLang, t, type Lang } from './i18n';
+import { INVITE_PREFIX, InviteScreen, PEOPLE_PATH, PeopleScreen } from './people/screens';
 import { replace, usePath } from './router';
 import {
   AppearanceScreen,
@@ -16,6 +17,7 @@ import {
   SystemScreen,
   TilesScreen,
 } from './screens';
+import { SecurityScreen, ServicesScreen } from './system-login';
 import type { Tile, TileId } from './tiles';
 
 type Load = { state: 'loading' } | { state: 'error'; signedOut: boolean } | { state: 'ready'; me: Me; tiles: Tile[] };
@@ -49,6 +51,12 @@ function route(path: string, me: Me): ReactNode {
     case '/system':
       // У роли без права раздела нет (Т04.11): адрес ведёт на главный экран.
       return me.canOpenSystem ? <SystemScreen /> : null;
+    case PEOPLE_PATH:
+      return me.canOpenSystem ? <PeopleScreen /> : null;
+    case '/system/security':
+      return me.canOpenSystem ? <SecurityScreen /> : null;
+    case '/system/services':
+      return me.canOpenSystem ? <ServicesScreen /> : null;
     case '/system/appearance':
       // Э89 — только Мастер и роли с правом (Т04.22).
       return me.canOpenSystem ? <AppearanceScreen /> : null;
@@ -118,6 +126,15 @@ export function App(): ReactNode {
       );
     case INSTALL_PATH:
       return <InstallScreen lang={lang} />;
+  }
+  // Э02: ссылка приглашения — до входа (карточка 1.4), на языке встречи и с логотипом (Т04.22, Т04.19).
+  if (path.startsWith(INVITE_PREFIX)) {
+    return (
+      <>
+        {logo}
+        <InviteScreen lang={lang} token={path.slice(INVITE_PREFIX.length)} />
+      </>
+    );
   }
   return <Shell path={path} lang={lang} setLang={setLang} onMeLang={setLangState} brand={brand} setBrand={setBrand} />;
 }

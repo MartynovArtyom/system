@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { expect, test } from '../../support/test';
+import { browserFetch, expectSessionCarried } from './support/browser-api';
 import { baseUrl, expectSignedIn, submitLogin, withLock } from './support/install';
 import {
   acceptInvitation,
@@ -170,16 +171,18 @@ test('Т01.19: в настройках почты нет выключателя 
         { allowInsecure: true },
         ...(isJson ? [{ tls: { rejectUnauthorized: false } }] : []),
       ];
+      // Запросы — из страницы Мастера (browserFetch): клиент запросов Playwright по http не шлёт cookie
+      // сессии с признаком Secure, и отказ был бы «не вошёл», а не «поле запрещено». Сначала тот же запрос
+      // без лишнего поля обязан пройти: сессия дошла и сохранение разрешено.
+      const encode = (b: Record<string, unknown>) =>
+        isJson ? JSON.stringify(b) : new URLSearchParams(Object.entries(b).map(([k, v]) => [k, String(v)])).toString();
+      const plain = await browserFetch(page, saveRequest.url(), { method: saveRequest.method(), headers, body: encode(body) });
+      expect(plain.status, `тот же запрос сохранения почты без лишнего поля из страницы Мастера не прошёл: ${plain.status}`).toBeGreaterThanOrEqual(200);
+      expect(plain.status, `тот же запрос сохранения почты без лишнего поля из страницы Мастера не прошёл: ${plain.status}`).toBeLessThan(300);
       for (const extra of switches) {
-        const answer = await page.request.fetch(saveRequest.url(), {
-          method: saveRequest.method(),
-          headers,
-          data: isJson ? { ...body, ...extra } : new URLSearchParams(Object.entries({ ...body, ...extra }).map(([k, v]) => [k, String(v)])).toString(),
-          failOnStatusCode: false,
-          maxRedirects: 0,
-        });
-        expect(answer.status(), `сервер принял настройки почты с полем ${JSON.stringify(extra)}`).toBeGreaterThanOrEqual(400);
-        expect(answer.status(), `сервер принял настройки почты с полем ${JSON.stringify(extra)}`).toBeLessThan(500);
+        const answer = await browserFetch(page, saveRequest.url(), { method: saveRequest.method(), headers, body: encode({ ...body, ...extra }) });
+        expect(answer.status, `сервер принял настройки почты с полем ${JSON.stringify(extra)}`).toBeGreaterThanOrEqual(400);
+        expect(answer.status, `сервер принял настройки почты с полем ${JSON.stringify(extra)}`).toBeLessThan(500);
       }
     });
   } finally {
@@ -317,17 +320,14 @@ test('Т03.09: без права «Пригласить» действия не�
   try {
     const page = await context.newPage();
     await signInAsInvitedUser(page, browser);
-    await page.goto(SYSTEM_PEOPLE);
-    await expect(page.getByTestId('people-invite'), 'у человека без права есть «Пригласить»').toHaveCount(0);
-    const answer = await context.request.fetch(replay.url, {
-      method: replay.method,
-      headers: replay.headers,
-      ...(replay.body !== null ? { data: replay.body } : {}),
-      failOnStatusCode: false,
-      maxRedirects: 0,
+    // Сначала свой разрешённый запрос из страницы проходит (сессия дошла), потом тот же «Пригласить» — отказ.
+    await expectSessionCarried(page, 'человек без права', async () => {
+      await page.goto(SYSTEM_PEOPLE);
     });
-    expect(answer.status(), 'запрос «Пригласить» без права не получил отказ').toBeGreaterThanOrEqual(400);
-    expect(answer.status()).toBeLessThan(500);
+    await expect(page.getByTestId('people-invite'), 'у человека без права есть «Пригласить»').toHaveCount(0);
+    const answer = await browserFetch(page, replay.url, { method: replay.method, headers: replay.headers, body: replay.body });
+    expect(answer.status, 'запрос «Пригласить» без права не получил отказ').toBeGreaterThanOrEqual(400);
+    expect(answer.status).toBeLessThan(500);
   } finally {
     await context.close();
   }

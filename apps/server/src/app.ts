@@ -37,33 +37,6 @@ export function resolveVersion(env: NodeJS.ProcessEnv = process.env): string {
   return raw;
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
-}
-
-export function renderVersionPage(version: string): string {
-  const v = escapeHtml(version);
-  return [
-    '<!DOCTYPE html>',
-    '<html lang="ru">',
-    '<head>',
-    '<meta charset="utf-8">',
-    '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    `<title>Система, версия ${v}</title>`,
-    '</head>',
-    '<body>',
-    `<h1>Система, версия <span data-testid="system-version">${v}</span></h1>`,
-    '</body>',
-    '</html>',
-    '',
-  ].join('\n');
-}
-
 export type Handler = (req: IncomingMessage, res: ServerResponse) => void;
 
 /** Готова ли Система принимать запросы: база отвечает и миграции применены. Не бросает. */
@@ -80,6 +53,8 @@ export interface HandlerOptions {
   appearanceStore?: AppearanceStore;
   /** Язык, выбранный человеком (карточка 1.6). */
   userLanguageStore?: UserLanguageStore;
+  /** Прошла ли установка (есть Мастер). Без неё установка считается прошедшей. */
+  installed?: () => Promise<boolean>;
 }
 
 interface Ctx {
@@ -199,10 +174,12 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, path: string
     case '/api/me': {
       if (!read) return methodNotAllowed(res, 'GET, HEAD');
       const language = await languageFor(ctx.languages, ctx.appearance, user.id);
+      const system = canOpenSystem(user);
       return sendJson(
         res,
         200,
-        { user: { id: user.id, role: user.role }, canOpenSystem: canOpenSystem(user), version: ctx.version, language },
+        // Версию работающей сборки видит только тот, кому открыт раздел «Система» (Т01.18, карточка 1.11).
+        { user: { id: user.id, role: user.role }, canOpenSystem: system, ...(system ? { version: ctx.version } : {}), language },
         head,
       );
     }
@@ -245,8 +222,12 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, path: string
   sendJson(res, 404, { error: 'not-found' }, head);
 }
 
+async function rootTarget(req: IncomingMessage, installed: () => Promise<boolean>, whoAmI: WhoAmI): Promise<'/install' | '/home' | '/login'> {
+  if (!(await installed())) return '/install';
+  return (await whoAmI(req)) ? '/home' : '/login';
+}
+
 export function createHandler(version: string, isReady: Readiness, routes?: Routes, options: HandlerOptions = {}): Handler {
-  const page = renderVersionPage(version);
   const ctx: Ctx = {
     version,
     whoAmI: options.whoAmI ?? nobody,
@@ -255,6 +236,7 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     languages: options.userLanguageStore ?? memoryUserLanguageStore(),
   };
   const webDir = options.webDir;
+  const installed = options.installed ?? (async () => true);
   return (req, res) => {
     const path = new URL(req.url ?? '/', 'http://localhost').pathname;
     const method = req.method ?? 'GET';
@@ -299,8 +281,18 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     }
 
     if (path === '/') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(method === 'HEAD' ? undefined : page);
+      // Открытой страницы версии больше нет (карточка 1.11): версия — в /health и в разделе «Система».
+      // Свежая установка — на установщик, вошедший — на главный экран, остальные — на вход. Адрес ровно один из трёх.
+      rootTarget(req, installed, ctx.whoAmI)
+        .then((location) => {
+          res.writeHead(302, { Location: location, 'Cache-Control': 'no-store' });
+          res.end();
+        })
+        .catch((err: unknown) => {
+          console.error(err);
+          if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+          else res.end();
+        });
       return;
     }
 
@@ -388,7 +380,7 @@ export async function startServer(
   const webRoot = options.webRoot ?? resolveWebRoot(env);
   const appearanceStore = dbAppearanceStore(db);
   // Экраны входа сразу на языке встречи (Т04.22).
-  const routes = createRoutes({ auth, webRoot, pageLanguage: async () => (await appearanceStore.get()).language });
+  const routes = createRoutes({ auth, people: db.openPeople(), webRoot, pageLanguage: async () => (await appearanceStore.get()).language });
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
     createHandler(version, () => db.isReady(), routes, {
@@ -397,6 +389,7 @@ export async function startServer(
       tileStore: dbTileStore(db),
       appearanceStore,
       userLanguageStore: dbUserLanguageStore(db),
+      installed: () => auth.hasMaster(),
     }),
   );
   server.listen(port, env['HOST']);

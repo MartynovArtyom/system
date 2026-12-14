@@ -1,10 +1,15 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { Auth, Database } from '@system/db';
+import type { Auth, Database, People } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createHandler, migrateWithRetry, renderVersionPage, resolveVersion, startServer } from './app.js';
+import { createHandler, migrateWithRetry, resolveVersion, startServer } from './app.js';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
+
+/** Люди этим тестам не нужны: любой вызов — ошибка. */
+const unusedPeople = new Proxy({} as People, {
+  get: () => () => Promise.reject(new Error('люди в этом тесте не используются')),
+});
 
 /** Подставная база для модульных тестов: настоящая проверяется в packages/db (интеграционные тесты). */
 function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigration?: boolean } = {}): Database & { migrations: number } {
@@ -40,8 +45,14 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
         redeemRecoveryCode: async () => ({ ok: false }),
         setPasswordWithResetToken: async () => null,
         currentUser: async () => null,
+        signIn: async () => new Response(null, { status: 401 }),
+        loginProviders: async () => ({ google: false, microsoft: false }),
+        loginSettings: async () => ({ totp: false, google: { clientId: '', hasSecret: false }, microsoft: { clientId: '', hasSecret: false } }),
+        setTotpEnabled: async () => undefined,
+        setProvider: async () => 'ok' as const,
       };
     },
+    openPeople: () => unusedPeople,
     async close() {},
   };
   return db;
@@ -116,13 +127,6 @@ describe('migrateWithRetry', () => {
   });
 });
 
-describe('renderVersionPage', () => {
-  it('экранирует версию', () => {
-    expect(renderVersionPage('<x>')).toContain('&lt;x&gt;');
-    expect(renderVersionPage('<x>')).not.toContain('<x>');
-  });
-});
-
 describe('HTTP', () => {
   let server: Server;
   let base: string;
@@ -138,11 +142,11 @@ describe('HTTP', () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  it('страница показывает «Система, версия N» с полным хешем', async () => {
-    const res = await fetch(`${base}/`);
-    expect(res.status).toBe(200);
-    expect(res.headers.get('content-type')).toContain('text/html');
-    expect(await res.text()).toContain(`Система, версия <span data-testid="system-version">${SHA}</span>`);
+  it('«/» — не страница версии: ведёт на вход, версии в ответе нет (карточка 1.11)', async () => {
+    const res = await fetch(`${base}/`, { redirect: 'manual' });
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe('/login');
+    expect(await res.text()).not.toContain(SHA);
   });
 
   it('/health отвечает 200, когда база готова', async () => {
