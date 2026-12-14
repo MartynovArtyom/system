@@ -163,3 +163,14 @@ export interface JobView {
   error: string | null;
 }
 export const getJobs = async (): Promise<JobView[]> => (await call<{ items: JobView[] }>('/api/system/jobs')).items;
+
+/** Код личного (карточка 2.4, договор адресов в #133 и комментариях к нему). Только Мастер. */
+export type PersonalKeyState = 'absent' | 'closed' | 'open' | 'foreign';
+export const PERSONAL_KEY_API = '/api/system/personal-key';
+export const getPersonalKey = async (): Promise<PersonalKeyState> => (await call<{ state: PersonalKeyState }>(PERSONAL_KEY_API)).state;
+const postJson = <T>(path: string, body: unknown): Promise<T> =>
+  call<T>(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+/** Создаёт код: сервер отдаёт его один раз, дальше его нет нигде. */
+export const createPersonalKey = async (): Promise<string> => (await postJson<{ code: string }>(PERSONAL_KEY_API, {})).code;
+export const openPersonalKey = async (code: string): Promise<PersonalKeyState> =>
+  (await postJson<{ state: PersonalKeyState }>(`${PERSONAL_KEY_API}/open`, { code })).state;
