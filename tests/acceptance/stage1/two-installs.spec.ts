@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Browser, BrowserContext } from '@playwright/test';
+import type { Browser, BrowserContext, Request as PwRequest } from '@playwright/test';
 import { expect, test } from '../../support/test';
 import { browserFetch, expectSessionCarried } from './support/browser-api';
 import { expectSignedIn, newPassword, runInstaller, submitLogin, type MasterState } from './support/install';
@@ -229,7 +229,16 @@ test('Т01.04: из установки А нельзя найти или отк�
     const dataB = new Set<string>();
     const idPathsB = new Set<string>();
     const idsB = new Set<string>();
-    const reads: Promise<void>[] = [];
+    // Тела ответов читаются по странице: после перехода и networkidle ждём все чтения этой страницы, и только
+    // потом идём дальше, так что тело не обрывается следующим переходом (зависание в run 49165829216).
+    // Чтение не гонится с таймером: оно кончается либо телом, либо событием requestfailed этого запроса
+    // (тело оборвано). Непрочитанные тела считаются и пишутся в отчёт; тело ответа по адресу с id обязано
+    // быть прочитано. Если чтение не кончилось за 30 с — тест падает, а не идёт дальше без него.
+    type Read = { path: string; done: Promise<'read' | 'failed'> };
+    let reads: Read[] = [];
+    const unread: string[] = [];
+    const failedSignals = new Map<PwRequest, () => void>();
+    pageB.on('requestfailed', (req) => failedSignals.get(req)?.());
     pageB.on('response', (r) => {
       const u = new URL(r.url());
       const kind = r.request().resourceType();
@@ -238,30 +247,42 @@ test('Т01.04: из установки А нельзя найти или отк�
       const path = u.pathname + u.search;
       dataB.add(path);
       if (ID_IN_PATH.test(u.pathname)) idPathsB.add(path);
-      // Тело ответа, оборванного переходом на следующую страницу, Playwright может не отдать никогда
-      // (зависание в run 49165829216): чтение каждого тела ограничено 5 с; непрочитанное просто не даёт id.
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      reads.push(
-        Promise.race([
-          r.text().then(
-            (body) => {
-              for (const m of body.matchAll(ID_IN_BODY)) idsB.add(m[0].toLowerCase());
-            },
-            () => undefined,
-          ),
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, 5_000);
-          }),
-        ]).finally(() => clearTimeout(timer)),
+      const failed = new Promise<'failed'>((resolve) => failedSignals.set(r.request(), () => resolve('failed')));
+      const body = r.text().then(
+        (text) => {
+          for (const m of text.matchAll(ID_IN_BODY)) idsB.add(m[0].toLowerCase());
+          return 'read' as const;
+        },
+        () => 'failed' as const,
       );
+      reads.push({ path, done: Promise.race([body, failed]) });
     });
+    const settleReads = async () => {
+      const batch = reads;
+      reads = [];
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      const outcome = await Promise.race([
+        Promise.all(batch.map(async (r) => ({ path: r.path, how: await r.done }))),
+        new Promise<null>((resolve) => {
+          deadline = setTimeout(() => resolve(null), 30_000);
+        }),
+      ]).finally(() => clearTimeout(deadline));
+      expect(outcome, `чтение тел ответов ${B.name} не закончилось за 30 с: ${batch.map((r) => r.path).join(', ')}`).not.toBeNull();
+      for (const r of outcome!) if (r.how === 'failed') unread.push(r.path);
+    };
     await submitLogin(pageB, B.master!.email, B.master!.password);
     await expectSignedIn(pageB);
+    await pageB.waitForLoadState('networkidle');
+    await settleReads();
     for (const path of [HOME, SYSTEM_PEOPLE]) {
       await pageB.goto(path);
       await pageB.waitForLoadState('networkidle');
+      await settleReads();
     }
-    await Promise.all(reads);
+    test.info().annotations.push({ type: 'непрочитанные тела', description: `${unread.length}${unread.length ? `: ${unread.join(', ')}` : ''}` });
+    console.log(`Т01.04: непрочитанных тел ответов ${B.name}: ${unread.length}${unread.length ? ` (${unread.join(', ')})` : ''}`);
+    const unreadWithId = unread.filter((path) => idPathsB.has(path));
+    expect(unreadWithId, `тела ответов ${B.name} по адресам с идентификатором не прочитаны — их утечку не проверить`).toEqual([]);
     expect(dataB.size, `интерфейс ${B.name} не сделал ни одного запроса данных (fetch/xhr) на ${HOME} и ${SYSTEM_PEOPLE}`).toBeGreaterThan(0);
     expect(idsB.size, `в ответах данных ${B.name} нет ни одного идентификатора записи — проверять нечего`).toBeGreaterThan(0);
 
