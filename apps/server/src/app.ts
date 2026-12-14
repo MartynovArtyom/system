@@ -14,7 +14,7 @@ import {
   type UserLanguageStore,
 } from './appearance.js';
 // Клиент базы и SQL живут в @system/db (шов, карточка 1.1); здесь — функции и типы, которые он отдаёт.
-import { journalOptionsFromEnv, type Database, type JobQueue } from '@system/db';
+import { journalOptionsFromEnv, type Database, type JobQueue, type PersonalKeys } from '@system/db';
 import { canOpenSystem, nobody, whoAmIFromSession, type WhoAmI } from './auth.js';
 import { createRoutes, type Routes } from './routes.js';
 import { DEFAULT_BRAND, sendManifest, sendServiceWorker } from './pwa.js';
@@ -22,6 +22,8 @@ import { isSpaPath, serveStatic, serveSpaIndex } from './static.js';
 import { dbTileStore, memoryTileStore, saveTiles, tilesFor, type TileStore } from './tiles.js';
 import { handleJournal, isJournalPath, type JournalReader } from './journal.js';
 import { defineSelftest, handleJobs, isJobsPath } from './jobs.js';
+import { createPersonalKeyRoutes, isPersonalKeyPath, notifyIfPersonalClosed } from './personal-key.js';
+import { sendMail } from '@system/mail';
 import { DEFAULT_BACKUP_DIR } from './backup-store.js';
 import { defineBackupJob, handleBackups, isBackupsPath, scheduleBackups, type BackupDeps } from './backups.js';
 
@@ -62,6 +64,8 @@ export interface HandlerOptions {
   journal?: JournalReader;
   /** Очередь заданий (карточка 2.3); без неё /api/system/jobs отвечает 503. */
   jobs?: JobQueue;
+  /** Ключ личного (карточка 2.4); без него /api/system/personal-key отвечает 503. */
+  personalKeys?: PersonalKeys;
   /** Резервные копии (карточка 2.5); без них /api/system/backups отвечает 503. */
   backups?: BackupDeps;
   /** Прошла ли установка (есть Мастер). Без неё установка считается прошедшей. */
@@ -256,6 +260,7 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
   };
   const webDir = options.webDir;
   const installed = options.installed ?? (async () => true);
+  const personalKeyRoute = createPersonalKeyRoutes({ keys: options.personalKeys, whoAmI: ctx.whoAmI });
   return (req, res) => {
     const path = new URL(req.url ?? '/', 'http://localhost').pathname;
     const method = req.method ?? 'GET';
@@ -277,6 +282,16 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     if (isJobsPath(path)) {
       handleJobs(req, res, path, method, ctx.whoAmI, options.jobs).catch((err: unknown) => {
         console.error(err);
+        if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+        else res.end();
+      });
+      return;
+    }
+
+    // Ключ личного: состояние, создание, ввод кода, пробное шифрование; только Мастер (карточка 2.4).
+    if (isPersonalKeyPath(path)) {
+      personalKeyRoute(req, res, path, method).catch((err: unknown) => {
+        console.error(err instanceof Error ? err.message : 'ключ личного: ошибка');
         if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
         else res.end();
       });
@@ -473,6 +488,23 @@ export async function startServer(
   const backups: BackupDeps = { backups: db.openBackups(journal), version, dir: env['SYSTEM_BACKUP_DIR']?.trim() || DEFAULT_BACKUP_DIR };
   defineBackupJob(jobs, backups);
   await jobs.start();
+  // Ключ личного (карточка 2.4): хранилище — сервис keys по адресу из SYSTEM_KEYS_ADDR. /health от него не зависит
+  // (#133 п. 6): запертое или недоступное хранилище версию негодной не делает.
+  const keysAddress = env['SYSTEM_KEYS_ADDR']?.trim() ?? '';
+  const personalKeys = keysAddress !== '' ? db.openPersonalKeys(journal, { address: keysAddress }) : undefined;
+  if (personalKeys) {
+    const people = db.openPeople(journal);
+    const languages = dbUserLanguageStore(db);
+    void notifyIfPersonalClosed({
+      keys: personalKeys,
+      master: async () => {
+        const m = (await people.list()).find((p) => p.isMaster);
+        return m ? { email: m.email, language: await languageFor(languages, appearanceStore, m.id) } : null;
+      },
+      mail: () => people.mailSettingsForSend(),
+      send: sendMail,
+    }).catch(() => console.error('ключ личного: проверка после старта оборвалась, письма не будет'));
+  }
   await scheduleBackups(jobs);
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
@@ -484,6 +516,7 @@ export async function startServer(
       userLanguageStore: dbUserLanguageStore(db),
       journal,
       jobs,
+      ...(personalKeys ? { personalKeys } : {}),
       backups,
       installed: () => auth.hasMaster(),
     }),
