@@ -10,7 +10,7 @@ const HEAD = 'a'.repeat(40);
 const MAIN = 'b'.repeat(40);
 const raw = (p) => readFileSync(new URL(p, import.meta.url), 'utf8');
 
-function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', behind = 0, baseLater = null, twins = [], closed = [], events = [], foreignRuns = [], ciJob = 'success', reviewJobs = { review: 'success' }, expected = null } = {}) {
+function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', behind = 0, baseLater = null, twins = [], closed = [], events = [], foreignRuns = [], ciJob = 'success', reviewJobs = { review: 'success' }, expected = null, user = { login: 'o', type: 'User' } } = {}) {
   const calls = [];
   const contents = {
     [`.github/robot-protected.json@${MAIN}`]: raw('../robot-protected.json'),
@@ -20,7 +20,7 @@ function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', 
     contents[`tests/expected-fail.json@${MAIN}`] = JSON.stringify(expected.base);
     contents[`tests/expected-fail.json@${HEAD}`] = JSON.stringify(expected.head);
   }
-  const pr = { number: 7, title, state: 'open', draft: false, head: { sha: HEAD, ref: 'b', repo: { full_name: 'o/r' } }, base: { ref: 'main', sha: MAIN } };
+  const pr = { number: 7, title, state: 'open', draft: false, user, head: { sha: HEAD, ref: 'b', repo: { full_name: 'o/r' } }, base: { ref: 'main', sha: MAIN } };
   const routes = (method, path, accept) => {
     if (method === 'GET' && path === '') return { default_branch: 'main' };
     if (method === 'GET' && path === '/pulls/7') {
@@ -48,7 +48,7 @@ function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', 
       return accept.includes('raw') ? contents[key] : { sha: 'x' };
     }
     if (method === 'GET' && path.startsWith('/actions/workflows/ci.yml/runs'))
-      return { workflow_runs: [{ id: 10, path: '.github/workflows/ci.yml', event: 'pull_request', head_sha: HEAD, pull_requests: [{ number: 7, base: { ref: 'main', sha: MAIN } }], status: 'completed', run_attempt: 1 }] };
+      return { workflow_runs: [{ id: 10, path: '.github/workflows/ci.yml', event: 'pull_request', head_sha: HEAD, head_repository: { full_name: 'o/r' }, pull_requests: [{ number: 7, base: { ref: 'main', sha: MAIN } }], status: 'completed', run_attempt: 1 }] };
     if (method === 'GET' && path.startsWith('/actions/workflows/review.yml/runs'))
       return {
         workflow_runs: [
@@ -57,6 +57,7 @@ function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', 
             path: '.github/workflows/review.yml',
             event: 'pull_request_target',
             head_sha: HEAD,
+            head_repository: { full_name: 'o/r' },
             created_at: '2026-12-12T10:00:05Z',
             display_title: `review PR #7 @ ${HEAD}`,
             pull_requests: [{ number: 7, base: { ref: 'main', sha: MAIN } }],
@@ -82,7 +83,7 @@ function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', 
 }
 
 const event = { pull_request: { number: 7, head: { sha: HEAD } } };
-const opts = { sleep: async () => {}, pollSeconds: 0, waitMinutes: 0 };
+const opts = { sleep: async () => {}, pollSeconds: 0, waitMinutes: 0, githubSha: MAIN };
 const merged = (calls) => calls.some((c) => c.method === 'PUT');
 
 test('зелёный PR с «принято» сливается squash-ем на проверенную голову', async () => {
@@ -201,10 +202,37 @@ test('вторая опора: запуск на этой голове из со
   assert.equal(await runMerge(w3.api, event, opts), 'merged');
 });
 
-test('запуск на этой голове из другого репозитория (форк, то же имя ветки) — двойник', async () => {
-  const w = world({ foreignRuns: [{ id: 99, head_sha: HEAD, head_branch: 'b', head_repository: { full_name: 'evil/r' } }] });
-  assert.equal(await runMerge(w.api, event, opts), 'refused:twin');
+test('запуск и PR из форка на этой голове (и удалённый форк) — не двойник: чужой не блокирует слияние (#118, С1)', async () => {
+  for (const repo of [{ full_name: 'evil/r' }, null]) {
+    const w = world({
+      foreignRuns: [{ id: 99, head_sha: HEAD, head_branch: 'b', head_repository: repo }],
+      twins: [{ number: 8, state: 'open', head: { sha: HEAD, ref: 'b', repo }, base: { ref: 'main' } }],
+    });
+    assert.equal(await runMerge(w.api, event, opts), 'merged', JSON.stringify(repo));
+  }
   const own = world({ foreignRuns: [{ id: 98, head_sha: HEAD, head_branch: 'b', head_repository: { full_name: 'o/r' } }] });
   assert.equal(await runMerge(own.api, event, opts), 'merged');
 });
 
+test('запуск merge-trigger.yml (workflow_run, ветка main) на голове PR — не двойник; push из main — двойник', async () => {
+  const trig = world({ foreignRuns: [{ id: 97, event: 'workflow_run', head_sha: HEAD, head_branch: 'main', head_repository: { full_name: 'o/r' } }] });
+  assert.equal(await runMerge(trig.api, event, opts), 'merged');
+  const push = world({ foreignRuns: [{ id: 96, event: 'push', head_sha: HEAD, head_branch: 'main', head_repository: { full_name: 'o/r' } }] });
+  assert.equal(await runMerge(push.api, event, opts), 'refused:twin');
+});
+
+
+test('файлы робота не с текущей main (перезапуск старого запуска) → не сливаю', async () => {
+  const w = world();
+  assert.equal(await runMerge(w.api, event, { ...opts, githubSha: 'c'.repeat(40) }), 'refused:moved');
+  const none = world();
+  assert.equal(await runMerge(none.api, event, { ...opts, githubSha: undefined }), process.env.GITHUB_SHA === MAIN ? 'merged' : 'refused:moved');
+});
+
+test('PR не владельца репозитория (чужой человек, бот с тем же именем) не сливается и без комментария', async () => {
+  for (const user of [{ login: 'stranger', type: 'User' }, { login: 'o', type: 'Bot' }, null]) {
+    const { api, calls } = world({ user });
+    assert.equal(await runMerge(api, event, opts), 'skipped');
+    assert.ok(!calls.some((c) => c.method !== 'GET'), 'ничего не пишет');
+  }
+});

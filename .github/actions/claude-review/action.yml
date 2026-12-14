@@ -1,0 +1,99 @@
+# Один ревьюер робота (карточка 0.3, 0.8): ключ, Claude Code закреплённой версии, чтение PR, вердикт.
+# Общие шаги для задачи review и задач security-review / independent-review в review.yml.
+# Задание (prompt_file) готовит review-input.mjs до вызова; здесь код PR не скачивается и не запускается.
+name: claude-review
+description: Ревьюер робота читает PR как текст и ставит вердикт
+inputs:
+  kind:
+    description: review | security-review | independent-review
+    required: true
+  prompt-file:
+    description: файл задания от review-input.mjs
+    required: true
+  too-big:
+    description: 'true, если diff больше 300 КБ или не получен'
+    required: true
+  oauth-token:
+    description: CLAUDE_CODE_OAUTH_TOKEN
+    required: true
+  github-token:
+    description: GITHUB_TOKEN задачи
+    required: true
+  pr-number:
+    required: true
+  head-sha:
+    required: true
+runs:
+  using: composite
+  steps:
+    # Карточка 0.9: новая голова отличается от уже принятой только слиянием main (diff к main тот же) —
+    # ревьюер не вызывается, итог задачи тот же (review-reuse.mjs). Любая неясность — ревьюер вызывается.
+    - name: Вердикт уже есть? (тот же diff к main)
+      id: reuse
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        REVIEW_KIND: ${{ inputs.kind }}
+      run: node .github/scripts/review-reuse.mjs
+    - name: Ключ ревьюеров есть?
+      if: ${{ steps.reuse.outputs.reused != 'true' }}
+      shell: bash
+      env:
+        HAS_KEY: ${{ inputs.oauth-token != '' }}
+      run: |
+        if [ "$HAS_KEY" != "true" ]; then
+          echo "::error::ключа нет: секрет CLAUDE_CODE_OAUTH_TOKEN не задан, «принято» не ставлю"
+          echo "**ключа нет**: секрет CLAUDE_CODE_OAUTH_TOKEN не задан, «принято» не ставлю." >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+        fi
+    - name: PR слишком большой для ревью?
+      if: ${{ steps.reuse.outputs.reused != 'true' }}
+      shell: bash
+      env:
+        TOO_BIG: ${{ inputs.too-big }}
+      run: |
+        if [ "$TOO_BIG" = "true" ]; then
+          echo "::error::diff больше 300 КБ или не получен: ревьюер его не прочтёт целиком, разбейте PR"
+          exit 1
+        fi
+    # Claude Code ставится сам, закреплённой версией с проверкой sha512 (как integrity в реестре npm),
+    # а не через claude-code-action: та передаёт задание через переменную окружения, а в Linux одна
+    # строка env ≤ 128 КБ — PR больше ~128 КБ падал с «Argument list too long» (PR #12, 12.12).
+    # Обновлять версию и хеш только отдельным PR (сверка: npm view @anthropic-ai/claude-code-linux-x64@<версия> dist.integrity).
+    - name: Claude Code 2.1.346
+      if: ${{ steps.reuse.outputs.reused != 'true' }}
+      shell: bash
+      env:
+        CC_URL: https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.346.tgz
+        CC_SHA512: 43aac5c418512f8b27175884b005640d719841b4840e38246c39a6b4206114762dd4ddefd24ec007447a31915baa4501bd17255f9443f650cd7d832aacfaccf3
+      run: |
+        mkdir -p "$RUNNER_TEMP/cc"
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/cc.tgz" "$CC_URL"
+        echo "$CC_SHA512  $RUNNER_TEMP/cc.tgz" | sha512sum -c -
+        tar xzf "$RUNNER_TEMP/cc.tgz" -C "$RUNNER_TEMP/cc"
+        "$RUNNER_TEMP/cc/package/claude" --version
+    - name: Claude читает PR
+      if: ${{ steps.reuse.outputs.reused != 'true' }}
+      id: claude
+      shell: bash
+      env:
+        CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.oauth-token }}
+        CLAUDE_BIN: ${{ runner.temp }}/cc/package/claude
+        PROMPT_FILE: ${{ inputs.prompt-file }}
+      # 16 минут на ревью (у шага composite нет timeout-minutes; задача ограничена 20 минутами).
+      run: timeout 16m node .github/scripts/review-run.mjs
+    # Какие инструменты получил Claude (init-сообщение): допустим только StructuredOutput.
+    # Любой другой, в том числе MCP-инструмент действия, — вердикт не засчитывается.
+    # Если у Claude окажутся лишние инструменты, чинить в ARGS review-run.mjs, а не расширением
+    # ALLOWED_TOOLS в review-verdict.mjs.
+    - name: Вердикт
+      if: ${{ steps.reuse.outputs.reused != 'true' }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+        VERDICT_FILE: ${{ steps.claude.outputs.verdict_file }}
+        REVIEW_KIND: ${{ inputs.kind }}
+        PR_NUMBER: ${{ inputs.pr-number }}
+        HEAD_SHA: ${{ inputs.head-sha }}
+      run: node .github/scripts/review-verdict.mjs

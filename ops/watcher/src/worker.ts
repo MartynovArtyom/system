@@ -273,9 +273,22 @@ export interface GhPull {
   number: number;
   merged_at: string | null;
   merge_commit_sha: string | null;
-  head: { sha: string; ref?: string };
+  head: { sha: string; ref?: string; repo?: { full_name: string } | null };
   base: { ref: string };
   state?: string;
+}
+
+/**
+ * Запуск из чужого репозитория (форк). head_repository = null — форк удалён (замечание безопасности С2):
+ * у своего репозитория null не бывает. Поле не указано (старые записи, подставной мир) — свой.
+ */
+export function isForkRun(run: GhRun, repo: string): boolean {
+  return run.head_repository === null || (run.head_repository !== undefined && run.head_repository.full_name !== repo);
+}
+
+/** PR из чужого репозитория (форк); head.repo = null — форк удалён. */
+function isForkPull(p: GhPull, repo: string): boolean {
+  return p.head.repo === null || (p.head.repo !== undefined && p.head.repo.full_name !== repo);
 }
 
 export interface GhRun {
@@ -294,6 +307,8 @@ export interface GhRun {
   display_title?: string;
   run_attempt?: number;
   pull_requests?: { number: number; base?: { ref: string; sha?: string } }[];
+  /** Репозиторий ветки запуска; у запусков из форка — форк. */
+  head_repository?: { full_name: string } | null;
 }
 
 export interface GhCheckRun {
@@ -601,9 +616,42 @@ async function targetRunProblem(gh: GitHub, run: GhRun): Promise<string | null> 
 }
 
 /**
+ * pull_request_target из форка с базой не main (карточка 0.10, #118). Годится (null), если PR с этой головой
+ * найдены, ни у одного база не менялась, а дерево .github/ на верхушке каждой их базы (и ветки из path, если
+ * указана) — доверенное дерево main. Иначе — причина.
+ */
+async function forkTargetProblem(
+  gh: GitHub,
+  run: GhRun,
+  ref: string,
+  state: State,
+  trees: Map<string, string | null>,
+): Promise<string | null> {
+  const bases = new Map<number, string>();
+  for (const p of (await gh.mustGet<GhPull[]>(`/commits/${run.head_sha}/pulls?per_page=100`)).body ?? []) bases.set(p.number, p.base.ref);
+  for (const p of run.pull_requests ?? []) bases.set(p.number, p.base?.ref ?? '');
+  if (bases.size === 0) return 'форк: нет PR с этой головой, базу не проверить';
+  const t = TITLE_PR_RE.exec(run.display_title ?? '');
+  if (t && !bases.has(Number(t[1]))) return `форк: PR #${t[1]} из имени запуска не с этой головой`;
+  const refs = new Set(bases.values());
+  if (ref !== '') refs.add(ref.replace(/^refs\/heads\//, ''));
+  for (const b of refs) {
+    if (b === '') return 'форк: база PR неизвестна';
+    const tree = await githubTreeAt(gh, b, trees);
+    if (tree === null || !state.trustedTrees.includes(tree)) return `форк: правила робота в базе ${b} — не дерево ${MAIN}`;
+  }
+  for (const n of bases.keys()) {
+    const changed = await baseChanges(gh, n);
+    if (changed.length > 0) return `форк: ${changed.join('; ')}`;
+  }
+  return null;
+}
+
+/**
  * Просматривает новые запуски с прошлого раза, от старых к новым. Запуск из файла основной ветки — свой.
  * Из другой ссылки — свой, только если дерево .github/ его источника — доверенное дерево main.
- * pull_request_target с базой не main — всегда тревога (правки PR #11, п. 2).
+ * pull_request_target с базой не main — тревога (правки PR #11, п. 2); из форка — мягкий, если правила базы
+ * доверенные (forkTargetProblem, #118).
  */
 export async function scanRuns(
   gh: GitHub,
@@ -645,7 +693,26 @@ export async function scanRuns(
       if (run.event === 'pull_request_target') {
         // Файл берётся из базы PR. ref указан и не main — чужой. ref пуст (так на деле) — решаем по базе PR (а).
         const why = ref === '' ? await targetRunProblem(gh, run) : `pull_request_target из ${ref}, а не из ${MAIN}`;
-        if (why !== null) hardFound(run, file, ref, why);
+        if (why !== null) {
+          // Карточка 0.10 (#118, независимый проверяющий, п. 1): PR из форка может выбрать базой любую нашу ветку.
+          // Если правила робота на верхушке каждой его базы — доверенное дерево main, ключ там не тратится:
+          // мягкий (KV foreign-runs). Иначе (или база менялась, или PR не найти) — настоящий П3, тревога.
+          const fork = isForkRun(run, gh.repo);
+          const forkWhy = fork ? await forkTargetProblem(gh, run, ref, state, trees) : 'не форк';
+          if (forkWhy === null) {
+            foreign.push({ run, file, ref, why: `${why}; форк ${run.head_repository?.full_name ?? '(удалён)'}, правила базы — из ${MAIN}`, soft: true });
+            softOut.push({ run: run.id, pr: run.pull_requests?.[0]?.number ?? null, file, time: run.created_at });
+          } else {
+            hardFound(run, file, ref, fork ? `${why}; ${forkWhy}` : why);
+          }
+        }
+      } else if (run.event === 'pull_request' && isForkRun(run, gh.repo)) {
+        // Карточка 0.10 (#118, публичный репозиторий): pull_request из форка. GitHub не передаёт таким запускам
+        // секреты (кроме GITHUB_TOKEN, и тот только на чтение), ключ ревьюеров они прочитать не могут — это не П3.
+        // Не тревога: в KV foreign-runs (ежедневный список). Иначе любой чужой PR с правкой .github/ поднимал бы
+        // «сменить ключ» и замораживал /approved.
+        foreign.push({ run, file, ref, why: `форк ${run.head_repository?.full_name ?? '(удалён)'}: pull_request без секретов`, soft: true });
+        softOut.push({ run: run.id, pr: run.pull_requests?.[0]?.number ?? null, file, time: run.created_at });
       } else {
         const tree = await githubTreeAt(gh, run.head_sha, trees);
         if (tree === null || !state.trustedTrees.includes(tree)) {
@@ -987,10 +1054,14 @@ export async function judge(ctx: Ctx, item: QueueItem): Promise<Verdict> {
   // Окно чужого workflow по всему репозиторию: от последнего пуша в голову PR до слияния (уточнение 3).
   // Запуски на голове PR появляются только после пуша этой головы: самый ранний из них — граница окна.
   // Нет ни одного запуска — окно без начала (строже).
-  const headRuns =
+  const allHeadRuns =
     (await gh.mustGet<{ workflow_runs: GhRun[] }>(`/actions/runs?head_sha=${pull.head.sha}&per_page=100`)).body
       .workflow_runs ?? [];
-  const windowStart = Math.min(...headRuns.map((r) => ms(r.created_at)));
+  const windowStart = Math.min(...allHeadRuns.map((r) => ms(r.created_at)));
+  // Карточка 0.10 (#118, замечание безопасности С1): голова PR владельца публична, посторонний может положить её
+  // в форк. Запуски из форка не считаются ни проверками, ни двойниками: проверки берутся только из запусков
+  // этого репозитория, поэтому форк их не подменит, а помешать слиянию не сможет.
+  const headRuns = allHeadRuns.filter((r) => !isForkRun(r, gh.repo));
   const scanned = ms(state.runsCursor.created);
   if (!(scanned >= mergedAt)) throw new Defer('запуски на момент слияния ещё не просмотрены');
   for (const f of state.foreignRuns) {
@@ -1007,7 +1078,11 @@ export async function judge(ctx: Ctx, item: QueueItem): Promise<Verdict> {
     ...((await gh.get<GhPull[]>(`/commits/${pull.head.sha}/pulls?per_page=100`))?.body ?? []),
     ...(pull.head.ref ? await pullsOfBranch(gh, pull.head.ref) : []),
   ];
-  const twins = [...new Map(twinList.filter((p) => p.number !== pull.number && p.head.sha === pull.head.sha).map((p) => [p.number, p])).values()];
+  const twins = [
+    ...new Map(
+      twinList.filter((p) => p.number !== pull.number && p.head.sha === pull.head.sha && !isForkPull(p, gh.repo)).map((p) => [p.number, p]),
+    ).values(),
+  ];
   // Запуски PR-событий на этой голове из другой ветки = двойник (независимый проверяющий): его закрытый PR
   // не виден в /commits/<голова>/pulls, а поддельное ревью из его базы могло лечь на ту же голову.
   for (const r of headRuns) {
