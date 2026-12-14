@@ -207,6 +207,33 @@ describe('обход элементов управления (карточка 1
   }, 600_000);
 });
 
+describe('версия в разделе «Система» (Т01.18, карточка 1.11)', () => {
+  it('Мастер видит полный хеш в «Системе»; у сотрудника его нет ни на одной странице', async () => {
+    const context = await browser.newContext();
+    try {
+      await context.addCookies([{ name: 'system-stub-user', value: 'master', url: base }]);
+      const page = await context.newPage();
+      await page.goto(`${base}/system`);
+      expect(await page.getByTestId('system-version').innerText()).toContain(SHA);
+    } finally {
+      await context.close();
+    }
+    const other = await browser.newContext();
+    try {
+      await other.addCookies([{ name: 'system-stub-user', value: 'employee:t0118', url: base }]);
+      const page = await other.newPage();
+      for (const path of ['/home', '/cabinet', '/cabinet/settings', '/system']) {
+        await page.goto(base + path);
+        await page.getByTestId('home').or(page.locator('main')).first().waitFor();
+        expect(await page.getByTestId('system-version').count(), path).toBe(0);
+        expect(await page.content(), path).not.toContain(SHA);
+      }
+    } finally {
+      await other.close();
+    }
+  }, 60_000);
+});
+
 describe('права и сбои в интерфейсе (карточка 1.5)', () => {
   it('Т04.11: у сотрудника нет плитки «Система», а адрес /system уводит на главный экран', async () => {
     const context = await browser.newContext();
