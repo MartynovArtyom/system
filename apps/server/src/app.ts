@@ -17,6 +17,7 @@ import {
 import { journalOptionsFromEnv, type Database } from '@system/db';
 import { canOpenSystem, nobody, whoAmIFromSession, type WhoAmI } from './auth.js';
 import { createRoutes, type Routes } from './routes.js';
+import { DEFAULT_BRAND, sendManifest, sendServiceWorker } from './pwa.js';
 import { isSpaPath, serveStatic, serveSpaIndex } from './static.js';
 import { dbTileStore, memoryTileStore, saveTiles, tilesFor, type TileStore } from './tiles.js';
 import { handleJournal, isJournalPath, type JournalReader } from './journal.js';
@@ -297,6 +298,40 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
         .then((ready) => {
           res.writeHead(ready ? 200 : 503, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
           res.end(method === 'HEAD' ? undefined : JSON.stringify({ status: ready ? 'ok' : 'unavailable', version }));
+        });
+      return;
+    }
+
+    if (path === '/manifest.webmanifest') {
+      // Установка как приложение (карточка 1.7, Н.02): манифест открыт и до входа — его читает и экран входа.
+      // Имя на языке встречи, цвет и логотип компании — из оформления установки (карточка 1.6).
+      ctx.appearance
+        .get()
+        .then((a) =>
+          sendManifest(
+            res,
+            { language: a.language, primary: a.primary, logo: a.logo ? { src: `/brand/logo?v=${a.logo.version}`, type: a.logo.type } : null },
+            method === 'HEAD',
+          ),
+        )
+        .catch((err: unknown) => {
+          console.error(err);
+          sendManifest(res, DEFAULT_BRAND, method === 'HEAD');
+        });
+      return;
+    }
+
+    if (path === '/sw.js' && webDir !== undefined) {
+      sendServiceWorker(webDir, version, res, method === 'HEAD')
+        .then((sent) => {
+          if (sent) return;
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Not Found');
+        })
+        .catch((err: unknown) => {
+          console.error(err);
+          if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+          else res.end();
         });
       return;
     }
