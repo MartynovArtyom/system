@@ -101,3 +101,6 @@ export const setTotpEnabled = (on: boolean): Promise<ApiResult<LoginSettings>> =
 
 export const saveProvider = (provider: Provider, clientId: string, clientSecret: string): Promise<ApiResult<LoginSettings>> =>
   put(`/api/system/login-settings/${provider}`, { clientId, clientSecret });
+
+/** Э95 «Выйти»: закрыть сессию (Better Auth). */
+export const signOut = (): Promise<ApiResult<unknown>> => post('/api/auth/sign-out', {});

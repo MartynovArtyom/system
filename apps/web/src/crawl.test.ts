@@ -15,7 +15,7 @@ import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
-const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/system'];
+const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/system', '/system/appearance'];
 const CLICKABLE = 'a[href], button, [role="menuitem"]';
 
 /** Журнал с одной записью (карточка 2.2): у экрана Э87 есть что открыть. Право проверяют тесты сервера и ядра. */
@@ -272,4 +272,32 @@ describe('права и сбои в интерфейсе (карточка 1.5)'
       await context.close();
     }
   }, 60_000);
+});
+
+describe('язык на всех экранах (Т04.21)', () => {
+  it('в английском нет кириллицы, в украинском она есть и текст другой; ключей словаря в сыром виде нет', async () => {
+    const context = await browser.newContext();
+    await context.addCookies([{ name: 'system-stub-user', value: 'master:lang-check', url: base }]);
+    const page = await context.newPage();
+    const texts: Record<string, string> = {};
+    for (const lang of ['en', 'uk'] as const) {
+      await page.goto(`${base}/home`);
+      await page.getByTestId(`lang-${lang}`).click();
+      await expect.poll(() => page.evaluate(() => document.documentElement.lang)).toBe(lang);
+      for (const url of START) {
+        await page.goto(base + url);
+        await page.waitForSelector('main');
+        expect(await page.evaluate(() => document.documentElement.lang), url).toBe(lang);
+        const text = (await page.locator('body').innerText()).replace(/\s+/g, ' ');
+        if (lang === 'en') expect(text, url).not.toMatch(/[А-Яа-яЁёІіЇїЄєҐґ]/);
+        else {
+          expect(text, url).toMatch(/[А-Яа-яЁёІіЇїЄєҐґ]/);
+          expect(text, url).not.toBe(texts[url]);
+        }
+        expect(text, url).not.toMatch(/(^|\s)[a-z][a-z0-9_]*(\.[a-z0-9_]+)+(\s|$)/i);
+        texts[url] = text;
+      }
+    }
+    await context.close();
+  }, 120_000);
 });

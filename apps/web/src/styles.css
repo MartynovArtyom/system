@@ -4,7 +4,9 @@
   --surface: #fffdf9;
   --text: #2b2520;
   --text-muted: #6b6158;
-  --accent: #7a4e2d;
+  /* Бренд компании (Т04.19): Мастер задаёт значение в Э89, оно ставится на <html> поверх этого. */
+  --brand-primary: #7a4e2d;
+  --accent: var(--brand-primary);
   --border: #ddd2c4;
   --danger: #a23b2a;
   --focus: #1d5fbf;
@@ -82,6 +84,12 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .auth-code { font: var(--fs-xl)/1.4 var(--mono); letter-spacing: 0.04em; word-break: break-all; padding: 12px; border: 1px dashed var(--border); border-radius: var(--radius-m); user-select: all; }
 .auth-check { display: flex; gap: 8px; align-items: center; margin: 12px 0; }
 .hint { color: var(--text-muted); font-size: var(--fs-s); }
+.field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; max-width: 360px; }
+.brand-logo { max-width: 120px; max-height: 48px; object-fit: contain; }
+.auth-logo { position: fixed; top: 16px; left: 16px; }
+.lang { display: inline-flex; gap: 4px; margin-bottom: 16px; }
+.lang button[aria-pressed='true'] { background: var(--accent); color: var(--surface); border-color: var(--accent); }
+.settings-logout { margin-top: 32px; padding-top: 16px; border-top: 1px solid var(--border); }
 
 /* Карточка 1.8: Э88 вкладки, Э84 службы входа, шаг кода на Э01 */
 .tabs { display: flex; gap: 4px; margin-bottom: 16px; }
