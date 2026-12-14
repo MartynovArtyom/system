@@ -4,13 +4,13 @@
 
 import type { Browser } from '@playwright/test';
 import { expect } from '../../../support/test';
-import { baseUrl, ensureInstalled, expectSignedIn, newPassword, readState, withLock, writeState } from '../../stage1/support/install';
+import { baseUrl, ensureInstalled, expectSignedIn, newPassword, readState, withMasterCredentials, writeState } from '../../stage1/support/install';
 import { LOGIN, RECOVER } from '../../stage1/support/paths';
 
 /** Проходит Э03 с действующим кодом; состояние прогона (пароль, код) обновляет. */
 export async function recoverMaster(browser: Browser): Promise<void> {
   await ensureInstalled(browser);
-  await withLock('master-credentials', async () => {
+  await withMasterCredentials(async () => {
     const state = readState();
     const context = await browser.newContext({ baseURL: baseUrl() });
     try {
