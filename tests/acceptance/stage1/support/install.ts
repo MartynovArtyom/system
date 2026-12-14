@@ -70,11 +70,23 @@ export async function withLock<T>(name: string, fn: () => Promise<T>): Promise<T
   const lock = join(stateDir(), `${name}.lock`);
   const deadline = Date.now() + 180_000;
   for (;;) {
+    let taken = false;
     try {
       mkdirSync(lock);
-      writeFileSync(join(lock, 'owner'), String(process.pid));
-      break;
+      taken = true;
     } catch {
+      // замок занят — ниже
+    }
+    if (taken) {
+      try {
+        writeFileSync(join(lock, 'owner'), String(process.pid));
+      } catch (error) {
+        rmSync(lock, { recursive: true, force: true }); // без записанного держателя замок не оставляем
+        throw error;
+      }
+      break;
+    }
+    {
       try {
         if (Date.now() - statSync(lock).mtimeMs > 180_000) rmSync(lock, { recursive: true, force: true });
       } catch {
@@ -165,7 +177,14 @@ export async function holdMasterSession(context: BrowserContext): Promise<void> 
  * Берёт замок «master-credentials», затем ждёт, пока закроются сессии Мастера в других процессах.
  */
 export async function withMasterCredentials<T>(fn: () => Promise<T>): Promise<T> {
-  test.info().setTimeout(test.info().timeout + 60_000);
+  // Внутри теста или хука — даём тесту время на ожидание; вне их test.info() бросает, тогда без продления.
+  let info: ReturnType<typeof test.info> | undefined;
+  try {
+    info = test.info();
+  } catch {
+    info = undefined;
+  }
+  info?.setTimeout(info.timeout + 60_000);
   return withLock(MASTER_CREDENTIALS, async () => {
     const lock = join(stateDir(), `${MASTER_CREDENTIALS}.lock`);
     const deadline = Date.now() + 60_000;
