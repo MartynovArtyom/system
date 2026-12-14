@@ -30,6 +30,7 @@ export const JOURNAL_ACTIONS = [
   'invite.accepted',
   'settings.changed',
   'auth.recovered',
+  'install.recovery-code-reissued',
 ] as const;
 export type JournalAction = (typeof JOURNAL_ACTIONS)[number];
 
@@ -61,6 +62,12 @@ export interface JournalRecord {
    * Секреты сюда не попадают (см. sanitizeChange).
    */
   readonly change?: Readonly<Record<string, FieldChange>>;
+}
+
+/** Кто действует: человек, вошедший в Систему (для записей «кто», Т13.01). */
+export interface JournalActor {
+  readonly id: string;
+  readonly email: string;
 }
 
 /** Запись журнала, как её отдаёт чтение. */

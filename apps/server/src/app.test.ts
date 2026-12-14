@@ -18,7 +18,7 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
   const db = {
     migrations: 0,
     userLanguage: { get: async () => undefined, set: async () => undefined },
-    appearance: { get: async () => undefined, set: async () => undefined },
+    openAppearance: () => ({ get: async () => undefined, set: async () => undefined }),
     tiles: {
       get: async (id: string) => tiles.get(id),
       set: async (id: string, order: readonly string[]) => {

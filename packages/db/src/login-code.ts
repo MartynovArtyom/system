@@ -69,7 +69,20 @@ interface Pending {
   readonly attempts: number;
 }
 
-export function loginCodePlugin(pool: pg.Pool, now: () => number = Date.now): BetterAuthPlugin {
+/** Неверный код при входе (или попытки кончились) — для записи в журнал (карточка 2.2); бросает — вход отклонён. */
+export type OnBadLoginCode = (userId: string, reason: 'wrong-login-code' | 'too-many-attempts') => Promise<void>;
+
+export function loginCodePlugin(pool: pg.Pool, now: () => number = Date.now, onBadCode?: OnBadLoginCode): BetterAuthPlugin {
+  async function reportBadCode(userId: string, reason: 'wrong-login-code' | 'too-many-attempts'): Promise<void> {
+    if (!onBadCode) return;
+    try {
+      await onBadCode(userId, reason);
+    } catch {
+      // Журнал недоступен — попытка не проходит молча: отказ «служба недоступна» (Т13.02).
+      throw new APIError('SERVICE_UNAVAILABLE', { message: 'journal unavailable', code: 'JOURNAL_UNAVAILABLE' });
+    }
+  }
+
   async function readPending(identifier: string): Promise<Pending | null> {
     const r = await pool.query<{ value: string }>('SELECT "value" FROM "verification" WHERE "identifier" = $1 AND "expiresAt" > now()', [
       PREFIX + identifier,
@@ -188,8 +201,10 @@ export function loginCodePlugin(pool: pg.Pool, now: () => number = Date.now): Be
           if (pending.attempts >= LOGIN_CODE_MAX_ATTEMPTS) {
             await pool.query('DELETE FROM "verification" WHERE "identifier" = $1', [PREFIX + identifier]);
             expireCookie(ctx, cookie);
+            await reportBadCode(pending.userId, 'too-many-attempts');
             throw new APIError('UNAUTHORIZED', { message: 'too many attempts', code: 'TOO_MANY_ATTEMPTS' });
           }
+          await reportBadCode(pending.userId, 'wrong-login-code');
           throw new APIError('UNAUTHORIZED', { message: 'bad code', code: 'BAD_CODE' });
         }
         // Ожидание одноразовое: удалено — значит, этим cookie второй сеанс не создать.
