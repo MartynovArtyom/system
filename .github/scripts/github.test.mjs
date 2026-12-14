@@ -20,12 +20,13 @@ function fakeApi(routes) {
 }
 
 const link = (sha = MAIN, ref = 'main', number = 7) => [{ number, head: { sha: HEAD }, base: { ref, sha } }];
-const ciRun = (over = {}) => ({ id: 10, path: '.github/workflows/ci.yml', event: 'pull_request', head_sha: HEAD, pull_requests: link(), status: 'completed', run_attempt: 1, ...over });
+const ciRun = (over = {}) => ({ id: 10, path: '.github/workflows/ci.yml', event: 'pull_request', head_sha: HEAD, head_repository: { full_name: 'o/r' }, pull_requests: link(), status: 'completed', run_attempt: 1, ...over });
 const reviewRun = (over = {}) => ({
   id: 20,
   path: '.github/workflows/review.yml',
   event: 'pull_request_target',
   head_sha: HEAD,
+  head_repository: { full_name: 'o/r' },
   created_at: '2026-12-12T10:00:05Z',
   display_title: `review PR #7 @ ${HEAD}`,
   pull_requests: link(),
@@ -44,7 +45,7 @@ function routes({ ci = [ciRun()], review = [reviewRun()], jobs = {} } = {}) {
 }
 
 const okJobs = { 10: [{ name: 'ci', conclusion: 'success' }], 20: [{ name: 'review', conclusion: 'success' }, { name: 'security-review', conclusion: 'success' }] };
-const pr = { number: 7, headSha: HEAD, mainSha: MAIN };
+const pr = { number: 7, headSha: HEAD, mainSha: MAIN, repo: 'o/r' };
 
 test('зелёные ci и review из нужных файлов — success', async () => {
   const st = await requiredChecksState(fakeApi(routes({ jobs: okJobs })), pr, ['ci', 'review']);
@@ -145,4 +146,15 @@ test('ревьюер вернул — failure; берётся последний
   const jobs = { ...okJobs, 21: [{ name: 'review', conclusion: 'failure' }] };
   const st = await requiredChecksState(fakeApi(routes({ review: runs, jobs })), pr, ['review']);
   assert.equal(st.state, 'failure');
+});
+
+test('запуск из форка (или удалённого форка) на голове PR не считается проверкой и не заслоняет свой (#118, С1)', async () => {
+  for (const repo of [{ full_name: 'evil/r' }, null]) {
+    const forkOnly = await requiredChecksState(fakeApi(routes({ ci: [ciRun({ id: 30, head_repository: repo })], jobs: { ...okJobs, 30: [{ name: 'ci', conclusion: 'success' }] } })), pr, ['ci']);
+    assert.equal(forkOnly.state, 'pending', JSON.stringify(repo));
+    const both = [ciRun({ id: 31, head_repository: repo }), ciRun()];
+    const st = await requiredChecksState(fakeApi(routes({ ci: both, jobs: { ...okJobs, 31: [{ name: 'ci', conclusion: 'failure' }] } })), pr, ['ci']);
+    assert.equal(st.state, 'success', JSON.stringify(repo));
+  }
+  await assert.rejects(requiredChecksState(fakeApi(routes({ jobs: okJobs })), { ...pr, repo: undefined }, ['ci']));
 });

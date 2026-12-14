@@ -1,0 +1,36 @@
+# Пусковой крючок слияния (карточка 0.8, #114). Событие workflow_run: GitHub берёт этот файл только из
+# ветки по умолчанию (main). Когда ci по PR закончился успешно, перезапускает запуск merge.yml этого PR;
+# решение о слиянии принимает merge.mjs в перезапуске. Код PR не скачивается и не запускается: только API.
+# Ревью почти всегда заканчивается раньше ci (≈1 мин против ≈5–10); если нет — merge.mjs подождёт его сам.
+name: merge-trigger
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  trigger:
+    name: trigger
+    # Красный или отменённый ci — перезапуск не нужен: задача пропускается и минут не стоит.
+    # Карточка 0.10 (#118): только ci по ветке этого репозитория, запущенный владельцем.
+    if: ${{ github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.actor.login == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      # перезапуск запуска merge.yml (POST /actions/runs/{id}/rerun)
+      actions: write
+      # checkout файлов робота из main (без него в закрытом репозитории checkout не пройдёт)
+      contents: read
+    steps:
+      - name: Файлы робота из main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Перезапуск merge.yml
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/scripts/merge-trigger.mjs

@@ -1,4 +1,4 @@
-// review.yml, job classify: что PR трогает → нужны ли ревьюер безопасности и независимый проверяющий;
+// review.yml, задача review (карточка 0.8: шаг вместо отдельной задачи classify): что PR трогает → нужны ли ревьюер безопасности и независимый проверяющий;
 // и текст PR для ревьюеров (заголовок, описание, карточка, diff) — ФАЙЛОМ (вывод шага prompt_file):
 // через переменную окружения или аргумент он не пройдёт — в Linux одна строка env/аргумента ≤ 128 КБ.
 // Код PR не скачивается и не запускается: всё через API, как текст.
@@ -12,6 +12,26 @@ export const MAX_CARD_CHARS = 60_000;
 
 export function capCard(text, max = MAX_CARD_CHARS) {
   return text.length <= max ? text : `${text.slice(0, max)}\n\n(карточка обрезана: ${text.length} символов, показаны первые ${max})`;
+}
+
+/**
+ * Текст карточки для ревьюера (карточка 0.10, #118): только то, что написал владелец репозитория.
+ * Карточка, созданная не владельцем, не читается вовсе; комментарии других авторов отбрасываются с пометкой
+ * (публичный репозиторий: чужой комментарий не должен стать «решением тимлида»).
+ */
+export function cardText(issue, comments, owner, prCard) {
+  const isOwner = (u) => typeof owner === 'string' && owner !== '' && u?.login === owner && u?.type === 'User';
+  if (!isOwner(issue.user)) return `(карточка #${issue.number} создана не владельцем репозитория — не читается)`;
+  const own = comments.filter((c) => isOwner(c.user));
+  const skipped = comments.length - own.length;
+  const same = prCard !== null && issue.title.trim().startsWith(prCard);
+  return capCard([
+    `#${issue.number} ${issue.title}`,
+    `Номер карточки в заголовке PR: ${prCard ?? 'нет'} — ${same ? 'совпадает с карточкой по ссылке' : 'НЕ совпадает с карточкой по ссылке'}`,
+    issue.body ?? '',
+    ...own.map((c) => `--- комментарий:\n${c.body}`),
+    ...(skipped ? [`(комментариев не владельца пропущено: ${skipped})`] : []),
+  ].join('\n\n'));
 }
 
 /** Задание ревьюеру — в файл (только владельцу), путь — выводом шага. */
@@ -46,13 +66,7 @@ async function main() {
       const issue = await api.get(`/issues/${ref[1]}`);
       if (!issue.pull_request) {
         const comments = await api.all(`/issues/${ref[1]}/comments`);
-        const same = verdict.card !== null && issue.title.trim().startsWith(verdict.card);
-        card = capCard([
-          `#${issue.number} ${issue.title}`,
-          `Номер карточки в заголовке PR: ${verdict.card ?? 'нет'} — ${same ? 'совпадает с карточкой по ссылке' : 'НЕ совпадает с карточкой по ссылке'}`,
-          issue.body ?? '',
-          ...comments.map((c) => `--- комментарий:\n${c.body}`),
-        ].join('\n\n'));
+        card = cardText(issue, comments, process.env.GITHUB_REPOSITORY_OWNER, verdict.card);
       }
     } catch (e) {
       console.log(`карточка #${ref[1]} не прочитана: ${e.message}`);

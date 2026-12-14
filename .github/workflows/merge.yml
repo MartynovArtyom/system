@@ -3,6 +3,9 @@
 # Сливает squash-ем ключом GITHUB_TOKEN, когда правила соблюдены и обязательные проверки зелёные
 # (см. .github/scripts/merge.mjs). После слияния пишет в итог и в журнал запуска номер PR и полный
 # хеш коммита main и правку main, поверх которой проверено (строка ROBOT-MERGED ... base=... main=...). Имя запуска «merge PR #<номер> @ <голова>».
+# Карточка 0.8 (#114): первая попытка запуска пропускает задачу (пропущенная задача минут не стоит), задачу
+# выполняет перезапуск, который делает merge-trigger.yml, когда ci закончился успешно. Запуск тот же
+# (событие, файл, имя, голова), сторож читает последнюю попытку. Перезапуск руками тоже работает.
 name: merge
 run-name: 'merge PR #${{ github.event.pull_request.number }} @ ${{ github.event.pull_request.head.sha }}'
 
@@ -19,10 +22,11 @@ concurrency:
 jobs:
   merge:
     name: merge
-    if: ${{ github.event.pull_request.draft == false }}
+    # Карточка 0.10 (#118): только PR владельца из этого же репозитория (merge.mjs проверяет то же второй раз).
+    if: ${{ github.event.pull_request.draft == false && fromJSON(github.run_attempt) > 1 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner && github.event.pull_request.user.type == 'User' }}
     runs-on: ubuntu-24.04
-    # Ждёт ci и ревьюеров до 40 минут (ROBOT_WAIT_MINUTES в merge.mjs).
-    timeout-minutes: 50
+    # ci к перезапуску уже закончился; ревьюеров, если они ещё идут, ждёт до 15 минут.
+    timeout-minutes: 20
     permissions:
       contents: write
       pull-requests: write
@@ -45,4 +49,5 @@ jobs:
         id: merge
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          ROBOT_WAIT_MINUTES: '15'
         run: node .github/scripts/merge.mjs

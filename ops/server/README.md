@@ -77,10 +77,10 @@ sed -i '/^DEPLOY_SOURCE=/d' /etc/system/deploy.env
 systemctl enable --now system-quick-tunnel.service
 ```
 
-Узнать адрес со своего компьютера:
+Узнать адрес со своего компьютера (`АДРЕС_СЕРВЕРА` — адрес сервера из кабинета хостинга; в репозитории его нет, репозиторий публичный):
 
 ```
-ssh root@85.9.204.33 cat /run/system/public-url
+ssh root@АДРЕС_СЕРВЕРА cat /run/system/public-url
 ```
 
 Чего ждать от временного туннеля:
