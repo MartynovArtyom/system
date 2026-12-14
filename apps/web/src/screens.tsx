@@ -1,5 +1,5 @@
-import { useState, type ReactNode } from 'react';
-import { ApiError, putAppearance } from './api';
+import { useEffect, useState, type ReactNode } from 'react';
+import { ApiError, getAppearance, putAppearance } from './api';
 import { useApp } from './app-context';
 import { signOut } from './auth/api';
 import { LOGIN_PATH } from './auth/screens';
@@ -421,6 +421,23 @@ export function AppearanceScreen(): ReactNode {
   const [colorChanged, setColorChanged] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [status, setStatus] = useState<'idle' | 'saved' | Key>('idle');
+
+  // Один раз при открытии: свои данные экран берёт запросом, который сервер пускает только с правом (Т11.03);
+  // открытый /api/brand — для экрана входа.
+  useEffect(() => {
+    let alive = true;
+    getAppearance()
+      .then((b) => {
+        if (!alive) return;
+        setBrand(b);
+        setLanguage(b.language);
+        if (b.primary) setPrimary(b.primary);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const save = async (input: Parameters<typeof putAppearance>[0]): Promise<boolean> => {
     setStatus('idle');
