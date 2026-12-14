@@ -77,7 +77,9 @@ case "$*" in
     dir="$(sed -E 's/.*--project-directory ([^ ]+).*/\1/' <<<"$*")"
     find "$dir" \( -type f ! -perm -o=r -o -type d ! -perm -o=rx \) > "$T/unreadable" ;;
   compose*' exec -T db pg_isready '*) [[ ! -f "$T/bad-db" ]] ;;
-  compose*' exec -T db pg_dumpall '*) [[ -f "$T/bad-dump" ]] && exit 1; [[ -f "$T/bad-empty-dump" ]] || echo 'CREATE TABLE t();' ;;
+  compose*' exec -T db pg_dumpall '*) [[ -f "$T/bad-dump" ]] && exit 1; [[ -f "$T/bad-empty-dump" ]] && exit 0
+    echo 'CREATE TABLE t();' # база журнала попадает в копию, пока её не исключили
+    [[ " $* " == *' --exclude-database=system_journal '* ]] || printf '%s\n' 'CREATE DATABASE system_journal;' '\connect system_journal' ;;
   compose*' up '*' db') ;;
   compose*' up '*) echo "$SYSTEM_VERSION" > "$T/site" ;;
   run*) cat > "$T/candidate-env"; last="${!#}"; echo "${last#system:}" > "$T/candidate" ;;
@@ -161,6 +163,13 @@ grep -E '^run ' "$T/docker.log" | grep -q -- '--network system_default .*--env-f
 [[ "$(cat "$T/candidate-env")" == PGHOST=db ]] || fail 'боковой запуск не получил PGHOST'
 [[ "$(dumps)" == 1 && "$(stat -c %a "$T/root/backups" "$T/root/backups/"*.sql | tr '\n' ' ')" == '700 600 ' ]] || fail 'копия базы или её права'
 pass=$((pass + 1)); echo 'ok: база поднята, копия снята до бокового запуска, права 600'
+
+# Журнал (Т13.19): в копии его нет, а сама копия ничего не удаляет, значит подъём из неё журнал не трогает.
+grep -q 'CREATE TABLE t();' "$T/root/backups/"*.sql || fail 'в копии нет рабочей базы'
+grep -q 'system_journal' "$T/root/backups/"*.sql && fail 'база журнала попала в копию'
+grep ' pg_dumpall ' "$T/docker.log" | grep -Eq -- ' (-c|--clean|--if-exists)( |$)' && fail 'подъём из копии удалял бы базы'
+grep -q 'копия данных: .*, без базы журнала system_journal$' "$T/out" || fail 'в записи выкатки не видно, что копия без журнала'
+pass=$((pass + 1)); echo 'ok: база журнала в копию не входит, копия ничего не удаляет'
 
 for i in $(seq 10 21); do echo old > "$T/root/backups/200001${i}T000000Z-old.sql"; done
 : > "$T/docker.log"; answer 200 "$C"; run; check 'следующая версия с базой' 0 "$C"
