@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@system/db": "workspace:*",
-    "@system/mail": "workspace:*"
+    "@system/mail": "workspace:*",
+    "aws4fetch": "1.0.20"
   }
 }
