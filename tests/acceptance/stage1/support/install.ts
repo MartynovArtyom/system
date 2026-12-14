@@ -175,7 +175,7 @@ export async function holdMasterSession(context: BrowserContext): Promise<void> 
   });
   openReaders += 1;
   // Писатель держит замок до 60 с на ожидание чужих сессий и до 65 с на окно предела восстановления
-  // (support/recover-budget.ts), поэтому читатель ждёт до 150 с и на это время продлевает тест.
+  // (support/recover-budget.ts), поэтому читатель ждёт до 150 с и на это время продлевает тест (#28, 7697601273, «а»).
   const deadline = Date.now() + READER_WAIT_MS;
   let extended = false;
   for (;;) {

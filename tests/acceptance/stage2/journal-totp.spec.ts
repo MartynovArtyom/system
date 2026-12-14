@@ -14,7 +14,7 @@ test.use({ actionTimeout: 5_000, navigationTimeout: 15_000 });
 // в #74, 7680255927, вопрос 2). Мастер включает и сразу выключает переключатель; в журнале две записи.
 // Пометка «ждём падения» — в tests/expected-fail.json под карточкой 2.2.
 
-// Только --workers=1: файлы totp.spec.ts и journal-totp.spec.ts делят один переключатель установки (решение тимлида (а), #28).
+// Только --workers=1: файлы totp.spec.ts и journal-totp.spec.ts делят один переключатель установки (решение тимлида: #28, комментарий 7697601273, пункт «г»).
 test.skip(process.env.TOTP_SWITCH !== '1', 'только при TOTP_SWITCH=1 (отдельный последовательный шаг CI)');
 
 async function setSwitch(page: Page, on: boolean): Promise<void> {
