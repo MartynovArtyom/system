@@ -234,8 +234,13 @@ test('Т01.04: из установки А нельзя найти или отк�
     const dataB = new Set<string>();
     const idPathsB = new Set<string>();
     const idsB = new Set<string>();
-    // Тела ответов читаются по странице: после перехода и networkidle ждём все чтения этой страницы, и только
-    // потом идём дальше, так что тело не обрывается следующим переходом (зависание в run 49165829216).
+    // Тела ответов читаются по документу: после каждого перехода и networkidle ждём все чтения этого документа,
+    // и только потом делаем следующий переход, так что документ с недочитанным телом не заменяется (Playwright
+    // зависает на чтении тела заменённого документа: run 49165829216, run 49233586231, #28 7691238415).
+    // Вход через те же submitLogin/expectSignedIn с шагами между действиями: страница входа дочитывается до «Войти»
+    // (после входа интерфейс сам делает полный переход на главный экран), главный экран — до перезагрузки,
+    // перезагрузка — до следующего перехода.
+    // Тела заменённых документов не пропускаются: если такое чтение повисло, тест падает по сроку 30 с.
     // Чтение не гонится с таймером: оно кончается либо телом, либо событием requestfailed этого запроса
     // (тело оборвано). Непрочитанные тела считаются и пишутся в отчёт; тело ответа по адресу с id обязано
     // быть прочитано. Если чтение не кончилось за 30 с — тест падает, а не идёт дальше без него.
@@ -275,10 +280,15 @@ test('Т01.04: из установки А нельзя найти или отк�
       expect(outcome, `чтение тел ответов ${B.name} не закончилось за 30 с: ${batch.map((r) => r.path).join(', ')}`).not.toBeNull();
       for (const r of outcome!) if (r.how === 'failed') unread.push(r.path);
     };
-    await submitLogin(pageB, B.master!.email, B.master!.password);
-    await expectSignedIn(pageB);
-    await pageB.waitForLoadState('networkidle');
-    await settleReads();
+    // Те же помощники входа, что везде; между их действиями документ дочитывается до следующего перехода.
+    const settle = async () => {
+      await pageB.waitForLoadState('networkidle');
+      await settleReads();
+    };
+    await submitLogin(pageB, B.master!.email, B.master!.password, { beforeSubmit: settle });
+    await expectSignedIn(pageB, { beforeReload: settle });
+    await expect(pageB.getByTestId('home'), `после перезагрузки ${B.name} нет главного экрана`).toBeVisible();
+    await settle();
     for (const path of [HOME, SYSTEM_PEOPLE]) {
       await pageB.goto(path);
       await pageB.waitForLoadState('networkidle');
