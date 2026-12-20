@@ -141,7 +141,7 @@ describe('адреса людей, приглашений и почты', () => 
   });
 
   const send = (method: string, path: string, body: unknown, headers: Record<string, string> = {}) =>
-    fetch(`${base}${path}`, { method, headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+    fetch(`${base}${path}`, { method, headers: { 'content-type': 'application/json', origin: base, ...headers }, body: JSON.stringify(body) });
   const post = (path: string, body: unknown, headers: Record<string, string> = {}) => send('POST', path, body, headers);
 
   const mailSettings: MailSettingsForSend = { host: 'smtp.example.com', port: 587, user: 'robot', key: 'secret-key-1', from: 'system@example.com', ca: '' };
@@ -164,7 +164,7 @@ describe('адреса людей, приглашений и почты', () => 
   });
 
   it('почта не подключена — Мастер получает ссылку /invite/<код> (Т03.13)', async () => {
-    const res = await post('/api/people/invite', { email: 'Guest@Example.net' }, { ...MASTER, 'x-forwarded-proto': 'https' });
+    const res = await post('/api/people/invite', { email: 'Guest@Example.net' }, { ...MASTER, 'x-forwarded-proto': 'https', origin: base.replace('http:', 'https:') });
     expect(res.status).toBe(201);
     expect(await res.json()).toEqual({ sent: false, link: `${base.replace('http:', 'https:')}/invite/${TOKEN}` });
     expect(fake.calls).toEqual([`invite Guest@Example.net by ${MASTER_ID}`]);
@@ -209,7 +209,7 @@ describe('адреса людей, приглашений и почты', () => 
     expect((await post('/api/people/invite', { email: 'nope' }, MASTER)).status).toBe(400);
     expect((await post('/api/people/invite', { email: 'master@example.com' }, MASTER)).status).toBe(409);
     expect((await post('/api/people/invite', { email: 'g@example.net' }, { ...MASTER, origin: 'https://evil.example' })).status).toBe(403);
-    const form = await fetch(`${base}/api/people/invite`, { method: 'POST', headers: { ...MASTER, 'content-type': 'text/plain' }, body: '{}' });
+    const form = await fetch(`${base}/api/people/invite`, { method: 'POST', headers: { ...MASTER, origin: base, 'content-type': 'text/plain' }, body: '{}' });
     expect(form.status).toBe(415);
   });
 

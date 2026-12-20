@@ -20,7 +20,7 @@ afterAll(async () => {
 });
 
 const as = (who: string, path: string, init: RequestInit = {}): Promise<Response> =>
-  fetch(base + path, { ...init, headers: { 'Content-Type': 'application/json', cookie: `system-stub-user=${who}`, ...init.headers } });
+  fetch(base + path, { ...init, headers: { 'Content-Type': 'application/json', cookie: `system-stub-user=${who}`, origin: base, ...init.headers } });
 
 describe('язык человека (Т04.23)', () => {
   it('пока не выбран — язык встречи; выбранный хранится на сервере за человеком', async () => {
