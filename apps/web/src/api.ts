@@ -133,6 +133,13 @@ export interface BackupInfo {
   errorDetail?: string | null;
   cleanupErrorCode?: string;
   cleanupErrorDetail?: string | null;
+  /** Вошли ли ключи личного в копию (карточка 2.13); у копий до 2.13 поля нет. */
+  keys?: BackupKeysInfo;
+}
+/** Вошли ли ключи личного в копию (карточка 2.13): причина — только у пропущенных. */
+export interface BackupKeysInfo {
+  state: 'included' | 'none' | 'skipped';
+  reason?: string;
 }
 export interface Backups {
   target: BackupTarget;

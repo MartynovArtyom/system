@@ -30,6 +30,9 @@ class FakeKeys implements PersonalKeys {
     this.current = 'open';
     return { ok: true as const, code: CODE };
   }
+  async snapshot() {
+    return { state: 'none' as const };
+  }
   async open(code: string) {
     this.calls.push(`open:${code}`);
     if (this.current === 'absent') return { ok: false as const, error: 'not-created' as const };

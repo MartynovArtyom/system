@@ -4,11 +4,11 @@ import type { AddressInfo } from 'node:net';
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { BackupLast, BackupResult, BackupTarget, BackupTargetInput, BackupTargetView, Backups, JobActor, JobQueue, JobSchedule } from '@system/db';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type { BackupLast, BackupResult, KeysSnapshot, BackupTarget, BackupTargetInput, BackupTargetView, Backups, JobActor, JobQueue, JobSchedule } from '@system/db';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHandler } from './app.js';
-import { TargetError, backupName, folderStore, type BackupStore } from './backup-store.js';
-import { BACKUP_JOB, INVALID_REASON_CODES, defineBackupJob, parseTarget, runBackup, scheduleBackups, type BackupDeps } from './backups.js';
+import { TargetError, backupName, folderStore, keysSnapName, type BackupStore } from './backup-store.js';
+import { BACKUP_JOB, INVALID_REASON_CODES, KEYS_REASON_CODES, defineBackupJob, parseTarget, runBackup, scheduleBackups, type BackupDeps } from './backups.js';
 import { EXIT, main as restoreMain, parseArgs, resolveSource } from './restore.js';
 import { stubWhoAmI } from './whoami-stub.test.js';
 
@@ -62,6 +62,8 @@ function fakeBackups(): Backups & {
         errorDetail: result.errorDetail ?? null,
         cleanupErrorCode: result.cleanupErrorCode ?? null,
         cleanupErrorDetail: result.cleanupErrorDetail ?? null,
+        keysState: result.keys?.state ?? null,
+        keysReason: result.keys?.reason ?? null,
       };
     },
     async dump(file: string) {
@@ -280,7 +282,8 @@ describe('задание backup.run (Т01.12)', () => {
     expect(names).toHaveLength(10);
     expect(names.at(-1)).toBe(backupName(now, SHA));
     expect(names[0]).toBe(backupName(new Date(Date.UTC(2026, 11, 3, 3)), SHA));
-    expect(backups.results).toEqual([{ result: { name: backupName(now, SHA), sizeBytes: 10, ok: true }, actor: { kind: 'system' } }]);
+    // Установка без хранилища ключей: снимка нет, кода нет (карточка 2.13).
+    expect(backups.results).toEqual([{ result: { name: backupName(now, SHA), sizeBytes: 10, ok: true, keys: { state: 'none' } }, actor: { kind: 'system' } }]);
     expect((await readdir(dir)).filter((n) => n.startsWith('.'))).toEqual([]);
   });
 
@@ -322,7 +325,7 @@ describe('задание backup.run (Т01.12)', () => {
     const cleanupError = 'старая копия не удалена: хранилище ответило (403 AccessDenied)';
     expect(backups.results).toEqual([
       {
-        result: { name: backupName(now, SHA), sizeBytes: 10, ok: true, cleanupError, cleanupErrorCode: 'storage-access-denied', cleanupErrorDetail: '403 AccessDenied' },
+        result: { name: backupName(now, SHA), sizeBytes: 10, ok: true, cleanupError, cleanupErrorCode: 'storage-access-denied', cleanupErrorDetail: '403 AccessDenied', keys: { state: 'none' } },
         actor: { kind: 'system' },
       },
     ]);
@@ -394,5 +397,207 @@ describe('команда restore', () => {
   it('коды выхода: неверный вызов 64, нет файла 1', async () => {
     expect(await restoreMain([], {})).toBe(EXIT.usage);
     expect(await restoreMain(['--from', '/нет/такого.dump'], {})).toBe(EXIT.failed);
+  });
+});
+
+describe('снимок хранилища ключей рядом с копией (карточка 2.13)', () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'backup-keys-'));
+    return async () => rm(dir, { recursive: true, force: true });
+  });
+  const signal = new AbortController().signal;
+  const now = new Date('2026-12-21T03:00:00Z');
+  const name = backupName(now, SHA);
+  const keysOf = (snap: KeysSnapshot | Error) => ({
+    calls: 0,
+    async snapshot() {
+      this.calls += 1;
+      if (snap instanceof Error) throw snap;
+      return snap;
+    },
+  });
+  const run = (backups: ReturnType<typeof fakeBackups>, extra: Partial<BackupDeps> = {}) =>
+    runBackup({ backups, version: SHA, dir, now: () => now, ...extra }, { actor: { kind: 'system' }, signal });
+
+  it('ключи вошли: снимок лежит рядом под именем копии с .keys.snap, итог — included', async () => {
+    const backups = fakeBackups();
+    await run(backups, { keys: keysOf({ state: 'included', bytes: new TextEncoder().encode('snap-bytes') }) });
+    expect((await readdir(dir)).sort()).toEqual([name, keysSnapName(name)].sort());
+    expect(keysSnapName(name)).toBe(name.replace(/\.dump$/, '.keys.snap'));
+    expect(backups.results[0]?.result).toEqual({ name, sizeBytes: 10, ok: true, keys: { state: 'included' } });
+  });
+
+  it('кода нет — none; нет хранилища у установки — none; снимка нет, копия удалась', async () => {
+    for (const keys of [keysOf({ state: 'none' }), undefined]) {
+      const backups = fakeBackups();
+      await run(backups, keys ? { keys } : {});
+      expect(await readdir(dir)).toEqual([name]);
+      expect(backups.results[0]?.result).toEqual({ name, sizeBytes: 10, ok: true, keys: { state: 'none' } });
+    }
+  });
+
+  it('закрыто, чужое, старая политика, не отвечает — копия удалась, причина отдельно от error и cleanupError', async () => {
+    for (const reason of ['closed', 'foreign', 'old-policy', 'unavailable'] as const) {
+      const backups = fakeBackups();
+      await run(backups, { keys: keysOf({ state: 'skipped', reason }) });
+      expect(await readdir(dir)).toEqual([name]);
+      const result = backups.results[0]?.result;
+      expect(result).toEqual({ name, sizeBytes: 10, ok: true, keys: { state: 'skipped', reason } });
+      expect(KEYS_REASON_CODES).toContain(reason);
+    }
+  });
+
+  it('снимок бросил — unavailable; снимок не лёг в место — write-failed, частичного снимка нет; копия удалась', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const backups = fakeBackups();
+      await run(backups, { keys: keysOf(new Error('обрыв')) });
+      expect(backups.results[0]?.result).toMatchObject({ ok: true, keys: { state: 'skipped', reason: 'unavailable' } });
+
+      const failing = fakeBackups();
+      const base = folderStore(dir);
+      const removed: string[] = [];
+      const store: BackupStore = {
+        ...base,
+        put: async (n, f, s) => {
+          if (n.endsWith('.keys.snap')) throw new TargetError('folder-not-writable', 'нет места', 'ENOSPC');
+          return base.put(n, f, s);
+        },
+        remove: async (n, s) => {
+          removed.push(n);
+          return base.remove(n, s);
+        },
+      };
+      await rm(join(dir, name), { force: true });
+      await run(failing, { storeFor: () => store, keys: keysOf({ state: 'included', bytes: new Uint8Array([1, 2, 3]) }) });
+      expect(failing.results[0]?.result).toEqual({ name, sizeBytes: 10, ok: true, keys: { state: 'skipped', reason: 'write-failed' } });
+      expect(removed).toContain(keysSnapName(name));
+      expect(await readdir(dir)).toEqual([name]);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('пара — одна копия: хранятся 10 пар, снимок удаляется со своей копией, снимок без копии — тоже', async () => {
+    const backups = fakeBackups();
+    const store = folderStore(dir);
+    const src = join(dir, '..', `seed-keys-${Date.now()}`);
+    await writeFile(src, 'old');
+    const olds = Array.from({ length: 11 }, (_, i) => backupName(new Date(Date.UTC(2026, 11, 1 + i, 3)), SHA));
+    for (const n of olds) {
+      await store.put(n, src);
+      // У части старых копий снимка нет (код тогда ещё не создан) — это тоже копии.
+      if (olds.indexOf(n) % 2 === 0) await store.put(keysSnapName(n), src);
+    }
+    // Осиротевший снимок: его копии нет.
+    const orphan = keysSnapName(backupName(new Date(Date.UTC(2026, 10, 1, 3)), SHA));
+    await store.put(orphan, src);
+    await rm(src);
+    await run(backups, { keys: keysOf({ state: 'included', bytes: new Uint8Array([7]) }) });
+    const names = (await store.list()).map((b) => b.name);
+    const dumps = names.filter((n) => n.endsWith('.dump'));
+    expect(dumps).toHaveLength(10);
+    expect(dumps.at(-1)).toBe(name);
+    expect(dumps[0]).toBe(olds[2]);
+    const snaps = names.filter((n) => n.endsWith('.keys.snap')).sort();
+    const expected = [...olds.slice(2).filter((n) => olds.indexOf(n) % 2 === 0), name].map(keysSnapName).sort();
+    expect(snaps).toEqual(expected);
+    expect(names).not.toContain(orphan);
+    expect(names).not.toContain(keysSnapName(olds[0] ?? ''));
+  });
+
+  it('GET: у удачной копии — keys; у копии до 2.13 поля нет; у неудачной — нет', async () => {
+    const backups = fakeBackups();
+    const queue = { define: () => undefined, start: async () => undefined, stop: async () => undefined, enqueue: async () => 'j', schedule: async () => undefined, list: async () => [] } as JobQueue;
+    const server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, jobs: queue, backups: { backups, version: SHA, dir } }));
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const lastOf = async (): Promise<Record<string, unknown>> =>
+      ((await (await fetch(`${base}/api/system/backups`, { headers: { cookie: 'system-stub-user=master:m1' } })).json()) as { last: Record<string, unknown> }).last;
+    try {
+      await backups.recordResult({ name, sizeBytes: 1, ok: true, keys: { state: 'skipped', reason: 'old-policy' } }, { kind: 'system' });
+      expect((await lastOf())['keys']).toEqual({ state: 'skipped', reason: 'old-policy' });
+      await backups.recordResult({ name, sizeBytes: 1, ok: true, keys: { state: 'included' } }, { kind: 'system' });
+      expect((await lastOf())['keys']).toEqual({ state: 'included' });
+      await backups.recordResult({ name, sizeBytes: 1, ok: true }, { kind: 'system' });
+      expect('keys' in (await lastOf())).toBe(false);
+      await backups.recordResult({ name, sizeBytes: null, ok: false, error: 'x', errorCode: 'failed', keys: { state: 'included' } }, { kind: 'system' });
+      expect('keys' in (await lastOf())).toBe(false);
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+});
+
+describe('команда restore: пара «копия + снимок ключей» (карточка 2.13)', () => {
+  let dir: string;
+  let keysServer: Server | undefined;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'restore-keys-'));
+    return async () => {
+      await rm(dir, { recursive: true, force: true });
+      if (keysServer) await new Promise<void>((r) => keysServer?.close(() => r()));
+      keysServer = undefined;
+    };
+  });
+  const name = backupName(new Date('2026-12-21T03:00:00Z'), SHA);
+  /** Подставное хранилище ключей: отвечает только на состояние. */
+  async function fakeKeys(initialized: boolean): Promise<string> {
+    keysServer = createServer((req, res) => {
+      res.writeHead(req.url === '/v1/sys/seal-status' ? 200 : 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ initialized, sealed: true }));
+    });
+    await new Promise<void>((r) => keysServer?.listen(0, '127.0.0.1', r));
+    return `http://127.0.0.1:${(keysServer.address() as AddressInfo).port}`;
+  }
+  // Без PGHOST шаг подъёма базы бросает «не задан PGHOST»: отказ с кодом раньше него — значит, база не тронута.
+  const noDb = { SYSTEM_BACKUP_DIR: '' } as NodeJS.ProcessEnv;
+
+  it('снимок есть, хранилище не пустое — код 4 и понятный текст до подъёма базы', async () => {
+    await writeFile(join(dir, name), 'dump');
+    await writeFile(join(dir, keysSnapName(name)), 'snap');
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const code = await restoreMain(['--from', join(dir, name)], { ...noDb, SYSTEM_KEYS_ADDR: await fakeKeys(true) });
+      expect(code).toBe(EXIT.keysNotEmpty);
+      expect(EXIT.keysNotEmpty).toBe(4);
+      expect(EXIT.serverRunning).toBe(3);
+      expect(errors.mock.calls.flat().join(' ')).toMatch(/хранилище ключей уже создано.*база и хранилище не тронуты/);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('снимок есть, адрес хранилища не задан или оно не отвечает — код 1 до подъёма базы', async () => {
+    await writeFile(join(dir, name), 'dump');
+    await writeFile(join(dir, keysSnapName(name)), 'snap');
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await restoreMain(['--from', join(dir, name)], noDb)).toBe(EXIT.failed);
+      expect(errors.mock.calls.flat().join(' ')).toMatch(/SYSTEM_KEYS_ADDR.*база не тронута/);
+      const closed = await fakeKeys(false);
+      await new Promise<void>((r) => keysServer?.close(() => r()));
+      keysServer = undefined;
+      expect(await restoreMain(['--from', join(dir, name)], { ...noDb, SYSTEM_KEYS_ADDR: closed })).toBe(EXIT.failed);
+      expect(errors.mock.calls.flat().join(' ')).toMatch(/хранилище ключей не ответило.*база не тронута/);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('снимок есть, хранилище пустое — идёт подъём базы; снимка нет — предупреждение и подъём базы, как прежде', async () => {
+    await writeFile(join(dir, name), 'dump');
+    await writeFile(join(dir, keysSnapName(name)), 'snap');
+    const address = await fakeKeys(false);
+    await expect(restoreMain(['--from', join(dir, name)], { ...noDb, SYSTEM_KEYS_ADDR: address })).rejects.toThrow(/PGHOST/);
+    await rm(join(dir, keysSnapName(name)));
+    const warns = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await expect(restoreMain(['--from', join(dir, name)], noDb)).rejects.toThrow(/PGHOST/);
+      expect(warns.mock.calls.flat().join(' ')).toMatch(/нет снимка хранилища ключей/);
+    } finally {
+      warns.mockRestore();
+    }
   });
 });
