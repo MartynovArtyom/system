@@ -34,6 +34,31 @@ export function cardText(issue, comments, owner, prCard) {
   ].join('\n\n'));
 }
 
+export const CARD_TRIES = 3;
+export const CARD_PAUSE_MS = 10_000;
+
+/**
+ * Карточка по номеру (карточка 2.7, #158, п. 6): ревьюер без карточки не работает. Ответ GitHub с ошибкой —
+ * до CARD_TRIES попыток с паузой, затем исключение с понятным текстом: задача падает, а не «возвращает» PR.
+ * Ссылка на PR, а не на issue, — не карточка (как раньше): возвращается null.
+ */
+export async function readCard(api, number, owner, prCard, { tries = CARD_TRIES, pauseMs = CARD_PAUSE_MS, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log = console.log } = {}) {
+  let last;
+  for (let i = 1; i <= tries; i++) {
+    try {
+      const issue = await api.get(`/issues/${number}`);
+      if (issue.pull_request) return null;
+      const comments = await api.all(`/issues/${number}/comments`);
+      return cardText(issue, comments, owner, prCard);
+    } catch (e) {
+      last = e;
+      log(`карточка #${number}: попытка ${i} из ${tries} не удалась (${e.status ?? e.message})`);
+      if (i < tries) await sleep(pauseMs);
+    }
+  }
+  throw new Error(`карточка #${number} не прочитана за ${tries} попытки (последний ответ GitHub: ${last?.status ?? last?.message}); ревьюер без карточки не работает — перезапустите задачу позже`);
+}
+
 /** Задание ревьюеру — в файл (только владельцу), путь — выводом шага. */
 export function writePromptFile(dir, kind, text) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -62,15 +87,8 @@ async function main() {
   let card = '(карточка в описании PR не найдена)';
   const ref = /#(\d+)/.exec(pr.body ?? '');
   if (ref) {
-    try {
-      const issue = await api.get(`/issues/${ref[1]}`);
-      if (!issue.pull_request) {
-        const comments = await api.all(`/issues/${ref[1]}/comments`);
-        card = cardText(issue, comments, process.env.GITHUB_REPOSITORY_OWNER, verdict.card);
-      }
-    } catch (e) {
-      console.log(`карточка #${ref[1]} не прочитана: ${e.message}`);
-    }
+    const text = await readCard(api, ref[1], process.env.GITHUB_REPOSITORY_OWNER, verdict.card);
+    if (text !== null) card = text;
   }
 
   const input = [
@@ -111,6 +129,7 @@ async function main() {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   main().catch((e) => {
+    console.log(`::error::${e.message}`);
     console.error(e);
     process.exitCode = 1;
   });

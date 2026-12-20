@@ -9,7 +9,8 @@
 //     слияния, в окно которых попали.
 //  3. Новые правки main по первому родителю, по порядку, порциями (лимит запуска: 50 обращений наружу
 //     и 10 мс процессора). Курсор и очередь лежат в Workers KV. Каждая правка: годная, ждёт ручного
-//     решения (manual-approved) или негодная (тревога в KV, письмо, issue «откатить»).
+//     решения (manual-approved; с карточки 2.7 — только правка .github/, ops/watcher/, ops/server/, слитая
+//     не роботом) или негодная (тревога в KV, письмо, issue «откатить»).
 //     Годный полный хеш пишется в KV под ключом `approved`, пока нет тревоги и ручных ожиданий.
 // GET /approved отдаёт годный хеш серверу.
 //
@@ -55,8 +56,20 @@ export const PROTECTED_LIST = '.github/robot-protected.json';
 export const CHECK_REVIEW = 'review';
 export const CHECK_SECURITY = 'security-review';
 export const CHECK_INDEPENDENT = 'independent-review';
-/** Пути, которые робот не сливает никогда: годными они становятся только через manual-approved. */
-export const MANUAL_ONLY = ['.github/', 'ops/watcher/', 'ops/server/'];
+/**
+ * Правила робота, сторож, выкатка. До карточки 2.7 (#158) годными становились только через manual-approved;
+ * теперь робот сливает их при четырёх зелёных проверках, и сторож признаёт такое слияние по тем же признакам,
+ * что обычное (ROBOT-MERGED в прогоне merge.yml из main), плюс зелёная independent-review на этой голове.
+ * manual-approved остаётся запасным путём (правка, названная в нём, годная сразу).
+ */
+export const ROBOT_RULES = ['.github/', 'ops/watcher/', 'ops/server/'];
+/** Код приложения: вместе с ROBOT_RULES в одном PR нельзя (правило робота, карточка 2.7, п. 3). */
+export const APP_CODE = ['apps/', 'packages/'];
+/**
+ * Робот такие файлы пока не сливает (замечание безопасности В2 по #158): сервер запускает ops/server/smoke.sh из
+ * каталога версии от пользователя с доступом к docker. Правка с ними годной становится только через manual-approved.
+ */
+export const MANUAL_ONLY_FILES = ['ops/server/smoke.sh'];
 
 /** Бесплатный тариф Workers: 50 обращений наружу за запуск. Берём с запасом. */
 export const SUBREQUEST_LIMIT = 47;
@@ -1015,7 +1028,7 @@ export async function judge(ctx: Ctx, item: QueueItem): Promise<Verdict> {
   const list = state.protectedList;
   const protectedTouched = list === null ? [...names] : names.filter((p) => isProtected(p, list));
   if (truncated) protectedTouched.push('(больше 300 файлов, список неполный)');
-  const manualOnly = truncated || names.some((p) => MANUAL_ONLY.some((m) => p.startsWith(m)));
+  const robotRules = truncated || names.some((p) => ROBOT_RULES.some((m) => p.startsWith(m)));
   const githubTouched = truncated || names.some((p) => p.startsWith('.github/'));
   const newProtectedList = truncated || names.includes(PROTECTED_LIST) ? await readProtectedAt(gh, item.sha) : undefined;
   const parent = item.parents[0] ?? '';
@@ -1038,17 +1051,23 @@ export async function judge(ctx: Ctx, item: QueueItem): Promise<Verdict> {
   if (pull.base.ref !== MAIN) reasons.push(`PR #${pull.number} слит не в ${MAIN}`);
   const mergedAt = ms(pull.merged_at);
 
-  if (manualOnly) {
-    // Робот такие PR не сливает; годной правку делает только ручной список (п. 5 стыка).
-    const newTrustedTree = githubTouched ? await githubTreeAt(gh, item.sha, ctx.trees) : null;
-    if (ctx.manual.has(item.sha)) return { ...base, newTrustedTree, kind: 'good', reasons: [], pr: pull.number };
+  // Дерево .github/ на самой правке: если она годная, запуски из main дальше пойдут с него — ему доверяем.
+  const newTrustedTree = githubTouched ? await githubTreeAt(gh, item.sha, ctx.trees) : null;
+  // Запасной путь (карточка 2.7): правка, которую владелец назвал в manual-approved, годная без разбора.
+  if (robotRules && ctx.manual.has(item.sha)) return { ...base, newTrustedTree, kind: 'good', reasons: [], pr: pull.number };
+  const manualOnly = truncated ? ['(больше 300 файлов, список неполный)'] : names.filter((p) => MANUAL_ONLY_FILES.includes(p));
+  if (manualOnly.length > 0) {
     return {
       ...base,
       newTrustedTree,
       kind: 'manual',
-      reasons: [`PR #${pull.number} задевает ${MANUAL_ONLY.join(', ')}: годной станет только через ${KEY_MANUAL}`],
+      reasons: [`PR #${pull.number} меняет ${manualOnly.join(', ')}: робот такое не сливает, годной станет только через ${KEY_MANUAL}`],
       pr: pull.number,
     };
+  }
+  if (robotRules) {
+    const appCode = names.filter((p) => APP_CODE.some((d) => p.startsWith(d)));
+    if (appCode.length > 0) reasons.push(`PR #${pull.number} меняет ${ROBOT_RULES.join(', ')} вместе с кодом приложения: ${appCode.join(', ')}`);
   }
 
   // Окно чужого workflow по всему репозиторию: от последнего пуша в голову PR до слияния (уточнение 3).
@@ -1101,13 +1120,26 @@ export async function judge(ctx: Ctx, item: QueueItem): Promise<Verdict> {
   if (!Number.isFinite(mainAt)) reasons.push(`дата коммита родителя ${short(parent)} неизвестна`);
   const treeProblem = await parentTreeProblem(ctx, parent, 'файлы робота');
   if (treeProblem) reasons.push(treeProblem);
-  const required = [CHECK_REVIEW, ...(protectedTouched.length > 0 ? [CHECK_SECURITY, CHECK_INDEPENDENT] : [])];
+  // Правила робота, сторож, выкатка — четыре проверки, даже если список защищённых путей их не называет.
+  const required = [CHECK_REVIEW, ...(protectedTouched.length > 0 || robotRules ? [CHECK_SECURITY, CHECK_INDEPENDENT] : [])];
   reasons.push(...(await reviewVerdicts(ctx, required, headRuns, pull, parent, mainAt, mergedAt)));
 
   const robot = await robotMergeProblem(ctx, headRuns, pull, item.sha, parent, mainAt, mergedAt);
+  if (robot && robotRules) {
+    // Слил не робот (руками): как до карточки 2.7 — без тревоги, ждёт manual-approved (запасной путь).
+    return {
+      ...base,
+      newTrustedTree,
+      kind: 'manual',
+      // Замечание безопасности С4: в отчёт идут и остальные причины, найденные при разборе.
+      reasons: [`PR #${pull.number} задевает ${ROBOT_RULES.join(', ')} и слит не роботом (${robot}): годной станет только через ${KEY_MANUAL}`, ...reasons],
+      pr: pull.number,
+    };
+  }
   if (robot) reasons.push(robot);
 
-  return { ...base, kind: reasons.length === 0 ? 'good' : 'bad', reasons, pr: pull.number };
+  const good = reasons.length === 0;
+  return { ...base, newTrustedTree: good ? newTrustedTree : null, kind: good ? 'good' : 'bad', reasons, pr: pull.number };
 }
 
 function verdictText(v: Verdict, repo: string): string {

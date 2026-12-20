@@ -260,6 +260,84 @@ describe('правки main', () => {
     expect(await approvedOf(kv)).toBe(after);
   });
 
+  it('правила робота, сторож, выкатка, слитые роботом при четырёх проверках: годно без manual-approved, дереву .github/ доверяем (#158)', async () => {
+    const four = { review: 'success', 'security-review': 'success', 'independent-review': 'success' };
+    for (const f of ['.github/workflows/ci.yml', 'ops/watcher/src/worker.ts', 'ops/server/deploy.sh']) {
+      const w = new World();
+      const { kv, env } = setup(w);
+      await cron(w, env);
+      const sha = w.merge({ files: [{ filename: f, status: 'modified', sha: fakeSha(`p ${f}`) }], reviews: four });
+      await cron(w, env);
+      expect(await approvedOf(kv), f).toBe(sha);
+      expect(w.issues, f).toEqual([]);
+      // Запуски из main дальше идут с нового дерева .github/: обычное слияние после него тоже годно.
+      const next = w.merge();
+      await cron(w, env);
+      expect(await approvedOf(kv), f).toBe(next);
+      expect(JSON.parse((await kv.get(KEY_ALARM)) ?? '[]')).toHaveLength(0);
+    }
+  });
+
+  it('правила робота: три проверки, independent-review вернула или подделана из файла PR, или вместе с apps/ — негодно (#158)', async () => {
+    const variants = [
+      { name: 'три', reviews: { review: 'success', 'security-review': 'success' } },
+      { name: 'вернула', reviews: { review: 'success', 'security-review': 'success', 'independent-review': 'failure' } },
+      { name: 'подделка', reviews: { review: 'success', 'security-review': 'success', 'independent-review': 'success' }, fake: true },
+      { name: 'с apps/', reviews: { review: 'success', 'security-review': 'success', 'independent-review': 'success' }, app: true },
+    ];
+    for (const v of variants) {
+      const w = new World();
+      const { kv, env } = setup(w);
+      await cron(w, env);
+      const files = [{ filename: '.github/workflows/ci.yml', status: 'modified' as const, sha: fakeSha(`v ${v.name}`) }];
+      if (v.app) files.push({ filename: 'apps/server/src/app.ts', status: 'modified', sha: fakeSha(`app ${v.name}`) });
+      const sha = w.merge({
+        files,
+        reviews: v.reviews,
+        // Подделка: все четыре «зелёные», но запуск review.yml — из файла ветки, а не из main.
+        ...(v.fake ? { reviewPath: '.github/workflows/review.yml@refs/heads/claude/x' } : {}),
+      });
+      await cron(w, env);
+      expect(await approvedOf(kv), v.name).not.toBe(sha);
+      expect(w.issues.some((i) => i.title.startsWith('Откатить правку')), v.name).toBe(true);
+    }
+  });
+
+  it('ops/server/smoke.sh, даже слитый роботом при четырёх: ждёт manual-approved, без тревоги; после записи — годно (В2, #158)', async () => {
+    const w = new World();
+    const { kv, env, mail } = setup(w);
+    await cron(w, env);
+    const four = { review: 'success', 'security-review': 'success', 'independent-review': 'success' };
+    const sha = w.merge({ files: [{ filename: 'ops/server/smoke.sh', status: 'modified', sha: fakeSha('smoke2') }], reviews: four });
+    const after = w.merge();
+    await cron(w, env);
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    expect(w.issues).toEqual([]);
+    expect(JSON.parse((await kv.get(KEY_ALARM)) ?? '[]')).toHaveLength(0);
+    expect(mail.sent.some((m) => m.subject.includes(sha.slice(0, 7)))).toBe(true);
+    await kv.put(KEY_MANUAL, sha);
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(after);
+  });
+
+  it('30 правок правил робота подряд разбираются в лимите обращений за запуск (#158)', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    const four = { review: 'success', 'security-review': 'success', 'independent-review': 'success' };
+    let last = '';
+    for (let i = 0; i < 30; i++) last = w.merge({ files: [{ filename: '.github/workflows/ci.yml', status: 'modified', sha: fakeSha(`ci n${i}`) }], reviews: four });
+    let max = 0;
+    for (let runs = 0; runs < 60; runs++) {
+      const r = await cron(w, env);
+      max = Math.max(max, r.outside);
+      if (r.queueLeft === 0 && (await approvedOf(kv)) === last) break;
+    }
+    expect(await approvedOf(kv)).toBe(last);
+    expect(max).toBeLessThanOrEqual(SUBREQUEST_LIMIT);
+  });
+
   it('ручная правка .github/: пока она ждёт manual-approved, её дереву не доверяем (запуск из ветки с ним → тревога); после — доверяем', async () => {
     const w = new World();
     const { kv, env } = setup(w);
