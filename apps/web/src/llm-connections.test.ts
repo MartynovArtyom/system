@@ -14,9 +14,10 @@ import { build } from 'vite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
-import { ApiError, type LlmConnection, type LlmStoreState } from './api';
+import { ApiError, type LlmConnection, type LlmLimit, type LlmPrice, type LlmStoreState } from './api';
 import { entry } from './i18n';
 import { LLM_ERRORS, llmError, localAddError, ROLE_ERRORS, roleError } from './llm-connections';
+import { dollarsText, LIMIT_ERRORS, limitError, parseDollars, PRICE_ERRORS, priceError, priceFromDraft, usd, type PriceDraft } from './llm-limits';
 
 describe('подключения к моделям: причина отказа', () => {
   it('502 — причина поставщика; 429, 409, 423, 503, 403, 400 — по договору; прочее — failed', () => {
@@ -116,13 +117,57 @@ class FakeLlm {
   list: LlmConnection[] = [];
   requests: { method: string; path: string; body: unknown }[] = [];
   /** Отказ на следующие запросы данного вида. */
-  fail: Partial<Record<'create' | 'check' | 'models' | 'model' | 'delete' | 'role', Fail>> = {};
+  fail: Partial<Record<'create' | 'check' | 'models' | 'model' | 'delete' | 'role' | 'limit' | 'prices' | 'price', Fail>> = {};
+  /** Таблица цен (3.9): GET у всех, правка — только при priceRight. */
+  prices: LlmPrice[] = [];
+  priceRight = true;
+  priceRequests: { method: string; body: unknown }[] = [];
+  /** Израсходовано в текущем периоде, µUSD: ставится в лимит при сохранении. */
+  spent = 0;
   /** Задержка ответа на проверку, мс: чтобы увидеть «проверяем». */
   checkDelay = 0;
   seq = 0;
 
   async attach(context: BrowserContext): Promise<void> {
     await context.route(/\/api\/me\/llm-connections(\/.*)?$/, (route) => this.handle(route));
+    await context.route(/\/api\/llm-prices$/, (route) => this.handlePrices(route));
+  }
+
+  limitOf(amount: number, period: 'day' | 'month'): LlmLimit {
+    return {
+      amount,
+      period,
+      currency: 'USD',
+      spent: this.spent,
+      periodStart: period === 'day' ? '2026-12-21T00:00:00.000Z' : '2026-12-01T00:00:00.000Z',
+      resetsAt: period === 'day' ? '2026-12-22T00:00:00.000Z' : '2027-01-01T00:00:00.000Z',
+      reached: this.spent >= amount,
+    };
+  }
+
+  private async handlePrices(route: Route): Promise<void> {
+    const req = route.request();
+    const method = req.method();
+    const body = req.postData() ? (req.postDataJSON() as Record<string, unknown>) : null;
+    this.priceRequests.push({ method, body });
+    if (method === 'GET') {
+      if (this.fail.prices) return this.json(route, this.fail.prices.status, this.fail.prices.body);
+      return this.json(route, 200, { currency: 'USD', unit: 'micro-usd-per-million', prices: this.prices });
+    }
+    if (!this.priceRight) return this.json(route, 403, { error: 'forbidden' });
+    if (this.fail.price) return this.json(route, this.fail.price.status, this.fail.price.body);
+    const same = (p: LlmPrice): boolean => p.provider === body?.['provider'] && p.model === body?.['model'];
+    if (method === 'PUT') {
+      const price = { ...(body as unknown as LlmPrice), updatedAt: '2026-12-21T09:30:00.000Z' };
+      this.prices = [...this.prices.filter((p) => !same(p)), price];
+      return this.json(route, 200, { price });
+    }
+    if (method === 'DELETE') {
+      if (!this.prices.some(same)) return this.json(route, 404, { error: 'not-found' });
+      this.prices = this.prices.filter((p) => !same(p));
+      return this.json(route, 200, { ok: true });
+    }
+    return this.json(route, 405, { error: 'method' });
   }
 
   private json(route: Route, status: number, body?: unknown): Promise<void> {
@@ -153,7 +198,7 @@ class FakeLlm {
       this.list = [c, ...this.list];
       return this.json(route, 201, { connection: c });
     }
-    const m = /^\/([^/]+)(\/check|\/models|\/default-model|\/role)?$/.exec(path);
+    const m = /^\/([^/]+)(\/check|\/models|\/default-model|\/role|\/limit)?$/.exec(path);
     const c = this.list.find((x) => x.id === m?.[1]);
     if (!m || !c) return this.json(route, 404, { error: 'not-found' });
     if (m[2] === '/check') {
@@ -175,6 +220,22 @@ class FakeLlm {
       const next = { ...c, defaultModel: (body?.['model'] as string | null) ?? null };
       this.list = this.list.map((x) => (x.id === c.id ? next : x));
       return this.json(route, 200, { connection: next });
+    }
+    if (m[2] === '/limit') {
+      if (this.fail.limit) return this.json(route, this.fail.limit.status, this.fail.limit.body);
+      if (method === 'DELETE') {
+        this.list = this.list.map((x) => (x.id === c.id ? { ...x, limit: null } : x));
+        return this.json(route, 200, { store: this.store, connections: this.list });
+      }
+      const amount = body?.['amount'];
+      const period = body?.['period'] ?? 'month';
+      if (typeof amount !== 'number' || !Number.isSafeInteger(amount) || amount < 1) return this.json(route, 400, { error: 'bad-request', field: 'amount' });
+      if (period !== 'day' && period !== 'month') return this.json(route, 400, { error: 'bad-request', field: 'period' });
+      if (c.defaultModel && !this.prices.some((p) => p.provider === c.provider && p.model === c.defaultModel)) {
+        return this.json(route, 409, { error: 'no-price', field: 'defaultModel' });
+      }
+      this.list = this.list.map((x) => (x.id === c.id ? { ...x, limit: this.limitOf(amount, period) } : x));
+      return this.json(route, 200, { store: this.store, connections: this.list });
     }
     if (m[2] === '/role') {
       if (this.fail.role) return this.json(route, this.fail.role.status, this.fail.role.body);
@@ -533,7 +594,7 @@ describe('Э95 «Модели»: основная и вторая, второй 
     page.getByTestId('llm-connection').evaluateAll((els) => els.map((e) => `${(e as HTMLElement).dataset['id']?.slice(-2)}:${(e as HTMLElement).dataset['role']}`));
   const buttons = (page: Page, id: string) =>
     rowOf(page, id)
-      .locator('button')
+      .locator('.llm-actions button')
       .evaluateAll((els) => els.map((e) => (e as HTMLElement).dataset['testid']));
 
   it('роль видна у каждого; кнопки только те, что имеют смысл; обмен местами и «убрать вторую» — роли из ответа сервера', async () => {
@@ -706,6 +767,382 @@ describe('Э95 «Модели»: основная и вторая, второй 
       await rowOf(page, A).getByTestId('llm-connection-role').waitFor();
       expect(await rowOf(page, A).getByTestId('llm-connection-role').textContent()).toBe(entry('llmRoleMain').uk);
       expect(await rowOf(page, B).getByTestId('llm-connection-clear-secondary').textContent()).toBe(entry('llmClearSecondary').uk);
+      expect(await noHScroll(page)).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
+});
+
+// ---- Карточка 3.20 (#217; Т02.32–Т02.38, Т02.40): лимит трат, справка цен, вкладка «Цены моделей» ----
+
+describe('3.20: суммы и причины без браузера', () => {
+  it('доллары в µUSD — разбором строки, без плавающей точки; лишние знаки, ноль и мусор — отказ', () => {
+    expect(parseDollars('5', 2)).toBe(5_000_000);
+    expect(parseDollars('5.5', 2)).toBe(5_500_000);
+    expect(parseDollars(' $5.25 ', 2)).toBe(5_250_000);
+    expect(parseDollars('0.29', 2)).toBe(290_000);
+    expect(parseDollars('5.123', 2)).toBeNull();
+    expect(parseDollars('0.075', 6)).toBe(75_000);
+    expect(parseDollars('0.000001', 6)).toBe(1);
+    expect(parseDollars('0.0000001', 6)).toBeNull();
+    for (const bad of ['', '5,25', '-5', '5.', '.5', '1e3', 'abc']) expect(parseDollars(bad, 6)).toBeNull();
+    expect(usd(0)).toBe('$0.00');
+    expect(usd(5_120_000)).toBe('$5.12');
+    expect(usd(4_999)).toBe('$0.00');
+    expect(usd(5_000)).toBe('$0.01');
+    expect(dollarsText(3_000_000)).toBe('3');
+    expect(dollarsText(75_000)).toBe('0.075');
+    expect(dollarsText(15_000_001)).toBe('15.000001');
+  });
+
+  it('строка цены: вход и выход обязательны; цены выше порога только вместе с порогом', () => {
+    const d: PriceDraft = {
+      provider: 'anthropic',
+      model: 'stub-fast',
+      input: '3',
+      output: '15',
+      cachedInput: '',
+      cacheWrite: '',
+      tierThreshold: '',
+      tierInput: '',
+      tierOutput: '',
+      tierCachedInput: '',
+      tierCacheWrite: '',
+    };
+    const ok = priceFromDraft(d);
+    expect(ok).toEqual({
+      ok: true,
+      price: {
+        provider: 'anthropic',
+        model: 'stub-fast',
+        input: 3_000_000,
+        output: 15_000_000,
+        cachedInput: null,
+        cacheWrite: null,
+        tierThreshold: null,
+        tierInput: null,
+        tierOutput: null,
+        tierCachedInput: null,
+        tierCacheWrite: null,
+      },
+    });
+    expect(priceFromDraft({ ...d, model: ' ' })).toEqual({ ok: false, field: 'model' });
+    expect(priceFromDraft({ ...d, output: '' })).toEqual({ ok: false, field: 'output' });
+    expect(priceFromDraft({ ...d, input: '0.0000001' })).toEqual({ ok: false, field: 'input' });
+    expect(priceFromDraft({ ...d, tierInput: '6' })).toEqual({ ok: false, field: 'tierThreshold' });
+    expect(priceFromDraft({ ...d, tierThreshold: '200000' })).toEqual({ ok: false, field: 'tierInput' });
+    expect(priceFromDraft({ ...d, tierThreshold: '200000', tierInput: '6' })).toEqual({ ok: false, field: 'tierOutput' });
+    expect(priceFromDraft({ ...d, tierThreshold: '1.5', tierInput: '6', tierOutput: '22.5' })).toEqual({ ok: false, field: 'tierThreshold' });
+    const tier = priceFromDraft({ ...d, tierThreshold: '200000', tierInput: '6', tierOutput: '22.5' });
+    expect(tier.ok && tier.price.tierOutput).toBe(22_500_000);
+  });
+
+  it('причины отказа: лимит и цены — по договору 3.9; прочее и сеть — failed; у каждой текст EN и UK', () => {
+    expect(limitError(new ApiError(409, 'no-price', undefined, undefined, undefined, 'defaultModel'))).toBe('no-price');
+    expect(limitError(new ApiError(409, 'not-created'))).toBe('not-created');
+    expect(limitError(new ApiError(400, 'bad-request', undefined, undefined, undefined, 'amount'))).toBe('bad-request');
+    expect(limitError(new ApiError(404, 'not-found'))).toBe('not-found');
+    expect(limitError(new ApiError(423, 'personal-closed'))).toBe('personal-closed');
+    expect(limitError(new ApiError(503, 'keys-unavailable'))).toBe('keys-unavailable');
+    expect(limitError(new ApiError(429, 'too-many'))).toBe('too-many');
+    expect(limitError(new ApiError(503, 'journal-unavailable'))).toBe('failed');
+    expect(limitError(new Error('network'))).toBe('failed');
+    expect(llmError(new ApiError(409, 'no-price'))).toBe('no-price');
+    expect(priceError(new ApiError(400, 'bad-request', undefined, undefined, undefined, 'input'))).toBe('bad-request');
+    expect(priceError(new ApiError(403, 'forbidden'))).toBe('forbidden');
+    expect(priceError(new ApiError(503, 'unavailable'))).toBe('failed');
+    for (const e of LIMIT_ERRORS) {
+      expect(entry(`llmLimitError_${e}`).en.trim()).not.toBe('');
+      expect(entry(`llmLimitError_${e}`).uk.trim()).not.toBe('');
+    }
+    for (const e of PRICE_ERRORS) {
+      expect(entry(`llmPriceError_${e}`).en.trim()).not.toBe('');
+      expect(entry(`llmPriceError_${e}`).uk.trim()).not.toBe('');
+    }
+  });
+});
+
+const price = (over: Partial<LlmPrice> = {}): LlmPrice => ({
+  provider: 'anthropic',
+  model: 'stub-fast',
+  input: 3_000_000,
+  output: 15_000_000,
+  cachedInput: 300_000,
+  cacheWrite: null,
+  tierThreshold: null,
+  tierInput: null,
+  tierOutput: null,
+  tierCachedInput: null,
+  tierCacheWrite: null,
+  updatedAt: '2026-12-21T08:00:00.000Z',
+  ...over,
+});
+
+describe('Э95 «Модели»: лимит трат на подключение (3.20)', () => {
+  it('поставить $5 на месяц, изменить на день, снять: числа и период из ответа сервера; подсказка про второй замок', async () => {
+    const fake = new FakeLlm();
+    fake.list = [connection({ role: 'main', defaultModel: 'stub-fast' })];
+    fake.prices = [price()];
+    const { context, page, errors } = await open(fake, 'employee');
+    try {
+      const line = page.getByTestId('llm-connection-limit');
+      expect(await line.getAttribute('data-state')).toBe('none');
+      expect(await page.getByTestId('llm-connection-limit-clear').count()).toBe(0);
+      await page.getByTestId('llm-connection-limit-edit').click();
+      expect(await page.getByTestId('llm-limit-period').inputValue()).toBe('month');
+      expect((await page.getByTestId('llm-limit-hint').textContent())?.length).toBeGreaterThan(40);
+      await page.getByTestId('llm-limit-amount').fill('5');
+      await page.getByTestId('llm-limit-save').click();
+      await expect.poll(() => line.getAttribute('data-state')).toBe('set');
+      expect(fake.requests.filter((r) => r.path.endsWith('/limit')).at(-1)).toMatchObject({ method: 'PUT', body: { amount: 5_000_000, period: 'month' } });
+      const text = (await line.textContent()) ?? '';
+      expect(text).toContain('$0.00');
+      expect(text).toContain('$5.00');
+      expect(text).toContain('UTC');
+      expect(await page.getByTestId('llm-limit-form').count()).toBe(0);
+
+      // Изменить: форма с текущей суммой и периодом; день.
+      fake.spent = 1_234_567;
+      await page.getByTestId('llm-connection-limit-edit').click();
+      expect(await page.getByTestId('llm-limit-amount').inputValue()).toBe('5');
+      await page.getByTestId('llm-limit-period').selectOption('day');
+      await page.getByTestId('llm-limit-amount').fill('1.2');
+      await page.getByTestId('llm-limit-save').click();
+      await expect.poll(() => line.getAttribute('data-state')).toBe('reached');
+      expect(fake.requests.filter((r) => r.path.endsWith('/limit')).at(-1)).toMatchObject({ body: { amount: 1_200_000, period: 'day' } });
+      expect(await line.textContent()).toContain('$1.23');
+
+      await page.getByTestId('llm-connection-limit-clear').click();
+      await expect.poll(() => line.getAttribute('data-state')).toBe('none');
+      expect(fake.requests.filter((r) => r.path.endsWith('/limit')).at(-1)?.method).toBe('DELETE');
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('отказы: лишние знаки — сразу, без запроса; модель без цены — no-price, Мастеру ссылка на цены, сотруднику нет', async () => {
+    for (const role of ['master', 'employee'] as const) {
+      const fake = new FakeLlm();
+      fake.list = [connection({ role: 'main', defaultModel: 'stub-slow' })];
+      fake.prices = [price()];
+      const { context, page } = await open(fake, role);
+      try {
+        await page.getByTestId('llm-connection-limit-edit').click();
+        await page.getByTestId('llm-limit-amount').fill('5.123');
+        await page.getByTestId('llm-limit-save').click();
+        const err = page.getByTestId('llm-limit-error');
+        expect(await err.getAttribute('data-error')).toBe('bad-request');
+        expect(await err.getAttribute('data-field')).toBe('amount');
+        expect(fake.requests.filter((r) => r.path.endsWith('/limit'))).toEqual([]);
+
+        await page.getByTestId('llm-limit-amount').fill('5');
+        await page.getByTestId('llm-limit-save').click();
+        await expect.poll(() => err.getAttribute('data-error')).toBe('no-price');
+        // Отказ «нет цены» сам раскрывает справку: модели этого поставщика; у модели по умолчанию цены нет.
+        expect(await page.getByTestId('llm-limit-prices').evaluate((el) => (el as HTMLDetailsElement).open)).toBe(true);
+        await page.getByTestId('llm-limit-price').first().waitFor();
+        if (role === 'master') expect(await page.getByTestId('llm-limit-prices-link').isVisible()).toBe(true);
+        expect(await page.getByTestId('llm-limit-price').getAttribute('data-model')).toBe('stub-fast');
+        expect(await page.getByTestId('llm-limit-price-missing').getAttribute('data-model')).toBe('stub-slow');
+        expect(await page.getByTestId('llm-limit-prices-link').count()).toBe(role === 'master' ? 1 : 0);
+        expect(await page.getByTestId('llm-connection-limit').getAttribute('data-state')).toBe('none');
+        await page.getByTestId('llm-limit-cancel').click();
+        expect(await page.getByTestId('llm-limit-form').count()).toBe(0);
+      } finally {
+        await context.close();
+      }
+    }
+  });
+
+  it('справка цен: модель по умолчанию отмечена; «совместимый» без цен — «цены задаёт Мастер»; сбой сервера — понятный текст', async () => {
+    const fake = new FakeLlm();
+    fake.list = [
+      connection({ role: 'main', defaultModel: 'stub-fast' }),
+      connection({ id: '00000000-0000-4000-8000-0000000000bb', provider: 'openai-compatible', baseUrl: 'https://llm.example.com/v1', name: 'Свой сервер' }),
+    ];
+    fake.prices = [price(), price({ model: 'stub-slow', input: 1_000_000, output: 5_000_000 }), price({ provider: 'openai', model: 'gpt-x' })];
+    const { context, page } = await open(fake, 'employee');
+    try {
+      const rows = page.getByTestId('llm-connection');
+      await rows.nth(0).getByTestId('llm-connection-limit-edit').click();
+      await rows.nth(0).getByTestId('llm-limit-prices').locator('summary').click();
+      await expect.poll(() => rows.nth(0).getByTestId('llm-limit-price').count()).toBe(2);
+      expect(await rows.nth(0).locator('[data-testid="llm-limit-price"][data-default="true"]').getAttribute('data-model')).toBe('stub-fast');
+      expect(await rows.nth(0).getByTestId('llm-limit-prices').textContent()).toContain('$0.3');
+      await rows.nth(1).getByTestId('llm-connection-limit-edit').click();
+      await rows.nth(1).getByTestId('llm-limit-prices').locator('summary').click();
+      await expect.poll(() => rows.nth(1).getByTestId('llm-limit-prices').textContent()).toContain(entry('llmLimitPricesCompatible').en);
+      expect(await rows.nth(1).getByTestId('llm-limit-price').count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('модель по умолчанию без цены на подключении с лимитом: отказ no-price у выбора модели', async () => {
+    const fake = new FakeLlm();
+    fake.list = [connection({ role: 'main', defaultModel: 'stub-fast' })];
+    fake.fail.model = { status: 409, body: { error: 'no-price', field: 'model' } };
+    const { context, page } = await open(fake, 'employee');
+    try {
+      const select = page.getByTestId('llm-connection-model-select');
+      await select.focus();
+      await expect.poll(() => select.locator('option').count()).toBe(3);
+      await select.selectOption('stub-slow');
+      await expect.poll(() => page.getByTestId('llm-connection-model-error').getAttribute('data-error')).toBe('no-price');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('телефон 390 px и украинский: строка лимита, форма и справка без боковой прокрутки', async () => {
+    const fake = new FakeLlm();
+    fake.list = [connection({ role: 'main', defaultModel: 'stub-fast', limit: fake.limitOf(5_000_000, 'month') })];
+    fake.prices = [price({ tierThreshold: 200_000, tierInput: 6_000_000, tierOutput: 22_500_000 })];
+    const { context, page } = await open(fake, 'employee', { width: 390, height: 844 });
+    try {
+      await page.getByTestId('llm-connection').waitFor();
+      await page.goto(base + '/cabinet/settings');
+      await page.getByTestId('lang-uk').click();
+      await page.waitForFunction(() => document.documentElement.lang === 'uk');
+      await page.goto(base + '/cabinet/settings/models');
+      expect(await page.getByTestId('llm-connection-limit').textContent()).toContain(entry('llmLimitUtc').uk);
+      await page.getByTestId('llm-connection-limit-edit').click();
+      await page.getByTestId('llm-limit-prices').locator('summary').click();
+      await page.getByTestId('llm-limit-price').waitFor();
+      expect(await noHScroll(page)).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
+});
+
+async function openServices(fake: FakeLlm, role: 'master' | 'employee', path: string, viewport = { width: 1280, height: 900 }) {
+  const context = await browser.newContext({ viewport });
+  await context.addCookies([{ name: 'system-stub-user', value: `${role}:pr${Math.random().toString(36).slice(2, 8)}`, url: base }]);
+  await fake.attach(context);
+  const page = await context.newPage();
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto(base + path);
+  return { context, page, errors };
+}
+
+describe('Э84 «Сервисы»: вкладка «Цены моделей» (3.20, Т02.40)', () => {
+  it('вкладки «Сервисы» и «Цены моделей»: содержимое меняется, шаг в историю не добавляется', async () => {
+    const fake = new FakeLlm();
+    fake.prices = [price()];
+    const { context, page, errors } = await openServices(fake, 'master', '/system/services');
+    try {
+      await page.getByTestId('services-login').waitFor();
+      const prices = page.getByTestId('services-tab-prices');
+      expect(await page.getByTestId('services-tab-services').getAttribute('aria-selected')).toBe('true');
+      const before = await page.evaluate(() => history.length);
+      await prices.click();
+      await page.getByTestId('llm-prices').waitFor();
+      expect(new URL(page.url()).pathname).toBe('/system/services/prices');
+      expect(await prices.getAttribute('aria-selected')).toBe('true');
+      expect(await page.getByTestId('services-login').count()).toBe(0);
+      expect(await page.evaluate(() => history.length)).toBe(before);
+      const row = page.locator('[data-testid="llm-price"][data-provider="anthropic"][data-model="stub-fast"]');
+      expect(await row.textContent()).toContain('$15');
+      expect(await row.textContent()).toContain('$0.3');
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('Мастер добавляет цену, правит её и удаляет через подтверждение; «Отмена» оставляет', async () => {
+    const fake = new FakeLlm();
+    const { context, page, errors } = await openServices(fake, 'master', '/system/services/prices');
+    try {
+      await page.getByTestId('llm-prices-empty').waitFor();
+      await page.getByTestId('llm-price-add').click();
+      await page.getByTestId('llm-price-provider').selectOption('openai-compatible');
+      await page.getByTestId('llm-price-model').fill('stub-fast');
+      await page.getByTestId('llm-price-input').fill('0.5');
+      // Местная проверка: выход обязателен; цена выше порога — только с порогом.
+      await page.getByTestId('llm-price-save').click();
+      expect(await page.getByTestId('llm-price-error').getAttribute('data-field')).toBe('output');
+      await page.getByTestId('llm-price-output').fill('1.5');
+      await page.getByTestId('llm-price-tier-input').fill('1');
+      await page.getByTestId('llm-price-save').click();
+      expect(await page.getByTestId('llm-price-error').getAttribute('data-field')).toBe('tierThreshold');
+      expect(fake.priceRequests.filter((r) => r.method === 'PUT')).toEqual([]);
+      await page.getByTestId('llm-price-tier-input').fill('');
+      await page.getByTestId('llm-price-save').click();
+      const row = page.locator('[data-testid="llm-price"][data-model="stub-fast"]');
+      await row.waitFor();
+      expect(fake.priceRequests.at(-1)).toMatchObject({ method: 'PUT', body: { provider: 'openai-compatible', model: 'stub-fast', input: 500_000, output: 1_500_000, cachedInput: null } });
+
+      await row.getByTestId('llm-price-edit').click();
+      expect(await page.getByTestId('llm-price-input').inputValue()).toBe('0.5');
+      expect(await page.getByTestId('llm-price-model').getAttribute('readonly')).not.toBeNull();
+      await page.getByTestId('llm-price-output').fill('2.25');
+      await page.getByTestId('llm-price-save').click();
+      await expect.poll(() => row.textContent()).toContain('$2.25');
+
+      await row.getByTestId('llm-price-delete').click();
+      await page.getByTestId('llm-price-delete-cancel').click();
+      expect(await row.count()).toBe(1);
+      await row.getByTestId('llm-price-delete').click();
+      expect(await row.textContent()).toContain(entry('llmPriceDeleteWarn').en);
+      await page.getByTestId('llm-price-delete-confirm').click();
+      await page.getByTestId('llm-prices-empty').waitFor();
+      expect(fake.priceRequests.at(-1)).toMatchObject({ method: 'DELETE', body: { provider: 'openai-compatible', model: 'stub-fast' } });
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('отказ сервера: 400 с полем — у формы; 403 — forbidden', async () => {
+    const fake = new FakeLlm();
+    fake.prices = [price()];
+    const { context, page } = await openServices(fake, 'master', '/system/services/prices');
+    try {
+      await page.getByTestId('llm-price-edit').click();
+      fake.fail.price = { status: 400, body: { error: 'bad-request', field: 'cacheWrite' } };
+      await page.getByTestId('llm-price-save').click();
+      const err = page.getByTestId('llm-price-error');
+      await expect.poll(() => err.getAttribute('data-field')).toBe('cacheWrite');
+      delete fake.fail.price;
+      fake.priceRight = false;
+      await page.getByTestId('llm-price-save').click();
+      await expect.poll(() => err.getAttribute('data-error')).toBe('forbidden');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('человек без права: вкладки нет, по адресу экрана нет — главный экран', async () => {
+    const fake = new FakeLlm();
+    const { context, page } = await openServices(fake, 'employee', '/system/services/prices');
+    try {
+      await page.waitForURL('**/home');
+      expect(await page.getByTestId('llm-prices').count()).toBe(0);
+      expect(await page.getByTestId('services-tab-prices').count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('телефон 390 px и украинский: таблица цен и форма без боковой прокрутки страницы', async () => {
+    const fake = new FakeLlm();
+    fake.prices = [price({ tierThreshold: 200_000, tierInput: 6_000_000, tierOutput: 22_500_000 }), price({ provider: 'google', model: 'gemini-x' })];
+    const { context, page } = await openServices(fake, 'master', '/system/services/prices', { width: 390, height: 844 });
+    try {
+      await page.getByTestId('llm-prices').waitFor();
+      await page.goto(base + '/cabinet/settings');
+      await page.getByTestId('lang-uk').click();
+      await page.waitForFunction(() => document.documentElement.lang === 'uk');
+      await page.goto(base + '/system/services/prices');
+      await page.getByTestId('llm-prices').waitFor();
+      expect(await page.getByTestId('services-tab-prices').textContent()).toBe(entry('servicesTabPrices').uk);
+      expect(await noHScroll(page)).toBe(true);
+      await page.getByTestId('llm-price-add').click();
       expect(await noHScroll(page)).toBe(true);
     } finally {
       await context.close();

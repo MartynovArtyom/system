@@ -9,6 +9,7 @@ import { isLang, t, type Lang } from './i18n';
 import { CHAT_PREFIX, ChatScreen, CompScreen } from './chat';
 import { JournalScreen } from './journal';
 import { MODELS_PATH } from './llm-connections';
+import { PRICES_PATH } from './llm-limits';
 import { INVITE_PREFIX, InviteScreen, PEOPLE_PATH, PeopleScreen } from './people/screens';
 import { replace, usePath } from './router';
 import {
@@ -64,6 +65,9 @@ function route(path: string, me: Me): ReactNode {
       return me.canOpenSystem ? <SecurityScreen /> : null;
     case '/system/services':
       return me.canOpenSystem ? <ServicesScreen /> : null;
+    case PRICES_PATH:
+      // Вкладка «Цены моделей» Э84 (карточка 3.20): правка цен — право «Система» (Т02.40).
+      return me.canOpenSystem ? <ServicesScreen tab="prices" /> : null;
     case '/system/appearance':
       // Э89 — только Мастер и роли с правом (Т04.22).
       return me.canOpenSystem ? <AppearanceScreen /> : null;

@@ -33,6 +33,7 @@ export const CHOICE_ERRORS = [
   "not-found",
   "bad-request",
   "pick-model",
+  "no-price",
   "failed",
 ] as const;
 export type ChoiceError = (typeof CHOICE_ERRORS)[number];
@@ -56,6 +57,8 @@ export function choiceError(err: unknown): ChoiceError {
   if (err.status === 400) {
     if (err.code === "unknown-connection" || err.code === "unknown-model")
       return err.code;
+    // Модель без цены на подключении с лимитом (3.9, #214 7919982824 п. 4; экран — 3.20).
+    if (err.code === "no-price") return "no-price";
     return "bad-request";
   }
   if (err.status === 502 && isProviderReason(err.code))
