@@ -1,0 +1,105 @@
+// Э95 «Настройки», блок «Пароль» (карточка 2.22; Т03.16): человек меняет свой пароль, введя текущий.
+// Адрес и метки data-testid — договор в #178 (комментарии 7904504403, 7904729478).
+// Пароли живут только в полях формы: после успеха поля очищаются, нигде больше они не хранятся.
+import { useState, type FormEvent, type ReactNode } from 'react';
+import { ApiError, changePassword } from './api';
+import { useApp } from './app-context';
+import type { Key } from './i18n';
+
+export const MIN_PASSWORD = 12;
+
+/** Причина отказа: значение data-error и текст. */
+export type PasswordError = 'wrong-current' | 'bad-password' | 'too-many' | 'failed';
+
+const ERROR_TEXT: Record<PasswordError, Key> = {
+  'wrong-current': 'passwordWrongCurrent',
+  'bad-password': 'badPassword',
+  'too-many': 'tooMany',
+  failed: 'error',
+};
+
+/** Ответ сервера → причина: 400 wrong-current / bad-password, 429 — предел попыток, прочее — сбой. */
+export function passwordError(err: unknown): PasswordError {
+  if (err instanceof ApiError) {
+    if (err.status === 429) return 'too-many';
+    if (err.status === 400 && (err.code === 'wrong-current' || err.code === 'bad-password')) return err.code;
+  }
+  return 'failed';
+}
+
+export function PasswordChangeBlock(): ReactNode {
+  const { tr } = useApp();
+  const [current, setCurrent] = useState('');
+  const [next, setNext] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<PasswordError | null>(null);
+
+  const submit = async (e: FormEvent): Promise<void> => {
+    e.preventDefault();
+    setBusy(true);
+    setSaved(false);
+    setError(null);
+    try {
+      await changePassword(current, next);
+      setCurrent('');
+      setNext('');
+      setSaved(true);
+    } catch (err) {
+      setError(passwordError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="block password-change" data-testid="settings-password">
+      <h2>{tr('passwordChangeTitle')}</h2>
+      <form onSubmit={(e) => void submit(e)}>
+        <label className="field">
+          {tr('passwordCurrent')}
+          <input
+            data-testid="settings-password-current"
+            type="password"
+            autoComplete="current-password"
+            required
+            value={current}
+            onChange={(e) => {
+              setCurrent(e.target.value);
+              setSaved(false);
+            }}
+          />
+        </label>
+        <label className="field">
+          {tr('passwordNew')}
+          <input
+            data-testid="settings-password-new"
+            type="password"
+            autoComplete="new-password"
+            required
+            minLength={MIN_PASSWORD}
+            value={next}
+            onChange={(e) => {
+              setNext(e.target.value);
+              setSaved(false);
+            }}
+          />
+          <span className="hint">{tr('passwordHint')}</span>
+        </label>
+        <button type="submit" className="primary" data-testid="settings-password-save" disabled={busy}>
+          {tr('passwordChangeSave')}
+        </button>
+      </form>
+      {saved && (
+        <p role="status" data-testid="settings-password-saved">
+          {tr('passwordChanged')}
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="bad" data-testid="settings-password-error" data-error={error}>
+          {tr(ERROR_TEXT[error])}
+        </p>
+      )}
+    </section>
+  );
+}

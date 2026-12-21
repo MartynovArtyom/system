@@ -122,6 +122,13 @@ const dict = {
   langName_uk: { en: 'Ukrainian', uk: 'Українська' },
   logout: { en: 'Sign out', uk: 'Вийти' },
   logoutFailed: { en: 'Could not sign out. Try again.', uk: 'Не вдалося вийти. Спробуйте ще раз.' },
+  // Э95 Настройки кабинета, смена своего пароля (карточка 2.22; Т03.16)
+  passwordChangeTitle: { en: 'Password', uk: 'Пароль' },
+  passwordCurrent: { en: 'Current password', uk: 'Поточний пароль' },
+  passwordNew: { en: 'New password', uk: 'Новий пароль' },
+  passwordChangeSave: { en: 'Change password', uk: 'Змінити пароль' },
+  passwordChanged: { en: 'Password changed.', uk: 'Пароль змінено.' },
+  passwordWrongCurrent: { en: 'The current password is wrong.', uk: 'Поточний пароль неправильний.' },
   langSaveFailed: { en: 'Could not save the language. Try again.', uk: 'Не вдалося зберегти мову. Спробуйте ще раз.' },
   backToSystem: { en: 'Back to System', uk: 'Назад до Системи' },
   logoAlt: { en: 'Company logo', uk: 'Логотип компанії' },
