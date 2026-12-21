@@ -38,13 +38,13 @@ export function requestOrigin(req: IncomingMessage): string {
   return `${proto}://${host}`;
 }
 
-export async function readBody(req: IncomingMessage): Promise<Buffer> {
+export async function readBody(req: IncomingMessage, limit = MAX_BODY): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     const buf = chunk as Buffer;
     size += buf.length;
-    if (size > MAX_BODY) throw new HttpError(413, { error: 'too-large' });
+    if (size > limit) throw new HttpError(413, { error: 'too-large' });
     chunks.push(buf);
   }
   return Buffer.concat(chunks);
@@ -54,11 +54,11 @@ export async function readBody(req: IncomingMessage): Promise<Buffer> {
  * Тело JSON своего API. Только application/json (кросс-сайтовая форма так не отправит без предварительного
  * запроса CORS) и, если браузер прислал Origin, только с адреса самой Системы.
  */
-export async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+export async function readJson(req: IncomingMessage, limit = MAX_BODY): Promise<Record<string, unknown>> {
   const origin = req.headers.origin;
   if (origin !== undefined && origin !== requestOrigin(req)) throw new HttpError(403, { error: 'origin' });
   if (!(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) throw new HttpError(415, { error: 'json-only' });
-  const raw = await readBody(req);
+  const raw = await readBody(req, limit);
   try {
     const value: unknown = JSON.parse(raw.toString('utf8'));
     if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
