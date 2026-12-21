@@ -109,7 +109,7 @@ export function PasswordChangeBlock(): ReactNode {
         </p>
       )}
       {error && (
-        <p role="alert" className="bad" data-testid="settings-password-error" data-error={error}>
+        <p role="alert" className="save-error" data-testid="settings-password-error" data-error={error}>
           {tr(ERROR_TEXT[error])}
         </p>
       )}
