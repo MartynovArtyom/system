@@ -19,6 +19,7 @@ export const JOURNAL_ACTIONS = [
   'auth.recovered',
   'install.recovery-code-reissued',
   'auth.recovery-code-revoked',
+  'auth.password-changed',
   'llm-connection.created',
   'llm-connection.deleted',
   'llm-connection.default-model-changed',

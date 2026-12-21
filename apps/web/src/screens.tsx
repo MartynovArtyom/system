@@ -7,6 +7,7 @@ import { LANGS, isLang, type Key, type Lang } from './i18n';
 import { Link, Page } from './layout';
 import { navigate } from './router';
 import { add, addable, move, remove, restoreAt, TILE_TARGET, type Tile, type TileId } from './tiles';
+import { PasswordChangeBlock } from './password-change';
 
 /** Переключатель EN / UK (Э10; Э95 «язык»). Выбор хранится за человеком на сервере (Т04.23). */
 function LangSwitch(): ReactNode {
@@ -276,7 +277,7 @@ export function ShelfScreen(): ReactNode {
   );
 }
 
-/** Э95 Настройки кабинета: открываются из кабинета (Т04.27); сейчас язык и главный экран. */
+/** Э95 Настройки кабинета: открываются из кабинета (Т04.27); язык, главный экран и смена своего пароля (Т03.16). */
 export function SettingsScreen(): ReactNode {
   const { tr } = useApp();
   const [logoutFailed, setLogoutFailed] = useState(false);
@@ -302,6 +303,7 @@ export function SettingsScreen(): ReactNode {
           {tr('settingsHome')}
         </Link>
       </section>
+      <PasswordChangeBlock />
       <Link to="/cabinet" testId="settings-back-to-cabinet">
         {tr('backToCabinet')}
       </Link>
