@@ -21,8 +21,18 @@ export type MessageRole = (typeof MESSAGE_ROLES)[number];
 export const MESSAGE_STATUSES = ['streaming', 'done', 'stopped', 'error'] as const;
 export type MessageStatus = (typeof MESSAGE_STATUSES)[number];
 
-/** Причины ошибки ответа — закрытый список (карточка 3.8 расширит). */
-export const MESSAGE_ERROR_REASONS = ['provider-unavailable', 'bad-key', 'no-funds', 'limit-reached', 'interrupted', 'other'] as const;
+/** Причины ошибки ответа — закрытый список (карточка 3.8 может расширить). */
+export const MESSAGE_ERROR_REASONS = [
+  'provider-unavailable',
+  'model-unavailable',
+  'rate-limited',
+  'bad-key',
+  'no-funds',
+  // Только предел трат Системы (карточка 3.9); предел запросов поставщика — rate-limited (решение #183, 7904661608).
+  'limit-reached',
+  'interrupted',
+  'other',
+] as const;
 export type MessageErrorReason = (typeof MESSAGE_ERROR_REASONS)[number];
 
 export const MODEL_PROVIDERS = ['anthropic', 'openai', 'google', 'openai-compatible'] as const;
@@ -190,6 +200,13 @@ export interface Chats {
   appendMessage(actor: JournalActor, chatId: string, message: NewMessage): Promise<ChatResult<{ readonly id: string; readonly seq: number }>>;
   /** Поправить сообщение, пока оно «идёт»; после завершения — finished. */
   updateMessage(actor: JournalActor, messageId: string, patch: MessagePatch): Promise<ChatResult<ChatMessage>>;
+  /** Одно сообщение чата по id; права те же, что у чтения страницы (решение #183, 7904848034). */
+  getMessage(actor: JournalActor, chatId: string, messageId: string): Promise<ChatResult<ChatMessage>>;
+  /**
+   * Служебное, без человека, для старта сервера: все сообщения «идёт» → «ошибка» с причиной interrupted; возвращает
+   * их число. Содержимое не читает и не расшифровывает (работает при запертом хранилище), в журнал не пишет.
+   */
+  interruptStreaming(): Promise<number>;
   /** История страницами от новых к старым: before — seq, раньше которого брать. */
   readMessages(
     actor: JournalActor,
@@ -818,6 +835,27 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       if (!updated.ok) return updated;
       const [message] = await messagesOf(chat, [updated.value]);
       return { ok: true, value: message as ChatMessage };
+    },
+
+    async getMessage(actor, chatId, messageId) {
+      if (!isUuid(messageId)) return { ok: false, error: 'not-found' };
+      const chat = await lookupChat(pool, actor, chatId);
+      if (!chat) return { ok: false, error: 'not-found' };
+      const r = await pool.query<MessageRow>(`SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m WHERE m."id" = $1 AND m."chatId" = $2`, [
+        messageId,
+        chatId,
+      ]);
+      const row = r.rows[0];
+      if (!row) return { ok: false, error: 'not-found' };
+      const [message] = await messagesOf(chat, [row]);
+      return { ok: true, value: message as ChatMessage };
+    },
+
+    async interruptStreaming() {
+      const r = await pool.query(
+        `UPDATE "chat_message" SET "status" = 'error', "errorReason" = 'interrupted', "updatedAt" = now() WHERE "status" = 'streaming'`,
+      );
+      return r.rowCount ?? 0;
     },
 
     async readMessages(actor, chatId, options = {}) {

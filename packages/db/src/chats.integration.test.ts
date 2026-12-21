@@ -317,6 +317,45 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
     expect((await chats.readMessages(alice, aliceChat)).ok).toBe(true);
   }, 60_000);
 
+  it('одно сообщение по id: те же права, что у страницы; чужой чат и чужой id — not-found', async () => {
+    const m = await chats.appendMessage(alice, aliceChat, { role: 'person', parts: [{ type: 'text', text: 'одно' }] });
+    if (!m.ok) throw new Error(m.error);
+    expect(await chats.getMessage(alice, aliceChat, m.value.id)).toMatchObject({ ok: true, value: { id: m.value.id, parts: [{ type: 'text', text: 'одно' }] } });
+    expect(await chats.getMessage(master, aliceChat, m.value.id)).toEqual({ ok: false, error: 'not-found' });
+    const other = await chats.createChat(alice, { title: 'другой' });
+    if (!other.ok) throw new Error(other.error);
+    expect(await chats.getMessage(alice, other.value.id, m.value.id)).toEqual({ ok: false, error: 'not-found' });
+    expect(await chats.getMessage(alice, aliceChat, 'не-id')).toEqual({ ok: false, error: 'not-found' });
+  });
+
+  it('старт сервера: идущие сообщения → ошибка interrupted, при запертом хранилище, без записи в журнал', async () => {
+    const a = await chats.appendMessage(alice, aliceChat, { role: 'agent', parts: [{ type: 'text', text: 'обрыв' }], status: 'streaming' });
+    const b = await chats.appendMessage(alice, aliceChat, { role: 'agent', parts: [], status: 'streaming' });
+    if (!a.ok || !b.ok) throw new Error('не добавлено');
+    const sealedBefore = await admin.query<{ sealed: Buffer }>('SELECT "sealed" FROM "chat_message" WHERE "id" = $1', [a.value.id]);
+    docker('restart', container);
+    await waitKeys();
+    journal.records.length = 0;
+    expect(await chats.interruptStreaming()).toBe(2);
+    expect(await chats.interruptStreaming()).toBe(0);
+    expect(journal.records).toHaveLength(0);
+    const rows = await admin.query<{ id: string; status: string; errorReason: string; sealed: Buffer }>(
+      'SELECT "id", "status", "errorReason", "sealed" FROM "chat_message" WHERE "id" = ANY($1::uuid[])',
+      [[a.value.id, b.value.id]],
+    );
+    expect(rows.rows.map((r) => [r.status, r.errorReason])).toEqual([
+      ['error', 'interrupted'],
+      ['error', 'interrupted'],
+    ]);
+    // Содержимое не тронуто.
+    expect(rows.rows.find((r) => r.id === a.value.id)?.sealed.equals(sealedBefore.rows[0]?.sealed as Buffer)).toBe(true);
+    expect(await keys.open(code, { id: master.id, email: master.email })).toEqual({ ok: true });
+    expect(await chats.getMessage(alice, aliceChat, a.value.id)).toMatchObject({
+      ok: true,
+      value: { status: 'error', errorReason: 'interrupted', parts: [{ type: 'text', text: 'обрыв' }] },
+    });
+  }, 60_000);
+
   it('чат на 5000 сообщений читается страницами по 200: всё по порядку, без пропусков и повторов', async () => {
     const c = await chats.createChat(alice, { title: 'длинный' });
     if (!c.ok) throw new Error(c.error);
