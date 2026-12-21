@@ -65,8 +65,10 @@ export type MemoryResult<T> = { readonly ok: true; readonly value: T } | { reado
 export interface MemoryReader {
   readonly actor: JournalActor;
   readonly agentId: string;
-  /** Чат, из которого идёт вызов: личное отдаётся только в личный чат его владельца (Т05.26). Нет — как неличный. */
+  /** Чат, из которого идёт вызов: личное отдаётся только в личный чат его владельца (Т05.26). Нет — как неличный. Он же — место записи журнала (3.16, Т13.05). */
   readonly chatId?: string;
+  /** Сообщение агента, в ответе которого вызван инструмент: место записи журнала (3.16, Т13.05). */
+  readonly messageId?: string;
 }
 
 export interface Memory {
@@ -211,6 +213,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       action: 'memory.read',
       person: person(reader.actor),
       via: { kind: 'agent', id: reader.agentId },
+      ...(reader.chatId !== undefined ? { place: { chatId: reader.chatId, messageId: reader.messageId ?? null } } : {}),
       ...(objectId !== null ? { object: { type: 'thing', id: objectId } } : {}),
       change: { ref: { after: ref.slice(0, 80) }, result: { after: found ? 'found' : 'denied' } },
     });

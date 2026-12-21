@@ -107,6 +107,8 @@ export interface NewAgent {
   readonly model?: unknown;
   /** Создан через чат: агент, который вызвал инструмент (журнал: via kind agent). */
   readonly viaAgentId?: string;
+  /** Где в переписке попросили (3.16, Т13.05): чат и сообщение агента, в ответе которого вызван инструмент. */
+  readonly viaPlace?: { readonly chatId: string; readonly messageId: string };
   /** Агент-источник переноса (журнал: поле source). */
   readonly sourceAgentId?: string;
 }
@@ -209,6 +211,10 @@ export interface MessagePage {
   readonly messages: ChatMessage[];
   /** Курсор следующей (более старой) страницы: передать как before; null — дальше нет. */
   readonly nextBefore: number | null;
+  /** Курсор более новой страницы (только для after и around, 3.16): передать как after; null — это последние. */
+  readonly nextAfter?: number | null;
+  /** Сообщение, вокруг которого окно (around). */
+  readonly focus?: string;
 }
 
 export interface ChatPage {
@@ -266,12 +272,29 @@ export interface Chats {
    * их число. Содержимое не читает и не расшифровывает (работает при запертом хранилище), в журнал не пишет.
    */
   interruptStreaming(): Promise<number>;
-  /** История страницами от новых к старым: before — seq, раньше которого брать. */
+  /**
+   * История страницами от новых к старым: before — seq, раньше которого брать; after — seq, позже которого (страница
+   * сразу после него, 3.16); around — id сообщения этого чата, окно вокруг него (3.16, переход из журнала). Сообщения
+   * нет в этом чате — not-found, как нет чата. Вместе before, after и around не задаются — bad-cursor.
+   */
   readMessages(
     actor: JournalActor,
     chatId: string,
-    options?: { readonly before?: number; readonly limit?: number },
+    options?: { readonly before?: number; readonly after?: number; readonly around?: string; readonly limit?: number },
   ): Promise<ChatResult<MessagePage>>;
+  /**
+   * Каким из чатов человек читает переписку (3.16, договор #229): то же правило, что у адреса сообщений — сейчас
+   * только владелец чата. По нему же журнал решает, открыто ли место записи.
+   */
+  transcriptOpen(actor: { readonly id: string }, chatIds: readonly string[]): Promise<ReadonlySet<string>>;
+}
+
+/** Правило чтения переписки (3.16) — одно для адреса сообщений и места записи журнала: сейчас владелец чата. */
+export async function openTranscripts(q: pg.Pool | pg.PoolClient, viewerId: string, chatIds: readonly string[]): Promise<ReadonlySet<string>> {
+  const ids = chatIds.filter(isUuid);
+  if (!isUuid(viewerId) || ids.length === 0) return new Set();
+  const r = await q.query<{ id: string }>('SELECT "id" FROM "chat" WHERE "id" = ANY($1::uuid[]) AND "ownerId" = $2', [ids, viewerId]);
+  return new Set(r.rows.map((x) => x.id));
 }
 
 // ---------- Проверка формата ----------
@@ -591,6 +614,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       promptSealed?: Buffer | null;
       choice?: { connectionId: string; model: string; provider: ModelProvider } | null;
       viaAgentId?: string;
+      viaPlace?: { chatId: string; messageId: string };
       sourceAgentId?: string;
     } = {},
   ): Promise<Agent> {
@@ -625,6 +649,8 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       change,
       // Создан агентом по просьбе в чате (Т05.04): отметка «через чат» — штатное поле via.
       ...(extra.viaAgentId !== undefined ? { via: { kind: 'agent' as const, id: extra.viaAgentId } } : {}),
+      // Место в переписке, где попросили (3.16).
+      ...(extra.viaPlace !== undefined ? { place: extra.viaPlace } : {}),
     });
     const r = await client.query<AgentRow>(`SELECT ${AGENT_COLUMNS} FROM "agent" a JOIN "thing" t ON t."id" = a."id" WHERE a."id" = $1`, [id]);
     return toAgent(r.rows[0] as AgentRow);
@@ -746,6 +772,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
           promptSealed,
           choice,
           ...(input.viaAgentId !== undefined ? { viaAgentId: input.viaAgentId } : {}),
+          ...(input.viaPlace !== undefined ? { viaPlace: { chatId: input.viaPlace.chatId, messageId: input.viaPlace.messageId } } : {}),
           ...(input.sourceAgentId !== undefined ? { sourceAgentId: input.sourceAgentId } : {}),
         });
         return { ok: true, value: agent };
@@ -885,7 +912,8 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
           change['provider'] = { after: provider };
           change['model'] = { after: choice.model };
         }
-        await journal.record({ action: 'thing.created', person: person(actor), object: { type: 'thing', id }, change });
+        // Место записи — сам чат (3.16).
+        await journal.record({ action: 'thing.created', person: person(actor), object: { type: 'thing', id }, change, place: { chatId: id } });
         const row = await client.query<ChatRow>(`SELECT ${CHAT_COLUMNS} FROM "chat" c JOIN "thing" t ON t."id" = c."id" WHERE c."id" = $1`, [id]);
         const r = row.rows[0] as ChatRow;
         return {
@@ -991,6 +1019,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
           action: 'chat.model-changed',
           person: person(actor),
           object: { type: 'thing', id: row.id },
+          place: { chatId: row.id },
           change: {
             connection: { before: row.connectionId, after: next.connectionId },
             provider: { before: wasProvider, after: provider },
@@ -1144,12 +1173,70 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       return r.rowCount ?? 0;
     },
 
+    async transcriptOpen(actor, chatIds) {
+      return openTranscripts(pool, actor.id, chatIds);
+    },
+
     async readMessages(actor, chatId, options = {}) {
       const limit = pageLimit(options.limit);
-      const before = options.before;
+      const { before, after, around } = options;
+      const cursors = [before, after, around].filter((x) => x !== undefined).length;
+      if (cursors > 1) return { ok: false, error: 'bad-cursor' };
       if (before !== undefined && !(Number.isSafeInteger(before) && before > 0)) return { ok: false, error: 'bad-cursor' };
+      if (after !== undefined && !(Number.isSafeInteger(after) && after >= 0)) return { ok: false, error: 'bad-cursor' };
+      if (around !== undefined && !isUuid(around)) return { ok: false, error: 'not-found' };
       const chat = await lookupChat(pool, actor, chatId);
       if (!chat) return { ok: false, error: 'not-found' };
+      const newer = async (from: number, count: number): Promise<{ rows: MessageRow[]; more: boolean }> => {
+        const n = await pool.query<MessageRow>(
+          `SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m WHERE m."chatId" = $1 AND m."seq" > $2 ORDER BY m."seq" ASC LIMIT $3`,
+          [chatId, from, count + 1],
+        );
+        return { rows: n.rows.slice(0, count), more: n.rows.length > count };
+      };
+      const older = async (upto: number, count: number): Promise<{ rows: MessageRow[]; more: boolean }> => {
+        const o = await pool.query<MessageRow>(
+          `SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m WHERE m."chatId" = $1 AND m."seq" <= $2 ORDER BY m."seq" DESC LIMIT $3`,
+          [chatId, upto, count + 1],
+        );
+        return { rows: o.rows.slice(0, count), more: o.rows.length > count };
+      };
+      if (after !== undefined) {
+        // Страница сразу после after; отдаётся от новых к старым, как остальные.
+        const n = await newer(after, limit);
+        const rows = [...n.rows].reverse();
+        const top = rows[0];
+        const bottom = rows[rows.length - 1];
+        return {
+          ok: true,
+          value: {
+            messages: await messagesOf(chat, rows),
+            nextBefore: bottom && Number(bottom.seq) > 1 ? Number(bottom.seq) : null,
+            nextAfter: n.more && top ? Number(top.seq) : null,
+          },
+        };
+      }
+      if (around !== undefined) {
+        const t = await pool.query<{ seq: string }>('SELECT "seq" FROM "chat_message" WHERE "id" = $1 AND "chatId" = $2', [around, chatId]);
+        const target = t.rows[0];
+        if (!target) return { ok: false, error: 'not-found' };
+        const seq = Number(target.seq);
+        // Окно: половина новее цели, остальное — цель и старше.
+        const n = await newer(seq, Math.floor((limit - 1) / 2));
+        const o = await older(seq, limit - n.rows.length);
+        const rows = [...[...n.rows].reverse(), ...o.rows];
+        const top = n.rows[n.rows.length - 1];
+        const bottom = o.rows[o.rows.length - 1];
+        return {
+          ok: true,
+          value: {
+            messages: await messagesOf(chat, rows),
+            nextBefore: o.more && bottom ? Number(bottom.seq) : null,
+            nextAfter: n.more ? Number(top?.seq ?? seq) : null,
+            focus: around,
+          },
+        };
+      }
       const r = await pool.query<MessageRow>(
         `SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m
          WHERE m."chatId" = $1 AND ($2::bigint IS NULL OR m."seq" < $2)

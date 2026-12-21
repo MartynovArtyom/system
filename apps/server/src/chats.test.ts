@@ -247,14 +247,43 @@ class FakeStore implements Chats {
     this.messages[i] = next;
     return okv(next);
   }
-  async readMessages(actor: ChatActor, chatId: string, options: { readonly before?: number; readonly limit?: number } = {}): Promise<ChatResult<MessagePage>> {
+  async readMessages(
+    actor: ChatActor,
+    chatId: string,
+    options: { readonly before?: number; readonly after?: number; readonly around?: string; readonly limit?: number } = {},
+  ): Promise<ChatResult<MessagePage>> {
     if (!this.chatOf(actor, chatId)) return fail('not-found');
     this.seal();
     const limit = options.limit ?? 50;
-    const all = this.messages.filter((m) => m.chatId === chatId && (options.before === undefined || m.seq < options.before)).sort((a, b) => b.seq - a.seq);
+    const mine = this.messages.filter((m) => m.chatId === chatId).sort((a, b) => b.seq - a.seq);
+    // Переход из журнала (3.16): окно вокруг сообщения и страница новее — как шов.
+    if (options.around !== undefined) {
+      const target = mine.find((m) => m.id === options.around);
+      if (!target) return fail('not-found');
+      const newer = mine.filter((m) => m.seq > target.seq).reverse();
+      const up = newer.slice(0, Math.floor((limit - 1) / 2));
+      const older = mine.filter((m) => m.seq <= target.seq);
+      const down = older.slice(0, limit - up.length);
+      return okv({
+        messages: [...[...up].reverse(), ...down],
+        nextBefore: older.length > down.length ? (down[down.length - 1]?.seq ?? null) : null,
+        nextAfter: newer.length > up.length ? (up[up.length - 1]?.seq ?? target.seq) : null,
+        focus: target.id,
+      });
+    }
+    if (options.after !== undefined) {
+      const newer = mine.filter((m) => m.seq > (options.after as number)).reverse();
+      const page = newer.slice(0, limit);
+      return okv({ messages: [...page].reverse(), nextBefore: page[0] && page[0].seq > 1 ? page[0].seq : null, nextAfter: newer.length > limit ? (page[page.length - 1]?.seq ?? null) : null });
+    }
+    const all = mine.filter((m) => options.before === undefined || m.seq < options.before);
     const page = all.slice(0, limit);
     const last = page[page.length - 1];
     return okv({ messages: page, nextBefore: all.length > limit && last ? last.seq : null });
+  }
+  /** Чтение переписки — только владелец (правило 3.16, как в шве). */
+  async transcriptOpen(actor: { readonly id: string }, chatIds: readonly string[]): Promise<ReadonlySet<string>> {
+    return new Set(this.chats.filter((c) => c.ownerId === actor.id && chatIds.includes(c.id)).map((c) => c.id));
   }
   async getMessage(actor: ChatActor, chatId: string, messageId: string): Promise<ChatResult<ChatMessage>> {
     const m = this.messages.find((x) => x.id === messageId && x.chatId === chatId && this.chatOf(actor, chatId));
@@ -905,6 +934,38 @@ describe('Т05.03: история листается страницами', () =
   });
 });
 
+describe('3.16: переход к месту в переписке (Т13.05)', () => {
+  type Page = { messages: { id: string; seq: number }[]; nextBefore: number | null; nextAfter?: number | null; focus?: string };
+  it('around даёт окно вокруг сообщения, after — новее; два курсора — 400, чужой чат и чужое сообщение — 404', async () => {
+    const chatId = await newChat();
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const sent = await send(chatId, `m${i}`);
+      await readAll(chatId, sent.agent.id);
+      await chats.idle();
+      ids.push(sent.agent.id);
+    }
+    const page = async (q: string): Promise<Page> => (await (await get(ALICE, `/api/chats/${chatId}/messages${q}`)).json()) as Page;
+    const around = await page(`?around=${ids[1]}&limit=3`);
+    expect(around.focus).toBe(ids[1]);
+    expect(around.messages.map((m) => m.id)).toContain(ids[1]);
+    expect(around.nextAfter).not.toBeUndefined();
+    const after = await page('?after=4&limit=10');
+    expect(after.messages.map((m) => m.seq)).toEqual([6, 5]);
+    expect(after.nextAfter).toBeNull();
+    // Обычная страница без курсоров отвечает как прежде — без новых полей.
+    expect(Object.keys(await page('?limit=2')).sort()).toEqual(['messages', 'nextBefore']);
+    for (const q of [`?around=${ids[1]}&before=3`, '?after=2&before=3', '?after=-1', '?after=x']) {
+      expect((await get(ALICE, `/api/chats/${chatId}/messages${q}`)).status, q).toBe(400);
+    }
+    expect((await get(BOB, `/api/chats/${chatId}/messages?around=${ids[1]}`)).status).toBe(404);
+    // Не-uuid в around — то же, что чужое сообщение: не найдено.
+    expect((await get(ALICE, `/api/chats/${chatId}/messages?around=не-uuid`)).status).toBe(404);
+    const other = await newChat();
+    expect((await get(ALICE, `/api/chats/${other}/messages?around=${ids[1]}`)).status).toBe(404);
+  });
+});
+
 describe('3.7: своя модель у чата (Т02.08, Т02.09, Т02.23, Т02.24, Т02.25)', () => {
   const put = (who: string | null, path: string, body: unknown): Promise<Response> =>
     fetch(base + path, { method: 'PUT', body: JSON.stringify(body), headers: { ...cookie(who), origin: base, 'Content-Type': 'application/json' } });
@@ -1426,8 +1487,8 @@ describe('память чата: индекс и инструмент get_record
     expect(all.last.status).toBe('done');
     expect(all.text).toBe('Смотрю. Бюджет — 42 000.');
     const agentId = must(store.chats.find((c) => c.id === chatId)).agentId;
-    // Шов получает чат вызова: личное отдаётся только в личный чат владельца (Т05.26, проверяется в шве).
-    expect(memory.reads).toEqual([{ reader: { actor: ALICE_ACTOR, agentId, chatId }, ref: T1 }]);
+    // Шов получает чат вызова (Т05.26) и сообщение ответа — место записи журнала (3.16).
+    expect(memory.reads).toEqual([{ reader: { actor: ALICE_ACTOR, agentId, chatId, messageId: sent.agent.id }, ref: T1 }]);
     const second = must(models.requests[1]);
     expect(second.messages.slice(-2)).toEqual([
       { role: 'agent', parts: [{ type: 'text', text: 'Смотрю. ' }, callOf('c1', T1)] },
@@ -1735,7 +1796,7 @@ describe('агенты 3.14: подсказка и модель агента, cr
     const made = must(store.agents.find((a) => a.name === 'Договоры'));
     expect(made).toMatchObject({ ownerId: 'alice', isDefault: false, connectionId: 'conn-a', model: 'model-a2', hasPrompt: true });
     expect(store.prompts.get(made.id)).toBe('Ты помощник по договорам.');
-    expect(store.created.at(-1)?.input).toMatchObject({ viaAgentId: agentId, sourceAgentId: agentId });
+    expect(store.created.at(-1)?.input).toMatchObject({ viaAgentId: agentId, sourceAgentId: agentId, viaPlace: { chatId, messageId: sent.agent.id } });
     const [result] = resultsOf(must(models.requests[1]));
     expect(result).toMatchObject({ isError: false, parts: [{ type: 'text', text: `Created agent: ${made.id}\nName: Договоры\nCopied: prompt, model` }] });
     const msg = must((await listed(chatId)).find((m) => m.id === sent.agent.id)) as ListedMessage & { agentsCreated: unknown };

@@ -69,6 +69,8 @@ export interface CreateAgentContext {
   readonly actor: JournalActor;
   /** Агент чата: источник по умолчанию и отметка «через чат» в журнале. */
   readonly agentId: string;
+  /** Где в переписке попросили (3.16): чат и сообщение агента — место записи журнала. */
+  readonly place?: { readonly chatId: string; readonly messageId: string };
   /** Предел в час на человека: false — исчерпан. */
   readonly takeLimit: () => boolean;
 }
@@ -112,6 +114,7 @@ export async function runCreateAgent(ctx: CreateAgentContext, args: { readonly [
       prompt,
       ...(withModel ? { connectionId: source.connectionId, model: source.model } : {}),
       viaAgentId: ctx.agentId,
+      ...(ctx.place ? { viaPlace: ctx.place } : {}),
       ...(copied.length > 0 ? { sourceAgentId: source.id } : {}),
     });
     if (!made.ok) {

@@ -18,6 +18,7 @@ const ENTRY: JournalEntry = {
   via: null,
   object: null,
   change: { session: { before: 'none', after: 'open' } },
+  place: null,
 };
 
 /** Подставной журнал: право — как в ядре, только у Мастера (id «master»); запоминает фильтры. */

@@ -715,7 +715,13 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         else {
           try {
             const r = await runCreateAgent(
-              { store: store(), actor: run.owner, agentId: run.agentId, takeLimit: () => agentCreateLimit.take(run.owner.id) },
+              {
+                store: store(),
+                actor: run.owner,
+                agentId: run.agentId,
+                place: { chatId: run.chatId, messageId: run.messageId },
+                takeLimit: () => agentCreateLimit.take(run.owner.id),
+              },
               call.args,
             );
             text = r.text;
@@ -729,7 +735,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       } else if (call.name !== GET_RECORD || !options.memory) text = 'unknown tool';
       else {
         try {
-          const record = await options.memory.readRecord({ actor: run.owner, agentId: run.agentId, chatId: run.chatId }, String(call.args['id'] ?? ''));
+          const record = await options.memory.readRecord(
+            { actor: run.owner, agentId: run.agentId, chatId: run.chatId, messageId: run.messageId },
+            String(call.args['id'] ?? ''));
           if (record) {
             text = recordResult(record);
             isError = false;
@@ -1324,9 +1332,26 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
       const limit = intParam(params, 'limit', 1, 200) ?? 50;
       const before = intParam(params, 'before', 1, Number.MAX_SAFE_INTEGER);
-      await ownChat(actor, chatId);
-      const page = ok(await store().readMessages(actor, chatId, { limit, ...(before !== undefined ? { before } : {}) }));
-      sendJson(res, 200, { messages: page.messages.map(messageJson), nextBefore: page.nextBefore });
+      // Переход из журнала (3.16, договор #229, п. 4): around — окно вокруг сообщения, after — страница новее.
+      const after = intParam(params, 'after', 0, Number.MAX_SAFE_INTEGER);
+      const around = params.get('around') ?? undefined;
+      if ([before, after, around].filter((x) => x !== undefined).length > 1) badRequest('cursor');
+      // Чтение переписки — по одному правилу с местом записи журнала (3.16): чужое и несуществующее — 404.
+      if (!(await store().transcriptOpen(actor, [chatId])).has(chatId)) throw new HttpError(404, NOT_FOUND);
+      const page = ok(
+        await store().readMessages(actor, chatId, {
+          limit,
+          ...(before !== undefined ? { before } : {}),
+          ...(after !== undefined ? { after } : {}),
+          ...(around !== undefined ? { around } : {}),
+        }),
+      );
+      sendJson(res, 200, {
+        messages: page.messages.map(messageJson),
+        nextBefore: page.nextBefore,
+        ...(page.nextAfter !== undefined ? { nextAfter: page.nextAfter } : {}),
+        ...(page.focus !== undefined ? { focus: page.focus } : {}),
+      });
       return;
     }
 
