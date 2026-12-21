@@ -1,0 +1,63 @@
+{
+  "source": "OpenAI, Models list: https://platform.openai.com/docs/api-reference/models/list",
+  "request": {
+    "method": "GET",
+    "path": "/v1/models"
+  },
+  "response": {
+    "status": 200,
+    "json": {
+      "object": "list",
+      "data": [
+        {
+          "id": "gpt-test-b",
+          "object": "model",
+          "created": 1760000000,
+          "owned_by": "openai"
+        },
+        {
+          "id": "text-embedding-3-small",
+          "object": "model",
+          "created": 1700000000,
+          "owned_by": "system"
+        },
+        {
+          "id": "gpt-test-a",
+          "object": "model",
+          "created": 1750000000,
+          "owned_by": "openai"
+        },
+        {
+          "id": "tts-1",
+          "object": "model",
+          "created": 1690000000,
+          "owned_by": "system"
+        },
+        {
+          "id": "whisper-1",
+          "object": "model",
+          "created": 1690000000,
+          "owned_by": "system"
+        },
+        {
+          "id": "dall-e-3",
+          "object": "model",
+          "created": 1690000000,
+          "owned_by": "system"
+        },
+        {
+          "id": "omni-moderation-latest",
+          "object": "model",
+          "created": 1690000000,
+          "owned_by": "system"
+        },
+        {
+          "id": "gpt-test-realtime",
+          "object": "model",
+          "created": 1690000000,
+          "owned_by": "system"
+        }
+      ]
+    }
+  }
+}

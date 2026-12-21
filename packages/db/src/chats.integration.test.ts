@@ -1,0 +1,466 @@
+// Интеграционные тесты агентов, чатов и сообщений (карточка 3.1) на настоящих PostgreSQL и OpenBao.
+// OpenBao поднимается тем же образом и настройкой, что в docker-compose.yml (как в personal-key.integration.test.ts).
+// Нет docker — тест падает, а не пропускается.
+import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import pg from 'pg';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  KeysUnavailableError,
+  MESSAGE_FORMAT_VERSION,
+  openDatabase,
+  PersonalAbsentError,
+  PersonalClosedError,
+  SEALED_CHAT_TITLE,
+  type Chats,
+  type Database,
+  type MessagePart,
+  type PersonalKeys,
+} from './index.js';
+import { memoryJournal } from './memory-journal.test.js';
+
+const url = process.env['TEST_DATABASE_URL'] ?? '';
+if (url === '' && process.env['CI']) {
+  throw new Error('TEST_DATABASE_URL не задан: в CI интеграционные тесты базы обязаны идти на настоящем PostgreSQL');
+}
+
+function compose(): string {
+  return readFileSync(new URL('../../../docker-compose.yml', import.meta.url), 'utf8');
+}
+
+function keysImage(): string {
+  const m = /^\s+image:\s+(openbao\/openbao:[^\s]+@sha256:[0-9a-f]{64})\s*$/m.exec(compose());
+  if (!m?.[1]) throw new Error('в docker-compose.yml нет образа openbao/openbao с digest');
+  return m[1];
+}
+
+function keysConfig(): string {
+  const m = /^\s+BAO_LOCAL_CONFIG:\s+'(.+)'\s*$/m.exec(compose());
+  if (!m?.[1]) throw new Error('в docker-compose.yml нет BAO_LOCAL_CONFIG');
+  return m[1];
+}
+
+async function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      srv.close(() => (typeof addr === 'object' && addr ? resolve(addr.port) : reject(new Error('нет порта'))));
+    });
+  });
+}
+
+function docker(...args: string[]): string {
+  return execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+const OWN_DB = 'system_chats_test';
+const ownUrl = (): string => {
+  const u = new URL(url);
+  u.pathname = `/${OWN_DB}`;
+  return u.toString();
+};
+const quiet = () => undefined;
+/** Метка, которая случайно в шифротексте не совпадёт (48 случайных hex-знаков). */
+const MARKER = `marker-${randomBytes(24).toString('hex')}`;
+const TITLE_MARKER = `title-${randomBytes(24).toString('hex')}`;
+
+interface Person {
+  readonly id: string;
+  readonly email: string;
+}
+
+describe.skipIf(url === '')('агенты, чаты и сообщения на настоящих PostgreSQL и OpenBao', () => {
+  const server = new pg.Client({ connectionString: url });
+  let admin: pg.Client;
+  let db: Database;
+  let journal: ReturnType<typeof memoryJournal>;
+  let keys: PersonalKeys;
+  let chats: Chats;
+  let container = '';
+  let address = '';
+  let code = '';
+  let master: Person;
+  let alice: Person;
+  let bob: Person;
+  let aliceChat = '';
+
+  async function waitKeys(): Promise<void> {
+    for (let i = 0; i < 100; i += 1) {
+      try {
+        const r = await fetch(`${address}/v1/sys/seal-status`);
+        if (r.status === 200) return;
+      } catch {
+        // ещё стартует
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    throw new Error('OpenBao не поднялся за 20 с');
+  }
+
+  async function person(email: string): Promise<Person> {
+    const r = await admin.query<{ id: string }>('INSERT INTO "user" ("name", "email", "emailVerified") VALUES ($1, $1, true) RETURNING "id"', [email]);
+    return { id: r.rows[0]?.id ?? '', email };
+  }
+
+  /** Весь текст строк таблицы (включая bytea как hex и как текст) — для проверки «открытого текста в базе нет». */
+  async function tableText(table: string): Promise<string> {
+    const r = await admin.query<{ t: string }>(`SELECT row_to_json(x)::text AS t FROM "${table}" x`);
+    const bytes = await admin.query<{ t: string }>(
+      table === 'chat_message'
+        ? `SELECT coalesce(convert_from("sealed", 'UTF8'), '') AS t FROM "chat_message"`
+        : table === 'chat'
+          ? `SELECT coalesce(convert_from("titleSealed", 'UTF8'), '') AS t FROM "chat"`
+          : `SELECT '' AS t`,
+    );
+    return [...r.rows, ...bytes.rows].map((x) => x.t).join('\n');
+  }
+
+  beforeAll(async () => {
+    const port = await freePort();
+    address = `http://127.0.0.1:${port}`;
+    container = docker('run', '-d', '-p', `127.0.0.1:${port}:8200`, '-e', `BAO_LOCAL_CONFIG=${keysConfig()}`,
+      '--memory', '128m', '--memory-swap', '128m', keysImage(), 'server');
+    await waitKeys();
+    await server.connect();
+    await server.query(`DROP DATABASE IF EXISTS ${OWN_DB} WITH (FORCE)`);
+    await server.query(`CREATE DATABASE ${OWN_DB}`);
+    admin = new pg.Client({ connectionString: ownUrl() });
+    await admin.connect();
+    db = openDatabase({ connectionString: ownUrl() }, { log: quiet });
+    await db.migrate();
+    journal = memoryJournal();
+    keys = db.openPersonalKeys(journal, { address });
+    chats = db.openChats(journal, keys);
+    master = await person('master@example.invalid');
+    alice = await person('alice@example.invalid');
+    bob = await person('bob@example.invalid');
+    await admin.query('INSERT INTO "installation" ("masterUserId") VALUES ($1)', [master.id]);
+  }, 120_000);
+
+  afterAll(async () => {
+    if (container !== '') docker('rm', '-f', '-v', container);
+    await db?.close();
+    await admin?.end();
+    await server.query(`DROP DATABASE IF EXISTS ${OWN_DB} WITH (FORCE)`);
+    await server.end();
+  });
+
+  it('без ключа личного: чат создаётся без названия, сообщение личного чата — PersonalAbsentError', async () => {
+    const c = await chats.createChat(bob);
+    if (!c.ok) throw new Error(c.error);
+    await expect(chats.appendMessage(bob, c.value.id, { role: 'person', parts: [{ type: 'text', text: 'x' }] })).rejects.toBeInstanceOf(
+      PersonalAbsentError,
+    );
+    // Без хранилища вовсе — понятная ошибка шва, а не падение.
+    const noKeys = db.openChats(journal);
+    await expect(noKeys.appendMessage(bob, c.value.id, { role: 'person', parts: [] })).rejects.toBeInstanceOf(KeysUnavailableError);
+    const created = await keys.create({ id: master.id, email: master.email });
+    if (!created.ok) throw new Error(created.error);
+    code = created.code;
+  }, 60_000);
+
+  it('агент по умолчанию: один на человека, и при одновременных первых обращениях; создание — в журнале', async () => {
+    journal.records.length = 0;
+    const [a, b, c] = await Promise.all([chats.defaultAgent(alice), chats.defaultAgent(alice), chats.defaultAgent(alice)]);
+    expect(a.id).toBe(b.id);
+    expect(b.id).toBe(c.id);
+    expect(a).toMatchObject({ ownerId: alice.id, isDefault: true, connectionId: null, model: null });
+    const created = journal.records.filter((e) => e.action === 'thing.created');
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({ person: { id: alice.id, label: alice.email }, object: { type: 'thing', id: a.id }, change: { kind: { after: 'agent' } } });
+    const named = await chats.createAgent(alice, { name: '  Помощник  ' });
+    expect(named).toMatchObject({ ok: true, value: { name: 'Помощник', isDefault: false } });
+    expect((await chats.listAgents(alice)).map((x) => x.isDefault)).toEqual([true, false]);
+    // У другого человека агентов alice нет: свой список — только свои.
+    const bobAgents = await chats.listAgents(bob);
+    const aliceIds = (await chats.listAgents(alice)).map((x) => x.id);
+    expect(bobAgents.every((x) => x.ownerId === bob.id)).toBe(true);
+    expect(bobAgents.some((x) => aliceIds.includes(x.id))).toBe(false);
+    expect(await chats.createAgent(alice, { name: '' })).toEqual({ ok: false, error: 'bad-name' });
+  });
+
+  it('личный чат: название зашифровано, в журнале без названия; чужого агента взять нельзя', async () => {
+    journal.records.length = 0;
+    const c = await chats.createChat(alice, { title: TITLE_MARKER });
+    if (!c.ok) throw new Error(c.error);
+    aliceChat = c.value.id;
+    expect(c.value).toMatchObject({ ownerId: alice.id, personal: true, title: TITLE_MARKER, agentId: (await chats.defaultAgent(alice)).id });
+    expect(JSON.stringify(journal.records)).not.toContain(TITLE_MARKER);
+    expect(journal.records.find((e) => e.action === 'thing.created')?.change).toEqual({ kind: { after: 'chat' }, visibility: { after: 'personal' } });
+    const thing = await admin.query<{ title: string; personalOrigin: boolean }>('SELECT "title", "personalOrigin" FROM "thing" WHERE "id" = $1', [aliceChat]);
+    expect(thing.rows[0]).toEqual({ title: SEALED_CHAT_TITLE, personalOrigin: true });
+    expect(await chats.getChat(alice, aliceChat)).toMatchObject({ ok: true, value: { title: TITLE_MARKER } });
+    const bobAgent = await chats.defaultAgent(bob);
+    expect(await chats.createChat(alice, { agentId: bobAgent.id })).toEqual({ ok: false, error: 'bad-agent' });
+    expect(await chats.createChat(alice, { personal: false })).toEqual({ ok: false, error: 'bad-title' });
+  });
+
+  it('формат версии 1: все виды частей туда и обратно; неизвестный вид и лишнее поле — отказ', async () => {
+    const parts: MessagePart[] = [
+      { type: 'text', text: `привет ${MARKER}` },
+      { type: 'tool-call', id: 'call_1', name: 'find_record', args: { q: MARKER, n: 3, deep: { ok: true } } },
+      { type: 'tool-result', callId: 'call_1', isError: false, parts: [{ type: 'text', text: `найдено ${MARKER}` }] },
+      { type: 'reasoning', text: `думаю ${MARKER}`, opaque: { provider: 'anthropic', data: `sig-${MARKER}` } },
+      { type: 'reasoning', opaque: { provider: 'openai', data: 'enc' } },
+    ];
+    const r = await chats.appendMessage(alice, aliceChat, {
+      role: 'agent',
+      parts,
+      responder: { provider: 'anthropic', model: 'claude-x' },
+      usage: { input: 120, output: 45, extra: { cacheRead: 7 } },
+    });
+    if (!r.ok) throw new Error(r.error);
+    expect(r.value.seq).toBe(1);
+    const page = await chats.readMessages(alice, aliceChat);
+    if (!page.ok) throw new Error(page.error);
+    expect(page.value.messages[0]).toMatchObject({
+      role: 'agent',
+      status: 'done',
+      parts,
+      formatVersion: MESSAGE_FORMAT_VERSION,
+      responder: { connectionId: null, provider: 'anthropic', model: 'claude-x' },
+      usage: { input: 120, output: 45, extra: { cacheRead: 7 } },
+      authorId: null,
+    });
+    const bad = (p: unknown) => chats.appendMessage(alice, aliceChat, { role: 'person', parts: [p] });
+    expect(await bad({ type: 'image', url: 'x' })).toEqual({ ok: false, error: 'bad-parts' });
+    expect(await bad({ type: 'text', text: 'x', extra: 1 })).toEqual({ ok: false, error: 'bad-parts' });
+    expect(await bad({ type: 'reasoning' })).toEqual({ ok: false, error: 'bad-parts' });
+    expect(await bad({ type: 'reasoning', opaque: { provider: 'other', data: 'x' } })).toEqual({ ok: false, error: 'bad-parts' });
+    expect(await chats.appendMessage(alice, aliceChat, { role: 'robot', parts: [] })).toEqual({ ok: false, error: 'bad-role' });
+    expect(await chats.appendMessage(alice, aliceChat, { role: 'agent', parts: [], status: 'error' })).toEqual({ ok: false, error: 'bad-reason' });
+    expect(await chats.appendMessage(alice, aliceChat, { role: 'agent', parts: [], usage: { input: -1 } })).toEqual({ ok: false, error: 'bad-usage' });
+    const own = await chats.appendMessage(alice, aliceChat, { role: 'person', parts: [{ type: 'text', text: 'я' }] });
+    if (!own.ok) throw new Error(own.error);
+    const mine = await chats.readMessages(alice, aliceChat, { limit: 1 });
+    expect(mine.ok && mine.value.messages[0]).toMatchObject({ role: 'person', authorId: alice.id, seq: 2 });
+  });
+
+  it('в базе нет открытого текста личного чата: ни содержимого, ни названия', async () => {
+    for (const table of ['chat_message', 'chat', 'thing']) {
+      const text = await tableText(table);
+      expect(text).not.toContain(MARKER);
+      expect(text).not.toContain(TITLE_MARKER);
+    }
+    const raw = await admin.query<{ sealed: Buffer | null; parts: unknown }>('SELECT "sealed", "parts" FROM "chat_message" WHERE "chatId" = $1', [aliceChat]);
+    expect(raw.rows.every((r) => r.parts === null && r.sealed !== null && r.sealed.toString('utf8').startsWith('vault:v1:'))).toBe(true);
+  });
+
+  it('чужой личный чат не получает никто, и Мастер тоже: ни одной функцией шва', async () => {
+    for (const who of [master, bob]) {
+      expect(await chats.getChat(who, aliceChat)).toEqual({ ok: false, error: 'not-found' });
+      expect(await chats.readMessages(who, aliceChat)).toEqual({ ok: false, error: 'not-found' });
+      expect(await chats.appendMessage(who, aliceChat, { role: 'person', parts: [] })).toEqual({ ok: false, error: 'not-found' });
+      const list = await chats.listChats(who);
+      expect(list.ok && list.value.chats.map((c) => c.id)).not.toContain(aliceChat);
+      expect(await chats.listAgents(who)).not.toContainEqual(expect.objectContaining({ ownerId: alice.id }));
+    }
+    const streaming = await chats.appendMessage(alice, aliceChat, { role: 'agent', parts: [], status: 'streaming' });
+    if (!streaming.ok) throw new Error(streaming.error);
+    expect(await chats.updateMessage(master, streaming.value.id, { status: 'done' })).toEqual({ ok: false, error: 'not-found' });
+    expect(await chats.updateMessage(alice, streaming.value.id, { status: 'done' })).toMatchObject({ ok: true });
+    // Вещи: личный чат и агент другого человека Мастеру не видны и в общем списке вещей.
+    const things = await db.openThings(journal).list(master);
+    expect(things.map((t) => t.id)).not.toContain(aliceChat);
+  });
+
+  it('неличный чат: части лежат открыто, Мастер его открывает по правилу вещей', async () => {
+    const c = await chats.createChat(alice, { personal: false, title: 'Общий разбор' });
+    if (!c.ok) throw new Error(c.error);
+    expect(c.value).toMatchObject({ personal: false, title: 'Общий разбор' });
+    const r = await chats.appendMessage(alice, c.value.id, { role: 'person', parts: [{ type: 'text', text: 'открыто' }] });
+    expect(r.ok).toBe(true);
+    const raw = await admin.query<{ sealed: Buffer | null; parts: unknown }>('SELECT "sealed", "parts" FROM "chat_message" WHERE "chatId" = $1', [c.value.id]);
+    expect(raw.rows[0]).toEqual({ sealed: null, parts: { parts: [{ type: 'text', text: 'открыто' }] } });
+    expect(await chats.getChat(master, c.value.id)).toMatchObject({ ok: true });
+    expect(await chats.getChat(bob, c.value.id)).toEqual({ ok: false, error: 'not-found' });
+    // Писать в чужой чат, даже открытый, нельзя (общие чаты — этап 9).
+    expect(await chats.appendMessage(master, c.value.id, { role: 'person', parts: [] })).toEqual({ ok: false, error: 'forbidden' });
+  });
+
+  it('сообщение правится, только пока «идёт»: поток, затем «стоп»; после завершения — finished', async () => {
+    const s = await chats.appendMessage(alice, aliceChat, { role: 'agent', parts: [], status: 'streaming', responder: { provider: 'openai', model: 'm' } });
+    if (!s.ok) throw new Error(s.error);
+    const mid = await chats.updateMessage(alice, s.value.id, { parts: [{ type: 'text', text: 'час' }] });
+    expect(mid).toMatchObject({ ok: true, value: { status: 'streaming', parts: [{ type: 'text', text: 'час' }], responder: { provider: 'openai', model: 'm' } } });
+    const stop = await chats.updateMessage(alice, s.value.id, { parts: [{ type: 'text', text: 'часть' }], status: 'stopped', usage: { input: 10, output: 2 } });
+    expect(stop).toMatchObject({ ok: true, value: { status: 'stopped', parts: [{ type: 'text', text: 'часть' }], usage: { input: 10, output: 2, extra: null } } });
+    expect(await chats.updateMessage(alice, s.value.id, { parts: [{ type: 'text', text: 'ещё' }] })).toEqual({ ok: false, error: 'finished' });
+    expect(await chats.updateMessage(alice, s.value.id, { status: 'streaming' })).toEqual({ ok: false, error: 'finished' });
+    const e = await chats.appendMessage(alice, aliceChat, { role: 'agent', parts: [], status: 'streaming' });
+    if (!e.ok) throw new Error(e.error);
+    expect(await chats.updateMessage(alice, e.value.id, { status: 'error' })).toEqual({ ok: false, error: 'bad-reason' });
+    expect(await chats.updateMessage(alice, e.value.id, { status: 'error', errorReason: 'no-funds' })).toMatchObject({
+      ok: true,
+      value: { status: 'error', errorReason: 'no-funds' },
+    });
+    expect(await chats.updateMessage(alice, e.value.id, { status: 'done' })).toEqual({ ok: false, error: 'finished' });
+    // Завершённое сообщение, добавленное сразу готовым, тоже не правится.
+    const done = await chats.appendMessage(alice, aliceChat, { role: 'person', parts: [] });
+    if (!done.ok) throw new Error(done.error);
+    expect(await chats.updateMessage(alice, done.value.id, { parts: [] })).toEqual({ ok: false, error: 'finished' });
+  });
+
+  it('хранилище заперто: запись и чтение личного чата — PersonalClosedError, список — без названий; после кода всё снова читается', async () => {
+    docker('restart', container);
+    await waitKeys();
+    await expect(chats.appendMessage(alice, aliceChat, { role: 'person', parts: [{ type: 'text', text: 'x' }] })).rejects.toBeInstanceOf(PersonalClosedError);
+    await expect(chats.readMessages(alice, aliceChat)).rejects.toBeInstanceOf(PersonalClosedError);
+    await expect(chats.getChat(alice, aliceChat)).rejects.toBeInstanceOf(PersonalClosedError);
+    await expect(chats.createChat(alice, { title: 'новый' })).rejects.toBeInstanceOf(PersonalClosedError);
+    const list = await chats.listChats(alice);
+    if (!list.ok) throw new Error(list.error);
+    expect(list.value.chats.find((c) => c.id === aliceChat)).toMatchObject({ title: null, titleHidden: true });
+    expect(await keys.open(code, { id: master.id, email: master.email })).toEqual({ ok: true });
+    const again = await chats.listChats(alice);
+    expect(again.ok && again.value.chats.find((c) => c.id === aliceChat)).toMatchObject({ title: TITLE_MARKER, titleHidden: false });
+    expect((await chats.readMessages(alice, aliceChat)).ok).toBe(true);
+  }, 60_000);
+
+  it('одно сообщение по id: те же права, что у страницы; чужой чат и чужой id — not-found', async () => {
+    const m = await chats.appendMessage(alice, aliceChat, { role: 'person', parts: [{ type: 'text', text: 'одно' }] });
+    if (!m.ok) throw new Error(m.error);
+    expect(await chats.getMessage(alice, aliceChat, m.value.id)).toMatchObject({ ok: true, value: { id: m.value.id, parts: [{ type: 'text', text: 'одно' }] } });
+    expect(await chats.getMessage(master, aliceChat, m.value.id)).toEqual({ ok: false, error: 'not-found' });
+    const other = await chats.createChat(alice, { title: 'другой' });
+    if (!other.ok) throw new Error(other.error);
+    expect(await chats.getMessage(alice, other.value.id, m.value.id)).toEqual({ ok: false, error: 'not-found' });
+    expect(await chats.getMessage(alice, aliceChat, 'не-id')).toEqual({ ok: false, error: 'not-found' });
+  });
+
+  it('старт сервера: идущие сообщения → ошибка interrupted, при запертом хранилище, без записи в журнал', async () => {
+    const a = await chats.appendMessage(alice, aliceChat, { role: 'agent', parts: [{ type: 'text', text: 'обрыв' }], status: 'streaming' });
+    const b = await chats.appendMessage(alice, aliceChat, { role: 'agent', parts: [], status: 'streaming' });
+    if (!a.ok || !b.ok) throw new Error('не добавлено');
+    const sealedBefore = await admin.query<{ sealed: Buffer }>('SELECT "sealed" FROM "chat_message" WHERE "id" = $1', [a.value.id]);
+    docker('restart', container);
+    await waitKeys();
+    journal.records.length = 0;
+    expect(await chats.interruptStreaming()).toBe(2);
+    expect(await chats.interruptStreaming()).toBe(0);
+    expect(journal.records).toHaveLength(0);
+    const rows = await admin.query<{ id: string; status: string; errorReason: string; sealed: Buffer }>(
+      'SELECT "id", "status", "errorReason", "sealed" FROM "chat_message" WHERE "id" = ANY($1::uuid[])',
+      [[a.value.id, b.value.id]],
+    );
+    expect(rows.rows.map((r) => [r.status, r.errorReason])).toEqual([
+      ['error', 'interrupted'],
+      ['error', 'interrupted'],
+    ]);
+    // Содержимое не тронуто.
+    expect(rows.rows.find((r) => r.id === a.value.id)?.sealed.equals(sealedBefore.rows[0]?.sealed as Buffer)).toBe(true);
+    expect(await keys.open(code, { id: master.id, email: master.email })).toEqual({ ok: true });
+    expect(await chats.getMessage(alice, aliceChat, a.value.id)).toMatchObject({
+      ok: true,
+      value: { status: 'error', errorReason: 'interrupted', parts: [{ type: 'text', text: 'обрыв' }] },
+    });
+  }, 60_000);
+
+  it('размер страницы NaN, бесконечность — страница по умолчанию, а не ошибка базы', async () => {
+    const list = await chats.listChats(alice, { limit: Number.NaN });
+    expect(list.ok).toBe(true);
+    const page = await chats.readMessages(alice, aliceChat, { limit: Number.POSITIVE_INFINITY });
+    expect(page.ok && page.value.messages.length).toBeGreaterThan(0);
+    const nan = await chats.readMessages(alice, aliceChat, { limit: Number.NaN });
+    expect(nan.ok && nan.value.messages.length).toBeGreaterThan(0);
+  });
+
+  it('пакетная расшифровка: ошибка одного элемента или неполный ответ хранилища — KeysUnavailableError, а не чужие данные', async () => {
+    // Подмена ответа хранилища: настоящий ответ, у которого испорчен один элемент batch_results.
+    let mode: 'item-error' | 'short' = 'item-error';
+    const spoiled: typeof fetch = async (input, init) => {
+      const res = await fetch(input, init);
+      const target = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!target.includes('/decrypt/') || typeof init?.body !== 'string' || !init.body.includes('batch_input')) return res;
+      const body = (await res.json()) as { data: { batch_results: { plaintext?: string; error?: string }[] } };
+      const results = body.data.batch_results;
+      if (mode === 'item-error') results[results.length - 1] = { error: 'cipher: message authentication failed' };
+      else results.pop();
+      return new Response(JSON.stringify(body), { status: res.status, headers: res.headers });
+    };
+    const spoiledKeys = db.openPersonalKeys(journal, { address, fetch: spoiled });
+    const spoiledChats = db.openChats(journal, spoiledKeys);
+    await expect(spoiledChats.readMessages(alice, aliceChat, { limit: 5 })).rejects.toBeInstanceOf(KeysUnavailableError);
+    mode = 'short';
+    await expect(spoiledChats.readMessages(alice, aliceChat, { limit: 5 })).rejects.toBeInstanceOf(KeysUnavailableError);
+    // Без подмены тот же запрос читается.
+    expect((await chats.readMessages(alice, aliceChat, { limit: 5 })).ok).toBe(true);
+  });
+
+  it('чат на 5000 сообщений читается страницами по 200: всё по порядку, без пропусков и повторов', async () => {
+    const c = await chats.createChat(alice, { title: 'длинный' });
+    if (!c.ok) throw new Error(c.error);
+    const N = 5000;
+    for (let i = 1; i <= N; i += 1) {
+      const r = await chats.appendMessage(alice, c.value.id, { role: i % 2 ? 'person' : 'agent', parts: [{ type: 'text', text: `№${i}` }] });
+      if (!r.ok) throw new Error(r.error);
+    }
+    const seen: number[] = [];
+    let before: number | undefined;
+    let pages = 0;
+    for (;;) {
+      const page = await chats.readMessages(alice, c.value.id, before === undefined ? { limit: 200 } : { before, limit: 200 });
+      if (!page.ok) throw new Error(page.error);
+      pages += 1;
+      for (const m of page.value.messages) {
+        expect(m.parts).toEqual([{ type: 'text', text: `№${m.seq}` }]);
+        seen.push(m.seq);
+      }
+      if (page.value.nextBefore === null) break;
+      before = page.value.nextBefore;
+    }
+    expect(pages).toBe(25);
+    expect(seen).toEqual(Array.from({ length: N }, (_, i) => N - i));
+    expect(await chats.readMessages(alice, c.value.id, { before: 0 })).toEqual({ ok: false, error: 'bad-cursor' });
+  }, 600_000);
+
+  it('список чатов страницами по курсору; кривой курсор — отказ', async () => {
+    const first = await chats.listChats(alice, { limit: 2 });
+    if (!first.ok) throw new Error(first.error);
+    expect(first.value.chats).toHaveLength(2);
+    const ids = first.value.chats.map((c) => c.id);
+    let cursor = first.value.nextCursor;
+    while (cursor !== null) {
+      const next = await chats.listChats(alice, { limit: 2, cursor });
+      if (!next.ok) throw new Error(next.error);
+      ids.push(...next.value.chats.map((c) => c.id));
+      cursor = next.value.nextCursor;
+    }
+    const all = await admin.query<{ id: string }>('SELECT "id" FROM "chat" WHERE "ownerId" = $1', [alice.id]);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect([...ids].sort()).toEqual(all.rows.map((r) => r.id).sort());
+    expect(await chats.listChats(alice, { cursor: 'кривой' })).toEqual({ ok: false, error: 'bad-cursor' });
+  });
+
+  it('курсор списка чатов не теряет микросекунды: три чата в одной миллисекунде по одному на страницу — все, по порядку, без повторов', async () => {
+    const carol = await person('carol@example.invalid');
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const c = await chats.createChat(carol);
+      if (!c.ok) throw new Error(c.error);
+      ids.push(c.value.id);
+    }
+    // Одна миллисекунда .123, разные микросекунды: 401, 402, 403.
+    for (const [i, id] of ids.entries()) {
+      await admin.query(`UPDATE "chat" SET "createdAt" = $2::timestamptz, "lastMessageAt" = NULL WHERE "id" = $1`, [id, `2030-01-01T00:00:00.12340${i + 1}Z`]);
+    }
+    const seen: string[] = [];
+    let cursor: string | null | undefined;
+    for (let page = 0; page < 10; page += 1) {
+      const r = await chats.listChats(carol, cursor ? { limit: 1, cursor } : { limit: 1 });
+      if (!r.ok) throw new Error(r.error);
+      seen.push(...r.value.chats.map((c) => c.id));
+      cursor = r.value.nextCursor;
+      if (cursor === null) break;
+    }
+    // Новые раньше: 403, 402, 401.
+    expect(seen).toEqual([...ids].reverse());
+    // Курсор с временем без микросекунд (как отдал бы Date) — отказ, а не тихая потеря строк.
+    const ms = Buffer.from(JSON.stringify(['2030-01-01T00:00:00.123Z', ids[0]]), 'utf8').toString('base64url');
+    expect(await chats.listChats(carol, { cursor: ms })).toEqual({ ok: false, error: 'bad-cursor' });
+  });
+});

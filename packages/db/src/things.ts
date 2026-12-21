@@ -138,7 +138,7 @@ function cleanIds(v: unknown): string[] | null {
  *     любой её предок по дереву (Т16.31), Мастер ($master = true).
  * Участник проекта — с проектами (этап 9); поле projectId пока всегда пусто.
  */
-function opens(t: string, viewer: string, master: string): string {
+export function opens(t: string, viewer: string, master: string): string {
   return `(
     ${t}."authorId" = ${viewer}
     OR (NOT ${t}."personalOrigin" AND (
