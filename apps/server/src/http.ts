@@ -26,9 +26,14 @@ export function clientIp(req: IncomingMessage): string {
   return req.socket.remoteAddress ?? 'unknown';
 }
 
+/** Пришёл ли запрос по https: за туннелем — по X-Forwarded-Proto (сервер слушает только туннель). */
+export function isHttps(req: IncomingMessage): boolean {
+  return req.headers['x-forwarded-proto'] === 'https';
+}
+
 /** Адрес Системы, каким его видит браузер (за туннелем — https по X-Forwarded-Proto). */
 export function requestOrigin(req: IncomingMessage): string {
-  const proto = req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+  const proto = isHttps(req) ? 'https' : 'http';
   const host = req.headers.host ?? 'localhost';
   return `${proto}://${host}`;
 }

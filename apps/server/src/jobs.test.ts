@@ -44,7 +44,7 @@ afterAll(async () => {
 });
 
 const as = (who: string | null, path: string, init: RequestInit = {}): Promise<Response> =>
-  fetch(base + path, { ...init, headers: { ...(who ? { cookie: `system-stub-user=${who}` } : { cookie: 'system-stub-user=nobody!' }), ...init.headers } });
+  fetch(base + path, { ...init, headers: { ...(who ? { cookie: `system-stub-user=${who}` } : { cookie: 'system-stub-user=nobody!' }), origin: base, ...init.headers } });
 const post = (who: string | null, body = '{}', type = 'application/json'): Promise<Response> =>
   as(who, '/api/system/jobs/selftest', { method: 'POST', body, headers: { 'Content-Type': type } });
 
