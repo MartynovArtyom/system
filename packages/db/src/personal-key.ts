@@ -521,6 +521,27 @@ export async function keysInitialized(options: KeysRestoreOptions): Promise<bool
  * Хранилище ключей создано временным ключом, но снимок в него не загрузился и после повторов (#154, 7897169446):
  * временный ключ потерян вместе с вызовом, хранилище остаётся созданным и непустым. Команда restore — код выхода 5.
  */
+/** Сколько символов текста ошибки хранилища попадает в сообщение о сбое подъёма. */
+export const KEYS_ERROR_TEXT_MAX = 200;
+
+/**
+ * Код ответа и первая строка errors из ответа хранилища для сообщения о сбое подъёма (карточка 2.25): по нему видно,
+ * какой из случаев отказа был. Секреты вызова (временный ключ в base64 и hex, корневой доступ) вырезаются до обрезки, управляющие
+ * символы заменяются пробелом, длина — не больше KEYS_ERROR_TEXT_MAX.
+ */
+export function baoFailure(r: { status: number; body: Record<string, unknown> | null }, secrets: readonly string[] = []): string {
+  const errors = r.body?.['errors'];
+  const first = Array.isArray(errors) ? errors.find((e): e is string => typeof e === 'string' && e.trim() !== '') : undefined;
+  if (first === undefined) return `ответ ${r.status}`;
+  let text = first;
+  // Длинные первыми: короткий секрет внутри длинного не оставит хвост длинного.
+  for (const secret of [...secrets].sort((x, y) => y.length - x.length)) if (secret !== '') text = text.split(secret).join('***');
+  text = [...text].map((c) => (c.charCodeAt(0) < 0x20 || c === '\u007f' ? ' ' : c)).join('').replace(/ {2,}/g, ' ').trim();
+  const chars = [...text];
+  if (chars.length > KEYS_ERROR_TEXT_MAX) text = `${chars.slice(0, KEYS_ERROR_TEXT_MAX).join('')}…`;
+  return `ответ ${r.status}: ${text}`;
+}
+
 export class KeysRestoreFailedError extends Error {
   readonly code = 'KEYS_RESTORE_FAILED';
   constructor(readonly step: 'create' | 'open' | 'active' | 'load', detail: string) {
@@ -552,8 +573,12 @@ export async function restoreKeysSnapshot(
   if (init.status === 400) throw new KeysNotEmptyError();
   const keys = init.body?.['keys_base64'];
   const root = init.body?.['root_token'];
+  // Всё секретное из ответа на создание (ключ в base64 и hex, корневой доступ) не попадает в текст ошибок подъёма.
+  const secrets = [keys, init.body?.['keys'], root]
+    .flatMap((v) => (Array.isArray(v) ? (v as unknown[]) : [v]))
+    .filter((v): v is string => typeof v === 'string' && v !== '');
   if (init.status !== 200 || !Array.isArray(keys) || typeof keys[0] !== 'string' || typeof root !== 'string') {
-    throw new KeysRestoreFailedError('create', `ответ ${init.status}`);
+    throw new KeysRestoreFailedError('create', baoFailure(init, secrets));
   }
   const tempKey = keys[0];
   const activeLimit = options.activeTimeoutMs ?? INIT_TIMEOUT_MS;
@@ -562,26 +587,26 @@ export async function restoreKeysSnapshot(
     let step: KeysRestoreFailedError['step'] = 'open';
     try {
       const status = await rawBao(options, 'GET', 'sys/seal-status');
-      if (status.status !== 200) throw new KeysRestoreFailedError('open', `состояние: ответ ${status.status}`);
+      if (status.status !== 200) throw new KeysRestoreFailedError('open', `состояние: ${baoFailure(status, secrets)}`);
       if (status.body?.['sealed'] !== false) {
         const unseal = await rawBao(options, 'PUT', 'sys/unseal', { json: { key: tempKey } });
-        if (unseal.status !== 200 || unseal.body?.['sealed'] !== false) throw new KeysRestoreFailedError('open', `ответ ${unseal.status}`);
+        if (unseal.status !== 200 || unseal.body?.['sealed'] !== false) throw new KeysRestoreFailedError('open', baoFailure(unseal, secrets));
       }
       step = 'active';
       const until = Date.now() + activeLimit;
       for (;;) {
         const h = await rawBao(options, 'GET', 'sys/health');
         if (h.status === 200) break;
-        if (Date.now() >= until) throw new KeysRestoreFailedError('active', `ответ ${h.status}`);
+        if (Date.now() >= until) throw new KeysRestoreFailedError('active', baoFailure(h, secrets));
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
       step = 'load';
       const load = await rawBao(options, 'POST', `${SNAPSHOT_PATH}-force`, { bytes }, root, SNAPSHOT_TIMEOUT_MS);
-      if (load.status !== 204 && load.status !== 200) throw new KeysRestoreFailedError('load', `ответ ${load.status}`);
+      if (load.status !== 204 && load.status !== 200) throw new KeysRestoreFailedError('load', baoFailure(load, secrets));
       // После загрузки хранилище заперто ключом из снимка, то есть прежним кодом личного.
       const after = await rawBao(options, 'GET', 'sys/seal-status');
       if (after.status !== 200 || after.body?.['initialized'] !== true || after.body['sealed'] !== true) {
-        throw new KeysRestoreFailedError('load', `после загрузки: ответ ${after.status}`);
+        throw new KeysRestoreFailedError('load', `после загрузки: ${baoFailure(after, secrets)}`);
       }
       return;
     } catch (err) {
