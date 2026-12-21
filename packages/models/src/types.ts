@@ -2,7 +2,7 @@
 // Части сообщения — формат версии 1 из карточки 3.1 (#183): text, tool-call, tool-result, reasoning.
 // Адаптер поставщика переводит этот вид в запрос своего API и обратно; история остаётся в формате Системы.
 
-/** Поставщики общего вида. google и openai-compatible принимает карточка 3.6; адаптеры здесь — anthropic и openai. */
+/** Поставщики общего вида (адаптеры всех четырёх — карточки 3.2 и 3.6). */
 export const PROVIDERS = ['anthropic', 'openai', 'google', 'openai-compatible'] as const;
 export type Provider = (typeof PROVIDERS)[number];
 
