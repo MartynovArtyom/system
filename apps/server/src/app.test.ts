@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { Auth, Database, Journal, People, Things } from '@system/db';
+import type { Auth, Chats, Database, Journal, People, Things } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler, migrateWithRetry, resolveVersion, startServer } from './app.js';
 
@@ -15,11 +15,12 @@ const unusedThings = new Proxy({} as Things, {
 });
 
 /** Подставная база для модульных тестов: настоящая проверяется в packages/db (интеграционные тесты). */
-function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigration?: boolean } = {}): Database & { migrations: number } {
+function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigration?: boolean } = {}): Database & { migrations: number; interrupted: number } {
   let left = opts.failMigrations ?? 0;
   const tiles = new Map<string, string[]>();
   const db = {
     migrations: 0,
+    interrupted: 0,
     userLanguage: { get: async () => undefined, set: async () => undefined, setIfAbsent: async (_id: string, l: string) => l },
     openAppearance: () => ({ get: async () => undefined, set: async () => undefined }),
     tiles: {
@@ -97,10 +98,14 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
       setDefaultModel: async () => ({ ok: false as const, error: 'not-found' as const }),
       secret: async () => ({ ok: false as const, error: 'not-found' as const }),
     }),
-    // Чаты (карточка 3.1): сервер их ещё не открывает (адреса — карточка 3.4).
-    openChats: () => {
-      throw new Error('openChats не вызывается');
-    },
+    // Чаты (карточка 3.4): при старте — только отметка оборванных ответов; остальное в этом тесте не нужно.
+    openChats: () =>
+      ({
+        interruptStreaming: async () => {
+          db.interrupted += 1;
+          return 0;
+        },
+      }) as unknown as Chats,
     async close() {},
   };
   return db;
@@ -145,6 +150,8 @@ describe('старт сервера', () => {
     const { server, version } = await startServer({ SYSTEM_VERSION: SHA, PORT: '0', HOST: '127.0.0.1' }, db, quiet);
     try {
       expect(db.migrations).toBe(1);
+      // Карточка 3.4: оборванные прошлым запуском ответы отмечаются до приёма запросов.
+      expect(db.interrupted).toBe(1);
       expect(version).toBe(SHA);
       const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/health`);
       expect(await res.json()).toEqual({ status: 'ok', version: SHA });
