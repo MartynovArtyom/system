@@ -729,7 +729,6 @@ const dict = {
   'chatError_personal-closed': { en: 'The key store is locked: the Master must enter the personal data code.', uk: 'Сховище ключів замкнене: Майстер має ввести код особистого.' },
   'chatError_not-created': { en: 'The Master has not created the personal data code yet.', uk: 'Майстер ще не створив код особистого.' },
   'chatError_too-many': { en: 'Too many messages at once. Wait a little and try again.', uk: 'Забагато повідомлень одразу. Зачекайте трохи і спробуйте ще раз.' },
-  'chatError_address-refused': { en: 'The model address leads into an internal network or is closed. Check the connection in Settings → Models.', uk: 'Адреса моделі веде у внутрішню мережу або закрита. Перевірте підключення в Налаштування → Моделі.' },
   chatError_busy: { en: 'The agent is still answering in this chat.', uk: 'Агент ще відповідає в цьому чаті.' },
   'chatError_bad-request': { en: 'The message is empty or too long.', uk: 'Повідомлення порожнє або задовге.' },
   chatError_failed: { en: 'Something went wrong. Try again.', uk: 'Щось пішло не так. Спробуйте ще раз.' },
