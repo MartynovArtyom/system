@@ -1,0 +1,18 @@
+{
+  "source": "OpenAI, error codes: https://developers.openai.com/api/docs/guides/error-codes",
+  "request": {
+    "method": "GET",
+    "path": "/v1/models"
+  },
+  "response": {
+    "status": 429,
+    "json": {
+      "error": {
+        "message": "Your project API key reached its monthly hard spend limit.",
+        "type": "insufficient_quota",
+        "param": null,
+        "code": "api_key_spend_limit_exceeded"
+      }
+    }
+  }
+}
