@@ -1,4 +1,4 @@
-// Слой моделей (карточка 3.2): адаптеры на записанных ответах поставщиков. Живых запросов и настоящих ключей нет.
+// Слой моделей (карточки 3.2 и 3.6): адаптеры на записанных ответах поставщиков. Живых запросов и настоящих ключей нет.
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
@@ -6,6 +6,7 @@ import {
   isModelError,
   ModelError,
   toAnthropicMessages,
+  toGoogleContents,
   toOpenAIMessages,
   type ModelAdapter,
   type ModelMessage,
@@ -28,6 +29,11 @@ function openai(names: string[], hangAfter?: number, baseUrl?: string): { adapte
     ? createAdapter({ provider: 'openai-compatible', key: KEY, baseUrl }, { fetch: r.fetch })
     : createAdapter({ provider: 'openai', key: KEY }, { fetch: r.fetch });
   return { adapter, seen: r.seen };
+}
+
+function google(names: string[], hangAfter?: number): { adapter: ModelAdapter; seen: ReturnType<typeof replay>['seen'] } {
+  const r = replay(names, hangAfter === undefined ? {} : { hangAfter });
+  return { adapter: createAdapter({ provider: 'google', key: KEY }, { fetch: r.fetch }), seen: r.seen };
 }
 
 async function collect(it: AsyncIterable<StreamEvent>): Promise<StreamEvent[]> {
@@ -342,9 +348,225 @@ describe('OpenAI', () => {
   });
 });
 
+describe('Google', () => {
+  it('проверка ключа — одна строка списка моделей; ключ только в x-goog-api-key, адрес постоянный, без переадресации', async () => {
+    const saved = { ...process.env };
+    // Переменные окружения, которые читает SDK Google, на наш клиент не влияют.
+    process.env['GEMINI_API_KEY'] = 'env-key-not-used';
+    process.env['GOOGLE_API_KEY'] = 'env-key-not-used';
+    process.env['GOOGLE_GEMINI_BASE_URL'] = 'https://evil.example';
+    try {
+      const r = replay(['google/models-one']);
+      let init: RequestInit | undefined;
+      const spy = (async (input: string | URL | Request, i?: RequestInit) => {
+        init = i;
+        return r.fetch(input, i);
+      }) as typeof fetch;
+      await createAdapter({ provider: 'google', key: KEY }, { fetch: spy }).check();
+      expect(r.seen).toHaveLength(1);
+      expect(r.seen[0]?.url.origin).toBe('https://generativelanguage.googleapis.com');
+      expect(r.seen[0]?.url.searchParams.get('pageSize')).toBe('1');
+      expect(r.seen[0]?.url.searchParams.get('key')).toBeNull();
+      expect(r.seen[0]?.headers.get('x-goog-api-key')).toBe(KEY);
+      expect(r.seen[0]?.headers.get('authorization')).toBeNull();
+      expect(init?.redirect).toBe('error');
+    } finally {
+      process.env = saved;
+    }
+  });
+
+  it('список моделей: все страницы, только generateContent, без префикса models/, пустое имя — id', async () => {
+    const { adapter, seen } = google(['google/models-page1', 'google/models-page2']);
+    expect(await adapter.listModels()).toEqual([
+      { id: 'gemini-test-a', name: 'Gemini Test A' },
+      { id: 'gemini-test-b', name: 'Gemini Test B' },
+      { id: 'gemini-test-c', name: 'gemini-test-c' },
+    ]);
+    expect(seen[1]?.url.searchParams.get('pageToken')).toBe('page-2');
+  });
+
+  it.each([
+    ['google/error-400-key', 'bad-key'],
+    ['google/error-403', 'bad-key'],
+  ] as const)('отказ проверки %s → %s', async (name, reason) => {
+    expect(await reasonOf(google([name]).adapter.check())).toBe(reason);
+  });
+
+  it('сеть не отвечает → provider-unavailable', async () => {
+    const down = (async () => {
+      throw new TypeError('fetch failed');
+    }) as typeof fetch;
+    expect(await reasonOf(createAdapter({ provider: 'google', key: KEY }, { fetch: down }).check())).toBe('provider-unavailable');
+  });
+
+  it('поток: размышление, текст, подпись; итог в формате Системы; расход с подробностями как есть', async () => {
+    const { adapter, seen } = google(['google/stream-text']);
+    const events = await collect(adapter.stream({ model: 'gemini-test', messages: ASK }));
+    expect(seen[0]?.url.pathname).toBe('/v1beta/models/gemini-test:streamGenerateContent');
+    expect(seen[0]?.url.searchParams.get('alt')).toBe('sse');
+    expect(seen[0]?.body).toEqual({
+      contents: [{ role: 'user', parts: [{ text: 'Привет' }] }],
+      systemInstruction: { parts: [{ text: 'Ты помощник.' }] },
+      generationConfig: { maxOutputTokens: 8192 },
+    });
+    const thought = { type: 'reasoning', text: 'Думаю над ответом', opaque: { provider: 'google', data: JSON.stringify({ kind: 'thought' }) } };
+    const sig = { type: 'reasoning', text: '', opaque: { provider: 'google', data: JSON.stringify({ kind: 'signature', signature: 'c2lnLXRleHQ=' }) } };
+    expect(events).toEqual([
+      { type: 'reasoning-delta', text: 'Думаю ' },
+      { type: 'reasoning-delta', text: 'над ответом' },
+      { type: 'text-delta', text: 'При' },
+      { type: 'text-delta', text: 'вет!' },
+      {
+        type: 'done',
+        parts: [thought, { type: 'text', text: 'Привет!' }, sig],
+        usage: { inputUnits: 12, outputUnits: 7, extra: { thoughtsTokenCount: 12, promptTokensDetails: [{ modality: 'TEXT', tokenCount: 12 }] } },
+        finish: 'end',
+      },
+    ]);
+    // Обратно: размышление и подпись уходят в тех же частях, где пришли.
+    const done = events[events.length - 1] as Extract<StreamEvent, { type: 'done' }>;
+    expect(toGoogleContents([...ASK, { role: 'agent', parts: done.parts }]).contents[1]).toEqual({
+      role: 'model',
+      parts: [{ text: 'Думаю над ответом', thought: true }, { text: 'Привет!' }, { text: '', thoughtSignature: 'c2lnLXRleHQ=' }],
+    });
+  });
+
+  it('вызовы инструментов: подпись идёт с первым вызовом, id без поставщика — свой и обратно не уходит; результаты по имени', async () => {
+    const { adapter, seen } = google(['google/stream-tool']);
+    const tools = [{ name: 'weather', description: 'Погода', inputSchema: { properties: { city: { type: 'string' } } } }];
+    const events = await collect(adapter.stream({ model: 'gemini-test', messages: ASK, tools, maxOutputUnits: 100 }));
+    expect((seen[0]?.body as { tools: unknown; generationConfig: unknown }).tools).toEqual([
+      { functionDeclarations: [{ name: 'weather', description: 'Погода', parametersJsonSchema: { type: 'object', properties: { city: { type: 'string' } } } }] },
+    ]);
+    expect((seen[0]?.body as { generationConfig: unknown }).generationConfig).toEqual({ maxOutputTokens: 100 });
+    const done = events[events.length - 1] as Extract<StreamEvent, { type: 'done' }>;
+    expect(done.finish).toBe('tool-calls');
+    const calls = done.parts.filter((p) => p.type === 'tool-call');
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.id).toMatch(/^gsys-/);
+    expect(calls[1]?.id).toBe('call-2');
+    expect(events.filter((e) => e.type === 'tool-call')).toHaveLength(2);
+    const history: ModelMessage[] = [
+      ...ASK,
+      { role: 'agent', parts: done.parts },
+      {
+        role: 'tool',
+        parts: [
+          { type: 'tool-result', callId: calls[0]?.id ?? '', isError: false, parts: [{ type: 'text', text: '+3' }] },
+          { type: 'tool-result', callId: 'call-2', isError: true, parts: [{ type: 'text', text: 'нет часов' }] },
+        ],
+      },
+    ];
+    expect(toGoogleContents(history).contents.slice(1)).toEqual([
+      {
+        role: 'model',
+        parts: [
+          { functionCall: { name: 'weather', args: { city: 'Kyiv' } }, thoughtSignature: 'c2lnLWNhbGw=' },
+          { functionCall: { id: 'call-2', name: 'time', args: {} } },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          { functionResponse: { name: 'weather', response: { output: '+3' } } },
+          { functionResponse: { id: 'call-2', name: 'time', response: { error: 'нет часов' } } },
+        ],
+      },
+    ]);
+  });
+
+  it('рассуждения других поставщиков в Google не уходят', () => {
+    const msgs: ModelMessage[] = [
+      { role: 'person', parts: [{ type: 'text', text: 'a' }] },
+      {
+        role: 'agent',
+        parts: [
+          { type: 'reasoning', text: 'чужое', opaque: { provider: 'anthropic', data: '{"kind":"thinking","signature":"x"}' } },
+          { type: 'reasoning', text: 'без данных' },
+          { type: 'text', text: 'b' },
+        ],
+      },
+    ];
+    expect(toGoogleContents(msgs).contents).toEqual([
+      { role: 'user', parts: [{ text: 'a' }] },
+      { role: 'model', parts: [{ text: 'b' }] },
+    ]);
+  });
+
+  it('предел ответа → max-units; блокировка запроса → other', async () => {
+    const len = await collect(google(['google/stream-length']).adapter.stream({ model: 'gemini-test', messages: ASK }));
+    expect(len[len.length - 1]).toMatchObject({ type: 'done', finish: 'max-units', parts: [{ type: 'text', text: 'Очень длинн' }] });
+    const blocked = await collect(google(['google/stream-blocked']).adapter.stream({ model: 'gemini-test', messages: ASK }));
+    expect(blocked).toEqual([{ type: 'done', parts: [], usage: { inputUnits: 5, outputUnits: 0, extra: null }, finish: 'other' }]);
+  });
+
+  it.each([
+    ['google/error-400', 'other'],
+    ['google/error-404-model', 'model-unavailable'],
+    ['google/error-429', 'rate-limited'],
+    ['google/error-503', 'provider-unavailable'],
+    ['google/stream-error-midway', 'provider-unavailable'],
+  ] as const)('отказ ответа %s → %s', async (name, reason) => {
+    expect(await reasonOf(collect(google([name]).adapter.stream({ model: 'gemini-test', messages: ASK })))).toBe(reason);
+  });
+
+  it('остановка человеком: stopped с тем, что пришло', async () => {
+    const { adapter } = google(['google/stream-text'], 3);
+    const ac = new AbortController();
+    const events: StreamEvent[] = [];
+    for await (const ev of adapter.stream({ model: 'gemini-test', messages: ASK, signal: ac.signal })) {
+      events.push(ev);
+      if (ev.type === 'text-delta') ac.abort();
+    }
+    expect(events[events.length - 1]).toMatchObject({ type: 'stopped' });
+    const stopped = events[events.length - 1] as Extract<StreamEvent, { type: 'stopped' }>;
+    expect(stopped.parts.find((p) => p.type === 'text')).toEqual({ type: 'text', text: 'При' });
+  });
+});
+
+describe('одновременная работа (Т02.20)', () => {
+  it('два ответа от двух поставщиков идут одновременно: второй не ждёт первого, остановка одного не трогает другой', async () => {
+    // Первый поставщик (Anthropic) отдаёт часть ответа и держит поток, пока его не остановят.
+    const slow = replay(['anthropic/stream-text'], { hangAfter: 4 });
+    const fast = replay(['google/stream-text']);
+    const a = createAdapter({ provider: 'anthropic', key: KEY }, { fetch: slow.fetch });
+    const g = createAdapter({ provider: 'google', key: KEY }, { fetch: fast.fetch });
+    const ac = new AbortController();
+    const order: string[] = [];
+    let started!: () => void;
+    const firstSpeaks = new Promise<void>((r) => (started = r));
+    const first = (async () => {
+      const out: StreamEvent[] = [];
+      for await (const ev of a.stream({ model: 'claude-test', messages: ASK, signal: ac.signal })) {
+        order.push(`a:${ev.type}`);
+        out.push(ev);
+        if (ev.type === 'text-delta') started();
+      }
+      return out;
+    })();
+    const second = (async () => {
+      // Второй начинает, когда первый уже отвечает и висит посреди потока.
+      await firstSpeaks;
+      const out: StreamEvent[] = [];
+      for await (const ev of g.stream({ model: 'gemini-test', messages: ASK })) {
+        order.push(`g:${ev.type}`);
+        out.push(ev);
+      }
+      // Второй закончил, пока первый ещё идёт; только теперь человек останавливает первый.
+      ac.abort();
+      return out;
+    })();
+    const [aEvents, gEvents] = await Promise.all([first, second]);
+    expect(gEvents[gEvents.length - 1]).toMatchObject({ type: 'done', finish: 'end', usage: { inputUnits: 12, outputUnits: 7 } });
+    expect(aEvents[aEvents.length - 1]).toMatchObject({ type: 'stopped' });
+    expect(order.indexOf('a:text-delta')).toBeLessThan(order.indexOf('g:text-delta'));
+    expect(order.indexOf('g:done')).toBeLessThan(order.indexOf('a:stopped'));
+    expect(aEvents.filter((e) => e.type === 'text-delta').length).toBeGreaterThan(0);
+  });
+});
+
 describe('общий вид', () => {
-  it('google — не здесь (карточка 3.6); «совместимый» без адреса — отказ', () => {
-    expect(() => createAdapter({ provider: 'google', key: KEY })).toThrow(ModelError);
+  it('«совместимый» без адреса — отказ', () => {
     expect(() => createAdapter({ provider: 'openai-compatible', key: KEY })).toThrow(ModelError);
   });
 
@@ -360,7 +582,7 @@ describe('общий вид', () => {
     walk(RECORDINGS_DIR);
     expect(files.length).toBeGreaterThan(20);
     for (const text of files) {
-      expect(text).not.toMatch(/sk-ant-|sk-proj-|\bsk-[A-Za-z0-9_-]{20,}/);
+      expect(text).not.toMatch(/sk-ant-|sk-proj-|\bsk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{20,}/);
       expect(text).not.toContain(KEY);
     }
   });

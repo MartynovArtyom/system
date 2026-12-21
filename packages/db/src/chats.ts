@@ -28,6 +28,8 @@ export const MESSAGE_ERROR_REASONS = [
   'rate-limited',
   'bad-key',
   'no-funds',
+  // Адрес «совместимого» поставщика ведёт во внутреннюю сеть (карточка 3.6, решение в #194).
+  'address-refused',
   // Только предел трат Системы (карточка 3.9); предел запросов поставщика — rate-limited (решение #183, 7904661608).
   'limit-reached',
   'interrupted',

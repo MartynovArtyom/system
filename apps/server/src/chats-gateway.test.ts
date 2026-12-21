@@ -67,8 +67,8 @@ const ACTOR = { id: 'alice', email: 'alice@example.invalid' };
 let stub: ReturnType<typeof providerStub>;
 let stubBase = '';
 
-function connection(id: string, defaultModel: string | null, createdAt: number): LlmConnection {
-  return { id, provider: 'openai-compatible', name: id, baseUrl: stubBase, keyLast4: '0000', defaultModel, createdAt: new Date(createdAt) };
+function connection(id: string, defaultModel: string | null, createdAt: number, role: LlmConnection['role'] = null): LlmConnection {
+  return { id, provider: 'openai-compatible', name: id, baseUrl: stubBase, keyLast4: '0000', defaultModel, role, createdAt: new Date(createdAt) };
 }
 
 /** Подключения человека (от новых к старым, как у шва); ключ по id. */
@@ -117,16 +117,21 @@ afterAll(async () => {
 describe('выбор модели ответа', () => {
   it('нет подключений — no-connection; есть, но без модели — no-model', async () => {
     expect(await gateway([]).pick(ACTOR, chat(), agent())).toEqual({ ok: false, error: 'no-connection' });
-    expect(await gateway([connection('c1', null, 1)]).pick(ACTOR, chat(), agent())).toEqual({ ok: false, error: 'no-model' });
+    expect(await gateway([connection('c1', null, 1, 'main')]).pick(ACTOR, chat(), agent())).toEqual({ ok: false, error: 'no-model' });
+    // У основной модели нет — no-model, даже если у другого подключения модель выбрана (карточка 3.6).
+    expect(await gateway([connection('c1', null, 1, 'main'), connection('c2', 'stub-fast', 2)]).pick(ACTOR, chat(), agent())).toEqual({
+      ok: false,
+      error: 'no-model',
+    });
   });
 
-  it('без своей модели у чата и агента — модель самого старого подключения, у которого она выбрана', async () => {
-    const g = gateway([connection('new', 'stub-slow', 3), connection('old-empty', null, 1), connection('old', 'stub-fast', 2)]);
-    expect(await g.pick(ACTOR, chat(), agent())).toEqual({ ok: true, target: { connectionId: 'old', provider: 'openai-compatible', model: 'stub-fast' } });
+  it('без своей модели у чата и агента — основное подключение и его модель по умолчанию (Т02.21, Т02.30, 3.6)', async () => {
+    const g = gateway([connection('new', 'stub-slow', 3, 'main'), connection('old-empty', null, 1), connection('old', 'stub-fast', 2, 'secondary')]);
+    expect(await g.pick(ACTOR, chat(), agent())).toEqual({ ok: true, target: { connectionId: 'new', provider: 'openai-compatible', model: 'stub-slow' } });
   });
 
   it('модель чата, затем агента; удалённое подключение агента не мешает', async () => {
-    const g = gateway([connection('a', 'stub-fast', 1), connection('b', null, 2)]);
+    const g = gateway([connection('a', 'stub-fast', 1, 'main'), connection('b', null, 2)]);
     expect(await g.pick(ACTOR, chat(), agent({ connectionId: 'b', model: 'stub-slow' }))).toMatchObject({ ok: true, target: { connectionId: 'b', model: 'stub-slow' } });
     expect(await g.pick(ACTOR, chat({ connectionId: 'a', model: 'x' }), agent({ connectionId: 'b', model: 'stub-slow' }))).toMatchObject({
       ok: true,

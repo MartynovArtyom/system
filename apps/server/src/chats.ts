@@ -40,7 +40,17 @@ export function isChatsPath(path: string): boolean {
 export type ChatActor = JournalActor;
 
 /** Причины ошибки ответа, которые ставит сервер чата (список шва 3.1, без limit-reached — это 3.9). */
-export const ERROR_REASONS = ['provider-unavailable', 'bad-key', 'no-funds', 'model-unavailable', 'rate-limited', 'interrupted', 'other'] as const;
+export const ERROR_REASONS = [
+  'provider-unavailable',
+  'bad-key',
+  'no-funds',
+  'model-unavailable',
+  'rate-limited',
+  // Адрес «совместимого» ведёт во внутреннюю сеть (карточка 3.6, решение #194 7909152402, п. 4).
+  'address-refused',
+  'interrupted',
+  'other',
+] as const;
 export type ErrorReason = (typeof ERROR_REASONS)[number];
 
 export interface ModelTarget {
@@ -65,7 +75,7 @@ export type PickResult = { ok: true; target: ModelTarget } | { ok: false; error:
 
 /** Что серверу чата нужно от слоя моделей 3.2; настоящий — createModelGateway, в модульных тестах — сценарий. */
 export interface ModelGateway {
-  /** Модель ответа: подключение и модель чата или агента, иначе модель по умолчанию самого старого подключения с моделью. */
+  /** Модель ответа: подключение и модель чата или агента, иначе основное подключение и его модель (Т02.21, Т02.30, 3.6). */
   pick(actor: ChatActor, chat: Chat, agent: Agent | undefined): Promise<PickResult>;
   /**
    * Готовый к потоку вызов: ключ расшифрован (заперто — ошибки шва 2.4, до сохранения сообщений). Обрыв signal
@@ -88,10 +98,10 @@ export function createModelGateway(connections: Pick<LlmConnections, 'list'>, ll
           if (c) return { ok: true, target: { connectionId: c.id, provider: c.provider, model: own.model } };
         }
       }
-      // Список — от новых к старым: «первое» подключение человека — самое старое, у которого выбрана модель.
-      const first = [...list].reverse().find((c) => c.defaultModel !== null);
-      if (!first?.defaultModel) return { ok: false, error: 'no-model' };
-      return { ok: true, target: { connectionId: first.id, provider: first.provider, model: first.defaultModel } };
+      // Без своего выбора — основное подключение человека и его модель по умолчанию (карточка 3.6, договор #194 7908541601).
+      const main = list.find((c) => c.role === 'main');
+      if (!main?.defaultModel) return { ok: false, error: 'no-model' };
+      return { ok: true, target: { connectionId: main.id, provider: main.provider, model: main.defaultModel } };
     },
     async open(actor, target) {
       const adapter = await llm.adapterFor(actor, target.connectionId);

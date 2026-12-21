@@ -1,0 +1,17 @@
+{
+  "source": "Gemini API, troubleshooting / error codes: https://ai.google.dev/gemini-api/docs/troubleshooting",
+  "request": {
+    "method": "GET",
+    "path": "/v1beta/models"
+  },
+  "response": {
+    "status": 403,
+    "json": {
+      "error": {
+        "code": 403,
+        "message": "Method doesn't allow unregistered callers.",
+        "status": "PERMISSION_DENIED"
+      }
+    }
+  }
+}
