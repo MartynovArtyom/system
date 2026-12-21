@@ -15,6 +15,11 @@ const ROOT = 's.TEMPROOTTOKEN0123456789';
 
 type Reply = { status: number; body?: unknown };
 
+function must<T>(v: T | undefined): T {
+  if (v === undefined) throw new Error('тест: значения нет');
+  return v;
+}
+
 /** Хранилище-подделка: на каждый путь — свой ответ; считает вызовы. */
 function fakeBao(routes: Record<string, (body: string) => Reply>): { fetch: typeof fetch; calls: (path: string) => number } {
   const count = new Map<string, number>();
@@ -89,6 +94,35 @@ describe('текст ошибки хранилища при подъёме из 
     });
     expect(load.step).toBe('load');
     expect(load.message).toBe('хранилище ключей не поднято (шаг load): ответ 403: permission denied for ***');
+  });
+
+  it('состояние и проверка после загрузки: текст хранилища с пометкой, секреты вырезаны', async () => {
+    let initialized = false;
+    const state = await failure({
+      'sys/seal-status': () => (initialized ? { status: 503, body: { errors: [`sealed check failed ${ROOT}`] } } : { status: 200, body: { initialized, sealed: true } }),
+      'sys/init': () => {
+        initialized = true;
+        return { status: 200, body: { keys: [KEY_HEX], keys_base64: [KEY_B64], root_token: ROOT } };
+      },
+    });
+    expect(state.step).toBe('open');
+    expect(state.message).toBe('хранилище ключей не поднято (шаг open): состояние: ответ 503: sealed check failed ***');
+
+    let loaded = false;
+    const routes = fresh();
+    const after = await failure({
+      ...routes,
+      // После загрузки хранилище не заперто (снимок не применился): так на каждом повторе.
+      'sys/seal-status': (body) => (loaded ? { status: 200, body: { initialized: true, sealed: false } } : must(routes['sys/seal-status'])(body)),
+      'sys/unseal': () => ({ status: 200, body: { sealed: false } }),
+      'sys/health': () => ({ status: 200, body: {} }),
+      'sys/storage/raft/snapshot-force': () => {
+        loaded = true;
+        return { status: 200, body: {} };
+      },
+    });
+    expect(after.step).toBe('load');
+    expect(after.message).toBe('хранилище ключей не поднято (шаг load): после загрузки: ответ 200');
   });
 
   it('создание: секреты из того же ответа вырезаны', async () => {
