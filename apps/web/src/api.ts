@@ -29,6 +29,8 @@ export class ApiError extends Error {
     readonly reasonCode?: string,
     /** Техническая подробность отказа (код ошибки системы, ответ хранилища). */
     readonly detail?: string,
+    /** Поле, которое сервер не принял (400 bad-request у подключений к моделям, #184). */
+    readonly field?: string,
   ) {
     super(`${status} ${code}`);
   }
@@ -38,9 +40,9 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, { credentials: 'same-origin', ...init });
   if (res.status === 401) throw new NotSignedIn();
   if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { error?: string; reason?: unknown; reasonCode?: unknown; detail?: unknown };
+    const body = (await res.json().catch(() => ({}))) as { error?: string; reason?: unknown; reasonCode?: unknown; detail?: unknown; field?: unknown };
     const text = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
-    throw new ApiError(res.status, body.error ?? 'error', text(body.reason), text(body.reasonCode), text(body.detail));
+    throw new ApiError(res.status, body.error ?? 'error', text(body.reason), text(body.reasonCode), text(body.detail), text(body.field));
   }
   return (await res.json()) as T;
 }
@@ -186,4 +188,42 @@ export const openPersonalKey = async (code: string): Promise<PersonalKeyState> =
 export const PASSWORD_API = '/api/me/password';
 export const changePassword = async (currentPassword: string, newPassword: string): Promise<void> => {
   await postJson<{ ok: true }>(PASSWORD_API, { currentPassword, newPassword });
+};
+
+/** Подключения к моделям (карточка 3.2, договор адресов #184 7904653327, 7904795878, 7904862055). Только свои. */
+export type LlmProvider = 'anthropic' | 'openai' | 'openai-compatible';
+export type LlmStoreState = 'open' | 'closed' | 'absent' | 'unavailable';
+export interface LlmConnection {
+  id: string;
+  provider: LlmProvider;
+  name: string;
+  baseUrl: string | null;
+  /** Ключ наружу не отдаётся — только последние четыре знака. */
+  keyLast4: string;
+  defaultModel: string | null;
+  createdAt: string;
+}
+export interface LlmModel {
+  id: string;
+  name: string;
+}
+export const LLM_API = '/api/me/llm-connections';
+const llmOne = (id: string): string => `${LLM_API}/${encodeURIComponent(id)}`;
+export const getLlmConnections = (): Promise<{ store: LlmStoreState; connections: LlmConnection[] }> =>
+  call<{ store: LlmStoreState; connections: LlmConnection[] }>(LLM_API);
+export const createLlmConnection = async (input: { provider: LlmProvider; name: string; key: string; baseUrl?: string }): Promise<LlmConnection> =>
+  (await postJson<{ connection: LlmConnection }>(LLM_API, input)).connection;
+export const checkLlmConnection = async (id: string): Promise<void> => {
+  await postJson<{ ok: true }>(`${llmOne(id)}/check`, {});
+};
+export const getLlmModels = async (id: string): Promise<LlmModel[]> => (await call<{ models: LlmModel[] }>(`${llmOne(id)}/models`)).models;
+export const putLlmDefaultModel = async (id: string, model: string | null): Promise<LlmConnection> =>
+  (await putJson<{ connection: LlmConnection }>(`${llmOne(id)}/default-model`, { model })).connection;
+export const deleteLlmConnection = async (id: string): Promise<void> => {
+  const res = await fetch(llmOne(id), { method: 'DELETE', credentials: 'same-origin' });
+  if (res.status === 401) throw new NotSignedIn();
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new ApiError(res.status, body.error ?? 'error');
+  }
 };

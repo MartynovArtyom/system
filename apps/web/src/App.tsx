@@ -7,6 +7,7 @@ import { INSTALL_PATH, InstallScreen, LOGIN_PATH, LoginScreen, RECOVER_PATH, Rec
 import { applyBrand, applyLanguage } from './brand';
 import { isLang, t, type Lang } from './i18n';
 import { JournalScreen } from './journal';
+import { MODELS_PATH } from './llm-connections';
 import { INVITE_PREFIX, InviteScreen, PEOPLE_PATH, PeopleScreen } from './people/screens';
 import { replace, usePath } from './router';
 import {
@@ -51,6 +52,9 @@ function route(path: string, me: Me): ReactNode {
       return <ShelfScreen />;
     case '/cabinet/settings':
       return <SettingsScreen />;
+    case MODELS_PATH:
+      // Вкладка «Модели» (карточка 3.3): свои подключения к моделям — у любого вошедшего (Т02.01).
+      return <SettingsScreen tab="models" />;
     case '/system':
       // У роли без права раздела нет (Т04.11): адрес ведёт на главный экран.
       return me.canOpenSystem ? <SystemScreen /> : null;
