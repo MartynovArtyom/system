@@ -109,8 +109,8 @@ export function messageText(content: unknown): string {
 export const SUMMARY_SYSTEM_PREFIX = 'You write a summary of an earlier part of a conversation.';
 export const SUMMARY_CHARS = 4_000;
 
-/** Имя вызова инструмента заглушки: по нему тест находит круг в записанных запросах. */
-export const STUB_TOOL_CALL_ID = 'call_stub_1';
+/** id вызова инструмента в ответе заглушки (поле tool_calls[].id по виду OpenAI). */
+const STUB_TOOL_CALL_ID = 'call_stub_1';
 
 /** Что ответит FAST_MODEL на последнее сообщение человека. */
 export function fastAnswer(lastUserText: string): string {
