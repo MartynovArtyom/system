@@ -14,7 +14,8 @@ import {
   type UserLanguageStore,
 } from './appearance.js';
 // Клиент базы и SQL живут в @system/db (шов, карточка 1.1); здесь — функции и типы, которые он отдаёт.
-import { journalOptionsFromEnv, type Database, type JobQueue, type PersonalKeys } from '@system/db';
+import { journalOptionsFromEnv, type Database, type JobQueue, type LlmConnections, type PersonalKeys } from '@system/db';
+import type { AdapterOptions } from '@system/models';
 import { canOpenSystem, nobody, whoAmIFromSession, type WhoAmI } from './auth.js';
 import { createRoutes, type Routes } from './routes.js';
 import { DEFAULT_BRAND, sendManifest, sendServiceWorker } from './pwa.js';
@@ -23,11 +24,12 @@ import { dbTileStore, memoryTileStore, saveTiles, tilesFor, type TileStore } fro
 import { handleJournal, isJournalPath, type JournalReader } from './journal.js';
 import { defineSelftest, handleJobs, isJobsPath } from './jobs.js';
 import { createPersonalKeyRoutes, isPersonalKeyPath, notifyIfPersonalClosed } from './personal-key.js';
+import { createLlmConnectionRoutes, createLlmService, isLlmConnectionsPath } from './llm-connections.js';
 import { sendMail } from '@system/mail';
 import { DEFAULT_BACKUP_DIR } from './backup-store.js';
 import { defineBackupJob, handleBackups, isBackupsPath, scheduleBackups, type BackupDeps } from './backups.js';
 import { refuseForeignOrigin, setSecurityHeaders } from './security.js';
-import { createChatRoutes, isChatsPath, type ChatRoutes } from './chats.js';
+import { createChatRoutes, createModelGateway, interruptLeftovers, isChatsPath, type ChatRoutes } from './chats.js';
 import { HttpError } from './http.js';
 
 /** Полный хеш правки git: SHA-1 (40 знаков) или SHA-256 (64 знака), строчные hex. */
@@ -71,11 +73,18 @@ export interface HandlerOptions {
   personalKeys?: PersonalKeys;
   /** Резервные копии (карточка 2.5); без них /api/system/backups отвечает 503. */
   backups?: BackupDeps;
+  /** Подключения к моделям (карточка 3.2); без них /api/me/llm-connections отвечает 503. */
+  llmConnections?: LlmConnections;
+  /** Запросы к поставщикам моделей: в модульных тестах — записанные ответы. */
+  modelAdapterOptions?: AdapterOptions;
   /** Прошла ли установка (есть Мастер). Без неё установка считается прошедшей. */
   installed?: () => Promise<boolean>;
   /** Чат с агентом (карточка 3.4); без него /api/agents и /api/chats отвечают 503. */
   chats?: ChatRoutes;
 }
+
+/** Отказ поставщика модели: его подробности в лог не идут. */
+const isModelErrorLike = (err: unknown): boolean => (err as { code?: unknown } | null)?.code === 'MODEL_ERROR';
 
 interface Ctx {
   version: string;
@@ -268,6 +277,12 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
   const personalKeyRoute = createPersonalKeyRoutes({ keys: options.personalKeys, whoAmI: ctx.whoAmI });
   // Без шва чата и слоя моделей адреса чата отвечают 503 (после проверки входа).
   const chatRoute = options.chats ?? createChatRoutes({ whoAmI: ctx.whoAmI });
+  const llmRoute = createLlmConnectionRoutes({
+    llm: options.llmConnections,
+    keys: options.personalKeys,
+    whoAmI: ctx.whoAmI,
+    ...(options.modelAdapterOptions ? { adapterOptions: options.modelAdapterOptions } : {}),
+  });
   return (req, res) => {
     const path = new URL(req.url ?? '/', 'http://localhost').pathname;
     const method = req.method ?? 'GET';
@@ -303,6 +318,16 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     if (isPersonalKeyPath(path)) {
       personalKeyRoute(req, res, path, method).catch((err: unknown) => {
         console.error(err instanceof Error ? err.message : 'ключ личного: ошибка');
+        if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+        else res.end();
+      });
+      return;
+    }
+
+    // Подключения к моделям: свои у каждого вошедшего (карточка 3.2). В лог — только факт, без подробностей запроса.
+    if (isLlmConnectionsPath(path)) {
+      llmRoute(req, res, path, method).catch((err: unknown) => {
+        console.error(isModelErrorLike(err) ? 'подключения к моделям: отказ поставщика' : 'подключения к моделям: ошибка');
         if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
         else res.end();
       });
@@ -540,6 +565,15 @@ export async function startServer(
     }).catch(() => console.error('ключ личного: проверка после старта оборвалась, письма не будет'));
   }
   await scheduleBackups(jobs);
+  // Чат с агентом (карточка 3.4): ответы, оборванные прошлым перезапуском, — interrupted до приёма запросов.
+  const llmConnections = db.openLlmConnections(journal, personalKeys);
+  const chatStore = db.openChats(journal, personalKeys);
+  await interruptLeftovers(chatStore);
+  const chats = createChatRoutes({
+    whoAmI: whoAmIFromSession(auth),
+    store: chatStore,
+    models: createModelGateway(llmConnections, createLlmService(llmConnections)),
+  });
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
     createHandler(version, async () => (await db.isReady()) && (await journal.isReady()), routes, {
@@ -552,6 +586,8 @@ export async function startServer(
       jobs,
       ...(personalKeys ? { personalKeys } : {}),
       backups,
+      llmConnections,
+      chats,
       installed: () => auth.hasMaster(),
     }),
   );

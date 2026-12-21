@@ -1,0 +1,18 @@
+{
+  "source": "Anthropic, errors: https://docs.claude.com/en/api/errors",
+  "request": {
+    "method": "GET",
+    "path": "/v1/models"
+  },
+  "response": {
+    "status": 500,
+    "json": {
+      "type": "error",
+      "error": {
+        "type": "api_error",
+        "message": "Internal server error"
+      },
+      "request_id": "req_test"
+    }
+  }
+}

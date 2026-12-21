@@ -1,0 +1,18 @@
+{
+  "source": "OpenAI, error codes: https://platform.openai.com/docs/guides/error-codes",
+  "request": {
+    "method": "GET",
+    "path": "/v1/models"
+  },
+  "response": {
+    "status": 429,
+    "json": {
+      "error": {
+        "message": "Rate limit reached for requests",
+        "type": "requests",
+        "param": null,
+        "code": "rate_limit_exceeded"
+      }
+    }
+  }
+}

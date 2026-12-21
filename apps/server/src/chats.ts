@@ -3,9 +3,29 @@
 // запросами с ожиданием (решение #181, 7904769386). Хранение и право — шов 3.1 (ChatStore), модель — слой 3.2
 // (ModelGateway); здесь только HTTP, ход ответа в памяти сервера и пределы.
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import {
+  JOURNAL_UNAVAILABLE,
+  KEYS_UNAVAILABLE,
+  PERSONAL_ABSENT,
+  PERSONAL_CLOSED,
+  type Agent,
+  type Chat,
+  type ChatError,
+  type ChatMessage,
+  type ChatResult,
+  type Chats,
+  type JournalActor,
+  type LlmConnections,
+  type MessagePart,
+  type MessageStatus,
+  type ModelProvider,
+  type Usage,
+} from '@system/db';
+import { isModelError, type ModelMessage, type Usage as ModelUsage } from '@system/models';
 import type { WhoAmI } from './auth.js';
 import { CHAT_SYSTEM_PROMPT } from './chat-prompt.js';
 import { HttpError, readJson, sendJson } from './http.js';
+import type { LlmService } from './llm-connections.js';
 import { RateLimiter, type RateRule } from './rate-limit.js';
 
 export const AGENTS_API = '/api/agents';
@@ -15,103 +35,25 @@ export function isChatsPath(path: string): boolean {
   return path === AGENTS_API || path === CHATS_API || path.startsWith(`${CHATS_API}/`);
 }
 
-// ---- Шов 3.1 и слой моделей 3.2: то, что этому файлу от них нужно ----
+// ---- Шов 3.1 (Chats из @system/db) и слой моделей 3.2 ----
 
-export interface ChatActor {
-  readonly id: string;
-  readonly email: string;
-}
+export type ChatActor = JournalActor;
 
-/** Ошибки шва, которые доходят до HTTP. */
-export type ChatStoreError = 'not-found' | 'personal-closed' | 'not-created' | 'keys-unavailable' | 'journal-unavailable' | 'bad-title';
-export type StoreResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: ChatStoreError };
-
-/** Часть содержимого в формате v1 (шов 3.1). В этапе 3 сервер пишет только text. */
-export type MessagePart = { readonly type: 'text'; readonly text: string } | { readonly type: string; readonly [k: string]: unknown };
-
-export type MessageRole = 'person' | 'agent' | 'system' | 'tool';
-export type MessageStatus = 'streaming' | 'done' | 'stopped' | 'error';
-/** Закрытый список причин шва 3.1 (limit-reached — с карточкой 3.9). */
+/** Причины ошибки ответа, которые ставит сервер чата (список шва 3.1, без limit-reached — это 3.9). */
 export const ERROR_REASONS = ['provider-unavailable', 'bad-key', 'no-funds', 'model-unavailable', 'rate-limited', 'interrupted', 'other'] as const;
 export type ErrorReason = (typeof ERROR_REASONS)[number];
 
-export interface ChatAgent {
-  readonly id: string;
-  readonly name: string;
-  readonly isDefault: boolean;
-  readonly connectionId: string | null;
-  readonly model: string | null;
-}
-
-export interface ChatInfo {
-  readonly id: string;
-  readonly agentId: string;
-  readonly title: string | null;
-  readonly personal: boolean;
-  readonly createdAt: Date;
-  readonly lastMessageAt: Date | null;
-}
-
-export interface StoredMessage {
-  readonly id: string;
-  readonly seq: number;
-  readonly role: MessageRole;
-  readonly status: MessageStatus;
-  readonly errorReason: ErrorReason | null;
-  readonly parts: readonly MessagePart[];
-  readonly provider: string | null;
-  readonly model: string | null;
-  readonly createdAt: Date;
-}
-
-export interface Usage {
-  readonly inputUnits: number;
-  readonly outputUnits: number;
-  readonly extra?: Record<string, unknown>;
-}
-
-export interface NewMessage {
-  readonly role: 'person' | 'agent';
-  readonly status: MessageStatus;
-  readonly parts: readonly MessagePart[];
-  readonly responder?: ModelTarget;
-}
-
-export interface MessagePatch {
-  readonly parts?: readonly MessagePart[];
-  readonly status?: MessageStatus;
-  readonly errorReason?: ErrorReason;
-  readonly usage?: Usage;
-}
-
-export interface ChatStore {
-  defaultAgent(actor: ChatActor): Promise<StoreResult<ChatAgent>>;
-  listAgents(actor: ChatActor): Promise<StoreResult<readonly ChatAgent[]>>;
-  createChat(actor: ChatActor, input: { agentId?: string; title?: string }): Promise<StoreResult<ChatInfo>>;
-  listChats(
-    actor: ChatActor,
-    options: { cursor?: string; limit: number },
-  ): Promise<StoreResult<{ chats: readonly ChatInfo[]; nextCursor: string | null; titlesLocked: boolean }>>;
-  getChat(actor: ChatActor, chatId: string): Promise<StoreResult<ChatInfo>>;
-  appendMessage(actor: ChatActor, chatId: string, message: NewMessage): Promise<StoreResult<{ id: string; seq: number }>>;
-  updateMessage(actor: ChatActor, messageId: string, patch: MessagePatch): Promise<StoreResult<void>>;
-  /** От новых к старым; before — seq, limit ≤ 200. */
-  readMessages(actor: ChatActor, chatId: string, options: { before?: number; limit: number }): Promise<StoreResult<readonly StoredMessage[]>>;
-  getMessage(actor: ChatActor, chatId: string, messageId: string): Promise<StoreResult<StoredMessage>>;
-  /** Старт сервера: все «идёт» → «ошибка»/interrupted (решение 7904848034). */
-  interruptStreaming(): Promise<number>;
-}
-
 export interface ModelTarget {
   readonly connectionId: string;
-  readonly provider: string;
+  readonly provider: ModelProvider;
   readonly model: string;
 }
 
-export type PickError = 'no-connection' | 'no-model' | 'personal-closed' | 'not-created' | 'keys-unavailable';
+/** Расход в виде шва 3.1 (input/output). */
 export type ModelEvent =
   | { readonly type: 'text'; readonly text: string }
-  | { readonly type: 'done'; readonly usage?: Usage }
+  | { readonly type: 'done'; readonly parts?: readonly MessagePart[]; readonly usage?: Usage }
+  | { readonly type: 'stopped'; readonly parts?: readonly MessagePart[]; readonly usage?: Usage }
   | { readonly type: 'error'; readonly reason: ErrorReason; readonly usage?: Usage };
 
 export interface ModelRequest {
@@ -119,11 +61,62 @@ export interface ModelRequest {
   readonly messages: readonly { readonly role: 'person' | 'agent'; readonly parts: readonly MessagePart[] }[];
 }
 
+export type PickResult = { ok: true; target: ModelTarget } | { ok: false; error: 'no-connection' | 'no-model' };
+
+/** Что серверу чата нужно от слоя моделей 3.2; настоящий — createModelGateway, в модульных тестах — сценарий. */
 export interface ModelGateway {
-  /** Модель ответа: подключение и модель агента, иначе модель по умолчанию первого подключения человека. */
-  pick(actor: ChatActor, agent: ChatAgent): Promise<{ ok: true; target: ModelTarget } | { ok: false; error: PickError }>;
-  /** Поток ответа. Обрыв signal обрывает запрос к поставщику. Текст поставщика об ошибке наружу не отдаётся. */
-  stream(actor: ChatActor, target: ModelTarget, request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent>;
+  /** Модель ответа: подключение и модель чата или агента, иначе модель по умолчанию самого старого подключения с моделью. */
+  pick(actor: ChatActor, chat: Chat, agent: Agent | undefined): Promise<PickResult>;
+  /**
+   * Готовый к потоку вызов: ключ расшифрован (заперто — ошибки шва 2.4, до сохранения сообщений). Обрыв signal
+   * обрывает запрос к поставщику. Текст поставщика об ошибке наружу не отдаётся.
+   */
+  open(actor: ChatActor, target: ModelTarget): Promise<(request: ModelRequest, signal: AbortSignal) => AsyncIterable<ModelEvent>>;
+}
+
+const usageOf = (u: ModelUsage): Usage => ({ input: u.inputUnits, output: u.outputUnits, extra: (u.extra as Usage['extra']) ?? null });
+
+/** Настоящий слой моделей: подключения человека (шов 3.2) и адаптер поставщика (#184, 7904945003). */
+export function createModelGateway(connections: Pick<LlmConnections, 'list'>, llm: LlmService): ModelGateway {
+  return {
+    async pick(actor, chat, agent) {
+      const list = await connections.list(actor);
+      if (list.length === 0) return { ok: false, error: 'no-connection' };
+      for (const own of [chat, agent]) {
+        if (own?.connectionId && own.model) {
+          const c = list.find((x) => x.id === own.connectionId);
+          if (c) return { ok: true, target: { connectionId: c.id, provider: c.provider, model: own.model } };
+        }
+      }
+      // Список — от новых к старым: «первое» подключение человека — самое старое, у которого выбрана модель.
+      const first = [...list].reverse().find((c) => c.defaultModel !== null);
+      if (!first?.defaultModel) return { ok: false, error: 'no-model' };
+      return { ok: true, target: { connectionId: first.id, provider: first.provider, model: first.defaultModel } };
+    },
+    async open(actor, target) {
+      const adapter = await llm.adapterFor(actor, target.connectionId);
+      return async function* (request, signal) {
+        const messages: ModelMessage[] = [
+          { role: 'system', parts: [{ type: 'text', text: request.system }] },
+          ...request.messages.map((m) => ({ role: m.role, parts: m.parts as ModelMessage['parts'] })),
+        ];
+        try {
+          for await (const ev of adapter.stream({ model: target.model, messages, signal })) {
+            if (ev.type === 'text-delta') yield { type: 'text', text: ev.text };
+            else if (ev.type === 'done') yield { type: 'done', parts: ev.parts as readonly MessagePart[], usage: usageOf(ev.usage) };
+            else if (ev.type === 'stopped') yield { type: 'stopped', parts: ev.parts as readonly MessagePart[], usage: usageOf(ev.usage) };
+            // reasoning-delta не показывается в этапе 3; tool-call не бывает: инструменты не передаются (Т07.06).
+          }
+        } catch (err) {
+          if (isModelError(err)) {
+            yield { type: 'error', reason: (ERROR_REASONS as readonly string[]).includes(err.reason) ? (err.reason as ErrorReason) : 'other' };
+            return;
+          }
+          throw err;
+        }
+      };
+    },
+  };
 }
 
 // ---- Пределы (выбор разработчика, названы в договоре) ----
@@ -163,6 +156,8 @@ interface Run {
   readonly abort: AbortController;
   readonly waiters: Set<() => void>;
   text: string;
+  /** Итоговые части от поставщика (done/stopped); без них — текст. */
+  finalParts: readonly MessagePart[] | undefined;
   status: MessageStatus;
   errorReason: ErrorReason | null;
   usage: Usage | undefined;
@@ -176,14 +171,14 @@ const partsOf = (text: string): MessagePart[] => (text === '' ? [] : [{ type: 't
 /** Текст сообщения: все части text по порядку. */
 export function textOf(parts: readonly MessagePart[]): string {
   let out = '';
-  for (const p of parts) if (p.type === 'text' && typeof p['text'] === 'string') out += p['text'];
+  for (const p of parts) if (p.type === 'text') out += p.text;
   return out;
 }
 
 export interface ChatRoutesOptions {
   readonly whoAmI: WhoAmI;
   /** Без шва или слоя моделей адреса отвечают 503. */
-  readonly store?: ChatStore | undefined;
+  readonly store?: Chats | undefined;
   readonly models?: ModelGateway | undefined;
   readonly now?: () => number;
   /** Подмена времён ожидания — только модульные тесты. */
@@ -205,24 +200,35 @@ const STOP_RE = new RegExp(`^${CHATS_API}/${ID}/stop$`);
 
 const NOT_FOUND = { error: 'not-found' } as const;
 
-const STORE_STATUS: Record<ChatStoreError, number> = {
-  'not-found': 404,
-  'personal-closed': 423,
-  'not-created': 409,
-  'keys-unavailable': 503,
-  'journal-unavailable': 503,
-  'bad-title': 400,
+/** Поле запроса, к которому относится отказ шва. */
+const FIELD: Partial<Record<ChatError, string>> = {
+  'bad-title': 'title',
+  'bad-cursor': 'cursor',
+  'bad-parts': 'text',
+  'too-large': 'text',
 };
 
-function storeFail(error: ChatStoreError): never {
-  if (error === 'not-found') throw new HttpError(404, NOT_FOUND);
-  if (error === 'bad-title') throw new HttpError(400, { error: 'bad-request', field: 'title' });
-  throw new HttpError(STORE_STATUS[error], { error });
+/** Отказ шва → HTTP. Чужое (forbidden, чужой агент) отвечает как несуществующее (Т11.04). */
+function storeFail(error: ChatError): never {
+  if (error === 'not-found' || error === 'forbidden' || error === 'bad-agent') throw new HttpError(404, NOT_FOUND);
+  throw new HttpError(400, { error: 'bad-request', field: FIELD[error] ?? 'body' });
 }
 
-function ok<T>(r: StoreResult<T>): T {
+function ok<T>(r: ChatResult<T>): T {
   if (!r.ok) storeFail(r.error);
   return r.value;
+}
+
+const codeOf = (err: unknown): unknown => (err as { code?: unknown } | null)?.code;
+
+/** Ошибки хранилища ключей и журнала (бросает шов) → HTTP; прочее — дальше как есть. */
+function storeThrown(err: unknown): never {
+  const code = codeOf(err);
+  if (code === PERSONAL_CLOSED) throw new HttpError(423, { error: 'personal-closed' });
+  if (code === PERSONAL_ABSENT) throw new HttpError(409, { error: 'not-created' });
+  if (code === KEYS_UNAVAILABLE) throw new HttpError(503, { error: 'keys-unavailable' });
+  if (code === JOURNAL_UNAVAILABLE) throw new HttpError(503, { error: 'journal-unavailable' });
+  throw err;
 }
 
 function allow(method: string, allowed: readonly string[]): void {
@@ -245,7 +251,7 @@ function intParam(params: URLSearchParams, name: string, min: number, max: numbe
 
 const iso = (d: Date | null): string | null => (d === null ? null : d.toISOString());
 
-const agentJson = (a: ChatAgent) => ({ id: a.id, name: a.name, isDefault: a.isDefault, connectionId: a.connectionId, model: a.model });
+const agentJson = (a: Agent) => ({ id: a.id, name: a.name, isDefault: a.isDefault, connectionId: a.connectionId, model: a.model });
 
 export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   const { whoAmI } = options;
@@ -276,7 +282,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     return { id: user.id, email: user.email ?? user.id };
   }
 
-  function store(): ChatStore {
+  function store(): Chats {
     if (!options.store) throw new HttpError(503, { error: 'unavailable' });
     return options.store;
   }
@@ -291,7 +297,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     return id !== undefined && runs.has(id) ? id : null;
   };
 
-  const chatJson = (c: ChatInfo) => ({
+  const chatJson = (c: Chat) => ({
     id: c.id,
     agentId: c.agentId,
     title: c.title,
@@ -302,9 +308,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   });
 
   /** Сообщение для истории: у идущего ответа — свежий текст из памяти, а не из базы. */
-  function messageJson(m: StoredMessage) {
+  function messageJson(m: ChatMessage) {
     const run = runs.get(m.id);
-    const parts = run ? partsOf(run.text) : m.parts;
+    const parts = run ? (run.finalParts ?? partsOf(run.text)) : m.parts;
     return {
       id: m.id,
       seq: m.seq,
@@ -312,16 +318,16 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       status: run ? run.status : m.status,
       errorReason: run ? run.errorReason : m.errorReason,
       parts,
-      position: textOf(parts).length,
-      provider: m.provider,
-      model: m.model,
+      position: run ? run.text.length : textOf(parts).length,
+      provider: m.responder.provider,
+      model: m.responder.model,
       createdAt: m.createdAt.toISOString(),
     };
   }
 
   // ---- Запись идущего ответа в базу: не чаще раза в flushMs и один раз в конце ----
 
-  function write(run: Run, patch: MessagePatch): Promise<void> {
+  function write(run: Run, patch: Parameters<Chats['updateMessage']>[2]): Promise<void> {
     run.lastWrite = now();
     run.writing = run.writing
       .then(async () => {
@@ -330,7 +336,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         // получит interrupted. Текст ответа в лог не пишется.
         if (!r.ok) console.error(`чат: запись ответа не прошла (${r.error})`);
       })
-      .catch(() => console.error('чат: запись ответа оборвалась'));
+      .catch((err: unknown) => console.error(`чат: запись ответа оборвалась (${String(codeOf(err) ?? 'ошибка')})`));
     return run.writing;
   }
 
@@ -362,8 +368,11 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       clearTimeout(run.flushTimer);
       run.flushTimer = undefined;
     }
+    // Итоговые части поставщика берутся, только если их текст совпадает с показанным (иначе — показанный текст).
+    const parts = run.finalParts !== undefined && textOf(run.finalParts) === run.text ? run.finalParts : partsOf(run.text);
+    run.finalParts = parts;
     await write(run, {
-      parts: partsOf(run.text),
+      parts,
       status: run.status,
       ...(run.errorReason !== null ? { errorReason: run.errorReason } : {}),
       ...(run.usage !== undefined ? { usage: run.usage } : {}),
@@ -373,18 +382,24 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     }, KEEP_FINISHED_MS).unref();
   }
 
-  async function drive(run: Run, request: ModelRequest): Promise<void> {
+  async function drive(run: Run, stream: AsyncIterable<ModelEvent>): Promise<void> {
     try {
-      for await (const event of models().stream(run.owner, run.target, request, run.abort.signal)) {
-        if (run.status !== 'streaming') break;
+      for await (const event of stream) {
         if (event.type === 'text') {
+          if (run.status !== 'streaming') break;
           if (event.text === '') continue;
           run.text += event.text;
           notify(run);
           scheduleFlush(run);
         } else if (event.type === 'done') {
+          if (run.status !== 'streaming') break;
           run.usage = event.usage;
+          run.finalParts = event.parts;
           settle(run, 'done', null);
+        } else if (event.type === 'stopped') {
+          // Стоп уже отмечен в stop(); здесь — расход того, что успело прийти.
+          run.usage = event.usage;
+          settle(run, 'stopped', null);
         } else {
           run.usage = event.usage;
           settle(run, 'error', (ERROR_REASONS as readonly string[]).includes(event.reason) ? event.reason : 'other');
@@ -412,6 +427,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
 
     const s = store();
     const chat = ok(await s.getChat(actor, chatId));
+    // Чат открывает не только владелец (вещь с доступом), но писать и получать ответы — только владелец (карточка, п. 7).
+    if (chat.ownerId !== actor.id) throw new HttpError(404, NOT_FOUND);
     // Проверка занятости и резерв — без await между ними: две отправки подряд не пройдут обе.
     if (busyChats.has(chat.id)) throw new HttpError(409, { error: 'busy' });
     if ((runningOf.get(actor.id) ?? 0) >= CHAT_LIMITS.runningPerPerson) {
@@ -421,16 +438,22 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     inc(runningOf, actor.id, 1);
     let started = false;
     try {
-      const agents = ok(await s.listAgents(actor));
-      const agent = agents.find((a) => a.id === chat.agentId) ?? ok(await s.defaultAgent(actor));
-      const picked = await models().pick(actor, agent);
-      if (!picked.ok) {
-        if (picked.error === 'no-connection' || picked.error === 'no-model') throw new HttpError(409, { error: picked.error });
-        storeFail(picked.error);
-      }
-      const history = ok(await s.readMessages(actor, chat.id, { limit: CHAT_LIMITS.historyMax }));
+      const agents = await s.listAgents(actor);
+      const agent = agents.find((a) => a.id === chat.agentId);
+      const picked = await models().pick(actor, chat, agent);
+      if (!picked.ok) throw new HttpError(409, { error: picked.error });
+      // Ключ расшифровывается до сохранения: при запертом хранилище ничего не пишется (423).
+      const call = await models().open(actor, picked.target);
+      const history = ok(await s.readMessages(actor, chat.id, { limit: CHAT_LIMITS.historyMax })).messages;
       const person = ok(await s.appendMessage(actor, chat.id, { role: 'person', status: 'done', parts: [{ type: 'text', text }] }));
-      const agentMsg = ok(await s.appendMessage(actor, chat.id, { role: 'agent', status: 'streaming', parts: [], responder: picked.target }));
+      const agentMsg = ok(
+        await s.appendMessage(actor, chat.id, {
+          role: 'agent',
+          status: 'streaming',
+          parts: [],
+          responder: { connectionId: picked.target.connectionId, provider: picked.target.provider, model: picked.target.model },
+        }),
+      );
 
       const run: Run = {
         messageId: agentMsg.id,
@@ -440,6 +463,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         abort: new AbortController(),
         waiters: new Set(),
         text: '',
+        finalParts: undefined,
         status: 'streaming',
         errorReason: null,
         usage: undefined,
@@ -456,19 +480,21 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         messages: [
           ...[...history]
             .reverse()
-            .filter((m): m is StoredMessage & { role: 'person' | 'agent' } => m.role === 'person' || m.role === 'agent')
+            .filter((m): m is ChatMessage & { role: 'person' | 'agent' } => m.role === 'person' || m.role === 'agent')
             .filter((m) => m.status !== 'streaming' && textOf(m.parts).trim() !== '')
             .map((m) => ({ role: m.role, parts: partsOf(textOf(m.parts)) })),
           { role: 'person' as const, parts: [{ type: 'text', text }] },
         ],
       };
-      const p = drive(run, request).finally(() => active.delete(p));
+      const p = drive(run, call(request, run.abort.signal)).finally(() => active.delete(p));
       active.add(p);
 
       sendJson(res, 202, {
         person: { id: person.id, seq: person.seq },
         agent: { id: agentMsg.id, seq: agentMsg.seq, status: 'streaming', provider: picked.target.provider, model: picked.target.model },
       });
+    } catch (err) {
+      storeThrown(err);
     } finally {
       if (!started) {
         if (busyChats.get(chat.id) === 'reserved') busyChats.delete(chat.id);
@@ -477,18 +503,24 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     }
   }
 
-  function updateJson(run: { text: string; status: MessageStatus; errorReason: ErrorReason | null; provider: string | null; model: string | null }, after: number) {
-    if (after > run.text.length) {
-      return { position: run.text.length, text: run.text, status: run.status, errorReason: run.errorReason, provider: run.provider, model: run.model, reset: true };
-    }
+  interface View {
+    text: string;
+    status: MessageStatus;
+    errorReason: string | null;
+    provider: string | null;
+    model: string | null;
+  }
+
+  function updateJson(v: View, after: number) {
+    const reset = after > v.text.length;
     return {
-      position: run.text.length,
-      text: run.text.slice(after),
-      status: run.status,
-      errorReason: run.errorReason,
-      provider: run.provider,
-      model: run.model,
-      reset: false,
+      position: v.text.length,
+      text: reset ? v.text : v.text.slice(after),
+      status: v.status,
+      errorReason: v.errorReason,
+      provider: v.provider,
+      model: v.model,
+      reset,
     };
   }
 
@@ -503,8 +535,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (!run || run.owner.id !== actor.id || run.chatId !== chatId) {
       // Не в памяти (или чужое — тогда шов ответит not-found так же, как на несуществующее).
       const m = ok(await store().getMessage(actor, chatId, messageId));
-      const text = textOf(m.parts);
-      sendJson(res, 200, updateJson({ text, status: m.status, errorReason: m.errorReason, provider: m.provider, model: m.model }, after));
+      const chat = ok(await store().getChat(actor, chatId));
+      if (chat.ownerId !== actor.id) throw new HttpError(404, NOT_FOUND);
+      sendJson(res, 200, updateJson({ text: textOf(m.parts), status: m.status, errorReason: m.errorReason, provider: m.responder.provider, model: m.responder.model }, after));
       return;
     }
     const view = () => updateJson({ text: run.text, status: run.status, errorReason: run.errorReason, provider: run.target.provider, model: run.target.model }, after);
@@ -535,8 +568,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const id = busyChats.get(chatId);
     const run = id !== undefined ? runs.get(id) : undefined;
     if (!run || run.owner.id !== actor.id) {
-      // Ничего не идёт (или чужой чат): чужой и несуществующий — 404 от шва.
-      ok(await store().getChat(actor, chatId));
+      // Ничего не идёт (или чужой чат): чужой и несуществующий — 404.
+      const chat = ok(await store().getChat(actor, chatId));
+      if (chat.ownerId !== actor.id) throw new HttpError(404, NOT_FOUND);
       sendJson(res, 200, { stopped: false, messageId: null });
       return;
     }
@@ -545,13 +579,20 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     sendJson(res, 200, { stopped: true, messageId: run.messageId });
   }
 
-  const handler = (async (req, res, path, method) => {
+  /** Свой чат (владелец); чужой, даже открытый как вещь, отвечает как несуществующий. */
+  async function ownChat(actor: ChatActor, chatId: string): Promise<Chat> {
+    const chat = ok(await store().getChat(actor, chatId));
+    if (chat.ownerId !== actor.id) throw new HttpError(404, NOT_FOUND);
+    return chat;
+  }
+
+  async function route(req: IncomingMessage, res: ServerResponse, path: string, method: string): Promise<void> {
     if (path === AGENTS_API) {
       allow(method, ['GET']);
       const actor = await signedIn(req);
       const s = store();
-      const def = ok(await s.defaultAgent(actor));
-      const all = ok(await s.listAgents(actor));
+      const def = await s.defaultAgent(actor);
+      const all = await s.listAgents(actor);
       const agents = all.some((a) => a.id === def.id) ? all : [def, ...all];
       sendJson(res, 200, { agents: agents.map(agentJson) });
       return;
@@ -566,7 +607,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         const cursor = params.get('cursor') ?? undefined;
         if (cursor !== undefined && (cursor === '' || cursor.length > 200)) badRequest('cursor');
         const page = ok(await store().listChats(actor, { limit, ...(cursor !== undefined ? { cursor } : {}) }));
-        sendJson(res, 200, { chats: page.chats.map(chatJson), nextCursor: page.nextCursor, titlesLocked: page.titlesLocked });
+        // Только свои чаты: чужие, открытые как вещь, здесь не показываются (карточка, п. 7).
+        const mine = page.chats.filter((c) => c.ownerId === actor.id);
+        sendJson(res, 200, { chats: mine.map(chatJson), nextCursor: page.nextCursor, titlesLocked: mine.some((c) => c.titleHidden) });
         return;
       }
       const body = await readJson(req);
@@ -588,7 +631,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (one) {
       allow(method, ['GET']);
       const actor = await signedIn(req);
-      sendJson(res, 200, { chat: chatJson(ok(await store().getChat(actor, one[1] ?? ''))) });
+      sendJson(res, 200, { chat: chatJson(await ownChat(actor, one[1] ?? '')) });
       return;
     }
 
@@ -601,10 +644,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
       const limit = intParam(params, 'limit', 1, 200) ?? 50;
       const before = intParam(params, 'before', 1, Number.MAX_SAFE_INTEGER);
+      await ownChat(actor, chatId);
       const page = ok(await store().readMessages(actor, chatId, { limit, ...(before !== undefined ? { before } : {}) }));
-      const last = page[page.length - 1];
-      const nextBefore = page.length === limit && last !== undefined && last.seq > 1 ? last.seq : null;
-      sendJson(res, 200, { messages: page.map(messageJson), nextBefore });
+      sendJson(res, 200, { messages: page.messages.map(messageJson), nextBefore: page.nextBefore });
       return;
     }
 
@@ -627,6 +669,14 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     // Прочие адреса под /api/chats — как несуществующий чат (после входа).
     await signedIn(req);
     throw new HttpError(404, NOT_FOUND);
+  }
+
+  const handler = (async (req, res, path, method) => {
+    try {
+      await route(req, res, path, method);
+    } catch (err) {
+      storeThrown(err);
+    }
   }) as ChatRoutes;
 
   handler.idle = async () => {
@@ -636,7 +686,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
 }
 
 /** Старт сервера: оборванные перезапуском ответы — «ошибка»/interrupted. Не бросает: чат не держит старт. */
-export async function interruptLeftovers(store: ChatStore): Promise<void> {
+export async function interruptLeftovers(store: Pick<Chats, 'interruptStreaming'>): Promise<void> {
   try {
     const n = await store.interruptStreaming();
     if (n > 0) console.error(`чат: ${n} ответ(ов) оборвано перезапуском, отмечены interrupted`);

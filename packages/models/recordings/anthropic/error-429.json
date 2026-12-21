@@ -1,0 +1,21 @@
+{
+  "source": "Anthropic, errors: https://docs.claude.com/en/api/errors",
+  "request": {
+    "method": "GET",
+    "path": "/v1/models"
+  },
+  "response": {
+    "status": 429,
+    "json": {
+      "type": "error",
+      "error": {
+        "type": "rate_limit_error",
+        "message": "Number of request tokens has exceeded your per-minute rate limit"
+      },
+      "request_id": "req_test"
+    },
+    "headers": {
+      "retry-after": "20"
+    }
+  }
+}

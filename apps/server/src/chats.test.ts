@@ -6,25 +6,32 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
 import { CHAT_SYSTEM_PROMPT } from './chat-prompt.js';
 import {
+  PersonalClosedError,
+  type Agent,
+  type Chat,
+  type ChatError,
+  type ChatMessage,
+  type ChatPage,
+  type ChatResult,
+  type Chats,
+  type MessagePage,
+  type MessagePart,
+  type MessagePatch,
+  type MessageStatus,
+  type NewMessage,
+  type Responder,
+} from '@system/db';
+import {
   CHAT_LIMITS,
   createChatRoutes,
   interruptLeftovers,
   textOf,
   type ChatActor,
-  type ChatAgent,
-  type ChatInfo,
   type ChatRoutes,
-  type ChatStore,
-  type ChatStoreError,
-  type MessagePatch,
   type ModelEvent,
   type ModelGateway,
   type ModelRequest,
-  type ModelTarget,
-  type NewMessage,
-  type PickError,
-  type StoreResult,
-  type StoredMessage,
+  type PickResult,
 } from './chats.js';
 import { stubWhoAmI } from './whoami-stub.test.js';
 
@@ -37,100 +44,123 @@ function must<T>(v: T | undefined): T {
   return v;
 }
 
-const fail = (error: ChatStoreError) => ({ ok: false as const, error });
-const okv = <T>(value: T): StoreResult<T> => ({ ok: true as const, value });
+const fail = (error: ChatError) => ({ ok: false as const, error });
+const okv = <T>(value: T): ChatResult<T> => ({ ok: true as const, value });
 
-interface Msg extends StoredMessage {
-  chatId: string;
-}
-
-class FakeStore implements ChatStore {
+class FakeStore implements Chats {
   locked = false;
-  agents: (ChatAgent & { ownerId: string })[] = [];
-  chats: (ChatInfo & { ownerId: string })[] = [];
-  messages: Msg[] = [];
+  agents: Agent[] = [];
+  chats: Chat[] = [];
+  messages: ChatMessage[] = [];
   updates: { id: string; patch: MessagePatch; at: number }[] = [];
   interrupted = 0;
   private n = 0;
   private id(p: string): string {
     return `${p}-${++this.n}`;
   }
-  private chatOf(actor: ChatActor, chatId: string) {
+  private chatOf(actor: ChatActor, chatId: string): Chat | undefined {
     return this.chats.find((c) => c.id === chatId && c.ownerId === actor.id);
   }
-  async defaultAgent(actor: ChatActor) {
+  private seal(): void {
+    if (this.locked) throw new PersonalClosedError();
+  }
+  async defaultAgent(actor: ChatActor): Promise<Agent> {
     let a = this.agents.find((x) => x.ownerId === actor.id && x.isDefault);
     if (!a) {
-      a = { id: this.id('agent'), name: 'Agent', isDefault: true, connectionId: null, model: null, ownerId: actor.id };
+      a = { id: this.id('agent'), ownerId: actor.id, name: 'agent', isDefault: true, connectionId: null, model: null, createdAt: new Date() };
       this.agents.push(a);
     }
-    return okv<ChatAgent>(a);
+    return a;
   }
-  async listAgents(actor: ChatActor) {
-    return okv<readonly ChatAgent[]>(this.agents.filter((a) => a.ownerId === actor.id));
+  async createAgent(): Promise<ChatResult<Agent>> {
+    return fail('forbidden');
   }
-  async createChat(actor: ChatActor, input: { agentId?: string; title?: string }) {
-    if (this.locked) return fail('personal-closed');
-    const def = await this.defaultAgent(actor);
-    const agentId = input.agentId ?? (def.ok ? def.value.id : '');
-    if (!this.agents.some((a) => a.id === agentId && a.ownerId === actor.id)) return fail('not-found');
-    const c = { id: this.id('chat'), agentId: agentId as string, title: input.title ?? null, personal: true, createdAt: new Date(), lastMessageAt: null, ownerId: actor.id };
+  async listAgents(actor: ChatActor): Promise<Agent[]> {
+    return this.agents.filter((a) => a.ownerId === actor.id);
+  }
+  async createChat(actor: ChatActor, input: { readonly agentId?: unknown; readonly title?: unknown } = {}): Promise<ChatResult<Chat>> {
+    this.seal();
+    const agentId = typeof input.agentId === 'string' ? input.agentId : (await this.defaultAgent(actor)).id;
+    if (!this.agents.some((a) => a.id === agentId && a.ownerId === actor.id)) return fail('bad-agent');
+    const c: Chat = {
+      id: this.id('chat'),
+      ownerId: actor.id,
+      agentId,
+      personal: true,
+      title: typeof input.title === 'string' ? input.title : null,
+      titleHidden: false,
+      connectionId: null,
+      model: null,
+      createdAt: new Date(),
+      lastMessageAt: null,
+    };
     this.chats.push(c);
-    return okv<ChatInfo>(c);
+    return okv(c);
   }
-  async listChats(actor: ChatActor, options: { cursor?: string; limit: number }) {
+  async listChats(actor: ChatActor, options: { readonly cursor?: string; readonly limit?: number } = {}): Promise<ChatResult<ChatPage>> {
+    const limit = options.limit ?? 50;
     const mine = this.chats.filter((c) => c.ownerId === actor.id).reverse();
     const start = options.cursor ? Number(options.cursor) : 0;
-    const page = mine.slice(start, start + options.limit).map((c) => (this.locked ? { ...c, title: null } : c));
-    const next = start + options.limit < mine.length ? String(start + options.limit) : null;
-    return okv({ chats: page, nextCursor: next, titlesLocked: this.locked });
+    const page = mine.slice(start, start + limit).map((c) => (this.locked && c.title !== null ? { ...c, title: null, titleHidden: true } : c));
+    return okv({ chats: page, nextCursor: start + limit < mine.length ? String(start + limit) : null });
   }
-  async getChat(actor: ChatActor, chatId: string) {
+  async getChat(actor: ChatActor, chatId: string): Promise<ChatResult<Chat>> {
     const c = this.chatOf(actor, chatId);
-    return c ? okv<ChatInfo>(c) : fail('not-found');
+    return c ? okv(c) : fail('not-found');
   }
-  async appendMessage(actor: ChatActor, chatId: string, m: NewMessage) {
+  async appendMessage(actor: ChatActor, chatId: string, m: NewMessage): Promise<ChatResult<{ id: string; seq: number }>> {
     if (!this.chatOf(actor, chatId)) return fail('not-found');
-    if (this.locked) return fail('personal-closed');
+    this.seal();
     const seq = this.messages.filter((x) => x.chatId === chatId).length + 1;
-    const msg: Msg = {
+    const r = (m.responder ?? { connectionId: null, provider: null, model: null }) as Responder;
+    const msg: ChatMessage = {
       id: this.id('msg'),
       chatId,
       seq,
-      role: m.role,
-      status: m.status,
+      role: m.role as ChatMessage['role'],
+      authorId: m.role === 'person' ? actor.id : null,
+      status: (m.status ?? 'done') as MessageStatus,
       errorReason: null,
-      parts: m.parts,
-      provider: m.responder?.provider ?? null,
-      model: m.responder?.model ?? null,
+      responder: r,
+      usage: { input: null, output: null, extra: null },
+      formatVersion: 1,
+      parts: m.parts as MessagePart[],
       createdAt: new Date(),
+      updatedAt: new Date(),
     };
     this.messages.push(msg);
     return okv({ id: msg.id, seq });
   }
-  async updateMessage(actor: ChatActor, messageId: string, patch: MessagePatch) {
+  async updateMessage(actor: ChatActor, messageId: string, patch: MessagePatch): Promise<ChatResult<ChatMessage>> {
     const i = this.messages.findIndex((m) => m.id === messageId && this.chatOf(actor, m.chatId));
     const cur = this.messages[i];
     if (!cur) return fail('not-found');
-    if (cur.status !== 'streaming') throw new Error('шов: законченное сообщение не меняется');
+    if (cur.status !== 'streaming') return fail('finished');
     this.updates.push({ id: messageId, patch, at: Date.now() });
-    this.messages[i] = { ...cur, ...(patch.parts ? { parts: patch.parts } : {}), ...(patch.status ? { status: patch.status } : {}), ...(patch.errorReason ? { errorReason: patch.errorReason } : {}) };
-    return { ok: true as const, value: undefined };
+    const next: ChatMessage = {
+      ...cur,
+      ...(patch.parts !== undefined ? { parts: patch.parts as MessagePart[] } : {}),
+      ...(patch.status !== undefined ? { status: patch.status as MessageStatus } : {}),
+      ...(patch.errorReason !== undefined ? { errorReason: patch.errorReason as ChatMessage['errorReason'] } : {}),
+      ...(patch.usage !== undefined ? { usage: patch.usage as ChatMessage['usage'] } : {}),
+    };
+    this.messages[i] = next;
+    return okv(next);
   }
-  async readMessages(actor: ChatActor, chatId: string, options: { before?: number; limit: number }) {
+  async readMessages(actor: ChatActor, chatId: string, options: { readonly before?: number; readonly limit?: number } = {}): Promise<ChatResult<MessagePage>> {
     if (!this.chatOf(actor, chatId)) return fail('not-found');
-    if (this.locked) return fail('personal-closed');
-    const list = this.messages
-      .filter((m) => m.chatId === chatId && (options.before === undefined || m.seq < options.before))
-      .sort((a, b) => b.seq - a.seq)
-      .slice(0, options.limit);
-    return okv<readonly StoredMessage[]>(list);
+    this.seal();
+    const limit = options.limit ?? 50;
+    const all = this.messages.filter((m) => m.chatId === chatId && (options.before === undefined || m.seq < options.before)).sort((a, b) => b.seq - a.seq);
+    const page = all.slice(0, limit);
+    const last = page[page.length - 1];
+    return okv({ messages: page, nextBefore: all.length > limit && last ? last.seq : null });
   }
-  async getMessage(actor: ChatActor, chatId: string, messageId: string) {
+  async getMessage(actor: ChatActor, chatId: string, messageId: string): Promise<ChatResult<ChatMessage>> {
     const m = this.messages.find((x) => x.id === messageId && x.chatId === chatId && this.chatOf(actor, chatId));
-    return m ? okv<StoredMessage>(m) : fail('not-found');
+    return m ? okv(m) : fail('not-found');
   }
-  async interruptStreaming() {
+  async interruptStreaming(): Promise<number> {
     let n = 0;
     this.messages = this.messages.map((m) => (m.status === 'streaming' ? (n++, { ...m, status: 'error' as const, errorReason: 'interrupted' as const }) : m));
     this.interrupted += n;
@@ -140,30 +170,34 @@ class FakeStore implements ChatStore {
 
 /** Поставщик-сценарий: куски с паузой; слушает signal; записывает запросы и обрывы. */
 class FakeModels implements ModelGateway {
-  pickError: PickError | null = null;
+  pickError: 'no-connection' | 'no-model' | null = null;
+  locked = false;
   chunks: string[] = ['При', 'вет', '!'];
   delayMs = 0;
   /** Итог после кусков: null — поток просто кончается. */
-  end: ModelEvent | null = { type: 'done', usage: { inputUnits: 10, outputUnits: 3 } };
+  end: ModelEvent | null = { type: 'done', usage: { input: 10, output: 3, extra: null } };
   throwAt: number | null = null;
   requests: ModelRequest[] = [];
   aborted = 0;
   closed = 0;
-  async pick(actor: ChatActor, agent: ChatAgent) {
-    void actor;
-    void agent;
-    if (this.pickError) return { ok: false as const, error: this.pickError };
-    return { ok: true as const, target: { connectionId: 'conn-1', provider: 'openai-compatible', model: 'stub-fast' } };
+  async pick(): Promise<PickResult> {
+    if (this.pickError) return { ok: false, error: this.pickError };
+    return { ok: true, target: { connectionId: 'conn-1', provider: 'openai-compatible', model: 'stub-fast' } };
   }
-  async *stream(actor: ChatActor, target: ModelTarget, request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent> {
-    void actor;
-    void target;
+  async open(): Promise<(request: ModelRequest, signal: AbortSignal) => AsyncIterable<ModelEvent>> {
+    if (this.locked) throw new PersonalClosedError();
+    return (request, signal) => this.stream(request, signal);
+  }
+  private async *stream(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent> {
     this.requests.push(request);
     signal.addEventListener('abort', () => this.aborted++);
     try {
       for (let i = 0; i < this.chunks.length; i++) {
         if (this.delayMs > 0) await sleep(this.delayMs, signal);
-        if (signal.aborted) throw new Error('aborted');
+        if (signal.aborted) {
+          yield { type: 'stopped', parts: [], usage: { input: 10, output: i, extra: null } };
+          return;
+        }
         if (this.throwAt === i) throw new Error('сеть');
         yield { type: 'text', text: this.chunks[i] ?? '' };
       }
@@ -410,7 +444,7 @@ describe('отправка и доставка ответа', () => {
     expect(stored.status).toBe('done');
     expect(textOf(stored.parts)).toBe('Привет!');
     const final = must(store.updates.filter((u) => u.id === sent.agent.id).at(-1));
-    expect(final.patch).toMatchObject({ status: 'done', usage: { inputUnits: 10, outputUnits: 3 } });
+    expect(final.patch).toMatchObject({ status: 'done', usage: { input: 10, output: 3, extra: null } });
   });
 
   it('Т07.05, Т07.06: запрос к модели — общая подсказка и история чата по порядку, без инструментов', async () => {
@@ -673,7 +707,7 @@ describe('запись в базу и перезапуск', () => {
   });
 
   it('отметка при старте не бросает, даже если шов упал', async () => {
-    const broken = { interruptStreaming: () => Promise.reject(new Error('база недоступна')) } as unknown as ChatStore;
+    const broken = { interruptStreaming: () => Promise.reject(new Error('база недоступна')) } as unknown as Pick<Chats, 'interruptStreaming'>;
     await expect(interruptLeftovers(broken)).resolves.toBeUndefined();
   });
 });
