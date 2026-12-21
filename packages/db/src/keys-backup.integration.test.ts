@@ -4,6 +4,8 @@
 // Здесь — шов: снимок, подъём, состояние после подъёма. Порядок шагов задания копии и команды restore (отказ до
 // подъёма базы, код выхода 4) проверяется в apps/server/src/backups.test.ts на подставных частях.
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
@@ -99,7 +101,12 @@ const urlOf = (name: string): string => {
   return u.toString();
 };
 const quiet = () => undefined;
-const PLAIN = 'личная заметка: код от домофона 2580';
+/**
+ * Метка в личном значении — длинная случайная (карточка 2.17): в разобранном снимке есть суммы SHA-256 в hex и числа
+ * в ASCII, короткая строка цифр могла совпасть с ними случайно.
+ */
+const MARKER = `marker-${randomBytes(24).toString('hex')}`;
+const PLAIN = `личная заметка: ${MARKER}`;
 const MASTER = { id: '00000000-0000-4000-8000-000000000001', email: 'master@example.invalid' };
 const PERSON = '00000000-0000-4000-8000-0000000000aa';
 const SYSTEM = { kind: 'system' } as const;
@@ -201,11 +208,15 @@ describe.skipIf(url === '')('снимок хранилища ключей в к�
     if (snap.state !== 'included') throw new Error(`снимок не вошёл: ${JSON.stringify(snap)}`);
     await writeFile(snapFile, snap.bytes);
     snapshotBytes = snap.bytes;
-    // Снимок зашифрован ключом хранилища: ни открытого текста, ни кода в нём нет.
+    // Снимок зашифрован ключом хранилища: ни открытого текста, ни кода в нём нет. Снимок — gzip поверх tar: смотрим
+    // разобранное содержимое, иначе сжатие спрятало бы и незашифрованный текст.
     const raw = Buffer.from(await readFile(snapFile));
     expect(raw.length).toBeGreaterThan(0);
-    expect(raw.includes(Buffer.from('2580'))).toBe(false);
-    expect(raw.includes(Buffer.from(code))).toBe(false);
+    const unpacked = gunzipSync(raw);
+    expect(unpacked.includes(Buffer.from('state.bin'))).toBe(true);
+    expect(unpacked.includes(Buffer.from(MARKER))).toBe(false);
+    expect(unpacked.includes(Buffer.from(code))).toBe(false);
+    expect(raw.includes(Buffer.from(MARKER))).toBe(false);
     await backups.recordResult({ name: NAME, sizeBytes: 1, ok: true, keys: { state: 'included' } }, SYSTEM);
     expect(await keysRow(SRC)).toEqual({ keys_state: 'included', keys_reason: null });
     const done = journal.records.find((r) => r.action === 'backup.completed');
