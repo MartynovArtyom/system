@@ -8,8 +8,10 @@ export const SITE = 'https://site.example';
 
 export interface FileChange {
   filename: string;
-  status: 'added' | 'modified' | 'removed';
+  status: 'added' | 'modified' | 'removed' | 'renamed';
   sha: string | null;
+  /** Прежнее имя при переименовании (как previous_filename у GitHub). */
+  previous_filename?: string;
 }
 
 interface Commit {
