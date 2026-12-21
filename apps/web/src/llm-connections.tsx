@@ -3,6 +3,7 @@
 // Метки data-testid — договор в #185 (7904791672, 7904796095, 7905121606, 7905133700).
 // Карточка 3.18 (#203; Т02.21, Т02.30, Т02.31): основная и вторая, поставщик google, публичный «совместимый» у всех.
 // Сервер — 3.6 (#194: 7908541601, 7909152402, 7909158070); метки — #203 7913419465, решение 7913428893.
+// Карточка 3.20 (#217): лимит трат у строки — llm-limits.tsx.
 // Ключ поставщика живёт только в поле формы до отправки: после неё поле пустое, на экране — лишь последние 4 знака.
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
@@ -25,6 +26,7 @@ import { useApp } from './app-context';
 import { LOGIN_PATH } from './auth/screens';
 import type { Key } from './i18n';
 import { Link } from './layout';
+import { LimitControls } from './llm-limits';
 import { replace } from './router';
 
 export const MODELS_PATH = '/cabinet/settings/models';
@@ -48,6 +50,7 @@ export const LLM_ERRORS = [
   'forbidden',
   'address-refused',
   'address-unresolved',
+  'no-price',
   'failed',
 ] as const;
 export type LlmError = (typeof LLM_ERRORS)[number];
@@ -59,6 +62,8 @@ export function llmError(err: unknown): LlmError {
   if (err.status === 502 && (PROVIDER_REASONS.includes(err.code) || err.code === 'address-refused')) return err.code as LlmError;
   if (err.status === 429) return 'too-many';
   if (err.status === 409 && err.code === 'not-created') return 'not-created';
+  // Модель без цены на подключении с лимитом (3.9, #214 7919982824 п. 4).
+  if (err.status === 409 && err.code === 'no-price') return 'no-price';
   if (err.status === 423) return 'personal-closed';
   if (err.status === 503 && err.code === 'keys-unavailable') return 'keys-unavailable';
   if (err.status === 403) return 'forbidden';
@@ -267,6 +272,7 @@ export function LlmConnectionsTab(): ReactNode {
               onCheck={() => void check(c.id)}
               onModel={(m) => void chooseModel(c.id, m)}
               onDelete={() => setConfirm(c)}
+              onList={(r) => setLoad({ state: 'ready', store: r.store, list: r.connections })}
             />
           ))}
         </ul>
@@ -348,9 +354,10 @@ interface RowProps {
   onCheck: () => void;
   onModel: (model: string | null) => void;
   onDelete: () => void;
+  onList: (r: { store: LlmStoreState; connections: LlmConnection[] }) => void;
 }
 
-function ConnectionRow({ c, status, models: loaded, roleBusy, roleError, onRole, onOpenModels, saved, modelError, onCheck, onModel, onDelete }: RowProps): ReactNode {
+function ConnectionRow({ c, status, models: loaded, roleBusy, roleError, onRole, onOpenModels, saved, modelError, onCheck, onModel, onDelete, onList }: RowProps): ReactNode {
   const { tr } = useApp();
   const models = loaded?.state === 'ready' ? loaded.list : null;
   // Выбор виден сразу: до подгрузки в нём одна текущая модель. Модель, которой нет в списке поставщика,
@@ -429,6 +436,7 @@ function ConnectionRow({ c, status, models: loaded, roleBusy, roleError, onRole,
           {tr(`llmRoleError_${roleError}`)}
         </p>
       )}
+      <LimitControls c={c} onList={onList} />
       <div className="actions llm-actions">
         {role !== 'main' && (
           <button type="button" data-testid="llm-connection-make-main" disabled={roleBusy} onClick={() => onRole('main')}>
