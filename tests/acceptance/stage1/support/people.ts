@@ -13,7 +13,8 @@ import { join } from 'node:path';
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 import { expect } from '../../../support/test';
 import { baseUrl, expectSignedIn, newPassword, stateDir, submitLogin, withLock } from './install';
-import { SYSTEM, SYSTEM_PEOPLE, SYSTEM_SERVICES } from './paths';
+import { browserFetch } from './browser-api';
+import { HOME, SYSTEM, SYSTEM_PEOPLE, SYSTEM_SERVICES } from './paths';
 import { signInAsMaster } from './session';
 import { linkFrom, startReceiver, type Mail, type Receiver } from './smtp';
 
@@ -200,13 +201,13 @@ let invited: Person | undefined;
 const INVITED = () => join(stateDir(), 'invited.json');
 
 /**
- * Вход приглашённого человека без права на раздел «Система». Страница — после входа.
+ * Приглашённый человек прогона без права на раздел «Система», без входа.
  * Человек один на весь прогон (общий для процессов, запись в каталоге прогона): правило #28 —
  * новое приглашение делает только тест самого приглашения, остальным нужен готовый человек.
  * Человек общий, поэтому его настройки не меняет никто, кроме Т04.32 (appearance.spec: первый случай ждёт,
  * что своего языка у него ещё нет, второй задаёт EN).
  */
-export async function signInAsInvitedUser(page: Page, browser: Browser): Promise<Person> {
+export async function invitedPerson(browser: Browser): Promise<Person> {
   invited ??= await withLock('invited', async () => {
     const saved = readJson<Person>(INVITED());
     if (saved) return saved;
@@ -214,7 +215,26 @@ export async function signInAsInvitedUser(page: Page, browser: Browser): Promise
     writeJson(INVITED(), person);
     return person;
   });
-  await submitLogin(page, invited.email, invited.password);
-  await expectSignedIn(page);
   return invited;
+}
+
+// Cookie входа приглашённого в этом процессе (карточка 2.17, #167, решение 7898481147). Вход по паролю — 20 в минуту
+// на пару «адрес + почта» (RULES.signIn), а полный прогон входил этим человеком 21 раз. Поэтому тесты процесса берут
+// вошедшую сессию, как у Мастера (signInAsMaster), а заново входят только тесты самого входа (fresh).
+let invitedCookies: Awaited<ReturnType<BrowserContext['cookies']>> | undefined;
+
+/** Вход приглашённого человека; страница — после входа (fresh: заново через Э01, иначе — вошедшая сессия процесса). */
+export async function signInAsInvitedUser(page: Page, browser: Browser, { fresh = false } = {}): Promise<Person> {
+  const person = await invitedPerson(browser);
+  if (invitedCookies && !fresh) {
+    await page.context().addCookies(invitedCookies);
+    await page.goto(HOME);
+    // Сессию сверяем по серверу; погашена — входим заново.
+    const me = await browserFetch(page, '/api/me');
+    if (me.status >= 200 && me.status < 300) return person;
+  }
+  await submitLogin(page, person.email, person.password);
+  await expectSignedIn(page);
+  invitedCookies = await page.context().cookies();
+  return person;
 }
