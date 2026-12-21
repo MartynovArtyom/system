@@ -14,9 +14,10 @@ import { build } from 'vite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
-import { ApiError, type LlmConnection, type LlmLimit, type LlmPrice, type LlmStoreState } from './api';
+import { ApiError, type LlmConnection, type LlmLimit, type LlmPrice, type LlmShare, type LlmStoreState } from './api';
 import { entry } from './i18n';
 import { LLM_ERRORS, llmError, localAddError, ROLE_ERRORS, roleError } from './llm-connections';
+import { REVOKE_ERRORS, revokeError, SHARE_ADD_ERRORS, shareAddError, SHARES_ERRORS, sharesError } from './llm-shares';
 import { dollarsText, LIMIT_ERRORS, limitError, parseDollars, PRICE_ERRORS, priceError, priceFromDraft, usd, type PriceDraft } from './llm-limits';
 
 describe('подключения к моделям: причина отказа', () => {
@@ -117,7 +118,14 @@ class FakeLlm {
   list: LlmConnection[] = [];
   requests: { method: string; path: string; body: unknown }[] = [];
   /** Отказ на следующие запросы данного вида. */
-  fail: Partial<Record<'create' | 'check' | 'models' | 'model' | 'delete' | 'role' | 'limit' | 'prices' | 'price', Fail>> = {};
+  fail: Partial<
+    Record<'create' | 'check' | 'models' | 'model' | 'delete' | 'role' | 'limit' | 'prices' | 'price' | 'shares' | 'grant' | 'revoke' | 'shareLimit', Fail>
+  > = {};
+  /** Выдачи по подключениям (3.10) и люди установки по почте. */
+  shares: Record<string, LlmShare[]> = {};
+  people: Record<string, string> = { 'anna@example.com': '00000000-0000-4000-8000-0000000000b1', 'ivan@example.com': '00000000-0000-4000-8000-0000000000b2' };
+  /** Расход каждого получателя за период, µUSD. */
+  shareSpent: Record<string, number> = {};
   /** Таблица цен (3.9): GET у всех, правка — только при priceRight. */
   prices: LlmPrice[] = [];
   priceRight = true;
@@ -174,6 +182,58 @@ class FakeLlm {
     return route.fulfill({ status, contentType: 'application/json', body: body === undefined ? '' : JSON.stringify(body) });
   }
 
+  /** Выдачи (договор #220): только у своего; у выданного — 403. */
+  private handleShares(route: Route, method: string, body: Record<string, unknown> | null, id: string, personId: string | undefined, limit: boolean): Promise<void> {
+    const c = this.list.find((x) => x.id === id);
+    if (!c) return this.json(route, 404, { error: 'not-found' });
+    if (c.shared) return this.json(route, 403, { error: 'forbidden' });
+    const list = this.shares[id] ?? [];
+    const withSpent = (s: LlmShare): LlmShare => ({ ...s, spent: this.shareSpent[s.person.id] ?? 0 });
+    if (!personId) {
+      if (method === 'GET') {
+        if (this.fail.shares) return this.json(route, this.fail.shares.status, this.fail.shares.body);
+        return this.json(route, 200, {
+          period: { period: 'month', start: '2026-12-01T00:00:00.000Z', end: '2027-01-01T00:00:00.000Z' },
+          own: { spent: this.spent },
+          shares: list.map(withSpent),
+        });
+      }
+      if (this.fail.grant) return this.json(route, this.fail.grant.status, this.fail.grant.body);
+      const email = typeof body?.['email'] === 'string' ? body['email'].trim().toLowerCase() : '';
+      if (email === '' || email === 'master@example.com') return this.json(route, 400, { error: 'bad-request', field: 'email' });
+      const pid = this.people[email];
+      if (!pid) return this.json(route, 404, { error: 'unknown-person' });
+      const was = list.find((s) => s.person.id === pid);
+      if (was) return this.json(route, 200, { share: was });
+      const share: LlmShare = { person: { id: pid, email }, role: null, limit: null, createdAt: '2026-12-21T10:00:00.000Z' };
+      this.shares[id] = [...list, share];
+      return this.json(route, 201, { share });
+    }
+    const s = list.find((x) => x.person.id === personId);
+    if (!s) return this.json(route, 404, { error: 'not-found' });
+    if (!limit) {
+      if (this.fail.revoke) return this.json(route, this.fail.revoke.status, this.fail.revoke.body);
+      this.shares[id] = list.filter((x) => x !== s);
+      return route.fulfill({ status: 204 });
+    }
+    if (this.fail.shareLimit) return this.json(route, this.fail.shareLimit.status, this.fail.shareLimit.body);
+    let next: LlmShare;
+    if (method === 'DELETE') next = { ...s, limit: null };
+    else {
+      const amount = body?.['amount'];
+      const period = body?.['period'] ?? 'month';
+      if (typeof amount !== 'number' || !Number.isSafeInteger(amount) || amount < 1) return this.json(route, 400, { error: 'bad-request', field: 'amount' });
+      if (period !== 'day' && period !== 'month') return this.json(route, 400, { error: 'bad-request', field: 'period' });
+      if (c.defaultModel && !this.prices.some((p) => p.provider === c.provider && p.model === c.defaultModel)) {
+        return this.json(route, 409, { error: 'no-price', field: 'defaultModel' });
+      }
+      const spent = this.shareSpent[s.person.id] ?? 0;
+      next = { ...s, limit: { ...this.limitOf(amount, period), spent, reached: spent >= amount } };
+    }
+    this.shares[id] = list.map((x) => (x === s ? next : x));
+    return this.json(route, 200, { share: next });
+  }
+
   private async handle(route: Route): Promise<void> {
     const req = route.request();
     const path = new URL(req.url()).pathname.slice('/api/me/llm-connections'.length);
@@ -198,9 +258,13 @@ class FakeLlm {
       this.list = [c, ...this.list];
       return this.json(route, 201, { connection: c });
     }
+    const sh = /^\/([^/]+)\/shares(?:\/([^/]+))?(\/limit)?$/.exec(path);
+    if (sh) return this.handleShares(route, method, body, sh[1] as string, sh[2], Boolean(sh[3]));
     const m = /^\/([^/]+)(\/check|\/models|\/default-model|\/role|\/limit)?$/.exec(path);
     const c = this.list.find((x) => x.id === m?.[1]);
     if (!m || !c) return this.json(route, 404, { error: 'not-found' });
+    // Выданное другим (3.10): менять может только владелец; модели и роль — можно.
+    if (c.shared && m[2] !== '/models' && m[2] !== '/role') return this.json(route, 403, { error: 'forbidden' });
     if (m[2] === '/check') {
       if (this.checkDelay) await new Promise((r) => setTimeout(r, this.checkDelay));
       if (this.fail.check) return this.json(route, this.fail.check.status, this.fail.check.body);
@@ -1144,6 +1208,251 @@ describe('Э84 «Сервисы»: вкладка «Цены моделей» (3
       expect(await noHScroll(page)).toBe(true);
       await page.getByTestId('llm-price-add').click();
       expect(await noHScroll(page)).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
+});
+
+describe('3.21: причины выдачи без браузера', () => {
+  it('отказы по договору #220; у каждого текст на EN и UK', () => {
+    expect(sharesError(new ApiError(403, 'forbidden'))).toBe('forbidden');
+    expect(sharesError(new ApiError(404, 'not-found'))).toBe('not-found');
+    expect(sharesError(new ApiError(429, 'too-many'))).toBe('too-many');
+    expect(sharesError(new ApiError(500, 'x'))).toBe('failed');
+    expect(sharesError(new Error('net'))).toBe('failed');
+    expect(shareAddError(new ApiError(400, 'bad-request', undefined, undefined, undefined, 'email'))).toBe('bad-request');
+    expect(shareAddError(new ApiError(404, 'unknown-person'))).toBe('unknown-person');
+    expect(shareAddError(new ApiError(404, 'not-found'))).toBe('failed');
+    expect(shareAddError(new ApiError(429, 'too-many'))).toBe('too-many');
+    expect(shareAddError(new ApiError(403, 'forbidden'))).toBe('forbidden');
+    expect(shareAddError(new Error('net'))).toBe('failed');
+    expect(revokeError(new ApiError(404, 'not-found'))).toBe('not-found');
+    expect(revokeError(new ApiError(429, 'too-many'))).toBe('too-many');
+    expect(revokeError(new ApiError(503, 'journal-unavailable'))).toBe('failed');
+    const keys = [
+      ...SHARES_ERRORS.map((e) => `llmSharesError_${e}`),
+      ...SHARE_ADD_ERRORS.map((e) => `llmShareAddError_${e}`),
+      ...REVOKE_ERRORS.map((e) => `llmShareRevokeError_${e}`),
+    ];
+    for (const k of keys) {
+      const text = entry(k as Parameters<typeof entry>[0]);
+      expect(text.en.trim()).not.toBe('');
+      expect(text.uk.trim()).not.toBe('');
+    }
+  });
+});
+
+describe('Э95 «Модели»: выдать своё подключение другому (3.21)', () => {
+  const OWN = (): LlmConnection => connection({ role: 'main', defaultModel: 'stub-fast' });
+  const SHARED = (over: Partial<LlmConnection> = {}): LlmConnection =>
+    connection({
+      id: '00000000-0000-4000-8000-0000000000cc',
+      name: 'Ключ офиса',
+      keyLast4: null,
+      defaultModel: 'stub-fast',
+      role: null,
+      shared: { from: { id: '00000000-0000-4000-8000-0000000000d1', email: 'owner@example.com' } },
+      ...over,
+    });
+  const sharesGets = (fake: FakeLlm): number => fake.requests.filter((r) => r.method === 'GET' && r.path.endsWith('/shares')).length;
+
+  it('блок «Кому дано» свёрнут: список читается при первом раскрытии; выдать, уже выдано, нет такого, пустое поле', async () => {
+    const fake = new FakeLlm();
+    fake.list = [OWN()];
+    fake.spent = 1_230_000;
+    const { context, page, errors } = await open(fake);
+    try {
+      const block = page.getByTestId('llm-shares');
+      await block.waitFor();
+      expect(await page.getByTestId('llm-connection').getAttribute('data-shared')).toBe('false');
+      expect(sharesGets(fake)).toBe(0);
+      await page.getByTestId('llm-shares-toggle').click();
+      await page.getByTestId('llm-shares-empty').waitFor();
+      expect(sharesGets(fake)).toBe(1);
+      expect(await page.getByTestId('llm-shares-period').getAttribute('data-period')).toBe('month');
+      expect(await page.getByTestId('llm-shares-own').innerText()).toContain('$1.23');
+      // Пустое поле — без запроса.
+      await page.getByTestId('llm-share-add-save').click();
+      const err = page.getByTestId('llm-share-add-error');
+      expect(await err.getAttribute('data-error')).toBe('bad-request');
+      expect(await err.getAttribute('data-field')).toBe('email');
+      expect(fake.requests.some((r) => r.method === 'POST')).toBe(false);
+      await page.getByTestId('llm-share-add-email').fill('nobody@example.com');
+      await page.getByTestId('llm-share-add-save').click();
+      await expect.poll(() => err.getAttribute('data-error')).toBe('unknown-person');
+      expect(await err.innerText()).toBe(entry('llmShareAddError_unknown-person').en);
+      await page.getByTestId('llm-share-add-email').fill('master@example.com');
+      await page.getByTestId('llm-share-add-save').click();
+      await expect.poll(() => err.getAttribute('data-error')).toBe('bad-request');
+      expect(await err.innerText()).toBe(entry('llmShareAddError_bad-request').en);
+      await page.getByTestId('llm-share-add-email').fill('anna@example.com');
+      await page.getByTestId('llm-share-add-save').click();
+      await expect.poll(() => page.getByTestId('llm-share-add-done').getAttribute('data-state')).toBe('added');
+      const row = page.getByTestId('llm-share');
+      await expect.poll(() => row.getAttribute('data-email')).toBe('anna@example.com');
+      expect(await row.getAttribute('data-person')).toBe('00000000-0000-4000-8000-0000000000b1');
+      expect(await page.getByTestId('llm-share-add-email').inputValue()).toBe('');
+      expect(await row.getByTestId('llm-share-spent').innerText()).toContain('$0.00');
+      expect(await row.getByTestId('llm-share-limit').getAttribute('data-state')).toBe('none');
+      await page.getByTestId('llm-share-add-email').fill('anna@example.com');
+      await page.getByTestId('llm-share-add-save').click();
+      await expect.poll(() => page.getByTestId('llm-share-add-done').getAttribute('data-state')).toBe('already');
+      expect(await page.getByTestId('llm-share').count()).toBe(1);
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('лимит человеку: $5 на месяц → set; снять → none; модель без цены → no-price, Мастеру ссылка на цены', async () => {
+    const fake = new FakeLlm();
+    fake.list = [OWN()];
+    fake.prices = [price()];
+    fake.shares[OWN().id] = [{ person: { id: '00000000-0000-4000-8000-0000000000b1', email: 'anna@example.com' }, role: null, limit: null, createdAt: '2026-12-21T10:00:00.000Z' }];
+    fake.shareSpent['00000000-0000-4000-8000-0000000000b1'] = 400_000;
+    const { context, page, errors } = await open(fake);
+    try {
+      await page.getByTestId('llm-shares-toggle').click();
+      const row = page.getByTestId('llm-share');
+      expect(await row.getByTestId('llm-share-spent').innerText()).toContain('$0.40');
+      await row.getByTestId('llm-share-limit-edit').click();
+      await row.getByTestId('llm-share-limit-amount').fill('abc');
+      await row.getByTestId('llm-share-limit-save').click();
+      expect(await row.getByTestId('llm-share-limit-error').getAttribute('data-field')).toBe('amount');
+      await row.getByTestId('llm-share-limit-amount').fill('5');
+      await row.getByTestId('llm-share-limit-period').selectOption('month');
+      await row.getByTestId('llm-share-limit-save').click();
+      await expect.poll(() => row.getByTestId('llm-share-limit').getAttribute('data-state')).toBe('set');
+      expect(await row.getByTestId('llm-share-limit').innerText()).toContain('$5.00');
+      const put = fake.requests.find((r) => r.method === 'PUT' && r.path.endsWith('/limit'));
+      expect(put?.body).toEqual({ amount: 5_000_000, period: 'month' });
+      await row.getByTestId('llm-share-limit-clear').click();
+      await expect.poll(() => row.getByTestId('llm-share-limit').getAttribute('data-state')).toBe('none');
+      fake.prices = [];
+      await row.getByTestId('llm-share-limit-edit').click();
+      await row.getByTestId('llm-share-limit-amount').fill('5');
+      await row.getByTestId('llm-share-limit-save').click();
+      await expect.poll(() => row.getByTestId('llm-share-limit-error').getAttribute('data-error')).toBe('no-price');
+      await row.getByTestId('llm-limit-prices-link').waitFor();
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('забрать право: «Отмена» оставляет, «Забрать» убирает; отказ — причина у строки; сбой списка — «Ещё раз»', async () => {
+    const fake = new FakeLlm();
+    fake.list = [OWN()];
+    fake.shares[OWN().id] = [{ person: { id: '00000000-0000-4000-8000-0000000000b2', email: 'ivan@example.com' }, role: 'main', limit: null, createdAt: '2026-12-21T10:00:00.000Z' }];
+    fake.fail.shares = { status: 503, body: { error: 'journal-unavailable' } };
+    const { context, page, errors } = await open(fake);
+    try {
+      await page.getByTestId('llm-shares-toggle').click();
+      await expect.poll(() => page.getByTestId('llm-shares-error').getAttribute('data-error')).toBe('failed');
+      delete fake.fail.shares;
+      await page.getByTestId('llm-shares-retry').click();
+      const row = page.getByTestId('llm-share');
+      await row.waitFor();
+      await row.getByTestId('llm-share-revoke').click();
+      expect(await row.innerText()).toContain(entry('llmShareRevokeText').en);
+      await row.getByTestId('llm-share-revoke-cancel').click();
+      expect(await page.getByTestId('llm-share').count()).toBe(1);
+      fake.fail.revoke = { status: 429, body: { error: 'too-many' } };
+      await row.getByTestId('llm-share-revoke').click();
+      await row.getByTestId('llm-share-revoke-confirm').click();
+      await expect.poll(() => row.getByTestId('llm-share-revoke-error').getAttribute('data-error')).toBe('too-many');
+      delete fake.fail.revoke;
+      await row.getByTestId('llm-share-revoke-confirm').click();
+      await page.getByTestId('llm-shares-empty').waitFor();
+      expect(fake.shares[OWN().id]).toEqual([]);
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('получатель: «От: почта», без ключа, проверки, удаления, выбора модели и блока выдач; свой лимит — только чтение; может сделать основным', async () => {
+    const fake = new FakeLlm();
+    fake.spent = 1_000_000;
+    fake.list = [{ ...OWN(), limit: fake.limitOf(9_000_000, 'month') }, SHARED({ limit: fake.limitOf(5_000_000, 'month') })];
+    const { context, page, errors } = await open(fake, 'employee');
+    try {
+      const shared = page.getByTestId('llm-connection').and(page.locator('[data-shared="true"]'));
+      const own = page.getByTestId('llm-connection').and(page.locator('[data-shared="false"]'));
+      await shared.waitFor();
+      expect(await shared.getByTestId('llm-connection-shared-from').innerText()).toBe(`${entry('llmSharedFrom').en} owner@example.com`);
+      for (const id of ['llm-connection-key', 'llm-connection-check', 'llm-connection-delete', 'llm-connection-model-select', 'llm-shares', 'llm-connection-limit-edit', 'llm-connection-limit-clear']) {
+        expect(await shared.getByTestId(id).count(), id).toBe(0);
+      }
+      expect(await shared.getByTestId('llm-connection-model').innerText()).toBe('stub-fast');
+      const line = shared.getByTestId('llm-connection-limit');
+      expect(await line.getAttribute('data-scope')).toBe('person');
+      expect(await line.innerText()).toContain(entry('llmLimitYours').en);
+      expect(await line.innerText()).toContain('$5.00');
+      expect(await own.getByTestId('llm-connection-limit').getAttribute('data-scope')).toBe('connection');
+      await own.getByTestId('llm-shares').waitFor();
+      await shared.getByTestId('llm-connection-make-main').click();
+      await expect.poll(() => shared.getAttribute('data-role')).toBe('main');
+      expect(await page.getByTestId('llm-connection-gone').count()).toBe(0);
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('получатель без лимита: строки лимита нет; право забрали — после действия строка уходит с пояснением, без перезагрузки', async () => {
+    const fake = new FakeLlm();
+    fake.list = [OWN(), SHARED()];
+    const { context, page, errors } = await open(fake, 'employee');
+    try {
+      const shared = page.getByTestId('llm-connection').and(page.locator('[data-shared="true"]'));
+      await shared.waitFor();
+      expect(await shared.getByTestId('llm-connection-limit').count()).toBe(0);
+      // Владелец забрал право: следующее действие с этой строкой — 404, список перечитывается.
+      fake.list = [OWN()];
+      await shared.getByTestId('llm-connection-make-secondary').click();
+      const gone = page.getByTestId('llm-connection-gone');
+      await gone.waitFor();
+      expect(await gone.innerText()).toContain('«Ключ офиса»');
+      expect(await page.getByTestId('llm-connection').count()).toBe(1);
+      expect(await page.getByTestId('llm-connection-role-error').count()).toBe(0);
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('право забрали, а действие было со своей строкой: ответ со списком без выданной — тоже пояснение', async () => {
+    const fake = new FakeLlm();
+    fake.list = [connection({ role: 'main' }), connection({ id: '00000000-0000-4000-8000-0000000000ab', name: 'Второй', role: null }), SHARED()];
+    const { context, page } = await open(fake, 'employee');
+    try {
+      await page.getByTestId('llm-connection').nth(2).waitFor();
+      fake.list = fake.list.filter((x) => !x.shared);
+      await page.getByTestId('llm-connection').nth(1).getByTestId('llm-connection-make-secondary').click();
+      await page.getByTestId('llm-connection-gone').waitFor();
+      expect(await page.getByTestId('llm-connection').count()).toBe(2);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('телефон 390 px, UK: раскрытый блок с выдачей и формой лимита без боковой прокрутки', async () => {
+    const fake = new FakeLlm();
+    fake.list = [OWN(), SHARED({ limit: fake.limitOf(5_000_000, 'month') })];
+    fake.shares[OWN().id] = [{ person: { id: '00000000-0000-4000-8000-0000000000b1', email: 'anna.very-long-address@example.com' }, role: null, limit: fake.limitOf(5_000_000, 'day'), createdAt: '2026-12-21T10:00:00.000Z' }];
+    const { context, page, errors } = await open(fake, 'master', { width: 390, height: 844 });
+    try {
+      await page.evaluate(() => fetch('/api/me/language', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: '{"language":"uk"}' }));
+      await page.reload();
+      await page.getByTestId('llm-shares-toggle').click();
+      await page.getByTestId('llm-share').waitFor();
+      await page.getByTestId('llm-share-limit-edit').click();
+      await page.getByTestId('llm-share-revoke').click();
+      expect(await page.getByTestId('llm-shares-toggle').innerText()).toBe(entry('llmSharesTitle').uk);
+      expect(await noHScroll(page)).toBe(true);
+      expect(errors).toEqual([]);
     } finally {
       await context.close();
     }

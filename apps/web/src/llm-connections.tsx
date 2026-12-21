@@ -4,6 +4,8 @@
 // Карточка 3.18 (#203; Т02.21, Т02.30, Т02.31): основная и вторая, поставщик google, публичный «совместимый» у всех.
 // Сервер — 3.6 (#194: 7908541601, 7909152402, 7909158070); метки — #203 7913419465, решение 7913428893.
 // Карточка 3.20 (#217): лимит трат у строки — llm-limits.tsx.
+// Карточка 3.21 (#224 7926599136): блок «Кому дано» у своих — llm-shares.tsx; выданное другим — в том же списке,
+// только чтение ключа, модели и лимита человека; право забрали — строка уходит с пояснением llm-connection-gone.
 // Ключ поставщика живёт только в поле формы до отправки: после неё поле пустое, на экране — лишь последние 4 знака.
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
@@ -27,6 +29,7 @@ import { LOGIN_PATH } from './auth/screens';
 import type { Key } from './i18n';
 import { Link } from './layout';
 import { LimitControls } from './llm-limits';
+import { SharesBlock } from './llm-shares';
 import { replace } from './router';
 
 export const MODELS_PATH = '/cabinet/settings/models';
@@ -137,6 +140,29 @@ export function LlmConnectionsTab(): ReactNode {
   const [models, setModels] = useState<Record<string, Models>>({});
   const [roleBusy, setRoleBusy] = useState<string | null>(null);
   const [roleErr, setRoleErr] = useState<{ id: string; error: RoleError } | null>(null);
+  const [gone, setGone] = useState<string[]>([]);
+
+  /**
+   * Новый список с сервера. Выданная строка, которой в нём больше нет, — владелец забрал право: пояснение над списком
+   * (#224 7926599136 п. 2).
+   */
+  const shown = useRef<LlmConnection[]>([]);
+  shown.current = load.state === 'ready' ? load.list : [];
+  const applyList = useCallback((r: { store: LlmStoreState; connections: LlmConnection[] }) => {
+    const lost = shown.current.filter((x) => x.shared && !r.connections.some((y) => y.id === x.id)).map((x) => x.name);
+    if (lost.length > 0) setGone((g) => [...g, ...lost.filter((n) => !g.includes(n))]);
+    shown.current = r.connections;
+    setLoad({ state: 'ready', store: r.store, list: r.connections });
+  }, []);
+
+  /** Отказ 403/404 на действии с выданной строкой: перечитать список; строка уйдёт, если право забрали. */
+  const recheck = useCallback(async (): Promise<void> => {
+    try {
+      applyList(await getLlmConnections());
+    } catch (err) {
+      void signedOut(err);
+    }
+  }, [applyList]);
 
   useEffect(() => {
     let alive = true;
@@ -199,10 +225,14 @@ export function LlmConnectionsTab(): ReactNode {
     setRoleBusy(id);
     setRoleErr(null);
     try {
-      const r = await putLlmRole(id, role);
-      setLoad({ state: 'ready', store: r.store, list: r.connections });
+      applyList(await putLlmRole(id, role));
     } catch (err) {
       if (signedOut(err)) return;
+      const shared = shown.current.some((x) => x.id === id && x.shared);
+      if (shared && err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+        await recheck();
+        return;
+      }
       const error = roleError(err);
       const store = error === 'not-created' ? 'absent' : error === 'personal-closed' ? 'closed' : null;
       if (store) setLoad((prev) => (prev.state === 'ready' ? { ...prev, store } : prev));
@@ -251,6 +281,11 @@ export function LlmConnectionsTab(): ReactNode {
     <section className="block llm" data-testid="llm-connections">
       <h2>{tr('llmTitle')}</h2>
       <StoreNotice store={store} />
+      {gone.map((name) => (
+        <p key={name} className="notice" role="status" data-testid="llm-connection-gone">
+          {tr('llmGoneBefore')} «{name}» {tr('llmGoneAfter')}
+        </p>
+      ))}
       {list.length === 0 ? (
         <p className="empty" data-testid="llm-empty">
           {tr('llmEmpty')}
@@ -272,7 +307,7 @@ export function LlmConnectionsTab(): ReactNode {
               onCheck={() => void check(c.id)}
               onModel={(m) => void chooseModel(c.id, m)}
               onDelete={() => setConfirm(c)}
-              onList={(r) => setLoad({ state: 'ready', store: r.store, list: r.connections })}
+              onList={applyList}
             />
           ))}
         </ul>
@@ -294,9 +329,7 @@ export function LlmConnectionsTab(): ReactNode {
             setRoleErr(null);
             setLoad((prev) => (prev.state === 'ready' ? { ...prev, list: prev.list.filter((x) => x.id !== id) } : prev));
             // Удалили основную — новую назначил сервер: перечитать список, чтобы роль была видна сразу.
-            getLlmConnections()
-              .then((r) => setLoad({ state: 'ready', store: r.store, list: r.connections }))
-              .catch((err: unknown) => void signedOut(err));
+            void recheck();
           }}
           onStore={setStore}
         />
@@ -366,8 +399,9 @@ function ConnectionRow({ c, status, models: loaded, roleBusy, roleError, onRole,
   const options = models ? (c.defaultModel && !models.some((m) => m.id === c.defaultModel) ? [...current, ...models] : models) : current;
   const modelName = c.defaultModel ? (models?.find((m) => m.id === c.defaultModel)?.name ?? c.defaultModel) : tr('llmModelNone');
   const role = roleOf(c);
+  const shared = Boolean(c.shared);
   return (
-    <li className="llm-row" data-testid="llm-connection" data-id={c.id} data-provider={c.provider} data-role={role}>
+    <li className="llm-row" data-testid="llm-connection" data-id={c.id} data-provider={c.provider} data-role={role} data-shared={shared ? 'true' : 'false'}>
       <div className="llm-head">
         <strong data-testid="llm-connection-name">{c.name}</strong>
         <span data-testid="llm-connection-provider">{tr(providerLabel(c.provider))}</span>
@@ -377,16 +411,23 @@ function ConnectionRow({ c, status, models: loaded, roleBusy, roleError, onRole,
           </span>
         )}
       </div>
+      {c.shared && (
+        <p className="hint" data-testid="llm-connection-shared-from">
+          {tr('llmSharedFrom')} {c.shared.from.email}
+        </p>
+      )}
       {role === 'main' && (
         <p className="hint" data-testid="llm-connection-main-hint">
           {tr('llmRoleMainHint')}
         </p>
       )}
       <dl className="llm-facts">
-        <div>
-          <dt>{tr('llmKeyLabel')}</dt>
-          <dd data-testid="llm-connection-key">••••{c.keyLast4}</dd>
-        </div>
+        {!shared && (
+          <div>
+            <dt>{tr('llmKeyLabel')}</dt>
+            <dd data-testid="llm-connection-key">••••{c.keyLast4}</dd>
+          </div>
+        )}
         <div>
           <dt>{tr('llmModelLabel')}</dt>
           <dd data-testid="llm-connection-model">{modelName}</dd>
@@ -403,6 +444,8 @@ function ConnectionRow({ c, status, models: loaded, roleBusy, roleError, onRole,
           {status.state === 'checking' ? tr('llmChecking') : status.state === 'ok' ? tr('llmOk') : tr(`llmError_${status.error}`)}
         </p>
       )}
+      {/* Модель выданного меняет владелец: у получателя только текст выше. */}
+      {!shared && (
       <label className="field">
           {tr('llmModelLabel')}
           <select
@@ -421,6 +464,7 @@ function ConnectionRow({ c, status, models: loaded, roleBusy, roleError, onRole,
           </select>
           {loaded?.state === 'loading' && <span className="hint">{tr('llmModelsLoading')}</span>}
         </label>
+      )}
       {saved && (
         <p role="status" className="hint" data-testid="llm-connection-model-saved">
           {tr('llmModelSaved')}
@@ -437,6 +481,7 @@ function ConnectionRow({ c, status, models: loaded, roleBusy, roleError, onRole,
         </p>
       )}
       <LimitControls c={c} onList={onList} />
+      {!shared && <SharesBlock c={c} />}
       <div className="actions llm-actions">
         {role !== 'main' && (
           <button type="button" data-testid="llm-connection-make-main" disabled={roleBusy} onClick={() => onRole('main')}>
@@ -453,12 +498,16 @@ function ConnectionRow({ c, status, models: loaded, roleBusy, roleError, onRole,
             {tr('llmClearSecondary')}
           </button>
         )}
-        <button type="button" data-testid="llm-connection-check" disabled={status?.state === 'checking'} onClick={onCheck}>
-          {tr('llmCheck')}
-        </button>
-        <button type="button" data-testid="llm-connection-delete" onClick={onDelete}>
-          {tr('llmDelete')}
-        </button>
+        {!shared && (
+          <>
+            <button type="button" data-testid="llm-connection-check" disabled={status?.state === 'checking'} onClick={onCheck}>
+              {tr('llmCheck')}
+            </button>
+            <button type="button" data-testid="llm-connection-delete" onClick={onDelete}>
+              {tr('llmDelete')}
+            </button>
+          </>
+        )}
       </div>
     </li>
   );

@@ -27,7 +27,7 @@ import {
   type Chat,
   type ChatMessage,
   type LlmConnection,
-  type LlmLimit,
+  type ChatLimit,
   type MessageStatus,
 } from "./api";
 import { useApp } from "./app-context";
@@ -133,8 +133,8 @@ interface Msg {
   position: number;
   model: string | null;
   provider: string | null;
-  /** Лимит из ответа отправки (3.20): числа на момент отказа. */
-  limit?: LlmLimit;
+  /** Лимит из ответа отправки (3.20): числа на момент отказа; scope — чей (3.21). */
+  limit?: ChatLimit;
 }
 
 const toMsg = (m: ChatMessage): Msg => ({
@@ -919,6 +919,7 @@ function ChatPane({
             historyLimit={
               m.id === lastAgentId && !m.limit ? limitOf(m, chat, conns) : null
             }
+            sharedConn={m.id === lastAgentId && chatConnShared(chat, conns)}
           />
         ))}
       </div>
@@ -1032,14 +1033,36 @@ export function limitOf(
   m: { provider: string | null; model: string | null },
   chat: Chat | null,
   conns: LlmConnection[] | null,
-): LlmLimit | null {
+): ChatLimit | null {
+  const c = chatConn(chat, conns);
+  if (!chat || !c) return null;
+  const model = chat.connectionId ? chat.model : c.defaultModel;
+  if (c.provider !== m.provider || model !== m.model || !c.limit) return null;
+  // Выданное другим (3.21, #224 7926599136 п. 3): в списке — лимит человека; общий лимит получатель в истории не
+  // видит, поэтому строка — только если исчерпан свой.
+  if (c.shared) return c.limit.reached ? { ...c.limit, scope: "person" } : null;
+  return { ...c.limit, scope: "connection" };
+}
+
+/** Подключение чата: своё у чата или основное. Подключение чата удалено — null (не подставлять основное). */
+function chatConn(chat: Chat | null, conns: LlmConnection[] | null): LlmConnection | null {
   if (!chat || !conns || chat.connectionMissing) return null;
   const own = chat.connectionId ? conns.find((c) => c.id === chat.connectionId) : null;
   if (chat.connectionId && !own) return null;
-  const c = own ?? conns.find((x) => x.role === "main") ?? null;
-  const model = own ? chat.model : c?.defaultModel;
-  if (!c || c.provider !== m.provider || model !== m.model) return null;
-  return c.limit ?? null;
+  return own ?? conns.find((x) => x.role === "main") ?? null;
+}
+
+/** Чат идёт через выданное другим подключение: поднять лимит может только владелец (3.21). */
+export const chatConnShared = (chat: Chat | null, conns: LlmConnection[] | null): boolean =>
+  Boolean(chatConn(chat, conns)?.shared);
+
+/**
+ * «Поднять лимит» — только у своего подключения (3.21, решение 7926605817): лимит общий (scope connection) с суммой.
+ * Лимита не знаем — по подключению чата: у выданного кнопки нет.
+ */
+export function canRaiseLimit(limit: ChatLimit | null | undefined, sharedConn: boolean): boolean {
+  if (limit) return (limit.scope ?? "connection") === "connection" && limit.amount !== null && !sharedConn;
+  return !sharedConn;
 }
 
 function MessageView({
@@ -1047,13 +1070,16 @@ function MessageView({
   last,
   onSwitch,
   historyLimit,
+  sharedConn = false,
 }: {
   m: Msg;
   last: boolean;
   /** Только у последнего ответа агента: открыть выбор модели. */
   onSwitch?: (() => void) | undefined;
   /** Лимит из списка подключений — для сообщения из истории (числа текущие). */
-  historyLimit: LlmLimit | null;
+  historyLimit: ChatLimit | null;
+  /** Подключение чата выдано другим человеком (3.21). */
+  sharedConn?: boolean;
 }): ReactNode {
   const { tr } = useApp();
   const agent = m.role === "agent";
@@ -1096,14 +1122,16 @@ function MessageView({
       )}
       {reason === "limit-reached" && last && (m.limit ?? historyLimit) && (
         <ChatLimitLine
-          limit={(m.limit ?? historyLimit) as LlmLimit}
+          limit={(m.limit ?? historyLimit) as ChatLimit}
           history={!m.limit}
         />
       )}
       {((reason === "limit-reached" && last) ||
         (reason && onSwitch && SWITCH_REASONS.includes(reason))) && (
         <div className="chat-message-actions">
-          {reason === "limit-reached" && last && (
+          {reason === "limit-reached" &&
+            last &&
+            canRaiseLimit(m.limit ?? historyLimit, sharedConn) && (
             <Link to={MODELS_PATH} testId="chat-message-raise-limit">
               {tr("chatRaiseLimit")}
             </Link>

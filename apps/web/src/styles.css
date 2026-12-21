@@ -210,6 +210,19 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .price-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px 16px; }
 .price-fields .field input, .llm-price-form .field select, .llm-price-form .field input { width: 100%; box-sizing: border-box; }
 .chat-limit { margin: 4px 0; }
+/* 3.21: «Кому дано» у своего подключения; выданное другим — подпись «От: …». */
+.llm-shares { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); }
+.llm-shares summary { cursor: pointer; font-weight: 600; }
+.llm-shares > p { overflow-wrap: anywhere; }
+.llm-share-list { margin: 8px 0; }
+.llm-share { border: 1px solid var(--border); border-radius: var(--radius-m); padding: 8px 12px; min-width: 0; }
+.llm-share + .llm-share { margin-top: 8px; }
+.llm-share-head { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; }
+.llm-share-head strong, .llm-share-confirm p { overflow-wrap: anywhere; }
+.llm-share .actions, .llm-share-add .actions { margin-top: 8px; flex-wrap: wrap; }
+.llm-share .field select, .llm-share .field input, .llm-share-add .field input { width: 100%; box-sizing: border-box; }
+.llm-share-confirm { margin-top: 8px; }
+.llm-share-add { margin-top: 8px; }
 /* Таблица цен на телефоне — карточками: подпись колонки слева у каждого значения. */
 @media (max-width: 640px) {
   .llm-prices thead { display: none; }
