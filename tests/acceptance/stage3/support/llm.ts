@@ -4,7 +4,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Browser, Locator, Page } from '@playwright/test';
-import { expect } from '../../../support/test';
+import { expect, test } from '../../../support/test';
 import { browserFetch, type BrowserResponse } from '../../stage1/support/browser-api';
 import { stateDir, withLock } from '../../stage1/support/install';
 import { masterPage } from '../../stage1/support/people';
@@ -131,15 +131,22 @@ export function sendApi(page: Page, chatId: string, text: string): Promise<Brows
 
 export type Sent = { person: { id: string }; agent: { id: string; status?: string } };
 
-/** Отправить и дождаться конца ответа агента (запросы «что нового», позиция непрозрачна); вернуть итог. */
-export async function sendAndWait(page: Page, chatId: string, text: string, timeoutMs = 30_000): Promise<{ text: string; status: string }> {
-  // Предел продукта — 30 отправок в минуту на человека (#186), в тестах он не ослабляется: на 429 ждём окно
-  // (65 с; заголовок Retry-After запрос из страницы не отдаёт) и шлём снова.
+/** Отправить по адресу сервера с учётом предела продукта — 30 отправок в минуту на человека (#186). В тестах предел
+ *  не ослабляется: на 429 ждём окно (65 с; заголовок Retry-After запрос из страницы не отдаёт), продлив тест на это
+ *  ожидание, и шлём снова. Ответ как есть: 202 или отказ, который проверяет тест. */
+export async function sendWithinLimit(page: Page, chatId: string, text: string): Promise<BrowserResponse> {
   let res = await sendApi(page, chatId, text);
   for (let i = 0; i < 2 && res.status === 429; i++) {
+    test.info().setTimeout(test.info().timeout + 70_000);
     await page.waitForTimeout(65_000);
     res = await sendApi(page, chatId, text);
   }
+  return res;
+}
+
+/** Отправить и дождаться конца ответа агента (запросы «что нового», позиция непрозрачна); вернуть итог. */
+export async function sendAndWait(page: Page, chatId: string, text: string, timeoutMs = 30_000): Promise<{ text: string; status: string }> {
+  const res = await sendWithinLimit(page, chatId, text);
   expect(res.status, `сообщение не отправлено (${res.text.slice(0, 200)})`).toBe(202);
   return waitAgent(page, chatId, parse<Sent>(res).agent.id, timeoutMs);
 }

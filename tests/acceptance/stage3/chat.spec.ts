@@ -22,6 +22,7 @@ import {
   readAllMessages,
   sendAndWait,
   sendApi,
+  sendWithinLimit,
   sendUi,
   stubKey,
   textOf,
@@ -944,7 +945,7 @@ test('Т02.09: смена модели во время идущего ответ
   const { b } = await masterWithTwo(page, browser, SLOW_MODEL);
   const chatId = await createChatApi(page);
   const beforeA = stubA.completions().length;
-  const sent = await sendApi(page, chatId, marker('долгий ответ'));
+  const sent = await sendWithinLimit(page, chatId, marker('долгий ответ'));
   expect(sent.status, `сообщение не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
   const agentId = parse<Sent>(sent).agent.id;
   await expect.poll(() => stubA.completions().length, { message: 'запрос к поставщику не ушёл', timeout: 15_000 }).toBe(beforeA + 1);
@@ -987,7 +988,7 @@ test('Т02.08, Т02.09: выбранное подключение удалено
   expect(del.status, `подключение не удалилось (${del.text.slice(0, 200)})`).toBe(204);
   expect(chatState(await getChat(page, chatId)), 'чат не показывает, что выбранное подключение удалено').toEqual({ connectionId: null, model: ALT_MODEL, connectionMissing: true });
   const calls = stubA.completions().length + stubB.completions().length;
-  expectRefusal(await sendApi(page, chatId, marker('подключение удалено')), 409, 'no-connection', undefined, 'отправка при удалённом выбранном подключении');
+  expectRefusal(await sendWithinLimit(page, chatId, marker('подключение удалено')), 409, 'no-connection', undefined, 'отправка при удалённом выбранном подключении');
   expect(stubA.completions().length + stubB.completions().length, 'при удалённом выбранном подключении ответ ушёл к другой модели').toBe(calls);
   expect(await readAllMessages(page, chatId), 'при удалённом выбранном подключении в чате что-то сохранилось').toEqual([]);
 
@@ -1131,7 +1132,9 @@ test('Т02.12, Т02.39: когда ответа нет, в чате причин
 });
 
 test('Т02.39: основная не отвечает — человек сам выбирает в чате вторую, и следующий ответ даёт она', async ({ browser, page }) => {
-  test.setTimeout(60_000);
+  // Перед этим тестом тест 3.8 шлёт 8 сообщений: первая отправка может упереться в предел 30 в минуту и ждать окно 65 с
+  // (#197, 7916295487).
+  test.setTimeout(150_000);
   const { b } = await masterWithTwo(page, browser);
   await setRole(page, b, 'secondary', 'вторая на B');
   const chatId = await createChatApi(page);
