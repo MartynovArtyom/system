@@ -29,8 +29,9 @@ import {
   type Message,
   type Sent,
 } from './support/llm';
-import { BAD_KEY_PREFIX, FAST_MODEL, SLOW_MODEL, fastAnswer, messageText, startLlmStub, type LlmStub } from './support/llm-stub';
-import { CHATS_API, LLM_CONNECTIONS_API, SETTINGS_MODELS, chatMessagesApi, chatPage, chatStopApi, llmCheckApi, llmModelsApi } from './support/paths';
+import { ALT_MODEL, BAD_KEY_PREFIX, FAST_MODEL, SLOW_MODEL, fastAnswer, messageText, startLlmStub, type LlmStub } from './support/llm-stub';
+import { CHATS_API, LLM_CONNECTIONS_API, SETTINGS_MODELS, chatMessagesApi, chatPage, chatStopApi, llmCheckApi, llmModelsApi, llmRoleApi } from './support/paths';
+import { JOURNAL_API } from '../stage2/support/paths';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -48,8 +49,9 @@ test.use({ actionTimeout: 5_000, navigationTimeout: 15_000 });
 // Подключения к моделям здесь меняет только Мастер прогона и только в этом файле: тесты файла идут по порядку в одном
 // процессе, каждый начинает с удаления своих подключений Мастера и подключает свою заглушку. Приглашённый человек
 // прогона подключений не получает (Т02.03 проверяет как раз человека без подключения).
-// Пометки «ждём падения» — в tests/expected-fail.json: адреса сервера — «3.2» (подключения) и «3.4» (чат),
-// экраны — «3.3» (вкладка подключений) и «3.5» (чат).
+// Пометки «ждём падения» — в tests/expected-fail.json: адреса сервера — «3.4» (чат) и «3.6» (основная и вторая),
+// экраны — «3.3» (вкладка подключений) и «3.5» (чат). Тесты подключений 3.2 пометок не имеют: код 3.2 слит раньше
+// тестов (решение тимлида в #182, 7909150235).
 
 let stubA: LlmStub;
 let stubB: LlmStub;
@@ -436,4 +438,258 @@ test('Т02.03: человек без своего подключения вид�
   await expect(messages(page, 'agent').and(page.locator('[data-status="done"]')), 'человек без подключения получил ответ модели').toHaveCount(0);
   await banner.getByTestId('chat-no-model-setup').click();
   await expect.poll(() => new URL(page.url()).pathname, { message: '«настроить» не ведёт во вкладку «Модели» настроек кабинета (Э95)' }).toBe(SETTINGS_MODELS);
+});
+
+// --- Основная и вторая, модель по умолчанию у каждого подключения: адреса сервера (3.6) ---
+// Договор — #194, 7908541601; решения тимлида 7909152402 (причина no-model, address-refused) и 7909158070 (запись
+// журнала: role с before/after). Экран ролей — карточка 3.18, здесь не проверяется.
+
+type Role = 'main' | 'secondary' | null;
+
+/** Добавить n подключений к заглушке по очереди; вернуть их id в порядке добавления. */
+async function addStubs(page: Page, n: number, model = FAST_MODEL): Promise<string[]> {
+  const ids: string[] = [];
+  for (let i = 0; i < n; i++) ids.push((await connectStub(page, i % 2 ? stubB : stubA, model)).id);
+  return ids;
+}
+
+/** Роли подключений по id из списка подключений. */
+async function rolesOf(page: Page): Promise<Record<string, Role>> {
+  const out: Record<string, Role> = {};
+  for (const c of await listConnections(page)) {
+    expect('role' in c, `в списке подключений у ${c.id} нет поля role`).toBe(true);
+    out[c.id] = c.role ?? null;
+  }
+  return out;
+}
+
+/** Ожидаемые роли: [id, роль]; у всех остальных — без роли. */
+function rolesExpected(ids: string[], set: Array<[string, Role]>): Record<string, Role> {
+  const out: Record<string, Role> = Object.fromEntries(ids.map((id) => [id, null]));
+  for (const [id, r] of set) out[id] = r;
+  return out;
+}
+
+function putRole(page: Page, id: string, role: unknown) {
+  return browserFetch(page, llmRoleApi(id), { method: 'PUT', ...json({ role }) });
+}
+
+async function setRole(page: Page, id: string, role: Role, what: string): Promise<void> {
+  const res = await putRole(page, id, role);
+  expect(res.status, `${what}: смена роли не прошла (${res.text.slice(0, 200)})`).toBe(200);
+  const body = parse<{ connections?: Array<{ id: string; role?: Role }> }>(res);
+  expect(Array.isArray(body.connections), `${what}: в ответе на смену роли нет всего списка подключений`).toBe(true);
+}
+
+type JournalEntry = {
+  id?: string;
+  action?: string;
+  object?: { type?: string; id?: string | null } | null;
+  change?: Record<string, { before?: unknown; after?: unknown }>;
+};
+
+/** Записи журнала с действием action, видимые Мастеру. */
+async function journalOf(page: Page, action: string): Promise<{ text: string; entries: JournalEntry[] }> {
+  const res = await browserFetch(page, `${JOURNAL_API}?action=${encodeURIComponent(action)}&pageSize=100`);
+  expect(res.status, `Мастер не читает журнал (${res.text.slice(0, 200)})`).toBe(200);
+  const body = JSON.parse(res.text) as { entries?: JournalEntry[] } | JournalEntry[];
+  const entries = (Array.isArray(body) ? body : (body.entries ?? [])).filter((e) => e.action === action);
+  return { text: res.text, entries };
+}
+
+const ROLE_CHANGED = 'llm-connection.role-changed';
+
+test('Т02.30: первое подключение само становится основным, следующие добавляются без роли', async ({ browser, page }) => {
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await signInAsMaster(page, browser);
+  await clearConnections(page);
+  const first = await addConnection(page, stubA, stubKey(), 'первое');
+  expect(first.status, `первое подключение не добавилось (${first.text.slice(0, 200)})`).toBe(201);
+  expect(connectionOf(first).role, 'первое подключение не стало основным само').toBe('main');
+  const second = await addConnection(page, stubB, stubKey(), 'второе');
+  expect(second.status, `второе подключение не добавилось (${second.text.slice(0, 200)})`).toBe(201);
+  expect(connectionOf(second).role ?? null, 'второе подключение получило роль само').toBeNull();
+  expect(await rolesOf(page), 'в списке подключений роли не те').toEqual(
+    rolesExpected([connectionOf(first).id, connectionOf(second).id], [[connectionOf(first).id, 'main']]),
+  );
+});
+
+test('Т02.30: человек отмечает основную и вторую — основная всегда одна, вторая не больше одной, основную нельзя снять', async ({ browser, page }) => {
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await signInAsMaster(page, browser);
+  await clearConnections(page);
+  const [a, b, c] = (await addStubs(page, 3)) as [string, string, string];
+  const ids = [a, b, c];
+  expect(await rolesOf(page), 'после добавления основная — не первое подключение').toEqual(rolesExpected(ids, [[a, 'main']]));
+
+  await setRole(page, b, 'secondary', 'вторая на B');
+  expect(await rolesOf(page), 'B не стала второй').toEqual(rolesExpected(ids, [[a, 'main'], [b, 'secondary']]));
+
+  await setRole(page, c, 'secondary', 'вторая на C');
+  expect(await rolesOf(page), 'новая вторая не сняла роль с прежней второй').toEqual(rolesExpected(ids, [[a, 'main'], [c, 'secondary']]));
+
+  await setRole(page, c, 'main', 'основная на вторую C');
+  expect(await rolesOf(page), 'основная и вторая не поменялись местами').toEqual(rolesExpected(ids, [[c, 'main'], [a, 'secondary']]));
+
+  await setRole(page, b, 'main', 'основная на B без роли');
+  expect(await rolesOf(page), 'прежняя основная не осталась без роли').toEqual(rolesExpected(ids, [[b, 'main'], [a, 'secondary']]));
+
+  await setRole(page, b, 'main', 'та же роль ещё раз');
+  expect(await rolesOf(page), 'повтор той же роли что-то поменял').toEqual(rolesExpected(ids, [[b, 'main'], [a, 'secondary']]));
+
+  for (const role of [null, 'secondary'] as const) {
+    const res = await putRole(page, b, role);
+    expect(res.status, `снятие основной (${role}) не отклонено 409 (${res.text.slice(0, 200)})`).toBe(409);
+    expect(parse<{ error?: string }>(res).error, 'причина отказа — не main-required').toBe('main-required');
+  }
+  expect(await rolesOf(page), 'после отказа роли поменялись').toEqual(rolesExpected(ids, [[b, 'main'], [a, 'secondary']]));
+
+  await setRole(page, a, null, 'снять вторую');
+  expect(await rolesOf(page), 'роль второй не снялась').toEqual(rolesExpected(ids, [[b, 'main']]));
+
+  const bad = await putRole(page, a, 'third');
+  expect(bad.status, `неизвестная роль не отклонена 400 (${bad.text.slice(0, 200)})`).toBe(400);
+  expect(parse<{ field?: string }>(bad).field, 'в отказе на неизвестную роль нет поля role').toBe('role');
+
+  const missing = await putRole(page, '00000000-0000-4000-8000-000000000000', 'secondary');
+  expect(missing.status, `роль несуществующего подключения не 404 (${missing.text.slice(0, 200)})`).toBe(404);
+
+  // Чужое подключение: у приглашённого его не видно, и роль ему не поменять.
+  const ctx = await browser.newContext();
+  try {
+    const other = await ctx.newPage();
+    await signInAsInvitedUser(other, browser);
+    const foreign = await putRole(other, a, 'secondary');
+    expect(foreign.status, `приглашённый поменял роль чужого подключения (${foreign.text.slice(0, 200)})`).toBe(404);
+  } finally {
+    await ctx.close();
+  }
+  expect(await rolesOf(page), 'попытки с ошибкой поменяли роли').toEqual(rolesExpected(ids, [[b, 'main']]));
+});
+
+test('Т02.30: удалили основную — основной становится вторая, а без второй — самое раннее из оставшихся', async ({ browser, page }) => {
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await signInAsMaster(page, browser);
+  await clearConnections(page);
+  const [a, b, c, d] = (await addStubs(page, 4)) as [string, string, string, string];
+  await setRole(page, c, 'secondary', 'вторая на C');
+
+  const del = async (id: string) => {
+    const res = await browserFetch(page, `${LLM_CONNECTIONS_API}/${id}`, { method: 'DELETE' });
+    expect(res.status, `подключение не удалилось (${res.text.slice(0, 200)})`).toBe(204);
+  };
+  await del(a);
+  expect(await rolesOf(page), 'после удаления основной основной не стала вторая').toEqual(rolesExpected([b, c, d], [[c, 'main']]));
+  await del(c);
+  expect(await rolesOf(page), 'без второй основной не стало самое раннее из оставшихся').toEqual(rolesExpected([b, d], [[b, 'main']]));
+});
+
+test('Т02.21, Т02.30, Т02.31: новый чат без своего выбора отвечает основной и её моделью по умолчанию', async ({ browser, page }) => {
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await signInAsMaster(page, browser);
+  await clearConnections(page);
+  await connectStub(page, stubA, FAST_MODEL);
+  const b = await connectStub(page, stubB, ALT_MODEL);
+
+  const ask = async (stub: LlmStub, other: LlmStub, model: string, what: string) => {
+    const before = stub.completions().length;
+    const otherBefore = other.completions().length;
+    const text = marker(what);
+    const reply = await sendAndWait(page, await createChatApi(page), text);
+    expect(reply.status, `${what}: ответ не завершён`).toBe('done');
+    expect(reply.text, `${what}: ответ не от модели`).toBe(fastAnswer(text));
+    expect(stub.completions().length, `${what}: запрос не ушёл к поставщику основной`).toBe(before + 1);
+    expect(other.completions().length, `${what}: запрос ушёл к поставщику не основной`).toBe(otherBefore);
+    expect(stub.completions().at(-1)?.model, `${what}: запрос ушёл не к модели по умолчанию основной`).toBe(model);
+  };
+  await ask(stubA, stubB, FAST_MODEL, 'основная A');
+  await setRole(page, b.id, 'main', 'основная на B');
+  await ask(stubB, stubA, ALT_MODEL, 'основная B');
+});
+
+test('Т02.01: «совместимый с OpenAI» по имени, ведущему в частную сеть, не добавляется ни человеку, ни Мастеру — address-refused', async ({ browser, page }) => {
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  const refused = (res: { status: number; text: string }, who: string) => {
+    expect(res.status, `${who}: подключение к имени, ведущему в частную сеть, не отклонено 400 (${res.text.slice(0, 200)})`).toBe(400);
+    const body = parse<{ error?: string; field?: string }>(res as never);
+    expect(body.error, `${who}: причина не address-refused`).toBe('address-refused');
+    expect(body.field, `${who}: в отказе нет поля baseUrl`).toBe('baseUrl');
+  };
+  const add = (p: Page) =>
+    browserFetch(p, LLM_CONNECTIONS_API, {
+      method: 'POST',
+      ...json({ provider: 'openai-compatible', name: 'имя в частную сеть', baseUrl: `https://localhost:${stubA.port}/v1`, key: stubKey() }),
+    });
+
+  const ctx = await browser.newContext();
+  try {
+    const other = await ctx.newPage();
+    await signInAsInvitedUser(other, browser);
+    refused(await add(other), 'приглашённый');
+    expect(await listConnections(other), 'у приглашённого появилось подключение').toEqual([]);
+  } finally {
+    await ctx.close();
+  }
+
+  await signInAsMaster(page, browser);
+  await clearConnections(page);
+  refused(await add(page), 'Мастер');
+  expect(await listConnections(page), 'у Мастера появилось подключение').toEqual([]);
+});
+
+test('Т02.30: смена основной и второй пишется в журнал — прежняя и новая роль, причина, без ключа', async ({ browser, page }) => {
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await signInAsMaster(page, browser);
+  await clearConnections(page);
+  const keys = [stubKey(), stubKey(), stubKey()];
+  const ids: string[] = [];
+  for (const [i, key] of keys.entries()) {
+    const res = await addConnection(page, i % 2 ? stubB : stubA, key, `журнал ${i + 1}`);
+    expect(res.status, `подключение ${i + 1} не добавилось (${res.text.slice(0, 200)})`).toBe(201);
+    ids.push(connectionOf(res).id);
+  }
+  const [a, b] = ids as [string, string, string];
+  const seen = new Set((await journalOf(page, ROLE_CHANGED)).entries.map((e) => e.id));
+  const fresh = async () => (await journalOf(page, ROLE_CHANGED)).entries.filter((e) => !seen.has(e.id));
+  const roleOf = (e: JournalEntry) => e.change?.role;
+  // Форма записи — настоящий вывод журнала из кода 3.6 (#194, 7911687159): change.role { before, after },
+  // change.cause { after: 'person' | 'main-deleted' }, полей key и keyLast4 нет.
+  const causeOf = (e: JournalEntry) => e.change?.cause?.after;
+
+  await setRole(page, b, 'secondary', 'вторая на B');
+  await setRole(page, b, 'main', 'основная на вторую B');
+  let got: JournalEntry[] = [];
+  await expect
+    .poll(async () => (got = await fresh()).length, { message: 'в журнале нет трёх записей: B стала второй, затем B и A поменялись местами', timeout: 15_000 })
+    .toBeGreaterThanOrEqual(3);
+  const forB = got.filter((e) => e.object?.id === b).map(roleOf);
+  const forA = got.filter((e) => e.object?.id === a).map(roleOf);
+  expect(forB, 'у B нет записей «без роли → вторая» и «вторая → основная»').toEqual(
+    expect.arrayContaining([{ before: null, after: 'secondary' }, { before: 'secondary', after: 'main' }]),
+  );
+  expect(forA, 'у A нет записи «основная → вторая» при обмене').toEqual(expect.arrayContaining([{ before: 'main', after: 'secondary' }]));
+  for (const e of got) expect(causeOf(e), 'в записи смены роли человеком причина (change.cause) не person').toBe('person');
+  const noKey = (e: JournalEntry) => {
+    const text = JSON.stringify(e);
+    for (const k of keys) expect(text.includes(k), 'в записи смены роли есть ключ').toBe(false);
+    expect(Object.keys(e.change ?? {}).filter((f) => /key/i.test(f)), 'в записи смены роли есть поле ключа').toEqual([]);
+  };
+  got.forEach(noKey);
+
+  for (const e of got) seen.add(e.id);
+  const del = await browserFetch(page, `${LLM_CONNECTIONS_API}/${b}`, { method: 'DELETE' });
+  expect(del.status, `основная не удалилась (${del.text.slice(0, 200)})`).toBe(204);
+  await expect
+    .poll(async () => (got = await fresh()).filter((e) => e.object?.id === a).length, { message: 'после удаления основной нет записи о новой основной', timeout: 15_000 })
+    .toBeGreaterThanOrEqual(1);
+  const promoted = got.find((e) => e.object?.id === a)!;
+  expect(roleOf(promoted), 'запись о новой основной: роль не «вторая → основная»').toEqual({ before: 'secondary', after: 'main' });
+  expect(causeOf(promoted), 'причина смены после удаления основной (change.cause) не main-deleted').toBe('main-deleted');
+  noKey(promoted);
 });
