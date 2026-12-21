@@ -1,9 +1,9 @@
 import type { Browser, Locator, Page } from '@playwright/test';
 import { expect, test } from '../../support/test';
 import { browserFetch, type BrowserResponse } from '../stage1/support/browser-api';
-import { ensureInstalled } from '../stage1/support/install';
+import { ensureInstalled, type MasterState } from '../stage1/support/install';
 import { signInAsInvitedUser } from '../stage1/support/people';
-import { CABINET_COMP } from '../stage1/support/paths';
+import { CABINET_COMP, SYSTEM_SERVICES } from '../stage1/support/paths';
 import { signInAsMaster } from '../stage1/support/session';
 import {
   addConnection,
@@ -39,10 +39,12 @@ import {
   NO_FINISH_TEXT,
   RAW_PROVIDER_TEXT,
   SLOW_MODEL,
+  SUMMARY_SYSTEM_PREFIX,
   fastAnswer,
   messageText,
   startLlmStub,
   type LlmStub,
+  type StubCall,
   type StubFailure,
 } from './support/llm-stub';
 import {
@@ -60,8 +62,12 @@ import {
   llmModelsApi,
   llmRoleApi,
   messageUpdatesApi,
+  SYSTEM_SERVICES_PRICES,
+  llmShareApi,
+  llmShareLimitApi,
+  llmSharesApi,
 } from './support/paths';
-import { JOURNAL_API } from '../stage2/support/paths';
+import { JOURNAL_API, THINGS_API } from '../stage2/support/paths';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -1712,4 +1718,966 @@ test('Т02.34: два ответа сразу при израсходованн�
   expect(third.status).toBe(202);
   expect((await waitAgent(page, chatId, parse<Sent>(third).agent.id)).status).toBe('error');
   expect(agentReplies(await readAllMessages(page, chatId)).at(-1)?.errorReason, 'третий ответ не остановлен лимитом').toBe('limit-reached');
+});
+
+// --- Экран: лимит трат у подключения, причина в чате, таблица цен (3.20) ---
+// testid и поведение — #217, комментарий 7923476060; решение тимлида 7923488898 (принято целиком, тесты (а)–(г);
+// правка: в истории числа лимита — текущие, у сообщения с чужим подключением только причина). Суммы на экране —
+// доллары с центами («$5.00»); проверяются числа и «UTC», слова — нет: экран говорит на EN и UK.
+
+/** Цена для экранного теста чата: 10¹⁰ µUSD за миллион = 1 цент за единицу, поэтому сумма ответа видна в центах. */
+const CENT_PRICE = 10_000_000_000;
+
+const usd = (micro: number) => `$${(micro / 1_000_000).toFixed(2)}`;
+
+const connectionRow = (page: Page, id: string) => page.locator(`[data-testid="llm-connection"][data-id="${id}"]`);
+
+/** Открыть форму лимита у подключения, ввести сумму (и период) и сохранить. */
+async function fillLimit(page: Page, id: string, amount: string, period?: 'day' | 'month'): Promise<void> {
+  const row = connectionRow(page, id);
+  await row.getByTestId('llm-connection-limit-edit').click();
+  await row.getByTestId('llm-limit-amount').fill(amount);
+  if (period) await row.getByTestId('llm-limit-period').selectOption(period);
+  await row.getByTestId('llm-limit-save').click();
+}
+
+/** Год даты в часовом поясе браузера: экран показывает начало нового периода во времени человека. */
+const localYear = (page: Page, iso: string) => page.evaluate((t) => String(new Date(t).getFullYear()), iso);
+
+test('Т02.32, Т02.33: на вкладке «Модели» человек ставит лимит в долларах, меняет период на день и снимает; суммы переводятся без дробной арифметики', async ({ browser, page }) => {
+  test.setTimeout(60_000);
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await signInAsMaster(page, browser);
+  await clearConnections(page);
+  await setPrice(page, FAST_MODEL);
+  const conn = await connectStub(page, stubA, FAST_MODEL);
+  await openLlmTab(page);
+  const row = connectionRow(page, conn.id);
+  const line = row.getByTestId('llm-connection-limit');
+  await expect(line, 'у подключения без лимита строка лимита не «лимита нет»').toHaveAttribute('data-state', 'none');
+  await expect(row.getByTestId('llm-connection-limit-clear'), '«Снять лимит» видна без лимита').toBeHidden();
+
+  // Подсказка про второй замок — в форме, без ссылок.
+  await row.getByTestId('llm-connection-limit-edit').click();
+  const hint = row.getByTestId('llm-limit-hint');
+  await expect(hint, 'нет подсказки про лимит в кабинете поставщика (Т02.33)').toBeVisible();
+  await expect(hint.locator('a'), 'в подсказке про второй замок есть ссылки').toHaveCount(0);
+  await expect(row.getByTestId('llm-limit-period'), 'период по умолчанию не «месяц»').toHaveValue('month');
+
+  // Больше двух знаков после точки — местный отказ, на сервер ничего не уходит.
+  await row.getByTestId('llm-limit-amount').fill('5.255');
+  await row.getByTestId('llm-limit-save').click();
+  const error = row.getByTestId('llm-limit-error');
+  await expect(error, 'сумма с тремя знаками после точки не дала отказа').toHaveAttribute('data-error', 'bad-request');
+  await expect(error, 'отказ не про сумму').toHaveAttribute('data-field', 'amount');
+  expect(await limitOf(page, conn.id), 'сумма с тремя знаками после точки дошла до сервера').toBeNull();
+  await row.getByTestId('llm-limit-cancel').click();
+
+  // $5 на месяц: «$0.00 из $5.00», новый период — в году начала следующего месяца, с пометкой про UTC.
+  await fillLimit(page, conn.id, '5');
+  await expect(line, 'после сохранения строка лимита не «лимит стоит»').toHaveAttribute('data-state', 'set');
+  const month = await limitOf(page, conn.id);
+  expect({ amount: month?.amount, period: month?.period }, 'с экрана поставлен не тот лимит').toEqual({ amount: 5_000_000, period: 'month' });
+  await expect(line, 'строка лимита не показывает израсходованное и сумму').toContainText(`${usd(0)}`);
+  await expect(line, 'строка лимита не показывает сумму лимита').toContainText(usd(5_000_000));
+  await expect(line, 'строка лимита не говорит, что период считается по UTC').toContainText('UTC');
+  await expect(line, 'в строке лимита нет даты нового периода').toContainText(await localYear(page, month?.resetsAt ?? ''));
+  await expect(row.getByTestId('llm-connection-limit-clear'), 'при лимите нет «Снять лимит»').toBeVisible();
+
+  // Изменить на день: сумма та же. Сумма 4.35 — ловушка дробной арифметики (4.35 × 10⁶ = 4349999.999…).
+  await fillLimit(page, conn.id, '4.35', 'day');
+  await expect.poll(async () => (await limitOf(page, conn.id))?.period, { message: 'период не сменился на день', timeout: 10_000 }).toBe('day');
+  expect((await limitOf(page, conn.id))?.amount, '$4.35 переведены в микродоллары не точно').toBe(4_350_000);
+  await expect(line, 'после смены строка лимита не показывает новую сумму').toContainText(usd(4_350_000));
+
+  // Снять.
+  await row.getByTestId('llm-connection-limit-clear').click();
+  await expect(line, 'после «Снять лимит» строка не «лимита нет»').toHaveAttribute('data-state', 'none');
+  expect(await limitOf(page, conn.id), 'после «Снять лимит» лимит остался на сервере').toBeNull();
+  await page.reload();
+  await expect(connectionRow(page, conn.id).getByTestId('llm-connection-limit'), 'после перезагрузки лимит вернулся').toHaveAttribute('data-state', 'none');
+});
+
+test('Т02.36: без цены модели — лимит не ставится, модель без цены не выбирается и ответ не идёт; экран говорит «нет цены»', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { a, b } = await masterWithTwo(page, browser);
+  await setPrice(page, FAST_MODEL);
+  expect([200, 404], 'цена ALT_MODEL не удаляется').toContain((await deletePrice(page, ALT_MODEL)).status);
+  try {
+    // B: модель по умолчанию ALT_MODEL без цены — форма лимита отказывает no-price, Мастеру — ссылка на цены.
+    await openLlmTab(page);
+    await fillLimit(page, b, '5');
+    const error = connectionRow(page, b).getByTestId('llm-limit-error');
+    await expect(error, 'лимит при модели по умолчанию без цены не дал отказа «нет цены»').toHaveAttribute('data-error', 'no-price');
+    await expect(connectionRow(page, b).getByTestId('llm-limit-prices-link'), 'Мастеру нет ссылки на таблицу цен').toBeVisible();
+    expect(await limitOf(page, b), 'лимит без цены поставлен').toBeNull();
+    await connectionRow(page, b).getByTestId('llm-limit-cancel').click();
+
+    // A с лимитом: модель без цены по умолчанию не ставится.
+    await setLimit(page, a, 1_000_000, 'лимит на A');
+    await page.reload();
+    // Список моделей грузится при открытии выбора (3.18): открыть выбор фокусом и дождаться пункта, потом выбрать.
+    const modelSelect = connectionRow(page, a).getByTestId('llm-connection-model-select');
+    await modelSelect.focus();
+    await pickOption(modelSelect, ALT_MODEL, 'выбор модели по умолчанию');
+    await expect(connectionRow(page, a).getByTestId('llm-connection-model-error'), 'модель без цены на подключении с лимитом: нет отказа «нет цены»').toHaveAttribute(
+      'data-error',
+      'no-price',
+    );
+    expect((await listConnections(page)).find((c) => c.id === a)?.defaultModel, 'модель без цены стала умолчанием').toBe(FAST_MODEL);
+
+    // Чат: смена на модель без цены — отказ; без цены основной отправка — отказ, к поставщику ничего.
+    const chatId = await createChatUi(page);
+    await page.getByTestId('chat-model-change').click();
+    await pickOption(page.getByTestId('chat-model-connection'), `заглушка ${stubA.port}`, 'выбор подключения в чате');
+    await pickOption(page.getByTestId('chat-model-select'), ALT_MODEL, 'выбор модели в чате');
+    await page.getByTestId('chat-model-save').click();
+    const modelError = page.getByTestId('chat-model-error');
+    await expect(modelError, 'смена на модель без цены не дала отказа «нет цены»').toHaveAttribute('data-error', 'no-price');
+    await expect(modelError, 'отказ не про модель').toHaveAttribute('data-field', 'model');
+    expect(chatState(await getChat(page, chatId)), 'модель без цены сохранилась в чате').toEqual({ connectionId: null, model: null, connectionMissing: false });
+
+    await page.reload();
+    expect((await deletePrice(page, FAST_MODEL)).status, 'цена основной модели не удалена').toBe(200);
+    const calls = stubA.completions().length;
+    await sendUiWithinLimit(page, marker('нет цены'));
+    await expect(page.getByTestId('chat-send-error'), 'отправка без цены не дала отказа «нет цены»').toHaveAttribute('data-error', 'no-price');
+    expect(stubA.completions().length, 'без цены запрос ушёл к поставщику').toBe(calls);
+  } finally {
+    await setPrice(page, FAST_MODEL);
+  }
+});
+
+test('Т02.34, Т02.37: в чате при достигнутом лимите — причина, сумма и период, «Поднять лимит» ведёт на «Модели»; лимит подняли — ответ идёт', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await signInAsMaster(page, browser);
+  await clearConnections(page);
+  const price = await putPrice(page, FAST_MODEL, { input: CENT_PRICE, output: CENT_PRICE });
+  expect(price.status, `цена в 1 цент за единицу не поставлена (${price.text.slice(0, 200)})`).toBe(200);
+  try {
+    const conn = await connectStub(page, stubA, FAST_MODEL);
+    await setLimit(page, conn.id, 100_000, 'лимит $0.10');
+    await createChatUi(page);
+
+    // Первый ответ идёт (израсходовано 0); его сумма — fastCost центов, больше лимита.
+    const t1 = marker('до лимита');
+    await askUi(page, t1);
+    const spent = fastCost(t1) * 10_000;
+    await expect.poll(async () => (await limitOf(page, conn.id))?.spent, { message: 'израсходованное не равно сумме ответа', timeout: 10_000 }).toBe(spent);
+
+    // Второй: причина limit-reached, сумма лимита, израсходованное и UTC; рядом «Поднять лимит» и «Выбрать другую модель».
+    const calls = stubA.completions().length;
+    await sendUiWithinLimit(page, marker('после лимита'));
+    const reply = messages(page, 'agent').last();
+    await expect(reply, 'ответ при достигнутом лимите не в состоянии «ошибка»').toHaveAttribute('data-status', 'error', { timeout: 15_000 });
+    await expect(reply.getByTestId('chat-message-error'), 'у ответа не причина «лимит исчерпан»').toHaveAttribute('data-error', 'limit-reached');
+    const limitLine = reply.getByTestId('chat-message-limit');
+    await expect(limitLine, 'рядом с причиной нет суммы лимита').toContainText(usd(100_000));
+    await expect(limitLine, 'рядом с причиной нет израсходованного').toContainText(usd(spent));
+    await expect(limitLine, 'рядом с причиной нет пометки, что период по UTC').toContainText('UTC');
+    await expect(reply.getByTestId('chat-message-switch'), 'рядом с причиной нет «Выбрать другую модель»').toBeVisible();
+    expect(stubA.completions().length, 'при достигнутом лимите запрос ушёл к поставщику').toBe(calls);
+
+    // В истории (после перезагрузки) — текущие числа подключения, которое ответило.
+    await page.reload();
+    const again = messages(page, 'agent').last();
+    await expect(again.getByTestId('chat-message-limit'), 'в истории у причины нет суммы лимита').toContainText(usd(100_000));
+    const chatUrl = page.url();
+
+    // «Поднять лимит» ведёт на «Модели»; там лимит поднимается до $10.
+    await again.getByTestId('chat-message-raise-limit').click();
+    await expect(page.getByTestId('llm-connections'), '«Поднять лимит» не привела на вкладку «Модели»').toBeVisible();
+    expect(new URL(page.url()).pathname, '«Поднять лимит» привела не на вкладку «Модели»').toBe(SETTINGS_MODELS);
+    await fillLimit(page, conn.id, '10');
+    await expect(connectionRow(page, conn.id).getByTestId('llm-connection-limit'), 'после поднятия лимит всё ещё исчерпан').toHaveAttribute('data-state', 'set');
+
+    await page.goto(chatUrl);
+    const t3 = marker('после поднятия');
+    await askUi(page, t3);
+    expect(stubA.completions().length, 'после поднятия лимита запрос к поставщику не ушёл').toBe(calls + 1);
+  } finally {
+    await setPrice(page, FAST_MODEL);
+  }
+});
+
+test('Т02.40: Мастер на вкладке «Цены моделей» добавляет, правит и удаляет цену; у человека без права «Система» вкладки нет; в форме лимита — свёрнутая справка цен', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { a } = await masterWithTwo(page, browser);
+  await setPrice(page, FAST_MODEL);
+  const probe = `stub-price-${rand()}`;
+  try {
+    await page.goto(SYSTEM_SERVICES);
+    await page.getByTestId('services-tab-prices').click();
+    await expect.poll(() => new URL(page.url()).pathname, { message: 'вкладка цен не на своём адресе' }).toBe(SYSTEM_SERVICES_PRICES);
+    const table = page.getByTestId('llm-prices');
+    await expect(table, 'нет таблицы цен').toBeVisible();
+    await expect(table.locator('[data-testid="llm-price"][data-provider="anthropic"][data-model="claude-opus-5-5"]'), 'в таблице нет цены коробки claude-opus-5-5').toHaveCount(1);
+    await expect(page.getByTestId('services-tab-services'), 'нет вкладки «Сервисы» рядом с ценами').toBeVisible();
+
+    // Добавить: $4.35 вход (ловушка дробной арифметики), $0.000001 выход (шесть знаков — ровно 1 µUSD).
+    await page.getByTestId('llm-price-add').click();
+    const form = page.getByTestId('llm-price-form');
+    await form.getByTestId('llm-price-provider').selectOption('openai-compatible');
+    await form.getByTestId('llm-price-model').fill(probe);
+    await form.getByTestId('llm-price-input').fill('4.35');
+    await form.getByTestId('llm-price-output').fill('0.000001');
+    await form.getByTestId('llm-price-save').click();
+    const row = table.locator(`[data-testid="llm-price"][data-provider="openai-compatible"][data-model="${probe}"]`);
+    await expect(row, 'добавленной цены нет в таблице').toHaveCount(1);
+    expect((await pricesOf(page)).find((p) => p.provider === 'openai-compatible' && p.model === probe), 'на сервере не та цена').toMatchObject({ input: 4_350_000, output: 1 });
+
+    // Править: вход обязателен (местный отказ), затем выход $3.
+    await row.getByTestId('llm-price-edit').click();
+    await form.getByTestId('llm-price-input').fill('');
+    await form.getByTestId('llm-price-save').click();
+    await expect(form.getByTestId('llm-price-error'), 'пустой вход не дал отказа').toHaveAttribute('data-error', 'bad-request');
+    await expect(form.getByTestId('llm-price-error'), 'отказ не про вход').toHaveAttribute('data-field', 'input');
+    await form.getByTestId('llm-price-input').fill('4.35');
+    await form.getByTestId('llm-price-output').fill('3');
+    await form.getByTestId('llm-price-save').click();
+    await expect
+      .poll(async () => (await pricesOf(page)).find((p) => p.provider === 'openai-compatible' && p.model === probe)?.output, { message: 'правка цены не дошла до сервера', timeout: 10_000 })
+      .toBe(3_000_000);
+    expect((await pricesOf(page)).find((p) => p.provider === 'openai-compatible' && p.model === probe)?.input, 'правка выхода изменила вход').toBe(4_350_000);
+
+    // Удалить: «Отмена» оставляет строку, подтверждение — убирает.
+    await row.getByTestId('llm-price-delete').click();
+    await page.getByTestId('llm-price-delete-cancel').click();
+    await expect(row, '«Отмена» удаления убрала строку').toHaveCount(1);
+    await row.getByTestId('llm-price-delete').click();
+    await page.getByTestId('llm-price-delete-confirm').click();
+    await expect(row, 'удалённая цена осталась в таблице').toHaveCount(0);
+    expect((await pricesOf(page)).some((p) => p.provider === 'openai-compatible' && p.model === probe), 'удалённая цена осталась на сервере').toBe(false);
+
+    // Справка цен в форме лимита: свёрнута, модель по умолчанию в ней есть; Мастеру — ссылка на правку.
+    await openLlmTab(page);
+    await connectionRow(page, a).getByTestId('llm-connection-limit-edit').click();
+    const prices = connectionRow(page, a).getByTestId('llm-limit-prices');
+    await expect(prices, 'в форме лимита нет справки цен').toBeVisible();
+    expect(await prices.evaluate((el) => el.tagName === 'DETAILS' && !(el as HTMLDetailsElement).open), 'справка цен не свёрнута').toBe(true);
+    await expect(prices.locator(`[data-testid="llm-limit-price"][data-model="${FAST_MODEL}"]`), 'в справке нет цены модели по умолчанию').toHaveCount(1);
+    await expect(prices.getByTestId('llm-limit-prices-link'), 'Мастеру в справке нет ссылки на правку цен').toHaveCount(1);
+  } finally {
+    await deletePrice(page, probe);
+  }
+
+  // Человек без права «Система»: по адресу вкладки цен экрана нет.
+  const ctx = await browser.newContext();
+  try {
+    const other = await ctx.newPage();
+    await signInAsInvitedUser(other, browser);
+    await other.goto(SYSTEM_SERVICES_PRICES);
+    await other.waitForLoadState('networkidle');
+    await expect(other.getByTestId('llm-prices'), 'человек без права открыл таблицу цен').toHaveCount(0);
+    await expect(other.getByTestId('services-tab-prices'), 'человеку без права видна вкладка цен').toHaveCount(0);
+    await expect(other.getByTestId('llm-price-add'), 'человеку без права доступно «Добавить цену»').toHaveCount(0);
+  } finally {
+    await ctx.close();
+  }
+});
+
+// --- Выдача своего подключения другому человеку: адреса сервера (3.10) ---
+// Договор — #220, 7926529460; решение тимлида 7926540690 (принят: роль у получателя, причина limit-reached с полем
+// limit.scope, ключ расшифровывается от имени владельца; правки: период только day|month, выдача по email под
+// пределом запросов). Получатель — приглашённый человек прогона: своих подключений у него нет (Т02.03), выданные
+// исчезают каскадом, когда следующий тест удаляет подключения Мастера.
+
+type ShareView = { person?: { id?: string; email?: string }; role?: Role | null; limit?: (Limit & { scope?: string }) | null; spent?: number; createdAt?: string };
+type SharedConnection = Connection & { shared?: { from?: { id?: string; email?: string } } | null; limit?: Limit | null };
+type SendLimit = Limit & { scope?: string; amount?: number | null; spent?: number | null };
+
+const SHARED = 'llm-connection.shared';
+const UNSHARED = 'llm-connection.unshared';
+const PERSON_LIMIT_CHANGED = 'llm-connection.person-limit-changed';
+
+const shareTo = (page: Page, id: string, email: unknown) => browserFetch(page, llmSharesApi(id), { method: 'POST', ...json({ email }) });
+
+/** Мастер прогона с одним подключением к заглушке stubA; ключ возвращается, чтобы искать его следы у получателя. */
+async function masterWithKey(page: Page, browser: Browser, model = FAST_MODEL): Promise<{ master: MasterState; conn: Connection; key: string }> {
+  const master = await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await signInAsMaster(page, browser);
+  await clearConnections(page);
+  const key = stubKey();
+  const added = await addConnection(page, stubA, key);
+  expect(added.status, `подключение не добавлено (${added.text.slice(0, 200)})`).toBe(201);
+  const conn = connectionOf(added);
+  const set = await browserFetch(page, llmDefaultModelApi(conn.id), { method: 'PUT', ...json({ model }) });
+  expect(set.status, `модель по умолчанию не поставлена (${set.text.slice(0, 200)})`).toBe(200);
+  return { master, conn, key };
+}
+
+/** Выдать подключение приглашённому человеку прогона; вернуть выдачу из ответа. */
+async function shareWith(page: Page, id: string, email: string): Promise<ShareView> {
+  const res = await shareTo(page, id, email);
+  expect(res.status, `подключение не выдано (${res.text.slice(0, 200)})`).toBe(201);
+  return parse<{ share: ShareView }>(res).share;
+}
+
+/** Открыть вторую сессию приглашённого человека; fn получает его страницу. */
+async function asGrantee<T>(browser: Browser, fn: (other: Page, email: string) => Promise<T>): Promise<T> {
+  const ctx = await browser.newContext();
+  try {
+    const other = await ctx.newPage();
+    const person = await signInAsInvitedUser(other, browser);
+    return await fn(other, person.email);
+  } finally {
+    await ctx.close();
+  }
+}
+
+/** Записи журнала action об объекте id, которых не было в seen; ждём ровно одну. */
+async function oneNewEntry(page: Page, action: string, id: string, seen: Set<string | undefined>, what: string): Promise<JournalEntry> {
+  let got: JournalEntry[] = [];
+  await expect
+    .poll(async () => (got = (await journalOf(page, action)).entries.filter((e) => !seen.has(e.id) && e.object?.id === id)).length, {
+      message: `в журнале нет записи: ${what}`,
+      timeout: 15_000,
+    })
+    .toBeGreaterThanOrEqual(1);
+  expect(got.length, `${what}: в журнале больше одной записи`).toBe(1);
+  seen.add(got[0]!.id);
+  return got[0]!;
+}
+
+const seenOf = async (page: Page, action: string) => new Set((await journalOf(page, action)).entries.map((e) => e.id));
+
+test('Т02.04, Т02.05: владелец выдаёт подключение по почте — человек работает с моделью без своих данных, ключ ему не виден, менять подключение он не может', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { master, conn, key } = await masterWithKey(page, browser);
+  const keyMiddle = key.slice(0, -4);
+  const seen = await seenOf(page, SHARED);
+
+  // Отказы выдачи.
+  expectRefusal(await shareTo(page, conn.id, ''), 400, 'bad-request', 'email', 'выдача на пустой адрес');
+  expectRefusal(await shareTo(page, conn.id, 42), 400, 'bad-request', 'email', 'выдача на адрес не строкой');
+  expectRefusal(await shareTo(page, conn.id, master.email), 400, 'bad-request', 'email', 'выдача самому себе');
+  expectRefusal(await shareTo(page, conn.id, `nobody-${rand()}@example.com`), 404, 'unknown-person', undefined, 'выдача человеку, которого нет в установке');
+  expect((await shareTo(page, MISSING_ID, master.email)).status, 'выдача несуществующего подключения не 404').toBe(404);
+
+  await asGrantee(browser, async (other, email) => {
+    // Выдать; повтор — 200 с той же выдачей и без записи в журнал.
+    const res = await shareTo(page, conn.id, email);
+    expect(res.status, `подключение не выдано (${res.text.slice(0, 200)})`).toBe(201);
+    const share = parse<{ share: ShareView }>(res).share;
+    expect({ email: share.person?.email, limit: share.limit }, 'выдача: не тот человек или лимит есть сразу').toEqual({ email, limit: null });
+    const again = await shareTo(page, conn.id, email);
+    expect(again.status, 'повторная выдача не 200').toBe(200);
+    expect(parse<{ share: ShareView }>(again).share, 'повторная выдача вернула другую выдачу').toEqual(share);
+    const entry = await oneNewEntry(page, SHARED, conn.id, seen, 'выдано');
+    expect(
+      { provider: entry.change?.provider?.after, grantee: entry.change?.grantee?.after, name: typeof entry.change?.name?.after },
+      'запись «выдано»: не те поля',
+    ).toEqual({ provider: 'openai-compatible', grantee: email, name: 'string' });
+    await page.waitForTimeout(1_500);
+    expect((await journalOf(page, SHARED)).entries.filter((e) => !seen.has(e.id) && e.object?.id === conn.id), 'повторная выдача дала запись в журнале').toEqual([]);
+
+    // Получатель видит выданное: от кого, без ключа и адреса, оно сразу основное.
+    const listRes = await browserFetch(other, LLM_CONNECTIONS_API);
+    expect(listRes.status).toBe(200);
+    const mine = listOf<SharedConnection>(listRes).find((c) => c.id === conn.id);
+    expect(mine, 'выданного подключения нет в списке получателя').toBeTruthy();
+    expect(
+      { from: mine?.shared?.from?.email, keyLast4: mine?.keyLast4, baseUrl: mine?.baseUrl, role: mine?.role, defaultModel: mine?.defaultModel, limit: mine?.limit },
+      'выданное подключение у получателя: не тот вид',
+    ).toEqual({ from: master.email, keyLast4: null, baseUrl: null, role: 'main', defaultModel: FAST_MODEL, limit: null });
+    expect(typeof mine?.shared?.from?.id, 'у выданного нет id владельца').toBe('string');
+
+    // Чат получателя отвечает через выданное, ключом владельца.
+    const chatId = await createChatApi(other);
+    const text = marker('через выданное');
+    const sent = await sendWithinLimit(other, chatId, text);
+    expect(sent.status, `получатель не отправил сообщение (${sent.text.slice(0, 200)})`).toBe(202);
+    expect(await waitAgent(other, chatId, parse<Sent>(sent).agent.id), 'ответ через выданное не завершён или не от заглушки').toEqual({
+      status: 'done',
+      text: fastAnswer(text),
+    });
+    const call = stubA.completions().at(-1);
+    expect({ model: call?.model, keyLast4: call?.keyLast4 }, 'запрос получателя ушёл не с ключом владельца').toEqual({ model: FAST_MODEL, keyLast4: key.slice(-4) });
+
+    // Чего получатель не может: 403 forbidden; модели и своя роль — можно.
+    const forbidden: Array<[string, Promise<BrowserResponse>]> = [
+      ['удалить', browserFetch(other, `${LLM_CONNECTIONS_API}/${conn.id}`, { method: 'DELETE' })],
+      ['модель по умолчанию', browserFetch(other, llmDefaultModelApi(conn.id), { method: 'PUT', ...json({ model: ALT_MODEL }) })],
+      ['поставить лимит', putLimit(other, conn.id, { amount: 1_000_000 })],
+      ['снять лимит', browserFetch(other, llmLimitApi(conn.id), { method: 'DELETE' })],
+      ['проверить ключ', browserFetch(other, llmCheckApi(conn.id), { method: 'POST', ...json({}) })],
+      ['список выдач', browserFetch(other, llmSharesApi(conn.id))],
+      ['выдать дальше', shareTo(other, conn.id, master.email)],
+      ['забрать право', browserFetch(other, llmShareApi(conn.id, share.person?.id ?? MISSING_ID), { method: 'DELETE' })],
+      ['лимит человеку', browserFetch(other, llmShareLimitApi(conn.id, share.person?.id ?? MISSING_ID), { method: 'PUT', ...json({ amount: 1_000_000 }) })],
+    ];
+    const seenTexts: string[] = [listRes.text, sent.text];
+    for (const [what, call] of forbidden) {
+      const r = await call;
+      seenTexts.push(r.text);
+      expectRefusal(r, 403, 'forbidden', undefined, `получатель: ${what}`);
+    }
+    const models = await browserFetch(other, llmModelsApi(conn.id));
+    expect(models.status, `получатель не получает список моделей выданного (${models.text.slice(0, 200)})`).toBe(200);
+    const role = await browserFetch(other, llmRoleApi(conn.id), { method: 'PUT', ...json({ role: 'main' }) });
+    expect(role.status, `получатель не меняет роль выданного у себя (${role.text.slice(0, 200)})`).toBe(200);
+    expect((await listConnections(page)).find((c) => c.id === conn.id)?.role, 'роль получателя поменяла роль у владельца').toBe('main');
+
+    // Ключа нет ни в одном ответе получателю.
+    const messagesRes = await browserFetch(other, `${chatMessagesApi(chatId)}?limit=200`);
+    const chatRes = await browserFetch(other, `${CHATS_API}/${chatId}`);
+    seenTexts.push(models.text, role.text, messagesRes.text, chatRes.text, (await browserFetch(other, LLM_CONNECTIONS_API)).text);
+    for (const t of seenTexts) {
+      expect(t.includes(key), 'ключ целиком в ответе получателю').toBe(false);
+      expect(t.includes(keyMiddle), 'начало ключа в ответе получателю').toBe(false);
+    }
+    expect(seenTexts.join('').includes(stubA.baseUrl), 'адрес подключения владельца в ответе получателю').toBe(false);
+  });
+});
+
+test('Т02.15, Т02.35: расход виден владельцу по каждому человеку; общий лимит подключения считает расход всех, и получателю его сумма не раскрывается', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  const { conn } = await masterWithKey(page, browser);
+  await setPrice(page, FAST_MODEL);
+  const mineChat = await createChatApi(page);
+  const t1 = marker('владелец тратит');
+  expect((await sendForLimit(page, mineChat, t1)).status, 'ответ владельцу не завершён').toBe('done');
+
+  await asGrantee(browser, async (other, email) => {
+    const share = await shareWith(page, conn.id, email);
+    // Общий лимит: владелец уже потратил fastCost(t1), остаётся 1 µUSD — ответ получателя пройдёт и исчерпает его.
+    await setLimit(page, conn.id, fastCost(t1) + 1, 'общий лимит');
+    const otherChat = await createChatApi(other);
+    const t2 = marker('получатель тратит');
+    expect((await sendForLimit(other, otherChat, t2)).status, 'ответ получателю не завершён').toBe('done');
+
+    // Расход по каждому за текущий период подключения.
+    const now = new Date();
+    let shares: { period?: { period?: string; start?: string; end?: string }; own?: { spent?: number }; shares?: ShareView[] } = {};
+    await expect
+      .poll(
+        async () => {
+          const res = await browserFetch(page, llmSharesApi(conn.id));
+          expect(res.status, `владелец не видит выдачи (${res.text.slice(0, 200)})`).toBe(200);
+          shares = parse<typeof shares>(res);
+          return shares.shares?.find((x) => x.person?.id === share.person?.id)?.spent;
+        },
+        { message: 'расход получателя в выдачах не равен сумме его ответа', timeout: 10_000 },
+      )
+      .toBe(fastCost(t2));
+    expect(shares.own?.spent, 'расход владельца в выдачах не равен сумме его ответа').toBe(fastCost(t1));
+    expect(shares.period, 'период расхода в выдачах не текущий месяц по UTC').toEqual({ period: 'month', start: utcMonth(now), end: utcMonth(now, 1) });
+    expect(shares.shares?.find((x) => x.person?.id === share.person?.id)?.person?.email, 'в выдачах не та почта').toBe(email);
+    await expect.poll(async () => (await limitOf(page, conn.id))?.spent, { message: 'общий расход не сложил владельца и получателя', timeout: 10_000 }).toBe(fastCost(t1) + fastCost(t2));
+
+    // Лимит исчерпан и у владельца: ответ не идёт, к поставщику ни одного запроса.
+    const calls = stubA.completions().length;
+    const ownerStop = await sendWithinLimit(page, mineChat, marker('владелец после общего лимита'));
+    expect(ownerStop.status).toBe(202);
+    const ownerLimit = parse<Sent & { limit?: SendLimit }>(ownerStop).limit;
+    expect({ scope: ownerLimit?.scope, amount: ownerLimit?.amount, reached: ownerLimit?.reached }, 'у владельца не общий лимит с суммой').toEqual({
+      scope: 'connection',
+      amount: fastCost(t1) + 1,
+      reached: true,
+    });
+    expect((await waitAgent(page, mineChat, parse<Sent>(ownerStop).agent.id)).status).toBe('error');
+
+    // У получателя — общий лимит без сумм.
+    const granteeStop = await sendWithinLimit(other, otherChat, marker('получатель после общего лимита'));
+    expect(granteeStop.status).toBe(202);
+    const seen = parse<Sent & { limit?: SendLimit }>(granteeStop).limit;
+    expect({ scope: seen?.scope, amount: seen?.amount, spent: seen?.spent, period: seen?.period }, 'получателю раскрыт общий лимит владельца или не та причина').toEqual({
+      scope: 'connection',
+      amount: null,
+      spent: null,
+      period: 'month',
+    });
+    expect(typeof seen?.resetsAt, 'получателю не сказано, когда новый период').toBe('string');
+    expect((await waitAgent(other, otherChat, parse<Sent>(granteeStop).agent.id)).status).toBe('error');
+    expect(agentReplies(await readAllMessages(other, otherChat)).at(-1)?.errorReason, 'у получателя причина не limit-reached').toBe('limit-reached');
+    expect(stubA.completions().length, 'при исчерпанном общем лимите запрос ушёл к поставщику').toBe(calls);
+    const shared = (await listConnections(other)).find((c) => c.id === conn.id) as SharedConnection | undefined;
+    expect(shared, 'выданного нет в списке получателя').toBeTruthy();
+    expect(shared?.limit, 'получатель видит общий лимит владельца').toBeNull();
+  });
+});
+
+test('Т02.16: владелец ставит лимит человеку — получатель останавливается на своём лимите с суммами, владелец работает дальше; снятый лимит — ответы идут', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  const { conn } = await masterWithKey(page, browser);
+  await setPrice(page, FAST_MODEL);
+  const seen = await seenOf(page, PERSON_LIMIT_CHANGED);
+
+  await asGrantee(browser, async (other, email) => {
+    const pid = (await shareWith(page, conn.id, email)).person?.id ?? '';
+    const putPersonLimit = (body: Record<string, unknown>) => browserFetch(page, llmShareLimitApi(conn.id, pid), { method: 'PUT', ...json(body) });
+    expectRefusal(await putPersonLimit({ amount: 1, period: 'week' }), 400, 'bad-request', 'period', 'лимит человеку на неделю');
+    expectRefusal(await putPersonLimit({ amount: 0 }), 400, 'bad-request', 'amount', 'лимит человеку 0');
+    const put = await putPersonLimit({ amount: 1 });
+    expect(put.status, `лимит человеку не поставлен (${put.text.slice(0, 200)})`).toBe(200);
+    expect(parse<{ share: ShareView }>(put).share.limit, 'в ответе нет лимита человека').toMatchObject({ amount: 1, period: 'month', currency: 'USD', spent: 0, reached: false });
+    const entry = await oneNewEntry(page, PERSON_LIMIT_CHANGED, conn.id, seen, 'лимит человеку');
+    expect({ grantee: entry.change?.grantee?.after, limit: entry.change?.limit, period: entry.change?.period?.after }, 'запись «лимит человеку»: не те поля').toEqual({
+      grantee: email,
+      limit: { before: null, after: 1 },
+      period: 'month',
+    });
+
+    // Первый ответ идёт (0 < 1), второй — свой лимит человека с суммами.
+    const otherChat = await createChatApi(other);
+    const t1 = marker('до лимита человека');
+    expect((await sendForLimit(other, otherChat, t1)).status, 'ответ получателю до его лимита не завершён').toBe('done');
+    await expect
+      .poll(async () => ((await listConnections(other)).find((c) => c.id === conn.id) as SharedConnection | undefined)?.limit?.spent, {
+        message: 'у получателя в списке не его расход',
+        timeout: 10_000,
+      })
+      .toBe(fastCost(t1));
+    const calls = stubA.completions().length;
+    const stopped = await sendWithinLimit(other, otherChat, marker('после лимита человека'));
+    expect(stopped.status).toBe(202);
+    const limit = parse<Sent & { limit?: SendLimit }>(stopped).limit;
+    expect({ scope: limit?.scope, amount: limit?.amount, spent: limit?.spent, reached: limit?.reached }, 'не лимит человека с суммами').toEqual({
+      scope: 'person',
+      amount: 1,
+      spent: fastCost(t1),
+      reached: true,
+    });
+    expect((await waitAgent(other, otherChat, parse<Sent>(stopped).agent.id)).status).toBe('error');
+    expect(stubA.completions().length, 'при лимите человека запрос ушёл к поставщику').toBe(calls);
+
+    // Владелец работает дальше: лимит человека его не касается.
+    const mineChat = await createChatApi(page);
+    expect((await sendForLimit(page, mineChat, marker('владелец при лимите человека'))).status, 'лимит человека остановил владельца').toBe('done');
+
+    // Снять лимит человеку — ответы идут; без цены модели лимит человеку не ставится.
+    const del = await browserFetch(page, llmShareLimitApi(conn.id, pid), { method: 'DELETE' });
+    expect(del.status, `лимит человеку не снят (${del.text.slice(0, 200)})`).toBe(200);
+    expect(parse<{ share: ShareView }>(del).share.limit, 'после снятия лимит человека остался').toBeNull();
+    expect((await sendForLimit(other, otherChat, marker('лимит человека снят'))).status, 'после снятия лимита человеку ответ не идёт').toBe('done');
+    try {
+      expect((await deletePrice(page, FAST_MODEL)).status).toBe(200);
+      expectRefusal(await putPersonLimit({ amount: 1_000_000 }), 409, 'no-price', 'defaultModel', 'лимит человеку при модели без цены');
+    } finally {
+      await setPrice(page, FAST_MODEL);
+    }
+  });
+});
+
+test('Т02.04, Т02.30: владелец забирает право — у получателя подключения нет, чат на нём просит выбрать модель, основным становится другое выданное; удалённое подключение пропадает', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { conn } = await masterWithKey(page, browser);
+  const b = (await connectStub(page, stubB, ALT_MODEL)).id;
+  const seenUnshared = await seenOf(page, UNSHARED);
+  const seenRoles = await seenOf(page, ROLE_CHANGED);
+
+  await asGrantee(browser, async (other, email) => {
+    const pid = (await shareWith(page, conn.id, email)).person?.id ?? '';
+    await shareWith(page, b, email);
+    const roles = async () => Object.fromEntries((await listConnections(other)).map((c) => [c.id, c.role ?? null]));
+    expect(await roles(), 'у получателя первое выданное не основное, второе не без роли').toEqual({ [conn.id]: 'main', [b]: null });
+    const created = await createChatWith(other, { connectionId: conn.id, model: FAST_MODEL });
+    expect(created.status, `получатель не выбрал выданное в чате (${created.text.slice(0, 200)})`).toBe(201);
+    const chatId = chatOf(created).id;
+
+    const del = await browserFetch(page, llmShareApi(conn.id, pid), { method: 'DELETE' });
+    expect(del.status, `право не забрано (${del.text.slice(0, 200)})`).toBe(204);
+    expect((await browserFetch(page, llmShareApi(conn.id, pid), { method: 'DELETE' })).status, 'повторное «забрать» не 404').toBe(404);
+    expect(await roles(), 'после отзыва основным не стало другое выданное').toEqual({ [b]: 'main' });
+    expect(chatState(await getChat(other, chatId)), 'чат на забранном подключении не просит выбрать модель').toEqual({
+      connectionId: null,
+      model: FAST_MODEL,
+      connectionMissing: true,
+    });
+    const unshared = await oneNewEntry(page, UNSHARED, conn.id, seenUnshared, 'право забрано');
+    expect({ grantee: unshared.change?.grantee?.after ?? unshared.change?.grantee?.before, provider: unshared.change?.provider }, 'запись «забрано»: не те поля').toMatchObject({
+      grantee: email,
+    });
+    const role = await oneNewEntry(page, ROLE_CHANGED, b, seenRoles, 'основным стало другое выданное');
+    expect({ role: role.change?.role, cause: role.change?.cause?.after }, 'запись о новой основной: не те поля').toEqual({
+      role: { before: null, after: 'main' },
+      cause: 'share-revoked',
+    });
+
+    // Удалённое владельцем подключение пропадает у получателя.
+    const gone = await browserFetch(page, `${LLM_CONNECTIONS_API}/${b}`, { method: 'DELETE' });
+    expect(gone.status).toBe(204);
+    expect(await listConnections(other), 'удалённое владельцем подключение осталось у получателя').toEqual([]);
+  });
+});
+
+// --- Сборщик запроса к модели (3.12) ---
+// Договор — #221, 7926509076; решение тимлида 7926519272 (порядок частей: identity, harness, agent, tools, language,
+// personalizer, format, memory-index, history-summary; пустое место в запрос не попадает). Заглушка говорит как
+// OpenAI, поэтому видно только то, что сборщик отдал в запрос «совместимому»: семейство выбирается по имени модели
+// (claude-… → claude, gpt… → gpt, иначе generic). Тексты частей и правило языка проверяют модульные тесты.
+
+const CLAUDE_STUB = 'claude-stub';
+const GPT_STUB = 'gpt-stub';
+
+const systemOf = (call: StubCall | undefined) => messageText(call?.messages.find((m) => m.role === 'system')?.content);
+const dialogOf = (call: StubCall | undefined) => (call?.messages ?? []).filter((m) => m.role !== 'system').map((m) => ({ role: m.role, text: messageText(m.content) }));
+
+/** Запросы ответа к заглушке, пришедшие после отметки since, без запросов пересказа (3.13). */
+const answerCalls = (stub: LlmStub, since: number) => stub.completions().slice(since).filter((c) => !systemOf(c).startsWith(SUMMARY_SYSTEM_PREFIX));
+
+test('Т02.07, Т02.25: семейство модели меняет только разметку подсказки — у claude-… теги, у gpt-… заголовки, у неизвестной ни того ни другого; переписка та же', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  stubA.addModel(CLAUDE_STUB);
+  stubA.addModel(GPT_STUB);
+  const { a } = await masterWithTwo(page, browser);
+  const chatId = await createChatApi(page);
+  const since = stubA.completions().length;
+  const send = async (model: string, text: string): Promise<StubCall | undefined> => {
+    if (model !== FAST_MODEL) expect((await putChatModel(page, chatId, a, model)).status, `модель ${model} не выбрана в чате`).toBe(200);
+    expect((await sendAndWait(page, chatId, text)).status, `ответ ${model} не завершён`).toBe('done');
+    return answerCalls(stubA, since).at(-1);
+  };
+  const generic = await send(FAST_MODEL, marker('семейство generic'));
+  const claude = await send(CLAUDE_STUB, marker('семейство claude'));
+  const gpt = await send(GPT_STUB, marker('семейство gpt'));
+  expect([generic?.model, claude?.model, gpt?.model], 'запросы ушли не к тем моделям').toEqual([FAST_MODEL, CLAUDE_STUB, GPT_STUB]);
+
+  const [g, c, o] = [systemOf(generic), systemOf(claude), systemOf(gpt)];
+  expect(g.length > 0 && c.length > 0 && o.length > 0, 'в запросе нет системной подсказки').toBe(true);
+  expect(new Set([g, c, o]).size, 'у разных семейств одна и та же подсказка').toBe(3);
+  // claude: каждая часть в своём теге, по закреплённому порядку; пустых мест нет.
+  const tagAt = (tag: string) => c.indexOf(`<${tag}>`);
+  for (const tag of ['identity', 'harness', 'language', 'format']) expect(tagAt(tag), `у claude нет части <${tag}>`).toBeGreaterThanOrEqual(0);
+  expect(tagAt('identity') < tagAt('harness') && tagAt('harness') < tagAt('language') && tagAt('language') < tagAt('format'), 'у claude части не по порядку').toBe(true);
+  for (const empty of ['agent', 'tools', 'personalizer']) expect(c.includes(`<${empty}>`), `у claude в запросе пустое место <${empty}>`).toBe(false);
+  // gpt: разделы с заголовками Markdown, без тегов.
+  expect(o, 'у gpt нет раздела «# Identity»').toMatch(/^# Identity\b/m);
+  expect(o.includes('<identity>'), 'у gpt теги вместо заголовков').toBe(false);
+  // generic: ни тегов частей, ни заголовков.
+  expect(/<(identity|harness|language|format)>/.test(g), 'у неизвестной модели теги частей').toBe(false);
+  expect(/^#{1,6} /m.test(g), 'у неизвестной модели заголовки разделов').toBe(false);
+
+  // Переписка при смене модели та же: каждый следующий запрос начинается с переписки предыдущего.
+  const [d1, d2, d3] = [dialogOf(generic), dialogOf(claude), dialogOf(gpt)];
+  expect(d2.slice(0, d1.length), 'после смены на claude переписка в запросе другая').toEqual(d1);
+  expect(d3.slice(0, d2.length), 'после смены на gpt переписка в запросе другая').toEqual(d2);
+});
+
+test('Т07.05: каждый запрос чата идёт через сборщик — подсказка от ответа к ответу та же, переписка по порядку и новое сообщение в конце; у «совместимого» меток кэша нет', async ({ browser, page }) => {
+  test.setTimeout(60_000);
+  await masterWithStub(page, browser, stubA, FAST_MODEL);
+  const chatId = await createChatApi(page);
+  const since = stubA.completions().length;
+  const t1 = marker('первое');
+  const t2 = marker('второе');
+  expect((await sendAndWait(page, chatId, t1)).status).toBe('done');
+  expect((await sendAndWait(page, chatId, t2)).status).toBe('done');
+  const [r1, r2] = answerCalls(stubA, since);
+  expect(systemOf(r1).length, 'в запросе нет системной подсказки').toBeGreaterThan(0);
+  expect(systemOf(r2), 'подсказка второго запроса отличается от первого — общий префикс не совпадёт').toBe(systemOf(r1));
+  expect(dialogOf(r1), 'в первом запросе не одно новое сообщение').toEqual([{ role: 'user', text: t1 }]);
+  expect(dialogOf(r2), 'во втором запросе переписка не по порядку или нет нового сообщения в конце').toEqual([
+    { role: 'user', text: t1 },
+    { role: 'assistant', text: fastAnswer(t1) },
+    { role: 'user', text: t2 },
+  ]);
+  for (const r of [r1, r2]) expect(r?.raw.includes('cache_control'), 'в запросе к «совместимому» стоит метка кэша').toBe(false);
+});
+
+// --- Память чата: сжатие длинной истории, индекс записей, инструмент get_record (3.13) ---
+// Договор — #222, 7926545440; решение тимлида 7926566815 (пересказ после ответа, пересекшего порог; записи — данные;
+// generic без индекса и инструмента). Вид запроса пересказа — #222, 7926630377: system начинается с
+// SUMMARY_SYSTEM_PREFIX, одно сообщение человека с перепиской «[seq] person|agent: текст» от старых к новым;
+// заглушка отвечает на него началом этого текста. Порог сжатия — 60 000 знаков, окно — 40 000 знаков, но не меньше
+// 10 сообщений. Потолки индекса, размеченный набор Т07.04, круги инструмента и запертое хранилище — модульные тесты.
+
+const MEMORY_READ = 'memory.read';
+const longText = (head: string) => `${head} ${'длинный текст для порога сжатия. '.repeat(220)}`.slice(0, 7_000);
+const valueOf = (v: unknown) => (v && typeof v === 'object' && 'after' in v ? (v as { after: unknown }).after : v);
+
+async function createThingApi(page: Page, title: string): Promise<string> {
+  const res = await browserFetch(page, THINGS_API, { method: 'POST', ...json({ kind: 'record', title }) });
+  expect(res.status, `вещь не создана (${res.text.slice(0, 200)})`).toBe(201);
+  return parse<{ id: string }>(res).id;
+}
+
+test('Т05.06: длинный чат сжимается после ответа — факт из первого сообщения приходит в подсказку пересказом, а самого сообщения в запросе уже нет', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await masterWithStub(page, browser, stubA, FAST_MODEL);
+  const chatId = await createChatApi(page);
+  const fact = `факт${rand()}`;
+  const since = stubA.completions().length;
+  // 7 кругов: сообщение 7 000 знаков и ответ заглушки на него (~14 000 на круг), история больше 60 000, а первый круг выходит за окно из 10 сообщений.
+  for (let i = 1; i <= 7; i++) {
+    expect((await sendAndWait(page, chatId, longText(i === 1 ? `Запомни: ${fact}.` : `круг ${i}`))).status, `ответ круга ${i} не завершён`).toBe('done');
+  }
+  await expect
+    .poll(() => stubA.completions().slice(since).filter((c) => systemOf(c).startsWith(SUMMARY_SYSTEM_PREFIX)).length, {
+      message: 'после ответа, пересекшего порог, запроса пересказа нет',
+      timeout: 30_000,
+    })
+    .toBeGreaterThanOrEqual(1);
+  const summaryCall = stubA.completions().slice(since).find((c) => systemOf(c).startsWith(SUMMARY_SYSTEM_PREFIX));
+  expect(summaryCall?.tools ?? [], 'в запросе пересказа есть инструменты').toEqual([]);
+  expect(dialogOf(summaryCall).map((m) => m.role), 'в запросе пересказа не одно сообщение человека').toEqual(['user']);
+
+  const before = stubA.completions().length;
+  expect((await sendAndWait(page, chatId, marker('после сжатия'))).status).toBe('done');
+  const next = answerCalls(stubA, before).at(-1);
+  expect(systemOf(next).includes(fact), 'факта из начала чата нет в подсказке запроса после сжатия').toBe(true);
+  expect(dialogOf(next).some((m) => m.text.includes(fact)), 'первое сообщение всё ещё в переписке запроса').toBe(false);
+  expect(dialogOf(next).length, 'в окне меньше 10 сообщений').toBeGreaterThanOrEqual(10);
+  // Сообщения в чате не меняются.
+  expect((await readAllMessages(page, chatId)).length, 'сжатие изменило сообщения чата').toBe(16);
+});
+
+test('Т07.01, Т07.03, Т07.11: у модели с инструментами в подсказке индекс записей со ссылкой; get_record отдаёт запись, у ответа memoryUsed, в журнале memory.read; у неизвестной модели ни индекса, ни инструмента', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  stubA.addModel(GPT_STUB);
+  const { a } = await masterWithTwo(page, browser);
+  const word = `zebra${rand()}`;
+  const title = `Заметка ${word}`;
+  const thingId = await createThingApi(page, title);
+  const ref = `thing:${thingId}`;
+  const seen = await seenOf(page, MEMORY_READ);
+
+  // generic (stub-fast): ни индекса, ни инструмента.
+  const plain = await createChatApi(page);
+  let since = stubA.completions().length;
+  expect((await sendAndWait(page, plain, `Что известно про ${word}?`)).status).toBe('done');
+  const g = answerCalls(stubA, since).at(-1);
+  expect(g?.tools ?? [], 'у неизвестной модели переданы инструменты').toEqual([]);
+  expect(systemOf(g).includes(ref), 'у неизвестной модели в подсказке индекс записей').toBe(false);
+
+  // gpt-…: индекс со ссылкой на запись, инструмент get_record; круг инструмента.
+  const chatId = await createChatApi(page);
+  expect((await putChatModel(page, chatId, a, GPT_STUB)).status).toBe(200);
+  stubA.queueToolCall('get_record', { id: ref });
+  since = stubA.completions().length;
+  const asked = await sendAndWait(page, chatId, `Что известно про ${word}?`);
+  expect(asked.status, 'ответ с инструментом не завершён').toBe('done');
+  const [first, second] = answerCalls(stubA, since);
+  expect(systemOf(first).includes(ref), 'в подсказке нет ссылки на запись в индексе').toBe(true);
+  expect(
+    (first?.tools ?? []).some((t) => JSON.stringify(t).includes('get_record')),
+    'в запросе нет инструмента get_record',
+  ).toBe(true);
+  const toolResult = (second?.messages ?? []).filter((m) => m.role === 'tool').map((m) => messageText(m.content)).join('\n');
+  expect(toolResult.includes(title), 'get_record не отдал запись (нет её названия)').toBe(true);
+  expect(asked.text.includes(title), 'ответ после инструмента не опирается на запись').toBe(true);
+  const reply = agentReplies(await readAllMessages(page, chatId)).at(-1) as (Message & { memoryUsed?: Array<{ ref?: string; title?: string }> }) | undefined;
+  expect(reply?.memoryUsed, 'у ответа нет memoryUsed с этой записью').toEqual([{ ref, title }]);
+  const entry = await oneNewEntryWhere(page, MEMORY_READ, seen, (e) => valueOf(e.change?.ref) === ref, 'чтение записи');
+  expect(valueOf(entry.change?.result), 'memory.read: результат не found').toBe('found');
+});
+
+test('Т05.26, Т07.03: чужая и невидимая запись через get_record отвечает так же, как несуществующая; в журнале memory.read denied', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterWithKey(page, browser, GPT_STUB);
+  const masterThing = await createThingApi(page, `Скрытая заметка Мастера ${rand()}`);
+  const masterChat = await createChatApi(page);
+  const seen = await seenOf(page, MEMORY_READ);
+
+  await asGrantee(browser, async (other, email) => {
+    await shareWith(page, conn.id, email);
+    const word = `walrus${rand()}`;
+    await createThingApi(other, `Своя заметка ${word}`);
+    const results: string[] = [];
+    for (const ref of [`thing:${masterThing}`, `chat:${masterChat}`, `thing:${MISSING_ID}`]) {
+      const chatId = await createChatApi(other);
+      stubA.queueToolCall('get_record', { id: ref });
+      const since = stubA.completions().length;
+      expect((await sendAndWait(other, chatId, `Расскажи про ${word}`)).status, `ответ на ${ref} не завершён`).toBe('done');
+      const [, second] = answerCalls(stubA, since);
+      results.push((second?.messages ?? []).filter((m) => m.role === 'tool').map((m) => messageText(m.content)).join('\n'));
+    }
+    expect(results[0], 'чужая запись: ответ инструмента не «record not found»').toContain('record not found');
+    expect(results[0], 'ответ на чужую вещь отличается от ответа на несуществующую').toBe(results[2]);
+    expect(results[1], 'ответ на чужой чат отличается от ответа на несуществующую запись').toBe(results[2]);
+    const denied = await oneNewEntryWhere(page, MEMORY_READ, seen, (e) => valueOf(e.change?.ref) === `thing:${masterThing}`, 'чтение чужой записи');
+    expect(valueOf(denied.change?.result), 'memory.read: результат не denied').toBe('denied');
+  });
+});
+
+/** Новая запись журнала action, подходящая под where; ждём ровно одну. */
+async function oneNewEntryWhere(page: Page, action: string, seen: Set<string | undefined>, where: (e: JournalEntry) => boolean, what: string): Promise<JournalEntry> {
+  let got: JournalEntry[] = [];
+  await expect
+    .poll(async () => (got = (await journalOf(page, action)).entries.filter((e) => !seen.has(e.id) && where(e))).length, {
+      message: `в журнале нет записи: ${what}`,
+      timeout: 15_000,
+    })
+    .toBeGreaterThanOrEqual(1);
+  expect(got.length, `${what}: в журнале больше одной записи`).toBe(1);
+  seen.add(got[0]!.id);
+  return got[0]!;
+}
+
+// --- Экран: выдача ключа другому человеку (3.21) ---
+// testid и поведение — #224, комментарий 7926599136; решение тимлида 7926605817 (принято целиком, тесты (а)–(д)).
+// Сервер — договор 3.10. Получатель — приглашённый человек прогона, его сессия в отдельном контексте.
+
+/** Открыть свёрнутый блок «Кому дано» у своего подключения и дождаться, когда список прочитан. */
+async function openShares(page: Page, id: string): Promise<Locator> {
+  const row = connectionRow(page, id);
+  await row.getByTestId('llm-shares-toggle').click();
+  const block = row.getByTestId('llm-shares');
+  await expect(block.getByTestId('llm-shares-empty').or(block.getByTestId('llm-share').first()), 'список «Кому дано» не прочитан').toBeVisible({ timeout: 10_000 });
+  return block;
+}
+
+const shareRow = (block: Locator, email: string) => block.locator(`[data-testid="llm-share"][data-email="${email}"]`);
+
+async function sharesOf(page: Page, id: string): Promise<ShareView[]> {
+  const res = await browserFetch(page, llmSharesApi(id));
+  expect(res.status, `выдачи не читаются (${res.text.slice(0, 200)})`).toBe(200);
+  return parse<{ shares?: ShareView[] }>(res).shares ?? [];
+}
+
+test('Т02.04: владелец на вкладке «Модели» выдаёт подключение по почте — человек в списке; неизвестная почта и повтор сказаны у поля; «Забрать право» с подтверждением', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { conn } = await masterWithKey(page, browser);
+  await asGrantee(browser, async (_other, email) => {
+    await openLlmTab(page);
+    const block = await openShares(page, conn.id);
+    await expect(block.getByTestId('llm-shares-empty'), 'у нового подключения нет «Пока никому не выдано»').toBeVisible();
+
+    await block.getByTestId('llm-share-add-email').fill(`nobody-${rand()}@example.com`);
+    await block.getByTestId('llm-share-add-save').click();
+    await expect(block.getByTestId('llm-share-add-error'), 'неизвестная почта не сказана у поля').toHaveAttribute('data-error', 'unknown-person');
+
+    await block.getByTestId('llm-share-add-email').fill(email);
+    await block.getByTestId('llm-share-add-save').click();
+    await expect(block.getByTestId('llm-share-add-done'), 'выдача не подтверждена').toHaveAttribute('data-state', 'added');
+    const row = shareRow(block, email);
+    await expect(row, 'человека нет в списке «Кому дано»').toHaveCount(1);
+    await expect(row.getByTestId('llm-share-email'), 'в строке не его почта').toHaveText(email);
+    expect((await sharesOf(page, conn.id)).map((x) => x.person?.email), 'выдача не дошла до сервера').toEqual([email]);
+
+    await block.getByTestId('llm-share-add-email').fill(email);
+    await block.getByTestId('llm-share-add-save').click();
+    await expect(block.getByTestId('llm-share-add-done'), 'повторная выдача не сказана «уже выдано»').toHaveAttribute('data-state', 'already');
+    await expect(shareRow(block, email), 'повторная выдача задвоила строку').toHaveCount(1);
+
+    await row.getByTestId('llm-share-revoke').click();
+    await row.getByTestId('llm-share-revoke-cancel').click();
+    await expect(shareRow(block, email), '«Отмена» забрала право').toHaveCount(1);
+    expect((await sharesOf(page, conn.id)).length, '«Отмена» забрала право на сервере').toBe(1);
+    await row.getByTestId('llm-share-revoke').click();
+    await row.getByTestId('llm-share-revoke-confirm').click();
+    await expect(shareRow(block, email), 'после «Забрать» человек остался в списке').toHaveCount(0);
+    expect(await sharesOf(page, conn.id), 'после «Забрать» выдача осталась на сервере').toEqual([]);
+  });
+});
+
+test('Т02.16: владелец ставит человеку лимит $5 на месяц и снимает его; без цены модели — «нет цены»', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { conn } = await masterWithKey(page, browser);
+  await setPrice(page, FAST_MODEL);
+  await asGrantee(browser, async (_other, email) => {
+    await shareWith(page, conn.id, email);
+    await openLlmTab(page);
+    const block = await openShares(page, conn.id);
+    const row = shareRow(block, email);
+    const line = row.getByTestId('llm-share-limit');
+    await expect(line, 'у человека без лимита строка не «лимита нет»').toHaveAttribute('data-state', 'none');
+
+    await row.getByTestId('llm-share-limit-edit').click();
+    await row.getByTestId('llm-share-limit-amount').fill('5');
+    await row.getByTestId('llm-share-limit-save').click();
+    await expect(line, 'после сохранения лимит человека не «стоит»').toHaveAttribute('data-state', 'set');
+    await expect(line, 'строка лимита человека не показывает сумму').toContainText(usd(5_000_000));
+    expect((await sharesOf(page, conn.id))[0]?.limit, 'лимит человека не дошёл до сервера').toMatchObject({ amount: 5_000_000, period: 'month' });
+
+    await row.getByTestId('llm-share-limit-clear').click();
+    await expect(line, 'после «Снять лимит» строка не «лимита нет»').toHaveAttribute('data-state', 'none');
+    expect((await sharesOf(page, conn.id))[0]?.limit, 'после «Снять лимит» лимит человека остался на сервере').toBeNull();
+
+    try {
+      expect((await deletePrice(page, FAST_MODEL)).status).toBe(200);
+      await row.getByTestId('llm-share-limit-edit').click();
+      await row.getByTestId('llm-share-limit-amount').fill('5');
+      await row.getByTestId('llm-share-limit-save').click();
+      await expect(row.getByTestId('llm-share-limit-error'), 'лимит человеку без цены модели не дал «нет цены»').toHaveAttribute('data-error', 'no-price');
+      await expect(row.getByTestId('llm-limit-prices-link'), 'Мастеру нет ссылки на таблицу цен').toBeVisible();
+    } finally {
+      await setPrice(page, FAST_MODEL);
+    }
+  });
+});
+
+test('Т02.04, Т02.30: получатель видит выданное «От: владелец» без ключа и правки, делает его основным, и чат отвечает через него', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { master, conn } = await masterWithKey(page, browser);
+  const b = (await connectStub(page, stubB, FAST_MODEL)).id;
+  await asGrantee(browser, async (other, email) => {
+    await shareWith(page, conn.id, email);
+    await shareWith(page, b, email);
+    await openLlmTab(other);
+    const row = connectionRow(other, b);
+    await expect(row, 'выданное не помечено как выданное').toHaveAttribute('data-shared', 'true');
+    await expect(row.getByTestId('llm-connection-shared-from'), 'у выданного нет «От: <почта владельца>»').toContainText(master.email);
+    for (const id of ['llm-connection-key', 'llm-connection-check', 'llm-connection-delete', 'llm-connection-model-select', 'llm-connection-limit-edit', 'llm-shares']) {
+      await expect(row.getByTestId(id), `у выданного есть ${id}`).toHaveCount(0);
+    }
+    expect((await other.content()).includes(stubB.baseUrl), 'на экране получателя адрес подключения владельца').toBe(false);
+
+    await row.getByTestId('llm-connection-make-main').click();
+    await expect(row, 'выданное не стало основным').toHaveAttribute('data-role', 'main');
+    expect((await listConnections(other)).find((c) => c.id === b)?.role, 'основное не дошло до сервера').toBe('main');
+
+    const fromB = stubB.completions().length;
+    await createChatUi(other);
+    await askUi(other, marker('через выданное основное'));
+    expect(stubB.completions().length, 'чат получателя ответил не через выданное основное').toBe(fromB + 1);
+  });
+});
+
+test('Т02.16: получатель дошёл до своего лимита — в чате причина с его суммами, «Поднять лимит» нет', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  const { conn } = await masterWithKey(page, browser);
+  const price = await putPrice(page, FAST_MODEL, { input: CENT_PRICE, output: CENT_PRICE });
+  expect(price.status, `цена не поставлена (${price.text.slice(0, 200)})`).toBe(200);
+  try {
+    await asGrantee(browser, async (other, email) => {
+      const pid = (await shareWith(page, conn.id, email)).person?.id ?? '';
+      const put = await browserFetch(page, llmShareLimitApi(conn.id, pid), { method: 'PUT', ...json({ amount: 100_000 }) });
+      expect(put.status, `лимит человеку не поставлен (${put.text.slice(0, 200)})`).toBe(200);
+      await createChatUi(other);
+      const t1 = marker('до своего лимита');
+      await askUi(other, t1);
+      await sendUiWithinLimit(other, marker('после своего лимита'));
+      const reply = messages(other, 'agent').last();
+      await expect(reply.getByTestId('chat-message-error'), 'у ответа не причина «лимит исчерпан»').toHaveAttribute('data-error', 'limit-reached', { timeout: 15_000 });
+      const limit = reply.getByTestId('chat-message-limit');
+      await expect(limit, 'причина не про лимит человека').toHaveAttribute('data-scope', 'person');
+      await expect(limit, 'нет суммы лимита человека').toContainText(usd(100_000));
+      await expect(limit, 'нет израсходованного человеком').toContainText(usd(fastCost(t1) * 10_000));
+      await expect(reply.getByTestId('chat-message-raise-limit'), 'у получателя есть «Поднять лимит»').toHaveCount(0);
+      await expect(reply.getByTestId('chat-message-switch'), 'нет «Выбрать другую модель»').toBeVisible();
+    });
+  } finally {
+    await setPrice(page, FAST_MODEL);
+  }
+});
+
+test('Т02.04: владелец забрал право — у получателя строка исчезает после обновления списка, чат на этом подключении просит выбрать модель', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { conn } = await masterWithKey(page, browser);
+  const b = (await connectStub(page, stubB, FAST_MODEL)).id;
+  await asGrantee(browser, async (other, email) => {
+    await shareWith(page, conn.id, email);
+    const pid = (await shareWith(page, b, email)).person?.id ?? '';
+    const created = await createChatWith(other, { connectionId: b, model: FAST_MODEL });
+    expect(created.status, `получатель не выбрал выданное в чате (${created.text.slice(0, 200)})`).toBe(201);
+    const chatId = chatOf(created).id;
+    await openLlmTab(other);
+    const row = connectionRow(other, b);
+    await expect(row, 'выданного нет у получателя').toBeVisible();
+
+    expect((await browserFetch(page, llmShareApi(b, pid), { method: 'DELETE' })).status, 'право не забрано').toBe(204);
+    // Действие с выданной строкой получает отказ — список перечитывается, строка исчезает без перезагрузки.
+    await row.getByTestId('llm-connection-make-main').click();
+    await expect(row, 'строка забранного подключения осталась').toHaveCount(0, { timeout: 10_000 });
+    await expect(other.getByTestId('llm-connection-gone'), 'нет строки «Подключение больше недоступно»').toBeVisible();
+
+    await other.goto(chatPage(chatId));
+    await expect(other.getByTestId('chat-model'), 'чат на забранном подключении не просит выбрать модель').toHaveAttribute('data-source', 'missing');
+  });
 });
