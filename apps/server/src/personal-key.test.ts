@@ -55,6 +55,9 @@ class FakeKeys implements PersonalKeys {
     this.calls.push(`decrypt:${personId}`);
     return new Uint8Array(Buffer.from(Buffer.from(bytes).toString('utf8').slice(3), 'base64'));
   }
+  async decryptPersonalMany(personId: string, items: readonly Uint8Array[]) {
+    return Promise.all(items.map((bytes) => this.decryptPersonal(personId, bytes)));
+  }
   async deletePersonalKey() {
     this.guard();
   }
