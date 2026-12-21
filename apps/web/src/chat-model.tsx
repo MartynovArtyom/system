@@ -1,0 +1,293 @@
+// Выбор модели чата (карточка 3.19, #211; Т02.08, Т02.09, Т02.23, Т02.24, Т02.25, Т02.12, Т02.39).
+// Сервер — 3.7 (#204: договор 7913431269, решение 7913444006) и 3.8 (#206: 7914465941, 7914475632).
+// Метки data-testid — #211 7918635107, принято 7918643466. Список моделей подключения — обращение к поставщику,
+// поэтому он грузится только когда человек выбрал подключение (как на вкладке «Модели», 3.18).
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  ApiError,
+  getLlmConnections,
+  getLlmModels,
+  NotSignedIn,
+  type ChatModelChoice,
+  type LlmConnection,
+  type LlmModel,
+} from "./api";
+import { useApp } from "./app-context";
+import type { Key } from "./i18n";
+
+/** Отказы на выбор модели: создание чата, смена, возврат и список моделей (договор 3.7, п. 3). */
+export const CHOICE_ERRORS = [
+  "unknown-connection",
+  "unknown-model",
+  "bad-key",
+  "no-funds",
+  "model-unavailable",
+  "rate-limited",
+  "provider-unavailable",
+  "address-refused",
+  "other",
+  "too-many",
+  "personal-closed",
+  "not-created",
+  "keys-unavailable",
+  "not-found",
+  "bad-request",
+  "pick-model",
+  "failed",
+] as const;
+export type ChoiceError = (typeof CHOICE_ERRORS)[number];
+
+/** Причины поставщика (3.2/3.6/3.8), которые сервер отдаёт кодом 502, когда список моделей не получен. */
+export const PROVIDER_REASONS = [
+  "bad-key",
+  "no-funds",
+  "model-unavailable",
+  "rate-limited",
+  "provider-unavailable",
+  "address-refused",
+  "other",
+] as const;
+const isProviderReason = (code: string): boolean =>
+  (PROVIDER_REASONS as readonly string[]).includes(code);
+
+/** Ответ сервера → причина на экране. Всё, чего нет в договоре (сеть, journal-unavailable), — failed. */
+export function choiceError(err: unknown): ChoiceError {
+  if (!(err instanceof ApiError)) return "failed";
+  if (err.status === 400) {
+    if (err.code === "unknown-connection" || err.code === "unknown-model")
+      return err.code;
+    return "bad-request";
+  }
+  if (err.status === 502 && isProviderReason(err.code))
+    return err.code as ChoiceError;
+  if (err.status === 429) return "too-many";
+  if (err.status === 423) return "personal-closed";
+  if (err.status === 409 && err.code === "not-created") return "not-created";
+  if (err.status === 503 && err.code === "keys-unavailable")
+    return "keys-unavailable";
+  if (err.status === 404) return "not-found";
+  return "failed";
+}
+
+/** Текст причины: у причин поставщика и хранилища — те же слова, что в чате; остальное — свои. */
+export function choiceText(code: ChoiceError): Key {
+  switch (code) {
+    case "bad-key":
+    case "no-funds":
+    case "model-unavailable":
+    case "rate-limited":
+    case "provider-unavailable":
+    case "address-refused":
+    case "other":
+    case "personal-closed":
+    case "not-created":
+    case "failed":
+      return `chatError_${code}`;
+    default:
+      return `chatModelError_${code}`;
+  }
+}
+
+/** Что сейчас умолчание (Т02.23, 3.6): основное подключение и его модель по умолчанию. */
+export type DefaultState =
+  | { state: "ok"; connection: LlmConnection; model: string }
+  | { state: "no-connection" }
+  | { state: "no-model"; connection: LlmConnection }
+  | { state: "unknown" };
+
+export function defaultOf(conns: LlmConnection[] | null): DefaultState {
+  if (conns === null) return { state: "unknown" };
+  const main = conns.find((c) => c.role === "main");
+  if (!main) return { state: "no-connection" };
+  if (!main.defaultModel) return { state: "no-model", connection: main };
+  return { state: "ok", connection: main, model: main.defaultModel };
+}
+
+/** Свои подключения человека; null — пока не пришли или не получены (тогда умолчание «неизвестно»). */
+export function useConnections(): {
+  conns: LlmConnection[] | null;
+  reload: () => void;
+} {
+  const [conns, setConns] = useState<LlmConnection[] | null>(null);
+  const [version, setVersion] = useState(0);
+  useEffect(() => {
+    let on = true;
+    getLlmConnections().then(
+      (r) => {
+        if (on) setConns(r.connections);
+      },
+      (err: unknown) => {
+        if (err instanceof NotSignedIn) return;
+        if (on) setConns(null);
+      },
+    );
+    return () => {
+      on = false;
+    };
+  }, [version]);
+  return { conns, reload: () => setVersion((v) => v + 1) };
+}
+
+/** «Модель · подключение» одной строкой. */
+export const modelLabel = (model: string, connection?: LlmConnection | null): string =>
+  connection ? `${model} · ${connection.name}` : model;
+
+/** Строка «По умолчанию: …» в окне создания чата. */
+export function DefaultLine({
+  conns,
+  testId,
+}: {
+  conns: LlmConnection[] | null;
+  testId: string;
+}): ReactNode {
+  const { tr } = useApp();
+  const d = defaultOf(conns);
+  return (
+    <p className="hint chat-default" data-testid={testId} data-state={d.state}>
+      {d.state === "ok"
+        ? `${tr("chatModelDefault")}: ${modelLabel(d.model, d.connection)}`
+        : d.state === "no-connection"
+          ? tr("chatModelDefaultNoConnection")
+          : d.state === "no-model"
+            ? tr("chatModelDefaultNoModel")
+            : tr("chatModelDefaultUnknown")}
+    </p>
+  );
+}
+
+/** Выбор: null — «По умолчанию»; иначе подключение и (когда список пришёл) модель. */
+export interface PickerValue {
+  connectionId: string | null;
+  model: string | null;
+}
+export const EMPTY_PICK: PickerValue = { connectionId: null, model: null };
+
+/** Готовый выбор для сервера: null — умолчание; "incomplete" — подключение есть, модели ещё нет. */
+export function choiceOf(v: PickerValue): ChatModelChoice | null | "incomplete" {
+  if (v.connectionId === null) return null;
+  if (v.model === null) return "incomplete";
+  return { connectionId: v.connectionId, model: v.model };
+}
+
+interface PickerIds {
+  connection: string;
+  model: string;
+  loading: string;
+  error: string;
+}
+
+type Models =
+  | { state: "loading" }
+  | { state: "ready"; list: LlmModel[] }
+  | { state: "error"; error: ChoiceError };
+
+/** Два списка на месте: подключение («По умолчанию» первым) и модели выбранного подключения. */
+export function ModelPicker({
+  ids,
+  conns,
+  value,
+  onChange,
+}: {
+  ids: PickerIds;
+  conns: LlmConnection[] | null;
+  value: PickerValue;
+  onChange: (v: PickerValue) => void;
+}): ReactNode {
+  const { tr } = useApp();
+  const [models, setModels] = useState<Record<string, Models>>({});
+  const asked = useRef(new Set<string>());
+  const valueRef = useRef(value);
+  valueRef.current = value;
+
+  const load = (id: string): void => {
+    if (asked.current.has(id)) return;
+    asked.current.add(id);
+    setModels((m) => ({ ...m, [id]: { state: "loading" } }));
+    getLlmModels(id).then(
+      (list) => {
+        setModels((m) => ({ ...m, [id]: { state: "ready", list } }));
+        const cur = valueRef.current;
+        if (cur.connectionId === id && (cur.model === null || !list.some((x) => x.id === cur.model))) {
+          const conn = conns?.find((c) => c.id === id);
+          const pick =
+            list.find((x) => x.id === conn?.defaultModel)?.id ?? list[0]?.id ?? null;
+          onChange({ connectionId: id, model: pick });
+        }
+      },
+      (err: unknown) => {
+        if (err instanceof NotSignedIn) return;
+        // Ошибку можно повторить: следующий выбор этого подключения спросит снова.
+        asked.current.delete(id);
+        setModels((m) => ({ ...m, [id]: { state: "error", error: choiceError(err) } }));
+      },
+    );
+  };
+
+  const chosen = value.connectionId;
+  const state = chosen !== null ? models[chosen] : undefined;
+  const list = state?.state === "ready" ? state.list : [];
+  return (
+    <div className="model-picker">
+      <label className="field">
+        {tr("chatModelConnection")}
+        <select
+          data-testid={ids.connection}
+          value={chosen ?? ""}
+          onChange={(e) => {
+            const id = e.target.value;
+            if (id === "") {
+              onChange(EMPTY_PICK);
+              return;
+            }
+            onChange({ connectionId: id, model: null });
+            load(id);
+          }}
+        >
+          <option value="">{tr("chatModelDefaultOption")}</option>
+          {(conns ?? []).map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      {chosen !== null && (
+        <label className="field">
+          {tr("chatModel")}
+          <select
+            data-testid={ids.model}
+            value={value.model ?? ""}
+            onChange={(e) =>
+              onChange({ connectionId: chosen, model: e.target.value || null })
+            }
+          >
+            {value.model !== null && !list.some((m) => m.id === value.model) && (
+              <option value={value.model}>{value.model}</option>
+            )}
+            {value.model === null && <option value="">—</option>}
+            {list.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {state?.state === "loading" && (
+        <p className="hint" role="status" data-testid={ids.loading}>
+          {tr("llmModelsLoading")}
+        </p>
+      )}
+      {state?.state === "error" && (
+        <p
+          role="alert"
+          className="save-error"
+          data-testid={ids.error}
+          data-error={state.error}
+        >
+          {tr(choiceText(state.error))}
+        </p>
+      )}
+    </div>
+  );
+}

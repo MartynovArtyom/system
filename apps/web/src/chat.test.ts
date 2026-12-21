@@ -15,8 +15,10 @@ import { build } from 'vite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
-import { ApiError, type Chat, type ChatMessage, type MessageStatus } from './api';
-import { CHAT_ERRORS, chatReason, chatRequestError } from './chat';
+import { ERROR_REASONS } from '../../server/src/chats';
+import { ApiError, type Chat, type ChatMessage, type LlmConnection, type MessageStatus } from './api';
+import { CHAT_ERRORS, chatReason, chatRequestError, createError } from './chat';
+import { CHOICE_ERRORS, choiceError, choiceText, PROVIDER_REASONS } from './chat-model';
 import { entry } from './i18n';
 
 describe('чат: причины', () => {
@@ -41,6 +43,44 @@ describe('чат: причины', () => {
   it('у каждой причины текст на EN и UK', () => {
     for (const r of [...CHAT_ERRORS, 'busy', 'bad-request'] as const) {
       const t = entry(`chatError_${r}`);
+      expect(t.en.trim()).not.toBe('');
+      expect(t.uk.trim()).not.toBe('');
+    }
+  });
+});
+
+describe('выбор модели: причины (3.19)', () => {
+  it('у каждой причины ответа сервера (ERROR_REASONS) есть код экрана и текст EN/UK — включая no-funds и model-unavailable', () => {
+    expect(ERROR_REASONS).toContain('no-funds');
+    expect(ERROR_REASONS).toContain('model-unavailable');
+    for (const r of ERROR_REASONS) {
+      expect(chatReason(r)).toBe(r);
+      const t = entry(`chatError_${chatReason(r)}`);
+      expect(t.en.trim()).not.toBe('');
+      expect(t.uk.trim()).not.toBe('');
+    }
+  });
+
+  it('отказы выбора по договору 3.7: 400 unknown-*, 502 причина поставщика, 429, 423, 409, 503, 404; прочее — failed', () => {
+    expect(choiceError(new ApiError(400, 'unknown-connection'))).toBe('unknown-connection');
+    expect(choiceError(new ApiError(400, 'unknown-model'))).toBe('unknown-model');
+    expect(choiceError(new ApiError(400, 'bad-request'))).toBe('bad-request');
+    for (const r of PROVIDER_REASONS) expect(choiceError(new ApiError(502, r))).toBe(r);
+    expect(choiceError(new ApiError(502, 'something-new'))).toBe('failed');
+    expect(choiceError(new ApiError(429, 'too-many'))).toBe('too-many');
+    expect(choiceError(new ApiError(423, 'personal-closed'))).toBe('personal-closed');
+    expect(choiceError(new ApiError(409, 'not-created'))).toBe('not-created');
+    expect(choiceError(new ApiError(503, 'keys-unavailable'))).toBe('keys-unavailable');
+    expect(choiceError(new ApiError(404, 'not-found'))).toBe('not-found');
+    expect(choiceError(new ApiError(503, 'journal-unavailable'))).toBe('failed');
+    expect(choiceError(new Error('network'))).toBe('failed');
+    expect(createError(new ApiError(400, 'unknown-model'))).toBe('unknown-model');
+    expect(createError(new ApiError(429, 'too-many'))).toBe('too-many');
+  });
+
+  it('у каждого отказа выбора текст на EN и UK', () => {
+    for (const r of CHOICE_ERRORS) {
+      const t = entry(choiceText(r));
       expect(t.en.trim()).not.toBe('');
       expect(t.uk.trim()).not.toBe('');
     }
@@ -85,6 +125,8 @@ interface FakeMsg {
   status: MessageStatus;
   errorReason: string | null;
   answer: Answer | null;
+  /** Модель записывается в ответ при создании (Т02.25) и после смены не меняется. */
+  model: string | null;
 }
 
 const pos = (text: string): number => text.length * 7 + 3;
@@ -97,6 +139,11 @@ class FakeChats {
   next: { chunks: string[]; stepMs: number; error?: string } = { chunks: ['Ответ ', 'агента.'], stepMs: 50 };
   failSend: { status: number; error: string } | null = null;
   failMessages: { status: number; error: string } | null = null;
+  /** Отказ на создание чата и на смену модели (3.7). */
+  failCreate: { status: number; error: string; field?: string } | null = null;
+  failModel: { status: number; error: string; field?: string } | null = null;
+  /** Модель по умолчанию — чем отвечает чат без своего выбора. */
+  defaultModel = 'm-main';
   requests: { method: string; path: string; body: unknown }[] = [];
 
   addChat(title: string | null = null): Chat {
@@ -108,6 +155,9 @@ class FakeChats {
       createdAt: new Date(2026, 11, 21, 8, this.seq).toISOString(),
       lastMessageAt: null,
       runningMessageId: null,
+      connectionId: null,
+      model: null,
+      connectionMissing: false,
     };
     this.chats.unshift(c);
     this.msgs.set(c.id, []);
@@ -115,7 +165,9 @@ class FakeChats {
   }
 
   addMsg(chatId: string, role: 'person' | 'agent', text: string, status: MessageStatus = 'done', answer: Answer | null = null): FakeMsg {
-    const m: FakeMsg = { id: `m-${++this.seq}`, seq: this.seq, role, text, status, errorReason: null, answer };
+    const chat = this.chats.find((c) => c.id === chatId);
+    const model = role === 'agent' ? (chat?.model ?? this.defaultModel) : null;
+    const m: FakeMsg = { id: `m-${++this.seq}`, seq: this.seq, role, text, status, errorReason: null, answer, model };
     this.msgs.get(chatId)?.push(m);
     return m;
   }
@@ -145,7 +197,7 @@ class FakeChats {
       parts: [{ type: 'text', text: m.text }],
       position: pos(m.text),
       provider: m.role === 'agent' ? 'openai-compatible' : null,
-      model: m.role === 'agent' ? 'stub-fast' : null,
+      model: m.model,
       createdAt: '2026-12-21T08:00:00.000Z',
     };
   }
@@ -166,7 +218,30 @@ class FakeChats {
     const body = req.postData() ? (req.postDataJSON() as Record<string, unknown>) : null;
     this.requests.push({ method, path: path + url.search, body });
     if (path === '' && method === 'GET') return this.json(route, 200, { chats: this.chats, nextCursor: null, titlesLocked: false });
-    if (path === '' && method === 'POST') return this.json(route, 201, { chat: this.addChat(typeof body?.['title'] === 'string' ? body['title'] : null) });
+    if (path === '' && method === 'POST') {
+      if (this.failCreate) return this.json(route, this.failCreate.status, { error: this.failCreate.error, field: this.failCreate.field });
+      const c = this.addChat(typeof body?.['title'] === 'string' ? body['title'] : null);
+      if (typeof body?.['connectionId'] === 'string') {
+        c.connectionId = body['connectionId'];
+        c.model = String(body['model']);
+      }
+      return this.json(route, 201, { chat: c });
+    }
+    const mm = /^\/([^/]+)\/model$/.exec(path);
+    if (mm) {
+      const c = this.chats.find((x) => x.id === mm[1]);
+      if (!c) return this.json(route, 404, { error: 'not-found' });
+      if (this.failModel) return this.json(route, this.failModel.status, { error: this.failModel.error, field: this.failModel.field });
+      if (method === 'PUT') {
+        c.connectionId = String(body?.['connectionId']);
+        c.model = String(body?.['model']);
+      } else {
+        c.connectionId = null;
+        c.model = null;
+      }
+      c.connectionMissing = false;
+      return this.json(route, 200, { chat: c });
+    }
     const m = /^\/([^/]+)(\/messages|\/stop)?(?:\/([^/]+)\/updates)?$/.exec(path);
     const chat = this.chats.find((c) => c.id === m?.[1]);
     if (!m || !chat) return this.json(route, 404, { error: 'not-found' });
@@ -198,7 +273,7 @@ class FakeChats {
             status: msg.status,
             errorReason: msg.errorReason,
             provider: 'openai-compatible',
-            model: 'stub-fast',
+            model: msg.model,
             reset,
           });
         }
@@ -218,7 +293,7 @@ class FakeChats {
       chat.lastMessageAt = new Date().toISOString();
       return this.json(route, 202, {
         person: { id: person.id, seq: person.seq },
-        agent: { id: agent.id, seq: agent.seq, status: 'streaming', provider: 'openai-compatible', model: 'stub-fast' },
+        agent: { id: agent.id, seq: agent.seq, status: 'streaming', provider: 'openai-compatible', model: agent.model },
       });
     }
     if (this.failMessages) return this.json(route, this.failMessages.status, { error: this.failMessages.error });
@@ -230,15 +305,51 @@ class FakeChats {
   }
 }
 
+/** Свои подключения (вкладка «Модели», 3.6): основная, вторая; список моделей — по запросу, с задержкой или отказом. */
+class FakeLlm {
+  connections: LlmConnection[] = [
+    { id: 'conn-main', provider: 'anthropic', name: 'Main', baseUrl: null, keyLast4: 'aaaa', defaultModel: 'm-main', role: 'main', createdAt: '2026-12-21T08:00:00.000Z' },
+    { id: 'conn-b', provider: 'openai', name: 'Second', baseUrl: null, keyLast4: 'bbbb', defaultModel: 'm-b2', role: 'secondary', createdAt: '2026-12-21T08:01:00.000Z' },
+  ];
+  models: Record<string, { id: string; name: string }[]> = {
+    'conn-main': [{ id: 'm-main', name: 'Main model' }],
+    'conn-b': [
+      { id: 'm-b1', name: 'B one' },
+      { id: 'm-b2', name: 'B two' },
+    ],
+  };
+  modelsFail: Record<string, { status: number; error: string }> = {};
+  delayMs = 0;
+  modelCalls: string[] = [];
+  failList = false;
+
+  async attach(context: BrowserContext): Promise<void> {
+    await context.route(/\/api\/me\/llm-connections(\/.*)?$/, async (route) => {
+      const path = new URL(route.request().url()).pathname.slice('/api/me/llm-connections'.length);
+      const json = (status: number, body: unknown) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+      if (path === '') return this.failList ? json(503, { error: 'keys-unavailable' }) : json(200, { store: 'open', connections: this.connections });
+      const m = /^\/([^/]+)\/models$/.exec(path);
+      if (!m?.[1]) return json(404, { error: 'not-found' });
+      this.modelCalls.push(m[1]);
+      if (this.delayMs) await new Promise((r) => setTimeout(r, this.delayMs));
+      const fail = this.modelsFail[m[1]];
+      if (fail) return json(fail.status, { error: fail.error });
+      return json(200, { models: this.models[m[1]] ?? [] });
+    });
+  }
+}
+
 async function open(
   fake: FakeChats,
   path: string,
   role: 'master' | 'employee' = 'master',
   viewport = { width: 1280, height: 900 },
+  llm: FakeLlm = new FakeLlm(),
 ): Promise<{ context: BrowserContext; page: Page; errors: string[] }> {
   const context = await browser.newContext({ viewport });
   await context.addCookies([{ name: 'system-stub-user', value: `${role}:chat${Math.random().toString(36).slice(2, 8)}`, url: base }]);
   await fake.attach(context);
+  await llm.attach(context);
   const page = await context.newPage();
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
@@ -314,7 +425,7 @@ describe('Э24 чат: отправка, ход ответа, «Стоп»', () 
 
       await expect.poll(() => reply.getAttribute('data-status'), { timeout: 5_000 }).toBe('done');
       expect(await reply.locator('ul li').allInnerTexts()).toEqual(['раз', 'два']);
-      expect(await reply.getByTestId('chat-message-model').innerText()).toContain('stub-fast');
+      expect(await reply.getByTestId('chat-message-model').innerText()).toContain('m-main');
       await page.getByTestId('chat-send').waitFor();
       expect(await page.getByTestId('chat-stop').count()).toBe(0);
       // Позиция — только та, что дал сервер: каждый следующий запрос несёт position прошлого ответа.
@@ -619,6 +730,230 @@ describe('телефон 390 px', () => {
     ({ context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`, 'master', viewport));
     try {
       await page.getByTestId('chat-page').waitFor();
+      expect(await noHScroll(page)).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
+});
+
+describe('выбор и смена модели (3.19)', () => {
+  const current = (page: Page) => page.getByTestId('chat-model-current');
+  const source = (page: Page) => page.getByTestId('chat-model').getAttribute('data-source');
+
+  it('окно «Новый чат»: видно умолчание; выбор подключения грузит его модели только тогда; чат создаётся со своей моделью', async () => {
+    const fake = new FakeChats();
+    const llm = new FakeLlm();
+    llm.delayMs = 300;
+    const { context, page, errors } = await open(fake, '/cabinet/comp', 'master', undefined, llm);
+    try {
+      await page.getByTestId('comp-new-chat').click();
+      const def = page.getByTestId('chat-create-default');
+      await expect.poll(() => def.getAttribute('data-state')).toBe('ok');
+      expect(await def.innerText()).toBe(`${entry('chatModelDefault').en}: m-main · Main`);
+      expect(await page.getByTestId('chat-create-connection').inputValue()).toBe('');
+      expect(await page.getByTestId('chat-create-model').count()).toBe(0);
+      expect(llm.modelCalls).toEqual([]);
+      await page.getByTestId('chat-create-connection').selectOption('conn-b');
+      await page.getByTestId('chat-create-model-loading').waitFor();
+      // Отправка, пока список не пришёл, — своя причина, запроса нет.
+      await page.getByTestId('chat-create-submit').click();
+      await expect.poll(() => page.getByTestId('chat-create-error').getAttribute('data-error')).toBe('pick-model');
+      expect(fake.requests.some((r) => r.method === 'POST')).toBe(false);
+      await expect.poll(() => page.getByTestId('chat-create-model').inputValue()).toBe('m-b2');
+      expect(await page.getByTestId('chat-create-model-loading').count()).toBe(0);
+      await page.getByTestId('chat-create-model').selectOption('m-b1');
+      await page.getByTestId('chat-create-submit').click();
+      await page.getByTestId('chat-page').waitFor();
+      expect(fake.requests.find((r) => r.method === 'POST' && r.path === '')?.body).toEqual({ connectionId: 'conn-b', model: 'm-b1' });
+      await expect.poll(() => source(page)).toBe('own');
+      expect(await current(page).innerText()).toBe(`m-b1 · Second — ${entry('chatModelOwn').en}`);
+      expect(llm.modelCalls).toEqual(['conn-b']);
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('окно «Новый чат»: отказ списка моделей и отказ сервера — понятными словами, с полем', async () => {
+    const fake = new FakeChats();
+    const llm = new FakeLlm();
+    llm.modelsFail['conn-b'] = { status: 502, error: 'no-funds' };
+    const { context, page } = await open(fake, '/cabinet/comp', 'employee', undefined, llm);
+    try {
+      await page.getByTestId('comp-new-chat').click();
+      await page.getByTestId('chat-create-connection').selectOption('conn-b');
+      const listErr = page.getByTestId('chat-create-model-error');
+      await expect.poll(() => listErr.getAttribute('data-error')).toBe('no-funds');
+      expect(await listErr.innerText()).toBe(entry('chatError_no-funds').en);
+      await page.getByTestId('chat-create-connection').selectOption('conn-main');
+      await expect.poll(() => page.getByTestId('chat-create-model').inputValue()).toBe('m-main');
+      fake.failCreate = { status: 400, error: 'unknown-model', field: 'model' };
+      await page.getByTestId('chat-create-submit').click();
+      const err = page.getByTestId('chat-create-error');
+      await expect.poll(() => err.getAttribute('data-error')).toBe('unknown-model');
+      expect(await err.getAttribute('data-field')).toBe('model');
+      expect(await err.innerText()).toBe(entry('chatModelError_unknown-model').en);
+      // «По умолчанию» — без полей выбора; нет подключений — строка говорит, что модели нет.
+      fake.failCreate = null;
+      await page.getByTestId('chat-create-connection').selectOption('');
+      await page.getByTestId('chat-create-submit').click();
+      await page.getByTestId('chat-page').waitFor();
+      expect(fake.requests.filter((r) => r.method === 'POST' && r.path === '').at(-1)?.body).toEqual({});
+      await expect.poll(() => source(page)).toBe('default');
+      expect(await current(page).innerText()).toBe(`${entry('chatModelDefault').en}: m-main · Main`);
+    } finally {
+      await context.close();
+    }
+    const empty = new FakeLlm();
+    empty.connections = [];
+    const second = await open(new FakeChats(), '/cabinet/comp', 'employee', undefined, empty);
+    try {
+      await second.page.getByTestId('comp-new-chat').click();
+      await expect.poll(() => second.page.getByTestId('chat-create-default').getAttribute('data-state')).toBe('no-connection');
+    } finally {
+      await second.context.close();
+    }
+  });
+
+  it('смена посреди идущего ответа: строка «со следующего ответа», старый ответ остаётся от прежней модели; возврат к умолчанию', async () => {
+    const fake = new FakeChats();
+    const chat = fake.addChat('Чат');
+    fake.next = { chunks: Array.from({ length: 12 }, (_, i) => `кусок${i + 1} `), stepMs: 150 };
+    const { context, page, errors } = await open(fake, `/cabinet/comp/chats/${chat.id}`);
+    try {
+      await expect.poll(() => source(page)).toBe('default');
+      expect(await page.getByTestId('chat-model-reset').count()).toBe(0);
+      await page.getByTestId('chat-input').fill('первый');
+      await page.getByTestId('chat-send').click();
+      await page.getByTestId('chat-stop').waitFor();
+      await page.getByTestId('chat-model-change').click();
+      await page.getByTestId('chat-model-connection').selectOption('conn-b');
+      await expect.poll(() => page.getByTestId('chat-model-select').inputValue()).toBe('m-b2');
+      await page.getByTestId('chat-model-save').click();
+      await page.getByTestId('chat-model-next').waitFor();
+      expect(await page.getByTestId('chat-model-next').innerText()).toBe(entry('chatModelNext').en);
+      expect(fake.requests.find((r) => r.method === 'PUT')).toMatchObject({ path: `/${chat.id}/model`, body: { connectionId: 'conn-b', model: 'm-b2' } });
+      await expect.poll(() => source(page)).toBe('own');
+      expect(await page.getByTestId('chat-model-connection').count()).toBe(0);
+      const first = agentMsgs(page).last();
+      await expect.poll(() => first.getAttribute('data-status'), { timeout: 5_000 }).toBe('done');
+      await expect.poll(() => page.getByTestId('chat-model-next').count()).toBe(0);
+      expect(await first.getByTestId('chat-message-model').innerText()).toContain('m-main');
+      fake.next = { chunks: ['второй'], stepMs: 20 };
+      await page.getByTestId('chat-input').fill('второй');
+      await page.getByTestId('chat-send').click();
+      await expect.poll(() => agentMsgs(page).count()).toBe(2);
+      await expect.poll(() => agentMsgs(page).last().getAttribute('data-status'), { timeout: 5_000 }).toBe('done');
+      expect(await agentMsgs(page).last().getByTestId('chat-message-model').innerText()).toContain('m-b2');
+      expect(await agentMsgs(page).first().getByTestId('chat-message-model').innerText()).toContain('m-main');
+      // Без идущего ответа строки «со следующего ответа» нет.
+      await page.getByTestId('chat-model-reset').click();
+      await expect.poll(() => source(page)).toBe('default');
+      expect(fake.requests.some((r) => r.method === 'DELETE' && r.path === `/${chat.id}/model`)).toBe(true);
+      expect(await page.getByTestId('chat-model-next').count()).toBe(0);
+      expect(await page.getByTestId('chat-model-reset').count()).toBe(0);
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('отказ на смену — причина рядом, выбор остаётся; «Отмена» закрывает выбор', async () => {
+    const fake = new FakeChats();
+    const chat = fake.addChat();
+    fake.failModel = { status: 400, error: 'unknown-connection', field: 'connectionId' };
+    const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`);
+    try {
+      await page.getByTestId('chat-model-change').click();
+      await page.getByTestId('chat-model-connection').selectOption('conn-main');
+      await expect.poll(() => page.getByTestId('chat-model-select').inputValue()).toBe('m-main');
+      await page.getByTestId('chat-model-save').click();
+      await expect.poll(() => page.getByTestId('chat-model-error').getAttribute('data-error')).toBe('unknown-connection');
+      expect(await source(page)).toBe('default');
+      await page.getByTestId('chat-model-cancel').click();
+      expect(await page.getByTestId('chat-model-connection').count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('подключение удалено: строка «выберите модель», выбор открыт; отправка — отказ no-connection тем же словом', async () => {
+    const fake = new FakeChats();
+    const chat = fake.addChat();
+    chat.model = 'm-gone';
+    chat.connectionMissing = true;
+    fake.failSend = { status: 409, error: 'no-connection' };
+    const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`);
+    try {
+      await expect.poll(() => source(page)).toBe('missing');
+      expect(await page.getByTestId('chat-model-missing').innerText()).toBe(entry('chatModelMissing').en);
+      await page.getByTestId('chat-model-connection').waitFor();
+      expect(await page.getByTestId('chat-model-change').count()).toBe(0);
+      await page.getByTestId('chat-input').fill('привет');
+      await page.getByTestId('chat-send').click();
+      const err = page.getByTestId('chat-send-error');
+      await expect.poll(() => err.getAttribute('data-error')).toBe('no-connection');
+      expect(await err.innerText()).toBe(entry('chatModelMissing').en);
+      expect(await page.getByTestId('chat-no-model').count()).toBe(0);
+      expect(await page.getByTestId('chat-input').inputValue()).toBe('привет');
+      // Выбрать модель — и отправка снова доступна.
+      fake.failSend = null;
+      await page.getByTestId('chat-model-connection').selectOption('conn-b');
+      await expect.poll(() => page.getByTestId('chat-model-select').inputValue()).toBe('m-b2');
+      await page.getByTestId('chat-model-save').click();
+      await expect.poll(() => source(page)).toBe('own');
+      expect(await page.getByTestId('chat-model-missing').count()).toBe(0);
+      expect(await page.getByTestId('chat-send-error').count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('ответ с причиной поставщика: «Выбрать другую модель» только у последнего, открывает выбор и ничего не меняет; при обрыве — нет', async () => {
+    const fake = new FakeChats();
+    const chat = fake.addChat();
+    const old = fake.addMsg(chat.id, 'agent', '', 'error');
+    old.errorReason = 'bad-key';
+    fake.addMsg(chat.id, 'person', 'ещё');
+    const last = fake.addMsg(chat.id, 'agent', '', 'error');
+    last.errorReason = 'no-funds';
+    const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`);
+    try {
+      await expect.poll(() => agentMsgs(page).count()).toBe(2);
+      expect(await agentMsgs(page).first().getByTestId('chat-message-switch').count()).toBe(0);
+      const sw = agentMsgs(page).last().getByTestId('chat-message-switch');
+      expect(await sw.innerText()).toBe(entry('chatModelSwitch').en);
+      await sw.click();
+      await page.getByTestId('chat-model-connection').waitFor();
+      expect(await source(page)).toBe('default');
+      expect(fake.requests.some((r) => r.method === 'PUT' || r.method === 'DELETE')).toBe(false);
+    } finally {
+      await context.close();
+    }
+    const fake2 = new FakeChats();
+    const chat2 = fake2.addChat();
+    const cut = fake2.addMsg(chat2.id, 'agent', 'нача', 'error');
+    cut.errorReason = 'interrupted';
+    const second = await open(fake2, `/cabinet/comp/chats/${chat2.id}`);
+    try {
+      await second.page.getByTestId('chat-message-error').waitFor();
+      expect(await second.page.getByTestId('chat-message-switch').count()).toBe(0);
+    } finally {
+      await second.context.close();
+    }
+  });
+
+  it('телефон 390 px, UK: строка модели и открытый выбор без боковой прокрутки', async () => {
+    const fake = new FakeChats();
+    const chat = fake.addChat('Чат');
+    const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`, 'master', { width: 390, height: 844 });
+    try {
+      await page.evaluate(() => fetch('/api/me/language', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: '{"language":"uk"}' }));
+      await page.reload();
+      await page.getByTestId('chat-model-change').click();
+      await page.getByTestId('chat-model-connection').selectOption('conn-b');
+      await expect.poll(() => page.getByTestId('chat-model-select').inputValue()).toBe('m-b2');
       expect(await noHScroll(page)).toBe(true);
     } finally {
       await context.close();
