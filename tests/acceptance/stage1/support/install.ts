@@ -326,7 +326,18 @@ type BetweenSteps = () => Promise<void>;
  * beforeReload — шаг перед перезагрузкой (Т01.04 дочитывает тела ответов документа до его замены).
  */
 export async function expectSignedIn(page: Page, steps: { beforeReload?: BetweenSteps } = {}): Promise<void> {
-  await expect(page.getByTestId('login-form'), 'после входа всё ещё видна форма входа').toBeHidden();
+  // Карточка 2.17 (#167): при видимой форме сбой называет сообщение экрана входа (неверные данные, «слишком часто»,
+  // ошибка), иначе по падению в CI без артефактов причину не установить. Условие проверки то же.
+  const form = page.getByTestId('login-form');
+  try {
+    await expect(form, 'после входа всё ещё видна форма входа').toBeHidden();
+  } catch (e) {
+    const shown = await page
+      .getByTestId('login-error')
+      .innerText({ timeout: 1_000 })
+      .catch(() => null);
+    throw new Error(`после входа всё ещё видна форма входа; сообщение на экране входа: ${shown === null ? 'нет' : `«${shown.trim()}»`}`, { cause: e });
+  }
   await expect
     .poll(() => [LOGIN, RECOVER].includes(new URL(page.url()).pathname), { message: 'после входа адрес остался на странице входа или восстановления' })
     .toBe(false);

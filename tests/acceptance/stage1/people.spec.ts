@@ -319,7 +319,8 @@ test('Т03.09: без права «Пригласить» действия не�
   const context = await browser.newContext({ baseURL: baseUrl() });
   try {
     const page = await context.newPage();
-    await signInAsInvitedUser(page, browser);
+    // Вход здесь — часть проверки («человек входит»): заново через Э01, без сессии процесса.
+    await signInAsInvitedUser(page, browser, { fresh: true });
     // Сначала свой разрешённый запрос из страницы проходит (сессия дошла), потом тот же «Пригласить» — отказ.
     await expectSessionCarried(page, 'человек без права', async () => {
       await page.goto(SYSTEM_PEOPLE);

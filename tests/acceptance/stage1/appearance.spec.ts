@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import type { Page } from '@playwright/test';
 import { expect, test } from '../../support/test';
 import { baseUrl, expectSignedIn, loginAsMaster, submitLogin } from './support/install';
-import { acceptInvitation, externalEmail, inviteLink, masterPage, signInAsInvitedUser, type Person } from './support/people';
+import { acceptInvitation, externalEmail, invitedPerson, inviteLink, masterPage, signInAsInvitedUser, type Person } from './support/people';
 import {
   CABINET,
   CABINET_COMP,
@@ -164,16 +164,12 @@ async function chooseOnLogin(page: Page, to: 'en' | 'uk'): Promise<void> {
   await expect.poll(() => lang(page), { message: `переключатель на входе не сменил язык экрана входа на ${to}` }).toBe(to);
 }
 
-// Человек для обоих случаев Т04.32 — тот же приглашённый, что у остальных тестов процесса (signInAsInvitedUser):
+// Человек для обоих случаев Т04.32 — тот же приглашённый, что у остальных тестов процесса (invitedPerson):
 // новое приглашение не тратится — приглашения Мастера ограничены (30 в час), и полный прогон уже на пределе.
 // Свой язык этому человеку никто, кроме второго случая, не задаёт; случаи идут по порядку, первый — раньше.
+// Входит он в каждом случае сам, через Э01 (signInFresh): вход здесь — часть проверки (карточка 2.17, #167).
 async function langPerson(browser: Parameters<typeof masterPage>[0]): Promise<Person> {
-  const context = await browser.newContext({ baseURL: baseUrl() });
-  try {
-    return await signInAsInvitedUser(await context.newPage(), browser);
-  } finally {
-    await context.close();
-  }
+  return invitedPerson(browser);
 }
 
 /** Вход человека по почте и паролю в новом браузере; onLogin — что сделать на экране входа до «Войти». */
