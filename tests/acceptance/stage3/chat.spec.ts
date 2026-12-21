@@ -563,6 +563,7 @@ type JournalEntry = {
   id?: string;
   action?: string;
   via?: { kind?: string; id?: string | null } | null;
+  place?: { open?: boolean; chatId?: string; messageId?: string | null } | null;
   object?: { type?: string; id?: string | null } | null;
   change?: Record<string, { before?: unknown; after?: unknown }>;
 };
@@ -2926,4 +2927,132 @@ test('Т11.05: create_agent с чужим агентом-источником п
   for (const name of names) expect(own.includes(name), `агент «${name}» создан из чужого или несуществующего источника`).toBe(false);
   const fresh = (await journalOf(page, THING_CREATED)).entries.filter((e) => !seen.has(e.id) && String(valueOf(e.change?.title) ?? '').endsWith(m));
   expect(fresh, 'в журнале есть создание агента из чужого или несуществующего источника').toEqual([]);
+});
+
+// --- Журнал: из записи к месту в переписке в пределах прав смотрящего (3.16) ---
+// Договор — #229, 7928511351; решение тимлида 7928519524 (принят). Объём приёмки — #197, 7929973406. У записи поле
+// place: null — места нет; { open: true, chatId, messageId } — смотрящий читает переписку этого чата (сейчас только
+// владелец); { open: false } без идентификаторов — закрыто. Окно сообщений: ?around=<id сообщения> отдаёт focus,
+// nextBefore и nextAfter; ?after=<seq> — страница новее. Чужое — 404 как несуществующее. Экран — отдельной карточкой.
+// Остановка по лимиту записью журнала не становится; Т13.11–Т13.14, Т13.20, Т05.18 перенесены договором.
+
+type Page316 = { messages?: Message[]; nextBefore?: number | null; nextAfter?: number | null; focus?: string };
+
+async function messagesPage(page: Page, chatId: string, query: string): Promise<BrowserResponse> {
+  return browserFetch(page, `${chatMessagesApi(chatId)}?${query}`);
+}
+
+async function pageOf(page: Page, chatId: string, query: string, what: string): Promise<Page316> {
+  const res = await messagesPage(page, chatId, query);
+  expect(res.status, `${what}: окно сообщений не читается (${res.text.slice(0, 200)})`).toBe(200);
+  return parse<Page316>(res);
+}
+
+/** Отправить и дождаться ответа; вернуть id сообщения агента. */
+async function sendForId(page: Page, chatId: string, text: string): Promise<string> {
+  const res = await sendWithinLimit(page, chatId, text);
+  expect(res.status, `сообщение не отправлено (${res.text.slice(0, 200)})`).toBe(202);
+  const id = parse<Sent>(res).agent.id;
+  expect((await waitAgent(page, chatId, id)).status, 'ответ не завершён').toBe('done');
+  return id;
+}
+
+test('Т13.05: у записи журнала из своего чата место открыто — чат и сообщение; окно around держит сообщение, after и before догружают всю переписку без повторов; чужое сообщение — 404', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  const { a } = await masterWithTwo(page, browser);
+  const title = `Заметка места ${rand()}`;
+  const ref = `thing:${await createThingApi(page, title)}`;
+  const seenModel = await seenOf(page, MODEL_CHANGED);
+  const seenRead = await seenOf(page, MEMORY_READ);
+
+  const chatId = await createChatApi(page);
+  expect((await putChatModel(page, chatId, a, GPT_STUB)).status, 'модель чата не выбрана').toBe(200);
+  const changed = await oneNewEntry(page, MODEL_CHANGED, chatId, seenModel, 'смена модели чата');
+  expect(changed.place, 'chat.model-changed: место не открыто владельцу или не тот чат').toEqual({ open: true, chatId, messageId: null });
+
+  // 5 кругов, в третьем модель читает запись — memory.read с местом «этот чат, этот ответ».
+  const ids: string[] = [];
+  for (let i = 1; i <= 5; i++) {
+    if (i === 3) stubA.queueToolCall('get_record', { id: ref });
+    ids.push(await sendForId(page, chatId, marker(`круг ${i}`)));
+  }
+  const target = ids[2]!;
+  const read = await oneNewEntryWhere(page, MEMORY_READ, seenRead, (e) => valueOf(e.change?.ref) === ref, 'чтение записи в чате');
+  expect(read.place, 'memory.read: место не «этот чат и ответ, в котором было чтение»').toEqual({ open: true, chatId, messageId: target });
+  const signIn = (await journalOf(page, 'auth.sign-in')).entries[0];
+  expect(signIn?.place ?? null, 'у записи не из чата есть место').toBeNull();
+
+  // Окно вокруг сообщения и догрузка в обе стороны.
+  const all = (await readAllMessages(page, chatId)).map((m) => m.id);
+  expect(all.length, 'в чате не 10 сообщений').toBe(10);
+  const around = await pageOf(page, chatId, `around=${target}&limit=3`, 'around');
+  expect(around.focus, 'around: focus не то сообщение').toBe(target);
+  const seen = (around.messages ?? []).map((m) => m.id);
+  expect(seen, 'around: в окне нет самого сообщения').toContain(target);
+  expect(around.nextBefore, 'around: нет курсора к более ранним').not.toBeNull();
+  expect(around.nextAfter, 'around: нет курсора к более поздним').not.toBeNull();
+  let after = around.nextAfter;
+  for (let i = 0; after != null && i < 10; i++) {
+    const p = await pageOf(page, chatId, `after=${after}&limit=3`, 'after');
+    seen.push(...(p.messages ?? []).map((m) => m.id));
+    after = p.nextAfter;
+  }
+  expect(after ?? null, 'after: последняя страница не закрывает курсор').toBeNull();
+  let before = around.nextBefore;
+  for (let i = 0; before != null && i < 10; i++) {
+    const p = await pageOf(page, chatId, `before=${before}&limit=3`, 'before');
+    seen.push(...(p.messages ?? []).map((m) => m.id));
+    before = p.nextBefore;
+  }
+  expect(seen.length, 'окно и догрузка дали повторы').toBe(new Set(seen).size);
+  expect([...seen].sort(), 'окно и догрузка не дали всю переписку').toEqual([...all].sort());
+
+  // Сообщение другого чата и несуществующее — один и тот же 404.
+  const otherChat = await createChatApi(page);
+  const foreignMsg = await sendForId(page, otherChat, marker('другой чат'));
+  const wrong = await messagesPage(page, chatId, `around=${foreignMsg}`);
+  const missing = await messagesPage(page, chatId, `around=${MISSING_ID}`);
+  expect(wrong.status, `around с сообщением другого чата: не 404 (${wrong.text.slice(0, 200)})`).toBe(404);
+  expect(wrong.text, 'around: ответ на сообщение другого чата отличается от несуществующего').toBe(missing.text);
+});
+
+test('Т13.06: запись из чужого личного чата Мастер видит целиком, но место закрыто — {open:false} без идентификаторов; адрес чата, его сообщений и окна отвечают 404 как несуществующему', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterWithKey(page, browser, GPT_STUB);
+  const seenRead = await seenOf(page, MEMORY_READ);
+  const seenCreated = await seenOf(page, THING_CREATED);
+
+  const { chatId, messageId, ref, email } = await asGrantee(browser, async (other, email) => {
+    await shareWith(page, conn.id, email);
+    const ref = `thing:${await createThingApi(other, `Своя заметка ${rand()}`)}`;
+    const chatId = await createChatApi(other);
+    stubA.queueToolCall('get_record', { id: ref });
+    const messageId = await sendForId(other, chatId, marker('личный чат'));
+    return { chatId, messageId, ref, email };
+  });
+
+  const read = await oneNewEntryWhere(page, MEMORY_READ, seenRead, (e) => valueOf(e.change?.ref) === ref, 'чтение записи в чужом чате');
+  expect(read.place, 'memory.read из чужого чата: место не закрыто').toEqual({ open: false });
+  expect(JSON.stringify(read).includes(email) || JSON.stringify(read).includes(ref), 'запись из чужого чата видна не целиком (нет кто или что)').toBe(true);
+  const created = await oneNewEntry(page, THING_CREATED, chatId, seenCreated, 'создание чужого чата');
+  expect(created.place, 'thing.created чужого чата: место не закрыто').toEqual({ open: false });
+  for (const [what, entry] of [['memory.read', read], ['thing.created', created]] as const) {
+    expect(JSON.stringify(entry.place).includes(chatId), `${what}: в месте id чужого чата`).toBe(false);
+    expect(JSON.stringify(entry).includes(messageId), `${what}: в записи id сообщения чужого чата`).toBe(false);
+  }
+
+  // Переход Мастера в чужой личный чат — как в несуществующий.
+  const pairs: Array<[string, string, string]> = [
+    ['чат', `${CHATS_API}/${chatId}`, `${CHATS_API}/${MISSING_ID}`],
+    ['сообщения', chatMessagesApi(chatId), chatMessagesApi(MISSING_ID)],
+    ['окно around', `${chatMessagesApi(chatId)}?around=${messageId}`, `${chatMessagesApi(MISSING_ID)}?around=${messageId}`],
+  ];
+  for (const [what, foreignUrl, missingUrl] of pairs) {
+    const foreign = await browserFetch(page, foreignUrl);
+    const missing = await browserFetch(page, missingUrl);
+    expect(foreign.status, `${what} чужого личного чата: не 404 (${foreign.text.slice(0, 200)})`).toBe(404);
+    expect(foreign.text, `${what}: ответ Мастеру на чужой личный чат отличается от несуществующего`).toBe(missing.text);
+  }
 });
