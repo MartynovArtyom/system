@@ -237,6 +237,17 @@ describe.skipIf(url === '')('подключения к моделям на на�
     expect(await everything()).not.toContain(KEY);
   }, 60_000);
 
+  it('агент и чат (3.1) ссылаются на подключение; удалённое подключение с них снимается (SET NULL)', async () => {
+    const r = await admin.query<{ t: string; fk: string }>(
+      `SELECT conrelid::regclass::text AS t, pg_get_constraintdef(oid) AS fk FROM pg_constraint
+       WHERE contype = 'f' AND confrelid = '"llm_connection"'::regclass ORDER BY 1`,
+    );
+    expect(r.rows).toEqual([
+      { t: 'agent', fk: 'FOREIGN KEY ("connectionId") REFERENCES llm_connection(id) ON DELETE SET NULL' },
+      { t: 'chat', fk: 'FOREIGN KEY ("connectionId") REFERENCES llm_connection(id) ON DELETE SET NULL' },
+    ]);
+  });
+
   it('хранилище не настроено — шифровать нечем: KEYS_UNAVAILABLE', async () => {
     const none = db.openLlmConnections(journal, undefined);
     await expect(none.create(ANNA, { provider: 'anthropic', name: 'x', key: KEY })).rejects.toMatchObject({ code: 'KEYS_UNAVAILABLE' });

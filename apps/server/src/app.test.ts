@@ -97,6 +97,10 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
       setDefaultModel: async () => ({ ok: false as const, error: 'not-found' as const }),
       secret: async () => ({ ok: false as const, error: 'not-found' as const }),
     }),
+    // Чаты (карточка 3.1): сервер их ещё не открывает (адреса — карточка 3.4).
+    openChats: () => {
+      throw new Error('openChats не вызывается');
+    },
     async close() {},
   };
   return db;
