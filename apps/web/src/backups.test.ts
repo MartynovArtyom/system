@@ -13,7 +13,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 import { TARGET_REASON_CODES } from '../../server/src/backup-store';
-import { INVALID_REASON_CODES, RESULT_ONLY_REASON_CODES } from '../../server/src/backups';
+import { INVALID_REASON_CODES, KEYS_REASON_CODES, RESULT_ONLY_REASON_CODES } from '../../server/src/backups';
 import { ApiError, type Backups, type BackupTarget } from './api';
 import {
   asSentence,
@@ -21,6 +21,7 @@ import {
   formatWhen,
   formFrom,
   jobFinished,
+  keysText,
   MAX_POLL_ERRORS,
   MAX_POLL_MISSING,
   pollStep,
@@ -458,6 +459,40 @@ describe('Э90 «Данные»: блок «Копии»', () => {
     }
   });
 
+  it('ключи личного в копии (2.13): included / none / skipped с причиной; у копии до 2.13 и у неудачной строки нет', async () => {
+    const fake = new FakeBackups();
+    const last = { at: '2026-12-21T03:00:00.000Z', name: '20261221T030000Z-0123456.dump', sizeBytes: 2048, ok: true };
+    const { context, page } = await masterPage(fake);
+    try {
+      const cases = [
+        { keys: { state: 'included' as const }, text: 'Personal data keys are included in this backup.', bad: false },
+        { keys: { state: 'none' as const }, text: 'There is no personal data code yet, so there are no keys to back up.', bad: false },
+        {
+          keys: { state: 'skipped' as const, reason: 'closed' },
+          text: 'Personal data keys are not included in this backup: personal data is closed. Enter the code, and the next backup will include the keys.',
+          bad: true,
+        },
+      ];
+      for (const c of cases) {
+        fake.state = { ...fake.state, last: { ...last, keys: c.keys } };
+        await page.goto(`${base}/system/data`);
+        const row = page.getByTestId('backup-keys-state');
+        await row.waitFor();
+        expect(await row.getAttribute('data-state')).toBe(c.keys.state);
+        expect(await row.textContent()).toBe(c.text);
+        expect(await row.evaluate((el) => el.classList.contains('bad'))).toBe(c.bad);
+      }
+      for (const l of [{ ...last }, { ...last, ok: false, error: 'x', errorCode: 'failed', keys: { state: 'included' as const } }]) {
+        fake.state = { ...fake.state, last: l };
+        await page.goto(`${base}/system/data`);
+        await page.getByTestId('backup-last').waitFor();
+        expect(await page.getByTestId('backup-keys-state').count()).toBe(0);
+      }
+    } finally {
+      await context.close();
+    }
+  });
+
   it('человек без права не видит пункта «Данные» и по прямому адресу экран не открывает', async () => {
     const context = await browser.newContext();
     try {
@@ -504,5 +539,23 @@ describe('Э90 «Данные»: блок «Копии»', () => {
         await context.close();
       }
     }
+  });
+});
+
+describe('ключи личного в копии: тексты по коду (2.13)', () => {
+  it('у каждого кода причины свой текст на EN и UK; незнакомый код — общий текст', () => {
+    for (const lang of LANGS) {
+      const tr = (k: Parameters<typeof t>[1]) => t(lang, k);
+      const texts = KEYS_REASON_CODES.map((reason) => {
+        expect(isKey(`backupKeysReason.${reason}`), `${lang}: нет текста для ${reason}`).toBe(true);
+        return keysText(tr, { state: 'skipped', reason });
+      });
+      expect(new Set(texts).size).toBe(KEYS_REASON_CODES.length);
+      expect(keysText(tr, { state: 'skipped', reason: 'что-то новое' })).toBe(`${t(lang, 'backupKeys.skipped')}: ${t(lang, 'backupReason.failed')}`);
+    }
+    expect(keysText((k) => t('uk', k), { state: 'skipped', reason: 'old-policy' })).toBe(
+      'Ключі особистого не ввійшли в цю копію: код особистого створено раніше, ніж Система навчилася копіювати ключі, тож права копіювати їх вона не має.',
+    );
+    expect(keysText((k) => t('uk', k), { state: 'included' })).toBe('Ключі особистого входять у цю копію.');
   });
 });

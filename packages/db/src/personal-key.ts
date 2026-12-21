@@ -41,6 +41,20 @@ export class KeysUnavailableError extends Error {
 export type CreateResult = { readonly ok: true; readonly code: string } | { readonly ok: false; readonly error: 'exists' | 'foreign' };
 export type OpenResult = { readonly ok: true } | { readonly ok: false; readonly error: 'wrong-code' | 'not-created' | 'foreign' };
 
+/**
+ * Почему снимок хранилища не вошёл в копию (карточка 2.13). closed — личное закрыто до ввода кода; foreign — хранилище
+ * не Системы; old-policy — код создан до 2.13, у доступа Системы нет права на снимок (решение тимлида #154 7896680325);
+ * unavailable — хранилище не ответило.
+ */
+export const KEYS_SKIP_REASONS = ['closed', 'foreign', 'old-policy', 'unavailable'] as const;
+export type KeysSkipReason = (typeof KEYS_SKIP_REASONS)[number];
+
+/** Снимок хранилища для копии: вошёл (байты зашифрованы ключом хранилища), не нужен (кода нет) или пропущен с причиной. */
+export type KeysSnapshot =
+  | { readonly state: 'included'; readonly bytes: Uint8Array }
+  | { readonly state: 'none' }
+  | { readonly state: 'skipped'; readonly reason: KeysSkipReason };
+
 export interface PersonalKeys {
   /**
    * absent — не создан; closed — создан, заперт; open — открыт; foreign — создан не Системой (#133, 7701829379).
@@ -60,6 +74,8 @@ export interface PersonalKeys {
   claimClosedNotice(): Promise<boolean>;
   /** Снять отметку письма: письмо не ушло, при следующем старте его пробуют снова. */
   releaseClosedNotice(): Promise<void>;
+  /** Снимок хранилища для резервной копии (штатная операция raft). Не бросает из-за состояния хранилища: причина в ответе. */
+  snapshot(signal?: AbortSignal): Promise<KeysSnapshot>;
 }
 
 export interface PersonalKeysOptions {
@@ -79,6 +95,7 @@ export const SECRET_ID_SECRET = 'keys.secret-id';
 const MOUNT = 'personal';
 const ROLE = 'system';
 const POLICY = 'system-personal';
+const SNAPSHOT_PATH = 'sys/storage/raft/snapshot';
 /** Только свои операции: шифровать (ключ создаётся при первом шифровании), расшифровать, разрешить и выполнить удаление. */
 const POLICY_TEXT = [
   `path "${MOUNT}/encrypt/+" { capabilities = ["create", "update"] }`,
@@ -88,10 +105,15 @@ const POLICY_TEXT = [
   '  allowed_parameters = { "deletion_allowed" = [true] }',
   '}',
   `path "${MOUNT}/keys/+" { capabilities = ["delete"] }`,
+  // Снимок хранилища для резервной копии (карточка 2.13): только чтение одного пути, проверено на OpenBao 2.7.1.
+  `path "${SNAPSHOT_PATH}" { capabilities = ["read"] }`,
 ].join('\n');
 
 /** Срок создания хранилища и выбора ведущего после открытия, мс. */
 const INIT_TIMEOUT_MS = 60_000;
+
+/** Срок снятия и загрузки снимка, мс: снимок — весь raft хранилища. */
+const SNAPSHOT_TIMEOUT_MS = 120_000;
 
 /** Код — ключ хранилища в base64: 32 байта. Больше этого не принимаем вовсе. */
 const MAX_CODE = 200;
@@ -376,5 +398,177 @@ export function createPersonalKeys(pool: pg.Pool, journal: Journal, options: Per
     async releaseClosedNotice() {
       await pool.query('DELETE FROM "personal_key_notice"');
     },
+
+    async snapshot(signal) {
+      const skipped = (reason: KeysSkipReason): KeysSnapshot => ({ state: 'skipped', reason });
+      try {
+        const s = await sealStatus();
+        if (!s.initialized) return { state: 'none' };
+        if (!(await ours())) return skipped('foreign');
+        if (s.sealed) return skipped('closed');
+        for (let attempt = 0; ; attempt += 1) {
+          const t = token ?? (await login());
+          let res: Response;
+          try {
+            const limit = AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS);
+            res = await doFetch(`${base}/v1/${SNAPSHOT_PATH}`, {
+              method: 'GET',
+              headers: { 'X-Vault-Token': t },
+              signal: signal ? AbortSignal.any([signal, limit]) : limit,
+            });
+          } catch {
+            if (signal?.aborted) throw signal.reason;
+            return skipped('unavailable');
+          }
+          if (res.status === 200) return { state: 'included', bytes: new Uint8Array(await res.arrayBuffer()) };
+          await res.body?.cancel().catch(() => undefined);
+          if (res.status === 503) return skipped('closed');
+          // 403 после свежего входа — у доступа Системы нет права на снимок: код создан до карточки 2.13.
+          if (res.status === 403 && attempt === 0) {
+            token = null;
+            continue;
+          }
+          return skipped(res.status === 403 ? 'old-policy' : 'unavailable');
+        }
+      } catch (err) {
+        if (err instanceof PersonalClosedError) return skipped('closed');
+        if (err instanceof KeysUnavailableError) return skipped('unavailable');
+        throw err;
+      }
+    },
   };
+}
+
+/** Хранилище ключей не пустое: снимок в него не поднимается (restore — код выхода 4). */
+export class KeysNotEmptyError extends Error {
+  readonly code = 'KEYS_NOT_EMPTY';
+  constructor() {
+    super('хранилище ключей уже создано');
+  }
+}
+
+/** Адрес хранилища и fetch для подъёма из копии (команда restore, без базы и журнала). */
+export interface KeysRestoreOptions {
+  readonly address: string;
+  readonly fetch?: typeof fetch;
+}
+
+async function rawBao(
+  options: KeysRestoreOptions,
+  method: string,
+  path: string,
+  body?: { json: unknown } | { bytes: Uint8Array },
+  auth?: string,
+  limitMs = 10_000,
+): Promise<{ status: number; body: Record<string, unknown> | null }> {
+  const doFetch = options.fetch ?? fetch;
+  let res: Response;
+  try {
+    const headers: Record<string, string> = auth ? { 'X-Vault-Token': auth } : {};
+    let payload: string | Uint8Array | undefined;
+    if (body && 'json' in body) {
+      headers['Content-Type'] = 'application/json';
+      payload = JSON.stringify(body.json);
+    } else if (body) {
+      headers['Content-Type'] = 'application/octet-stream';
+      payload = body.bytes;
+    }
+    res = await doFetch(`${options.address.replace(/\/+$/, '')}/v1/${path}`, {
+      method,
+      headers,
+      ...(payload !== undefined ? { body: payload } : {}),
+      signal: AbortSignal.timeout(limitMs),
+    });
+  } catch {
+    throw new KeysUnavailableError('не отвечает');
+  }
+  const text = await res.text().catch(() => '');
+  try {
+    const v: unknown = text === '' ? null : JSON.parse(text);
+    return { status: res.status, body: v !== null && typeof v === 'object' ? (v as Record<string, unknown>) : null };
+  } catch {
+    return { status: res.status, body: null };
+  }
+}
+
+/** Создано ли хранилище ключей (для restore: проверка до подъёма базы). Не отвечает — KeysUnavailableError. */
+export async function keysInitialized(options: KeysRestoreOptions): Promise<boolean> {
+  const r = await rawBao(options, 'GET', 'sys/seal-status');
+  if (r.status !== 200 || typeof r.body?.['initialized'] !== 'boolean') throw new KeysUnavailableError(`состояние: ответ ${r.status}`);
+  return r.body['initialized'];
+}
+
+/**
+ * Хранилище ключей создано временным ключом, но снимок в него не загрузился и после повторов (#154, 7897169446):
+ * временный ключ потерян вместе с вызовом, хранилище остаётся созданным и непустым. Команда restore — код выхода 5.
+ */
+export class KeysRestoreFailedError extends Error {
+  readonly code = 'KEYS_RESTORE_FAILED';
+  constructor(readonly step: 'create' | 'open' | 'active' | 'load', detail: string) {
+    super(`хранилище ключей не поднято (шаг ${step}): ${detail}`);
+  }
+}
+
+/** Сколько раз пробовать открыть временным ключом, дождаться ведущего и загрузить снимок, пока ключ в памяти. */
+export const KEYS_RESTORE_ATTEMPTS = 3;
+
+/**
+ * Поднять хранилище ключей из снимка копии (карточка 2.13, п. 6). Только в пустое: создаётся временным ключом,
+ * снимок загружается штатным принудительным восстановлением raft. Временный ключ и корневой доступ живут только
+ * в памяти этого вызова: после загрузки хранилище заперто прежним кодом личного, временный доступ недействителен.
+ * Сбой после создания — до KEYS_RESTORE_ATTEMPTS попыток открыть, дождаться и загрузить, затем KeysRestoreFailedError.
+ */
+export async function restoreKeysSnapshot(
+  options: KeysRestoreOptions & { readonly activeTimeoutMs?: number; readonly retryDelayMs?: number },
+  bytes: Uint8Array,
+): Promise<void> {
+  if (await keysInitialized(options)) throw new KeysNotEmptyError();
+  let init: Awaited<ReturnType<typeof rawBao>>;
+  try {
+    init = await rawBao(options, 'PUT', 'sys/init', { json: { secret_shares: 1, secret_threshold: 1 } }, undefined, INIT_TIMEOUT_MS);
+  } catch {
+    // Ответ не дошёл: создано ли хранилище, неизвестно — временного ключа нет, путь один: пустой том и заново.
+    throw new KeysRestoreFailedError('create', 'хранилище не ответило на создание');
+  }
+  if (init.status === 400) throw new KeysNotEmptyError();
+  const keys = init.body?.['keys_base64'];
+  const root = init.body?.['root_token'];
+  if (init.status !== 200 || !Array.isArray(keys) || typeof keys[0] !== 'string' || typeof root !== 'string') {
+    throw new KeysRestoreFailedError('create', `ответ ${init.status}`);
+  }
+  const tempKey = keys[0];
+  const activeLimit = options.activeTimeoutMs ?? INIT_TIMEOUT_MS;
+  let last = new KeysRestoreFailedError('load', 'не начато');
+  for (let attempt = 1; attempt <= KEYS_RESTORE_ATTEMPTS; attempt += 1) {
+    let step: KeysRestoreFailedError['step'] = 'open';
+    try {
+      const status = await rawBao(options, 'GET', 'sys/seal-status');
+      if (status.status !== 200) throw new KeysRestoreFailedError('open', `состояние: ответ ${status.status}`);
+      if (status.body?.['sealed'] !== false) {
+        const unseal = await rawBao(options, 'PUT', 'sys/unseal', { json: { key: tempKey } });
+        if (unseal.status !== 200 || unseal.body?.['sealed'] !== false) throw new KeysRestoreFailedError('open', `ответ ${unseal.status}`);
+      }
+      step = 'active';
+      const until = Date.now() + activeLimit;
+      for (;;) {
+        const h = await rawBao(options, 'GET', 'sys/health');
+        if (h.status === 200) break;
+        if (Date.now() >= until) throw new KeysRestoreFailedError('active', `ответ ${h.status}`);
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      step = 'load';
+      const load = await rawBao(options, 'POST', `${SNAPSHOT_PATH}-force`, { bytes }, root, SNAPSHOT_TIMEOUT_MS);
+      if (load.status !== 204 && load.status !== 200) throw new KeysRestoreFailedError('load', `ответ ${load.status}`);
+      // После загрузки хранилище заперто ключом из снимка, то есть прежним кодом личного.
+      const after = await rawBao(options, 'GET', 'sys/seal-status');
+      if (after.status !== 200 || after.body?.['initialized'] !== true || after.body['sealed'] !== true) {
+        throw new KeysRestoreFailedError('load', `после загрузки: ответ ${after.status}`);
+      }
+      return;
+    } catch (err) {
+      last = err instanceof KeysRestoreFailedError ? err : new KeysRestoreFailedError(step, err instanceof Error ? err.message : String(err));
+      if (attempt < KEYS_RESTORE_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, options.retryDelayMs ?? 1000));
+    }
+  }
+  throw last;
 }
