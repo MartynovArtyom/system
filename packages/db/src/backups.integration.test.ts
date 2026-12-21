@@ -11,6 +11,7 @@ import { BACKUP_SECRET, RestoreRefusedError, restoreDatabase } from './backups.j
 import { DEFAULT_MIGRATIONS_DIR, openDatabase, type Database } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 import { ensurePgTools } from './pg-tools.test.js';
+import type { PgTools } from './backups.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
 if (url === '' && process.env['CI']) {
@@ -38,6 +39,8 @@ const BACKUP_TEST_TIMEOUT_MS = 60_000;
 describe.skipIf(url === '')('резервные копии на настоящем PostgreSQL', { timeout: BACKUP_TEST_TIMEOUT_MS }, () => {
   const server = new pg.Client({ connectionString: url });
   let work: string;
+  /** pg_dump и pg_restore версии базы — параметром, не окружением (карточка 2.16). */
+  let pgTools: PgTools;
 
   async function fresh(name: string): Promise<void> {
     await server.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
@@ -45,7 +48,7 @@ describe.skipIf(url === '')('резервные копии на настояще
   }
 
   async function withDb<T>(name: string, fn: (db: Database) => Promise<T>, options: Parameters<typeof openDatabase>[1] = {}): Promise<T> {
-    const db = openDatabase({ connectionString: urlOf(name) }, { log: quiet, ...options });
+    const db = openDatabase({ connectionString: urlOf(name) }, { log: quiet, pgTools, ...options });
     try {
       return await fn(db);
     } finally {
@@ -85,7 +88,7 @@ describe.skipIf(url === '')('резервные копии на настояще
     await server.connect();
     work = await mkdtemp(join(tmpdir(), 'system-backup-test-'));
     // pg_dump/pg_restore той же основной версии, что база (#130 7707705218): иначе — из образа базы через docker.
-    await ensurePgTools(url, work);
+    pgTools = (await ensurePgTools(url, work)).tools;
   }, 360_000);
   afterAll(async () => {
     await server.query(`DROP DATABASE IF EXISTS ${SOURCE} WITH (FORCE)`);
@@ -98,7 +101,7 @@ describe.skipIf(url === '')('резервные копии на настояще
     const file = join(work, 'a.dump');
     const { masterId } = await sourceWithDump(file);
     await fresh(TARGET);
-    await restoreDatabase({ connectionString: urlOf(TARGET) }, file);
+    await restoreDatabase({ connectionString: urlOf(TARGET) }, file, { tools: pgTools });
     expect(await withDb(TARGET, (db) => db.migrate())).toEqual([]);
     expect(await count(TARGET, `SELECT count(*) AS n FROM "installation" WHERE "masterUserId" = '${masterId}'`)).toBe(1);
     expect(await count(TARGET, 'SELECT count(*) AS n FROM "user"')).toBe(await count(SOURCE, 'SELECT count(*) AS n FROM "user"'));
@@ -114,7 +117,7 @@ describe.skipIf(url === '')('резервные копии на настояще
     await sourceWithDump(file);
     await fresh(TARGET);
     await withDb(TARGET, (db) => db.migrate());
-    await restoreDatabase({ connectionString: urlOf(TARGET) }, file);
+    await restoreDatabase({ connectionString: urlOf(TARGET) }, file, { tools: pgTools });
     expect(await count(TARGET, 'SELECT count(*) AS n FROM "installation"')).toBe(1);
   });
 
@@ -127,12 +130,12 @@ describe.skipIf(url === '')('резервные копии на настояще
       const auth = await db.openAuth(memoryJournal());
       await auth.createMaster('other@example.com', PASSWORD);
     });
-    const refused = await restoreDatabase({ connectionString: urlOf(TARGET) }, file).catch((e: unknown) => e);
+    const refused = await restoreDatabase({ connectionString: urlOf(TARGET) }, file, { tools: pgTools }).catch((e: unknown) => e);
     expect(refused).toBeInstanceOf(RestoreRefusedError);
     expect((refused as RestoreRefusedError).reason).toBe('not-empty');
     // Данные не тронуты.
     expect(await count(TARGET, `SELECT count(*) AS n FROM "user" WHERE "email" = 'other@example.com'`)).toBe(1);
-    await restoreDatabase({ connectionString: urlOf(TARGET) }, file, { force: true });
+    await restoreDatabase({ connectionString: urlOf(TARGET) }, file, { force: true, tools: pgTools });
     expect(await count(TARGET, `SELECT count(*) AS n FROM "user" WHERE "email" = 'other@example.com'`)).toBe(0);
     expect(await count(TARGET, `SELECT count(*) AS n FROM "user" WHERE "email" = 'master@example.com'`)).toBe(1);
   });
@@ -145,7 +148,7 @@ describe.skipIf(url === '')('резервные копии на настояще
       await db.migrate();
       // Пул Системы держит соединение (application_name system), как живой сервер.
       expect(await db.isReady()).toBe(true);
-      const refused = await restoreDatabase({ connectionString: urlOf(TARGET) }, file, { force: true }).catch((e: unknown) => e);
+      const refused = await restoreDatabase({ connectionString: urlOf(TARGET) }, file, { force: true, tools: pgTools }).catch((e: unknown) => e);
       expect(refused).toBeInstanceOf(RestoreRefusedError);
       expect((refused as RestoreRefusedError).reason).toBe('server-running');
     });
@@ -163,7 +166,7 @@ describe.skipIf(url === '')('резервные копии на настояще
     await sourceWithDump(file, old);
     expect(await count(SOURCE, `SELECT count(*) AS n FROM pg_tables WHERE tablename = 'backup_target'`)).toBe(0);
     await fresh(TARGET);
-    await restoreDatabase({ connectionString: urlOf(TARGET) }, file);
+    await restoreDatabase({ connectionString: urlOf(TARGET) }, file, { tools: pgTools });
     const applied = await withDb(TARGET, (db) => db.migrate());
     expect(applied).toEqual(['1797160000000_job_checkpoint', '1797170000000_backups', '1797180000000_personal_key', '1797190000000_backup_reason_codes', '1797200000000_backup_keys', '1797160000000_pgboss_v49']);
     expect(await withDb(TARGET, (db) => db.isReady())).toBe(true);

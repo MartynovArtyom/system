@@ -28,6 +28,7 @@ import {
 } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 import { ensurePgTools } from './pg-tools.test.js';
+import type { PgTools } from './backups.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
 if (url === '' && process.env['CI']) {
@@ -127,6 +128,8 @@ describe.skipIf(url === '')('снимок хранилища ключей в к�
   const server = new pg.Client({ connectionString: url });
   const containers: string[] = [];
   let work = '';
+  /** pg_dump и pg_restore версии базы — параметром, не окружением (карточка 2.16). */
+  let pgTools: PgTools;
   let db: Database | undefined;
   /** Настоящий снимок из первого теста: для проверок сбоев подъёма. */
   let snapshotBytes: Uint8Array | undefined;
@@ -138,7 +141,7 @@ describe.skipIf(url === '')('снимок хранилища ключей в к�
 
   async function keysOn(name: string, address: string): Promise<{ db: Database; keys: PersonalKeys; journal: ReturnType<typeof memoryJournal> }> {
     await db?.close();
-    db = openDatabase({ connectionString: urlOf(name) }, { log: quiet });
+    db = openDatabase({ connectionString: urlOf(name) }, { log: quiet, pgTools });
     const journal = memoryJournal();
     return { db, keys: db.openPersonalKeys(journal, { address }), journal };
   }
@@ -157,7 +160,7 @@ describe.skipIf(url === '')('снимок хранилища ключей в к�
     await server.connect();
     work = await mkdtemp(join(tmpdir(), 'system-keys-backup-test-'));
     // pg_dump/pg_restore той же основной версии, что база (#130 7707705218).
-    await ensurePgTools(url, work);
+    pgTools = (await ensurePgTools(url, work)).tools;
   }, 360_000);
 
   afterAll(async () => {
@@ -233,7 +236,7 @@ describe.skipIf(url === '')('снимок хранилища ключей в к�
 
     // Подъём пары (порядок команды restore): хранилище пустое → база из копии → хранилище из снимка.
     expect(await keysInitialized({ address: b.address })).toBe(false);
-    await restoreDatabase({ connectionString: urlOf(SRC) }, dumpFile);
+    await restoreDatabase({ connectionString: urlOf(SRC) }, dumpFile, { tools: pgTools });
     await restoreKeysSnapshot({ address: b.address }, new Uint8Array(await readFile(snapFile)));
 
     ({ keys } = await keysOn(SRC, b.address));
