@@ -17,6 +17,18 @@ export const DEFAULT_BACKUP_DIR = '/var/lib/system/backups';
 /** Имя копии: YYYYMMDDTHHMMSSZ-<полный хеш версии: 40 или 64 знака, как FULL_SHA сервера>.dump (решение #130 7701152559, п. 8). */
 export const BACKUP_NAME = /^\d{8}T\d{6}Z-[0-9a-f]{40}(?:[0-9a-f]{24})?\.dump$/;
 
+/** Снимок хранилища ключей к копии (карточка 2.13): то же имя с окончанием .keys.snap вместо .dump. Пара — одна копия. */
+export const KEYS_SNAP_NAME = /^\d{8}T\d{6}Z-[0-9a-f]{40}(?:[0-9a-f]{24})?\.keys\.snap$/;
+
+export function keysSnapName(backup: string): string {
+  return backup.replace(/\.dump$/, '.keys.snap');
+}
+
+/** Файл Системы в месте копий: копия базы или снимок ключей к ней. */
+export function isBackupFile(name: string): boolean {
+  return BACKUP_NAME.test(name) || KEYS_SNAP_NAME.test(name);
+}
+
 export function backupName(at: Date, version: string): string {
   const iso = at.toISOString(); // 2026-12-14T03:00:00.123Z
   const stamp = `${iso.slice(0, 4)}${iso.slice(5, 7)}${iso.slice(8, 10)}T${iso.slice(11, 13)}${iso.slice(14, 16)}${iso.slice(17, 19)}Z`;
@@ -31,7 +43,7 @@ export interface StoredBackup {
 export interface BackupStore {
   /** Положить файл целиком: копия появляется под своим именем только полной. */
   put(name: string, file: string, signal?: AbortSignal): Promise<void>;
-  /** Копии Системы в месте (только имена по шаблону BACKUP_NAME). */
+  /** Файлы копий Системы в месте: копии базы (BACKUP_NAME) и снимки ключей к ним (KEYS_SNAP_NAME). */
   list(signal?: AbortSignal): Promise<StoredBackup[]>;
   remove(name: string, signal?: AbortSignal): Promise<void>;
   /** Пробная запись и чтение (Т01.11): бросает ошибку с понятной причиной. */
@@ -104,7 +116,7 @@ export function folderStore(dir: string): BackupStore {
       }
       const out: StoredBackup[] = [];
       try {
-        for (const name of names.filter((n) => BACKUP_NAME.test(n))) {
+        for (const name of names.filter(isBackupFile)) {
           out.push({ name, sizeBytes: (await stat(join(dir, name))).size });
         }
       } catch (err) {
@@ -289,7 +301,7 @@ export function s3Store(target: Extract<BackupTarget, { kind: 's3' }>, fetchImpl
         const parsed = parseListV2(await res.text());
         for (const item of parsed.items) {
           const name = prefix === '' ? item.key : item.key.slice(prefix.length + 1);
-          if (BACKUP_NAME.test(name)) out.push({ name, sizeBytes: item.size });
+          if (isBackupFile(name)) out.push({ name, sizeBytes: item.size });
         }
         token = parsed.next;
         if (!token) break;

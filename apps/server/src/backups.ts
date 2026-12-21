@@ -2,7 +2,7 @@
 // База и журнал — в @system/db (шов): место копий, итог, pg_dump. Здесь — HTTP, проверка ввода, пробная запись
 // и сама копия: снять во временный файл, положить в место, оставить последние BACKUP_KEEP.
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -15,9 +15,11 @@ import {
   type Backups,
   type JobQueue,
   type JobRun,
+  type KeysSkipReason,
+  type PersonalKeys,
 } from '@system/db';
 import { canOpenSystem, type WhoAmI } from './auth.js';
-import { BACKUP_NAME, TargetError, backupName, checkEndpoint, storeFor, type BackupStore } from './backup-store.js';
+import { BACKUP_NAME, KEYS_SNAP_NAME, TargetError, backupName, checkEndpoint, keysSnapName, storeFor, type BackupStore } from './backup-store.js';
 import { HttpError, readJson } from './http.js';
 
 export const BACKUPS_API = '/api/system/backups';
@@ -40,6 +42,43 @@ export interface BackupDeps {
   /** Место по описанию (для тестов — подмена). */
   readonly storeFor?: (target: BackupTarget, dir: string) => BackupStore;
   readonly now?: () => Date;
+  /** Хранилище ключей личного (карточка 2.13): снимок кладётся рядом с копией. Нет хранилища — снимка нет (none). */
+  readonly keys?: Pick<PersonalKeys, 'snapshot'>;
+}
+
+/**
+ * Коды причин, по которым снимок хранилища ключей не вошёл в копию (карточка 2.13; закрытый список, экран — по #143).
+ * Копия базы при этом удалась: причина — отдельно от error и cleanupError.
+ */
+export const KEYS_REASON_CODES = ['closed', 'foreign', 'old-policy', 'unavailable', 'write-failed'] as const satisfies readonly (KeysSkipReason | 'write-failed')[];
+export type KeysReasonCode = (typeof KEYS_REASON_CODES)[number];
+type KeysOutcome = { readonly state: 'included' | 'none' } | { readonly state: 'skipped'; readonly reason: KeysReasonCode };
+
+/**
+ * Снимок хранилища ключей рядом с записанной копией базы. Снимается после копии базы: ключ человека, созданный между
+ * ними, в снимок попадает, а данных, зашифрованных ключом, которого нет в снимке, в копии базы быть не может.
+ */
+async function putKeysSnapshot(deps: BackupDeps, store: BackupStore, name: string, work: string, signal: AbortSignal): Promise<KeysOutcome> {
+  if (!deps.keys) return { state: 'none' };
+  let snap;
+  try {
+    snap = await deps.keys.snapshot(signal);
+  } catch (err) {
+    console.error(`копии: снимок ключей к ${name} не снят: ${messageOf(err)}`);
+    return { state: 'skipped', reason: 'unavailable' };
+  }
+  if (snap.state !== 'included') return snap;
+  const snapName = keysSnapName(name);
+  try {
+    const file = join(work, snapName);
+    await writeFile(file, snap.bytes, { mode: 0o600 });
+    await store.put(snapName, file, signal);
+    return { state: 'included' };
+  } catch (err) {
+    console.error(`копии: копия ${name} записана, снимок ключей к ней — нет: ${messageOf(err)}`);
+    await store.remove(snapName, signal).catch(() => undefined);
+    return { state: 'skipped', reason: 'write-failed' };
+  }
 }
 
 /**
@@ -111,11 +150,18 @@ export async function runBackup(deps: BackupDeps, run: Pick<JobRun, 'actor' | 's
       });
       throw err;
     }
+    const keys = await putKeysSnapshot(deps, store, name, work, run.signal);
     let cleanup: Reason | undefined;
     try {
-      const all = (await store.list(run.signal)).filter((b) => BACKUP_NAME.test(b.name));
-      const old = all.slice(0, Math.max(0, all.length - BACKUP_KEEP)).filter((b) => b.name !== name);
-      for (const b of old) await store.remove(b.name, run.signal);
+      // Пара «копия + снимок ключей» — одна копия (#154 п. 2): хранятся последние BACKUP_KEEP копий, снимок удаляется
+      // вместе со своей копией; снимок без копии (осиротевший после сбоя) удаляется тоже.
+      const files = (await store.list(run.signal)).map((b) => b.name).sort();
+      const dumps = files.filter((n) => BACKUP_NAME.test(n));
+      const keep = new Set([...dumps.slice(Math.max(0, dumps.length - BACKUP_KEEP)), name]);
+      for (const dump of dumps.filter((n) => !keep.has(n))) await store.remove(dump, run.signal);
+      for (const snap of files.filter((n) => KEYS_SNAP_NAME.test(n) && !keep.has(n.replace(/\.keys\.snap$/, '.dump')))) {
+        await store.remove(snap, run.signal);
+      }
     } catch (err) {
       cleanup = reasonOf(err, 'failed', run.signal.aborted);
       console.error(`копии: копия ${name} записана, старые не удалены: ${cleanup.reason}`);
@@ -123,7 +169,7 @@ export async function runBackup(deps: BackupDeps, run: Pick<JobRun, 'actor' | 's
     const cleanupFields = cleanup
       ? { cleanupError: cleanup.reason, cleanupErrorCode: cleanup.code, ...(cleanup.detail ? { cleanupErrorDetail: cleanup.detail } : {}) }
       : {};
-    await deps.backups.recordResult({ name, sizeBytes, ok: true, ...cleanupFields }, run.actor);
+    await deps.backups.recordResult({ name, sizeBytes, ok: true, ...cleanupFields, keys }, run.actor);
   } finally {
     await rm(work, { recursive: true, force: true });
   }
@@ -157,6 +203,10 @@ function lastView(last: BackupLast | null): Record<string, unknown> | null {
     out['cleanupError'] = last.cleanupError;
     out['cleanupErrorCode'] = last.cleanupErrorCode ?? 'failed';
     out['cleanupErrorDetail'] = last.cleanupErrorCode ? last.cleanupErrorDetail : last.cleanupError;
+  }
+  // Вошли ли ключи (карточка 2.13); у копий до 2.13 поля нет — экран ничего не показывает.
+  if (last.ok && last.keysState) {
+    out['keys'] = last.keysState === 'skipped' ? { state: 'skipped', reason: last.keysReason ?? 'unavailable' } : { state: last.keysState };
   }
   return out;
 }
