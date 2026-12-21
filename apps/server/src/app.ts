@@ -14,7 +14,8 @@ import {
   type UserLanguageStore,
 } from './appearance.js';
 // Клиент базы и SQL живут в @system/db (шов, карточка 1.1); здесь — функции и типы, которые он отдаёт.
-import { journalOptionsFromEnv, type Database, type JobQueue, type PersonalKeys } from '@system/db';
+import { journalOptionsFromEnv, type Database, type JobQueue, type LlmConnections, type PersonalKeys } from '@system/db';
+import type { AdapterOptions } from '@system/models';
 import { canOpenSystem, nobody, whoAmIFromSession, type WhoAmI } from './auth.js';
 import { createRoutes, type Routes } from './routes.js';
 import { DEFAULT_BRAND, sendManifest, sendServiceWorker } from './pwa.js';
@@ -23,6 +24,7 @@ import { dbTileStore, memoryTileStore, saveTiles, tilesFor, type TileStore } fro
 import { handleJournal, isJournalPath, type JournalReader } from './journal.js';
 import { defineSelftest, handleJobs, isJobsPath } from './jobs.js';
 import { createPersonalKeyRoutes, isPersonalKeyPath, notifyIfPersonalClosed } from './personal-key.js';
+import { createLlmConnectionRoutes, isLlmConnectionsPath } from './llm-connections.js';
 import { sendMail } from '@system/mail';
 import { DEFAULT_BACKUP_DIR } from './backup-store.js';
 import { defineBackupJob, handleBackups, isBackupsPath, scheduleBackups, type BackupDeps } from './backups.js';
@@ -69,9 +71,16 @@ export interface HandlerOptions {
   personalKeys?: PersonalKeys;
   /** Резервные копии (карточка 2.5); без них /api/system/backups отвечает 503. */
   backups?: BackupDeps;
+  /** Подключения к моделям (карточка 3.2); без них /api/me/llm-connections отвечает 503. */
+  llmConnections?: LlmConnections;
+  /** Запросы к поставщикам моделей: в модульных тестах — записанные ответы. */
+  modelAdapterOptions?: AdapterOptions;
   /** Прошла ли установка (есть Мастер). Без неё установка считается прошедшей. */
   installed?: () => Promise<boolean>;
 }
+
+/** Отказ поставщика модели: его подробности в лог не идут. */
+const isModelErrorLike = (err: unknown): boolean => (err as { code?: unknown } | null)?.code === 'MODEL_ERROR';
 
 interface Ctx {
   version: string;
@@ -262,6 +271,12 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
   const webDir = options.webDir;
   const installed = options.installed ?? (async () => true);
   const personalKeyRoute = createPersonalKeyRoutes({ keys: options.personalKeys, whoAmI: ctx.whoAmI });
+  const llmRoute = createLlmConnectionRoutes({
+    llm: options.llmConnections,
+    keys: options.personalKeys,
+    whoAmI: ctx.whoAmI,
+    ...(options.modelAdapterOptions ? { adapterOptions: options.modelAdapterOptions } : {}),
+  });
   return (req, res) => {
     const path = new URL(req.url ?? '/', 'http://localhost').pathname;
     const method = req.method ?? 'GET';
@@ -297,6 +312,16 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     if (isPersonalKeyPath(path)) {
       personalKeyRoute(req, res, path, method).catch((err: unknown) => {
         console.error(err instanceof Error ? err.message : 'ключ личного: ошибка');
+        if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+        else res.end();
+      });
+      return;
+    }
+
+    // Подключения к моделям: свои у каждого вошедшего (карточка 3.2). В лог — только факт, без подробностей запроса.
+    if (isLlmConnectionsPath(path)) {
+      llmRoute(req, res, path, method).catch((err: unknown) => {
+        console.error(isModelErrorLike(err) ? 'подключения к моделям: отказ поставщика' : 'подключения к моделям: ошибка');
         if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
         else res.end();
       });
@@ -529,6 +554,7 @@ export async function startServer(
       jobs,
       ...(personalKeys ? { personalKeys } : {}),
       backups,
+      llmConnections: db.openLlmConnections(journal, personalKeys),
       installed: () => auth.hasMaster(),
     }),
   );

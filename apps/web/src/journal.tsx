@@ -20,6 +20,9 @@ export const JOURNAL_ACTIONS = [
   'install.recovery-code-reissued',
   'auth.recovery-code-revoked',
   'auth.password-changed',
+  'llm-connection.created',
+  'llm-connection.deleted',
+  'llm-connection.default-model-changed',
   'thing.created',
   'thing.changed',
   'thing.access-granted',
@@ -89,6 +92,8 @@ export const JOURNAL_FIELDS = [
   'cleanup-error',
   'backup-vault',
   'vault-reason',
+  'provider',
+  'model',
 ] as const;
 export const JOURNAL_VALUES = [
   'none',
@@ -136,7 +141,7 @@ export const JOURNAL_VALUES = [
   'unavailable',
   'write-failed',
 ] as const;
-export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup'] as const;
+export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */
 export const JOURNAL_SETTINGS = ['mail', 'login', 'login-google', 'login-microsoft', 'appearance', 'backup-target'] as const;
 export const JOURNAL_VIA = ['agent', 'process', 'system'] as const;

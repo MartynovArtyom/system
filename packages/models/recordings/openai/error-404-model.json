@@ -1,0 +1,18 @@
+{
+  "source": "OpenAI, error codes: https://platform.openai.com/docs/guides/error-codes",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions"
+  },
+  "response": {
+    "status": 404,
+    "json": {
+      "error": {
+        "message": "The model `gpt-missing` does not exist or you do not have access to it.",
+        "type": "invalid_request_error",
+        "param": null,
+        "code": "model_not_found"
+      }
+    }
+  }
+}

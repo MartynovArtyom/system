@@ -1,0 +1,112 @@
+// Слой моделей (карточка 3.2; Т02.01–03, Т02.19): общий вид запроса и ответа в формате Системы.
+// Части сообщения — формат версии 1 из карточки 3.1 (#183): text, tool-call, tool-result, reasoning.
+// Адаптер поставщика переводит этот вид в запрос своего API и обратно; история остаётся в формате Системы.
+
+/** Поставщики общего вида. google и openai-compatible принимает карточка 3.6; адаптеры здесь — anthropic и openai. */
+export const PROVIDERS = ['anthropic', 'openai', 'google', 'openai-compatible'] as const;
+export type Provider = (typeof PROVIDERS)[number];
+
+export interface TextPart {
+  readonly type: 'text';
+  readonly text: string;
+}
+
+export interface ToolCallPart {
+  readonly type: 'tool-call';
+  /** id вызова у поставщика: внутри чата уникален. */
+  readonly id: string;
+  readonly name: string;
+  readonly args: Readonly<Record<string, unknown>>;
+}
+
+export interface ToolResultPart {
+  readonly type: 'tool-result';
+  readonly callId: string;
+  readonly isError: boolean;
+  readonly parts: readonly TextPart[];
+}
+
+/** Рассуждение модели. opaque — данные одного поставщика (подпись и т. п.); адаптер другого поставщика часть пропускает. */
+export interface ReasoningPart {
+  readonly type: 'reasoning';
+  readonly text: string;
+  readonly opaque?: { readonly provider: Provider; readonly data: string };
+}
+
+export type Part = TextPart | ToolCallPart | ToolResultPart | ReasoningPart;
+
+/** Роли сообщений Системы (#183): person — человек, agent — модель, system — указания, tool — результаты инструментов. */
+export type Role = 'person' | 'agent' | 'system' | 'tool';
+
+export interface ModelMessage {
+  readonly role: Role;
+  readonly parts: readonly Part[];
+}
+
+/** Инструмент, который модель может вызвать: имя, описание и JSON Schema аргументов. */
+export interface ToolSpec {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: Readonly<Record<string, unknown>>;
+}
+
+export interface ModelRequest {
+  /** id модели у поставщика. */
+  readonly model: string;
+  readonly messages: readonly ModelMessage[];
+  readonly tools?: readonly ToolSpec[];
+  /** Предел ответа в единицах поставщика (токенах). По умолчанию 8192. */
+  readonly maxOutputUnits?: number;
+  /** Остановка человеком: поток завершается событием stopped с тем, что успело прийти. */
+  readonly signal?: AbortSignal;
+}
+
+/** Расход по ответу. extra — что поставщик отдал сверх входа и выхода (кеш и т. п.), как есть; ложится в usageExtra (3.1). */
+export interface Usage {
+  readonly inputUnits: number;
+  readonly outputUnits: number;
+  readonly extra: Readonly<Record<string, unknown>> | null;
+}
+
+/** Почему модель закончила: end — сама, tool-calls — ждёт результатов инструментов, max-units — упёрлась в предел. */
+export type FinishReason = 'end' | 'tool-calls' | 'max-units' | 'other';
+
+export type StreamEvent =
+  | { readonly type: 'text-delta'; readonly text: string }
+  | { readonly type: 'reasoning-delta'; readonly text: string }
+  | { readonly type: 'tool-call'; readonly part: ToolCallPart }
+  /** Ответ завершён: части в формате Системы, расход, причина. */
+  | { readonly type: 'done'; readonly parts: readonly Part[]; readonly usage: Usage; readonly finish: FinishReason }
+  /** Остановлено человеком: то, что успело прийти; расход известен частично. */
+  | { readonly type: 'stopped'; readonly parts: readonly Part[]; readonly usage: Usage };
+
+export interface ModelInfo {
+  readonly id: string;
+  readonly name: string;
+}
+
+export interface ModelAdapter {
+  readonly provider: Provider;
+  /** Проверить ключ: успех — ничего, отказ — ModelError с причиной. */
+  check(): Promise<void>;
+  /** Модели, доступные по ключу, по id. */
+  listModels(): Promise<readonly ModelInfo[]>;
+  /** Потоковый ответ. Отказ поставщика — ModelError (и до первого события, и посреди потока). */
+  stream(request: ModelRequest): AsyncIterable<StreamEvent>;
+}
+
+/** Подключение для адаптера: ключ уже расшифрован вызывающим и живёт только в памяти. */
+export interface ConnectionSecret {
+  readonly provider: Provider;
+  readonly key: string;
+  readonly baseUrl?: string | null;
+}
+
+export interface AdapterOptions {
+  /** fetch для запросов поставщику (в тестах — записанные ответы). */
+  readonly fetch?: typeof fetch;
+  /** Предел ожидания проверки ключа и списка моделей, мс (по умолчанию 15 с). */
+  readonly timeoutMs?: number;
+  /** Предел ожидания потокового ответа целиком, мс (по умолчанию 10 мин). */
+  readonly streamTimeoutMs?: number;
+}

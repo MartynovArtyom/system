@@ -1,0 +1,895 @@
+// Агенты, чаты и сообщения (карточка 3.1; Т05.03, Т05.05, Т08.22, Т11.04; ADR Р1, Р6, Р7). Схема подтверждена
+// тимлидом в #183 (комментарии 7904630049 и 7904637004).
+// Агент и чат — вещи (thing): «кто открывает» решает то же условие opens, что у вещей (Т11.03). Личный чат —
+// «личное по происхождению»: его открывает только владелец, ни Мастер, ни роль (Т08.22).
+// Сообщение хранится в формате Системы, не поставщика: роль, упорядоченные части, кто ответил, расход, состояние.
+// Содержимое личного чата (части сообщений и название) шифруется ключом личного владельца (карточка 2.4) и
+// открытым текстом в базе не лежит. Хранилище заперто — PersonalClosedError, ключа нет — PersonalAbsentError,
+// хранилище не отвечает — KeysUnavailableError (те же ошибки шва, что у 2.4).
+import type pg from 'pg';
+import { isUuid, type JsonValue, type Journal, type JournalActor, type FieldChange } from './journal.js';
+import { KeysUnavailableError, type PersonalKeys } from './personal-key.js';
+import { opens } from './things.js';
+
+/** Версия формата содержимого сообщения. Новая часть или поле — новая версия миграцией в два шага (решение этапа 3). */
+export const MESSAGE_FORMAT_VERSION = 1;
+
+export const MESSAGE_ROLES = ['person', 'agent', 'system', 'tool'] as const;
+export type MessageRole = (typeof MESSAGE_ROLES)[number];
+
+/** streaming — ответ ещё идёт; done — завершено; stopped — остановлено человеком; error — ошибка с причиной. */
+export const MESSAGE_STATUSES = ['streaming', 'done', 'stopped', 'error'] as const;
+export type MessageStatus = (typeof MESSAGE_STATUSES)[number];
+
+/** Причины ошибки ответа — закрытый список (карточка 3.8 может расширить). */
+export const MESSAGE_ERROR_REASONS = [
+  'provider-unavailable',
+  'model-unavailable',
+  'rate-limited',
+  'bad-key',
+  'no-funds',
+  // Только предел трат Системы (карточка 3.9); предел запросов поставщика — rate-limited (решение #183, 7904661608).
+  'limit-reached',
+  'interrupted',
+  'other',
+] as const;
+export type MessageErrorReason = (typeof MESSAGE_ERROR_REASONS)[number];
+
+export const MODEL_PROVIDERS = ['anthropic', 'openai', 'google', 'openai-compatible'] as const;
+export type ModelProvider = (typeof MODEL_PROVIDERS)[number];
+
+/** Пределы шва (не строки ТЗ; названы в #183). */
+export const MAX_PART_TEXT = 1024 * 1024;
+export const MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
+export const MAX_PARTS = 1000;
+export const MAX_NAME = 200;
+export const MAX_CHAT_TITLE = 300;
+export const DEFAULT_PAGE = 50;
+export const MAX_PAGE = 200;
+
+/** Часть результата инструмента; в версии 1 — только текст. */
+export interface ToolResultTextPart {
+  readonly type: 'text';
+  readonly text: string;
+}
+
+export type MessagePart =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'tool-call'; readonly id: string; readonly name: string; readonly args: { readonly [key: string]: JsonValue } }
+  | { readonly type: 'tool-result'; readonly callId: string; readonly isError: boolean; readonly parts: readonly ToolResultTextPart[] }
+  /**
+   * Рассуждение модели. opaque — непрозрачные данные одного поставщика (подпись, скрытое рассуждение); адаптер
+   * другого поставщика часть пропускает. Есть хотя бы одно из text и opaque.
+   */
+  | {
+      readonly type: 'reasoning';
+      readonly text?: string;
+      readonly opaque?: { readonly provider: ModelProvider; readonly data: string };
+    };
+
+/** Кто ответил (у сообщений агента). */
+export interface Responder {
+  readonly connectionId: string | null;
+  readonly provider: ModelProvider | null;
+  readonly model: string | null;
+}
+
+/** Расход, как его отдал поставщик. extra — то, что сверх входных и выходных единиц (кеш и т. п.), как есть. */
+export interface Usage {
+  readonly input: number | null;
+  readonly output: number | null;
+  readonly extra: { readonly [key: string]: JsonValue } | null;
+}
+
+export interface Agent {
+  readonly id: string;
+  readonly ownerId: string;
+  /** Имя; у агента по умолчанию — код DEFAULT_AGENT_NAME (экран показывает его на языке человека). */
+  readonly name: string;
+  readonly connectionId: string | null;
+  readonly model: string | null;
+  readonly isDefault: boolean;
+  readonly createdAt: Date;
+}
+
+/** Имя агента по умолчанию — код, а не фраза: язык выбирает экран. */
+export const DEFAULT_AGENT_NAME = 'agent';
+/** thing.title личного чата: настоящее название зашифровано (chat.titleSealed). */
+export const SEALED_CHAT_TITLE = 'chat';
+
+export interface Chat {
+  readonly id: string;
+  readonly ownerId: string;
+  readonly agentId: string;
+  readonly personal: boolean;
+  /** Название; null — не задано или личное закрыто (titleHidden). */
+  readonly title: string | null;
+  /** true — название есть, но не расшифровано: хранилище заперто или недоступно (только в списке). */
+  readonly titleHidden: boolean;
+  readonly connectionId: string | null;
+  readonly model: string | null;
+  readonly createdAt: Date;
+  readonly lastMessageAt: Date | null;
+}
+
+export interface ChatMessage {
+  readonly id: string;
+  readonly chatId: string;
+  readonly seq: number;
+  readonly role: MessageRole;
+  readonly authorId: string | null;
+  readonly status: MessageStatus;
+  readonly errorReason: MessageErrorReason | null;
+  readonly responder: Responder;
+  readonly usage: Usage;
+  readonly formatVersion: number;
+  readonly parts: MessagePart[];
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+}
+
+export interface NewMessage {
+  readonly role: unknown;
+  readonly parts: unknown;
+  /** По умолчанию done; ответ агента в потоке — streaming. */
+  readonly status?: unknown;
+  readonly errorReason?: unknown;
+  readonly responder?: unknown;
+  readonly usage?: unknown;
+}
+
+/** Правка сообщения, пока оно идёт (поток, «стоп», ошибка). Что не передано — не меняется. */
+export interface MessagePatch {
+  readonly parts?: unknown;
+  readonly status?: unknown;
+  readonly errorReason?: unknown;
+  readonly responder?: unknown;
+  readonly usage?: unknown;
+}
+
+/**
+ * not-found — нет такого или человек не видит (ответ одинаковый: кто не видит, не узнаёт, что есть);
+ * forbidden — видит, но писать не может; finished — сообщение уже не «идёт», правка не принимается.
+ */
+export type ChatError =
+  | 'not-found'
+  | 'forbidden'
+  | 'finished'
+  | 'bad-name'
+  | 'bad-title'
+  | 'bad-personal'
+  | 'bad-agent'
+  | 'bad-role'
+  | 'bad-parts'
+  | 'bad-status'
+  | 'bad-reason'
+  | 'bad-responder'
+  | 'bad-usage'
+  | 'bad-cursor'
+  | 'too-large';
+
+export type ChatResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: ChatError };
+
+export interface MessagePage {
+  /** От новых к старым. */
+  readonly messages: ChatMessage[];
+  /** Курсор следующей (более старой) страницы: передать как before; null — дальше нет. */
+  readonly nextBefore: number | null;
+}
+
+export interface ChatPage {
+  readonly chats: Chat[];
+  readonly nextCursor: string | null;
+}
+
+export interface Chats {
+  /** Агент по умолчанию человека; при первом обращении создаётся (пишется в журнал). */
+  defaultAgent(actor: JournalActor): Promise<Agent>;
+  createAgent(actor: JournalActor, input: { readonly name: unknown }): Promise<ChatResult<Agent>>;
+  /** Свои агенты человека. */
+  listAgents(actor: JournalActor): Promise<Agent[]>;
+  /** Чат с агентом человека (без agentId — агент по умолчанию); личный по умолчанию. Пишется в журнал без названия личного. */
+  createChat(
+    actor: JournalActor,
+    input?: { readonly agentId?: unknown; readonly title?: unknown; readonly personal?: unknown },
+  ): Promise<ChatResult<Chat>>;
+  /** Чаты, которые человек открывает, от последнего сообщения к первому. Название личного — если хранилище открыто. */
+  listChats(actor: JournalActor, options?: { readonly cursor?: string; readonly limit?: number }): Promise<ChatResult<ChatPage>>;
+  getChat(actor: JournalActor, chatId: string): Promise<ChatResult<Chat>>;
+  /** Добавить сообщение (пишет владелец чата). */
+  appendMessage(actor: JournalActor, chatId: string, message: NewMessage): Promise<ChatResult<{ readonly id: string; readonly seq: number }>>;
+  /** Поправить сообщение, пока оно «идёт»; после завершения — finished. */
+  updateMessage(actor: JournalActor, messageId: string, patch: MessagePatch): Promise<ChatResult<ChatMessage>>;
+  /** Одно сообщение чата по id; права те же, что у чтения страницы (решение #183, 7904848034). */
+  getMessage(actor: JournalActor, chatId: string, messageId: string): Promise<ChatResult<ChatMessage>>;
+  /**
+   * Служебное, без человека, для старта сервера: все сообщения «идёт» → «ошибка» с причиной interrupted; возвращает
+   * их число. Содержимое не читает и не расшифровывает (работает при запертом хранилище), в журнал не пишет.
+   */
+  interruptStreaming(): Promise<number>;
+  /** История страницами от новых к старым: before — seq, раньше которого брать. */
+  readMessages(
+    actor: JournalActor,
+    chatId: string,
+    options?: { readonly before?: number; readonly limit?: number },
+  ): Promise<ChatResult<MessagePage>>;
+}
+
+// ---------- Проверка формата ----------
+
+const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
+const has = <T extends readonly string[]>(list: T, v: unknown): v is T[number] => typeof v === 'string' && (list as readonly string[]).includes(v);
+
+function shortText(v: unknown, max: number): v is string {
+  return typeof v === 'string' && v.length >= 1 && v.length <= max;
+}
+
+function isJson(v: unknown, depth = 0): v is JsonValue {
+  if (depth > 32) return false;
+  if (v === null || typeof v === 'string' || typeof v === 'boolean') return true;
+  if (typeof v === 'number') return Number.isFinite(v);
+  if (Array.isArray(v)) return v.every((x) => isJson(x, depth + 1));
+  if (isObject(v)) return Object.values(v).every((x) => isJson(x, depth + 1));
+  return false;
+}
+
+function textPart(v: unknown): ToolResultTextPart | null {
+  if (!isObject(v) || v['type'] !== 'text' || typeof v['text'] !== 'string' || v['text'].length > MAX_PART_TEXT) return null;
+  if (Object.keys(v).some((k) => k !== 'type' && k !== 'text')) return null;
+  return { type: 'text', text: v['text'] };
+}
+
+function onlyKeys(v: Record<string, unknown>, keys: readonly string[]): boolean {
+  return Object.keys(v).every((k) => keys.includes(k));
+}
+
+/** Одна часть версии 1; неизвестный вид или лишнее поле — null. */
+function part(v: unknown): MessagePart | null {
+  if (!isObject(v)) return null;
+  switch (v['type']) {
+    case 'text':
+      return textPart(v);
+    case 'tool-call': {
+      if (!onlyKeys(v, ['type', 'id', 'name', 'args'])) return null;
+      const { id, name, args } = v;
+      if (!shortText(id, MAX_NAME) || !shortText(name, MAX_NAME) || !isObject(args) || !isJson(args)) return null;
+      return { type: 'tool-call', id, name, args: args as { [key: string]: JsonValue } };
+    }
+    case 'tool-result': {
+      if (!onlyKeys(v, ['type', 'callId', 'isError', 'parts'])) return null;
+      const { callId, isError, parts } = v;
+      if (!shortText(callId, MAX_NAME) || typeof isError !== 'boolean' || !Array.isArray(parts) || parts.length > MAX_PARTS) return null;
+      const inner = parts.map(textPart);
+      if (inner.some((p) => p === null)) return null;
+      return { type: 'tool-result', callId, isError, parts: inner as ToolResultTextPart[] };
+    }
+    case 'reasoning': {
+      if (!onlyKeys(v, ['type', 'text', 'opaque'])) return null;
+      const { text, opaque } = v;
+      if (text !== undefined && (typeof text !== 'string' || text.length > MAX_PART_TEXT)) return null;
+      let sealed: { provider: ModelProvider; data: string } | undefined;
+      if (opaque !== undefined) {
+        if (!isObject(opaque) || !onlyKeys(opaque, ['provider', 'data'])) return null;
+        const { provider, data } = opaque;
+        if (!has(MODEL_PROVIDERS, provider) || typeof data !== 'string' || data.length > MAX_PART_TEXT) return null;
+        sealed = { provider, data };
+      }
+      if (text === undefined && sealed === undefined) return null;
+      return { type: 'reasoning', ...(text !== undefined ? { text } : {}), ...(sealed ? { opaque: sealed } : {}) };
+    }
+    default:
+      return null;
+  }
+}
+
+/** Части сообщения версии 1; что-то не так — null. Пустой список допустим (ответ, который ещё не начался). */
+export function parseParts(v: unknown): MessagePart[] | null {
+  if (!Array.isArray(v) || v.length > MAX_PARTS) return null;
+  const out = v.map(part);
+  return out.some((p) => p === null) ? null : (out as MessagePart[]);
+}
+
+/** Содержимое сообщения в базе: { parts } в формате версии formatVersion. Неизвестная версия — ошибка шва. */
+function decodeContent(version: number, content: unknown): MessagePart[] {
+  if (version !== MESSAGE_FORMAT_VERSION) throw new Error(`чат: неизвестная версия формата сообщения ${version}`);
+  const parts = isObject(content) ? parseParts(content['parts']) : null;
+  if (parts === null) throw new Error('чат: содержимое сообщения не в формате версии 1');
+  return parts;
+}
+
+function parseResponder(v: unknown): Responder | null {
+  if (v === undefined || v === null) return { connectionId: null, provider: null, model: null };
+  if (!isObject(v) || !onlyKeys(v, ['connectionId', 'provider', 'model'])) return null;
+  const connectionId = v['connectionId'] ?? null;
+  const provider = v['provider'] ?? null;
+  const model = v['model'] ?? null;
+  if (connectionId !== null && !(typeof connectionId === 'string' && isUuid(connectionId))) return null;
+  if (provider !== null && !has(MODEL_PROVIDERS, provider)) return null;
+  if (model !== null && !shortText(model, MAX_NAME)) return null;
+  return { connectionId: connectionId as string | null, provider: provider as ModelProvider | null, model: model as string | null };
+}
+
+function units(v: unknown): v is number | null {
+  return v === null || (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0);
+}
+
+function parseUsage(v: unknown): Usage | null {
+  if (v === undefined || v === null) return { input: null, output: null, extra: null };
+  if (!isObject(v) || !onlyKeys(v, ['input', 'output', 'extra'])) return null;
+  const input = v['input'] ?? null;
+  const output = v['output'] ?? null;
+  const extra = v['extra'] ?? null;
+  if (!units(input) || !units(output)) return null;
+  if (extra !== null && !(isObject(extra) && isJson(extra) && JSON.stringify(extra).length <= 16 * 1024)) return null;
+  return { input, output, extra: extra as { [key: string]: JsonValue } | null };
+}
+
+function cleanText(v: unknown, max: number): string | null {
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  return t.length >= 1 && t.length <= max ? t : null;
+}
+
+// ---------- Строки базы ----------
+
+interface AgentRow {
+  id: string;
+  ownerId: string;
+  name: string;
+  connectionId: string | null;
+  model: string | null;
+  isDefault: boolean;
+  createdAt: Date;
+}
+
+const AGENT_COLUMNS = `a."id", a."ownerId", t."title" AS "name", a."connectionId", a."model", a."isDefault", a."createdAt"`;
+const toAgent = (r: AgentRow): Agent => ({ ...r });
+
+interface ChatRow {
+  id: string;
+  ownerId: string;
+  agentId: string;
+  personal: boolean;
+  plainTitle: string;
+  titleSealed: Buffer | null;
+  connectionId: string | null;
+  model: string | null;
+  createdAt: Date;
+  lastMessageAt: Date | null;
+}
+
+const CHAT_COLUMNS = `c."id", c."ownerId", c."agentId", c."personal", t."title" AS "plainTitle", c."titleSealed",
+  c."connectionId", c."model", c."createdAt", c."lastMessageAt"`;
+
+interface MessageRow {
+  id: string;
+  chatId: string;
+  seq: string;
+  role: MessageRole;
+  authorId: string | null;
+  status: MessageStatus;
+  errorReason: MessageErrorReason | null;
+  connectionId: string | null;
+  provider: ModelProvider | null;
+  model: string | null;
+  inputUnits: string | null;
+  outputUnits: string | null;
+  usageExtra: { [key: string]: JsonValue } | null;
+  formatVersion: number;
+  sealed: Buffer | null;
+  parts: unknown;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const MESSAGE_COLUMNS = `m."id", m."chatId", m."seq", m."role", m."authorId", m."status", m."errorReason", m."connectionId",
+  m."provider", m."model", m."inputUnits", m."outputUnits", m."usageExtra", m."formatVersion", m."sealed", m."parts",
+  m."createdAt", m."updatedAt"`;
+
+function toMessage(r: MessageRow, parts: MessagePart[]): ChatMessage {
+  return {
+    id: r.id,
+    chatId: r.chatId,
+    seq: Number(r.seq),
+    role: r.role,
+    authorId: r.authorId,
+    status: r.status,
+    errorReason: r.errorReason,
+    responder: { connectionId: r.connectionId, provider: r.provider, model: r.model },
+    usage: {
+      input: r.inputUnits === null ? null : Number(r.inputUnits),
+      output: r.outputUnits === null ? null : Number(r.outputUnits),
+      extra: r.usageExtra,
+    },
+    formatVersion: r.formatVersion,
+    parts,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+  };
+}
+
+/**
+ * Курсор списка чатов: время последнего сообщения (или создания) и id — непрозрачная строка. Время — строкой из базы
+ * с микросекундами (UTC, SORT_AT_TEXT), без JS Date: Date режет до миллисекунд, и чат между усечённым и настоящим
+ * временем последней строки страницы пропал бы (возврат робота, решение #183, 7906756651).
+ */
+const CURSOR_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+
+function encodeCursor(at: string, id: string): string {
+  return Buffer.from(JSON.stringify([at, id]), 'utf8').toString('base64url');
+}
+
+function decodeCursor(cursor: string): { at: string; id: string } | null {
+  try {
+    const v: unknown = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+    if (!Array.isArray(v) || v.length !== 2 || typeof v[0] !== 'string' || typeof v[1] !== 'string' || !isUuid(v[1])) return null;
+    if (!CURSOR_AT.test(v[0]) || Number.isNaN(new Date(v[0]).getTime())) return null;
+    return { at: v[0], id: v[1] };
+  } catch {
+    return null;
+  }
+}
+
+/** Время сортировки списка чатов строкой с микросекундами в UTC — для курсора. */
+const SORT_AT = `coalesce(c."lastMessageAt", c."createdAt")`;
+const SORT_AT_TEXT = `to_char(${SORT_AT} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+
+/** Размер страницы: не число, не конечное или вне 1…MAX_PAGE — по умолчанию или до границы (решение #183, 7906266942). */
+export function pageLimit(v: unknown): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return DEFAULT_PAGE;
+  return Math.min(Math.max(Math.trunc(v), 1), MAX_PAGE);
+}
+
+const isUniqueViolation = (err: unknown): boolean => (err as { code?: unknown } | null)?.code === '23505';
+
+export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys): Chats {
+  const person = (actor: JournalActor) => ({ id: actor.id, label: actor.email });
+
+  function vault(): PersonalKeys {
+    if (!keys) throw new KeysUnavailableError('не подключено');
+    return keys;
+  }
+
+  async function seal(ownerId: string, value: unknown): Promise<Buffer> {
+    return Buffer.from(await vault().encryptPersonal(ownerId, new Uint8Array(Buffer.from(JSON.stringify(value), 'utf8'))));
+  }
+
+  async function unsealMany(ownerId: string, items: readonly Buffer[]): Promise<unknown[]> {
+    if (items.length === 0) return [];
+    const plain = await vault().decryptPersonalMany(ownerId, items.map((b) => new Uint8Array(b)));
+    return plain.map((p) => JSON.parse(Buffer.from(p).toString('utf8')) as unknown);
+  }
+
+  async function inTransaction<T>(work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await work(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** Мастер — тот, кого записал установщик (как в things.ts); решает ядро. */
+  async function isMaster(q: pg.Pool | pg.PoolClient, personId: string): Promise<boolean> {
+    const r = await q.query<{ masterUserId: string }>('SELECT "masterUserId" FROM "installation"');
+    return r.rows[0]?.masterUserId === personId;
+  }
+
+  /** Чат, если человек его открывает (правило вещей); иначе null. */
+  async function lookupChat(q: pg.Pool | pg.PoolClient, actor: JournalActor, chatId: string, lock = false): Promise<ChatRow | null> {
+    if (!isUuid(chatId) || !isUuid(actor.id)) return null;
+    const master = await isMaster(q, actor.id);
+    const r = await q.query<ChatRow>(
+      `SELECT ${CHAT_COLUMNS} FROM "chat" c JOIN "thing" t ON t."id" = c."id"
+       WHERE c."id" = $1 AND ${opens('t', '$2', '$3')}${lock ? ' FOR UPDATE OF c' : ''}`,
+      [chatId, actor.id, master],
+    );
+    return r.rows[0] ?? null;
+  }
+
+  async function chatOf(r: ChatRow): Promise<Chat> {
+    let title: string | null = r.personal ? null : r.plainTitle;
+    if (r.personal && r.titleSealed !== null) {
+      const [v] = await unsealMany(r.ownerId, [r.titleSealed]);
+      title = typeof v === 'string' ? v : null;
+    }
+    return {
+      id: r.id,
+      ownerId: r.ownerId,
+      agentId: r.agentId,
+      personal: r.personal,
+      title,
+      titleHidden: false,
+      connectionId: r.connectionId,
+      model: r.model,
+      createdAt: r.createdAt,
+      lastMessageAt: r.lastMessageAt,
+    };
+  }
+
+  async function insertAgent(client: pg.PoolClient, actor: JournalActor, name: string, isDefault: boolean): Promise<Agent> {
+    const t = await client.query<{ id: string }>(
+      `INSERT INTO "thing" ("kind", "title", "authorId", "type", "subtype", "visibility", "personalOrigin")
+       VALUES ('agent', $1, $2, 'agent', NULL, 'hidden', TRUE) RETURNING "id"`,
+      [name, actor.id],
+    );
+    const id = t.rows[0]?.id;
+    if (id === undefined) throw new Error('агент: база не вернула id');
+    await client.query('INSERT INTO "agent" ("id", "ownerId", "isDefault") VALUES ($1, $2, $3)', [id, actor.id, isDefault]);
+    await journal.record({
+      action: 'thing.created',
+      person: person(actor),
+      object: { type: 'thing', id },
+      change: { kind: { after: 'agent' }, title: { after: name } },
+    });
+    const r = await client.query<AgentRow>(`SELECT ${AGENT_COLUMNS} FROM "agent" a JOIN "thing" t ON t."id" = a."id" WHERE a."id" = $1`, [id]);
+    return toAgent(r.rows[0] as AgentRow);
+  }
+
+  async function findDefault(q: pg.Pool | pg.PoolClient, ownerId: string): Promise<Agent | null> {
+    const r = await q.query<AgentRow>(
+      `SELECT ${AGENT_COLUMNS} FROM "agent" a JOIN "thing" t ON t."id" = a."id" WHERE a."ownerId" = $1 AND a."isDefault"`,
+      [ownerId],
+    );
+    return r.rows[0] ? toAgent(r.rows[0]) : null;
+  }
+
+  async function defaultAgent(actor: JournalActor): Promise<Agent> {
+    if (!isUuid(actor.id)) throw new Error('агент: неверный человек');
+    const existing = await findDefault(pool, actor.id);
+    if (existing) return existing;
+    try {
+      return await inTransaction((client) => insertAgent(client, actor, DEFAULT_AGENT_NAME, true));
+    } catch (err) {
+      // Два первых обращения разом: второй упирается в уникальный индекс и берёт созданного первым.
+      if (!isUniqueViolation(err)) throw err;
+      const again = await findDefault(pool, actor.id);
+      if (!again) throw err;
+      return again;
+    }
+  }
+
+  /** Проверка сообщения до записи: части, роль, состояние, причина, кто ответил, расход. */
+  function checkNew(message: NewMessage):
+    | { ok: true; role: MessageRole; parts: MessagePart[]; status: MessageStatus; reason: MessageErrorReason | null; responder: Responder; usage: Usage }
+    | { ok: false; error: ChatError } {
+    if (!has(MESSAGE_ROLES, message.role)) return { ok: false, error: 'bad-role' };
+    const parts = parseParts(message.parts);
+    if (parts === null) return { ok: false, error: 'bad-parts' };
+    const status = message.status === undefined ? 'done' : message.status;
+    if (!has(MESSAGE_STATUSES, status)) return { ok: false, error: 'bad-status' };
+    const reason = message.errorReason === undefined || message.errorReason === null ? null : message.errorReason;
+    if (reason !== null && !has(MESSAGE_ERROR_REASONS, reason)) return { ok: false, error: 'bad-reason' };
+    if ((status === 'error') !== (reason !== null)) return { ok: false, error: 'bad-reason' };
+    const responder = parseResponder(message.responder);
+    if (responder === null) return { ok: false, error: 'bad-responder' };
+    const usage = parseUsage(message.usage);
+    if (usage === null) return { ok: false, error: 'bad-usage' };
+    return { ok: true, role: message.role, parts, status, reason: reason as MessageErrorReason | null, responder, usage };
+  }
+
+  /** Содержимое для записи: у личного — шифротекст, у неличного — JSON. Больше предела — null. */
+  async function content(chat: ChatRow, parts: MessagePart[]): Promise<{ sealed: Buffer | null; parts: string | null } | null> {
+    const json = JSON.stringify({ parts });
+    if (Buffer.byteLength(json, 'utf8') > MAX_MESSAGE_BYTES) return null;
+    if (!chat.personal) return { sealed: null, parts: json };
+    const sealed = await seal(chat.ownerId, { parts });
+    if (sealed.length > MAX_MESSAGE_BYTES) return null;
+    return { sealed, parts: null };
+  }
+
+  async function messagesOf(chat: ChatRow, rows: MessageRow[]): Promise<ChatMessage[]> {
+    const sealedRows = rows.filter((r) => r.sealed !== null);
+    const opened = await unsealMany(chat.ownerId, sealedRows.map((r) => r.sealed as Buffer));
+    const byId = new Map(sealedRows.map((r, i) => [r.id, opened[i]]));
+    return rows.map((r) => toMessage(r, decodeContent(r.formatVersion, r.sealed !== null ? byId.get(r.id) : r.parts)));
+  }
+
+  return {
+    defaultAgent,
+
+    async createAgent(actor, input) {
+      const name = cleanText(input.name, MAX_NAME);
+      if (name === null) return { ok: false, error: 'bad-name' };
+      if (!isUuid(actor.id)) return { ok: false, error: 'not-found' };
+      return { ok: true, value: await inTransaction((client) => insertAgent(client, actor, name, false)) };
+    },
+
+    async listAgents(actor) {
+      if (!isUuid(actor.id)) return [];
+      const r = await pool.query<AgentRow>(
+        `SELECT ${AGENT_COLUMNS} FROM "agent" a JOIN "thing" t ON t."id" = a."id"
+         WHERE a."ownerId" = $1 ORDER BY a."isDefault" DESC, a."createdAt", a."id"`,
+        [actor.id],
+      );
+      return r.rows.map(toAgent);
+    },
+
+    async createChat(actor, input = {}) {
+      if (!isUuid(actor.id)) return { ok: false, error: 'not-found' };
+      const personal = input.personal === undefined ? true : input.personal;
+      if (typeof personal !== 'boolean') return { ok: false, error: 'bad-personal' };
+      let title: string | null = null;
+      if (input.title !== undefined && input.title !== null) {
+        title = cleanText(input.title, MAX_CHAT_TITLE);
+        if (title === null) return { ok: false, error: 'bad-title' };
+      }
+      // У неличного чата название открыто и лежит в thing.title: без него чат не создаётся.
+      if (!personal && title === null) return { ok: false, error: 'bad-title' };
+      let agentId: string;
+      if (input.agentId === undefined || input.agentId === null) {
+        agentId = (await defaultAgent(actor)).id;
+      } else {
+        if (typeof input.agentId !== 'string' || !isUuid(input.agentId)) return { ok: false, error: 'bad-agent' };
+        agentId = input.agentId;
+      }
+      // Шифротекст названия — до транзакции: запертое хранилище не держит соединение базы.
+      const titleSealed = personal && title !== null ? await seal(actor.id, title) : null;
+      return inTransaction(async (client): Promise<ChatResult<Chat>> => {
+        // Агент — только свой (агент действует с правами человека, Т11.04).
+        const a = await client.query('SELECT 1 FROM "agent" WHERE "id" = $1 AND "ownerId" = $2', [agentId, actor.id]);
+        if (a.rowCount !== 1) return { ok: false, error: 'bad-agent' };
+        const t = await client.query<{ id: string }>(
+          `INSERT INTO "thing" ("kind", "title", "authorId", "type", "subtype", "visibility", "personalOrigin")
+           VALUES ('chat', $1, $2, 'chat', NULL, 'hidden', $3) RETURNING "id"`,
+          [personal ? SEALED_CHAT_TITLE : title, actor.id, personal],
+        );
+        const id = t.rows[0]?.id;
+        if (id === undefined) throw new Error('чат: база не вернула id');
+        await client.query('INSERT INTO "chat" ("id", "ownerId", "agentId", "personal", "titleSealed") VALUES ($1, $2, $3, $4, $5)', [
+          id,
+          actor.id,
+          agentId,
+          personal,
+          titleSealed,
+        ]);
+        // Журнал без содержимого: название личного чата не пишется (Т08.22, решение #183).
+        const change: Record<string, FieldChange> = { kind: { after: 'chat' }, visibility: { after: personal ? 'personal' : 'hidden' } };
+        if (!personal && title !== null) change['title'] = { after: title };
+        await journal.record({ action: 'thing.created', person: person(actor), object: { type: 'thing', id }, change });
+        const row = await client.query<ChatRow>(`SELECT ${CHAT_COLUMNS} FROM "chat" c JOIN "thing" t ON t."id" = c."id" WHERE c."id" = $1`, [id]);
+        const r = row.rows[0] as ChatRow;
+        return {
+          ok: true,
+          value: {
+            id: r.id,
+            ownerId: r.ownerId,
+            agentId: r.agentId,
+            personal: r.personal,
+            title,
+            titleHidden: false,
+            connectionId: r.connectionId,
+            model: r.model,
+            createdAt: r.createdAt,
+            lastMessageAt: r.lastMessageAt,
+          },
+        };
+      });
+    },
+
+    async listChats(actor, options = {}) {
+      if (!isUuid(actor.id)) return { ok: true, value: { chats: [], nextCursor: null } };
+      const limit = pageLimit(options.limit);
+      const cursor = options.cursor === undefined ? null : decodeCursor(options.cursor);
+      if (options.cursor !== undefined && cursor === null) return { ok: false, error: 'bad-cursor' };
+      const master = await isMaster(pool, actor.id);
+      const r = await pool.query<ChatRow & { sortAt: string }>(
+        `SELECT ${CHAT_COLUMNS}, ${SORT_AT_TEXT} AS "sortAt"
+         FROM "chat" c JOIN "thing" t ON t."id" = c."id"
+         WHERE ${opens('t', '$1', '$2')}
+           AND ($3::timestamptz IS NULL OR (${SORT_AT}, c."id") < ($3::timestamptz, $4::uuid))
+         ORDER BY ${SORT_AT} DESC, c."id" DESC
+         LIMIT $5`,
+        [actor.id, master, cursor?.at ?? null, cursor?.id ?? null, limit + 1],
+      );
+      const rows = r.rows.slice(0, limit);
+      const chats: Chat[] = rows.map((row) => ({
+        id: row.id,
+        ownerId: row.ownerId,
+        agentId: row.agentId,
+        personal: row.personal,
+        title: row.personal ? null : row.plainTitle,
+        titleHidden: false,
+        connectionId: row.connectionId,
+        model: row.model,
+        createdAt: row.createdAt,
+        lastMessageAt: row.lastMessageAt,
+      }));
+      // Названия личных чатов — одним запросом к хранилищу на владельца; заперто или недоступно — список без них.
+      const owners = new Map<string, number[]>();
+      rows.forEach((row, i) => {
+        if (row.personal && row.titleSealed !== null) owners.set(row.ownerId, [...(owners.get(row.ownerId) ?? []), i]);
+      });
+      for (const [ownerId, idx] of owners) {
+        try {
+          const titles = await unsealMany(ownerId, idx.map((i) => rows[i]?.titleSealed as Buffer));
+          idx.forEach((i, k) => {
+            const v = titles[k];
+            chats[i] = { ...(chats[i] as Chat), title: typeof v === 'string' ? v : null };
+          });
+        } catch (err) {
+          const code = (err as { code?: unknown } | null)?.code;
+          if (code !== 'PERSONAL_CLOSED' && code !== 'PERSONAL_ABSENT' && code !== 'KEYS_UNAVAILABLE') throw err;
+          idx.forEach((i) => {
+            chats[i] = { ...(chats[i] as Chat), titleHidden: true };
+          });
+        }
+      }
+      const last = r.rows.length > limit ? rows[rows.length - 1] : undefined;
+      return { ok: true, value: { chats, nextCursor: last ? encodeCursor(last.sortAt, last.id) : null } };
+    },
+
+    async getChat(actor, chatId) {
+      const row = await lookupChat(pool, actor, chatId);
+      if (!row) return { ok: false, error: 'not-found' };
+      return { ok: true, value: await chatOf(row) };
+    },
+
+    async appendMessage(actor, chatId, message) {
+      const checked = checkNew(message);
+      if (!checked.ok) return checked;
+      const chat = await lookupChat(pool, actor, chatId);
+      if (!chat) return { ok: false, error: 'not-found' };
+      // Писать в чат может его владелец (общие чаты — этап 9).
+      if (chat.ownerId !== actor.id) return { ok: false, error: 'forbidden' };
+      // Шифрование — до транзакции (запертое хранилище — ошибка до записи, соединение базы не держится).
+      const body = await content(chat, checked.parts);
+      if (body === null) return { ok: false, error: 'too-large' };
+      return inTransaction(async (client): Promise<ChatResult<{ id: string; seq: number }>> => {
+        const locked = await lookupChat(client, actor, chatId, true);
+        if (!locked || locked.ownerId !== actor.id) return { ok: false, error: 'not-found' };
+        const r = await client.query<{ id: string; seq: string }>(
+          `INSERT INTO "chat_message" ("chatId", "seq", "role", "authorId", "status", "errorReason", "connectionId", "provider", "model",
+             "inputUnits", "outputUnits", "usageExtra", "formatVersion", "sealed", "parts")
+           SELECT $1, coalesce(max("seq"), 0) + 1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb
+           FROM "chat_message" WHERE "chatId" = $1
+           RETURNING "id", "seq"`,
+          [
+            chatId,
+            checked.role,
+            checked.role === 'person' ? actor.id : null,
+            checked.status,
+            checked.reason,
+            checked.responder.connectionId,
+            checked.responder.provider,
+            checked.responder.model,
+            checked.usage.input,
+            checked.usage.output,
+            checked.usage.extra === null ? null : JSON.stringify(checked.usage.extra),
+            MESSAGE_FORMAT_VERSION,
+            body.sealed,
+            body.parts,
+          ],
+        );
+        await client.query('UPDATE "chat" SET "lastMessageAt" = now() WHERE "id" = $1', [chatId]);
+        const row = r.rows[0];
+        if (!row) throw new Error('чат: база не вернула сообщение');
+        return { ok: true, value: { id: row.id, seq: Number(row.seq) } };
+      });
+    },
+
+    async updateMessage(actor, messageId, patch) {
+      if (!isUuid(messageId)) return { ok: false, error: 'not-found' };
+      const found = await pool.query<{ chatId: string }>('SELECT "chatId" FROM "chat_message" WHERE "id" = $1', [messageId]);
+      const chatId = found.rows[0]?.chatId;
+      if (chatId === undefined) return { ok: false, error: 'not-found' };
+      const chat = await lookupChat(pool, actor, chatId);
+      if (!chat) return { ok: false, error: 'not-found' };
+      if (chat.ownerId !== actor.id) return { ok: false, error: 'forbidden' };
+
+      let parts: MessagePart[] | undefined;
+      if (patch.parts !== undefined) {
+        const p = parseParts(patch.parts);
+        if (p === null) return { ok: false, error: 'bad-parts' };
+        parts = p;
+      }
+      let status: MessageStatus | undefined;
+      if (patch.status !== undefined) {
+        if (!has(MESSAGE_STATUSES, patch.status)) return { ok: false, error: 'bad-status' };
+        status = patch.status;
+      }
+      let reason: MessageErrorReason | null | undefined;
+      if (patch.errorReason !== undefined) {
+        if (patch.errorReason !== null && !has(MESSAGE_ERROR_REASONS, patch.errorReason)) return { ok: false, error: 'bad-reason' };
+        reason = patch.errorReason as MessageErrorReason | null;
+      }
+      const responder = patch.responder === undefined ? undefined : parseResponder(patch.responder);
+      if (responder === null) return { ok: false, error: 'bad-responder' };
+      const usage = patch.usage === undefined ? undefined : parseUsage(patch.usage);
+      if (usage === null) return { ok: false, error: 'bad-usage' };
+      const body = parts === undefined ? undefined : await content(chat, parts);
+      if (body === null) return { ok: false, error: 'too-large' };
+
+      const updated = await inTransaction(async (client): Promise<ChatResult<MessageRow>> => {
+        const cur = await client.query<MessageRow>(`SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m WHERE m."id" = $1 FOR UPDATE`, [messageId]);
+        const row = cur.rows[0];
+        if (!row) return { ok: false, error: 'not-found' };
+        // Правится только сообщение, которое ещё «идёт» (решение тимлида в #183, 7904637004).
+        if (row.status !== 'streaming') return { ok: false, error: 'finished' };
+        const nextStatus = status ?? row.status;
+        const nextReason = reason === undefined ? (nextStatus === 'error' ? row.errorReason : null) : reason;
+        if ((nextStatus === 'error') !== (nextReason !== null)) return { ok: false, error: 'bad-reason' };
+        const r = await client.query<MessageRow>(
+          `UPDATE "chat_message" m SET
+             "status" = $2, "errorReason" = $3,
+             "connectionId" = CASE WHEN $4 THEN $5::uuid ELSE m."connectionId" END,
+             "provider" = CASE WHEN $4 THEN $6 ELSE m."provider" END,
+             "model" = CASE WHEN $4 THEN $7 ELSE m."model" END,
+             "inputUnits" = CASE WHEN $8 THEN $9::bigint ELSE m."inputUnits" END,
+             "outputUnits" = CASE WHEN $8 THEN $10::bigint ELSE m."outputUnits" END,
+             "usageExtra" = CASE WHEN $8 THEN $11::jsonb ELSE m."usageExtra" END,
+             "sealed" = CASE WHEN $12 THEN $13::bytea ELSE m."sealed" END,
+             "parts" = CASE WHEN $12 THEN $14::jsonb ELSE m."parts" END,
+             "updatedAt" = now()
+           WHERE m."id" = $1
+           RETURNING ${MESSAGE_COLUMNS}`,
+          [
+            messageId,
+            nextStatus,
+            nextReason,
+            responder !== undefined,
+            responder?.connectionId ?? null,
+            responder?.provider ?? null,
+            responder?.model ?? null,
+            usage !== undefined,
+            usage?.input ?? null,
+            usage?.output ?? null,
+            usage?.extra === undefined || usage.extra === null ? null : JSON.stringify(usage.extra),
+            body !== undefined,
+            body?.sealed ?? null,
+            body?.parts ?? null,
+          ],
+        );
+        return { ok: true, value: r.rows[0] as MessageRow };
+      });
+      if (!updated.ok) return updated;
+      const [message] = await messagesOf(chat, [updated.value]);
+      return { ok: true, value: message as ChatMessage };
+    },
+
+    async getMessage(actor, chatId, messageId) {
+      if (!isUuid(messageId)) return { ok: false, error: 'not-found' };
+      const chat = await lookupChat(pool, actor, chatId);
+      if (!chat) return { ok: false, error: 'not-found' };
+      const r = await pool.query<MessageRow>(`SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m WHERE m."id" = $1 AND m."chatId" = $2`, [
+        messageId,
+        chatId,
+      ]);
+      const row = r.rows[0];
+      if (!row) return { ok: false, error: 'not-found' };
+      const [message] = await messagesOf(chat, [row]);
+      return { ok: true, value: message as ChatMessage };
+    },
+
+    async interruptStreaming() {
+      const r = await pool.query(
+        `UPDATE "chat_message" SET "status" = 'error', "errorReason" = 'interrupted', "updatedAt" = now() WHERE "status" = 'streaming'`,
+      );
+      return r.rowCount ?? 0;
+    },
+
+    async readMessages(actor, chatId, options = {}) {
+      const limit = pageLimit(options.limit);
+      const before = options.before;
+      if (before !== undefined && !(Number.isSafeInteger(before) && before > 0)) return { ok: false, error: 'bad-cursor' };
+      const chat = await lookupChat(pool, actor, chatId);
+      if (!chat) return { ok: false, error: 'not-found' };
+      const r = await pool.query<MessageRow>(
+        `SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m
+         WHERE m."chatId" = $1 AND ($2::bigint IS NULL OR m."seq" < $2)
+         ORDER BY m."seq" DESC LIMIT $3`,
+        [chatId, before ?? null, limit + 1],
+      );
+      const rows = r.rows.slice(0, limit);
+      const messages = await messagesOf(chat, rows);
+      const last = rows[rows.length - 1];
+      return { ok: true, value: { messages, nextBefore: r.rows.length > limit && last ? Number(last.seq) : null } };
+    },
+  };
+}

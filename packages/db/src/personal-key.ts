@@ -68,6 +68,8 @@ export interface PersonalKeys {
   /** Зашифровать личное человека его ключом; ключ создаётся при первом обращении. */
   encryptPersonal(personId: string, bytes: Uint8Array): Promise<Uint8Array>;
   decryptPersonal(personId: string, bytes: Uint8Array): Promise<Uint8Array>;
+  /** Расшифровать несколько одним запросом к хранилищу (страница чата, карточка 3.1); порядок ответа — порядок входа. */
+  decryptPersonalMany(personId: string, items: readonly Uint8Array[]): Promise<Uint8Array[]>;
   /** Удалить ключ человека безвозвратно: зашифрованное им больше не расшифровать (основа для этапа 11). */
   deletePersonalKey(personId: string): Promise<void>;
   /** Письмо «личное закрыто» после старта: true — ещё не отправлено за это закрытие; отметка ставится сразу. */
@@ -377,6 +379,23 @@ export function createPersonalKeys(pool: pg.Pool, journal: Journal, options: Per
       const pt = data(r)['plaintext'];
       if (r.status !== 200 || typeof pt !== 'string') fail('расшифровка', r);
       return new Uint8Array(Buffer.from(pt, 'base64'));
+    },
+
+    async decryptPersonalMany(personId, items) {
+      if (items.length === 0) return [];
+      const name = keyName(personId);
+      await requireOpen();
+      const r = await withToken('POST', `${MOUNT}/decrypt/${name}`, {
+        batch_input: items.map((bytes) => ({ ciphertext: Buffer.from(bytes).toString('utf8') })),
+      });
+      const results = data(r)['batch_results'];
+      if (r.status !== 200 || !Array.isArray(results) || results.length !== items.length) fail('расшифровка', r);
+      return results.map((item: unknown) => {
+        const pt = (item as { plaintext?: unknown; error?: unknown } | null)?.plaintext;
+        const err = (item as { error?: unknown } | null)?.error;
+        if (typeof pt !== 'string' || (typeof err === 'string' && err !== '')) fail('расшифровка', r);
+        return new Uint8Array(Buffer.from(pt, 'base64'));
+      });
     },
 
     async deletePersonalKey(personId) {
