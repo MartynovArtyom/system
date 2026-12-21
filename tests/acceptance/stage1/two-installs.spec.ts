@@ -23,6 +23,9 @@ import {
   THINGS_API,
 } from '../stage2/support/paths';
 import { startS3Stub } from '../stage2/support/s3stub';
+import { connectStub, createChatApi, json, messages, parse, sendAndWait, sendApi } from '../stage3/support/llm';
+import { FAST_MODEL, fastAnswer, startLlmStub } from '../stage3/support/llm-stub';
+import { chatMessagesApi, chatPage } from '../stage3/support/paths';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -65,6 +68,8 @@ const G: Install = { name: `system-g-${suffix}`, port: 3107, base: 'http://127.0
 const H: Install = { name: `system-h-${suffix}`, port: 3108, base: 'http://127.0.0.1:3108', envDir: '' };
 // Девятая — только для теста экрана «Код личного» (карточка 2.0, блок 3в): тест перезапускает её хранилище ключей.
 const I: Install = { name: `system-i-${suffix}`, port: 3109, base: 'http://127.0.0.1:3109', envDir: '' };
+// Десятая — только для теста чата при запертом хранилище (карточка 3.0): тест перезапускает её хранилище ключей.
+const J: Install = { name: `system-j-${suffix}`, port: 3111, base: 'http://127.0.0.1:3111', envDir: '' };
 
 // Идентификатор записи: UUID или длинный шестнадцатеричный/числовой код. В пути — только сегмент целиком.
 const ID_IN_PATH = /\/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\d+)(?:\/|$)/i;
@@ -147,7 +152,7 @@ function bothInstalls(browser: Browser): Promise<void> {
 }
 
 test.afterAll(() => {
-  for (const inst of [A, B, C, D, E, F, G, H, I]) {
+  for (const inst of [A, B, C, D, E, F, G, H, I, J]) {
     try {
       down(inst);
     } catch (e) {
@@ -906,5 +911,64 @@ test('Т08.29: экран «Код личного» — Мастер созда�
     await expect.poll(screenState, { message: 'после обновления страницы личное не open', timeout: 60_000 }).toBe('open');
   } finally {
     await ctx.close();
+  }
+});
+
+// Карточка 3.0 (#182): чат при запертом хранилище ключей. План этапа 3 (#181): личный чат и ключ модели шифруются
+// через хранилище ключей (карточка 2.4), поэтому после перезапуска хранилища модели отвечают только после ввода кода
+// Мастером. Строки ТЗ: Т05.05 (история на месте), Т08.22 (личный чат зашифрован). Договоры: сервер чата #186
+// (7904831906: 423 personal-closed), подключения #184. На своей установке J, по образцу Т08.29 (установка H):
+// чат с ответом заглушки модели → `docker compose restart keys` → отправка и чтение истории дают 423 personal-closed,
+// экран чата показывает причину (chat-closed) → Мастер вводит код → тот же чат снова отвечает, история на месте.
+// Пометка «ждём падения» — «3.5» (экран; адреса сервера — 3.4, она сливается раньше).
+test('Т05.05, Т08.22: после перезапуска хранилища ключей личный чат закрыт и человек видит причину; после ввода кода Мастером чат снова отвечает, история на месте', async ({ browser }) => {
+  test.setTimeout(400_000);
+  expect(SHA, 'EXPECTED_SHA должен быть полным хешем образа system:<хеш>').toMatch(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
+  up(J);
+  const master = await runInstaller(browser, J.base);
+  const stub = await startLlmStub();
+  const ctx = await context(browser, J);
+  try {
+    const page = await ctx.newPage();
+    await submitLogin(page, master.email, master.password);
+    await expectSignedIn(page);
+    const created = await browserFetch(page, PERSONAL_KEY_API, { method: 'POST', ...json({}) });
+    expect(created.status, `код личного не создан (${created.text.slice(0, 200)})`).toBe(201);
+    const code = parse<{ code: string }>(created).code;
+
+    await connectStub(page, stub, FAST_MODEL);
+    const chatId = await createChatApi(page);
+    const before = 'до перезапуска хранилища';
+    expect((await sendAndWait(page, chatId, before)).text, 'до перезапуска чат не ответил').toBe(fastAnswer(before));
+
+    compose(J, ['restart', 'keys']);
+    const state = async (): Promise<string> => parse<{ state?: string }>(await browserFetch(page, PERSONAL_KEY_API)).state ?? '';
+    await expect.poll(state, { message: 'после перезапуска хранилища ключей личное не закрылось за 60 с', timeout: 60_000, intervals: [500, 1_000] }).toBe('closed');
+
+    const calls = stub.completions().length;
+    const send = await sendApi(page, chatId, 'при запертом хранилище');
+    expect(send.status, `отправка при запертом хранилище не 423 (${send.text.slice(0, 200)})`).toBe(423);
+    expect(parse<{ error?: string }>(send).error, 'причина не «личное закрыто»').toBe('personal-closed');
+    expect(stub.completions().length, 'при запертом хранилище запрос ушёл к поставщику').toBe(calls);
+    const read = await browserFetch(page, chatMessagesApi(chatId));
+    expect(read.status, `чтение истории при запертом хранилище не 423 (${read.text.slice(0, 200)})`).toBe(423);
+    expect(read.text.includes(before), 'при запертом хранилище история личного чата отдана открытым текстом').toBe(false);
+
+    await page.goto(chatPage(chatId));
+    await expect(page.getByTestId('chat-closed'), 'на экране чата нет причины «хранилище заперто»').toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId('chat-message'), 'при запертом хранилище на экране видны сообщения').toHaveCount(0);
+
+    const opened = await browserFetch(page, PERSONAL_KEY_OPEN_API, { method: 'POST', ...json({ code }) });
+    expect(opened.status, `код Мастера не открыл хранилище (${opened.text.slice(0, 200)})`).toBe(200);
+    const after = 'после ввода кода';
+    expect((await sendAndWait(page, chatId, after)).text, 'после ввода кода чат не ответил').toBe(fastAnswer(after));
+
+    await page.goto(chatPage(chatId));
+    await expect(page.getByTestId('chat-closed'), 'после ввода кода причина «заперто» осталась').toHaveCount(0);
+    await expect(messages(page, 'person').filter({ hasText: before }), 'после ввода кода нет сообщения до перезапуска').toHaveCount(1);
+    await expect(messages(page, 'agent').last().getByTestId('chat-message-text'), 'после ввода кода нет нового ответа').toHaveText(fastAnswer(after));
+  } finally {
+    await ctx.close();
+    await stub.close();
   }
 });
