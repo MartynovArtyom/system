@@ -181,3 +181,9 @@ const postJson = <T>(path: string, body: unknown): Promise<T> =>
 export const createPersonalKey = async (): Promise<string> => (await postJson<{ code: string }>(PERSONAL_KEY_API, {})).code;
 export const openPersonalKey = async (code: string): Promise<PersonalKeyState> =>
   (await postJson<{ state: PersonalKeyState }>(`${PERSONAL_KEY_API}/open`, { code })).state;
+
+/** Смена своего пароля (карточка 2.22, адрес — договор в #178, комментарий 7904504403). */
+export const PASSWORD_API = '/api/me/password';
+export const changePassword = async (currentPassword: string, newPassword: string): Promise<void> => {
+  await postJson<{ ok: true }>(PASSWORD_API, { currentPassword, newPassword });
+};
