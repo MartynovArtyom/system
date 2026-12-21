@@ -27,6 +27,8 @@ import { sendMail } from '@system/mail';
 import { DEFAULT_BACKUP_DIR } from './backup-store.js';
 import { defineBackupJob, handleBackups, isBackupsPath, scheduleBackups, type BackupDeps } from './backups.js';
 import { refuseForeignOrigin, setSecurityHeaders } from './security.js';
+import { createChatRoutes, isChatsPath, type ChatRoutes } from './chats.js';
+import { HttpError } from './http.js';
 
 /** Полный хеш правки git: SHA-1 (40 знаков) или SHA-256 (64 знака), строчные hex. */
 export const FULL_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -71,6 +73,8 @@ export interface HandlerOptions {
   backups?: BackupDeps;
   /** Прошла ли установка (есть Мастер). Без неё установка считается прошедшей. */
   installed?: () => Promise<boolean>;
+  /** Чат с агентом (карточка 3.4); без него /api/agents и /api/chats отвечают 503. */
+  chats?: ChatRoutes;
 }
 
 interface Ctx {
@@ -262,6 +266,8 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
   const webDir = options.webDir;
   const installed = options.installed ?? (async () => true);
   const personalKeyRoute = createPersonalKeyRoutes({ keys: options.personalKeys, whoAmI: ctx.whoAmI });
+  // Без шва чата и слоя моделей адреса чата отвечают 503 (после проверки входа).
+  const chatRoute = options.chats ?? createChatRoutes({ whoAmI: ctx.whoAmI });
   return (req, res) => {
     const path = new URL(req.url ?? '/', 'http://localhost').pathname;
     const method = req.method ?? 'GET';
@@ -307,6 +313,23 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     if (isBackupsPath(path)) {
       handleBackups(req, res, path, method, ctx.whoAmI, options.backups, options.jobs).catch((err: unknown) => {
         console.error(err);
+        if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+        else res.end();
+      });
+      return;
+    }
+
+    // Чат с агентом: агенты, чаты, история, отправка, «что нового», стоп (карточка 3.4).
+    if (isChatsPath(path)) {
+      chatRoute(req, res, path, method).catch((err: unknown) => {
+        if (err instanceof HttpError) {
+          if (!res.headersSent) {
+            res.writeHead(err.status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...err.headers });
+            res.end(JSON.stringify(err.body));
+          } else res.end();
+          return;
+        }
+        console.error(err instanceof Error ? err.message : 'чат: ошибка');
         if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
         else res.end();
       });
