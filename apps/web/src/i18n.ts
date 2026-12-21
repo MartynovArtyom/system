@@ -396,6 +396,8 @@ const dict = {
   'object.llm-connection': { en: 'Model connection', uk: 'Підключення до моделі' },
   'field.provider': { en: 'Provider', uk: 'Постачальник' },
   'field.model': { en: 'Model', uk: 'Модель' },
+  'field.connection': { en: 'Model connection', uk: 'Підключення до моделі' },
+  'action.chat.model-changed': { en: 'Chat model changed', uk: 'Модель чату змінено' },
   'action.thing.created': { en: 'Item created', uk: 'Річ створено' },
   'action.thing.changed': { en: 'Item changed', uk: 'Річ змінено' },
   'action.thing.access-granted': { en: 'Item shared', uk: 'Річчю поділилися' },

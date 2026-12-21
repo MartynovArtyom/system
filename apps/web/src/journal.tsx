@@ -24,6 +24,7 @@ export const JOURNAL_ACTIONS = [
   'llm-connection.deleted',
   'llm-connection.default-model-changed',
   'thing.created',
+  'chat.model-changed',
   'thing.changed',
   'thing.access-granted',
   'thing.access-revoked',
@@ -94,6 +95,7 @@ export const JOURNAL_FIELDS = [
   'vault-reason',
   'provider',
   'model',
+  'connection',
 ] as const;
 export const JOURNAL_VALUES = [
   'none',

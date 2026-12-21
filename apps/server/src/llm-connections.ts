@@ -89,6 +89,8 @@ export interface LlmConnectionRoutesOptions {
   readonly adapterOptions?: AdapterOptions;
   /** Часы для предела обращений (модульные тесты). */
   readonly now?: () => number;
+  /** Общий с чатом предел обращений к поставщику (карточка 3.7: проверка выбора модели чата). */
+  readonly providerLimit?: RateLimiter;
 }
 
 export type LlmConnectionHandler = (req: IncomingMessage, res: ServerResponse, path: string, method: string) => Promise<void>;
@@ -115,7 +117,7 @@ export function createLlmService(llm: LlmConnections | undefined, adapterOptions
 export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): LlmConnectionHandler {
   const { llm, keys, whoAmI } = options;
   const service = createLlmService(llm, options.adapterOptions);
-  const providerLimit = new RateLimiter(RULES.modelProvider, options.now);
+  const providerLimit = options.providerLimit ?? new RateLimiter(RULES.modelProvider, options.now);
 
   async function store(actor: JournalActor): Promise<StoreState> {
     if (!keys) return 'unavailable';

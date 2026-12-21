@@ -171,6 +171,7 @@ export {
   type MessagePatch,
   type MessageRole,
   type MessageStatus,
+  type ModelChoiceInput,
   type ModelProvider,
   type NewMessage,
   type Responder,

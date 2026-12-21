@@ -166,7 +166,15 @@ export type ChatError =
   | 'bad-responder'
   | 'bad-usage'
   | 'bad-cursor'
-  | 'too-large';
+  | 'too-large'
+  | 'bad-model'
+  | 'unknown-connection';
+
+/** Выбор модели чата на входе шва (проверяется здесь же). */
+export interface ModelChoiceInput {
+  readonly connectionId: unknown;
+  readonly model: unknown;
+}
 
 export type ChatResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: ChatError };
 
@@ -191,8 +199,21 @@ export interface Chats {
   /** Чат с агентом человека (без agentId — агент по умолчанию); личный по умолчанию. Пишется в журнал без названия личного. */
   createChat(
     actor: JournalActor,
-    input?: { readonly agentId?: unknown; readonly title?: unknown; readonly personal?: unknown },
+    input?: {
+      readonly agentId?: unknown;
+      readonly title?: unknown;
+      readonly personal?: unknown;
+      /** Своя модель чата (карточка 3.7): оба поля или ни одного; подключение — только своё. */
+      readonly connectionId?: unknown;
+      readonly model?: unknown;
+    },
   ): Promise<ChatResult<Chat>>;
+  /**
+   * Своя модель чата (карточка 3.7, Т02.08): подключение человека и модель; null — вернуть к умолчанию. Менять может
+   * только владелец чата (открывший как вещь — forbidden). Подключение чужое или его нет — unknown-connection.
+   * Пишется в журнал (chat.model-changed); тот же выбор повторно — без записи.
+   */
+  setChatModel(actor: JournalActor, chatId: string, choice: ModelChoiceInput | null): Promise<ChatResult<Chat>>;
   /** Чаты, которые человек открывает, от последнего сообщения к первому. Название личного — если хранилище открыто. */
   listChats(actor: JournalActor, options?: { readonly cursor?: string; readonly limit?: number }): Promise<ChatResult<ChatPage>>;
   getChat(actor: JournalActor, chatId: string): Promise<ChatResult<Chat>>;
@@ -591,6 +612,28 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     return rows.map((r) => toMessage(r, decodeContent(r.formatVersion, r.sealed !== null ? byId.get(r.id) : r.parts)));
   }
 
+  /** Выбор модели на входе: оба поля или ни одного (undefined); иначе — отказ. */
+  function checkChoice(input: { readonly connectionId?: unknown; readonly model?: unknown }):
+    | { ok: true; choice: { connectionId: string; model: string } | null }
+    | { ok: false; error: ChatError } {
+    const noConn = input.connectionId === undefined || input.connectionId === null;
+    const noModel = input.model === undefined || input.model === null;
+    if (noConn && noModel) return { ok: true, choice: null };
+    if (noConn || typeof input.connectionId !== 'string' || !isUuid(input.connectionId)) return { ok: false, error: 'unknown-connection' };
+    const model = noModel ? null : cleanText(input.model, MAX_NAME);
+    if (model === null) return { ok: false, error: 'bad-model' };
+    return { ok: true, choice: { connectionId: input.connectionId, model } };
+  }
+
+  /** Поставщик своего подключения человека; чужое или нет такого — null. */
+  async function ownProvider(q: pg.Pool | pg.PoolClient, ownerId: string, connectionId: string): Promise<ModelProvider | null> {
+    const r = await q.query<{ provider: ModelProvider }>('SELECT "provider" FROM "llm_connection" WHERE "id" = $1 AND "ownerId" = $2', [
+      connectionId,
+      ownerId,
+    ]);
+    return r.rows[0]?.provider ?? null;
+  }
+
   return {
     defaultAgent,
 
@@ -622,6 +665,9 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       }
       // У неличного чата название открыто и лежит в thing.title: без него чат не создаётся.
       if (!personal && title === null) return { ok: false, error: 'bad-title' };
+      const checked = checkChoice(input);
+      if (!checked.ok) return checked;
+      const choice = checked.choice;
       let agentId: string;
       if (input.agentId === undefined || input.agentId === null) {
         agentId = (await defaultAgent(actor)).id;
@@ -635,6 +681,8 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         // Агент — только свой (агент действует с правами человека, Т11.04).
         const a = await client.query('SELECT 1 FROM "agent" WHERE "id" = $1 AND "ownerId" = $2', [agentId, actor.id]);
         if (a.rowCount !== 1) return { ok: false, error: 'bad-agent' };
+        const provider = choice === null ? null : await ownProvider(client, actor.id, choice.connectionId);
+        if (choice !== null && provider === null) return { ok: false, error: 'unknown-connection' };
         const t = await client.query<{ id: string }>(
           `INSERT INTO "thing" ("kind", "title", "authorId", "type", "subtype", "visibility", "personalOrigin")
            VALUES ('chat', $1, $2, 'chat', NULL, 'hidden', $3) RETURNING "id"`,
@@ -642,16 +690,19 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         );
         const id = t.rows[0]?.id;
         if (id === undefined) throw new Error('чат: база не вернула id');
-        await client.query('INSERT INTO "chat" ("id", "ownerId", "agentId", "personal", "titleSealed") VALUES ($1, $2, $3, $4, $5)', [
-          id,
-          actor.id,
-          agentId,
-          personal,
-          titleSealed,
-        ]);
+        await client.query(
+          'INSERT INTO "chat" ("id", "ownerId", "agentId", "personal", "titleSealed", "connectionId", "model") VALUES ($1, $2, $3, $4, $5, $6, $7)',
+          [id, actor.id, agentId, personal, titleSealed, choice?.connectionId ?? null, choice?.model ?? null],
+        );
         // Журнал без содержимого: название личного чата не пишется (Т08.22, решение #183).
         const change: Record<string, FieldChange> = { kind: { after: 'chat' }, visibility: { after: personal ? 'personal' : 'hidden' } };
         if (!personal && title !== null) change['title'] = { after: title };
+        // Свой выбор модели при создании — полями этой же записи (решение #204 7913444006, п. 5).
+        if (choice !== null) {
+          change['connection'] = { after: choice.connectionId };
+          change['provider'] = { after: provider };
+          change['model'] = { after: choice.model };
+        }
         await journal.record({ action: 'thing.created', person: person(actor), object: { type: 'thing', id }, change });
         const row = await client.query<ChatRow>(`SELECT ${CHAT_COLUMNS} FROM "chat" c JOIN "thing" t ON t."id" = c."id" WHERE c."id" = $1`, [id]);
         const r = row.rows[0] as ChatRow;
@@ -729,6 +780,43 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       const row = await lookupChat(pool, actor, chatId);
       if (!row) return { ok: false, error: 'not-found' };
       return { ok: true, value: await chatOf(row) };
+    },
+
+    async setChatModel(actor, chatId, input) {
+      const checked = input === null ? { ok: true as const, choice: null } : checkChoice(input);
+      if (!checked.ok) return checked;
+      const choice = checked.choice;
+      if (input !== null && choice === null) return { ok: false, error: 'unknown-connection' };
+      // Название личного — до транзакции: при запертом хранилище ничего не меняется (как createChat).
+      const before = await lookupChat(pool, actor, chatId);
+      if (!before) return { ok: false, error: 'not-found' };
+      if (before.ownerId !== actor.id) return { ok: false, error: 'forbidden' };
+      const shown = await chatOf(before);
+      return inTransaction(async (client): Promise<ChatResult<Chat>> => {
+        const row = await lookupChat(client, actor, chatId, true);
+        if (!row) return { ok: false, error: 'not-found' };
+        if (row.ownerId !== actor.id) return { ok: false, error: 'forbidden' };
+        const provider = choice === null ? null : await ownProvider(client, actor.id, choice.connectionId);
+        if (choice !== null && provider === null) return { ok: false, error: 'unknown-connection' };
+        const next = { connectionId: choice?.connectionId ?? null, model: choice?.model ?? null };
+        const value: Chat = { ...shown, connectionId: next.connectionId, model: next.model };
+        // Тот же выбор повторно — без записи и без журнала.
+        if (row.connectionId === next.connectionId && row.model === next.model) return { ok: true, value };
+        const wasProvider = row.connectionId === null ? null : await ownProvider(client, actor.id, row.connectionId);
+        await client.query('UPDATE "chat" SET "connectionId" = $2, "model" = $3 WHERE "id" = $1', [row.id, next.connectionId, next.model]);
+        // Без названия чата (ни личного, ни открытого) и без ключа: только подключение, поставщик, модель.
+        await journal.record({
+          action: 'chat.model-changed',
+          person: person(actor),
+          object: { type: 'thing', id: row.id },
+          change: {
+            connection: { before: row.connectionId, after: next.connectionId },
+            provider: { before: wasProvider, after: provider },
+            model: { before: row.model, after: next.model },
+          },
+        });
+        return { ok: true, value };
+      });
     },
 
     async appendMessage(actor, chatId, message) {

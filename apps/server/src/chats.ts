@@ -26,7 +26,7 @@ import type { WhoAmI } from './auth.js';
 import { CHAT_SYSTEM_PROMPT } from './chat-prompt.js';
 import { HttpError, readJson, sendJson } from './http.js';
 import type { LlmService } from './llm-connections.js';
-import { RateLimiter, type RateRule } from './rate-limit.js';
+import { RateLimiter, RULES, type RateRule } from './rate-limit.js';
 
 export const AGENTS_API = '/api/agents';
 export const CHATS_API = '/api/chats';
@@ -63,10 +63,22 @@ export interface ModelRequest {
 
 export type PickResult = { ok: true; target: ModelTarget } | { ok: false; error: 'no-connection' | 'no-model' };
 
+/** Проверка выбора модели (карточка 3.7): своё подключение и модель из его списка у поставщика. */
+export type ChoiceCheck = 'ok' | 'unknown-connection' | 'unknown-model';
+
 /** Что серверу чата нужно от слоя моделей 3.2; настоящий — createModelGateway, в модульных тестах — сценарий. */
 export interface ModelGateway {
-  /** Модель ответа: подключение и модель чата или агента, иначе модель по умолчанию самого старого подключения с моделью. */
+  /**
+   * Модель ответа (Т02.23, решение #204 7913444006, п. 3), по порядку: свой выбор чата → модель агента → умолчание
+   * проекта → основное подключение и его модель по умолчанию (defaultFor 3.6), взятые в момент ответа. Выбор чата или
+   * агента с удалённым подключением — no-connection: к умолчанию Система сама не уходит (Т02.09).
+   */
   pick(actor: ChatActor, chat: Chat, agent: Agent | undefined): Promise<PickResult>;
+  /**
+   * Выбор при создании и смене: подключение своё и модель есть в его списке у поставщика. Обращение к поставщику идёт
+   * под общим пределом 3.2 (429 too-many); отказ поставщика — 502 с причиной; хранилище ключей — ошибки шва 2.4.
+   */
+  check(actor: ChatActor, connectionId: string, model: string): Promise<ChoiceCheck>;
   /**
    * Готовый к потоку вызов: ключ расшифрован (заперто — ошибки шва 2.4, до сохранения сообщений). Обрыв signal
    * обрывает запрос к поставщику. Текст поставщика об ошибке наружу не отдаётся.
@@ -76,22 +88,66 @@ export interface ModelGateway {
 
 const usageOf = (u: ModelUsage): Usage => ({ input: u.inputUnits, output: u.outputUnits, extra: (u.extra as Usage['extra']) ?? null });
 
-/** Настоящий слой моделей: подключения человека (шов 3.2) и адаптер поставщика (#184, 7904945003). */
-export function createModelGateway(connections: Pick<LlmConnections, 'list'>, llm: LlmService): ModelGateway {
+/** Умолчание человека из 3.6 (#194, договор 7908541601): основное подключение и его модель; нет — ModelError. */
+export interface DefaultModelSource {
+  defaultFor(actor: ChatActor): Promise<{ readonly connectionId: string; readonly provider: ModelProvider; readonly model: string }>;
+}
+
+export interface ModelGatewayOptions {
+  /** Общий с адресами подключений предел обращений к поставщику (20 в минуту на человека, 3.2). */
+  readonly providerLimit?: RateLimiter;
+}
+
+/** Настоящий слой моделей: подключения человека (шов 3.2), умолчание 3.6 и адаптер поставщика (#184, 7904945003). */
+export function createModelGateway(
+  connections: Pick<LlmConnections, 'list'>,
+  llm: LlmService & DefaultModelSource,
+  options: ModelGatewayOptions = {},
+): ModelGateway {
+  const providerLimit = options.providerLimit ?? new RateLimiter(RULES.modelProvider);
   return {
     async pick(actor, chat, agent) {
-      const list = await connections.list(actor);
-      if (list.length === 0) return { ok: false, error: 'no-connection' };
+      // 1. Свой выбор чата; 2. модель агента (ставится с 3.14, до этого — только напрямую в базе).
       for (const own of [chat, agent]) {
-        if (own?.connectionId && own.model) {
-          const c = list.find((x) => x.id === own.connectionId);
-          if (c) return { ok: true, target: { connectionId: c.id, provider: c.provider, model: own.model } };
-        }
+        if (!own || (own.connectionId === null && own.model === null)) continue;
+        if (own.model === null) return { ok: false, error: 'no-model' };
+        // Подключение удалено (SET NULL) или его уже нет в списке человека.
+        if (own.connectionId === null) return { ok: false, error: 'no-connection' };
+        const c = (await connections.list(actor)).find((x) => x.id === own.connectionId);
+        if (!c) return { ok: false, error: 'no-connection' };
+        return { ok: true, target: { connectionId: c.id, provider: c.provider, model: own.model } };
       }
-      // Список — от новых к старым: «первое» подключение человека — самое старое, у которого выбрана модель.
-      const first = [...list].reverse().find((c) => c.defaultModel !== null);
-      if (!first?.defaultModel) return { ok: false, error: 'no-model' };
-      return { ok: true, target: { connectionId: first.id, provider: first.provider, model: first.defaultModel } };
+      // 3. Умолчание проекта (Т02.23): проектов в Системе ещё нет; ветка встанет здесь вместе с ними.
+      // 4. Основное подключение человека и его модель по умолчанию — в момент этого ответа, в чате не запоминается.
+      try {
+        const d = await llm.defaultFor(actor);
+        return { ok: true, target: { connectionId: d.connectionId, provider: d.provider, model: d.model } };
+      } catch (err) {
+        if (isModelError(err) && (err.reason === 'no-connection' || err.reason === 'no-model')) return { ok: false, error: err.reason };
+        throw err;
+      }
+    },
+    async check(actor, connectionId, model) {
+      // Своё ли подключение — до обращения к поставщику: чужое и несуществующее предел не тратят и отвечают одинаково.
+      if (!(await connections.list(actor)).some((c) => c.id === connectionId)) return 'unknown-connection';
+      if (!providerLimit.take(actor.id)) {
+        throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': String(providerLimit.retryAfterSeconds(actor.id)) });
+      }
+      let adapter;
+      try {
+        adapter = await llm.adapterFor(actor, connectionId);
+      } catch (err) {
+        // Подключение удалили между проверками.
+        if (err instanceof HttpError && err.status === 404) return 'unknown-connection';
+        throw err;
+      }
+      try {
+        const models = await adapter.listModels();
+        return models.some((m) => m.id === model) ? 'ok' : 'unknown-model';
+      } catch (err) {
+        if (isModelError(err)) throw new HttpError(502, { error: err.reason });
+        throw err;
+      }
     },
     async open(actor, target) {
       const adapter = await llm.adapterFor(actor, target.connectionId);
@@ -197,6 +253,7 @@ const CHAT_RE = new RegExp(`^${CHATS_API}/${ID}$`);
 const MESSAGES_RE = new RegExp(`^${CHATS_API}/${ID}/messages$`);
 const UPDATES_RE = new RegExp(`^${CHATS_API}/${ID}/messages/${ID}/updates$`);
 const STOP_RE = new RegExp(`^${CHATS_API}/${ID}/stop$`);
+const MODEL_RE = new RegExp(`^${CHATS_API}/${ID}/model$`);
 
 const NOT_FOUND = { error: 'not-found' } as const;
 
@@ -206,11 +263,13 @@ const FIELD: Partial<Record<ChatError, string>> = {
   'bad-cursor': 'cursor',
   'bad-parts': 'text',
   'too-large': 'text',
+  'bad-model': 'model',
 };
 
 /** Отказ шва → HTTP. Чужое (forbidden, чужой агент) отвечает как несуществующее (Т11.04). */
 function storeFail(error: ChatError): never {
   if (error === 'not-found' || error === 'forbidden' || error === 'bad-agent') throw new HttpError(404, NOT_FOUND);
+  if (error === 'unknown-connection') throw new HttpError(400, { error: 'unknown-connection', field: 'connectionId' });
   throw new HttpError(400, { error: 'bad-request', field: FIELD[error] ?? 'body' });
 }
 
@@ -252,6 +311,18 @@ function intParam(params: URLSearchParams, name: string, min: number, max: numbe
 const iso = (d: Date | null): string | null => (d === null ? null : d.toISOString());
 
 const agentJson = (a: Agent) => ({ id: a.id, name: a.name, isDefault: a.isDefault, connectionId: a.connectionId, model: a.model });
+
+/** Выбор модели в теле: оба поля или ни одного (null — ни одного); одно без другого или не строка — 400 с полем. */
+function choiceOf(body: Record<string, unknown>, required: boolean): { connectionId: string; model: string } | null {
+  const conn = body['connectionId'];
+  const model = body['model'];
+  const noConn = conn === undefined || conn === null;
+  const noModel = model === undefined || model === null;
+  if (noConn && noModel && !required) return null;
+  if (noConn || typeof conn !== 'string' || !/^[0-9A-Za-z-]{1,64}$/.test(conn)) badRequest('connectionId');
+  if (noModel || typeof model !== 'string' || model.trim() === '' || model.length > 200) badRequest('model');
+  return { connectionId: conn, model: model.trim() };
+}
 
 export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   const { whoAmI } = options;
@@ -302,6 +373,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     agentId: c.agentId,
     title: c.title,
     personal: c.personal,
+    // Своя модель чата (3.7); null — отвечает умолчание. connectionMissing — выбранное подключение удалено.
+    connectionId: c.connectionId,
+    model: c.model,
+    connectionMissing: c.model !== null && c.connectionId === null,
     createdAt: c.createdAt.toISOString(),
     lastMessageAt: iso(c.lastMessageAt),
     runningMessageId: runningIdOf(c.id),
@@ -586,6 +661,13 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     return chat;
   }
 
+  /** Выбор модели годится: своё подключение и модель из его списка; иначе 400 с полем. */
+  async function checkChoice(actor: ChatActor, choice: { connectionId: string; model: string }): Promise<void> {
+    const verdict = await models().check(actor, choice.connectionId, choice.model);
+    if (verdict === 'unknown-connection') throw new HttpError(400, { error: 'unknown-connection', field: 'connectionId' });
+    if (verdict === 'unknown-model') throw new HttpError(400, { error: 'unknown-model', field: 'model' });
+  }
+
   async function route(req: IncomingMessage, res: ServerResponse, path: string, method: string): Promise<void> {
     if (path === AGENTS_API) {
       allow(method, ['GET']);
@@ -613,7 +695,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         return;
       }
       const body = await readJson(req);
-      const input: { agentId?: string; title?: string } = {};
+      const input: { agentId?: string; title?: string; connectionId?: string; model?: string } = {};
       if (body['agentId'] !== undefined && body['agentId'] !== null) {
         if (typeof body['agentId'] !== 'string' || !/^[0-9A-Za-z-]{1,64}$/.test(body['agentId'])) badRequest('agentId');
         input.agentId = body['agentId'];
@@ -621,6 +703,13 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       if (body['title'] !== undefined && body['title'] !== null) {
         if (typeof body['title'] !== 'string' || body['title'].trim() === '' || body['title'].length > CHAT_LIMITS.titleMax) badRequest('title');
         input.title = body['title'].trim();
+      }
+      const choice = choiceOf(body, false);
+      if (choice !== null) {
+        store();
+        await checkChoice(actor, choice);
+        input.connectionId = choice.connectionId;
+        input.model = choice.model;
       }
       const chat = ok(await store().createChat(actor, input));
       sendJson(res, 201, { chat: chatJson(chat) });
@@ -632,6 +721,25 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       allow(method, ['GET']);
       const actor = await signedIn(req);
       sendJson(res, 200, { chat: chatJson(await ownChat(actor, one[1] ?? '')) });
+      return;
+    }
+
+    const mod = MODEL_RE.exec(path);
+    if (mod) {
+      allow(method, ['PUT', 'DELETE']);
+      const actor = await signedIn(req);
+      const chatId = mod[1] ?? '';
+      if (method === 'DELETE') {
+        // Вернуть к умолчанию; повтор — без ошибки и без записи в журнал.
+        await ownChat(actor, chatId);
+        sendJson(res, 200, { chat: chatJson(ok(await store().setChatModel(actor, chatId, null))) });
+        return;
+      }
+      const choice = choiceOf(await readJson(req), true) as { connectionId: string; model: string };
+      // Чужой чат — 404 до обращения к поставщику. Идущий ответ не мешает: новая модель — со следующего ответа.
+      await ownChat(actor, chatId);
+      await checkChoice(actor, choice);
+      sendJson(res, 200, { chat: chatJson(ok(await store().setChatModel(actor, chatId, choice))) });
       return;
     }
 
