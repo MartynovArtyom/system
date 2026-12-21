@@ -1,0 +1,45 @@
+{
+  "source": "OpenAI, Chat Completions streaming: https://platform.openai.com/docs/api-reference/chat-streaming",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions"
+  },
+  "response": {
+    "status": 200,
+    "sse": [
+      [
+        "",
+        {
+          "id": "chatcmpl-test",
+          "object": "chat.completion.chunk",
+          "created": 1760000000,
+          "model": "gpt-test-a",
+          "system_fingerprint": "fp_test",
+          "choices": [
+            {
+              "index": 0,
+              "delta": {
+                "role": "assistant",
+                "content": "Нач"
+              },
+              "logprobs": null,
+              "finish_reason": null
+            }
+          ],
+          "usage": null
+        }
+      ],
+      [
+        "",
+        {
+          "error": {
+            "message": "The server had an error while processing your request.",
+            "type": "server_error",
+            "param": null,
+            "code": null
+          }
+        }
+      ]
+    ]
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "source": "OpenAI, error codes: https://platform.openai.com/docs/guides/error-codes",
+  "request": {
+    "method": "GET",
+    "path": "/v1/models"
+  },
+  "response": {
+    "status": 503,
+    "json": {
+      "error": {
+        "message": "The engine is currently overloaded, please try again later",
+        "type": "server_error",
+        "param": null,
+        "code": null
+      }
+    }
+  }
+}

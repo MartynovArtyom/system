@@ -146,7 +146,7 @@ export function folderStore(dir: string): BackupStore {
 }
 
 /** Частный адрес числом: петля, частные сети IPv4 (10/8, 172.16/12, 192.168/16), IPv6 ::1 и fc00::/7. */
-function isPrivateLiteral(host: string): boolean {
+export function isPrivateLiteral(host: string): boolean {
   const h = host.replace(/^\[|\]$/g, '');
   if (h === 'localhost') return true;
   if (isIP(h) === 4) {

@@ -89,6 +89,14 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
       recordResult: async () => undefined,
       dump: async () => undefined,
     }),
+    openLlmConnections: () => ({
+      list: async () => [],
+      get: async () => ({ ok: false as const, error: 'not-found' as const }),
+      create: async () => ({ ok: false as const, error: 'bad-provider' as const }),
+      remove: async () => ({ ok: false as const, error: 'not-found' as const }),
+      setDefaultModel: async () => ({ ok: false as const, error: 'not-found' as const }),
+      secret: async () => ({ ok: false as const, error: 'not-found' as const }),
+    }),
     async close() {},
   };
   return db;
