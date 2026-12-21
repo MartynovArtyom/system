@@ -170,7 +170,7 @@ jobs:
         run: |
           docker compose down -v
           docker compose up -d --no-build --wait --wait-timeout 60
-          pnpm exec playwright test tests/acceptance/stage1/totp.spec.ts --workers=1
+          pnpm exec playwright test tests/acceptance/stage1/totp.spec.ts tests/acceptance/stage2/journal-totp.spec.ts --workers=1
       - name: Журнал Системы при сбое
         if: ${{ failure() && steps.up.outcome != 'skipped' }}
         env:
