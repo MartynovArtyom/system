@@ -274,7 +274,7 @@ describe('лимит и учёт расхода через слой моделе
     });
   });
 
-  it('record — расход поставщика как есть; без входа или выхода — null (шов считает оценку)', async () => {
+  it('record — расход поставщика как есть; частичный — недостающее 0 (шов оценит его); ни входа, ни выхода — null', async () => {
     spend.recorded.length = 0;
     const g = gateway([connection('c1', 'stub-fast', 1)]);
     const target = { connectionId: 'c1', provider: 'openai-compatible' as const, model: 'stub-fast' };
@@ -282,9 +282,13 @@ describe('лимит и учёт расхода через слой моделе
     const base = { target, messageId: 'm1', inputChars: 30, outputChars: 9, refusedBeforeStream: false, at };
     await g.record(ACTOR, { ...base, usage: { input: 12, output: 3, extra: { prompt_tokens_details: { cached_tokens: 2 } } } });
     await g.record(ACTOR, { ...base, usage: { input: null, output: 3, extra: null } });
+    await g.record(ACTOR, { ...base, usage: { input: 40, output: null, extra: { cache_read_input_tokens: 5 } } });
+    await g.record(ACTOR, { ...base, usage: { input: null, output: null, extra: null } });
     await g.record(ACTOR, { ...base, usage: null, refusedBeforeStream: true });
     expect(spend.recorded).toEqual([
       { connectionId: 'c1', messageId: 'm1', provider: 'openai-compatible', model: 'stub-fast', usage: { input: 12, output: 3, extra: { prompt_tokens_details: { cached_tokens: 2 } } }, inputChars: 30, outputChars: 9, refusedBeforeStream: false, at },
+      { connectionId: 'c1', messageId: 'm1', provider: 'openai-compatible', model: 'stub-fast', usage: { input: 0, output: 3, extra: null }, inputChars: 30, outputChars: 9, refusedBeforeStream: false, at },
+      { connectionId: 'c1', messageId: 'm1', provider: 'openai-compatible', model: 'stub-fast', usage: { input: 40, output: 0, extra: { cache_read_input_tokens: 5 } }, inputChars: 30, outputChars: 9, refusedBeforeStream: false, at },
       { connectionId: 'c1', messageId: 'm1', provider: 'openai-compatible', model: 'stub-fast', usage: null, inputChars: 30, outputChars: 9, refusedBeforeStream: false, at },
       { connectionId: 'c1', messageId: 'm1', provider: 'openai-compatible', model: 'stub-fast', usage: null, inputChars: 30, outputChars: 9, refusedBeforeStream: true, at },
     ]);

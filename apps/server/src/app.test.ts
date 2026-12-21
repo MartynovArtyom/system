@@ -107,6 +107,7 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     }),
     // Таблица цен (карточка 3.9): в этом тесте не нужна.
     openLlmPrices: () => ({
+      canEdit: async () => false,
       list: async () => [],
       get: async () => null,
       put: async () => ({ ok: false as const, error: 'forbidden' as const }),

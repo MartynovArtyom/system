@@ -178,6 +178,11 @@ describe.skipIf(url === '')('учёт расхода, цены и лимит н�
       ok: true,
       value: { amount: 230, estimated: true },
     });
+    // Выход настоящий, входа нет: вход по знакам (9999 → 3333 → 6666 µUSD), выход 7 → 70 µUSD.
+    expect(await spend(id, 'anthropic', 'claude-sonnet-5-5', { usage: { input: 0, output: 7, extra: null }, inputChars: 9999, outputChars: 9 })).toEqual({
+      ok: true,
+      value: { amount: 6736, estimated: true },
+    });
     // Модель без цены (подключение без лимита) — записывается с суммой 0 и без снимка.
     expect(await spend(id, 'anthropic', 'claude-unknown', { usage: { input: 5, output: 5, extra: null } })).toEqual({ ok: true, value: { amount: 0, estimated: false } });
     const r = await admin.query<{ price: unknown }>('SELECT "price" FROM "llm_spend" WHERE "model" = \'claude-unknown\'');

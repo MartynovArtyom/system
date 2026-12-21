@@ -219,9 +219,11 @@ export function createModelGateway(
       return r.value;
     },
     async record(actor, entry) {
+      // Частичный расход (есть вход без выхода или наоборот) идёт в шов как есть, недостающее — 0: шов оценит
+      // только недостающую сторону (договор #214 7919982824, п. 3). Нет ни входа, ни выхода — null, оценка целиком.
       const usage: ProviderUsage | null =
-        entry.usage !== null && entry.usage.input !== null && entry.usage.output !== null
-          ? { input: entry.usage.input, output: entry.usage.output, extra: entry.usage.extra }
+        entry.usage !== null && (entry.usage.input !== null || entry.usage.output !== null)
+          ? { input: entry.usage.input ?? 0, output: entry.usage.output ?? 0, extra: entry.usage.extra }
           : null;
       await connections.recordSpend(actor, {
         connectionId: entry.target.connectionId,
@@ -530,7 +532,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
    * записался — ответ цел, в лог только причина.
    */
   async function recordSpend(run: Run): Promise<void> {
-    const usage = run.usage !== undefined && run.usage.input !== null && run.usage.output !== null ? run.usage : null;
+    const usage = run.usage !== undefined && (run.usage.input !== null || run.usage.output !== null) ? run.usage : null;
     const reported = usage !== null && ((usage.input ?? 0) > 0 || (usage.output ?? 0) > 0);
     try {
       await models().record(run.owner, {

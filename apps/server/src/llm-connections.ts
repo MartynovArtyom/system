@@ -266,6 +266,8 @@ export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): 
         if (method === 'GET' || head) {
           return send(res, 200, { currency: SPEND_CURRENCY, unit: PRICE_UNIT, prices: (await prices.list()).map(priceJson) }, head);
         }
+        // Изменять — только право «Система»: проверка до чтения тела, не Мастеру всегда 403, что бы ни было в теле.
+        if ((method === 'PUT' || method === 'DELETE') && !(await prices.canEdit(actor))) throw new HttpError(403, { error: 'forbidden' });
         if (method === 'PUT') {
           const r = await prices.put(actor, await readJson(req));
           if (!r.ok) priceFail(r.error);

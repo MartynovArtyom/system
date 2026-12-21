@@ -171,6 +171,9 @@ const memory: LlmConnections = {
 let spends: { connectionId: string; amount: number; at: Date }[] = [];
 const priceTable = new Map<string, LlmPrice>();
 const prices: LlmPrices = {
+  async canEdit(actor) {
+    return actor.id === 'master';
+  },
   async list() {
     return [...priceTable.values()];
   },
@@ -837,6 +840,20 @@ describe('таблица цен /api/llm-prices (3.9, договор #214 791998
     expect((await call('master', 'DELETE', PRICES, { provider: 'anthropic', model: 'm' })).status).toBe(200);
     expect((await call('master', 'DELETE', PRICES, { provider: 'anthropic', model: 'm' })).status).toBe(200);
     expect(priceTable.size).toBe(0);
+  });
+
+  it('не Мастеру — 403 до чтения тела: битый JSON и слишком большое тело тоже 403 (замечание ревьюера PR 219)', async () => {
+    const raw = (method: string, body: string): Promise<Response> =>
+      fetch(base + PRICES, { method, body, headers: { ...cookie('employee:anna'), origin: base, 'Content-Type': 'application/json' } });
+    for (const method of ['PUT', 'DELETE']) {
+      for (const body of ['{не json', 'x'.repeat(2 * 1024 * 1024)]) {
+        const r = await raw(method, body);
+        expect([method, r.status, await r.json()]).toEqual([method, 403, { error: 'forbidden' }]);
+      }
+    }
+    // Мастеру битое тело — 400.
+    const bad = await fetch(base + PRICES, { method: 'PUT', body: '{не json', headers: { ...cookie('master'), origin: base, 'Content-Type': 'application/json' } });
+    expect(bad.status).toBe(400);
   });
 
   it('без таблицы — 503; чужой метод — 405; к поставщику не ходит', async () => {

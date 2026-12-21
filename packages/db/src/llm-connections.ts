@@ -498,9 +498,17 @@ export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKe
       if (input.refusedBeforeStream) units = { input: 0, cached: 0, cacheWrite: 0, output: 0 };
       else if (input.usage !== null && (input.usage.input > 0 || input.usage.output > 0)) {
         units = unitsOf(input.provider, input.usage);
-        // Anthropic присылает вход в начале потока: при обрыве выход оценивается по знакам (договор, п. 3).
-        if (units.output === 0 && input.outputChars > 0) units = { ...units, output: estimateUnits(0, input.outputChars).output };
-        estimated = input.usage.output === 0 && input.outputChars > 0;
+        // Поставщик вернул только часть расхода (Anthropic присылает вход в начале потока): настоящее берётся как есть,
+        // недостающая сторона оценивается по знакам (договор, п. 3).
+        const guess = estimateUnits(input.inputChars, input.outputChars);
+        if (units.output === 0 && guess.output > 0) {
+          units = { ...units, output: guess.output };
+          estimated = true;
+        }
+        if (units.input + units.cached + units.cacheWrite === 0 && guess.input > 0) {
+          units = { ...units, input: guess.input };
+          estimated = true;
+        }
       } else {
         units = estimateUnits(input.inputChars, input.outputChars);
         estimated = true;

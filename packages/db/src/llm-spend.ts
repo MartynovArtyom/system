@@ -162,6 +162,8 @@ export interface LlmPrices {
   list(): Promise<LlmPrice[]>;
   /** Цена модели поставщика или null. */
   get(provider: LlmProvider, model: string): Promise<LlmPrice | null>;
+  /** Может ли человек править таблицу (право «Система», сейчас Мастер) — проверка до чтения тела запроса. */
+  canEdit(actor: JournalActor): Promise<boolean>;
   /** Поставить или поправить строку (только Мастер — право «Система»); запись журнала до фиксации, повтор без записи. */
   put(actor: JournalActor, input: { readonly [key: string]: unknown }): Promise<LlmPriceResult<LlmPrice>>;
   /** Убрать строку (только Мастер); нет такой — без ошибки и без записи. */
@@ -258,6 +260,8 @@ export function createLlmPrices(pool: pg.Pool, journal: Journal): LlmPrices {
   const person = (actor: JournalActor) => ({ id: actor.id, label: actor.email });
 
   return {
+    canEdit: (actor) => isMaster(actor.id),
+
     async list() {
       const r = await pool.query<PriceRow>(`SELECT ${PRICE_COLUMNS} FROM "llm_price" ORDER BY "provider", "model"`);
       return r.rows.map(toPrice);
