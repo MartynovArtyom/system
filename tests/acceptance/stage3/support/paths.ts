@@ -29,3 +29,7 @@ export const chatStopApi = (id: string): string => `${CHATS_API}/${id}/stop`;
 export const chatPage = (id: string): string => `/cabinet/comp/chats/${id}`;
 /** Модель чата: смена (PUT { connectionId, model } → 200 { chat }) и возврат к умолчанию (DELETE → 200 { chat }); карточка 3.7, #204, 7913431269. */
 export const chatModelApi = (id: string): string => `${CHATS_API}/${id}/model`;
+/** Лимит расхода на подключение: PUT { amount, period? } и DELETE → 200 { store, connections } (карточка 3.9, #214, 7919982824). */
+export const llmLimitApi = (id: string): string => `${LLM_CONNECTIONS_API}/${id}/limit`;
+/** Таблица цен моделей: GET всем, кто вошёл; PUT строки и DELETE { provider, model } — только с правом «Система» (3.9). */
+export const LLM_PRICES_API = '/api/llm-prices';

@@ -27,6 +27,7 @@ import {
   stubKey,
   textOf,
   waitAgent,
+  type Connection,
   type Message,
   type Sent,
 } from './support/llm';
@@ -52,7 +53,10 @@ import {
   chatModelApi,
   chatPage,
   chatStopApi,
+  LLM_PRICES_API,
   llmCheckApi,
+  llmDefaultModelApi,
+  llmLimitApi,
   llmModelsApi,
   llmRoleApi,
   messageUpdatesApi,
@@ -1324,4 +1328,385 @@ test('Т02.12, Т02.39: ответ с причиной — на экране п�
   } finally {
     stubA.failCompletions(null);
   }
+});
+
+// --- Лимит расхода на подключение и таблица цен (3.9) ---
+// Договор — #214, 7919982824; решение тимлида 7919994229 (принят целиком). Деньги — целые микродоллары (µUSD), цена —
+// µUSD за миллион единиц. У «совместимого» цен в коробке нет: Мастер ставит их сам. Цена 1 000 000 за миллион =
+// 1 µUSD за единицу, поэтому ответ заглушки (10 единиц входа, по единице выхода на каждый кусок текста) стоит
+// 10 + число кусков µUSD. Граница дня и месяца не проверяется: безопасного способа сдвинуть часы установки нет.
+
+type Limit = { amount?: number; period?: string; currency?: string; spent?: number; periodStart?: string; resetsAt?: string; reached?: boolean };
+type PriceRow = { provider?: string; model?: string; input?: number | null; output?: number | null; updatedAt?: string };
+
+const UNIT_PRICE = 1_000_000;
+const LIMIT_CHANGED = 'llm-connection.limit-changed';
+const PRICE_CHANGED = 'llm-price.changed';
+const PRICE_DELETED = 'llm-price.deleted';
+
+/** Сколько стоит ответ FAST_MODEL заглушки на текст по цене UNIT_PRICE: 10 единиц входа + куски по 8 знаков. */
+const fastCost = (text: string) => 10 + Math.ceil([...fastAnswer(text)].length / 8);
+
+function putPrice(page: Page, model: string, row: Record<string, unknown> = { input: UNIT_PRICE, output: UNIT_PRICE }): Promise<BrowserResponse> {
+  return browserFetch(page, LLM_PRICES_API, { method: 'PUT', ...json({ provider: 'openai-compatible', model, ...row }) });
+}
+
+function deletePrice(page: Page, model: string): Promise<BrowserResponse> {
+  return browserFetch(page, LLM_PRICES_API, { method: 'DELETE', ...json({ provider: 'openai-compatible', model }) });
+}
+
+async function setPrice(page: Page, model: string): Promise<void> {
+  const res = await putPrice(page, model);
+  expect(res.status, `цена ${model} не поставлена (${res.text.slice(0, 200)})`).toBe(200);
+}
+
+async function pricesOf(page: Page): Promise<PriceRow[]> {
+  const res = await browserFetch(page, LLM_PRICES_API);
+  expect(res.status, `таблица цен не читается (${res.text.slice(0, 200)})`).toBe(200);
+  return parse<{ prices?: PriceRow[] }>(res).prices ?? [];
+}
+
+function putLimit(page: Page, id: string, body: Record<string, unknown>): Promise<BrowserResponse> {
+  return browserFetch(page, llmLimitApi(id), { method: 'PUT', ...json(body) });
+}
+
+async function setLimit(page: Page, id: string, amount: number, what: string): Promise<void> {
+  const res = await putLimit(page, id, { amount });
+  expect(res.status, `${what}: лимит не поставлен (${res.text.slice(0, 200)})`).toBe(200);
+}
+
+/** Поле limit подключения из списка подключений: null — лимита нет. */
+async function limitOf(page: Page, id: string): Promise<Limit | null> {
+  const c = (await listConnections(page)).find((x) => x.id === id) as (Connection & { limit?: Limit | null }) | undefined;
+  expect(c, `подключения ${id} нет в списке`).toBeTruthy();
+  expect(c && 'limit' in c, 'в списке подключений нет поля limit').toBe(true);
+  return c!.limit ?? null;
+}
+
+const utcDay = (d: Date) => new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())).toISOString();
+const utcMonth = (d: Date, shift = 0) => new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + shift, 1)).toISOString();
+
+/** Отправить и дождаться конца ответа; вернуть ответ отправки и итог (для отказа limit-reached итог — сразу «ошибка»). */
+async function sendForLimit(page: Page, chatId: string, text: string): Promise<{ sent: BrowserResponse; status: string }> {
+  const sent = await sendWithinLimit(page, chatId, text);
+  expect(sent.status, `сообщение не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
+  const agent = parse<Sent>(sent).agent;
+  return { sent, status: (await waitAgent(page, chatId, agent.id)).status };
+}
+
+test('Т02.32, Т02.35: лимит на подключение ставится и снимается по адресу сервера, в списке подключений — сумма, период по UTC и израсходованное; запись в журнал', async ({ browser, page }) => {
+  test.setTimeout(60_000);
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await signInAsMaster(page, browser);
+  await clearConnections(page);
+  await setPrice(page, FAST_MODEL);
+  const conn = await connectStub(page, stubA, FAST_MODEL);
+  expect(await limitOf(page, conn.id), 'у нового подключения есть лимит').toBeNull();
+
+  const seen = new Set((await journalOf(page, LIMIT_CHANGED)).entries.map((e) => e.id));
+  const fresh = async () => (await journalOf(page, LIMIT_CHANGED)).entries.filter((e) => !seen.has(e.id) && e.object?.id === conn.id);
+  const nextEntry = async (what: string): Promise<JournalEntry> => {
+    let got: JournalEntry[] = [];
+    await expect.poll(async () => (got = await fresh()).length, { message: `в журнале нет записи: ${what}`, timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+    expect(got.length, `${what}: в журнале больше одной записи`).toBe(1);
+    seen.add(got[0]!.id);
+    return got[0]!;
+  };
+
+  // Без периода — месяц.
+  const now = new Date();
+  const put = await putLimit(page, conn.id, { amount: 5_000_000 });
+  expect(put.status, `лимит не поставлен (${put.text.slice(0, 200)})`).toBe(200);
+  const body = parse<{ store?: unknown; connections?: Array<Connection & { limit?: Limit | null }> }>(put);
+  expect(Array.isArray(body.connections), 'в ответе на лимит нет списка подключений').toBe(true);
+  const month = await limitOf(page, conn.id);
+  expect(month, 'лимит в списке подключений не тот').toEqual({
+    amount: 5_000_000,
+    period: 'month',
+    currency: 'USD',
+    spent: 0,
+    periodStart: utcMonth(now),
+    resetsAt: utcMonth(now, 1),
+    reached: false,
+  });
+  const first = await nextEntry('лимит поставлен');
+  expect({ limit: first.change?.limit, period: first.change?.period?.after, provider: first.change?.provider?.after }, 'запись «лимит поставлен»: не те поля').toEqual({
+    limit: { before: null, after: 5_000_000 },
+    period: 'month',
+    provider: 'openai-compatible',
+  });
+  expect(typeof first.change?.name?.after, 'в записи о лимите нет имени подключения').toBe('string');
+
+  // Тот же лимит ещё раз — без записи; день — граница по UTC.
+  expect((await putLimit(page, conn.id, { amount: 5_000_000, period: 'month' })).status, 'повтор того же лимита дал ошибку').toBe(200);
+  await page.waitForTimeout(2_000);
+  expect(await fresh(), 'повтор того же лимита дал запись в журнале').toEqual([]);
+  expect((await putLimit(page, conn.id, { amount: 2_000_000, period: 'day' })).status, 'лимит на день не поставлен').toBe(200);
+  const day = await limitOf(page, conn.id);
+  expect({ amount: day?.amount, period: day?.period, periodStart: day?.periodStart }, 'лимит на день: не та сумма или начало периода не 00:00 UTC').toEqual({
+    amount: 2_000_000,
+    period: 'day',
+    periodStart: utcDay(now),
+  });
+  const changed = await nextEntry('лимит изменён');
+  expect({ limit: changed.change?.limit, period: changed.change?.period }, 'запись «лимит изменён»: не те поля').toEqual({
+    limit: { before: 5_000_000, after: 2_000_000 },
+    period: { before: 'month', after: 'day' },
+  });
+
+  // Отказы.
+  for (const [what, bad, field] of [
+    ['сумма 0', { amount: 0 }, 'amount'],
+    ['сумма не число', { amount: 'много' }, 'amount'],
+    ['дробная сумма', { amount: 1.5 }, 'amount'],
+    ['сумма больше 10¹²', { amount: 1_000_000_000_001 }, 'amount'],
+    ['неизвестный период', { amount: 1_000_000, period: 'week' }, 'period'],
+  ] as const) {
+    expectRefusal(await putLimit(page, conn.id, bad), 400, 'bad-request', field, `лимит: ${what}`);
+  }
+  expect((await putLimit(page, MISSING_ID, { amount: 1_000_000 })).status, 'лимит на несуществующее подключение не 404').toBe(404);
+
+  // Снять; повтор без ошибки.
+  const del = await browserFetch(page, llmLimitApi(conn.id), { method: 'DELETE' });
+  expect(del.status, `лимит не снят (${del.text.slice(0, 200)})`).toBe(200);
+  expect(await limitOf(page, conn.id), 'после снятия лимит остался').toBeNull();
+  expect((await browserFetch(page, llmLimitApi(conn.id), { method: 'DELETE' })).status, 'повторное снятие лимита дало ошибку').toBe(200);
+  const removed = await nextEntry('лимит снят');
+  expect(removed.change?.limit, 'запись «лимит снят»: не те поля').toEqual({ before: 2_000_000, after: null });
+  for (const e of [first, changed, removed]) {
+    expect(Object.keys(e.change ?? {}).filter((f) => /key/i.test(f)), 'в записи о лимите есть поле ключа').toEqual([]);
+  }
+
+  // Чужое подключение: приглашённый не видит и не меняет лимит подключения Мастера.
+  const ctx = await browser.newContext();
+  try {
+    const other = await ctx.newPage();
+    await signInAsInvitedUser(other, browser);
+    const foreign = await putLimit(other, conn.id, { amount: 1_000_000 });
+    const ghost = await putLimit(other, MISSING_ID, { amount: 1_000_000 });
+    expect(foreign.status, 'приглашённый поставил лимит на подключение Мастера').toBe(404);
+    expect(foreign.text, 'ответ на чужое подключение отличается от ответа на несуществующее').toBe(ghost.text);
+    expect((await browserFetch(other, llmLimitApi(conn.id), { method: 'DELETE' })).status, 'приглашённый снял лимит с подключения Мастера').toBe(404);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('Т02.34, Т02.37, Т02.38: лимит достигнут — ответ останавливается с причиной limit-reached и суммой, к поставщику запроса нет; поднятый или снятый лимит — ответы идут снова', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { a, b } = await masterWithTwo(page, browser);
+  await setPrice(page, FAST_MODEL);
+  await setRole(page, b, 'secondary', 'вторая на B');
+  await setLimit(page, a, 1, 'лимит 1 µUSD');
+  const chatId = await createChatApi(page);
+
+  // Первый ответ идёт: израсходовано 0 < 1. Его сумма записывается целиком, даже сверх лимита.
+  const t1 = marker('до лимита');
+  expect((await sendForLimit(page, chatId, t1)).status, 'ответ до лимита не завершён').toBe('done');
+  await expect
+    .poll(async () => (await limitOf(page, a))?.spent, { message: 'израсходованное не равно сумме ответа по цене таблицы', timeout: 10_000 })
+    .toBe(fastCost(t1));
+  const after = await limitOf(page, a);
+  expect(after?.reached, 'после расхода сверх лимита reached не true').toBe(true);
+
+  // Второй: лимит достигнут — сообщения сохранены, причина limit-reached, к поставщикам ни одного запроса.
+  const calls = stubA.completions().length + stubB.completions().length;
+  const stopped = await sendWithinLimit(page, chatId, marker('после лимита'));
+  expect(stopped.status, `отправка при достигнутом лимите не принята (${stopped.text.slice(0, 200)})`).toBe(202);
+  const sentBody = parse<Sent & { limit?: Limit }>(stopped);
+  expect(sentBody.limit, 'ответ отправки не несёт лимит: сумму, израсходованное, период').toEqual({
+    amount: 1,
+    period: 'month',
+    currency: 'USD',
+    spent: fastCost(t1),
+    periodStart: after?.periodStart,
+    resetsAt: after?.resetsAt,
+    reached: true,
+  });
+  expect((await waitAgent(page, chatId, sentBody.agent.id)).status, 'ответ при достигнутом лимите не в состоянии «ошибка»').toBe('error');
+  const saved = agentReplies(await readAllMessages(page, chatId)).at(-1);
+  expect(saved?.errorReason, 'причина не limit-reached').toBe('limit-reached');
+  expect(stubA.completions().length + stubB.completions().length, 'при достигнутом лимите запрос ушёл к поставщику или ко второй модели').toBe(calls);
+
+  // Поднятый лимит — дальше сами, без ручного снятия.
+  await setLimit(page, a, fastCost(t1) + 1_000_000, 'лимит поднят');
+  expect((await limitOf(page, a))?.reached, 'после поднятия лимита reached не false').toBe(false);
+  const t3 = marker('после поднятия');
+  expect((await sendForLimit(page, chatId, t3)).status, 'после поднятия лимита ответ не идёт').toBe('done');
+  await expect.poll(async () => (await limitOf(page, a))?.spent, { message: 'расход второго ответа не прибавился', timeout: 10_000 }).toBe(fastCost(t1) + fastCost(t3));
+
+  // Снятый лимит — тоже.
+  await setLimit(page, a, 1, 'лимит снова 1');
+  expect((await browserFetch(page, llmLimitApi(a), { method: 'DELETE' })).status, 'лимит не снят').toBe(200);
+  expect((await sendForLimit(page, chatId, marker('лимит снят'))).status, 'после снятия лимита ответ не идёт').toBe('done');
+});
+
+test('Т02.36, Т02.40: на подключении с лимитом модель без цены не ставится по умолчанию, не выбирается в чате, лимит без цены не ставится, а без цены отправка — no-price', async ({ browser, page }) => {
+  test.setTimeout(60_000);
+  const { a, b } = await masterWithTwo(page, browser);
+  await setPrice(page, FAST_MODEL);
+  expect([200, 404], 'цена ALT_MODEL не удаляется').toContain((await deletePrice(page, ALT_MODEL)).status);
+  try {
+    // B: модель по умолчанию ALT_MODEL без цены — лимит не ставится.
+    const onB = await putLimit(page, b, { amount: 1_000_000 });
+    expectRefusal(onB, 409, 'no-price', 'defaultModel', 'лимит при модели по умолчанию без цены');
+    expect(await limitOf(page, b), 'лимит поставлен, хотя цены нет').toBeNull();
+
+    // A: лимит есть — модель без цены не становится умолчанием и не выбирается в чате.
+    await setLimit(page, a, 1_000_000, 'лимит на A');
+    expectRefusal(
+      await browserFetch(page, llmDefaultModelApi(a), { method: 'PUT', ...json({ model: ALT_MODEL }) }),
+      409,
+      'no-price',
+      undefined,
+      'модель по умолчанию без цены на подключении с лимитом',
+    );
+    expectRefusal(await createChatWith(page, { connectionId: a, model: ALT_MODEL }), 400, 'no-price', 'model', 'чат с моделью без цены на подключении с лимитом');
+    const chatId = await createChatApi(page);
+    expectRefusal(await putChatModel(page, chatId, a, ALT_MODEL), 400, 'no-price', 'model', 'смена на модель без цены на подключении с лимитом');
+
+    // Цену модели по умолчанию удалили — отправка отказывает, ничего не сохраняя и не обращаясь к поставщику.
+    const del = await deletePrice(page, FAST_MODEL);
+    expect(del.status, `цена не удалена (${del.text.slice(0, 200)})`).toBe(200);
+    expect((await deletePrice(page, FAST_MODEL)).status, 'повторное удаление цены дало ошибку').toBe(200);
+    const calls = stubA.completions().length;
+    expectRefusal(await sendWithinLimit(page, chatId, marker('нет цены')), 409, 'no-price', undefined, 'отправка без цены на подключении с лимитом');
+    expect(stubA.completions().length, 'без цены запрос ушёл к поставщику').toBe(calls);
+    expect(await readAllMessages(page, chatId), 'при отказе no-price в чате что-то сохранилось').toEqual([]);
+  } finally {
+    await setPrice(page, FAST_MODEL);
+  }
+});
+
+test('Т02.40: таблица цен — читает каждый вошедший, правит только право «Система»; правка и удаление пишутся в журнал', async ({ browser, page }) => {
+  test.setTimeout(60_000);
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await signInAsMaster(page, browser);
+  const probe = `stub-price-${rand()}`;
+
+  const ctx = await browser.newContext();
+  try {
+    const other = await ctx.newPage();
+    await signInAsInvitedUser(other, browser);
+    const read = await browserFetch(other, LLM_PRICES_API);
+    expect(read.status, `приглашённый не читает таблицу цен (${read.text.slice(0, 200)})`).toBe(200);
+    const table = parse<{ currency?: string; unit?: string; prices?: PriceRow[] }>(read);
+    expect({ currency: table.currency, unit: table.unit }, 'у таблицы цен не та валюта или единица').toEqual({ currency: 'USD', unit: 'micro-usd-per-million' });
+    // Набор коробки: хотя бы одна модель каждого из трёх поставщиков с ценой входа и выхода.
+    for (const provider of ['anthropic', 'openai', 'google']) {
+      const rows = (table.prices ?? []).filter((p) => p.provider === provider && typeof p.input === 'number' && typeof p.output === 'number');
+      expect(rows.length, `в таблице цен коробки нет моделей ${provider}`).toBeGreaterThan(0);
+    }
+    expect(
+      (table.prices ?? []).some((p) => p.provider === 'anthropic' && p.model === 'claude-opus-5-5'),
+      'в таблице цен коробки нет claude-opus-5-5 (договор 3.9, п. 2)',
+    ).toBe(true);
+    expectRefusal(await putPrice(other, probe), 403, 'forbidden', undefined, 'приглашённый правит цену');
+    expect((await deletePrice(other, FAST_MODEL)).status, 'приглашённый удалил цену').toBe(403);
+  } finally {
+    await ctx.close();
+  }
+
+  expectRefusal(await putPrice(page, probe, { input: -1, output: UNIT_PRICE }), 400, 'bad-request', 'input', 'отрицательная цена входа');
+  expectRefusal(await putPrice(page, probe, { input: UNIT_PRICE, output: 'дорого' }), 400, 'bad-request', 'output', 'цена выхода не число');
+
+  const seenChanged = new Set((await journalOf(page, PRICE_CHANGED)).entries.map((e) => e.id));
+  const seenDeleted = new Set((await journalOf(page, PRICE_DELETED)).entries.map((e) => e.id));
+  const probeId = `openai-compatible/${probe}`;
+  const freshOf = async (action: string, seen: Set<string | undefined>) =>
+    (await journalOf(page, action)).entries.filter((e) => !seen.has(e.id) && e.object?.id === probeId);
+  const next = async (action: string, seen: Set<string | undefined>, what: string): Promise<JournalEntry> => {
+    let got: JournalEntry[] = [];
+    await expect.poll(async () => (got = await freshOf(action, seen)).length, { message: `в журнале нет записи: ${what}`, timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+    expect(got.length, `${what}: в журнале больше одной записи`).toBe(1);
+    seen.add(got[0]!.id);
+    return got[0]!;
+  };
+
+  try {
+    const created = await putPrice(page, probe, { input: 2_000_000, output: 3_000_000 });
+    expect(created.status, `Мастер не поставил цену (${created.text.slice(0, 200)})`).toBe(200);
+    expect((await pricesOf(page)).find((p) => p.provider === 'openai-compatible' && p.model === probe), 'новой цены нет в таблице').toMatchObject({
+      input: 2_000_000,
+      output: 3_000_000,
+    });
+    const add = await next(PRICE_CHANGED, seenChanged, 'новая цена');
+    expect(add.object?.type, 'объект записи о цене не llm-price').toBe('llm-price');
+    expect(
+      { provider: add.change?.provider?.after, model: add.change?.model?.after, input: add.change?.input, output: add.change?.output },
+      'запись о новой цене: не те поля (у новой строки нет before)',
+    ).toEqual({ provider: 'openai-compatible', model: probe, input: { after: 2_000_000 }, output: { after: 3_000_000 } });
+
+    expect((await putPrice(page, probe, { input: 2_000_000, output: 3_000_000 })).status, 'повтор той же цены дал ошибку').toBe(200);
+    await page.waitForTimeout(2_000);
+    expect(await freshOf(PRICE_CHANGED, seenChanged), 'повтор той же цены дал запись в журнале').toEqual([]);
+
+    expect((await putPrice(page, probe, { input: 4_000_000, output: 3_000_000 })).status, 'цена не изменена').toBe(200);
+    const edit = await next(PRICE_CHANGED, seenChanged, 'изменённая цена');
+    expect({ input: edit.change?.input, output: edit.change?.output }, 'запись об изменении цены: не только изменённое поле с before/after').toEqual({
+      input: { before: 2_000_000, after: 4_000_000 },
+      output: undefined,
+    });
+
+    expect((await deletePrice(page, probe)).status, 'цена не удалена').toBe(200);
+    expect((await pricesOf(page)).some((p) => p.provider === 'openai-compatible' && p.model === probe), 'удалённая цена осталась в таблице').toBe(false);
+    const gone = await next(PRICE_DELETED, seenDeleted, 'удалённая цена');
+    expect({ input: gone.change?.input, output: gone.change?.output }, 'запись об удалении цены: поля цены не только с before').toEqual({
+      input: { before: 4_000_000 },
+      output: { before: 3_000_000 },
+    });
+  } finally {
+    await deletePrice(page, probe);
+  }
+});
+
+test('Т02.37: ответ, оборванный «стопом» до итога поставщика, всё равно учитывается — оценкой, и лимит срабатывает', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { a } = await masterWithTwo(page, browser, SLOW_MODEL);
+  await setPrice(page, SLOW_MODEL);
+  await setLimit(page, a, 1, 'лимит 1 µUSD');
+  const chatId = await createChatApi(page);
+  const sent = await sendWithinLimit(page, chatId, marker('долгий ответ'));
+  expect(sent.status, `сообщение не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
+  const agentId = parse<Sent>(sent).agent.id;
+  await page.waitForTimeout(2_000); // часть ответа пришла, итога с расходом у заглушки ещё нет
+  const stop = await browserFetch(page, chatStopApi(chatId), { method: 'POST', ...json({}) });
+  expect(stop.status, `«стоп» не принят (${stop.text.slice(0, 200)})`).toBe(200);
+  expect((await waitAgent(page, chatId, agentId, 10_000)).status, 'ответ не остановлен').toBe('stopped');
+
+  await expect
+    .poll(async () => (await limitOf(page, a))?.spent ?? 0, { message: 'оборванный ответ не учтён: расход 0, хотя поставщик за него берёт', timeout: 10_000 })
+    .toBeGreaterThan(0);
+  expect((await limitOf(page, a))?.reached, 'после учтённой оценки лимит 1 µUSD не достигнут').toBe(true);
+  const calls = stubA.completions().length;
+  const next = await sendWithinLimit(page, chatId, marker('после оборванного'));
+  expect(next.status).toBe(202);
+  expect((await waitAgent(page, chatId, parse<Sent>(next).agent.id)).status).toBe('error');
+  expect(agentReplies(await readAllMessages(page, chatId)).at(-1)?.errorReason, 'после оборванного ответа лимит не остановил следующий').toBe('limit-reached');
+  expect(stubA.completions().length, 'при достигнутом лимите запрос ушёл к поставщику').toBe(calls);
+});
+
+test('Т02.34: два ответа сразу при израсходованном «лимит − 1» проходят оба, третий останавливается', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { a } = await masterWithTwo(page, browser);
+  await setPrice(page, FAST_MODEL);
+  const chatId = await createChatApi(page);
+  const t1 = marker('первый');
+  expect((await sendForLimit(page, chatId, t1)).status).toBe('done');
+  await setLimit(page, a, fastCost(t1) + 1, 'лимит = израсходовано + 1');
+  await expect.poll(async () => (await limitOf(page, a))?.spent, { message: 'израсходованное не равно сумме первого ответа', timeout: 10_000 }).toBe(fastCost(t1));
+
+  const [c1, c2] = [await createChatApi(page), await createChatApi(page)];
+  const [s1, s2] = await Promise.all([sendWithinLimit(page, c1, marker('сразу 1')), sendWithinLimit(page, c2, marker('сразу 2'))]);
+  for (const s of [s1, s2]) expect(s.status, `одновременная отправка не принята (${s.text.slice(0, 200)})`).toBe(202);
+  const results = await Promise.all([waitAgent(page, c1, parse<Sent>(s1).agent.id), waitAgent(page, c2, parse<Sent>(s2).agent.id)]);
+  expect(results.map((r) => r.status), 'при «лимит − 1» оба одновременных ответа должны пройти').toEqual(['done', 'done']);
+  await expect.poll(async () => (await limitOf(page, a))?.reached, { message: 'после двух ответов лимит не достигнут', timeout: 10_000 }).toBe(true);
+
+  const third = await sendWithinLimit(page, chatId, marker('третий'));
+  expect(third.status).toBe(202);
+  expect((await waitAgent(page, chatId, parse<Sent>(third).agent.id)).status).toBe('error');
+  expect(agentReplies(await readAllMessages(page, chatId)).at(-1)?.errorReason, 'третий ответ не остановлен лимитом').toBe('limit-reached');
 });
