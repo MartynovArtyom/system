@@ -102,12 +102,12 @@ let stub: ReturnType<typeof providerStub>;
 let stubBase = '';
 
 function connection(id: string, defaultModel: string | null, createdAt: number, role: LlmConnection['role'] = null): LlmConnection {
-  return { id, provider: 'openai-compatible', name: id, baseUrl: stubBase, keyLast4: '0000', defaultModel, role, limitAmount: null, limitPeriod: 'month', createdAt: new Date(createdAt) };
+  return { id, provider: 'openai-compatible', name: id, baseUrl: stubBase, keyLast4: '0000', defaultModel, role, limitAmount: null, limitPeriod: 'month', shared: null, createdAt: new Date(createdAt) };
 }
 
 /** Лимит и цена (3.9) — подмена шва: по подключению; записи расхода — как их передал слой моделей. */
 const spend: { gate: (id: string, model: string) => SpendGate; recorded: SpendInput[] } = {
-  gate: () => ({ limit: null, priced: true }),
+  gate: () => ({ limit: null, priced: true, scope: 'connection' as const, hidden: false }),
   recorded: [],
 };
 
@@ -252,14 +252,14 @@ describe('проверка выбора модели (3.7) через насто
   it('подключение с лимитом и модель без цены — no-price, без обращения к поставщику (3.9); без лимита цена не нужна', async () => {
     const LIMIT = { amount: 5, period: 'month' as const, currency: 'USD' as const, spent: 0, periodStart: new Date(0), resetsAt: new Date(0), reached: false };
     try {
-      spend.gate = (id) => (id === 'c1' ? { limit: LIMIT, priced: false } : { limit: null, priced: false });
+      spend.gate = (id) => (id === 'c1' ? { limit: LIMIT, priced: false, scope: 'connection' as const, hidden: false } : { limit: null, priced: false, scope: 'connection' as const, hidden: false });
       const before = modelLists.count;
       const g = gateway([connection('c1', null, 1), connection('c2', null, 2)]);
       expect(await g.check(ACTOR, 'c1', 'stub-fast')).toBe('no-price');
       expect(modelLists.count).toBe(before);
       expect(await g.check(ACTOR, 'c2', 'stub-fast')).toBe('ok');
     } finally {
-      spend.gate = () => ({ limit: null, priced: true });
+      spend.gate = () => ({ limit: null, priced: true, scope: 'connection' as const, hidden: false });
     }
   });
 });
@@ -267,7 +267,7 @@ describe('проверка выбора модели (3.7) через насто
 describe('лимит и учёт расхода через слой моделей (3.9, договор #214 7919982824)', () => {
   it('spend — состояние лимита и цена шва; удалённое подключение — 409 no-connection', async () => {
     const g = gateway([connection('c1', 'stub-fast', 1)]);
-    expect(await g.spend(ACTOR, { connectionId: 'c1', provider: 'openai-compatible', model: 'stub-fast' }, new Date())).toEqual({ limit: null, priced: true });
+    expect(await g.spend(ACTOR, { connectionId: 'c1', provider: 'openai-compatible', model: 'stub-fast' }, new Date())).toEqual({ limit: null, priced: true, scope: 'connection' as const, hidden: false });
     await expect(g.spend(ACTOR, { connectionId: 'gone', provider: 'openai-compatible', model: 'stub-fast' }, new Date())).rejects.toMatchObject({
       status: 409,
       body: { error: 'no-connection' },
@@ -292,6 +292,43 @@ describe('лимит и учёт расхода через слой моделе
       { connectionId: 'c1', messageId: 'm1', provider: 'openai-compatible', model: 'stub-fast', usage: null, inputChars: 30, outputChars: 9, refusedBeforeStream: false, at },
       { connectionId: 'c1', messageId: 'm1', provider: 'openai-compatible', model: 'stub-fast', usage: null, inputChars: 30, outputChars: 9, refusedBeforeStream: true, at },
     ]);
+  });
+});
+
+describe('выданное подключение через слой моделей (3.10, договор #220 7926529460)', () => {
+  // Шов отдаёт выданное в списке человека; ключ расшифрован ключом владельца (шов), сюда приходит как у своего.
+  const shared = (): LlmConnection => ({ ...connection('s1', 'stub-fast', 5, 'main'), keyLast4: null, shared: { from: { id: 'owner', email: 'owner@example.invalid' } } });
+
+  it('выбор чата выданным подключением, основное выданное — умолчание; проверка выбора идёт к поставщику', async () => {
+    const g = gateway([shared()]);
+    expect(await g.pick(ACTOR, chat({ connectionId: 's1', model: 'stub-fast' }), undefined)).toEqual({
+      ok: true,
+      target: { connectionId: 's1', provider: 'openai-compatible', model: 'stub-fast' },
+    });
+    expect(await g.pick(ACTOR, chat(), undefined)).toMatchObject({ ok: true, target: { connectionId: 's1', model: 'stub-fast' } });
+    expect(await g.check(ACTOR, 's1', 'stub-fast')).toBe('ok');
+  });
+
+  it('забрали право — выбор чата с этим подключением: no-connection, к умолчанию Система сама не уходит', async () => {
+    const g = gateway([connection('c1', 'stub-fast', 1, 'main')]);
+    expect(await g.pick(ACTOR, chat({ connectionId: 's1', model: 'stub-fast' }), undefined)).toEqual({ ok: false, error: 'no-connection' });
+    expect(await g.check(ACTOR, 's1', 'stub-fast')).toBe('unknown-connection');
+  });
+
+  it('spend отдаёт, чей лимит (scope) и скрыты ли суммы, как шов', async () => {
+    const LIMIT = { amount: 5, period: 'day' as const, currency: 'USD' as const, spent: 5, periodStart: new Date(0), resetsAt: new Date(0), reached: true };
+    try {
+      spend.gate = () => ({ limit: LIMIT, priced: true, scope: 'connection' as const, hidden: true });
+      const g = gateway([shared()]);
+      expect(await g.spend(ACTOR, { connectionId: 's1', provider: 'openai-compatible', model: 'stub-fast' }, new Date())).toEqual({
+        limit: LIMIT,
+        priced: true,
+        scope: 'connection',
+        hidden: true,
+      });
+    } finally {
+      spend.gate = () => ({ limit: null, priced: true, scope: 'connection' as const, hidden: false });
+    }
   });
 });
 

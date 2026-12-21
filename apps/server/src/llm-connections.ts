@@ -15,6 +15,7 @@ import {
   type LlmConnection,
   type LlmConnectionError,
   type LlmConnections,
+  type LlmShare,
   type LimitStatus,
   type LlmPrice,
   type LlmPriceError,
@@ -46,6 +47,9 @@ const MODELS_RE = new RegExp(`^${LLM_CONNECTIONS_API}/${ID}/models$`);
 const DEFAULT_RE = new RegExp(`^${LLM_CONNECTIONS_API}/${ID}/default-model$`);
 const ROLE_RE = new RegExp(`^${LLM_CONNECTIONS_API}/${ID}/role$`);
 const LIMIT_RE = new RegExp(`^${LLM_CONNECTIONS_API}/${ID}/limit$`);
+const SHARES_RE = new RegExp(`^${LLM_CONNECTIONS_API}/${ID}/shares$`);
+const SHARE_RE = new RegExp(`^${LLM_CONNECTIONS_API}/${ID}/shares/${ID}$`);
+const SHARE_LIMIT_RE = new RegExp(`^${LLM_CONNECTIONS_API}/${ID}/shares/${ID}/limit$`);
 
 /** Состояние хранилища ключей для экрана (#184 7904795878): до ввода ключа видно, можно ли его сохранить. */
 export type StoreState = 'open' | 'closed' | 'absent' | 'unavailable';
@@ -57,12 +61,15 @@ function send(res: ServerResponse, status: number, body: unknown, head = false, 
   res.end(head || status === 204 ? undefined : JSON.stringify(body));
 }
 
-/** Состояние лимита для ответа (3.9, договор #214, п. 4): суммы — целые µUSD. */
-export const limitJson = (s: LimitStatus) => ({
-  amount: s.amount,
+/**
+ * Состояние лимита для ответа (3.9, договор #214, п. 4): суммы — целые µUSD. hidden — общий лимит владельца у
+ * получателя (3.10, договор #220, п. 5): суммы не раскрываются, остаются период и сброс.
+ */
+export const limitJson = (s: LimitStatus, hidden = false) => ({
+  amount: hidden ? null : s.amount,
   period: s.period,
   currency: s.currency,
-  spent: s.spent,
+  spent: hidden ? null : s.spent,
   periodStart: s.periodStart.toISOString(),
   resetsAt: s.resetsAt.toISOString(),
   reached: s.reached,
@@ -77,7 +84,18 @@ export const connectionJson = (c: LlmConnection, limit?: LimitStatus | null) => 
   defaultModel: c.defaultModel,
   role: c.role,
   limit: c.limitAmount === null ? null : limit ? limitJson(limit) : null,
+  // Своё — null; выданное — от кого (3.10, договор #220, п. 3).
+  shared: c.shared ? { from: { id: c.shared.from.id, email: c.shared.from.email } } : null,
   createdAt: c.createdAt.toISOString(),
+});
+
+/** Выдача для владельца (3.10): кому, роль у него, его лимит (статус) и расход за текущий период подключения. */
+export const shareJson = (s: LlmShare, limit: LimitStatus | null, spent?: number) => ({
+  person: { id: s.person.id, email: s.person.email },
+  role: s.role,
+  limit: s.limitAmount === null ? null : limit ? limitJson(limit) : null,
+  ...(spent === undefined ? {} : { spent }),
+  createdAt: s.createdAt.toISOString(),
 });
 
 export const priceJson = (p: LlmPrice) => ({
@@ -104,6 +122,7 @@ const FIELD: Partial<Record<LlmConnectionError, string>> = {
   'bad-role': 'role',
   'bad-amount': 'amount',
   'bad-period': 'period',
+  'bad-email': 'email',
 };
 
 function fail(error: LlmConnectionError): never {
@@ -111,6 +130,7 @@ function fail(error: LlmConnectionError): never {
   if (error === 'forbidden') throw new HttpError(403, { error: 'forbidden' });
   if (error === 'main-required') throw new HttpError(409, { error: 'main-required' });
   if (error === 'no-price') throw new HttpError(409, { error: 'no-price' });
+  if (error === 'unknown-person') throw new HttpError(404, { error: 'unknown-person' });
   throw new HttpError(400, { error: 'bad-request', field: FIELD[error] ?? 'body' });
 }
 
@@ -149,6 +169,8 @@ export interface LlmConnectionRoutesOptions {
   readonly providerLimit?: RateLimiter;
   /** Таблица цен (3.9); без неё /api/llm-prices отвечает 503. */
   readonly prices?: LlmPrices;
+  /** Предел выдач по почте на человека (3.10; модульные тесты). */
+  readonly shareLimit?: RateLimiter;
 }
 
 function priceFail(error: LlmPriceError): never {
@@ -214,6 +236,22 @@ export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): 
   const resolve = options.resolve;
   const providerLimit = options.providerLimit ?? new RateLimiter(RULES.modelProvider, options.now);
   const clock = options.now ?? Date.now;
+  const shareLimit = options.shareLimit ?? new RateLimiter(RULES.llmShare, options.now);
+
+  /** Менять может только владелец: выданное — 403, чужое и несуществующее — 404; до чтения тела (3.10, п. 2). */
+  async function ownerOnly(actor: JournalActor, id: string): Promise<void> {
+    if (!llm) throw new HttpError(503, { error: 'keys-unavailable' });
+    const seen = await llm.get(actor, id);
+    if (!seen.ok) fail(seen.error);
+    if (seen.value.shared) fail('forbidden');
+  }
+
+  /** Лимит человеку на сейчас — из отчёта по выдачам (одна выдача). */
+  async function shareStatus(actor: JournalActor, id: string, share: LlmShare): Promise<LimitStatus | null> {
+    if (!llm || share.limitAmount === null) return null;
+    const r = await llm.shares(actor, id, new Date(clock()));
+    return r.ok ? (r.value.shares.find((x) => x.share.person.id === share.person.id)?.limit ?? null) : null;
+  }
 
   /** Подключения с состоянием лимита на сейчас (3.9). */
   async function withLimits(actor: JournalActor, list: readonly LlmConnection[]) {
@@ -319,6 +357,9 @@ export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): 
       }
       if ((m = CHECK_RE.exec(path))) {
         if (method !== 'POST') throw new HttpError(405, { error: 'method' }, { Allow: 'POST' });
+        // Проверка ключа — дело владельца: получателю выданного — 403 до чтения тела (3.10, договор #220, п. 2).
+        const seen = await llm.get(actor, m[1] as string);
+        if (seen.ok && seen.value.shared) fail('forbidden');
         await readJson(req);
         await provider(actor, m[1] as string, (a) => a.check());
         return send(res, 200, { ok: true });
@@ -330,6 +371,7 @@ export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): 
       }
       if ((m = DEFAULT_RE.exec(path))) {
         if (method !== 'PUT') throw new HttpError(405, { error: 'method' }, { Allow: 'PUT' });
+        await ownerOnly(actor, m[1] as string);
         const body = await readJson(req);
         if (!Object.prototype.hasOwnProperty.call(body, 'model')) throw new HttpError(400, { error: 'bad-request', field: 'model' });
         const updated = await llm.setDefaultModel(actor, m[1] as string, body['model']);
@@ -348,6 +390,7 @@ export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): 
         if (method !== 'PUT' && method !== 'DELETE') throw new HttpError(405, { error: 'method' }, { Allow: 'PUT, DELETE' });
         let limit: { amount: unknown; period?: unknown } | null = null;
         if (method === 'PUT') {
+          await ownerOnly(actor, m[1] as string);
           const body = await readJson(req);
           limit = { amount: body['amount'], period: body['period'] };
         }
@@ -357,6 +400,58 @@ export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): 
           fail(updated.error);
         }
         return send(res, 200, { store: await store(actor), connections: await withLimits(actor, await llm.list(actor)) });
+      }
+      if ((m = SHARES_RE.exec(path))) {
+        const id = m[1] as string;
+        if (method === 'GET' || head) {
+          const r = await llm.shares(actor, id, new Date(clock()));
+          if (!r.ok) fail(r.error);
+          const { period, own, shares } = r.value;
+          return send(
+            res,
+            200,
+            {
+              period: { period: period.period, start: period.start.toISOString(), end: period.end.toISOString() },
+              own: { spent: own.spent },
+              shares: shares.map((x) => shareJson(x.share, x.limit, x.spent)),
+            },
+            head,
+          );
+        }
+        if (method !== 'POST') throw new HttpError(405, { error: 'method' }, { Allow: 'GET, HEAD, POST' });
+        // Право — до чтения тела: получателю 403, чужое 404 (как 3.9).
+        await ownerOnly(actor, id);
+        // Выдача по почте говорит, есть ли такой человек в установке: предел на человека (договор #220, правка 7926540690).
+        if (!shareLimit.take(actor.id)) {
+          throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': String(shareLimit.retryAfterSeconds(actor.id)) });
+        }
+        const body = await readJson(req);
+        const r = await llm.grant(actor, id, body['email']);
+        if (!r.ok) fail(r.error);
+        const status = await shareStatus(actor, id, r.value.share);
+        return send(res, r.value.created ? 201 : 200, { share: shareJson(r.value.share, status) });
+      }
+      if ((m = SHARE_RE.exec(path))) {
+        if (method !== 'DELETE') throw new HttpError(405, { error: 'method' }, { Allow: 'DELETE' });
+        const r = await llm.revoke(actor, m[1] as string, m[2] as string);
+        if (!r.ok) fail(r.error);
+        return send(res, 204, null);
+      }
+      if ((m = SHARE_LIMIT_RE.exec(path))) {
+        if (method !== 'PUT' && method !== 'DELETE') throw new HttpError(405, { error: 'method' }, { Allow: 'PUT, DELETE' });
+        const id = m[1] as string;
+        let limit: { amount: unknown; period?: unknown } | null = null;
+        if (method === 'PUT') {
+          await ownerOnly(actor, id);
+          const body = await readJson(req);
+          limit = { amount: body['amount'], period: body['period'] };
+        }
+        const r = await llm.setPersonLimit(actor, id, m[2] as string, limit);
+        if (!r.ok) {
+          if (r.error === 'no-price') throw new HttpError(409, { error: 'no-price', field: 'defaultModel' });
+          fail(r.error);
+        }
+        return send(res, 200, { share: shareJson(r.value, await shareStatus(actor, id, r.value)) });
       }
       return send(res, 404, { error: 'not-found' }, head);
     } catch (err) {

@@ -622,7 +622,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         sendJson(res, 202, {
           person: { id: person.id, seq: person.seq },
           agent: { id: agentMsg.id, seq: agentMsg.seq, status: 'error', errorReason: 'limit-reached', provider: responder.provider, model: responder.model },
-          limit: limitJson(gate.limit),
+          // Чей лимит — scope (3.10, договор #220, п. 5); общий лимит владельца у получателя — без сумм.
+          limit: { ...limitJson(gate.limit, gate.hidden), scope: gate.scope },
         });
         return;
       }

@@ -254,6 +254,26 @@ describe.skipIf(url === '')('подключения к моделям на на�
     expect(await everything()).not.toContain(KEY);
   }, 60_000);
 
+  it('выданное (3.10, договор #220, п. 6): получателю ключ расшифровывается ключом владельца; заперто — PersonalClosedError, как владельцу', async () => {
+    const [one] = await llm.list(ANNA);
+    const id = one?.id as string;
+    const vera = await user('vera@example.invalid');
+    const stranger = await user('stranger@example.invalid');
+    expect((await llm.grant(ANNA, id, vera.email)).ok).toBe(true);
+    // У получателя своего ключа личного нет: нужен только ключ владельца.
+    expect(await llm.secret(vera, id)).toMatchObject({ ok: true, value: { provider: 'anthropic', key: KEY } });
+    expect(await llm.secret(stranger, id)).toEqual({ ok: false, error: 'not-found' });
+    expect(JSON.stringify(await llm.list(vera))).not.toContain(KEY.slice(-4));
+    docker('restart', container);
+    await waitKeys();
+    await expect(llm.secret(vera, id)).rejects.toBeInstanceOf(PersonalClosedError);
+    expect(await keys.open(code, MASTER)).toEqual({ ok: true });
+    expect(await llm.secret(vera, id)).toMatchObject({ ok: true, value: { key: KEY } });
+    expect((await llm.revoke(ANNA, id, vera.id)).ok).toBe(true);
+    expect(await llm.secret(vera, id)).toEqual({ ok: false, error: 'not-found' });
+    expect(await everything()).not.toContain(KEY);
+  }, 60_000);
+
   it('агент и чат (3.1) ссылаются на подключение; удалённое подключение с них снимается (SET NULL)', async () => {
     const r = await admin.query<{ t: string; fk: string }>(
       `SELECT conrelid::regclass::text AS t, pg_get_constraintdef(oid) AS fk FROM pg_constraint
@@ -262,6 +282,8 @@ describe.skipIf(url === '')('подключения к моделям на на�
     expect(r.rows).toEqual([
       { t: 'agent', fk: 'FOREIGN KEY ("connectionId") REFERENCES llm_connection(id) ON DELETE SET NULL' },
       { t: 'chat', fk: 'FOREIGN KEY ("connectionId") REFERENCES llm_connection(id) ON DELETE SET NULL' },
+      // Выдача другому (3.10, договор #220 7926529460, п. 7): удаление подключения забирает выдачи.
+      { t: 'llm_share', fk: 'FOREIGN KEY ("connectionId") REFERENCES llm_connection(id) ON DELETE CASCADE' },
       // Учёт расхода (3.9, решение #214 7919994229, п. 7): удаление подключения стирает его учёт.
       { t: 'llm_spend', fk: 'FOREIGN KEY ("connectionId") REFERENCES llm_connection(id) ON DELETE CASCADE' },
     ]);
