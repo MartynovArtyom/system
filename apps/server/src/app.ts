@@ -484,14 +484,20 @@ export async function startServer(
   // Очередь заданий (карточка 2.3): схема уже стоит (migrate), задания берутся с момента старта.
   const jobs = db.openJobs(journal);
   defineSelftest(jobs);
-  // Резервные копии (карточка 2.5): задание очереди и расписание раз в сутки; папка места server — том backups.
-  const backups: BackupDeps = { backups: db.openBackups(journal), version, dir: env['SYSTEM_BACKUP_DIR']?.trim() || DEFAULT_BACKUP_DIR };
-  defineBackupJob(jobs, backups);
-  await jobs.start();
   // Ключ личного (карточка 2.4): хранилище — сервис keys по адресу из SYSTEM_KEYS_ADDR. /health от него не зависит
   // (#133 п. 6): запертое или недоступное хранилище версию негодной не делает.
   const keysAddress = env['SYSTEM_KEYS_ADDR']?.trim() ?? '';
   const personalKeys = keysAddress !== '' ? db.openPersonalKeys(journal, { address: keysAddress }) : undefined;
+  // Резервные копии (карточка 2.5): задание очереди и расписание раз в сутки; папка места server — том backups.
+  // Снимок хранилища ключей — рядом с копией (карточка 2.13).
+  const backups: BackupDeps = {
+    backups: db.openBackups(journal),
+    version,
+    dir: env['SYSTEM_BACKUP_DIR']?.trim() || DEFAULT_BACKUP_DIR,
+    ...(personalKeys ? { keys: personalKeys } : {}),
+  };
+  defineBackupJob(jobs, backups);
+  await jobs.start();
   if (personalKeys) {
     const people = db.openPeople(journal);
     const languages = dbUserLanguageStore(db);

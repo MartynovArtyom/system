@@ -70,7 +70,13 @@ export interface BackupLast {
   /** Код причины сбоя очистки и подробность; без сбоя — null. */
   readonly cleanupErrorCode: string | null;
   readonly cleanupErrorDetail: string | null;
+  /** Снимок хранилища ключей (карточка 2.13): вошёл, не нужен (кода нет) или пропущен; у копий до 2.13 — null. */
+  readonly keysState: BackupKeysState | null;
+  /** Код причины пропуска снимка; иначе null. */
+  readonly keysReason: string | null;
 }
+
+export type BackupKeysState = 'included' | 'none' | 'skipped';
 
 export interface BackupResult {
   readonly name: string;
@@ -84,6 +90,8 @@ export interface BackupResult {
   readonly errorDetail?: string;
   readonly cleanupErrorCode?: string;
   readonly cleanupErrorDetail?: string;
+  /** Снимок хранилища ключей рядом с копией (карточка 2.13); причина пропуска — код из закрытого списка сервера. */
+  readonly keys?: { readonly state: BackupKeysState; readonly reason?: string };
 }
 
 export class BackupsForbiddenError extends Error {
@@ -194,8 +202,11 @@ export function createBackups(
         error_detail: string | null;
         cleanup_error_code: string | null;
         cleanup_error_detail: string | null;
+        keys_state: BackupKeysState | null;
+        keys_reason: string | null;
       }>(
-        `SELECT "at", "name", "size_bytes", "ok", "error", "cleanup_error", "error_code", "error_detail", "cleanup_error_code", "cleanup_error_detail"
+        `SELECT "at", "name", "size_bytes", "ok", "error", "cleanup_error", "error_code", "error_detail", "cleanup_error_code", "cleanup_error_detail",
+           "keys_state", "keys_reason"
          FROM "backup_last"`,
       );
       const row = r.rows[0];
@@ -211,6 +222,8 @@ export function createBackups(
         errorDetail: row.error_detail,
         cleanupErrorCode: row.cleanup_error_code,
         cleanupErrorDetail: row.cleanup_error_detail,
+        keysState: row.keys_state,
+        keysReason: row.keys_reason,
       };
     },
 
@@ -277,6 +290,11 @@ export function createBackups(
       if (result.sizeBytes !== null) change['backup-size'] = { after: result.sizeBytes };
       if (!result.ok) change['reason'] = { after: (result.error ?? 'unknown').slice(0, 500) };
       if (result.ok && result.cleanupError) change['cleanup-error'] = { after: result.cleanupError.slice(0, 500) };
+      // Вошли ли ключи (#154 п. 7). Имена полей без «key»/«code»: такие журнал прячет как секрет.
+      if (result.keys) {
+        change['backup-vault'] = { after: result.keys.state };
+        if (result.keys.state === 'skipped' && result.keys.reason) change['vault-reason'] = { after: result.keys.reason.slice(0, 64) };
+      }
       await journal.record({
         action: result.ok ? 'backup.completed' : 'backup.failed',
         person: personOf(actor),
@@ -287,13 +305,17 @@ export function createBackups(
       const cut = (v: string | undefined, n: number): string | null => (v ? v.slice(0, n) : null);
       const failed = !result.ok;
       const cleanup = result.ok && Boolean(result.cleanupError);
+      const keysState = result.keys?.state ?? null;
+      const keysReason = result.keys?.state === 'skipped' ? cut(result.keys.reason ?? 'unavailable', 64) : null;
       await pool.query(
-        `INSERT INTO "backup_last" ("at", "name", "size_bytes", "ok", "error", "cleanup_error", "error_code", "error_detail", "cleanup_error_code", "cleanup_error_detail")
-         VALUES (now(), $1, $2, $3, $4, $5, $6, $7, $8, $9)
+        `INSERT INTO "backup_last" ("at", "name", "size_bytes", "ok", "error", "cleanup_error", "error_code", "error_detail", "cleanup_error_code", "cleanup_error_detail",
+           "keys_state", "keys_reason")
+         VALUES (now(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          ON CONFLICT ("single") DO UPDATE SET "at" = now(), "name" = EXCLUDED."name", "size_bytes" = EXCLUDED."size_bytes",
            "ok" = EXCLUDED."ok", "error" = EXCLUDED."error", "cleanup_error" = EXCLUDED."cleanup_error",
            "error_code" = EXCLUDED."error_code", "error_detail" = EXCLUDED."error_detail",
-           "cleanup_error_code" = EXCLUDED."cleanup_error_code", "cleanup_error_detail" = EXCLUDED."cleanup_error_detail"`,
+           "cleanup_error_code" = EXCLUDED."cleanup_error_code", "cleanup_error_detail" = EXCLUDED."cleanup_error_detail",
+           "keys_state" = EXCLUDED."keys_state", "keys_reason" = EXCLUDED."keys_reason"`,
         [
           result.name,
           result.sizeBytes,
@@ -304,6 +326,8 @@ export function createBackups(
           failed ? cut(result.errorDetail, 500) : null,
           cleanup ? cut(result.cleanupErrorCode ?? 'failed', 64) : null,
           cleanup ? cut(result.cleanupErrorDetail, 500) : null,
+          keysState,
+          keysReason,
         ],
       );
     },
@@ -357,6 +381,42 @@ export class RestoreRefusedError extends Error {
 const SERVER_APP_NAMES = ['system', 'system-queue'];
 
 /**
+ * Проверки до подъёма (карточка 2.13: restore проверяет базу раньше, чем поднимает хранилище ключей): непустая база
+ * без force и работающий сервер — RestoreRefusedError. Ничего не меняет.
+ */
+export async function checkRestoreTarget(config: DatabaseConfig, options: { force?: boolean } = {}): Promise<void> {
+  const client = new pg.Client({ ...toPoolConfig(config), application_name: 'system-restore' });
+  await client.connect();
+  try {
+    await refuseUnsafeRestore(client, options);
+  } finally {
+    await client.end();
+  }
+}
+
+async function refuseUnsafeRestore(client: pg.Client, options: { force?: boolean }): Promise<void> {
+  // Пустая (решение тимлида #130 7701152559): установка не завершена и людей нет, в том числе база без миграций.
+  let notEmpty = false;
+  for (const table of ['installation', 'user']) {
+    const exists = await client.query<{ t: string | null }>('SELECT to_regclass($1)::text AS t', [`public."${table}"`]);
+    if (!exists.rows[0]?.t) continue;
+    const rows = await client.query(`SELECT 1 FROM "${table}" LIMIT 1`);
+    if (rows.rowCount !== 0) notEmpty = true;
+  }
+  if (notEmpty && !options.force) {
+    throw new RestoreRefusedError('not-empty', 'база не пустая (есть установка или люди): подъём из копии сотрёт её данные; повторите с --force');
+  }
+  // Работающий сервер — после проверки пустоты: на непустой базе без --force ответ всегда «не пустая» (код 2).
+  const running = await client.query<{ n: string }>(
+    'SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND application_name = ANY($1) AND pid <> pg_backend_pid()',
+    [SERVER_APP_NAMES],
+  );
+  if (Number(running.rows[0]?.n ?? 0) > 0) {
+    throw new RestoreRefusedError('server-running', 'к базе подключён работающий сервер Системы: остановите его и повторите');
+  }
+}
+
+/**
  * Подъём основной базы из копии (Т01.16). Пустая база — установка не завершена (нет строки installation);
  * непустую поднимает только force. Пока к базе подключён работающий сервер Системы — отказ даже с force.
  * Схемы public и pgboss сносятся и поднимаются из копии; миграции до версии образа догоняет вызывающий (migrate).
@@ -365,25 +425,7 @@ export async function restoreDatabase(config: DatabaseConfig, file: string, opti
   const client = new pg.Client({ ...toPoolConfig(config), application_name: 'system-restore' });
   await client.connect();
   try {
-    // Пустая (решение тимлида #130 7701152559): установка не завершена и людей нет, в том числе база без миграций.
-    let notEmpty = false;
-    for (const table of ['installation', 'user']) {
-      const exists = await client.query<{ t: string | null }>('SELECT to_regclass($1)::text AS t', [`public."${table}"`]);
-      if (!exists.rows[0]?.t) continue;
-      const rows = await client.query(`SELECT 1 FROM "${table}" LIMIT 1`);
-      if (rows.rowCount !== 0) notEmpty = true;
-    }
-    if (notEmpty && !options.force) {
-      throw new RestoreRefusedError('not-empty', 'база не пустая (есть установка или люди): подъём из копии сотрёт её данные; повторите с --force');
-    }
-    // Работающий сервер — после проверки пустоты: на непустой базе без --force ответ всегда «не пустая» (код 2).
-    const running = await client.query<{ n: string }>(
-      'SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND application_name = ANY($1) AND pid <> pg_backend_pid()',
-      [SERVER_APP_NAMES],
-    );
-    if (Number(running.rows[0]?.n ?? 0) > 0) {
-      throw new RestoreRefusedError('server-running', 'к базе подключён работающий сервер Системы: остановите его и повторите');
-    }
+    await refuseUnsafeRestore(client, options);
     await client.query('DROP SCHEMA IF EXISTS pgboss CASCADE');
     await client.query('DROP SCHEMA IF EXISTS public CASCADE');
     await client.query('CREATE SCHEMA public');

@@ -86,6 +86,8 @@ export const JOURNAL_FIELDS = [
   'backup-access-id',
   'backup-secret',
   'cleanup-error',
+  'backup-vault',
+  'vault-reason',
 ] as const;
 export const JOURNAL_VALUES = [
   'none',
@@ -127,6 +129,11 @@ export const JOURNAL_VALUES = [
   'foreign',
   'server',
   's3',
+  'included',
+  'skipped',
+  'old-policy',
+  'unavailable',
+  'write-failed',
 ] as const;
 export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */

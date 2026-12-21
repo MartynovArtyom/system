@@ -9,6 +9,7 @@ import {
   putBackupTarget,
   runBackup,
   type BackupInfo,
+  type BackupKeysInfo,
   type BackupTarget,
   type BackupTargetInput,
   type BackupTargetKind,
@@ -120,6 +121,13 @@ export function reasonText(tr: (k: Key) => string, code: string | undefined, det
   return detail ? `${text} (${detail})` : text;
 }
 
+/** Вошли ли ключи личного в копию (карточка 2.13): текст состояния и, у пропущенных, причина на языке человека. */
+export function keysText(tr: (k: Key) => string, keys: BackupKeysInfo): string {
+  if (keys.state !== 'skipped') return tr(keys.state === 'included' ? 'backupKeys.included' : 'backupKeys.none');
+  const key = `backupKeysReason.${keys.reason ?? 'unavailable'}`;
+  return `${tr('backupKeys.skipped')}: ${tr(isKey(key) ? key : 'backupReason.failed')}`;
+}
+
 /** Причина отдельным предложением — с заглавной буквы. */
 export const asSentence = (text: string): string => text.charAt(0).toLocaleUpperCase() + text.slice(1);
 
@@ -161,6 +169,11 @@ function LastBackup(props: { last: BackupInfo | null }): ReactNode {
       {last.cleanupError !== undefined && (
         <dd className="bad" data-testid="backup-cleanup-error">
           {tr('backupCleanupFailed')}: {reasonText(tr, last.cleanupErrorCode, last.cleanupErrorCode ? last.cleanupErrorDetail : last.cleanupError)}
+        </dd>
+      )}
+      {last.ok && last.keys !== undefined && (
+        <dd className={last.keys.state === 'skipped' ? 'bad' : undefined} data-testid="backup-keys-state" data-state={last.keys.state}>
+          {keysText(tr, last.keys)}
         </dd>
       )}
     </dl>
