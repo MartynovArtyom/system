@@ -15,6 +15,16 @@ export const BACKUP_SECRET = 'backup-s3-secret';
 /** Расписание копий (#130): раз в сутки, время UTC. Человек его не настраивает (не входит в 2.5). */
 export const BACKUP_SCHEDULE_UTC = '03:00';
 
+/**
+ * Инструменты копии и подъёма. В рабочем коде — всегда pg_dump и pg_restore из образа, путь из окружения не читается
+ * (карточка 2.16): другие пути передают только тесты, когда на машине другая версия (решение #130 7707705218).
+ */
+export interface PgTools {
+  readonly pgDump: string;
+  readonly pgRestore: string;
+}
+export const PG_TOOLS: PgTools = { pgDump: 'pg_dump', pgRestore: 'pg_restore' };
+
 /** Сколько копий хранить: старые удаляются после успешной новой. */
 export const BACKUP_KEEP = 10;
 
@@ -159,6 +169,7 @@ export function createBackups(
   pool: pg.Pool,
   journal: Journal,
   isMaster: (viewer: { id: string }) => Promise<boolean>,
+  tools: PgTools = PG_TOOLS,
 ): Backups {
   async function requireMaster(viewer: { id: string }): Promise<void> {
     if (!(await isMaster(viewer))) throw new BackupsForbiddenError();
@@ -333,7 +344,7 @@ export function createBackups(
     },
 
     async dump(file, signal) {
-      await runTool(process.env['PG_DUMP'] ?? 'pg_dump', ['--format=custom', '--no-password', `--file=${file}`], config, signal);
+      await runTool(tools.pgDump, ['--format=custom', '--no-password', `--file=${file}`], config, signal);
     },
   };
 }
@@ -421,7 +432,11 @@ async function refuseUnsafeRestore(client: pg.Client, options: { force?: boolean
  * непустую поднимает только force. Пока к базе подключён работающий сервер Системы — отказ даже с force.
  * Схемы public и pgboss сносятся и поднимаются из копии; миграции до версии образа догоняет вызывающий (migrate).
  */
-export async function restoreDatabase(config: DatabaseConfig, file: string, options: { force?: boolean } = {}): Promise<void> {
+export async function restoreDatabase(
+  config: DatabaseConfig,
+  file: string,
+  options: { force?: boolean; tools?: PgTools } = {},
+): Promise<void> {
   const client = new pg.Client({ ...toPoolConfig(config), application_name: 'system-restore' });
   await client.connect();
   try {
@@ -433,7 +448,7 @@ export async function restoreDatabase(config: DatabaseConfig, file: string, opti
     await client.end();
   }
   await runTool(
-    process.env['PG_RESTORE'] ?? 'pg_restore',
+    (options.tools ?? PG_TOOLS).pgRestore,
     ['--no-password', '--exit-on-error', '--no-owner', '--no-privileges', '--single-transaction', file],
     config,
   );
