@@ -321,6 +321,42 @@ describe('правки main', () => {
     expect(await approvedOf(kv)).toBe(after);
   });
 
+  it('переименование из ops/server/smoke.sh, слитое роботом при четырёх: ждёт manual-approved, без тревоги (решение 7904430316)', async () => {
+    const w = new World();
+    const { kv, env } = setup(w);
+    await cron(w, env);
+    const four = { review: 'success', 'security-review': 'success', 'independent-review': 'success' };
+    const sha = w.merge({
+      files: [{ filename: 'ops/server/check-site.sh', previous_filename: 'ops/server/smoke.sh', status: 'renamed', sha: fakeSha('renamed smoke') }],
+      reviews: four,
+    });
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    expect(w.issues).toEqual([]);
+    expect(JSON.parse((await kv.get(KEY_ALARM)) ?? '[]')).toHaveLength(0);
+    await kv.put(KEY_MANUAL, sha);
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(sha);
+  });
+
+  it('С4: правка правил робота, слитая не роботом, — в письме о ручном ожидании все найденные причины, а не одна', async () => {
+    const w = new World();
+    const { kv, env, mail } = setup(w);
+    await cron(w, env);
+    // Слито руками (нет merge.yml), и вердикта independent-review нет.
+    const sha = w.merge({
+      files: [{ filename: '.github/workflows/ci.yml', status: 'modified', sha: fakeSha('c4 ci') }],
+      mergePath: null,
+      reviews: { review: 'success', 'security-review': 'success' },
+    });
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(w.root);
+    expect(w.issues).toEqual([]);
+    const letter = mail.sent.find((m) => m.subject.includes(sha.slice(0, 7)));
+    expect(letter?.text).toContain('слит не роботом');
+    expect(letter?.text).toContain('вердикт «independent-review»');
+  });
+
   it('30 правок правил робота подряд разбираются в лимите обращений за запуск (#158)', async () => {
     const w = new World();
     const { kv, env } = setup(w);

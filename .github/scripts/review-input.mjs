@@ -38,10 +38,13 @@ export const CARD_TRIES = 3;
 export const CARD_PAUSE_MS = 10_000;
 
 /**
- * Карточка по номеру (карточка 2.7, #158, п. 6): ревьюер без карточки не работает. Ответ GitHub с ошибкой —
- * до CARD_TRIES попыток с паузой, затем исключение с понятным текстом: задача падает, а не «возвращает» PR.
- * Ссылка на PR, а не на issue, — не карточка (как раньше): возвращается null.
+ * Карточка по номеру (карточка 2.7, #158, п. 6; решение тимлида 7904430316): ревьюер без карточки не работает.
+ * Сбой чтения — ответ 5xx, 429 или сетевая ошибка (нет кода ответа) — до CARD_TRIES попыток с паузой, затем
+ * исключение с понятным текстом: задача падает, а не «возвращает» PR. Прочие ошибки — падение сразу, без повторов.
+ * 404 и ссылка на PR, а не на issue, — «карточки нет», как до этой правки: возвращается null.
  */
+export const retryable = (e) => e?.status === undefined || e.status === 429 || (e.status >= 500 && e.status <= 599);
+
 export async function readCard(api, number, owner, prCard, { tries = CARD_TRIES, pauseMs = CARD_PAUSE_MS, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log = console.log } = {}) {
   let last;
   for (let i = 1; i <= tries; i++) {
@@ -51,6 +54,11 @@ export async function readCard(api, number, owner, prCard, { tries = CARD_TRIES,
       const comments = await api.all(`/issues/${number}/comments`);
       return cardText(issue, comments, owner, prCard);
     } catch (e) {
+      if (e?.status === 404) {
+        log(`карточка #${number} не найдена (404) — карточки нет`);
+        return null;
+      }
+      if (!retryable(e)) throw new Error(`карточка #${number} не прочитана: GitHub ответил ${e.status} — ревьюер без карточки не работает`, { cause: e });
       last = e;
       log(`карточка #${number}: попытка ${i} из ${tries} не удалась (${e.status ?? e.message})`);
       if (i < tries) await sleep(pauseMs);
