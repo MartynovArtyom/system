@@ -1052,9 +1052,12 @@ function chatConn(chat: Chat | null, conns: LlmConnection[] | null): LlmConnecti
   return own ?? conns.find((x) => x.role === "main") ?? null;
 }
 
-/** Чат идёт через выданное другим подключение: поднять лимит может только владелец (3.21). */
+/**
+ * Поднять лимит здесь нечего (3.21): чат идёт через выданное другим подключение (лимит меняет владелец) или своих
+ * подключений нет вовсе (например, право на выданное забрали). Список ещё не пришёл — как в 3.20.
+ */
 export const chatConnShared = (chat: Chat | null, conns: LlmConnection[] | null): boolean =>
-  Boolean(chatConn(chat, conns)?.shared);
+  conns !== null && (Boolean(chatConn(chat, conns)?.shared) || !conns.some((c) => !c.shared));
 
 /**
  * «Поднять лимит» — только у своего подключения (3.21, решение 7926605817): лимит общий (scope connection) с суммой.

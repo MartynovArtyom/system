@@ -1234,6 +1234,26 @@ describe('Э24 чат: чей лимит на выданном подключе�
     }
   });
 
+  it('право на выданное забрали, своих подключений нет: в истории только причина и «Выбрать другую модель», без «Поднять лимит»', async () => {
+    const fake = new FakeChats();
+    fake.agentProvider = 'anthropic';
+    const chat = fake.addChat();
+    fake.addMsg(chat.id, 'person', 'вопрос');
+    const a = fake.addMsg(chat.id, 'agent', '', 'error');
+    a.errorReason = 'limit-reached';
+    const llm = new FakeLlm();
+    llm.connections = [];
+    const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`, 'employee', undefined, llm);
+    try {
+      const last = agentMsgs(page).last();
+      await last.getByTestId('chat-message-switch').waitFor();
+      expect(await last.getByTestId('chat-message-raise-limit').count()).toBe(0);
+      expect(await last.getByTestId('chat-message-limit').count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+
   it('выбор модели: выданное — в том же списке с подписью «имя · от почта»', async () => {
     const fake = new FakeChats();
     const chat = fake.addChat();
