@@ -24,11 +24,13 @@ import { dbTileStore, memoryTileStore, saveTiles, tilesFor, type TileStore } fro
 import { handleJournal, isJournalPath, type JournalReader } from './journal.js';
 import { defineSelftest, handleJobs, isJobsPath } from './jobs.js';
 import { createPersonalKeyRoutes, isPersonalKeyPath, notifyIfPersonalClosed } from './personal-key.js';
-import { createLlmConnectionRoutes, isLlmConnectionsPath } from './llm-connections.js';
+import { createLlmConnectionRoutes, createLlmService, isLlmConnectionsPath } from './llm-connections.js';
 import { sendMail } from '@system/mail';
 import { DEFAULT_BACKUP_DIR } from './backup-store.js';
 import { defineBackupJob, handleBackups, isBackupsPath, scheduleBackups, type BackupDeps } from './backups.js';
 import { refuseForeignOrigin, setSecurityHeaders } from './security.js';
+import { createChatRoutes, createModelGateway, interruptLeftovers, isChatsPath, type ChatRoutes } from './chats.js';
+import { HttpError } from './http.js';
 
 /** Полный хеш правки git: SHA-1 (40 знаков) или SHA-256 (64 знака), строчные hex. */
 export const FULL_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -77,6 +79,8 @@ export interface HandlerOptions {
   modelAdapterOptions?: AdapterOptions;
   /** Прошла ли установка (есть Мастер). Без неё установка считается прошедшей. */
   installed?: () => Promise<boolean>;
+  /** Чат с агентом (карточка 3.4); без него /api/agents и /api/chats отвечают 503. */
+  chats?: ChatRoutes;
 }
 
 /** Отказ поставщика модели: его подробности в лог не идут. */
@@ -271,6 +275,8 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
   const webDir = options.webDir;
   const installed = options.installed ?? (async () => true);
   const personalKeyRoute = createPersonalKeyRoutes({ keys: options.personalKeys, whoAmI: ctx.whoAmI });
+  // Без шва чата и слоя моделей адреса чата отвечают 503 (после проверки входа).
+  const chatRoute = options.chats ?? createChatRoutes({ whoAmI: ctx.whoAmI });
   const llmRoute = createLlmConnectionRoutes({
     llm: options.llmConnections,
     keys: options.personalKeys,
@@ -332,6 +338,23 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     if (isBackupsPath(path)) {
       handleBackups(req, res, path, method, ctx.whoAmI, options.backups, options.jobs).catch((err: unknown) => {
         console.error(err);
+        if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+        else res.end();
+      });
+      return;
+    }
+
+    // Чат с агентом: агенты, чаты, история, отправка, «что нового», стоп (карточка 3.4).
+    if (isChatsPath(path)) {
+      chatRoute(req, res, path, method).catch((err: unknown) => {
+        if (err instanceof HttpError) {
+          if (!res.headersSent) {
+            res.writeHead(err.status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...err.headers });
+            res.end(JSON.stringify(err.body));
+          } else res.end();
+          return;
+        }
+        console.error(err instanceof Error ? err.message : 'чат: ошибка');
         if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
         else res.end();
       });
@@ -542,6 +565,15 @@ export async function startServer(
     }).catch(() => console.error('ключ личного: проверка после старта оборвалась, письма не будет'));
   }
   await scheduleBackups(jobs);
+  // Чат с агентом (карточка 3.4): ответы, оборванные прошлым перезапуском, — interrupted до приёма запросов.
+  const llmConnections = db.openLlmConnections(journal, personalKeys);
+  const chatStore = db.openChats(journal, personalKeys);
+  await interruptLeftovers(chatStore);
+  const chats = createChatRoutes({
+    whoAmI: whoAmIFromSession(auth),
+    store: chatStore,
+    models: createModelGateway(llmConnections, createLlmService(llmConnections)),
+  });
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
     createHandler(version, async () => (await db.isReady()) && (await journal.isReady()), routes, {
@@ -554,7 +586,8 @@ export async function startServer(
       jobs,
       ...(personalKeys ? { personalKeys } : {}),
       backups,
-      llmConnections: db.openLlmConnections(journal, personalKeys),
+      llmConnections,
+      chats,
       installed: () => auth.hasMaster(),
     }),
   );
