@@ -940,9 +940,10 @@ describe('Э95 «Модели»: лимит трат на подключение
         await page.getByTestId('llm-limit-amount').fill('5');
         await page.getByTestId('llm-limit-save').click();
         await expect.poll(() => err.getAttribute('data-error')).toBe('no-price');
-        // Справка цен: модели этого поставщика; у модели по умолчанию цены нет.
-        await page.getByTestId('llm-limit-prices').locator('summary').click();
+        // Отказ «нет цены» сам раскрывает справку: модели этого поставщика; у модели по умолчанию цены нет.
+        expect(await page.getByTestId('llm-limit-prices').evaluate((el) => (el as HTMLDetailsElement).open)).toBe(true);
         await page.getByTestId('llm-limit-price').first().waitFor();
+        if (role === 'master') expect(await page.getByTestId('llm-limit-prices-link').isVisible()).toBe(true);
         expect(await page.getByTestId('llm-limit-price').getAttribute('data-model')).toBe('stub-fast');
         expect(await page.getByTestId('llm-limit-price-missing').getAttribute('data-model')).toBe('stub-slow');
         expect(await page.getByTestId('llm-limit-prices-link').count()).toBe(role === 'master' ? 1 : 0);

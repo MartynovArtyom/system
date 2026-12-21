@@ -3,7 +3,7 @@
 // решение 7919994229). Метки data-testid — #217 7923476060, решение 7923488898.
 // Суммы на проводе — целые µUSD (лимит и расход) и µUSD за миллион токенов (цены); на экране — доллары.
 // Перевод строки в µUSD — разбором на целую и дробную часть, без плавающей точки.
-import { Fragment, useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
   ApiError,
   deleteLlmLimit,
@@ -111,8 +111,12 @@ export function LimitLine({ limit }: { limit: LlmLimit | null | undefined }): Re
 type Prices = { state: 'loading' } | { state: 'error' } | { state: 'ready'; list: LlmPrice[] };
 
 /** Свёрнутая справка цен поставщика подключения (вариант п. 5): только чтение, список при открытии формы. */
-function LimitPrices({ c }: { c: LlmConnection }): ReactNode {
+function LimitPrices({ c, reveal }: { c: LlmConnection; reveal: boolean }): ReactNode {
   const { tr, me } = useApp();
+  const ref = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (reveal && ref.current) ref.current.open = true;
+  }, [reveal]);
   const [prices, setPrices] = useState<Prices>({ state: 'loading' });
   useEffect(() => {
     let alive = true;
@@ -126,7 +130,7 @@ function LimitPrices({ c }: { c: LlmConnection }): ReactNode {
   const rows = prices.state === 'ready' ? prices.list.filter((p) => p.provider === c.provider) : [];
   const defaultPriced = c.defaultModel !== null && rows.some((p) => p.model === c.defaultModel);
   return (
-    <details className="llm-limit-prices" data-testid="llm-limit-prices">
+    <details ref={ref} className="llm-limit-prices" data-testid="llm-limit-prices">
       <summary>{tr('llmLimitPricesTitle')}</summary>
       {prices.state === 'loading' && <p className="status">{tr('loading')}</p>}
       {prices.state === 'error' && <p className="save-error">{tr('loadError')}</p>}
@@ -175,7 +179,7 @@ type ListResult = { store: LlmStoreState; connections: LlmConnection[] };
 
 /** Действия лимита строки: поставить или изменить (форма на месте), снять. Список — из ответа сервера целиком. */
 export function LimitControls({ c, onList }: { c: LlmConnection; onList: (r: ListResult) => void }): ReactNode {
-  const { tr, me } = useApp();
+  const { tr } = useApp();
   const [open, setOpen] = useState(false);
   const [amount, setAmount] = useState('');
   const [period, setPeriod] = useState<LimitPeriod>('month');
@@ -227,11 +231,6 @@ export function LimitControls({ c, onList }: { c: LlmConnection; onList: (r: Lis
   const errorLine = error && (
     <div role="alert" className="save-error" data-testid="llm-limit-error" data-error={error.error} data-field={error.field}>
       <p>{tr(`llmLimitError_${error.error}`)}</p>
-      {error.error === 'no-price' && me.canOpenSystem && !open && (
-        <Link to={PRICES_PATH} testId="llm-limit-prices-link">
-          {tr('llmLimitPricesLink')}
-        </Link>
-      )}
     </div>
   );
 
@@ -254,7 +253,8 @@ export function LimitControls({ c, onList }: { c: LlmConnection; onList: (r: Lis
           <p className="hint" data-testid="llm-limit-hint">
             {tr('llmLimitHint')}
           </p>
-          <LimitPrices c={c} />
+          {/* Отказ «нет цены» раскрывает справку: Мастеру ссылка на правку цен сразу видна (#217 7923476060 п. 1). */}
+          <LimitPrices c={c} reveal={error?.error === 'no-price'} />
           {errorLine}
           <div className="actions">
             <button type="submit" data-testid="llm-limit-save" disabled={busy}>
