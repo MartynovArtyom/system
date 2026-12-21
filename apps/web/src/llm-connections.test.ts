@@ -1,4 +1,4 @@
-// Э95 «Настройки», вкладка «Модели» (карточка 3.3; Т02.01, Т02.03, Т02.28, Т02.29).
+// Э95 «Настройки», вкладка «Модели» (карточка 3.3; Т02.01, Т02.03, Т02.28, Т02.29; карточка 3.18: Т02.21, Т02.30, Т02.31).
 // Адреса подключений здесь подменены по договору #184 (7904653327, 7904795878, 7904862055) через page.route:
 // так видны все ответы и отказы поставщика без живого ключа. Сам сервер подключений проверяют тесты карточки 3.2.
 // Остальное — настоящий сервер с заглушкой входа и собранный интерфейс.
@@ -16,7 +16,7 @@ import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 import { ApiError, type LlmConnection, type LlmStoreState } from './api';
 import { entry } from './i18n';
-import { LLM_ERRORS, llmError, localAddError } from './llm-connections';
+import { LLM_ERRORS, llmError, localAddError, ROLE_ERRORS, roleError } from './llm-connections';
 
 describe('подключения к моделям: причина отказа', () => {
   it('502 — причина поставщика; 429, 409, 423, 503, 403, 400 — по договору; прочее — failed', () => {
@@ -33,6 +33,9 @@ describe('подключения к моделям: причина отказа'
     expect(llmError(new ApiError(400, 'bad-request', undefined, undefined, undefined, 'key'))).toBe('bad-request');
     expect(llmError(new ApiError(400, 'provider-not-supported'))).toBe('provider-not-supported');
     expect(llmError(new ApiError(404, 'not-found'))).toBe('failed');
+    expect(llmError(new ApiError(400, 'address-refused', undefined, undefined, undefined, 'baseUrl'))).toBe('address-refused');
+    expect(llmError(new ApiError(400, 'address-unresolved', undefined, undefined, undefined, 'baseUrl'))).toBe('address-unresolved');
+    expect(llmError(new ApiError(502, 'address-refused'))).toBe('address-refused');
     expect(llmError(new Error('network'))).toBe('failed');
   });
 
@@ -42,12 +45,38 @@ describe('подключения к моделям: причина отказа'
       expect(text.en.trim()).not.toBe('');
       expect(text.uk.trim()).not.toBe('');
     }
+    for (const e of ROLE_ERRORS) {
+      const text = entry(`llmRoleError_${e}`);
+      expect(text.en.trim()).not.toBe('');
+      expect(text.uk.trim()).not.toBe('');
+    }
+  });
+
+  it('отказ на смену роли (3.18): 409 main-required и not-created, 404, 400, 423, 503, 429 — по договору 3.6; прочее и сеть — failed', () => {
+    expect(roleError(new ApiError(409, 'main-required'))).toBe('main-required');
+    expect(roleError(new ApiError(409, 'not-created'))).toBe('not-created');
+    expect(roleError(new ApiError(409, 'busy'))).toBe('failed');
+    expect(roleError(new ApiError(404, 'not-found'))).toBe('not-found');
+    expect(roleError(new ApiError(400, 'bad-request', undefined, undefined, undefined, 'role'))).toBe('bad-request');
+    expect(roleError(new ApiError(423, 'personal-closed'))).toBe('personal-closed');
+    expect(roleError(new ApiError(503, 'keys-unavailable'))).toBe('keys-unavailable');
+    expect(roleError(new ApiError(429, 'too-many'))).toBe('too-many');
+    expect(roleError(new ApiError(500, 'oops'))).toBe('failed');
+    expect(roleError(new Error('network'))).toBe('failed');
   });
 
   it('без сервера видно: нет адреса у «совместимого», пустое название, короткий ключ или ключ с пробелом', () => {
     const ok = { provider: 'anthropic' as const, name: 'Работа', key: 'sk-12345678', baseUrl: '' };
     expect(localAddError(ok)).toBeNull();
     expect(localAddError({ ...ok, provider: 'openai-compatible' })).toBe('baseUrl');
+    // Адрес «совместимого»: без права «Система» — только https; с правом — ещё http (адрес своей сети числом).
+    const compat = { ...ok, provider: 'openai-compatible' as const };
+    expect(localAddError({ ...compat, baseUrl: 'https://api.example.com/v1' }, false)).toBeNull();
+    expect(localAddError({ ...compat, baseUrl: 'http://api.example.com/v1' }, false)).toBe('baseUrl');
+    expect(localAddError({ ...compat, baseUrl: 'http://10.0.0.5:8000/v1' }, true)).toBeNull();
+    expect(localAddError({ ...compat, baseUrl: 'ftp://example.com' }, true)).toBe('baseUrl');
+    expect(localAddError({ ...compat, baseUrl: 'https://user:pw@example.com/v1' }, true)).toBe('baseUrl');
+    expect(localAddError({ ...compat, baseUrl: 'не адрес' }, true)).toBe('baseUrl');
     expect(localAddError({ ...ok, name: '  ' })).toBe('name');
     expect(localAddError({ ...ok, key: 'short' })).toBe('key');
     expect(localAddError({ ...ok, key: 'sk-1234 5678' })).toBe('key');
@@ -87,7 +116,7 @@ class FakeLlm {
   list: LlmConnection[] = [];
   requests: { method: string; path: string; body: unknown }[] = [];
   /** Отказ на следующие запросы данного вида. */
-  fail: Partial<Record<'create' | 'check' | 'models' | 'model' | 'delete', Fail>> = {};
+  fail: Partial<Record<'create' | 'check' | 'models' | 'model' | 'delete' | 'role', Fail>> = {};
   /** Задержка ответа на проверку, мс: чтобы увидеть «проверяем». */
   checkDelay = 0;
   seq = 0;
@@ -117,12 +146,14 @@ class FakeLlm {
         baseUrl: typeof body?.['baseUrl'] === 'string' ? body['baseUrl'] : null,
         keyLast4: key.slice(-4),
         defaultModel: null,
-        createdAt: '2026-12-21T08:00:00.000Z',
+        // 3.6: первое подключение само становится основным.
+        role: this.list.length === 0 ? 'main' : null,
+        createdAt: `2026-12-21T08:00:${String(this.seq).padStart(2, '0')}.000Z`,
       };
       this.list = [c, ...this.list];
       return this.json(route, 201, { connection: c });
     }
-    const m = /^\/([^/]+)(\/check|\/models|\/default-model)?$/.exec(path);
+    const m = /^\/([^/]+)(\/check|\/models|\/default-model|\/role)?$/.exec(path);
     const c = this.list.find((x) => x.id === m?.[1]);
     if (!m || !c) return this.json(route, 404, { error: 'not-found' });
     if (m[2] === '/check') {
@@ -145,9 +176,29 @@ class FakeLlm {
       this.list = this.list.map((x) => (x.id === c.id ? next : x));
       return this.json(route, 200, { connection: next });
     }
+    if (m[2] === '/role') {
+      if (this.fail.role) return this.json(route, this.fail.role.status, this.fail.role.body);
+      const role = body?.['role'] as LlmConnection['role'];
+      if (role !== 'main' && role !== 'secondary' && role !== null) return this.json(route, 400, { error: 'bad-request', field: 'role' });
+      if (c.role === 'main' && role !== 'main') return this.json(route, 409, { error: 'main-required' });
+      this.list = this.list.map((x) => {
+        if (x.id === c.id) return { ...x, role };
+        // Основная на вторую — обмен местами; основная на подключение без роли — прежняя основная без роли.
+        if (role === 'main' && x.role === 'main') return { ...x, role: c.role === 'secondary' ? 'secondary' : null };
+        if (role === 'secondary' && x.role === 'secondary') return { ...x, role: null };
+        return x;
+      });
+      return this.json(route, 200, { store: this.store, connections: this.list });
+    }
     if (method === 'DELETE') {
       if (this.fail.delete) return this.json(route, this.fail.delete.status, this.fail.delete.body);
       this.list = this.list.filter((x) => x.id !== c.id);
+      // Удалили основную: основной становится вторая, без второй — самое раннее из оставшихся.
+      if (c.role === 'main' && this.list.length > 0) {
+        const next =
+          this.list.find((x) => x.role === 'secondary') ?? [...this.list].sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
+        this.list = this.list.map((x) => (x.id === next?.id ? { ...x, role: 'main' } : x));
+      }
       return route.fulfill({ status: 204 });
     }
     return this.json(route, 405, { error: 'method' });
@@ -222,15 +273,25 @@ describe('Э95 «Настройки»: вкладки', () => {
 });
 
 describe('Э95 «Модели»: подключения к моделям', () => {
-  it('пусто: объяснение, что без подключения агент не отвечает (Т02.03); у сотрудника только Anthropic и OpenAI', async () => {
+  it('пусто: объяснение, что без подключения агент не отвечает (Т02.03); у сотрудника все поставщики, адрес «совместимого» — публичный https', async () => {
     const fake = new FakeLlm();
     const { context, page } = await open(fake, 'employee');
     try {
       await page.getByTestId('llm-empty').waitFor();
       expect(await page.getByTestId('llm-empty').textContent()).toBe(entry('llmEmpty').en);
       const values = await page.getByTestId('llm-add-provider').locator('option').evaluateAll((os) => os.map((o) => (o as HTMLOptionElement).value));
-      expect(values).toEqual(['anthropic', 'openai']);
+      expect(values).toEqual(['anthropic', 'openai', 'google', 'openai-compatible']);
       expect(await page.getByTestId('llm-add-base-url').count()).toBe(0);
+      await page.getByTestId('llm-add-provider').selectOption('openai-compatible');
+      await page.getByTestId('llm-add-base-url').waitFor();
+      expect(await page.getByTestId('llm-add').textContent()).toContain(entry('llmBaseUrlHintPublic').en);
+      // Публичный адрес по http видно без сервера: только https.
+      await add(page, { baseUrl: 'http://api.example.com/v1', name: 'Своя', key: KEY });
+      await expect.poll(() => page.getByTestId('llm-add-error').getAttribute('data-field')).toBe('baseUrl');
+      expect(await page.getByTestId('llm-add-error').textContent()).toBe(entry('llmField_baseUrlPublic').en);
+      expect(fake.requests.filter((r) => r.method === 'POST')).toHaveLength(0);
+      // Смена поставщика убирает прежнюю ошибку формы.
+      await page.getByTestId('llm-add-provider').selectOption('anthropic');
       const key = page.getByTestId('llm-add-key');
       expect(await key.getAttribute('type')).toBe('password');
       expect(await key.getAttribute('autocomplete')).toBe('off');
@@ -246,7 +307,7 @@ describe('Э95 «Модели»: подключения к моделям', () =
     const { context, page, errors } = await open(fake, 'master');
     try {
       const values = await page.getByTestId('llm-add-provider').locator('option').evaluateAll((os) => os.map((o) => (o as HTMLOptionElement).value));
-      expect(values).toEqual(['anthropic', 'openai', 'openai-compatible']);
+      expect(values).toEqual(['anthropic', 'openai', 'google', 'openai-compatible']);
       await add(page, { provider: 'openai-compatible', baseUrl: 'http://10.0.0.5:8000/v1', name: 'Своя модель', key: KEY });
 
       const row = page.getByTestId('llm-connection');
@@ -340,7 +401,9 @@ describe('Э95 «Модели»: подключения к моделям', () =
       await expect.poll(() => status.getAttribute('data-error')).toBe('bad-key');
       expect(await status.getAttribute('data-state')).toBe('error');
       expect(await status.textContent()).toBe(entry('llmError_bad-key').en);
-      expect(await row.getByTestId('llm-connection-model-select').count()).toBe(0);
+      // Выбор модели виден и без проверки, в нём пока только «не выбрана».
+      const only = await row.getByTestId('llm-connection-model-select').locator('option').evaluateAll((os) => os.map((o) => (o as HTMLOptionElement).value));
+      expect(only).toEqual(['']);
 
       fake.fail.check = { status: 429, body: { error: 'too-many' } };
       await row.getByTestId('llm-connection-check').click();
@@ -449,6 +512,200 @@ describe('Э95 «Модели»: подключения к моделям', () =
       expect(await noHScroll(page)).toBe(true);
       await page.getByTestId('llm-connection-delete').click();
       await page.getByTestId('llm-delete-confirm').waitFor();
+      expect(await noHScroll(page)).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
+});
+
+describe('Э95 «Модели»: основная и вторая, второй поставщик (3.18)', () => {
+  const A = '00000000-0000-4000-8000-0000000000a1';
+  const B = '00000000-0000-4000-8000-0000000000b2';
+  const C = '00000000-0000-4000-8000-0000000000c3';
+  const three = (): LlmConnection[] => [
+    connection({ id: C, name: 'Третье', provider: 'google', createdAt: '2026-12-21T07:03:00.000Z' }),
+    connection({ id: B, name: 'Второе', provider: 'openai', createdAt: '2026-12-21T07:02:00.000Z' }),
+    connection({ id: A, name: 'Первое', role: 'main', defaultModel: 'stub-fast', createdAt: '2026-12-21T07:01:00.000Z' }),
+  ];
+  const rowOf = (page: Page, id: string) => page.locator(`[data-testid="llm-connection"][data-id="${id}"]`);
+  const roles = (page: Page) =>
+    page.getByTestId('llm-connection').evaluateAll((els) => els.map((e) => `${(e as HTMLElement).dataset['id']?.slice(-2)}:${(e as HTMLElement).dataset['role']}`));
+  const buttons = (page: Page, id: string) =>
+    rowOf(page, id)
+      .locator('button')
+      .evaluateAll((els) => els.map((e) => (e as HTMLElement).dataset['testid']));
+
+  it('роль видна у каждого; кнопки только те, что имеют смысл; обмен местами и «убрать вторую» — роли из ответа сервера', async () => {
+    const fake = new FakeLlm();
+    fake.list = three();
+    const { context, page, errors } = await open(fake, 'employee');
+    try {
+      await rowOf(page, A).waitFor();
+      expect(await roles(page)).toEqual(['c3:none', 'b2:none', 'a1:main']);
+      expect(await rowOf(page, A).getByTestId('llm-connection-role').textContent()).toBe(entry('llmRoleMain').en);
+      expect(await rowOf(page, A).getByTestId('llm-connection-main-hint').textContent()).toBe(entry('llmRoleMainHint').en);
+      expect(await rowOf(page, B).getByTestId('llm-connection-role').count()).toBe(0);
+      expect(await buttons(page, A)).toEqual(['llm-connection-check', 'llm-connection-delete']);
+      expect(await buttons(page, B)).toEqual(['llm-connection-make-main', 'llm-connection-make-secondary', 'llm-connection-check', 'llm-connection-delete']);
+      expect(await rowOf(page, C).getByTestId('llm-connection-provider').textContent()).toBe('Google Gemini');
+
+      await rowOf(page, B).getByTestId('llm-connection-make-secondary').click();
+      await expect.poll(() => roles(page)).toEqual(['c3:none', 'b2:secondary', 'a1:main']);
+      expect(fake.requests.at(-1)).toMatchObject({ method: 'PUT', path: `/${B}/role`, body: { role: 'secondary' } });
+      expect(await rowOf(page, B).getByTestId('llm-connection-role').textContent()).toBe(entry('llmRoleSecondary').en);
+      expect(await buttons(page, B)).toEqual(['llm-connection-make-main', 'llm-connection-clear-secondary', 'llm-connection-check', 'llm-connection-delete']);
+
+      // Основная на вторую: меняются две строки сразу, обе из ответа сервера.
+      await rowOf(page, B).getByTestId('llm-connection-make-main').click();
+      await expect.poll(() => roles(page)).toEqual(['c3:none', 'b2:main', 'a1:secondary']);
+      expect(await page.getByTestId('llm-connection-main-hint').count()).toBe(1);
+
+      await rowOf(page, A).getByTestId('llm-connection-clear-secondary').click();
+      await expect.poll(() => roles(page)).toEqual(['c3:none', 'b2:main', 'a1:none']);
+      expect(fake.requests.at(-1)?.body).toEqual({ role: null });
+      expect(await page.getByTestId('llm-connection-role-error').count()).toBe(0);
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('отказ на смену роли: main-required и сбой сети — понятный текст у строки, отметки как были', async () => {
+    const fake = new FakeLlm();
+    fake.list = three();
+    const { context, page } = await open(fake, 'employee');
+    try {
+      await rowOf(page, A).waitFor();
+      fake.fail.role = { status: 409, body: { error: 'main-required' } };
+      await rowOf(page, B).getByTestId('llm-connection-make-main').click();
+      const err = rowOf(page, B).getByTestId('llm-connection-role-error');
+      await expect.poll(() => err.getAttribute('data-error')).toBe('main-required');
+      expect(await err.textContent()).toBe(entry('llmRoleError_main-required').en);
+      expect(await err.getAttribute('role')).toBe('alert');
+      expect(await roles(page)).toEqual(['c3:none', 'b2:none', 'a1:main']);
+
+      delete fake.fail.role;
+      await context.route(/\/role$/, (route) => route.abort());
+      await rowOf(page, C).getByTestId('llm-connection-make-secondary').click();
+      await expect.poll(() => rowOf(page, C).getByTestId('llm-connection-role-error').getAttribute('data-error')).toBe('failed');
+      expect(await rowOf(page, B).getByTestId('llm-connection-role-error').count()).toBe(0);
+      expect(await roles(page)).toEqual(['c3:none', 'b2:none', 'a1:main']);
+      expect(await rowOf(page, C).getByTestId('llm-connection-make-secondary').isEnabled()).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('удалили основную — новая основная видна сразу: вторая, а без второй — самое раннее (назначает сервер)', async () => {
+    const fake = new FakeLlm();
+    fake.list = three().map((c) => (c.id === C ? { ...c, role: 'secondary' as const } : c));
+    const { context, page } = await open(fake, 'employee');
+    try {
+      await rowOf(page, A).getByTestId('llm-connection-delete').click();
+      await page.getByTestId('llm-delete-confirm-yes').click();
+      await expect.poll(() => roles(page)).toEqual(['c3:main', 'b2:none']);
+      await rowOf(page, C).getByTestId('llm-connection-delete').click();
+      await page.getByTestId('llm-delete-confirm-yes').click();
+      await expect.poll(() => roles(page)).toEqual(['b2:main']);
+      await rowOf(page, B).getByTestId('llm-connection-main-hint').waitFor();
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('модель по умолчанию: выбор виден сразу с текущей; список — только при открытии выбора; у каждой строки своя', async () => {
+    const fake = new FakeLlm();
+    fake.list = [
+      connection({ id: B, name: 'Второе', provider: 'openai', defaultModel: 'stub-slow' }),
+      connection({ id: A, name: 'Первое', role: 'main', defaultModel: 'stub-fast' }),
+    ];
+    const { context, page } = await open(fake, 'employee');
+    try {
+      const selA = rowOf(page, A).getByTestId('llm-connection-model-select');
+      const selB = rowOf(page, B).getByTestId('llm-connection-model-select');
+      await selA.waitFor();
+      const values = (sel: typeof selA) => sel.locator('option').evaluateAll((os) => os.map((o) => (o as HTMLOptionElement).value));
+      expect(await values(selA)).toEqual(['', 'stub-fast']);
+      expect(await selA.inputValue()).toBe('stub-fast');
+      expect(await selB.inputValue()).toBe('stub-slow');
+      // При открытии вкладки к поставщику не ходим.
+      expect(fake.requests.filter((r) => r.path !== '')).toEqual([]);
+
+      await selA.focus();
+      await expect.poll(() => values(selA)).toEqual(['', 'stub-fast', 'stub-slow']);
+      expect(fake.requests.filter((r) => r.path.endsWith('/models')).map((r) => r.path)).toEqual([`/${A}/models`]);
+      expect(fake.requests.some((r) => r.path.endsWith('/check'))).toBe(false);
+      await selA.selectOption('stub-slow');
+      await rowOf(page, A).getByTestId('llm-connection-model-saved').waitFor();
+      expect(fake.requests.at(-1)).toMatchObject({ method: 'PUT', path: `/${A}/default-model`, body: { model: 'stub-slow' } });
+      expect(await selB.inputValue()).toBe('stub-slow');
+      expect(await values(selB)).toEqual(['', 'stub-slow']);
+
+      // Сбой подгрузки списка — причина у строки, текущая модель остаётся; повторное открытие спрашивает снова.
+      fake.fail.models = { status: 502, body: { error: 'provider-unavailable' } };
+      await selB.focus();
+      const err = rowOf(page, B).getByTestId('llm-connection-model-error');
+      await expect.poll(() => err.getAttribute('data-error')).toBe('provider-unavailable');
+      expect(await selB.inputValue()).toBe('stub-slow');
+      delete fake.fail.models;
+      await selA.focus();
+      await selB.focus();
+      await expect.poll(() => values(selB)).toEqual(['', 'stub-fast', 'stub-slow']);
+      expect(await selB.inputValue()).toBe('stub-slow');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('добавление: google; публичный «совместимый» у сотрудника; адрес отклонён или не найден — у поля адреса; address-refused при проверке', async () => {
+    const fake = new FakeLlm();
+    const { context, page } = await open(fake, 'employee');
+    try {
+      await add(page, { provider: 'google', name: 'Gemini', key: KEY });
+      const row = page.getByTestId('llm-connection');
+      await row.waitFor();
+      expect(await row.getAttribute('data-provider')).toBe('google');
+      expect(await row.getAttribute('data-role')).toBe('main');
+      expect(fake.requests.find((r) => r.method === 'POST')?.body).toEqual({ provider: 'google', name: 'Gemini', key: KEY });
+
+      const error = page.getByTestId('llm-add-error');
+      for (const code of ['address-refused', 'address-unresolved']) {
+        fake.fail.create = { status: 400, body: { error: code, field: 'baseUrl' } };
+        await add(page, { provider: 'openai-compatible', baseUrl: 'https://models.example.com/v1', name: 'Своя', key: KEY });
+        await expect.poll(() => error.getAttribute('data-error')).toBe(code);
+        expect(await error.getAttribute('data-field')).toBe('baseUrl');
+        expect(await error.textContent()).toBe(entry(`llmError_${code}` as 'llmError_address-refused').en);
+      }
+      expect(fake.requests.filter((r) => r.method === 'POST').at(-1)?.body).toEqual({
+        provider: 'openai-compatible',
+        name: 'Своя',
+        key: KEY,
+        baseUrl: 'https://models.example.com/v1',
+      });
+      expect(await page.getByTestId('llm-connection').count()).toBe(1);
+
+      fake.fail.check = { status: 502, body: { error: 'address-refused' } };
+      await row.getByTestId('llm-connection-check').click();
+      await expect.poll(() => row.getByTestId('llm-connection-status').getAttribute('data-error')).toBe('address-refused');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('телефон 390 px и украинский: метка роли, подсказка основной и кнопки ролей без боковой прокрутки', async () => {
+    const fake = new FakeLlm();
+    fake.list = three().map((c) => (c.id === B ? { ...c, role: 'secondary' as const } : c));
+    const { context, page } = await open(fake, 'employee', { width: 390, height: 844 });
+    try {
+      await rowOf(page, A).waitFor();
+      await page.goto(base + '/cabinet/settings');
+      await page.getByTestId('lang-uk').click();
+      await page.waitForFunction(() => document.documentElement.lang === 'uk');
+      await page.goto(base + '/cabinet/settings/models');
+      await rowOf(page, A).getByTestId('llm-connection-role').waitFor();
+      expect(await rowOf(page, A).getByTestId('llm-connection-role').textContent()).toBe(entry('llmRoleMain').uk);
+      expect(await rowOf(page, B).getByTestId('llm-connection-clear-secondary').textContent()).toBe(entry('llmClearSecondary').uk);
       expect(await noHScroll(page)).toBe(true);
     } finally {
       await context.close();
