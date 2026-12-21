@@ -1186,12 +1186,15 @@ test('Т02.01: адрес внутренней сети в виде IPv6 — IPv
 // --- Экран: выбор и смена модели в чате, причины без ответа (3.19) ---
 // testid и поведение — #211, комментарий 7918635107; решение тимлида 7918643466 (принято целиком, тесты (а)–(г)).
 
-/** Имя модели в тексте целиком: stub-fast не совпадает с stub-fast-alt. */
-const modelRe = (model: string) => new RegExp(`${model.replace(/[-]/g, '\\-')}(?![\\w-])`);
+/** Имя в тексте целиком, без соседних букв, цифр и дефисов: stub-fast не совпадает с stub-fast-alt,
+ *  «заглушка 4010» не совпадает с «заглушка 40100». */
+const exactRe = (name: string) =>
+  new RegExp(`(?<![\\w-])${name.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&')}(?![\\w-])`);
+const modelRe = exactRe;
 
-/** Выбрать в select пункт, текст которого содержит text (значение пункта договор не называет). */
+/** Выбрать в select пункт, в тексте которого text стоит целиком (значение пункта договор не называет). */
 async function pickOption(select: Locator, text: string, what: string): Promise<void> {
-  const option = select.locator('option', { hasText: text });
+  const option = select.locator('option', { hasText: exactRe(text) });
   await expect(option, `${what}: в списке нет «${text}»`).toHaveCount(1, { timeout: 15_000 });
   await select.selectOption((await option.getAttribute('value')) ?? '');
 }
