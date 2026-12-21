@@ -41,7 +41,8 @@ export const chatPath = (id: string): string =>
 const DATA_PATH = "/system/data";
 const CABINET: Key = "cabinetTitle";
 
-/** Причины ошибки ответа и отправки (договор #187 7905121806 + interrupted 7905133988 + no-model 7909151702). */
+/** Причины ошибки ответа и отправки (договор #187 7905121806 + interrupted 7905133988 + no-model 7909151702;
+ * address-refused — 3.6, #194 7909152402 п. 4; экран — 3.18, #203 7913428893 п. 3). */
 export const CHAT_ERRORS = [
   "bad-key",
   "no-funds",
@@ -55,6 +56,7 @@ export const CHAT_ERRORS = [
   "personal-closed",
   "not-created",
   "too-many",
+  "address-refused",
   "failed",
 ] as const;
 export type ChatError = (typeof CHAT_ERRORS)[number] | "busy" | "bad-request";

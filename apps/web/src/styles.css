@@ -182,6 +182,10 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .llm-row { border: 1px solid var(--border); border-radius: var(--radius-m); padding: 12px; min-width: 0; }
 .llm-head { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: baseline; }
 .llm-head strong { overflow-wrap: anywhere; }
+/* 3.18: роль подключения — метка рядом с названием; основная заметнее второй. */
+.llm-role { font-size: var(--fs-s); border: 1px solid var(--border); border-radius: 999px; padding: 1px 10px; }
+.llm-role.main { background: var(--accent); color: var(--surface); border-color: var(--accent); font-weight: 600; }
+.llm-row[data-role='main'] { border-color: var(--text-muted); }
 .llm-facts { display: flex; flex-wrap: wrap; gap: 4px 24px; margin: 8px 0; }
 .llm-facts div { display: flex; gap: 8px; min-width: 0; }
 .llm-facts dt { color: var(--text-muted); }

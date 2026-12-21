@@ -191,7 +191,9 @@ export const changePassword = async (currentPassword: string, newPassword: strin
 };
 
 /** Подключения к моделям (карточка 3.2, договор адресов #184 7904653327, 7904795878, 7904862055). Только свои. */
-export type LlmProvider = 'anthropic' | 'openai' | 'openai-compatible';
+export type LlmProvider = 'anthropic' | 'openai' | 'openai-compatible' | 'google';
+/** Роль подключения (карточка 3.6, #194 7908541601 п. 3): основная одна всегда, вторая не больше одной. */
+export type LlmRole = 'main' | 'secondary' | null;
 export type LlmStoreState = 'open' | 'closed' | 'absent' | 'unavailable';
 export interface LlmConnection {
   id: string;
@@ -201,6 +203,8 @@ export interface LlmConnection {
   /** Ключ наружу не отдаётся — только последние четыре знака. */
   keyLast4: string;
   defaultModel: string | null;
+  /** Нет в ответах до 3.6 — тогда «без роли». */
+  role?: LlmRole;
   createdAt: string;
 }
 export interface LlmModel {
@@ -219,6 +223,9 @@ export const checkLlmConnection = async (id: string): Promise<void> => {
 export const getLlmModels = async (id: string): Promise<LlmModel[]> => (await call<{ models: LlmModel[] }>(`${llmOne(id)}/models`)).models;
 export const putLlmDefaultModel = async (id: string, model: string | null): Promise<LlmConnection> =>
   (await putJson<{ connection: LlmConnection }>(`${llmOne(id)}/default-model`, { model })).connection;
+/** Смена роли (3.6): сервер отвечает всем списком — роли могли поменяться у двух подключений. */
+export const putLlmRole = async (id: string, role: LlmRole): Promise<{ store: LlmStoreState; connections: LlmConnection[] }> =>
+  putJson<{ store: LlmStoreState; connections: LlmConnection[] }>(`${llmOne(id)}/role`, { role });
 export const deleteLlmConnection = async (id: string): Promise<void> => {
   const res = await fetch(llmOne(id), { method: 'DELETE', credentials: 'same-origin' });
   if (res.status === 401) throw new NotSignedIn();
