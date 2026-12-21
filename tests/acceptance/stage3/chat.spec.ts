@@ -187,16 +187,41 @@ test('Т02.01, Т02.29: во вкладке «Модели» настроек к
   expect((await page.content()).includes(key), 'ключ целиком виден на странице после перезагрузки').toBe(false);
 });
 
-test('Т02.01: во вкладке «Модели» человеку без права «Система» не предлагается подключение к модели в своей сети', async ({ browser, page }) => {
+// Правило 3.2 «совместимый только с правом „Система“» заменено в 3.6 (#194, решение 7909152402): «совместимый» и поле
+// адреса есть у всех, публичный адрес по https разрешён всем, адрес своей сети у человека без права «Система» даёт
+// отказ. Экран — карточка 3.18 (#203: testid 7913419465, решение 7913428893, п. 3 и 4).
+test('Т02.01: во вкладке «Модели» человек без права «Система» выбирает «совместимый» и видит поле адреса; адрес во внутренней сети отклоняется, подключение не появляется', async ({ browser, page }) => {
   await ensureInstalled(browser);
   await ensurePersonalKey(browser);
   await signInAsInvitedUser(page, browser);
   await openLlmTab(page);
   const provider = page.getByTestId('llm-add-provider');
-  await expect(provider.locator('option[value="anthropic"]'), 'в форме нет поставщика Anthropic').toHaveCount(1);
-  await expect(provider.locator('option[value="openai"]'), 'в форме нет поставщика OpenAI').toHaveCount(1);
-  await expect(provider.locator('option[value="openai-compatible"]'), 'человеку без права «Система» предложен «совместимый» с адресом в своей сети').toHaveCount(0);
-  await expect(page.getByTestId('llm-add-base-url'), 'человеку без права «Система» показано поле адреса').toHaveCount(0);
+  for (const value of ['anthropic', 'openai', 'openai-compatible']) {
+    await expect(provider.locator(`option[value="${value}"]`), `в форме нет поставщика ${value}`).toHaveCount(1);
+  }
+  await provider.selectOption('openai-compatible');
+  await expect(page.getByTestId('llm-add-base-url'), 'при «совместимом» нет поля адреса').toBeVisible();
+
+  const error = page.getByTestId('llm-add-error');
+  const tryAdd = async (baseUrl: string) => {
+    await page.getByTestId('llm-add-base-url').fill(baseUrl);
+    await page.getByTestId('llm-add-name').fill(marker('внутренняя сеть'));
+    await page.getByTestId('llm-add-key').fill(stubKey());
+    await page.getByTestId('llm-add-save').click();
+  };
+
+  // Имя, которое ведёт во внутреннюю сеть: сервер разрешает имя и отказывает (address-refused).
+  await tryAdd(`https://localhost:${stubA.port}/v1`);
+  await expect(error, 'адрес во внутренней сети по имени не дал отказа на экране').toBeVisible();
+  await expect(error, 'причина отказа не address-refused').toHaveAttribute('data-error', 'address-refused');
+  await expect(error, 'отказ не указывает на поле адреса').toHaveAttribute('data-field', 'baseUrl');
+
+  // Адрес своей сети числом — только с правом «Система» (решение #184, 7904862055).
+  await tryAdd(stubA.baseUrl.replace(/^http:/, 'https:'));
+  await expect(error, 'адрес своей сети числом не дал отказа на экране').toBeVisible();
+
+  await expect(page.getByTestId('llm-connection'), 'на экране появилось подключение к внутренней сети').toHaveCount(0);
+  expect(await listConnections(page), 'у человека без права «Система» появилось подключение к внутренней сети').toEqual([]);
 });
 
 // --- Чат: адреса сервера (3.4) ---
