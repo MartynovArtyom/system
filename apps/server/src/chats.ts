@@ -19,13 +19,15 @@ import {
   type MessagePart,
   type MessageStatus,
   type ModelProvider,
+  type ProviderUsage,
+  type SpendGate,
   type Usage,
 } from '@system/db';
 import { isModelError, type ModelMessage, type Usage as ModelUsage } from '@system/models';
 import type { WhoAmI } from './auth.js';
 import { CHAT_SYSTEM_PROMPT } from './chat-prompt.js';
 import { HttpError, readJson, sendJson } from './http.js';
-import type { LlmService } from './llm-connections.js';
+import { limitJson, type LlmService } from './llm-connections.js';
 import { RateLimiter, RULES, type RateRule } from './rate-limit.js';
 
 export const AGENTS_API = '/api/agents';
@@ -39,7 +41,7 @@ export function isChatsPath(path: string): boolean {
 
 export type ChatActor = JournalActor;
 
-/** Причины ошибки ответа, которые ставит сервер чата (список шва 3.1, без limit-reached — это 3.9). */
+/** Причины ошибки ответа, которые ставит сервер чата (список шва 3.1). */
 export const ERROR_REASONS = [
   'provider-unavailable',
   'bad-key',
@@ -48,6 +50,8 @@ export const ERROR_REASONS = [
   'rate-limited',
   // Адрес «совместимого» ведёт во внутреннюю сеть (карточка 3.6, решение #194 7909152402, п. 4).
   'address-refused',
+  // Лимит трат подключения достигнут: к поставщику запрос не ушёл (карточка 3.9, договор #214 7919982824, п. 5).
+  'limit-reached',
   'interrupted',
   'other',
 ] as const;
@@ -73,8 +77,24 @@ export interface ModelRequest {
 
 export type PickResult = { ok: true; target: ModelTarget } | { ok: false; error: 'no-connection' | 'no-model' };
 
-/** Проверка выбора модели (карточка 3.7): своё подключение и модель из его списка у поставщика. */
-export type ChoiceCheck = 'ok' | 'unknown-connection' | 'unknown-model';
+/**
+ * Проверка выбора модели (карточка 3.7): своё подключение и модель из его списка у поставщика; на подключении с
+ * лимитом трат — ещё и цена модели в таблице (3.9, договор #214 7919982824, п. 4).
+ */
+export type ChoiceCheck = 'ok' | 'unknown-connection' | 'unknown-model' | 'no-price';
+
+/** Учёт расхода закончившегося ответа (3.9): что знает сервер чата; цену и сумму считает шов. */
+export interface SpendEntry {
+  readonly target: ModelTarget;
+  readonly messageId: string;
+  /** Расход от поставщика; null — не вернул. */
+  readonly usage: Usage | null;
+  readonly inputChars: number;
+  readonly outputChars: number;
+  /** Поставщик отказал сразу, ничего не начав: сумма 0. */
+  readonly refusedBeforeStream: boolean;
+  readonly at: Date;
+}
 
 /** Что серверу чата нужно от слоя моделей 3.2; настоящий — createModelGateway, в модульных тестах — сценарий. */
 export interface ModelGateway {
@@ -94,6 +114,10 @@ export interface ModelGateway {
    * обрывает запрос к поставщику. Текст поставщика об ошибке наружу не отдаётся.
    */
   open(actor: ChatActor, target: ModelTarget): Promise<(request: ModelRequest, signal: AbortSignal) => AsyncIterable<ModelEvent>>;
+  /** Лимит трат подключения в периоде момента at и есть ли цена модели (3.9) — перед каждым запросом к модели. */
+  spend(actor: ChatActor, target: ModelTarget, at: Date): Promise<SpendGate>;
+  /** Записать расход закончившегося ответа (3.9). */
+  record(actor: ChatActor, entry: SpendEntry): Promise<void>;
 }
 
 const usageOf = (u: ModelUsage): Usage => ({ input: u.inputUnits, output: u.outputUnits, extra: (u.extra as Usage['extra']) ?? null });
@@ -110,7 +134,7 @@ export interface ModelGatewayOptions {
 
 /** Настоящий слой моделей: подключения человека (шов 3.2), умолчание 3.6 и адаптер поставщика (#184, 7904945003). */
 export function createModelGateway(
-  connections: Pick<LlmConnections, 'list'>,
+  connections: Pick<LlmConnections, 'list' | 'spendStatus' | 'recordSpend'>,
   llm: Pick<LlmService, 'adapterFor'> & DefaultModelSource,
   options: ModelGatewayOptions = {},
 ): ModelGateway {
@@ -140,6 +164,10 @@ export function createModelGateway(
     async check(actor, connectionId, model) {
       // Своё ли подключение — до обращения к поставщику: чужое и несуществующее предел не тратят и отвечают одинаково.
       if (!(await connections.list(actor)).some((c) => c.id === connectionId)) return 'unknown-connection';
+      // На подключении с лимитом модель без цены не выбрать (3.9) — тоже до обращения к поставщику.
+      const gate = await connections.spendStatus(actor, connectionId, model, new Date());
+      if (!gate.ok) return 'unknown-connection';
+      if (gate.value.limit !== null && !gate.value.priced) return 'no-price';
       if (!providerLimit.take(actor.id)) {
         throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': String(providerLimit.retryAfterSeconds(actor.id)) });
       }
@@ -183,6 +211,31 @@ export function createModelGateway(
           throw err;
         }
       };
+    },
+    async spend(actor, target, at) {
+      const r = await connections.spendStatus(actor, target.connectionId, target.model, at);
+      // Подключение удалили между выбором и проверкой — как удалённое подключение выбора (3.4).
+      if (!r.ok) throw new HttpError(409, { error: 'no-connection' });
+      return r.value;
+    },
+    async record(actor, entry) {
+      // Частичный расход (есть вход без выхода или наоборот) идёт в шов как есть, недостающее — 0: шов оценит
+      // только недостающую сторону (договор #214 7919982824, п. 3). Нет ни входа, ни выхода — null, оценка целиком.
+      const usage: ProviderUsage | null =
+        entry.usage !== null && (entry.usage.input !== null || entry.usage.output !== null)
+          ? { input: entry.usage.input ?? 0, output: entry.usage.output ?? 0, extra: entry.usage.extra }
+          : null;
+      await connections.recordSpend(actor, {
+        connectionId: entry.target.connectionId,
+        messageId: entry.messageId,
+        provider: entry.target.provider,
+        model: entry.target.model,
+        usage,
+        inputChars: entry.inputChars,
+        outputChars: entry.outputChars,
+        refusedBeforeStream: entry.refusedBeforeStream,
+        at: entry.at,
+      });
     },
   };
 }
@@ -229,6 +282,8 @@ interface Run {
   status: MessageStatus;
   errorReason: ErrorReason | null;
   usage: Usage | undefined;
+  /** Знаков запроса к модели (подсказка и история) — для оценки расхода, если поставщик его не вернул (3.9). */
+  readonly inputChars: number;
   lastWrite: number;
   flushTimer: ReturnType<typeof setTimeout> | undefined;
   writing: Promise<void>;
@@ -464,9 +519,33 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       ...(run.errorReason !== null ? { errorReason: run.errorReason } : {}),
       ...(run.usage !== undefined ? { usage: run.usage } : {}),
     });
+    await recordSpend(run);
     setTimeout(() => {
       if (runs.get(run.messageId) === run) runs.delete(run.messageId);
     }, KEEP_FINISHED_MS).unref();
+  }
+
+  /**
+   * Расход ответа в учёт подключения (3.9): каждый закончившийся ответ, и сверх лимита — целиком. Без расхода от
+   * поставщика шов считает оценку по знакам; отказ поставщика сразу, без текста и расхода, стоит 0. Учёт не
+   * записался — ответ цел, в лог только причина.
+   */
+  async function recordSpend(run: Run): Promise<void> {
+    const usage = run.usage !== undefined && (run.usage.input !== null || run.usage.output !== null) ? run.usage : null;
+    const reported = usage !== null && ((usage.input ?? 0) > 0 || (usage.output ?? 0) > 0);
+    try {
+      await models().record(run.owner, {
+        target: run.target,
+        messageId: run.messageId,
+        usage,
+        inputChars: run.inputChars,
+        outputChars: run.text.length,
+        refusedBeforeStream: run.status === 'error' && run.text === '' && !reported,
+        at: new Date(now()),
+      });
+    } catch (err) {
+      console.error(`чат: учёт расхода не записался (${String(codeOf(err) ?? 'ошибка')})`);
+    }
   }
 
   async function drive(run: Run, stream: AsyncIterable<ModelEvent>): Promise<void> {
@@ -529,6 +608,24 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const agent = agents.find((a) => a.id === chat.agentId);
       const picked = await models().pick(actor, chat, agent);
       if (!picked.ok) throw new HttpError(409, { error: picked.error });
+      // Лимит трат подключения и цена модели — перед каждым запросом к модели (3.9, договор #214 7919982824, пп. 4–6).
+      const gate = await models().spend(actor, picked.target, new Date(now()));
+      // Модель без цены на подключении с лимитом: ничего не сохраняется, как no-model (3.4).
+      if (gate.limit !== null && !gate.priced) throw new HttpError(409, { error: 'no-price' });
+      const responder = { connectionId: picked.target.connectionId, provider: picked.target.provider, model: picked.target.model };
+      if (gate.limit !== null && gate.limit.reached) {
+        // Лимит достигнут: оба сообщения сохраняются, у ответа — limit-reached; к поставщику ни одного запроса и к
+        // другому подключению Система сама не уходит (3.8). Продолжение — сама, когда лимит подняли, сняли или
+        // начался новый период.
+        const person = ok(await s.appendMessage(actor, chat.id, { role: 'person', status: 'done', parts: [{ type: 'text', text }] }));
+        const agentMsg = ok(await s.appendMessage(actor, chat.id, { role: 'agent', status: 'error', errorReason: 'limit-reached', parts: [], responder }));
+        sendJson(res, 202, {
+          person: { id: person.id, seq: person.seq },
+          agent: { id: agentMsg.id, seq: agentMsg.seq, status: 'error', errorReason: 'limit-reached', provider: responder.provider, model: responder.model },
+          limit: limitJson(gate.limit),
+        });
+        return;
+      }
       // Ключ расшифровывается до сохранения: при запертом хранилище ничего не пишется (423).
       const call = await models().open(actor, picked.target);
       const history = ok(await s.readMessages(actor, chat.id, { limit: CHAT_LIMITS.historyMax })).messages;
@@ -538,9 +635,20 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
           role: 'agent',
           status: 'streaming',
           parts: [],
-          responder: { connectionId: picked.target.connectionId, provider: picked.target.provider, model: picked.target.model },
+          responder,
         }),
       );
+      const request: ModelRequest = {
+        system: CHAT_SYSTEM_PROMPT,
+        messages: [
+          ...[...history]
+            .reverse()
+            .filter((m): m is ChatMessage & { role: 'person' | 'agent' } => m.role === 'person' || m.role === 'agent')
+            .filter((m) => m.status !== 'streaming' && textOf(m.parts).trim() !== '')
+            .map((m) => ({ role: m.role, parts: partsOf(textOf(m.parts)) })),
+          { role: 'person' as const, parts: [{ type: 'text', text }] },
+        ],
+      };
 
       const run: Run = {
         messageId: agentMsg.id,
@@ -554,6 +662,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         status: 'streaming',
         errorReason: null,
         usage: undefined,
+        inputChars: request.system.length + request.messages.reduce((n, m) => n + textOf(m.parts).length, 0),
         lastWrite: now(),
         flushTimer: undefined,
         writing: Promise.resolve(),
@@ -562,17 +671,6 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       busyChats.set(chat.id, run.messageId);
       started = true;
 
-      const request: ModelRequest = {
-        system: CHAT_SYSTEM_PROMPT,
-        messages: [
-          ...[...history]
-            .reverse()
-            .filter((m): m is ChatMessage & { role: 'person' | 'agent' } => m.role === 'person' || m.role === 'agent')
-            .filter((m) => m.status !== 'streaming' && textOf(m.parts).trim() !== '')
-            .map((m) => ({ role: m.role, parts: partsOf(textOf(m.parts)) })),
-          { role: 'person' as const, parts: [{ type: 'text', text }] },
-        ],
-      };
       const p = drive(run, call(request, run.abort.signal)).finally(() => active.delete(p));
       active.add(p);
 
@@ -678,6 +776,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const verdict = await models().check(actor, choice.connectionId, choice.model);
     if (verdict === 'unknown-connection') throw new HttpError(400, { error: 'unknown-connection', field: 'connectionId' });
     if (verdict === 'unknown-model') throw new HttpError(400, { error: 'unknown-model', field: 'model' });
+    if (verdict === 'no-price') throw new HttpError(400, { error: 'no-price', field: 'model' });
   }
 
   async function route(req: IncomingMessage, res: ServerResponse, path: string, method: string): Promise<void> {
