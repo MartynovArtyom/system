@@ -236,6 +236,14 @@ button.danger { color: var(--danger); }
 .chat-compose textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-m); resize: vertical; min-height: 64px; }
 .chat-compose .hint { grid-column: 1 / -1; }
 .chat-back { display: inline-flex; align-items: center; }
+.chat-model-bar { display: grid; gap: 6px; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); min-width: 0; }
+.chat-model-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; }
+.chat-model-current { overflow-wrap: anywhere; min-width: 0; }
+.chat-model-bar .notice, .chat-model-bar .save-error, .chat-model-bar .hint { margin: 0; }
+.model-picker { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: end; min-width: 0; }
+.model-picker .field { min-width: 0; max-width: 100%; }
+.model-picker select { max-width: 100%; }
+.chat-switch { margin-top: 6px; }
 @media (max-width: 640px) {
   .comp { grid-template-columns: 1fr; }
   .chat-history { height: calc(100vh - 380px); }

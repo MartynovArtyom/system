@@ -243,6 +243,16 @@ export interface Chat {
   createdAt: string;
   lastMessageAt: string | null;
   runningMessageId: string | null;
+  /** Своя модель чата (3.7, #204 7913431269 п. 3): оба null — отвечает умолчание. Нет в ответах до 3.7. */
+  connectionId?: string | null;
+  model?: string | null;
+  /** Выбранное подключение удалено: model остался, connectionId стал null. */
+  connectionMissing?: boolean;
+}
+/** Выбор модели чата: подключение и модель только вместе (3.7). */
+export interface ChatModelChoice {
+  connectionId: string;
+  model: string;
 }
 export type MessageStatus = 'streaming' | 'done' | 'stopped' | 'error';
 export interface ChatMessage {
@@ -271,7 +281,14 @@ export const CHATS_API = '/api/chats';
 const chatOne = (id: string): string => `${CHATS_API}/${encodeURIComponent(id)}`;
 export const getChats = (cursor?: string): Promise<{ chats: Chat[]; nextCursor: string | null; titlesLocked: boolean }> =>
   call(`${CHATS_API}${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''}`);
-export const createChat = async (title?: string): Promise<Chat> => (await postJson<{ chat: Chat }>(CHATS_API, title ? { title } : {})).chat;
+export const createChat = async (title?: string, choice?: ChatModelChoice): Promise<Chat> =>
+  (await postJson<{ chat: Chat }>(CHATS_API, { ...(title ? { title } : {}), ...(choice ?? {}) })).chat;
+/** Смена модели чата (3.7): действует со следующего ответа. */
+export const putChatModel = async (id: string, choice: ChatModelChoice): Promise<Chat> =>
+  (await putJson<{ chat: Chat }>(`${chatOne(id)}/model`, choice)).chat;
+/** Вернуть чат к умолчанию (3.7); повтор без ошибки. */
+export const deleteChatModel = async (id: string): Promise<Chat> =>
+  (await call<{ chat: Chat }>(`${chatOne(id)}/model`, { method: 'DELETE' })).chat;
 export const getChat = async (id: string): Promise<Chat> => (await call<{ chat: Chat }>(chatOne(id))).chat;
 export const getMessages = (id: string, before?: number): Promise<{ messages: ChatMessage[]; nextBefore: number | null }> =>
   call(`${chatOne(id)}/messages${before !== undefined ? `?before=${before}` : ''}`);
