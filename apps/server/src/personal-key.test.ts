@@ -97,7 +97,7 @@ beforeEach(() => {
 const cookie = (who: string | null): Record<string, string> => ({ cookie: `system-stub-user=${who ?? 'nobody!'}` });
 const get = (who: string | null, path = '/api/system/personal-key', at = base): Promise<Response> => fetch(at + path, { headers: cookie(who) });
 const post = (who: string | null, path: string, body: unknown = {}, at = base): Promise<Response> =>
-  fetch(at + path, { method: 'POST', body: JSON.stringify(body), headers: { ...cookie(who), 'Content-Type': 'application/json', Origin: at } });
+  fetch(at + path, { method: 'POST', body: JSON.stringify(body), headers: { ...cookie(who), 'Content-Type': 'application/json' } });
 
 const KEY = '/api/system/personal-key';
 const OPEN = '/api/system/personal-key/open';

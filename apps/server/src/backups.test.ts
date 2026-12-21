@@ -4,12 +4,12 @@ import type { AddressInfo } from 'node:net';
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { BackupLast, BackupResult, KeysSnapshot, BackupTarget, BackupTargetInput, BackupTargetView, Backups, JobActor, JobQueue, JobSchedule } from '@system/db';
+import { KeysRestoreFailedError, RestoreRefusedError, type BackupLast, type BackupResult, type KeysSnapshot, type BackupTarget, type BackupTargetInput, type BackupTargetView, type Backups, type JobActor, type JobQueue, type JobSchedule } from '@system/db';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHandler } from './app.js';
 import { TargetError, backupName, folderStore, keysSnapName, type BackupStore } from './backup-store.js';
 import { BACKUP_JOB, INVALID_REASON_CODES, KEYS_REASON_CODES, defineBackupJob, parseTarget, runBackup, scheduleBackups, type BackupDeps } from './backups.js';
-import { EXIT, main as restoreMain, parseArgs, resolveSource } from './restore.js';
+import { EXIT, KEYS_STEP, main as restoreMain, parseArgs, resolveSource, type RestoreSteps } from './restore.js';
 import { stubWhoAmI } from './whoami-stub.test.js';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
@@ -563,7 +563,8 @@ describe('команда restore: пара «копия + снимок ключ�
       expect(code).toBe(EXIT.keysNotEmpty);
       expect(EXIT.keysNotEmpty).toBe(4);
       expect(EXIT.serverRunning).toBe(3);
-      expect(errors.mock.calls.flat().join(' ')).toMatch(/хранилище ключей уже создано.*база и хранилище не тронуты/);
+      expect(errors.mock.calls.flat().join(' ')).toMatch(/хранилище ключей уже создано.*база не тронута/);
+      expect(errors.mock.calls.flat().join(' ')).toContain(KEYS_STEP);
     } finally {
       errors.mockRestore();
     }
@@ -599,5 +600,92 @@ describe('команда restore: пара «копия + снимок ключ�
     } finally {
       warns.mockRestore();
     }
+  });
+});
+
+describe('команда restore: порядок «проверки базы → ключи → база» и код 5 (#154, 7897169446)', () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'restore-order-'));
+    return async () => rm(dir, { recursive: true, force: true });
+  });
+  const name = backupName(new Date('2026-12-21T03:00:00Z'), SHA);
+  const env = { SYSTEM_BACKUP_DIR: '', SYSTEM_KEYS_ADDR: 'http://keys.invalid:8200', PGHOST: 'db.invalid', POSTGRES_PASSWORD: 'x' } as NodeJS.ProcessEnv;
+  function steps(over: Partial<RestoreSteps> = {}): RestoreSteps & { calls: string[] } {
+    const calls: string[] = [];
+    return {
+      calls,
+      checkDatabase: async () => void calls.push('checkDatabase'),
+      keysInitialized: async () => (calls.push('keysInitialized'), false),
+      restoreKeys: async () => void calls.push('restoreKeys'),
+      restoreDatabase: async () => void calls.push('restoreDatabase'),
+      migrate: async () => (calls.push('migrate'), []),
+      ...over,
+    };
+  }
+  async function pairFiles(withSnap = true): Promise<string> {
+    await writeFile(join(dir, name), 'dump');
+    if (withSnap) await writeFile(join(dir, keysSnapName(name)), 'snap');
+    return join(dir, name);
+  }
+  const quiet = () => {
+    const spies = (['log', 'warn', 'error'] as const).map((l) => vi.spyOn(console, l).mockImplementation(() => undefined));
+    return { text: () => spies.flatMap((x) => x.mock.calls.flat()).join(' '), restore: () => spies.forEach((x) => x.mockRestore()) };
+  };
+
+  it('удачный подъём пары: хранилище пустое → проверки базы → ключи → база → миграции', async () => {
+    const s = steps();
+    const q = quiet();
+    try {
+      expect(await restoreMain(['--from', await pairFiles()], env, s)).toBe(EXIT.ok);
+    } finally {
+      q.restore();
+    }
+    expect(s.calls).toEqual(['keysInitialized', 'checkDatabase', 'restoreKeys', 'restoreDatabase', 'migrate']);
+  });
+
+  it('сбой ключей на любом шаге после создания — код 5, база не тронута, текст с шагом', async () => {
+    for (const step of ['create', 'open', 'active', 'load'] as const) {
+      const s = steps({ restoreKeys: async () => Promise.reject(new KeysRestoreFailedError(step, 'ответ 500')) });
+      const q = quiet();
+      try {
+        expect(await restoreMain(['--from', await pairFiles()], env, s)).toBe(EXIT.keysFailed);
+        expect(EXIT.keysFailed).toBe(5);
+        expect(s.calls).not.toContain('restoreDatabase');
+        expect(q.text()).toContain(`шаг ${step}`);
+        expect(q.text()).toMatch(/база не тронута/);
+        expect(q.text()).toContain(KEYS_STEP);
+      } finally {
+        q.restore();
+      }
+    }
+  });
+
+  it('отказ по базе (не пустая, работает сервер) — до подъёма ключей: хранилище не тронуто', async () => {
+    for (const [reason, code] of [
+      ['not-empty', EXIT.notEmpty],
+      ['server-running', EXIT.serverRunning],
+    ] as const) {
+      const s = steps({ checkDatabase: async () => Promise.reject(new RestoreRefusedError(reason, 'нет')) });
+      const q = quiet();
+      try {
+        expect(await restoreMain(['--from', await pairFiles()], env, s)).toBe(code);
+      } finally {
+        q.restore();
+      }
+      expect(s.calls).not.toContain('restoreKeys');
+      expect(s.calls).not.toContain('restoreDatabase');
+    }
+  });
+
+  it('без снимка ключи не трогаются: проверки базы → база → миграции', async () => {
+    const s = steps();
+    const q = quiet();
+    try {
+      expect(await restoreMain(['--from', await pairFiles(false)], env, s)).toBe(EXIT.ok);
+    } finally {
+      q.restore();
+    }
+    expect(s.calls).toEqual(['checkDatabase', 'restoreDatabase', 'migrate']);
   });
 });

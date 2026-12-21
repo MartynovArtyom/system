@@ -499,33 +499,76 @@ export async function keysInitialized(options: KeysRestoreOptions): Promise<bool
 }
 
 /**
+ * Хранилище ключей создано временным ключом, но снимок в него не загрузился и после повторов (#154, 7897169446):
+ * временный ключ потерян вместе с вызовом, хранилище остаётся созданным и непустым. Команда restore — код выхода 5.
+ */
+export class KeysRestoreFailedError extends Error {
+  readonly code = 'KEYS_RESTORE_FAILED';
+  constructor(readonly step: 'create' | 'open' | 'active' | 'load', detail: string) {
+    super(`хранилище ключей не поднято (шаг ${step}): ${detail}`);
+  }
+}
+
+/** Сколько раз пробовать открыть временным ключом, дождаться ведущего и загрузить снимок, пока ключ в памяти. */
+export const KEYS_RESTORE_ATTEMPTS = 3;
+
+/**
  * Поднять хранилище ключей из снимка копии (карточка 2.13, п. 6). Только в пустое: создаётся временным ключом,
  * снимок загружается штатным принудительным восстановлением raft. Временный ключ и корневой доступ живут только
  * в памяти этого вызова: после загрузки хранилище заперто прежним кодом личного, временный доступ недействителен.
+ * Сбой после создания — до KEYS_RESTORE_ATTEMPTS попыток открыть, дождаться и загрузить, затем KeysRestoreFailedError.
  */
-export async function restoreKeysSnapshot(options: KeysRestoreOptions, bytes: Uint8Array): Promise<void> {
+export async function restoreKeysSnapshot(
+  options: KeysRestoreOptions & { readonly activeTimeoutMs?: number; readonly retryDelayMs?: number },
+  bytes: Uint8Array,
+): Promise<void> {
   if (await keysInitialized(options)) throw new KeysNotEmptyError();
-  const init = await rawBao(options, 'PUT', 'sys/init', { json: { secret_shares: 1, secret_threshold: 1 } }, undefined, INIT_TIMEOUT_MS);
+  let init: Awaited<ReturnType<typeof rawBao>>;
+  try {
+    init = await rawBao(options, 'PUT', 'sys/init', { json: { secret_shares: 1, secret_threshold: 1 } }, undefined, INIT_TIMEOUT_MS);
+  } catch {
+    // Ответ не дошёл: создано ли хранилище, неизвестно — временного ключа нет, путь один: пустой том и заново.
+    throw new KeysRestoreFailedError('create', 'хранилище не ответило на создание');
+  }
   if (init.status === 400) throw new KeysNotEmptyError();
   const keys = init.body?.['keys_base64'];
   const root = init.body?.['root_token'];
   if (init.status !== 200 || !Array.isArray(keys) || typeof keys[0] !== 'string' || typeof root !== 'string') {
-    throw new KeysUnavailableError(`временное создание: ответ ${init.status}`);
+    throw new KeysRestoreFailedError('create', `ответ ${init.status}`);
   }
-  const unseal = await rawBao(options, 'PUT', 'sys/unseal', { json: { key: keys[0] } });
-  if (unseal.status !== 200 || unseal.body?.['sealed'] !== false) throw new KeysUnavailableError(`временное открытие: ответ ${unseal.status}`);
-  const until = Date.now() + INIT_TIMEOUT_MS;
-  for (;;) {
-    const h = await rawBao(options, 'GET', 'sys/health');
-    if (h.status === 200) break;
-    if (Date.now() >= until) throw new KeysUnavailableError(`хранилище не стало ведущим: ответ ${h.status}`);
-    await new Promise((resolve) => setTimeout(resolve, 250));
+  const tempKey = keys[0];
+  const activeLimit = options.activeTimeoutMs ?? INIT_TIMEOUT_MS;
+  let last = new KeysRestoreFailedError('load', 'не начато');
+  for (let attempt = 1; attempt <= KEYS_RESTORE_ATTEMPTS; attempt += 1) {
+    let step: KeysRestoreFailedError['step'] = 'open';
+    try {
+      const status = await rawBao(options, 'GET', 'sys/seal-status');
+      if (status.status !== 200) throw new KeysRestoreFailedError('open', `состояние: ответ ${status.status}`);
+      if (status.body?.['sealed'] !== false) {
+        const unseal = await rawBao(options, 'PUT', 'sys/unseal', { json: { key: tempKey } });
+        if (unseal.status !== 200 || unseal.body?.['sealed'] !== false) throw new KeysRestoreFailedError('open', `ответ ${unseal.status}`);
+      }
+      step = 'active';
+      const until = Date.now() + activeLimit;
+      for (;;) {
+        const h = await rawBao(options, 'GET', 'sys/health');
+        if (h.status === 200) break;
+        if (Date.now() >= until) throw new KeysRestoreFailedError('active', `ответ ${h.status}`);
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      step = 'load';
+      const load = await rawBao(options, 'POST', `${SNAPSHOT_PATH}-force`, { bytes }, root, SNAPSHOT_TIMEOUT_MS);
+      if (load.status !== 204 && load.status !== 200) throw new KeysRestoreFailedError('load', `ответ ${load.status}`);
+      // После загрузки хранилище заперто ключом из снимка, то есть прежним кодом личного.
+      const after = await rawBao(options, 'GET', 'sys/seal-status');
+      if (after.status !== 200 || after.body?.['initialized'] !== true || after.body['sealed'] !== true) {
+        throw new KeysRestoreFailedError('load', `после загрузки: ответ ${after.status}`);
+      }
+      return;
+    } catch (err) {
+      last = err instanceof KeysRestoreFailedError ? err : new KeysRestoreFailedError(step, err instanceof Error ? err.message : String(err));
+      if (attempt < KEYS_RESTORE_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, options.retryDelayMs ?? 1000));
+    }
   }
-  const load = await rawBao(options, 'POST', `${SNAPSHOT_PATH}-force`, { bytes }, root, SNAPSHOT_TIMEOUT_MS);
-  if (load.status !== 204 && load.status !== 200) throw new KeysUnavailableError(`загрузка снимка: ответ ${load.status}`);
-  // После загрузки хранилище заперто ключом из снимка, то есть прежним кодом личного.
-  const after = await rawBao(options, 'GET', 'sys/seal-status');
-  if (after.status !== 200 || after.body?.['initialized'] !== true || after.body['sealed'] !== true) {
-    throw new KeysUnavailableError(`после загрузки снимка: ответ ${after.status}`);
-  }
+  throw last;
 }

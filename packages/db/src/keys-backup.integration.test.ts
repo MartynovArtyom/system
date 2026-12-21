@@ -14,6 +14,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   keysInitialized,
   KeysNotEmptyError,
+  KeysRestoreFailedError,
+  KEYS_RESTORE_ATTEMPTS,
   openDatabase,
   restoreDatabase,
   restoreKeysSnapshot,
@@ -119,6 +121,8 @@ describe.skipIf(url === '')('снимок хранилища ключей в к�
   const containers: string[] = [];
   let work = '';
   let db: Database | undefined;
+  /** Настоящий снимок из первого теста: для проверок сбоев подъёма. */
+  let snapshotBytes: Uint8Array | undefined;
 
   async function fresh(name: string): Promise<void> {
     await server.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
@@ -151,7 +155,13 @@ describe.skipIf(url === '')('снимок хранилища ключей в к�
 
   afterAll(async () => {
     await db?.close();
-    for (const id of containers) docker('rm', '-f', '-v', id);
+    for (const id of containers) {
+      try {
+        docker('rm', '-f', '-v', id);
+      } catch {
+        // уже удалён тестом
+      }
+    }
     await server.query(`DROP DATABASE IF EXISTS ${SRC} WITH (FORCE)`);
     await server.query(`DROP DATABASE IF EXISTS ${OLD} WITH (FORCE)`);
     await server.end();
@@ -190,6 +200,7 @@ describe.skipIf(url === '')('снимок хранилища ключей в к�
     const snap = await keys.snapshot();
     if (snap.state !== 'included') throw new Error(`снимок не вошёл: ${JSON.stringify(snap)}`);
     await writeFile(snapFile, snap.bytes);
+    snapshotBytes = snap.bytes;
     // Снимок зашифрован ключом хранилища: ни открытого текста, ни кода в нём нет.
     const raw = Buffer.from(await readFile(snapFile));
     expect(raw.length).toBeGreaterThan(0);
@@ -230,6 +241,49 @@ describe.skipIf(url === '')('снимок хранилища ключей в к�
     await expect(restoreKeysSnapshot({ address: b.address }, new Uint8Array(await readFile(snapFile)))).rejects.toBeInstanceOf(KeysNotEmptyError);
     expect(await keys.state(MASTER)).toBe('open');
     expect(Buffer.from(await keys.decryptPersonal(PERSON, ct2)).toString('utf8')).toBe('после подъёма');
+  });
+
+  it('сбой после создания хранилища (открытие, ожидание ведущего, загрузка): повторы, затем KeysRestoreFailedError; после нового тома подъём проходит', async () => {
+    if (!snapshotBytes) throw new Error('нет снимка из первого теста');
+    const bytes = snapshotBytes;
+    /** fetch, который на путь path отвечает сбоем первые times раз. */
+    const faulty = (path: string, times: number): { fetch: typeof fetch; hits: () => number } => {
+      let n = 0;
+      const f = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (String(input).endsWith(`/v1/${path}`) && n < times) {
+          n += 1;
+          return new Response(path === 'sys/health' ? '{}' : '{"errors":["сбой"]}', { status: path === 'sys/health' ? 503 : 500 });
+        }
+        return fetch(input, init);
+      }) as typeof fetch;
+      return { fetch: f, hits: () => n };
+    };
+    for (const [path, step] of [
+      ['sys/unseal', 'open'],
+      ['sys/health', 'active'],
+      ['sys/storage/raft/snapshot-force', 'load'],
+    ] as const) {
+      const k = await startKeys();
+      containers.push(k.id);
+      const fault = faulty(path, 1000);
+      const err = await restoreKeysSnapshot({ address: k.address, fetch: fault.fetch, retryDelayMs: 10, activeTimeoutMs: 300 }, bytes).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(KeysRestoreFailedError);
+      expect((err as KeysRestoreFailedError).step).toBe(step);
+      // Каждая из трёх попыток дошла до этого шага.
+      expect(fault.hits()).toBeGreaterThanOrEqual(KEYS_RESTORE_ATTEMPTS);
+      // Хранилище осталось созданным: повтор упирается в «не пустое» (код 4 у команды), выход — новый том.
+      expect(await keysInitialized({ address: k.address })).toBe(true);
+      await expect(restoreKeysSnapshot({ address: k.address }, bytes)).rejects.toBeInstanceOf(KeysNotEmptyError);
+      docker('rm', '-f', '-v', k.id);
+    }
+    // Новый пустой том: подъём проходит, хранилище заперто прежним кодом. Разовый сбой загрузки снимают повторы.
+    const fresh2 = await startKeys();
+    containers.push(fresh2.id);
+    const once = faulty('sys/storage/raft/snapshot-force', 1);
+    await restoreKeysSnapshot({ address: fresh2.address, fetch: once.fetch, retryDelayMs: 10 }, bytes);
+    expect(once.hits()).toBe(1);
+    const st = (await (await fetch(`${fresh2.address}/v1/sys/seal-status`)).json()) as { initialized: boolean; sealed: boolean };
+    expect(st).toMatchObject({ initialized: true, sealed: true });
   });
 
   it('код создан до 2.13 (политика без права на снимок): снимок пропущен с причиной old-policy, личное работает', async () => {
