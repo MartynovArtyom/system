@@ -10,6 +10,7 @@ import { isUuid, openJournalStore, type Journal, type JournalOptions } from './j
 import { createPeople, type People } from './people.js';
 import { createAppearance, type AppearanceRepository } from './appearance.js';
 import { createThings, type Things } from './things.js';
+import { createChats, type Chats } from './chats.js';
 import { createPersonalKeys, type PersonalKeys, type PersonalKeysOptions } from './personal-key.js';
 import { createBackups, type Backups, type PgTools } from './backups.js';
 import { QUEUE_MIGRATIONS_DIR, createJobQueue, migrateQueue, queueMigrated, type JobQueue, type JobQueueOptions } from './queue.js';
@@ -130,6 +131,34 @@ export {
   type ThingVisibility,
   type Things,
 } from './things.js';
+export {
+  DEFAULT_AGENT_NAME,
+  MAX_PAGE as MAX_CHAT_PAGE,
+  MESSAGE_ERROR_REASONS,
+  MESSAGE_FORMAT_VERSION,
+  MESSAGE_ROLES,
+  MESSAGE_STATUSES,
+  MODEL_PROVIDERS,
+  SEALED_CHAT_TITLE,
+  parseParts,
+  type Agent,
+  type Chat,
+  type ChatError,
+  type ChatMessage,
+  type ChatPage,
+  type ChatResult,
+  type Chats,
+  type MessageErrorReason,
+  type MessagePage,
+  type MessagePart,
+  type MessagePatch,
+  type MessageRole,
+  type MessageStatus,
+  type ModelProvider,
+  type NewMessage,
+  type Responder,
+  type Usage,
+} from './chats.js';
 export {
   createPersonalKeys,
   PersonalClosedError,
@@ -261,6 +290,11 @@ export interface Database {
    * Смена места, удача и неудача копии — в журнал; чтение и смена места — только Мастер (проверка внутри).
    */
   openBackups(journal: Journal): Backups;
+  /**
+   * Агенты, чаты и сообщения (карточка 3.1): формат Системы, право внутри (личный чат — только владелец, не Мастер),
+   * содержимое личного чата шифруется ключом личного (keys; без него личный чат — KeysUnavailableError).
+   */
+  openChats(journal: Journal, keys?: PersonalKeys): Chats;
   /** Закрыть соединения. */
   close(): Promise<void>;
 }
@@ -406,6 +440,10 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
     openBackups(journal) {
       return createBackups(config, pool, journal, isMasterViewer, options.pgTools);
+    },
+
+    openChats(journal, keys) {
+      return createChats(pool, journal, keys);
     },
 
     async close() {
