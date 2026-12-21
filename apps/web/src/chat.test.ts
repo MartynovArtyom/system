@@ -767,7 +767,7 @@ describe('выбор и смена модели (3.19)', () => {
       await page.getByTestId('chat-page').waitFor();
       expect(fake.requests.find((r) => r.method === 'POST' && r.path === '')?.body).toEqual({ connectionId: 'conn-b', model: 'm-b1' });
       await expect.poll(() => source(page)).toBe('own');
-      expect(await current(page).innerText()).toBe(`m-b1 · Second — ${entry('chatModelOwn').en}`);
+      await expect.poll(() => current(page).innerText()).toBe(`m-b1 · Second — ${entry('chatModelOwn').en}`);
       expect(llm.modelCalls).toEqual(['conn-b']);
       expect(errors).toEqual([]);
     } finally {
@@ -801,7 +801,7 @@ describe('выбор и смена модели (3.19)', () => {
       await page.getByTestId('chat-page').waitFor();
       expect(fake.requests.filter((r) => r.method === 'POST' && r.path === '').at(-1)?.body).toEqual({});
       await expect.poll(() => source(page)).toBe('default');
-      expect(await current(page).innerText()).toBe(`${entry('chatModelDefault').en}: m-main · Main`);
+      await expect.poll(() => current(page).innerText()).toBe(`${entry('chatModelDefault').en}: m-main · Main`);
     } finally {
       await context.close();
     }
