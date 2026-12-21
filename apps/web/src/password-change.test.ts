@@ -14,7 +14,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 import { ApiError } from './api';
-import { passwordError } from './password-change';
+import { localError, passwordError } from './password-change';
 
 describe('смена пароля: причина отказа', () => {
   it('400 wrong-current и bad-password, 429 — предел, прочее — сбой', () => {
@@ -24,6 +24,13 @@ describe('смена пароля: причина отказа', () => {
     expect(passwordError(new ApiError(400, 'something-else'))).toBe('failed');
     expect(passwordError(new ApiError(500, 'internal'))).toBe('failed');
     expect(passwordError(new Error('network'))).toBe('failed');
+  });
+
+  it('без сервера: короткий новый — bad-password, пустой текущий — wrong-current, в порядке сервера', () => {
+    expect(localError('x', 'short')).toBe('bad-password');
+    expect(localError('', 'short')).toBe('bad-password');
+    expect(localError('', 'n'.repeat(12))).toBe('wrong-current');
+    expect(localError('x', 'n'.repeat(12))).toBeNull();
   });
 });
 
@@ -134,12 +141,17 @@ describe('Э95 «Настройки»: блок «Пароль»', () => {
     }
   });
 
-  it('новый короче 12 знаков: браузер не отправляет; сервер отказал bad-password — причина bad-password', async () => {
+  it('пустая форма и новый короче 12 знаков: причина сразу, запроса нет; сервер отказал bad-password — причина bad-password', async () => {
     const fake = new FakePassword();
     const { context, page } = await open(fake);
     try {
       expect(await page.getByTestId('settings-password-new').getAttribute('minlength')).toBe('12');
+      await page.getByTestId('settings-password-save').click();
+      await expect.poll(() => page.getByTestId('settings-password-error').getAttribute('data-error')).toBe('bad-password');
       await fill(page, CURRENT, 'short');
+      expect(await page.getByTestId('settings-password-error').getAttribute('data-error')).toBe('bad-password');
+      await fill(page, '', NEXT);
+      expect(await page.getByTestId('settings-password-error').getAttribute('data-error')).toBe('wrong-current');
       await page.waitForTimeout(300);
       expect(fake.bodies).toHaveLength(0);
 

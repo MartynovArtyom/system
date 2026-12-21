@@ -27,6 +27,13 @@ export function passwordError(err: unknown): PasswordError {
   return 'failed';
 }
 
+/** Отказ, который виден без сервера: новый короче 12 знаков (bad-password), текущий не введён (wrong-current). */
+export function localError(current: string, next: string): PasswordError | null {
+  if (next.length < MIN_PASSWORD) return 'bad-password';
+  if (current === '') return 'wrong-current';
+  return null;
+}
+
 export function PasswordChangeBlock(): ReactNode {
   const { tr } = useApp();
   const [current, setCurrent] = useState('');
@@ -37,8 +44,14 @@ export function PasswordChangeBlock(): ReactNode {
 
   const submit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
-    setBusy(true);
     setSaved(false);
+    // Те же правила, что на сервере, и в том же порядке: очевидный отказ виден сразу, без запроса и без траты попытки.
+    const local = localError(current, next);
+    if (local) {
+      setError(local);
+      return;
+    }
+    setBusy(true);
     setError(null);
     try {
       await changePassword(current, next);
@@ -55,7 +68,7 @@ export function PasswordChangeBlock(): ReactNode {
   return (
     <section className="block password-change" data-testid="settings-password">
       <h2>{tr('passwordChangeTitle')}</h2>
-      <form onSubmit={(e) => void submit(e)}>
+      <form noValidate onSubmit={(e) => void submit(e)}>
         <label className="field">
           {tr('passwordCurrent')}
           <input
