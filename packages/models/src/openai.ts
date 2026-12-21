@@ -8,7 +8,7 @@ import type {
   ChatCompletionMessageParam,
   ChatCompletionTool,
 } from 'openai/resources/chat/completions';
-import { ModelError, parseArgs, reasonByStatus, type ModelErrorReason } from './errors.js';
+import { isModelError, ModelError, parseArgs, reasonByStatus, type ModelErrorReason } from './errors.js';
 import type {
   AdapterOptions,
   FinishReason,
@@ -33,7 +33,9 @@ const NOT_CHAT = /(^|[-:])(text-embedding|embedding|tts|whisper|dall-e|gpt-image
 
 /** Разбор отказа OpenAI: код ошибки из тела, затем HTTP-код. Текст поставщика не читается. */
 export function openaiReason(err: unknown): ModelErrorReason {
-  if (err instanceof APIConnectionError) return 'provider-unavailable';
+  if (isModelError(err)) return err.reason;
+  // Отказ своего fetch (адрес «совместимого» во внутренней сети, карточка 3.6) SDK заворачивает в ошибку соединения.
+  if (err instanceof APIConnectionError) return isModelError(err.cause) ? err.cause.reason : 'provider-unavailable';
   if (!(err instanceof APIError)) return 'other';
   const code = err.code ?? undefined;
   if (code === 'insufficient_quota' || code === 'billing_hard_limit_reached' || code === 'billing_not_active') return 'no-funds';

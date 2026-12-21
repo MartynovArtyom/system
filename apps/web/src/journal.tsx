@@ -23,7 +23,9 @@ export const JOURNAL_ACTIONS = [
   'llm-connection.created',
   'llm-connection.deleted',
   'llm-connection.default-model-changed',
+  'llm-connection.role-changed',
   'thing.created',
+  'chat.model-changed',
   'thing.changed',
   'thing.access-granted',
   'thing.access-revoked',
@@ -94,6 +96,9 @@ export const JOURNAL_FIELDS = [
   'vault-reason',
   'provider',
   'model',
+  'role',
+  'cause',
+  'connection',
 ] as const;
 export const JOURNAL_VALUES = [
   'none',
@@ -140,6 +145,10 @@ export const JOURNAL_VALUES = [
   'old-policy',
   'unavailable',
   'write-failed',
+  'main',
+  'secondary',
+  'person',
+  'main-deleted',
 ] as const;
 export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */

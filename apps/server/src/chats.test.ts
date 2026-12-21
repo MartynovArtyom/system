@@ -18,6 +18,7 @@ import {
   type MessagePart,
   type MessagePatch,
   type MessageStatus,
+  type ModelChoiceInput,
   type NewMessage,
   type Responder,
 } from '@system/db';
@@ -28,6 +29,7 @@ import {
   textOf,
   type ChatActor,
   type ChatRoutes,
+  type ChoiceCheck,
   type ModelEvent,
   type ModelGateway,
   type ModelRequest,
@@ -78,8 +80,15 @@ class FakeStore implements Chats {
   async listAgents(actor: ChatActor): Promise<Agent[]> {
     return this.agents.filter((a) => a.ownerId === actor.id);
   }
-  async createChat(actor: ChatActor, input: { readonly agentId?: unknown; readonly title?: unknown } = {}): Promise<ChatResult<Chat>> {
+  /** Свой выбор модели: подключения человека (как llm_connection.ownerId). */
+  connections = new Map<string, string>([['conn-a', 'alice'], ['conn-b', 'alice'], ['conn-bob', 'bob']]);
+  modelChanges: { chatId: string; choice: { connectionId: string; model: string } | null }[] = [];
+  async createChat(
+    actor: ChatActor,
+    input: { readonly agentId?: unknown; readonly title?: unknown; readonly connectionId?: unknown; readonly model?: unknown } = {},
+  ): Promise<ChatResult<Chat>> {
     this.seal();
+    if (typeof input.connectionId === 'string' && this.connections.get(input.connectionId) !== actor.id) return fail('unknown-connection');
     const agentId = typeof input.agentId === 'string' ? input.agentId : (await this.defaultAgent(actor)).id;
     if (!this.agents.some((a) => a.id === agentId && a.ownerId === actor.id)) return fail('bad-agent');
     const c: Chat = {
@@ -89,12 +98,25 @@ class FakeStore implements Chats {
       personal: true,
       title: typeof input.title === 'string' ? input.title : null,
       titleHidden: false,
-      connectionId: null,
-      model: null,
+      connectionId: typeof input.connectionId === 'string' ? input.connectionId : null,
+      model: typeof input.model === 'string' ? input.model : null,
       createdAt: new Date(),
       lastMessageAt: null,
     };
     this.chats.push(c);
+    return okv(c);
+  }
+  async setChatModel(actor: ChatActor, chatId: string, choice: ModelChoiceInput | null): Promise<ChatResult<Chat>> {
+    const i = this.chats.findIndex((c) => c.id === chatId && c.ownerId === actor.id);
+    const cur = this.chats[i];
+    if (!cur) return fail('not-found');
+    if (choice !== null && this.connections.get(String(choice.connectionId)) !== actor.id) return fail('unknown-connection');
+    const next = { connectionId: (choice?.connectionId as string | undefined) ?? null, model: (choice?.model as string | undefined) ?? null };
+    if (cur.connectionId !== next.connectionId || cur.model !== next.model) {
+      this.modelChanges.push({ chatId, choice: choice === null ? null : (next as { connectionId: string; model: string }) });
+    }
+    const c = { ...cur, ...next };
+    this.chats[i] = c;
     return okv(c);
   }
   async listChats(actor: ChatActor, options: { readonly cursor?: string; readonly limit?: number } = {}): Promise<ChatResult<ChatPage>> {
@@ -180,9 +202,29 @@ class FakeModels implements ModelGateway {
   requests: ModelRequest[] = [];
   aborted = 0;
   closed = 0;
-  async pick(): Promise<PickResult> {
+  /** Модели подключений у поставщика (проверка выбора). */
+  lists = new Map<string, string[]>([
+    ['conn-a', ['model-a', 'model-a2']],
+    ['conn-b', ['model-b']],
+    ['conn-bob', ['model-x']],
+  ]);
+  /** Отказ поставщика при проверке выбора (HttpError 502/429 настоящего слоя). */
+  checkThrows: Error | null = null;
+  checks: { actor: string; connectionId: string; model: string }[] = [];
+  /** Как настоящий слой: свой выбор чата (удалённое подключение — no-connection), иначе умолчание. */
+  async pick(_actor: ChatActor, chat: Chat): Promise<PickResult> {
+    if (chat.model !== null) {
+      if (chat.connectionId === null) return { ok: false, error: 'no-connection' };
+      return { ok: true, target: { connectionId: chat.connectionId, provider: chat.connectionId === 'conn-b' ? 'anthropic' : 'openai', model: chat.model } };
+    }
     if (this.pickError) return { ok: false, error: this.pickError };
     return { ok: true, target: { connectionId: 'conn-1', provider: 'openai-compatible', model: 'stub-fast' } };
+  }
+  async check(actor: ChatActor, connectionId: string, model: string): Promise<ChoiceCheck> {
+    this.checks.push({ actor: actor.id, connectionId, model });
+    if (this.checkThrows) throw this.checkThrows;
+    if (!(connectionId === 'conn-bob' ? actor.id === 'bob' : actor.id === 'alice') || !this.lists.has(connectionId)) return 'unknown-connection';
+    return this.lists.get(connectionId)?.includes(model) ? 'ok' : 'unknown-model';
   }
   async open(): Promise<(request: ModelRequest, signal: AbortSignal) => AsyncIterable<ModelEvent>> {
     if (this.locked) throw new PersonalClosedError();
@@ -732,5 +774,157 @@ describe('Т05.03: история листается страницами', () =
     for (const q of ['?limit=201', '?limit=0', '?before=0', '?before=x']) {
       expect((await get(ALICE, `/api/chats/${chatId}/messages${q}`)).status).toBe(400);
     }
+  });
+});
+
+describe('3.7: своя модель у чата (Т02.08, Т02.09, Т02.23, Т02.24, Т02.25)', () => {
+  const put = (who: string | null, path: string, body: unknown): Promise<Response> =>
+    fetch(base + path, { method: 'PUT', body: JSON.stringify(body), headers: { ...cookie(who), origin: base, 'Content-Type': 'application/json' } });
+  const del = (who: string, path: string): Promise<Response> => fetch(base + path, { method: 'DELETE', headers: { ...cookie(who), origin: base } });
+  type ChatJson = { id: string; connectionId: string | null; model: string | null; connectionMissing: boolean };
+  const chatOf = async (r: Response): Promise<ChatJson> => ((await r.json()) as { chat: ChatJson }).chat;
+
+  it('создание с выбором: оба поля или ни одного; чужое подключение и модель не из списка — 400 с полем', async () => {
+    const r = await post(ALICE, '/api/chats', { connectionId: 'conn-a', model: 'model-a' });
+    expect(r.status).toBe(201);
+    expect(await chatOf(r)).toMatchObject({ connectionId: 'conn-a', model: 'model-a', connectionMissing: false });
+    const plain = await post(ALICE, '/api/chats', {});
+    expect(await chatOf(plain)).toMatchObject({ connectionId: null, model: null, connectionMissing: false });
+    const refusals: [unknown, number, unknown][] = [
+      [{ connectionId: 'conn-a' }, 400, { error: 'bad-request', field: 'model' }],
+      [{ model: 'model-a' }, 400, { error: 'bad-request', field: 'connectionId' }],
+      [{ connectionId: 'conn-a', model: '' }, 400, { error: 'bad-request', field: 'model' }],
+      [{ connectionId: 7, model: 'model-a' }, 400, { error: 'bad-request', field: 'connectionId' }],
+      [{ connectionId: 'conn-bob', model: 'model-x' }, 400, { error: 'unknown-connection', field: 'connectionId' }],
+      [{ connectionId: 'conn-none', model: 'model-x' }, 400, { error: 'unknown-connection', field: 'connectionId' }],
+      [{ connectionId: 'conn-a', model: 'model-b' }, 400, { error: 'unknown-model', field: 'model' }],
+    ];
+    const before = store.chats.length;
+    for (const [body, status, answer] of refusals) {
+      const x = await post(ALICE, '/api/chats', body);
+      expect(x.status, JSON.stringify(body)).toBe(status);
+      expect(await x.json()).toEqual(answer);
+    }
+    expect(store.chats.length).toBe(before);
+  });
+
+  it('смена и возврат к умолчанию; повтор без ошибки и без второй записи; чужой чат — 404 без обращения к поставщику', async () => {
+    const chatId = await newChat();
+    const r = await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-b', model: 'model-b' });
+    expect(r.status).toBe(200);
+    expect(await chatOf(r)).toMatchObject({ id: chatId, connectionId: 'conn-b', model: 'model-b', connectionMissing: false });
+    expect((await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-b', model: 'model-b' })).status).toBe(200);
+    expect(store.modelChanges).toHaveLength(1);
+    expect(await chatOf(await get(ALICE, `/api/chats/${chatId}`))).toMatchObject({ connectionId: 'conn-b', model: 'model-b' });
+
+    const checks = models.checks.length;
+    expect((await put(BOB, `/api/chats/${chatId}/model`, { connectionId: 'conn-bob', model: 'model-x' })).status).toBe(404);
+    expect((await del(BOB, `/api/chats/${chatId}/model`)).status).toBe(404);
+    expect(models.checks.length).toBe(checks);
+    expect((await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-a' })).status).toBe(400);
+    expect(await (await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-a', model: 'nope' })).json()).toEqual({ error: 'unknown-model', field: 'model' });
+
+    for (let i = 0; i < 2; i++) {
+      const d = await del(ALICE, `/api/chats/${chatId}/model`);
+      expect(d.status).toBe(200);
+      expect(await chatOf(d)).toMatchObject({ connectionId: null, model: null, connectionMissing: false });
+    }
+    expect(store.modelChanges).toEqual([
+      { chatId, choice: { connectionId: 'conn-b', model: 'model-b' } },
+      { chatId, choice: null },
+    ]);
+    expect((await post(ALICE, `/api/chats/${chatId}/model`, {})).status).toBe(405);
+    expect((await put(null, `/api/chats/${chatId}/model`, { connectionId: 'conn-a', model: 'model-a' })).status).toBe(401);
+  });
+
+  it('отказ поставщика при проверке — его код и причина; выбор не меняется', async () => {
+    const chatId = await newChat();
+    const { HttpError } = await import('./http.js');
+    models.checkThrows = new HttpError(502, { error: 'bad-key' });
+    const r = await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-a', model: 'model-a' });
+    expect(r.status).toBe(502);
+    expect(await r.json()).toEqual({ error: 'bad-key' });
+    models.checkThrows = new HttpError(429, { error: 'too-many' }, { 'Retry-After': '30' });
+    const t = await post(ALICE, '/api/chats', { connectionId: 'conn-a', model: 'model-a' });
+    expect(t.status).toBe(429);
+    expect(t.headers.get('retry-after')).toBe('30');
+    expect(store.modelChanges).toHaveLength(0);
+    // Хранилище заперто: проверка выбора расшифровывает ключ — 423, ничего не меняется.
+    models.checkThrows = new PersonalClosedError();
+    expect((await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-a', model: 'model-a' })).status).toBe(423);
+    expect(store.modelChanges).toHaveLength(0);
+  });
+
+  it('Т02.24, Т02.25: после смены новая модель получает всю историю, старые ответы остаются за прежней моделью', async () => {
+    const chatId = await newChat();
+    expect((await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-a', model: 'model-a' })).status).toBe(200);
+    models.chunks = ['Ответ A1'];
+    const a1 = await send(chatId, 'Вопрос 1');
+    expect(a1.agent).toMatchObject({ provider: 'openai', model: 'model-a' });
+    await readAll(chatId, a1.agent.id);
+    await chats.idle();
+    models.chunks = ['Ответ A2'];
+    await readAll(chatId, (await send(chatId, 'Вопрос 2')).agent.id);
+    await chats.idle();
+
+    expect((await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-b', model: 'model-b' })).status).toBe(200);
+    models.chunks = ['Ответ B'];
+    const b = await send(chatId, 'Вопрос 3');
+    expect(b.agent).toMatchObject({ provider: 'anthropic', model: 'model-b' });
+    expect((await readAll(chatId, b.agent.id)).last).toMatchObject({ provider: 'anthropic', model: 'model-b' });
+    await chats.idle();
+
+    // Запрос к Б несёт сообщения 1–2 и ответы А.
+    const toB = must(models.requests.at(-1));
+    expect(toB.messages.map((m) => [m.role, textOf(m.parts)])).toEqual([
+      ['person', 'Вопрос 1'],
+      ['agent', 'Ответ A1'],
+      ['person', 'Вопрос 2'],
+      ['agent', 'Ответ A2'],
+      ['person', 'Вопрос 3'],
+    ]);
+    // Каждый ответ — за своей моделью: в истории и в «что нового».
+    const page = (await (await get(ALICE, `/api/chats/${chatId}/messages`)).json()) as { messages: { role: string; provider: string | null; model: string | null }[] };
+    expect(page.messages.filter((m) => m.role === 'agent').map((m) => [m.provider, m.model])).toEqual([
+      ['anthropic', 'model-b'],
+      ['openai', 'model-a'],
+      ['openai', 'model-a'],
+    ]);
+    expect(await poll(chatId, a1.agent.id, 0)).toMatchObject({ provider: 'openai', model: 'model-a' });
+  });
+
+  it('смена во время идущего ответа принимается и действует со следующего ответа', async () => {
+    const chatId = await newChat();
+    models.delayMs = 40;
+    models.chunks = ['раз ', 'два ', 'три'];
+    const first = await send(chatId, 'Долгий');
+    expect(first.agent).toMatchObject({ provider: 'openai-compatible', model: 'stub-fast' });
+    const r = await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-b', model: 'model-b' });
+    expect(r.status).toBe(200);
+    const done = await readAll(chatId, first.agent.id);
+    expect(done.last).toMatchObject({ status: 'done', provider: 'openai-compatible', model: 'stub-fast' });
+    expect(done.text).toBe('раз два три');
+    await chats.idle();
+    models.delayMs = 0;
+    const next = await send(chatId, 'Следующий');
+    expect(next.agent).toMatchObject({ provider: 'anthropic', model: 'model-b' });
+    await readAll(chatId, next.agent.id);
+  });
+
+  it('выбранное подключение удалено: чат показывает это, отправка — 409 no-connection, ничего не сохраняется', async () => {
+    const chatId = await newChat();
+    expect((await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-a', model: 'model-a' })).status).toBe(200);
+    // Как база после удаления подключения (SET NULL): модель осталась, подключения нет.
+    const i = store.chats.findIndex((c) => c.id === chatId);
+    store.chats[i] = { ...must(store.chats[i]), connectionId: null };
+    expect(await chatOf(await get(ALICE, `/api/chats/${chatId}`))).toMatchObject({ connectionId: null, model: 'model-a', connectionMissing: true });
+    const list = (await (await get(ALICE, '/api/chats')).json()) as { chats: ChatJson[] };
+    expect(list.chats.find((c) => c.id === chatId)).toMatchObject({ connectionMissing: true });
+    const before = store.messages.length;
+    const r = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Есть кто?' });
+    expect(r.status).toBe(409);
+    expect(await r.json()).toEqual({ error: 'no-connection' });
+    expect(store.messages.length).toBe(before);
+    expect(models.requests).toHaveLength(0);
   });
 });

@@ -14,6 +14,7 @@ import { createChats, type Chats } from './chats.js';
 import { createPersonalKeys, type PersonalKeys, type PersonalKeysOptions } from './personal-key.js';
 export {
   LLM_PROVIDERS,
+  LLM_ROLES,
   MAX_CONNECTION_NAME,
   MAX_MODEL_ID,
   MAX_PROVIDER_KEY,
@@ -26,6 +27,7 @@ export {
   type LlmConnectionSecret,
   type LlmProvider,
   type LlmResult,
+  type LlmRole,
   type NewLlmConnection,
 } from './llm-connections.js';
 import { createBackups, type Backups, type PgTools } from './backups.js';
@@ -171,6 +173,7 @@ export {
   type MessagePatch,
   type MessageRole,
   type MessageStatus,
+  type ModelChoiceInput,
   type ModelProvider,
   type NewMessage,
   type Responder,

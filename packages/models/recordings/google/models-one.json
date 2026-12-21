@@ -1,0 +1,23 @@
+{
+  "source": "Gemini API, models.list: https://ai.google.dev/api/models#method:-models.list",
+  "request": {
+    "method": "GET",
+    "path": "/v1beta/models"
+  },
+  "response": {
+    "status": 200,
+    "json": {
+      "models": [
+        {
+          "name": "models/gemini-test",
+          "displayName": "Gemini Test",
+          "supportedGenerationMethods": [
+            "generateContent",
+            "countTokens"
+          ]
+        }
+      ],
+      "nextPageToken": "t1"
+    }
+  }
+}

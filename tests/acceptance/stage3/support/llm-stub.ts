@@ -13,6 +13,14 @@
 //     SLOW_MODEL — кусок «слово N » раз в SLOW_STEP_MS, до SLOW_STEPS кусков (успеть нажать «стоп»);
 //   stream: false — тот же текст одним ответом;
 // - каждый запрос записывается: путь, модель, сообщения, последние 4 знака ключа, оборвал ли клиент поток.
+//
+// Отказы поставщика (карточка 3.8, #206; таблица причин — договор 7914465941, принят в 7914475632). Тело отказа —
+// как у OpenAI: { error: { message, type, code } }. В message всегда RAW_PROVIDER_TEXT: по нему тесты проверяют,
+// что сырой текст поставщика никуда не попадает.
+// - ключ ERR_KEY_PREFIX + <вид из STUB_FAILURES> + '-…' — этот отказ на любой запрос (список моделей, проверка ключа, ответ);
+// - failCompletions(вид) — этот отказ на каждый следующий запрос ответа, пока не снят failCompletions(null);
+//   вид 'no-finish' — поток с текстом, который обрывается без finish_reason и без [DONE];
+// - dropModel(id) — модели нет ни в списке, ни в ответе (404 model_not_found), пока не вернули restoreModels().
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -25,6 +33,26 @@ export const ALT_MODEL = 'stub-fast-alt';
 export const SLOW_STEP_MS = 250;
 export const SLOW_STEPS = 120;
 export const ANSWER_PREFIX = 'Ответ заглушки: ';
+export const ERR_KEY_PREFIX = 'sk-stub-err-';
+/** Текст поставщика в каждом отказе заглушки: его не должно быть ни в ответах Системы, ни в сообщениях. */
+export const RAW_PROVIDER_TEXT = 'stub-raw-provider-text-9c41';
+/** Текст, который заглушка успевает отдать в потоке вида 'no-finish' до обрыва. */
+export const NO_FINISH_TEXT = 'начало ответа до обрыва ';
+
+/** Отказы заглушки: HTTP-код и тело в виде OpenAI. 'no-finish' — не отказ, а поток без знака конца. */
+export const STUB_FAILURES = {
+  'invalid-key': { status: 401, type: 'invalid_request_error', code: 'invalid_api_key' },
+  'quota-code': { status: 429, type: 'insufficient_quota', code: 'insufficient_quota' },
+  'quota-type': { status: 429, type: 'insufficient_quota', code: null },
+  'credit-exhausted': { status: 429, type: 'invalid_request_error', code: 'credit_balance_exhausted' },
+  'project-spend-limit': { status: 429, type: 'invalid_request_error', code: 'project_spend_limit_exceeded' },
+  'rate-limit': { status: 429, type: 'requests', code: 'rate_limit_exceeded' },
+  'model-gone': { status: 404, type: 'invalid_request_error', code: 'model_not_found' },
+  'server-error': { status: 500, type: 'server_error', code: null },
+  'forbidden-no-code': { status: 403, type: 'invalid_request_error', code: null },
+  'no-finish': { status: 200, type: '', code: null },
+} as const;
+export type StubFailure = keyof typeof STUB_FAILURES;
 
 export type StubMessage = { role: string; content: unknown };
 export type StubCall = {
@@ -47,6 +75,12 @@ export type LlmStub = {
   calls: StubCall[];
   /** Запросы ответа (chat/completions). */
   completions(): StubCall[];
+  /** Отказ на каждый следующий запрос ответа; null — снять. */
+  failCompletions(kind: StubFailure | null): void;
+  /** Убрать модель у поставщика: её нет в списке, запрос к ней — 404 model_not_found. */
+  dropModel(id: string): void;
+  /** Вернуть все убранные модели. */
+  restoreModels(): void;
   close(): Promise<void>;
 };
 
@@ -83,9 +117,25 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function sendFailure(res: ServerResponse, kind: Exclude<StubFailure, 'no-finish'>): void {
+  const f = STUB_FAILURES[kind];
+  sendJson(res, f.status, { error: { message: `${RAW_PROVIDER_TEXT} (${kind})`, type: f.type, param: null, code: f.code } });
+}
+
+/** Вид отказа из ключа ERR_KEY_PREFIX<вид>-…; null — ключ обычный. */
+function failureOfKey(key: string): Exclude<StubFailure, 'no-finish'> | null {
+  if (!key.startsWith(ERR_KEY_PREFIX)) return null;
+  const rest = key.slice(ERR_KEY_PREFIX.length);
+  const kind = (Object.keys(STUB_FAILURES) as StubFailure[]).find((k) => k !== 'no-finish' && rest.startsWith(`${k}-`));
+  return (kind as Exclude<StubFailure, 'no-finish'> | undefined) ?? null;
+}
+
 export async function startLlmStub(): Promise<LlmStub> {
   const calls: StubCall[] = [];
   let seq = 0;
+  let failing: StubFailure | null = null;
+  const dropped = new Set<string>();
+  const known = (m: string) => (m === FAST_MODEL || m === ALT_MODEL || m === SLOW_MODEL) && !dropped.has(m);
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? '/', 'http://stub');
@@ -112,7 +162,12 @@ export async function startLlmStub(): Promise<LlmStub> {
     calls.push(call);
 
     if (!key || key.startsWith(BAD_KEY_PREFIX)) {
-      sendJson(res, 401, { error: { type: 'invalid_request_error', code: 'invalid_api_key', message: 'Incorrect API key provided.' } });
+      sendFailure(res, 'invalid-key');
+      return;
+    }
+    const keyFailure = failureOfKey(key);
+    if (keyFailure) {
+      sendFailure(res, keyFailure);
       return;
     }
     const path = url.pathname.replace(/\/+$/, '');
@@ -120,19 +175,25 @@ export async function startLlmStub(): Promise<LlmStub> {
       const created = Math.floor(Date.now() / 1000);
       sendJson(res, 200, {
         object: 'list',
-        data: [FAST_MODEL, ALT_MODEL, SLOW_MODEL].map((id) => ({ id, object: 'model', created, owned_by: 'stub' })),
+        data: [FAST_MODEL, ALT_MODEL, SLOW_MODEL].filter(known).map((id) => ({ id, object: 'model', created, owned_by: 'stub' })),
       });
       return;
     }
     if (req.method === 'POST' && path === '/v1/chat/completions') {
       const model = body.model ?? '';
-      if (model !== FAST_MODEL && model !== ALT_MODEL && model !== SLOW_MODEL) {
-        sendJson(res, 404, { error: { type: 'invalid_request_error', code: 'model_not_found', message: `The model ${model} does not exist.` } });
+      if (failing && failing !== 'no-finish') {
+        sendFailure(res, failing);
+        return;
+      }
+      if (!known(model)) {
+        sendFailure(res, 'model-gone');
         return;
       }
       const lastUser = [...call.messages].reverse().find((m) => m.role === 'user');
-      const pieces =
-        model !== SLOW_MODEL
+      const cut = failing === 'no-finish';
+      const pieces = cut
+        ? NO_FINISH_TEXT.match(/.{1,8}/gsu) ?? ['']
+        : model !== SLOW_MODEL
           ? fastAnswer(messageText(lastUser?.content)).match(/.{1,8}/gsu) ?? ['']
           : Array.from({ length: SLOW_STEPS }, (_, i) => `слово ${i + 1} `);
       const id = `chatcmpl-stub-${++seq}`;
@@ -163,6 +224,11 @@ export async function startLlmStub(): Promise<LlmStub> {
         if (model === SLOW_MODEL) await sleep(SLOW_STEP_MS);
       }
       if (call.aborted || res.destroyed) return;
+      if (cut) {
+        // Поставщик закрыл поток без знака конца: ни finish_reason, ни [DONE].
+        res.end();
+        return;
+      }
       res.write(chunk({}, 'stop'));
       res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [], usage })}\n\n`);
       res.write('data: [DONE]\n\n');
@@ -186,6 +252,15 @@ export async function startLlmStub(): Promise<LlmStub> {
     port,
     calls,
     completions: () => calls.filter((c) => c.path.replace(/\/+$/, '') === '/v1/chat/completions'),
+    failCompletions: (kind) => {
+      failing = kind;
+    },
+    dropModel: (id) => {
+      dropped.add(id);
+    },
+    restoreModels: () => {
+      dropped.clear();
+    },
     close: () =>
       new Promise<void>((resolve) => {
         server.closeAllConnections();

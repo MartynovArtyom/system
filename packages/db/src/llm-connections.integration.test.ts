@@ -1,5 +1,6 @@
 // Подключения к моделям (карточка 3.2) на настоящих PostgreSQL и OpenBao: ключ поставщика в базе только шифром,
 // чужие подключения не видны никому, Мастеру тоже; при запертом хранилище список есть, ключ не расшифровать.
+// Карточка 3.6: основная и вторая (роли, обмен, удаление основной, гонки), «совместимый» вне частной сети.
 // OpenBao тест поднимает сам тем же образом, что в docker-compose.yml (как personal-key.integration.test.ts).
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -144,9 +145,11 @@ describe.skipIf(url === '')('подключения к моделям на на�
         action: 'llm-connection.created',
         person: { id: ANNA.id, label: ANNA.email },
         object: { type: 'llm-connection', id: r.value.id },
-        change: { provider: { after: 'anthropic' }, name: { after: 'Рабочий' } },
+        change: { provider: { after: 'anthropic' }, name: { after: 'Рабочий' }, role: { after: 'main' } },
       }),
     ]);
+    // Первое подключение человека — основное само (Т02.30).
+    expect(r.value.role).toBe('main');
     expect(await everything()).not.toContain(KEY);
     // Ключ расшифровывается только для владельца.
     expect(await llm.secret(ANNA, r.value.id)).toEqual({ ok: true, value: { provider: 'anthropic', key: KEY, baseUrl: null } });
@@ -194,6 +197,20 @@ describe.skipIf(url === '')('подключения к моделям на на�
     });
     const r = await llm.create(MASTER, { provider: 'openai-compatible', name: 'Своя', key: KEY, baseUrl: 'http://10.0.0.5:8080/v1/' });
     expect(r).toMatchObject({ ok: true, value: { provider: 'openai-compatible', baseUrl: 'http://10.0.0.5:8080/v1' } });
+    // Вне частной сети (решает сервер, 3.6) — любой человек; без пометки — по умолчанию строже.
+    expect(await llm.create(ANNA, { provider: 'openai-compatible', name: 'Внешний', key: KEY, baseUrl: 'https://api.example.com/v1', privateNetwork: true })).toEqual({
+      ok: false,
+      error: 'forbidden',
+    });
+    const pub = await llm.create(ANNA, { provider: 'openai-compatible', name: 'Внешний', key: KEY, baseUrl: 'https://api.example.com/v1', privateNetwork: false });
+    expect(pub).toMatchObject({ ok: true, value: { provider: 'openai-compatible', baseUrl: 'https://api.example.com/v1', role: null } });
+    if (pub.ok) expect(await llm.remove(ANNA, pub.value.id)).toEqual({ ok: true, value: undefined });
+  });
+
+  it('google заводит любой человек', async () => {
+    const g = await llm.create(ANNA, { provider: 'google', name: 'Gemini', key: KEY });
+    expect(g).toMatchObject({ ok: true, value: { provider: 'google', baseUrl: null } });
+    if (g.ok) expect(await llm.remove(ANNA, g.value.id)).toEqual({ ok: true, value: undefined });
   });
 
   it('модель по умолчанию и удаление: записи в журнале без ключа', async () => {
@@ -209,7 +226,7 @@ describe.skipIf(url === '')('подключения к моделям на на�
     expect(journal.records.map((e) => [e.action, e.change])).toEqual([
       ['llm-connection.default-model-changed', { model: { before: null, after: 'gpt-test-a' } }],
       ['llm-connection.default-model-changed', { model: { before: 'gpt-test-a', after: null } }],
-      ['llm-connection.deleted', { provider: { before: 'openai' }, name: { before: 'Личный' } }],
+      ['llm-connection.deleted', { provider: { before: 'openai' }, name: { before: 'Личный' }, role: { before: null } }],
     ]);
     expect(await everything()).not.toContain(KEY);
   });
@@ -246,6 +263,116 @@ describe.skipIf(url === '')('подключения к моделям на на�
       { t: 'agent', fk: 'FOREIGN KEY ("connectionId") REFERENCES llm_connection(id) ON DELETE SET NULL' },
       { t: 'chat', fk: 'FOREIGN KEY ("connectionId") REFERENCES llm_connection(id) ON DELETE SET NULL' },
     ]);
+  });
+
+  describe('основная и вторая (карточка 3.6; Т02.21, Т02.30)', () => {
+    const roles = async (who: { id: string; email: string }): Promise<Record<string, string | null>> =>
+      Object.fromEntries((await llm.list(who)).map((c) => [c.name, c.role]));
+    const made = async (who: { id: string; email: string }, name: string): Promise<string> => {
+      const r = await llm.create(who, { provider: 'anthropic', name, key: KEY });
+      if (!r.ok) throw new Error(r.error);
+      return r.value.id;
+    };
+
+    it('первое — основное; вторая; обмен местами; смена основной; снять вторую — с записями журнала', async () => {
+      const boris = await user('boris@example.invalid');
+      const a = await made(boris, 'A');
+      const b = await made(boris, 'B');
+      const c = await made(boris, 'C');
+      expect(await roles(boris)).toEqual({ A: 'main', B: null, C: null });
+      journal.records.length = 0;
+      const r = await llm.setRole(boris, b, 'secondary');
+      expect(r.ok && r.value.map((x) => [x.name, x.role])).toEqual([
+        ['C', null],
+        ['B', 'secondary'],
+        ['A', 'main'],
+      ]);
+      expect((await llm.setRole(boris, b, 'main')).ok).toBe(true);
+      expect(await roles(boris)).toEqual({ A: 'secondary', B: 'main', C: null });
+      expect((await llm.setRole(boris, c, 'main')).ok).toBe(true);
+      expect(await roles(boris)).toEqual({ A: 'secondary', B: null, C: 'main' });
+      expect((await llm.setRole(boris, b, 'secondary')).ok).toBe(true);
+      expect(await roles(boris)).toEqual({ A: null, B: 'secondary', C: 'main' });
+      expect((await llm.setRole(boris, b, null)).ok).toBe(true);
+      // Та же роль — без записи.
+      expect((await llm.setRole(boris, b, null)).ok).toBe(true);
+      const rc = (id: string, before: string | null, after: string | null) => [
+        id,
+        { provider: { after: 'anthropic' }, name: { after: id === a ? 'A' : id === b ? 'B' : 'C' }, role: { before, after }, cause: { after: 'person' } },
+      ];
+      expect(journal.records.map((e) => [e.object?.id, e.change])).toEqual([
+        rc(b, null, 'secondary'),
+        rc(a, 'main', 'secondary'),
+        rc(b, 'secondary', 'main'),
+        rc(b, 'main', null),
+        rc(c, null, 'main'),
+        rc(a, 'secondary', null),
+        rc(b, null, 'secondary'),
+        rc(b, 'secondary', null),
+      ]);
+      expect(journal.records.every((e) => e.action === 'llm-connection.role-changed')).toBe(true);
+      expect(await everything()).not.toContain(KEY);
+    });
+
+    it('основную нельзя снять или сделать второй; чужое — not-found; неверная роль — bad-role', async () => {
+      const dina = await user('dina@example.invalid');
+      const a = await made(dina, 'A');
+      expect(await llm.setRole(dina, a, null)).toEqual({ ok: false, error: 'main-required' });
+      expect(await llm.setRole(dina, a, 'secondary')).toEqual({ ok: false, error: 'main-required' });
+      expect(await llm.setRole(dina, a, 'first')).toEqual({ ok: false, error: 'bad-role' });
+      expect(await llm.setRole(MASTER, a, 'main')).toEqual({ ok: false, error: 'not-found' });
+      expect(await llm.main(dina)).toMatchObject({ id: a, role: 'main' });
+      expect(await llm.main(await user('hal@example.invalid'))).toBeNull();
+    });
+
+    it('удалили основную — основной становится вторая, без второй — самое раннее; запись с причиной main-deleted', async () => {
+      const eva = await user('eva@example.invalid');
+      const a = await made(eva, 'A');
+      await made(eva, 'B');
+      const c = await made(eva, 'C');
+      await made(eva, 'D');
+      expect((await llm.setRole(eva, c, 'secondary')).ok).toBe(true);
+      journal.records.length = 0;
+      expect(await llm.remove(eva, a)).toEqual({ ok: true, value: undefined });
+      expect(await roles(eva)).toEqual({ B: null, C: 'main', D: null });
+      expect(journal.records.map((e) => [e.action, e.object?.id, e.change?.['role'], e.change?.['cause']])).toEqual([
+        ['llm-connection.deleted', a, { before: 'main' }, undefined],
+        ['llm-connection.role-changed', c, { before: 'secondary', after: 'main' }, { after: 'main-deleted' }],
+      ]);
+      expect(await llm.remove(eva, c)).toEqual({ ok: true, value: undefined });
+      expect(await roles(eva)).toEqual({ B: 'main', D: null });
+    });
+
+    it('гонки: одновременные первые подключения и одновременная смена основной — основная ровно одна', async () => {
+      const fil = await user('fil@example.invalid');
+      const created = await Promise.all(['A', 'B', 'C', 'D'].map((n) => llm.create(fil, { provider: 'anthropic', name: n, key: KEY })));
+      expect(created.every((r) => r.ok)).toBe(true);
+      expect(Object.values(await roles(fil)).filter((x) => x === 'main')).toHaveLength(1);
+      const ids = (await llm.list(fil)).map((c) => c.id);
+      const results = await Promise.all(ids.map((id, i) => llm.setRole(fil, id, i % 2 === 0 ? 'main' : 'secondary')));
+      expect(results.every((r) => r.ok || r.error === 'main-required')).toBe(true);
+      const after = Object.values(await roles(fil));
+      expect(after.filter((x) => x === 'main')).toHaveLength(1);
+      expect(after.filter((x) => x === 'secondary').length).toBeLessThanOrEqual(1);
+      const idx = await admin.query<{ indexname: string }>(
+        `SELECT indexname FROM pg_indexes WHERE tablename = 'llm_connection' AND indexname LIKE 'llm_connection_one_%' ORDER BY 1`,
+      );
+      expect(idx.rows.map((x) => x.indexname)).toEqual(['llm_connection_one_main', 'llm_connection_one_secondary']);
+    });
+
+    it('миграция: подключениям до 3.6 основной ставится самое раннее у каждого человека', async () => {
+      const gus = await user('gus@example.invalid');
+      await made(gus, 'A');
+      await made(gus, 'B');
+      await admin.query('UPDATE "llm_connection" SET "role" = NULL WHERE "ownerId" = $1', [gus.id]);
+      await admin.query('UPDATE "llm_connection" SET "createdAt" = now() - interval \'1 day\' WHERE "ownerId" = $1 AND "name" = \'B\'', [gus.id]);
+      const sql = readFileSync(new URL('../migrations/1797230000000_llm_connection_roles.sql', import.meta.url), 'utf8');
+      const update = /UPDATE "llm_connection"[\s\S]+?\);/.exec(sql)?.[0];
+      expect(update).toBeDefined();
+      // Только этот человек: у других роли уже менялись (как после миграции их уже не тронут — у них есть основная).
+      await admin.query(`${(update as string).slice(0, -1)} AND c."ownerId" = $1`, [gus.id]);
+      expect(await roles(gus)).toEqual({ A: null, B: 'main' });
+    });
   });
 
   it('хранилище не настроено — шифровать нечем: KEYS_UNAVAILABLE', async () => {
