@@ -95,6 +95,8 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
       create: async () => ({ ok: false as const, error: 'bad-provider' as const }),
       remove: async () => ({ ok: false as const, error: 'not-found' as const }),
       setDefaultModel: async () => ({ ok: false as const, error: 'not-found' as const }),
+      setRole: async () => ({ ok: false as const, error: 'not-found' as const }),
+      main: async () => null,
       secret: async () => ({ ok: false as const, error: 'not-found' as const }),
     }),
     // Чаты (карточка 3.1): сервер их ещё не открывает (адреса — карточка 3.4).

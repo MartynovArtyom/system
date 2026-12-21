@@ -1,4 +1,5 @@
-// Адреса подключений к моделям (карточка 3.2, договор #184 7904653327 + 7904795878 + 7904862055).
+// Адреса подключений к моделям (карточка 3.2, договор #184 7904653327 + 7904795878 + 7904862055;
+// карточка 3.6, договор #194 7908541601: google, «совместимый» с публичным адресом, основная и вторая).
 // Шов базы и хранилище подменены памятью; настоящие PostgreSQL и OpenBao — packages/db/src/llm-connections.integration.test.ts.
 // Поставщик подменён fetch-ом с ответами в виде документов поставщика; живых запросов нет.
 import { createServer, type Server } from 'node:http';
@@ -17,6 +18,7 @@ import {
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHandler } from './app.js';
 import { compatibleUrlAllowed, createLlmService } from './llm-connections.js';
+import type { Resolve } from './model-address.js';
 import { stubWhoAmI } from './whoami-stub.test.js';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
@@ -38,7 +40,11 @@ function guard(): void {
   if (keyState !== 'open') throw new PersonalClosedError();
 }
 
-/** Шов подключений в памяти: та же видимость (только владелец), тот же отказ «совместимого» не Мастеру. */
+/**
+ * Шов подключений в памяти: та же видимость (только владелец), тот же отказ «совместимого» в частной сети не Мастеру,
+ * те же правила ролей (первое — основное, удалили основную — вторая или самое раннее). Настоящие правила в SQL
+ * проверяет packages/db/src/llm-connections.integration.test.ts.
+ */
 interface Stored extends LlmConnection {
   ownerId: string;
   key: string;
@@ -56,7 +62,7 @@ const memory: LlmConnections = {
   async create(actor, input) {
     if (typeof input.name !== 'string' || input.name.trim() === '') return { ok: false, error: 'bad-name' };
     if (typeof input.key !== 'string' || input.key.length < 8 || /\s/.test(input.key)) return { ok: false, error: 'bad-key' };
-    if (input.provider === 'openai-compatible' && actor.id !== 'master') return { ok: false, error: 'forbidden' };
+    if (input.provider === 'openai-compatible' && input.privateNetwork !== false && actor.id !== 'master') return { ok: false, error: 'forbidden' };
     guard();
     seq += 1;
     const row: Stored = {
@@ -67,6 +73,7 @@ const memory: LlmConnections = {
       baseUrl: typeof input.baseUrl === 'string' ? input.baseUrl : null,
       keyLast4: input.key.slice(-4),
       defaultModel: null,
+      role: rows.some((x) => x.ownerId === actor.id) ? null : 'main',
       createdAt: new Date('2026-12-21T07:00:00Z'),
       key: input.key,
     };
@@ -74,9 +81,34 @@ const memory: LlmConnections = {
     return { ok: true, value: row };
   },
   async remove(actor, id) {
-    const n = rows.length;
-    rows = rows.filter((x) => !(x.id === id && x.ownerId === actor.id));
-    return rows.length < n ? { ok: true, value: undefined } : { ok: false, error: 'not-found' };
+    const gone = rows.find((x) => x.id === id && x.ownerId === actor.id);
+    if (!gone) return { ok: false, error: 'not-found' };
+    rows = rows.filter((x) => x !== gone);
+    if (gone.role === 'main') {
+      const mine = rows.filter((x) => x.ownerId === actor.id);
+      const next = mine.find((x) => x.role === 'secondary') ?? mine[0];
+      if (next) rows = rows.map((x) => (x === next ? { ...x, role: 'main' } : x));
+    }
+    return { ok: true, value: undefined };
+  },
+  async setRole(actor, id, role) {
+    if (role !== null && role !== 'main' && role !== 'secondary') return { ok: false, error: 'bad-role' };
+    const r = rows.find((x) => x.id === id && x.ownerId === actor.id);
+    if (!r) return { ok: false, error: 'not-found' };
+    if (r.role !== role) {
+      if (r.role === 'main') return { ok: false, error: 'main-required' };
+      const was = r.role;
+      rows = rows.map((x) => {
+        if (x.ownerId !== actor.id) return x;
+        if (x === r) return { ...x, role };
+        if (role !== null && x.role === role) return { ...x, role: role === 'main' && was === 'secondary' ? 'secondary' : null };
+        return x;
+      });
+    }
+    return { ok: true, value: rows.filter((x) => x.ownerId === actor.id).reverse() };
+  },
+  async main(actor) {
+    return rows.find((x) => x.ownerId === actor.id && x.role === 'main') ?? null;
   },
   async setDefaultModel(actor, id, model) {
     const r = rows.find((x) => x.id === id && x.ownerId === actor.id);
@@ -101,6 +133,27 @@ const providerFetch = (async (input: string | URL | Request, init?: RequestInit)
   providerSeen.push({ url: typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, headers: new Headers(init?.headers) });
   return providerReply();
 }) as typeof fetch;
+/** fetch «совместимого» вне частной сети (в Системе — с проверкой адреса соединения): свой, чтобы видеть, что выбран он. */
+const publicSeen: string[] = [];
+const publicFetch = (async (input: string | URL | Request) => {
+  publicSeen.push(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+  return new Response(JSON.stringify({ object: 'list', data: [{ id: 'own-model', object: 'model', created: 0, owned_by: 'me' }] }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  });
+}) as typeof fetch;
+/** DNS для проверки адреса при сохранении. */
+const resolve: Resolve = async (host) => {
+  const table: Record<string, string[]> = {
+    'api.example.com': ['93.184.216.34'],
+    'inner.example.com': ['10.0.0.7'],
+    'mixed.example.com': ['8.8.8.8', '169.254.169.254'],
+    'v6inner.example.com': ['fd00:ec2::254'],
+  };
+  const found = table[host];
+  if (!found) throw Object.assign(new Error('нет имени'), { code: 'ENOTFOUND' });
+  return found.map((address) => ({ address, family: address.includes(':') ? 6 : 4 }));
+};
 const json = (status: number, body: unknown): (() => Response) => () =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const ANTHROPIC_MODELS = json(200, {
@@ -129,7 +182,8 @@ beforeAll(async () => {
       whoAmI: stubWhoAmI,
       personalKeys: keys,
       llmConnections: memory,
-      modelAdapterOptions: { fetch: providerFetch },
+      modelAdapterOptions: { fetch: providerFetch, publicCompatibleFetch: publicFetch },
+      modelResolve: resolve,
     }),
   );
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
@@ -147,6 +201,7 @@ beforeEach(() => {
   keyState = 'open';
   rows = [];
   providerSeen.length = 0;
+  publicSeen.length = 0;
   providerReply = ANTHROPIC_MODELS;
 });
 
@@ -173,6 +228,7 @@ describe('подключения: вход и право', () => {
       ['POST', `${API}/x/check`],
       ['GET', `${API}/x/models`],
       ['PUT', `${API}/x/default-model`],
+      ['PUT', `${API}/x/role`],
     ] as const) {
       const r = await call(null, m, p, m === 'GET' || m === 'DELETE' ? undefined : {});
       expect(r.status, `${m} ${p}`).toBe(401);
@@ -188,6 +244,7 @@ describe('подключения: вход и право', () => {
       ['POST', `${API}/${id}/check`, {}],
       ['GET', `${API}/${id}/models`, undefined],
       ['PUT', `${API}/${id}/default-model`, { model: 'x' }],
+      ['PUT', `${API}/${id}/role`, { role: 'secondary' }],
     ] as const) {
       const r = await call('master', m, p, b);
       expect(r.status, `${m} ${p}`).toBe(404);
@@ -208,6 +265,8 @@ describe('подключения: вход и право', () => {
     expect([r4.status, r4.headers.get('allow')]).toEqual([405, 'GET, HEAD']);
     const r5 = await call('employee:anna', 'POST', `${API}/${id}/default-model`, {});
     expect([r5.status, r5.headers.get('allow')]).toEqual([405, 'PUT']);
+    const r6 = await call('employee:anna', 'POST', `${API}/${id}/role`, {});
+    expect([r6.status, r6.headers.get('allow')]).toEqual([405, 'PUT']);
     expect((await call('employee:anna', 'GET', `${API}/${id}/other`)).status).toBe(404);
   });
 
@@ -232,6 +291,7 @@ describe('подключения: добавить, список, удалить
         baseUrl: null,
         keyLast4: 'x8Qw',
         defaultModel: null,
+        role: 'main',
         createdAt: '2026-12-21T07:00:00.000Z',
       },
     });
@@ -280,33 +340,163 @@ describe('подключения: добавить, список, удалить
   });
 });
 
-describe('поставщики до карточки 3.6 и «совместимый» в частной сети', () => {
-  it('google — 400 provider-not-supported', async () => {
-    const r = await add('master', { provider: 'google', name: 'x', key: KEY });
-    expect([r.status, await r.json()]).toEqual([400, { error: 'provider-not-supported' }]);
+describe('поставщики: google и «совместимый» (карточка 3.6)', () => {
+  it('google — 201 для любого человека; проверка ключа идёт к Google с ключом в x-goog-api-key', async () => {
+    const r = await add('employee:anna', { provider: 'google', name: 'Gemini', key: KEY });
+    expect(r.status).toBe(201);
+    const id = ((await r.json()) as { connection: { id: string } }).connection.id;
+    providerReply = json(200, { models: [{ name: 'models/gemini-test', displayName: 'Gemini Test', supportedGenerationMethods: ['generateContent'] }] });
+    const c = await call('employee:anna', 'POST', `${API}/${id}/check`, {});
+    expect([c.status, await c.json()]).toEqual([200, { ok: true }]);
+    expect(providerSeen[0]?.url.startsWith('https://generativelanguage.googleapis.com/v1beta/models')).toBe(true);
+    expect(providerSeen[0]?.headers.get('x-goog-api-key')).toBe(KEY);
   });
 
-  it('«совместимый» с адресом в интернете или по имени — provider-not-supported, даже Мастеру', async () => {
-    for (const baseUrl of ['https://api.example.com/v1', 'http://model.internal/v1', 'http://169.254.169.254/', 'http://0.0.0.0/', undefined]) {
-      const r = await add('master', { provider: 'openai-compatible', name: 'x', key: KEY, baseUrl });
-      expect([r.status, await r.json()], String(baseUrl)).toEqual([400, { error: 'provider-not-supported' }]);
+  it('«совместимый» с публичным адресом по https — 201 для любого человека; запросы идут через fetch с проверкой адреса', async () => {
+    const r = await add('employee:anna', { provider: 'openai-compatible', name: 'Внешний', key: KEY, baseUrl: 'https://api.example.com/v1' });
+    expect(r.status).toBe(201);
+    const id = ((await r.json()) as { connection: { id: string } }).connection.id;
+    const m = await call('employee:anna', 'GET', `${API}/${id}/models`);
+    expect([m.status, await m.json()]).toEqual([200, { models: [{ id: 'own-model', name: 'own-model' }] }]);
+    expect(publicSeen).toEqual(['https://api.example.com/v1/models']);
+    expect(providerSeen).toHaveLength(0);
+  });
+
+  it('публичный адрес: только https; внутренние адреса и имена, что в них смотрят, — отказ, Мастеру тоже', async () => {
+    const cases: [unknown, { error: string; field?: string }][] = [
+      ['http://api.example.com/v1', { error: 'bad-request', field: 'baseUrl' }],
+      ['https://user:pw@api.example.com/v1', { error: 'bad-request', field: 'baseUrl' }],
+      ['https://api.example.com/v1?x=1', { error: 'bad-request', field: 'baseUrl' }],
+      ['https://inner.example.com/v1', { error: 'address-refused', field: 'baseUrl' }],
+      ['https://mixed.example.com/v1', { error: 'address-refused', field: 'baseUrl' }],
+      ['https://v6inner.example.com/v1', { error: 'address-refused', field: 'baseUrl' }],
+      ['https://169.254.169.254/latest', { error: 'address-refused', field: 'baseUrl' }],
+      ['https://100.64.0.1/v1', { error: 'address-refused', field: 'baseUrl' }],
+      ['https://[::ffff:169.254.169.254]/', { error: 'address-refused', field: 'baseUrl' }],
+      ['https://nx.example.com/v1', { error: 'address-unresolved', field: 'baseUrl' }],
+      ['ftp://api.example.com', { error: 'bad-request', field: 'baseUrl' }],
+      [undefined, { error: 'bad-request', field: 'baseUrl' }],
+    ];
+    for (const who of ['employee:anna', 'master']) {
+      for (const [baseUrl, body] of cases) {
+        const r = await add(who, { provider: 'openai-compatible', name: 'x', key: KEY, baseUrl });
+        expect([r.status, await r.json()], `${who} ${String(baseUrl)}`).toEqual([400, body]);
+      }
     }
   });
 
-  it('«совместимый» в частной сети: Мастер — 201, остальные — 403', async () => {
+  it('«совместимый» в частной сети числом: Мастер — 201, остальные — 403 (решение #184 7904862055)', async () => {
     const r = await add('master', { provider: 'openai-compatible', name: 'Своя', key: KEY, baseUrl: 'http://10.0.0.5:8080/v1' });
     expect(r.status).toBe(201);
     const e = await add('employee:anna', { provider: 'openai-compatible', name: 'Своя', key: KEY, baseUrl: 'http://10.0.0.5:8080/v1' });
     expect([e.status, await e.json()]).toEqual([403, { error: 'forbidden' }]);
   });
 
-  it('правило адреса: localhost и частные сети числом, http и https', () => {
+  it('правило частного адреса: localhost и частные сети числом, http и https', () => {
     for (const ok of ['http://127.0.0.1:11434/v1', 'https://10.1.2.3/v1', 'http://172.16.0.1', 'http://192.168.1.10:8000', 'http://[::1]:8080', 'http://[fd00::1]/', 'http://localhost:8080']) {
       expect(compatibleUrlAllowed(ok), ok).toBe(true);
     }
     for (const no of ['https://8.8.8.8/v1', 'http://172.32.0.1', 'http://[::ffff:10.0.0.1]/', 'ftp://10.0.0.1', 'not a url', 42]) {
       expect(compatibleUrlAllowed(no), String(no)).toBe(false);
     }
+  });
+});
+
+describe('основная и вторая (Т02.21, Т02.30, Т02.31)', () => {
+  type ListBody = { store: string; connections: { id: string; name: string; role: string | null }[] };
+  const roles = async (who: string): Promise<Record<string, string | null>> => {
+    const body = (await (await call(who, 'GET', API)).json()) as ListBody;
+    return Object.fromEntries(body.connections.map((c) => [c.name, c.role]));
+  };
+  const setRole = (who: string, id: string, role: unknown): Promise<Response> => call(who, 'PUT', `${API}/${id}/role`, { role });
+
+  it('первое подключение — основное само; остальные без роли', async () => {
+    await addOk('employee:anna', { name: 'A' });
+    await addOk('employee:anna', { name: 'B' });
+    expect(await roles('employee:anna')).toEqual({ A: 'main', B: null });
+  });
+
+  it('вторая, смена основной, обмен местами; ответ — весь список и store', async () => {
+    const a = await addOk('employee:anna', { name: 'A' });
+    const b = await addOk('employee:anna', { name: 'B' });
+    const c = await addOk('employee:anna', { name: 'C' });
+    const r = await setRole('employee:anna', b, 'secondary');
+    const body = (await r.json()) as ListBody;
+    expect([r.status, body.store, body.connections.map((x) => [x.name, x.role])]).toEqual([
+      200,
+      'open',
+      [
+        ['C', null],
+        ['B', 'secondary'],
+        ['A', 'main'],
+      ],
+    ]);
+    // main на второй — меняются местами.
+    expect((await setRole('employee:anna', b, 'main')).status).toBe(200);
+    expect(await roles('employee:anna')).toEqual({ A: 'secondary', B: 'main', C: null });
+    // main на подключении без роли — прежняя основная без роли, вторая остаётся.
+    expect((await setRole('employee:anna', c, 'main')).status).toBe(200);
+    expect(await roles('employee:anna')).toEqual({ A: 'secondary', B: null, C: 'main' });
+    // secondary на другом — прежняя вторая без роли.
+    expect((await setRole('employee:anna', b, 'secondary')).status).toBe(200);
+    expect(await roles('employee:anna')).toEqual({ A: null, B: 'secondary', C: 'main' });
+    // снять вторую.
+    expect((await setRole('employee:anna', b, null)).status).toBe(200);
+    expect(await roles('employee:anna')).toEqual({ A: null, B: null, C: 'main' });
+    void a;
+  });
+
+  it('основную нельзя снять или сделать второй — 409 main-required; поля и чужое — 400 и 404', async () => {
+    const a = await addOk('employee:anna', { name: 'A' });
+    for (const role of [null, 'secondary']) {
+      const r = await setRole('employee:anna', a, role);
+      expect([r.status, await r.json()], String(role)).toEqual([409, { error: 'main-required' }]);
+    }
+    for (const role of ['first', 1, '']) {
+      const r = await setRole('employee:anna', a, role);
+      expect([r.status, await r.json()], String(role)).toEqual([400, { error: 'bad-request', field: 'role' }]);
+    }
+    const none = await call('employee:anna', 'PUT', `${API}/${a}/role`, {});
+    expect([none.status, await none.json()]).toEqual([400, { error: 'bad-request', field: 'role' }]);
+    const foreign = await setRole('employee:boris', a, 'main');
+    expect([foreign.status, await foreign.json()]).toEqual([404, { error: 'not-found' }]);
+    expect(providerSeen).toHaveLength(0);
+  });
+
+  it('удалили основную — основной становится вторая, без второй — самое раннее из оставшихся', async () => {
+    const a = await addOk('employee:anna', { name: 'A' });
+    await addOk('employee:anna', { name: 'B' });
+    const c = await addOk('employee:anna', { name: 'C' });
+    await setRole('employee:anna', c, 'secondary');
+    expect((await call('employee:anna', 'DELETE', `${API}/${a}`)).status).toBe(204);
+    expect(await roles('employee:anna')).toEqual({ B: null, C: 'main' });
+    expect((await call('employee:anna', 'DELETE', `${API}/${c}`)).status).toBe(204);
+    expect(await roles('employee:anna')).toEqual({ B: 'main' });
+  });
+
+  it('роль меняется и при запертом хранилище: ключ не нужен', async () => {
+    await addOk('employee:anna', { name: 'A' });
+    const b = await addOk('employee:anna', { name: 'B' });
+    keyState = 'closed';
+    const r = await setRole('employee:anna', b, 'main');
+    expect([r.status, ((await r.json()) as ListBody).store]).toEqual([200, 'closed']);
+  });
+
+  it('что отвечает новому чату: основное подключение и его модель; нет подключений — no-connection; нет модели — no-model', async () => {
+    const service = createLlmService(memory, { fetch: providerFetch });
+    const anna: JournalActor = { id: 'anna', email: 'anna' };
+    await expect(service.defaultFor(anna)).rejects.toMatchObject({ reason: 'no-connection' });
+    const a = await addOk('employee:anna', { name: 'A' });
+    await expect(service.defaultFor(anna)).rejects.toMatchObject({ reason: 'no-model' });
+    const g = await addOk('employee:anna', { name: 'G', provider: 'google' });
+    await call('employee:anna', 'PUT', `${API}/${a}/default-model`, { model: 'claude-test-a' });
+    await call('employee:anna', 'PUT', `${API}/${g}/default-model`, { model: 'gemini-test' });
+    let d = await service.defaultFor(anna);
+    expect([d.connectionId, d.provider, d.model, d.adapter.provider]).toEqual([a, 'anthropic', 'claude-test-a', 'anthropic']);
+    // Сменили основную — новый чат отвечает её моделью по умолчанию (у каждого подключения своя).
+    await setRole('employee:anna', g, 'main');
+    d = await service.defaultFor(anna);
+    expect([d.connectionId, d.provider, d.model, d.adapter.provider]).toEqual([g, 'google', 'gemini-test', 'google']);
   });
 });
 
@@ -356,6 +546,16 @@ describe('проверка ключа и список моделей', () => {
     expect(Number(r.headers.get('retry-after'))).toBeGreaterThan(0);
     const other = await addOk('employee:boris');
     expect((await call('employee:boris', 'POST', `${API}/${other}/check`, {})).status).toBe(200);
+  });
+
+  it('обращения к несуществующему или чужому подключению — 404 и предел не тратят (замечание ревьюера 3.2)', async () => {
+    const id = await addOk('employee:dina');
+    const foreign = await addOk('employee:boris');
+    for (let i = 0; i < 25; i += 1) {
+      const r = await call('employee:dina', 'POST', `${API}/${i % 2 === 0 ? '00000000-0000-4000-8000-999999999999' : foreign}/check`, {});
+      expect(r.status).toBe(404);
+    }
+    expect((await call('employee:dina', 'POST', `${API}/${id}/check`, {})).status).toBe(200);
   });
 });
 

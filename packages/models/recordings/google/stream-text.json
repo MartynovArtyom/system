@@ -1,0 +1,114 @@
+{
+  "source": "Gemini API, models.streamGenerateContent (alt=sse): https://ai.google.dev/api/generate-content#method:-models.streamgeneratecontent; Gemini API, thought signatures: https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures",
+  "request": {
+    "method": "POST",
+    "path": "/v1beta/models/gemini-test:streamGenerateContent"
+  },
+  "response": {
+    "status": 200,
+    "sse": [
+      [
+        "",
+        {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "text": "Думаю ",
+                    "thought": true
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      [
+        "",
+        {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "text": "над ответом",
+                    "thought": true
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      [
+        "",
+        {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "text": "При"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      [
+        "",
+        {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "text": "вет!"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      [
+        "",
+        {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "text": "",
+                    "thoughtSignature": "c2lnLXRleHQ="
+                  }
+                ]
+              },
+              "finishReason": "STOP"
+            }
+          ],
+          "usageMetadata": {
+            "promptTokenCount": 12,
+            "candidatesTokenCount": 7,
+            "totalTokenCount": 31,
+            "thoughtsTokenCount": 12,
+            "promptTokensDetails": [
+              {
+                "modality": "TEXT",
+                "tokenCount": 12
+              }
+            ]
+          },
+          "modelVersion": "gemini-test"
+        }
+      ]
+    ]
+  }
+}

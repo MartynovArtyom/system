@@ -35,6 +35,7 @@ export const JOURNAL_ACTIONS = [
   'llm-connection.created',
   'llm-connection.deleted',
   'llm-connection.default-model-changed',
+  'llm-connection.role-changed',
   'thing.created',
   'thing.changed',
   'thing.access-granted',

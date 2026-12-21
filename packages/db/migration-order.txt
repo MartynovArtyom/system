@@ -15,3 +15,4 @@
 1797200000000_backup_keys
 1797210000000_chats
 1797220000000_llm_connections
+1797230000000_llm_connection_roles

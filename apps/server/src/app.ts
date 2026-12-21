@@ -15,7 +15,6 @@ import {
 } from './appearance.js';
 // Клиент базы и SQL живут в @system/db (шов, карточка 1.1); здесь — функции и типы, которые он отдаёт.
 import { journalOptionsFromEnv, type Database, type JobQueue, type LlmConnections, type PersonalKeys } from '@system/db';
-import type { AdapterOptions } from '@system/models';
 import { canOpenSystem, nobody, whoAmIFromSession, type WhoAmI } from './auth.js';
 import { createRoutes, type Routes } from './routes.js';
 import { DEFAULT_BRAND, sendManifest, sendServiceWorker } from './pwa.js';
@@ -24,7 +23,8 @@ import { dbTileStore, memoryTileStore, saveTiles, tilesFor, type TileStore } fro
 import { handleJournal, isJournalPath, type JournalReader } from './journal.js';
 import { defineSelftest, handleJobs, isJobsPath } from './jobs.js';
 import { createPersonalKeyRoutes, isPersonalKeyPath, notifyIfPersonalClosed } from './personal-key.js';
-import { createLlmConnectionRoutes, isLlmConnectionsPath } from './llm-connections.js';
+import { createLlmConnectionRoutes, isLlmConnectionsPath, type LlmServiceOptions } from './llm-connections.js';
+import type { Resolve } from './model-address.js';
 import { sendMail } from '@system/mail';
 import { DEFAULT_BACKUP_DIR } from './backup-store.js';
 import { defineBackupJob, handleBackups, isBackupsPath, scheduleBackups, type BackupDeps } from './backups.js';
@@ -74,7 +74,9 @@ export interface HandlerOptions {
   /** Подключения к моделям (карточка 3.2); без них /api/me/llm-connections отвечает 503. */
   llmConnections?: LlmConnections;
   /** Запросы к поставщикам моделей: в модульных тестах — записанные ответы. */
-  modelAdapterOptions?: AdapterOptions;
+  modelAdapterOptions?: LlmServiceOptions;
+  /** Разрешение имён для проверки адреса «совместимого» (карточка 3.6): в модульных тестах — подмена. */
+  modelResolve?: Resolve;
   /** Прошла ли установка (есть Мастер). Без неё установка считается прошедшей. */
   installed?: () => Promise<boolean>;
 }
@@ -276,6 +278,7 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     keys: options.personalKeys,
     whoAmI: ctx.whoAmI,
     ...(options.modelAdapterOptions ? { adapterOptions: options.modelAdapterOptions } : {}),
+    ...(options.modelResolve ? { resolve: options.modelResolve } : {}),
   });
   return (req, res) => {
     const path = new URL(req.url ?? '/', 'http://localhost').pathname;

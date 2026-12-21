@@ -1,0 +1,39 @@
+{
+  "source": "Gemini API, models.streamGenerateContent (alt=sse): https://ai.google.dev/api/generate-content#method:-models.streamgeneratecontent; Gemini API, troubleshooting / error codes: https://ai.google.dev/gemini-api/docs/troubleshooting",
+  "request": {
+    "method": "POST",
+    "path": "/v1beta/models/gemini-test:streamGenerateContent"
+  },
+  "response": {
+    "status": 200,
+    "sse": [
+      [
+        "",
+        {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "text": "Начало"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      [
+        "",
+        {
+          "error": {
+            "code": 503,
+            "message": "The model is overloaded.",
+            "status": "UNAVAILABLE"
+          }
+        }
+      ]
+    ]
+  }
+}

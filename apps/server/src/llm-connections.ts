@@ -1,5 +1,7 @@
 // Подключения к моделям: адреса /api/me/llm-connections (карточка 3.2; Т02.01, Т02.02, Т02.03, Т02.19, Т02.28, Т02.29).
 // Договор адресов — #184 7904653327, дополнения 7904795878 (поле store) и 7904862055 («совместимый» в частной сети).
+// Карточка 3.6 (Т02.06, Т02.20, Т02.21, Т02.30, Т02.31; договор #194 7908541601): google, «совместимый» с публичным
+// адресом для всех, основная и вторая, что отвечает новому чату.
 // Право и хранение — в @system/db (LlmConnections): человек видит и трогает только свои подключения, ключ поставщика
 // шифруется ключом личного владельца. Здесь — HTTP, проверка адреса «совместимого», предел обращений к поставщикам
 // и перевод отказов в ответы. Ключ не уходит ни в ответ, ни в лог, ни в текст ошибки.
@@ -14,10 +16,11 @@ import {
   type LlmConnections,
   type PersonalKeys,
 } from '@system/db';
-import { createAdapter, isModelError, isSupportedProvider, type AdapterOptions, type ModelAdapter } from '@system/models';
+import { createAdapter, isModelError, isSupportedProvider, ModelError, type AdapterOptions, type ModelAdapter } from '@system/models';
 import type { WhoAmI } from './auth.js';
 import { isPrivateLiteral } from './backup-store.js';
 import { HttpError, readJson } from './http.js';
+import { checkPublicUrl, createGuardedFetch, type Resolve } from './model-address.js';
 import { RateLimiter, RULES } from './rate-limit.js';
 
 export const LLM_CONNECTIONS_API = '/api/me/llm-connections';
@@ -31,6 +34,7 @@ const ONE_RE = new RegExp(`^${LLM_CONNECTIONS_API}/${ID}$`);
 const CHECK_RE = new RegExp(`^${LLM_CONNECTIONS_API}/${ID}/check$`);
 const MODELS_RE = new RegExp(`^${LLM_CONNECTIONS_API}/${ID}/models$`);
 const DEFAULT_RE = new RegExp(`^${LLM_CONNECTIONS_API}/${ID}/default-model$`);
+const ROLE_RE = new RegExp(`^${LLM_CONNECTIONS_API}/${ID}/role$`);
 
 /** Состояние хранилища ключей для экрана (#184 7904795878): до ввода ключа видно, можно ли его сохранить. */
 export type StoreState = 'open' | 'closed' | 'absent' | 'unavailable';
@@ -49,6 +53,7 @@ export const connectionJson = (c: LlmConnection) => ({
   baseUrl: c.baseUrl,
   keyLast4: c.keyLast4,
   defaultModel: c.defaultModel,
+  role: c.role,
   createdAt: c.createdAt.toISOString(),
 });
 
@@ -58,27 +63,34 @@ const FIELD: Partial<Record<LlmConnectionError, string>> = {
   'bad-key': 'key',
   'bad-url': 'baseUrl',
   'bad-model': 'model',
+  'bad-role': 'role',
 };
 
 function fail(error: LlmConnectionError): never {
   if (error === 'not-found') throw new HttpError(404, { error: 'not-found' });
   if (error === 'forbidden') throw new HttpError(403, { error: 'forbidden' });
+  if (error === 'main-required') throw new HttpError(409, { error: 'main-required' });
   throw new HttpError(400, { error: 'bad-request', field: FIELD[error] ?? 'body' });
 }
 
+/** Адрес «совместимого» читается как URL http(s); иначе null. */
+function parseUrl(raw: unknown): URL | null {
+  if (typeof raw !== 'string') return null;
+  try {
+    const url = new URL(raw.trim());
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Адрес «совместимого» до карточки 3.6 (#184 7904862055): http или https, хост — localhost или частная сеть числом
- * (то же правило, что у места копий, 2.5). Иначе — provider-not-supported: остальное решает 3.6.
+ * Адрес «совместимого» в частной сети числом (правило 3.2 и места копий 2.5): http или https, localhost или частная
+ * сеть числом. Такой заводит только Мастер (#184 7904862055); запросы идут без проверки адреса соединения.
  */
 export function compatibleUrlAllowed(raw: unknown): boolean {
-  if (typeof raw !== 'string') return false;
-  let url: URL;
-  try {
-    url = new URL(raw.trim());
-  } catch {
-    return false;
-  }
-  return (url.protocol === 'http:' || url.protocol === 'https:') && isPrivateLiteral(url.hostname);
+  const url = parseUrl(raw);
+  return url !== null && isPrivateLiteral(url.hostname);
 }
 
 export interface LlmConnectionRoutesOptions {
@@ -86,9 +98,11 @@ export interface LlmConnectionRoutesOptions {
   readonly keys: PersonalKeys | undefined;
   readonly whoAmI: WhoAmI;
   /** Запросы к поставщикам (в модульных тестах — записанные ответы). */
-  readonly adapterOptions?: AdapterOptions;
+  readonly adapterOptions?: LlmServiceOptions;
   /** Часы для предела обращений (модульные тесты). */
   readonly now?: () => number;
+  /** Разрешение имён для проверки адреса «совместимого» при сохранении (модульные тесты). */
+  readonly resolve?: Resolve;
 }
 
 export type LlmConnectionHandler = (req: IncomingMessage, res: ServerResponse, path: string, method: string) => Promise<void>;
@@ -99,15 +113,45 @@ export interface LlmService {
    * и живёт только в памяти адаптера. Нет подключения или оно чужое — HttpError 404; хранилище — ошибки шва 2.4.
    */
   adapterFor(actor: JournalActor, connectionId: string): Promise<ModelAdapter>;
+  /**
+   * Что отвечает новому чату без своего выбора (Т02.21, Т02.30; для 3.4 и 3.7): основное подключение человека и его
+   * модель по умолчанию. Нет подключений — ModelError no-connection; у основной не выбрана модель — no-model.
+   */
+  defaultFor(actor: JournalActor): Promise<{ readonly connectionId: string; readonly provider: LlmConnection['provider']; readonly model: string; readonly adapter: ModelAdapter }>;
 }
 
-export function createLlmService(llm: LlmConnections | undefined, adapterOptions: AdapterOptions = {}): LlmService {
+export interface LlmServiceOptions extends AdapterOptions {
+  /**
+   * fetch для «совместимого» вне частной сети (по умолчанию — с проверкой адреса соединения, model-address.ts).
+   * Модульные тесты подменяют его записанными ответами.
+   */
+  readonly publicCompatibleFetch?: typeof fetch;
+}
+
+export function createLlmService(llm: LlmConnections | undefined, adapterOptions: LlmServiceOptions = {}): LlmService {
+  const { publicCompatibleFetch, ...base } = adapterOptions;
+  let guarded: typeof fetch | undefined = publicCompatibleFetch;
+  async function adapterFor(actor: JournalActor, connectionId: string): Promise<ModelAdapter> {
+    if (!llm) throw new HttpError(503, { error: 'keys-unavailable' });
+    const s = await llm.secret(actor, connectionId);
+    if (!s.ok) fail(s.error);
+    const { provider, key, baseUrl } = s.value;
+    if (provider === 'openai-compatible' && baseUrl !== null && !compatibleUrlAllowed(baseUrl)) {
+      // Вне частной сети — только https и только через fetch с проверкой адреса соединения (#194 7908541601, п. 2).
+      if (parseUrl(baseUrl)?.protocol !== 'https:') throw new ModelError('address-refused');
+      guarded ??= createGuardedFetch();
+      return createAdapter({ provider, key, baseUrl }, { ...base, fetch: guarded });
+    }
+    return createAdapter({ provider, key, baseUrl }, base);
+  }
   return {
-    async adapterFor(actor, connectionId) {
+    adapterFor,
+    async defaultFor(actor) {
       if (!llm) throw new HttpError(503, { error: 'keys-unavailable' });
-      const s = await llm.secret(actor, connectionId);
-      if (!s.ok) fail(s.error);
-      return createAdapter({ provider: s.value.provider, key: s.value.key, baseUrl: s.value.baseUrl }, adapterOptions);
+      const main = await llm.main(actor);
+      if (main === null) throw new ModelError('no-connection');
+      if (main.defaultModel === null) throw new ModelError('no-model');
+      return { connectionId: main.id, provider: main.provider, model: main.defaultModel, adapter: await adapterFor(actor, main.id) };
     },
   };
 }
@@ -115,6 +159,7 @@ export function createLlmService(llm: LlmConnections | undefined, adapterOptions
 export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): LlmConnectionHandler {
   const { llm, keys, whoAmI } = options;
   const service = createLlmService(llm, options.adapterOptions);
+  const resolve = options.resolve;
   const providerLimit = new RateLimiter(RULES.modelProvider, options.now);
 
   async function store(actor: JournalActor): Promise<StoreState> {
@@ -130,14 +175,19 @@ export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): 
     }
   }
 
-  /** Обращение к поставщику: предел на человека, затем адаптер; отказ поставщика — 502 с причиной. */
+  /**
+   * Обращение к поставщику: своё подключение, затем предел на человека, затем адаптер; отказ поставщика — 502 с
+   * причиной. Несуществующее подключение предел не тратит (замечание ревьюера 3.2).
+   */
   async function provider<T>(actor: JournalActor, id: string, work: (adapter: ModelAdapter) => Promise<T>): Promise<T> {
+    if (!llm) throw new HttpError(503, { error: 'keys-unavailable' });
+    const own = await llm.get(actor, id);
+    if (!own.ok) fail(own.error);
     if (!providerLimit.take(actor.id)) {
       throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': String(providerLimit.retryAfterSeconds(actor.id)) });
     }
-    const adapter = await service.adapterFor(actor, id);
     try {
-      return await work(adapter);
+      return await work(await service.adapterFor(actor, id));
     } catch (err) {
       if (isModelError(err)) throw new HttpError(502, { error: err.reason });
       throw err;
@@ -161,12 +211,19 @@ export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): 
         const body = await readJson(req);
         const prov = body['provider'];
         if (typeof prov !== 'string' || prov === '') throw new HttpError(400, { error: 'bad-request', field: 'provider' });
-        if (prov === 'openai-compatible' ? !compatibleUrlAllowed(body['baseUrl']) : !isSupportedProvider(prov)) {
-          // Известный поставщик, которого ещё не принимаем (google; «совместимый» вне частной сети) — карточка 3.6.
-          if (prov === 'google' || prov === 'openai-compatible') throw new HttpError(400, { error: 'provider-not-supported' });
-          throw new HttpError(400, { error: 'bad-request', field: 'provider' });
+        if (!isSupportedProvider(prov)) throw new HttpError(400, { error: 'bad-request', field: 'provider' });
+        let privateNetwork = false;
+        if (prov === 'openai-compatible') {
+          const url = parseUrl(body['baseUrl']);
+          if (url === null) throw new HttpError(400, { error: 'bad-request', field: 'baseUrl' });
+          privateNetwork = isPrivateLiteral(url.hostname);
+          if (!privateNetwork) {
+            // Вне частной сети — для всех, но только https и только на внешние адреса (#194 7908541601, п. 2).
+            const problem = await checkPublicUrl(url.href, resolve);
+            if (problem !== null) throw new HttpError(400, { error: problem, field: 'baseUrl' });
+          }
         }
-        const created = await llm.create(actor, { provider: prov, name: body['name'], key: body['key'], baseUrl: body['baseUrl'] });
+        const created = await llm.create(actor, { provider: prov, name: body['name'], key: body['key'], baseUrl: body['baseUrl'], privateNetwork });
         if (!created.ok) fail(created.error);
         return send(res, 201, { connection: connectionJson(created.value) });
       }
@@ -196,6 +253,14 @@ export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): 
         const updated = await llm.setDefaultModel(actor, m[1] as string, body['model']);
         if (!updated.ok) fail(updated.error);
         return send(res, 200, { connection: connectionJson(updated.value) });
+      }
+      if ((m = ROLE_RE.exec(path))) {
+        if (method !== 'PUT') throw new HttpError(405, { error: 'method' }, { Allow: 'PUT' });
+        const body = await readJson(req);
+        if (!Object.prototype.hasOwnProperty.call(body, 'role')) throw new HttpError(400, { error: 'bad-request', field: 'role' });
+        const updated = await llm.setRole(actor, m[1] as string, body['role']);
+        if (!updated.ok) fail(updated.error);
+        return send(res, 200, { store: await store(actor), connections: updated.value.map(connectionJson) });
       }
       return send(res, 404, { error: 'not-found' }, head);
     } catch (err) {

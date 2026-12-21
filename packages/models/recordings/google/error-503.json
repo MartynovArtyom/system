@@ -1,0 +1,17 @@
+{
+  "source": "Gemini API, troubleshooting / error codes: https://ai.google.dev/gemini-api/docs/troubleshooting",
+  "request": {
+    "method": "POST",
+    "path": "/v1beta/models/gemini-test:streamGenerateContent"
+  },
+  "response": {
+    "status": 503,
+    "json": {
+      "error": {
+        "code": 503,
+        "message": "The model is overloaded.",
+        "status": "UNAVAILABLE"
+      }
+    }
+  }
+}
