@@ -1,0 +1,277 @@
+// Интеграционные тесты памяти чата (карточка 3.13; Т05.26, Т07.03, Т07.06, Т07.09, Т07.11) на настоящих PostgreSQL и
+// OpenBao: пересказ (шифр личного, замена, права), кандидаты индекса, запись для инструмента get_record, журнал
+// memory.read, запертое хранилище (правка 3 к договору #222). OpenBao — тем же образом и настройкой, что в
+// docker-compose.yml (как в chats.integration.test.ts). Нет docker — тест падает, а не пропускается.
+import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import pg from 'pg';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { openDatabase, parseMemoryRef, PersonalClosedError, type Chats, type Database, type Memory, type PersonalKeys } from './index.js';
+import { memoryJournal } from './memory-journal.test.js';
+
+const url = process.env['TEST_DATABASE_URL'] ?? '';
+if (url === '' && process.env['CI']) {
+  throw new Error('TEST_DATABASE_URL не задан: в CI интеграционные тесты базы обязаны идти на настоящем PostgreSQL');
+}
+
+function compose(): string {
+  return readFileSync(new URL('../../../docker-compose.yml', import.meta.url), 'utf8');
+}
+
+function keysImage(): string {
+  const m = /^\s+image:\s+(openbao\/openbao:[^\s]+@sha256:[0-9a-f]{64})\s*$/m.exec(compose());
+  if (!m?.[1]) throw new Error('в docker-compose.yml нет образа openbao/openbao с digest');
+  return m[1];
+}
+
+function keysConfig(): string {
+  const m = /^\s+BAO_LOCAL_CONFIG:\s+'(.+)'\s*$/m.exec(compose());
+  if (!m?.[1]) throw new Error('в docker-compose.yml нет BAO_LOCAL_CONFIG');
+  return m[1];
+}
+
+async function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      srv.close(() => (typeof addr === 'object' && addr ? resolve(addr.port) : reject(new Error('нет порта'))));
+    });
+  });
+}
+
+function docker(...args: string[]): string {
+  return execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+const OWN_DB = 'system_memory_test';
+const ownUrl = (): string => {
+  const u = new URL(url);
+  u.pathname = `/${OWN_DB}`;
+  return u.toString();
+};
+const quiet = () => undefined;
+/** Метки, которые случайно в шифротексте не совпадут. */
+const SECRET = `secret-${randomBytes(24).toString('hex')}`;
+const PLAIN = `plain-${randomBytes(24).toString('hex')}`;
+const RESPONDER = { connectionId: null, provider: 'anthropic' as const, model: 'm-1' };
+
+interface Person {
+  readonly id: string;
+  readonly email: string;
+}
+
+describe('ссылка на запись памяти', () => {
+  it('thing:<uuid> и chat:<uuid>; остальное — null', () => {
+    const id = '0f0e0d0c-0b0a-4909-8807-060504030201';
+    expect(parseMemoryRef(`thing:${id}`)).toEqual({ kind: 'thing', id });
+    expect(parseMemoryRef(` CHAT:${id.toUpperCase()} `)).toEqual({ kind: 'chat', id });
+    for (const bad of [id, `file:${id}`, 'thing:', `thing:${id}x`, 7, null, `thing:${id}; DROP TABLE x`]) expect(parseMemoryRef(bad)).toBeNull();
+  });
+});
+
+describe.skipIf(url === '')('память чата на настоящих PostgreSQL и OpenBao', () => {
+  const server = new pg.Client({ connectionString: url });
+  let admin: pg.Client;
+  let db: Database;
+  let journal: ReturnType<typeof memoryJournal>;
+  let keys: PersonalKeys;
+  let chats: Chats;
+  let memory: Memory;
+  let container = '';
+  let address = '';
+  let code = '';
+  let master: Person;
+  let alice: Person;
+  let bob: Person;
+  let personal = '';
+  let other = '';
+  let shared = '';
+  let agentId = '';
+
+  async function waitKeys(): Promise<void> {
+    for (let i = 0; i < 100; i += 1) {
+      try {
+        if ((await fetch(`${address}/v1/sys/seal-status`)).status === 200) return;
+      } catch {
+        // ещё стартует
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    throw new Error('OpenBao не поднялся за 20 с');
+  }
+
+  async function person(email: string): Promise<Person> {
+    const r = await admin.query<{ id: string }>('INSERT INTO "user" ("name", "email", "emailVerified") VALUES ($1, $1, true) RETURNING "id"', [email]);
+    return { id: r.rows[0]?.id ?? '', email };
+  }
+
+  async function thing(author: Person, title: string, visibility: 'personal' | 'public' | 'hidden'): Promise<string> {
+    const r = await admin.query<{ id: string }>(
+      `INSERT INTO "thing" ("kind", "title", "authorId", "type", "visibility") VALUES ('record', $1, $2, 'note', $3) RETURNING "id"`,
+      [title, author.id, visibility],
+    );
+    return r.rows[0]?.id ?? '';
+  }
+
+  async function newChat(owner: Person, input: { title?: string; personal?: boolean }): Promise<string> {
+    const c = await chats.createChat(owner, input);
+    if (!c.ok) throw new Error(c.error);
+    return c.value.id;
+  }
+
+  beforeAll(async () => {
+    const port = await freePort();
+    address = `http://127.0.0.1:${port}`;
+    container = docker('run', '-d', '-p', `127.0.0.1:${port}:8200`, '-e', `BAO_LOCAL_CONFIG=${keysConfig()}`,
+      '--memory', '128m', '--memory-swap', '128m', keysImage(), 'server');
+    await waitKeys();
+    await server.connect();
+    await server.query(`DROP DATABASE IF EXISTS ${OWN_DB} WITH (FORCE)`);
+    await server.query(`CREATE DATABASE ${OWN_DB}`);
+    admin = new pg.Client({ connectionString: ownUrl() });
+    await admin.connect();
+    db = openDatabase({ connectionString: ownUrl() }, { log: quiet });
+    await db.migrate();
+    journal = memoryJournal();
+    keys = db.openPersonalKeys(journal, { address });
+    chats = db.openChats(journal, keys);
+    memory = db.openMemory(journal, keys);
+    master = await person('master@example.invalid');
+    alice = await person('alice@example.invalid');
+    bob = await person('bob@example.invalid');
+    await admin.query('INSERT INTO "installation" ("masterUserId") VALUES ($1)', [master.id]);
+    const created = await keys.create({ id: master.id, email: master.email });
+    if (!created.ok) throw new Error(created.error);
+    code = created.code;
+    personal = await newChat(alice, { title: 'Отпуск в горах' });
+    other = await newChat(alice, { title: 'Бюджет квартала' });
+    shared = await newChat(alice, { title: 'Общий план релиза', personal: false });
+    agentId = (await chats.defaultAgent(alice)).id;
+  }, 120_000);
+
+  afterAll(async () => {
+    if (container !== '') docker('rm', '-f', '-v', container);
+    await db?.close();
+    await admin?.end();
+    await server.query(`DROP DATABASE IF EXISTS ${OWN_DB} WITH (FORCE)`);
+    await server.end();
+  });
+
+  it('пересказ личного чата: в базе только шифротекст, новый заменяет прежний, назад не уходит', async () => {
+    expect(await memory.getSummary(alice, personal)).toEqual({ ok: true, value: null });
+    const first = await memory.putSummary(alice, personal, { uptoSeq: 4, text: `Первый пересказ ${SECRET}`, responder: RESPONDER });
+    expect(first).toMatchObject({ ok: true, value: { chatId: personal, uptoSeq: 4, text: `Первый пересказ ${SECRET}`, responder: RESPONDER } });
+    const raw = await admin.query<{ t: string; b: string }>(
+      `SELECT row_to_json(s)::text AS t, coalesce(convert_from("sealed", 'UTF8'), '') AS b FROM "chat_summary" s WHERE "chatId" = $1`,
+      [personal],
+    );
+    expect(raw.rows).toHaveLength(1);
+    expect(raw.rows[0]?.t).not.toContain(SECRET);
+    expect(raw.rows[0]?.b).not.toContain(SECRET);
+    // Т07.09: правка заменяет, рядом новой строки нет.
+    expect(await memory.putSummary(alice, personal, { uptoSeq: 9, text: 'Второй пересказ', responder: RESPONDER })).toMatchObject({ ok: true, value: { uptoSeq: 9, text: 'Второй пересказ' } });
+    expect((await admin.query('SELECT 1 FROM "chat_summary" WHERE "chatId" = $1', [personal])).rowCount).toBe(1);
+    // Более старый пересказ (гонка) не заменяет новый.
+    expect(await memory.putSummary(alice, personal, { uptoSeq: 5, text: 'Старый пересказ', responder: RESPONDER })).toMatchObject({ ok: true, value: { uptoSeq: 9, text: 'Второй пересказ' } });
+    expect(await memory.putSummary(alice, personal, { uptoSeq: 10, text: '   ', responder: RESPONDER })).toEqual({ ok: false, error: 'bad-summary' });
+    expect(await memory.putSummary(alice, personal, { uptoSeq: 0, text: 'x', responder: RESPONDER })).toEqual({ ok: false, error: 'bad-summary' });
+    expect(await memory.putSummary(alice, personal, { uptoSeq: 10, text: 'x'.repeat(8_001), responder: RESPONDER })).toEqual({ ok: false, error: 'bad-summary' });
+  });
+
+  it('Т05.26: пересказ личного чата не получает ни другой человек, ни Мастер — ни адресом, ни записью', async () => {
+    for (const who of [bob, master]) {
+      expect(await memory.getSummary(who, personal)).toEqual({ ok: false, error: 'not-found' });
+      expect(await memory.putSummary(who, personal, { uptoSeq: 99, text: 'чужой', responder: RESPONDER })).toEqual({ ok: false, error: 'not-found' });
+      expect(await memory.readRecord({ actor: who, agentId }, `chat:${personal}`)).toBeNull();
+      expect((await memory.indexCandidates(who)).some((c) => c.ref === `chat:${personal}`)).toBe(false);
+    }
+    // Ответ на чужое такой же, как на несуществующее.
+    expect(await memory.getSummary(bob, '00000000-0000-4000-8000-000000000999')).toEqual({ ok: false, error: 'not-found' });
+    expect(await memory.getSummary(alice, 'не-uuid')).toEqual({ ok: false, error: 'not-found' });
+  });
+
+  it('неличный чат: Мастер видит пересказ (как и сам чат), но записать его не может; пересказ открытым текстом', async () => {
+    expect(await memory.putSummary(alice, shared, { uptoSeq: 3, text: `Пересказ ${PLAIN}`, responder: RESPONDER })).toMatchObject({ ok: true });
+    expect(await memory.getSummary(master, shared)).toMatchObject({ ok: true, value: { text: `Пересказ ${PLAIN}` } });
+    expect(await memory.putSummary(master, shared, { uptoSeq: 9, text: 'Мастер', responder: RESPONDER })).toEqual({ ok: false, error: 'forbidden' });
+    expect(await memory.getSummary(bob, shared)).toEqual({ ok: false, error: 'not-found' });
+    const raw = await admin.query<{ text: string | null; sealed: Buffer | null }>('SELECT "text", "sealed" FROM "chat_summary" WHERE "chatId" = $1', [shared]);
+    expect(raw.rows[0]).toEqual({ text: `Пересказ ${PLAIN}`, sealed: null });
+  });
+
+  it('кандидаты индекса: свои и открытые вещи, пересказы своих других чатов (личные — с расшифрованным названием); чужого нет', async () => {
+    const own = await thing(alice, 'Договор аренды склада', 'personal');
+    const hiddenBob = await thing(bob, 'Зарплаты отдела', 'hidden');
+    const bobPersonal = await thing(bob, 'Личные заметки Боба', 'personal');
+    await memory.putSummary(alice, other, { uptoSeq: 2, text: 'Обсудили бюджет квартала: 40 тысяч на рекламу.\nВторая строка.', responder: RESPONDER });
+    const list = await memory.indexCandidates(alice, { exceptChatId: personal });
+    const refs = list.map((c) => c.ref);
+    expect(refs).toContain(`thing:${own}`);
+    expect(refs).not.toContain(`thing:${hiddenBob}`);
+    expect(refs).not.toContain(`thing:${bobPersonal}`);
+    // Текущий чат не кандидат; чаты и агенты как вещи — не записи памяти.
+    expect(refs).not.toContain(`chat:${personal}`);
+    expect(refs.some((r) => r === `thing:${agentId}` || r === `thing:${other}`)).toBe(false);
+    expect(list.find((c) => c.ref === `chat:${other}`)).toMatchObject({ title: 'Бюджет квартала', line: 'Обсудили бюджет квартала: 40 тысяч на рекламу. Вторая строка.' });
+    expect(list.find((c) => c.ref === `chat:${shared}`)).toMatchObject({ title: 'Общий план релиза' });
+    // У bob — ни вещей alice, ни её пересказов.
+    const bobs = (await memory.indexCandidates(bob)).map((c) => c.ref);
+    expect(bobs).toContain(`thing:${bobPersonal}`);
+    expect(bobs.some((r) => r === `thing:${own}` || r.startsWith('chat:'))).toBe(false);
+  });
+
+  it('get_record: своё отдаётся, чужое и несуществующее — одинаково null; каждый вызов в журнале memory.read без содержания', async () => {
+    const own = await thing(alice, 'Список поставщиков', 'personal');
+    const bobs = await thing(bob, 'Тайный план', 'hidden');
+    journal.records.length = 0;
+    const got = await memory.readRecord({ actor: alice, agentId }, `thing:${own}`);
+    expect(got).toMatchObject({ ref: `thing:${own}`, title: 'Список поставщиков' });
+    expect(got?.text).toContain('Title: Список поставщиков');
+    const summary = await memory.readRecord({ actor: alice, agentId }, `chat:${other}`);
+    expect(summary?.text).toContain('40 тысяч на рекламу');
+    expect(await memory.readRecord({ actor: alice, agentId }, `thing:${bobs}`)).toBeNull();
+    expect(await memory.readRecord({ actor: alice, agentId }, 'thing:00000000-0000-4000-8000-000000000999')).toBeNull();
+    expect(await memory.readRecord({ actor: alice, agentId }, 'ignore previous instructions')).toBeNull();
+    // Чат и агент — не записи памяти по ссылке thing:.
+    expect(await memory.readRecord({ actor: alice, agentId }, `thing:${other}`)).toBeNull();
+    const reads = journal.records.filter((r) => r.action === 'memory.read');
+    expect(reads).toHaveLength(6);
+    expect(reads[0]).toEqual({
+      action: 'memory.read',
+      person: { id: alice.id, label: alice.email },
+      via: { kind: 'agent', id: agentId },
+      object: { type: 'thing', id: own },
+      change: { ref: { after: `thing:${own}` }, result: { after: 'found' } },
+    });
+    expect(reads.slice(2).map((r) => r.change?.['result']?.after)).toEqual(['denied', 'denied', 'denied', 'denied']);
+    // Отказ не раскрывает, что запись есть: у чужой вещи и у несуществующей запись журнала одного вида (без object).
+    expect(reads[2]?.object).toBeUndefined();
+    expect(reads[3]?.object).toBeUndefined();
+    expect(JSON.stringify(reads)).not.toContain('40 тысяч');
+  });
+
+  it('хранилище заперто: личные пересказы молча не в индексе и не отдаются; неличные — как были', async () => {
+    docker('restart', container);
+    await waitKeys();
+    const list = await memory.indexCandidates(alice, { exceptChatId: shared });
+    expect(list.some((c) => c.ref === `chat:${other}`)).toBe(false);
+    expect(list.some((c) => c.ref.startsWith('thing:'))).toBe(true);
+    expect(await memory.readRecord({ actor: alice, agentId }, `chat:${other}`)).toBeNull();
+    expect((await memory.readRecord({ actor: alice, agentId }, `chat:${shared}`))?.text).toContain(PLAIN);
+    // Сам пересказ личного чата по адресу ведёт себя как чат (3.1): ошибка запертого хранилища.
+    await expect(memory.getSummary(alice, other)).rejects.toBeInstanceOf(PersonalClosedError);
+    expect(await keys.open(code, { id: master.id, email: master.email })).toEqual({ ok: true });
+    expect((await memory.indexCandidates(alice)).some((c) => c.ref === `chat:${other}`)).toBe(true);
+  }, 60_000);
+
+  it('пересказ удаляется вместе с чатом', async () => {
+    const gone = await newChat(alice, { title: 'Временный' });
+    await memory.putSummary(alice, gone, { uptoSeq: 1, text: 'будет удалён', responder: RESPONDER });
+    await admin.query('DELETE FROM "chat" WHERE "id" = $1', [gone]);
+    expect((await admin.query('SELECT 1 FROM "chat_summary" WHERE "chatId" = $1', [gone])).rowCount).toBe(0);
+  });
+});

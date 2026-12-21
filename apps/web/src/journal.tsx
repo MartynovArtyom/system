@@ -42,6 +42,7 @@ export const JOURNAL_ACTIONS = [
   'personal-key.foreign',
   'backup.completed',
   'backup.failed',
+  'memory.read',
 ] as const;
 
 /**
@@ -114,6 +115,9 @@ export const JOURNAL_FIELDS = [
   'tierOutput',
   'tierCachedInput',
   'tierCacheWrite',
+  // Обращение модели к инструменту «достать запись» (3.13): ссылка на запись (как есть) и итог.
+  'ref',
+  'result',
 ] as const;
 export const JOURNAL_VALUES = [
   'none',
@@ -166,6 +170,8 @@ export const JOURNAL_VALUES = [
   'main-deleted',
   'day',
   'month',
+  'found',
+  'denied',
 ] as const;
 export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection', 'llm-price'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */

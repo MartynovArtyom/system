@@ -121,6 +121,10 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
           return 0;
         },
       }) as unknown as Chats,
+    // Память чата (3.13): при старте не нужна.
+    openMemory: () => {
+      throw new Error('память в этом тесте не нужна');
+    },
     async close() {},
   };
   return db;

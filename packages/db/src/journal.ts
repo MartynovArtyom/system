@@ -55,6 +55,7 @@ export const JOURNAL_ACTIONS = [
   'personal-key.foreign',
   'backup.completed',
   'backup.failed',
+  'memory.read',
 ] as const;
 export type JournalAction = (typeof JOURNAL_ACTIONS)[number];
 
