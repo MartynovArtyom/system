@@ -6,9 +6,10 @@
 //
 // Договор:
 // - ключ, начинающийся с BAD_KEY_PREFIX, — 401 invalid_api_key; любой другой ключ принимается;
-// - GET /v1/models — модели FAST_MODEL и SLOW_MODEL;
+// - GET /v1/models — модели FAST_MODEL, ALT_MODEL и SLOW_MODEL;
 // - POST /v1/chat/completions, stream: true:
-//     FAST_MODEL — сразу, несколькими кусками: «Ответ заглушки: <текст последнего сообщения человека>»;
+//     FAST_MODEL и ALT_MODEL — сразу, несколькими кусками: «Ответ заглушки: <текст последнего сообщения человека>»
+//       (вторая быстрая модель нужна, чтобы у двух подключений были разные модели по умолчанию, Т02.31);
 //     SLOW_MODEL — кусок «слово N » раз в SLOW_STEP_MS, до SLOW_STEPS кусков (успеть нажать «стоп»);
 //   stream: false — тот же текст одним ответом;
 // - каждый запрос записывается: путь, модель, сообщения, последние 4 знака ключа, оборвал ли клиент поток.
@@ -20,6 +21,7 @@ import { hostForSystem } from '../../stage1/support/smtp';
 export const BAD_KEY_PREFIX = 'sk-stub-bad';
 export const FAST_MODEL = 'stub-fast';
 export const SLOW_MODEL = 'stub-slow';
+export const ALT_MODEL = 'stub-fast-alt';
 export const SLOW_STEP_MS = 250;
 export const SLOW_STEPS = 120;
 export const ANSWER_PREFIX = 'Ответ заглушки: ';
@@ -118,19 +120,19 @@ export async function startLlmStub(): Promise<LlmStub> {
       const created = Math.floor(Date.now() / 1000);
       sendJson(res, 200, {
         object: 'list',
-        data: [FAST_MODEL, SLOW_MODEL].map((id) => ({ id, object: 'model', created, owned_by: 'stub' })),
+        data: [FAST_MODEL, ALT_MODEL, SLOW_MODEL].map((id) => ({ id, object: 'model', created, owned_by: 'stub' })),
       });
       return;
     }
     if (req.method === 'POST' && path === '/v1/chat/completions') {
       const model = body.model ?? '';
-      if (model !== FAST_MODEL && model !== SLOW_MODEL) {
+      if (model !== FAST_MODEL && model !== ALT_MODEL && model !== SLOW_MODEL) {
         sendJson(res, 404, { error: { type: 'invalid_request_error', code: 'model_not_found', message: `The model ${model} does not exist.` } });
         return;
       }
       const lastUser = [...call.messages].reverse().find((m) => m.role === 'user');
       const pieces =
-        model === FAST_MODEL
+        model !== SLOW_MODEL
           ? fastAnswer(messageText(lastUser?.content)).match(/.{1,8}/gsu) ?? ['']
           : Array.from({ length: SLOW_STEPS }, (_, i) => `слово ${i + 1} `);
       const id = `chatcmpl-stub-${++seq}`;

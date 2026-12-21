@@ -64,7 +64,7 @@ export async function ensurePersonalKey(browser: Browser): Promise<void> {
   });
 }
 
-export type Connection = { id: string; provider?: string; name?: string; baseUrl?: string | null; keyLast4?: string; defaultModel?: string | null };
+export type Connection = { id: string; provider?: string; name?: string; baseUrl?: string | null; keyLast4?: string; defaultModel?: string | null; role?: 'main' | 'secondary' | null };
 
 /** Ключ для заглушки: любой, кроме BAD_KEY_PREFIX…; последние 4 знака случайны, чтобы их было видно. */
 export function stubKey(): string {
