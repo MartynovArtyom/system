@@ -1100,20 +1100,25 @@ function MessageView({
           history={!m.limit}
         />
       )}
-      {reason === "limit-reached" && last && (
-        <Link to={MODELS_PATH} testId="chat-message-raise-limit">
-          {tr("chatRaiseLimit")}
-        </Link>
-      )}
-      {reason && onSwitch && SWITCH_REASONS.includes(reason) && (
-        <button
-          type="button"
-          className="chat-switch"
-          data-testid="chat-message-switch"
-          onClick={onSwitch}
-        >
-          {tr("chatModelSwitch")}
-        </button>
+      {((reason === "limit-reached" && last) ||
+        (reason && onSwitch && SWITCH_REASONS.includes(reason))) && (
+        <div className="chat-message-actions">
+          {reason === "limit-reached" && last && (
+            <Link to={MODELS_PATH} testId="chat-message-raise-limit">
+              {tr("chatRaiseLimit")}
+            </Link>
+          )}
+          {reason && onSwitch && SWITCH_REASONS.includes(reason) && (
+            <button
+              type="button"
+              className="chat-switch"
+              data-testid="chat-message-switch"
+              onClick={onSwitch}
+            >
+              {tr("chatModelSwitch")}
+            </button>
+          )}
+        </div>
       )}
       {agent && m.status !== "streaming" && m.model && (
         <p className="hint chat-model" data-testid="chat-message-model">
