@@ -181,23 +181,43 @@ type Models =
   | { state: "ready"; list: LlmModel[] }
   | { state: "error"; error: ChoiceError };
 
+/** Списки моделей по подключениям, пока открыт экран: выбор закрыли и открыли снова — к поставщику не идём. */
+type ModelMap = Record<string, Models>;
+export interface ModelCache {
+  models: ModelMap;
+  setModels: (f: (m: ModelMap) => ModelMap) => void;
+  asked: { current: Set<string> };
+}
+export function useModelCache(): ModelCache {
+  const [models, setModels] = useState<ModelMap>({});
+  const asked = useRef(new Set<string>());
+  return { models, setModels, asked };
+}
+
 /** Два списка на месте: подключение («По умолчанию» первым) и модели выбранного подключения. */
 export function ModelPicker({
   ids,
   conns,
   value,
   onChange,
+  cache,
 }: {
   ids: PickerIds;
   conns: LlmConnection[] | null;
   value: PickerValue;
   onChange: (v: PickerValue) => void;
+  cache: ModelCache;
 }): ReactNode {
   const { tr } = useApp();
-  const [models, setModels] = useState<Record<string, Models>>({});
-  const asked = useRef(new Set<string>());
+  const { models, setModels, asked } = cache;
   const valueRef = useRef(value);
   valueRef.current = value;
+
+  /** Модель подключения по умолчанию, если она есть в списке, иначе первая. */
+  const firstPick = (id: string, list: LlmModel[]): string | null => {
+    const conn = conns?.find((c) => c.id === id);
+    return list.find((x) => x.id === conn?.defaultModel)?.id ?? list[0]?.id ?? null;
+  };
 
   const load = (id: string): void => {
     if (asked.current.has(id)) return;
@@ -207,12 +227,8 @@ export function ModelPicker({
       (list) => {
         setModels((m) => ({ ...m, [id]: { state: "ready", list } }));
         const cur = valueRef.current;
-        if (cur.connectionId === id && (cur.model === null || !list.some((x) => x.id === cur.model))) {
-          const conn = conns?.find((c) => c.id === id);
-          const pick =
-            list.find((x) => x.id === conn?.defaultModel)?.id ?? list[0]?.id ?? null;
-          onChange({ connectionId: id, model: pick });
-        }
+        if (cur.connectionId === id && (cur.model === null || !list.some((x) => x.id === cur.model)))
+          onChange({ connectionId: id, model: firstPick(id, list) });
       },
       (err: unknown) => {
         if (err instanceof NotSignedIn) return;
@@ -224,6 +240,12 @@ export function ModelPicker({
   };
 
   const chosen = value.connectionId;
+  // Выбор открыли с уже выбранным подключением (свой выбор чата): список его моделей нужен сразу,
+  // иначе модель внутри того же подключения не сменить. Повтор защищён asked.
+  useEffect(() => {
+    if (chosen !== null) load(chosen);
+    // load держит свежие значения через ref; запускать заново нужно только при смене подключения.
+  }, [chosen]);
   const state = chosen !== null ? models[chosen] : undefined;
   const list = state?.state === "ready" ? state.list : [];
   return (
@@ -239,7 +261,12 @@ export function ModelPicker({
               onChange(EMPTY_PICK);
               return;
             }
-            onChange({ connectionId: id, model: null });
+            // Список уже пришёл раньше (выбор открывали) — модель ставится сразу, без обращения к поставщику.
+            const known = models[id];
+            onChange({
+              connectionId: id,
+              model: known?.state === "ready" ? firstPick(id, known.list) : null,
+            });
             load(id);
           }}
         >

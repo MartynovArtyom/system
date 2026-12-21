@@ -859,6 +859,43 @@ describe('выбор и смена модели (3.19)', () => {
     }
   });
 
+  it('свой выбор чата: выбор открывается с ним, список моделей того же подключения грузится сразу, смена модели внутри подключения', async () => {
+    const fake = new FakeChats();
+    const chat = fake.addChat();
+    chat.connectionId = 'conn-b';
+    chat.model = 'm-b1';
+    const llm = new FakeLlm();
+    const { context, page, errors } = await open(fake, `/cabinet/comp/chats/${chat.id}`, 'master', undefined, llm);
+    try {
+      await expect.poll(() => source(page)).toBe('own');
+      expect(llm.modelCalls).toEqual([]);
+      await page.getByTestId('chat-model-change').click();
+      await expect.poll(() => page.getByTestId('chat-model-connection').inputValue()).toBe('conn-b');
+      const select = page.getByTestId('chat-model-select');
+      await expect.poll(() => select.locator('option').evaluateAll((os) => os.map((o) => (o as HTMLOptionElement).value))).toEqual(['m-b1', 'm-b2']);
+      expect(await select.inputValue()).toBe('m-b1');
+      await select.selectOption('m-b2');
+      await page.getByTestId('chat-model-save').click();
+      await expect.poll(() => current(page).innerText()).toBe(`m-b2 · Second — ${entry('chatModelOwn').en}`);
+      expect(fake.requests.filter((r) => r.method === 'PUT').map((r) => r.body)).toEqual([{ connectionId: 'conn-b', model: 'm-b2' }]);
+      // Открыли выбор ещё раз — к поставщику не идём повторно; ушли на другое подключение и вернулись —
+      // модель стоит сразу, «Применить» сохраняет её.
+      await page.getByTestId('chat-model-change').click();
+      await expect.poll(() => select.inputValue()).toBe('m-b2');
+      await page.getByTestId('chat-model-connection').selectOption('conn-main');
+      await expect.poll(() => select.inputValue()).toBe('m-main');
+      await page.getByTestId('chat-model-connection').selectOption('conn-b');
+      expect(await select.inputValue()).toBe('m-b2');
+      expect(llm.modelCalls).toEqual(['conn-b', 'conn-main']);
+      await page.getByTestId('chat-model-save').click();
+      await expect.poll(() => fake.requests.filter((r) => r.method === 'PUT').length).toBe(2);
+      expect(await page.getByTestId('chat-model-error').count()).toBe(0);
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
   it('отказ на смену — причина рядом, выбор остаётся; «Отмена» закрывает выбор', async () => {
     const fake = new FakeChats();
     const chat = fake.addChat();

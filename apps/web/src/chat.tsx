@@ -46,6 +46,7 @@ import {
   ModelPicker,
   PROVIDER_REASONS,
   useConnections,
+  useModelCache,
   type ChoiceError,
   type PickerValue,
 } from "./chat-model";
@@ -300,6 +301,7 @@ function CreateChat({ onClose }: { onClose: () => void }): ReactNode {
   const [error, setError] = useState<ChoiceError | null>(null);
   const [pick, setPick] = useState<PickerValue>(EMPTY_PICK);
   const { conns } = useConnections();
+  const modelCache = useModelCache();
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent): void => {
       if (e.key === "Escape") onClose();
@@ -355,6 +357,7 @@ function CreateChat({ onClose }: { onClose: () => void }): ReactNode {
             error: "chat-create-model-error",
           }}
           conns={conns}
+          cache={modelCache}
           value={pick}
           onChange={(v) => {
             setPick(v);
@@ -1084,6 +1087,7 @@ function ChatModelBar({
 }): ReactNode {
   const { tr } = useApp();
   const { conns } = useConnections();
+  const modelCache = useModelCache();
   const [pick, setPick] = useState<PickerValue>(EMPTY_PICK);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ChoiceError | null>(null);
@@ -1201,6 +1205,7 @@ function ChatModelBar({
               error: "chat-model-list-error",
             }}
             conns={conns}
+            cache={modelCache}
             value={pick}
             onChange={(v) => {
               setPick(v);
