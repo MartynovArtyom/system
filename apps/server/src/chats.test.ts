@@ -1,0 +1,1160 @@
+// Сервер чата (карточка 3.4, договор #186 7904831906). Шов 3.1 и слой моделей 3.2 здесь подменены: хранение
+// в памяти с теми же правилами (только владелец, чужое = несуществующее, запертое хранилище), поставщик — сценарий.
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { createHandler } from './app.js';
+import { CHAT_SYSTEM_PROMPT } from './chat-prompt.js';
+import {
+  PersonalClosedError,
+  periodOf,
+  type Agent,
+  type Chat,
+  type ChatError,
+  type ChatMessage,
+  type ChatPage,
+  type ChatResult,
+  type Chats,
+  type LimitPeriod,
+  type MessagePage,
+  type MessagePart,
+  type MessagePatch,
+  type MessageStatus,
+  type ModelChoiceInput,
+  type NewMessage,
+  type Responder,
+  type SpendGate,
+} from '@system/db';
+import {
+  CHAT_LIMITS,
+  createChatRoutes,
+  interruptLeftovers,
+  textOf,
+  type ChatActor,
+  type ChatRoutes,
+  type ChoiceCheck,
+  type ModelEvent,
+  type ModelGateway,
+  type ModelRequest,
+  type PickResult,
+  type SpendEntry,
+} from './chats.js';
+import { stubWhoAmI } from './whoami-stub.test.js';
+
+const SHA = '0123456789abcdef0123456789abcdef01234567';
+const POLL_MS = 300;
+const FLUSH_MS = 200;
+
+function must<T>(v: T | undefined): T {
+  if (v === undefined) throw new Error('тест: значения нет');
+  return v;
+}
+
+const fail = (error: ChatError) => ({ ok: false as const, error });
+const okv = <T>(value: T): ChatResult<T> => ({ ok: true as const, value });
+
+class FakeStore implements Chats {
+  locked = false;
+  agents: Agent[] = [];
+  chats: Chat[] = [];
+  messages: ChatMessage[] = [];
+  updates: { id: string; patch: MessagePatch; at: number }[] = [];
+  interrupted = 0;
+  private n = 0;
+  private id(p: string): string {
+    return `${p}-${++this.n}`;
+  }
+  private chatOf(actor: ChatActor, chatId: string): Chat | undefined {
+    return this.chats.find((c) => c.id === chatId && c.ownerId === actor.id);
+  }
+  private seal(): void {
+    if (this.locked) throw new PersonalClosedError();
+  }
+  async defaultAgent(actor: ChatActor): Promise<Agent> {
+    let a = this.agents.find((x) => x.ownerId === actor.id && x.isDefault);
+    if (!a) {
+      a = { id: this.id('agent'), ownerId: actor.id, name: 'agent', isDefault: true, connectionId: null, model: null, createdAt: new Date() };
+      this.agents.push(a);
+    }
+    return a;
+  }
+  async createAgent(): Promise<ChatResult<Agent>> {
+    return fail('forbidden');
+  }
+  async listAgents(actor: ChatActor): Promise<Agent[]> {
+    return this.agents.filter((a) => a.ownerId === actor.id);
+  }
+  /** Свой выбор модели: подключения человека (как llm_connection.ownerId). */
+  connections = new Map<string, string>([['conn-a', 'alice'], ['conn-b', 'alice'], ['conn-bob', 'bob']]);
+  modelChanges: { chatId: string; choice: { connectionId: string; model: string } | null }[] = [];
+  async createChat(
+    actor: ChatActor,
+    input: { readonly agentId?: unknown; readonly title?: unknown; readonly connectionId?: unknown; readonly model?: unknown } = {},
+  ): Promise<ChatResult<Chat>> {
+    this.seal();
+    if (typeof input.connectionId === 'string' && this.connections.get(input.connectionId) !== actor.id) return fail('unknown-connection');
+    const agentId = typeof input.agentId === 'string' ? input.agentId : (await this.defaultAgent(actor)).id;
+    if (!this.agents.some((a) => a.id === agentId && a.ownerId === actor.id)) return fail('bad-agent');
+    const c: Chat = {
+      id: this.id('chat'),
+      ownerId: actor.id,
+      agentId,
+      personal: true,
+      title: typeof input.title === 'string' ? input.title : null,
+      titleHidden: false,
+      connectionId: typeof input.connectionId === 'string' ? input.connectionId : null,
+      model: typeof input.model === 'string' ? input.model : null,
+      createdAt: new Date(),
+      lastMessageAt: null,
+    };
+    this.chats.push(c);
+    return okv(c);
+  }
+  async setChatModel(actor: ChatActor, chatId: string, choice: ModelChoiceInput | null): Promise<ChatResult<Chat>> {
+    const i = this.chats.findIndex((c) => c.id === chatId && c.ownerId === actor.id);
+    const cur = this.chats[i];
+    if (!cur) return fail('not-found');
+    if (choice !== null && this.connections.get(String(choice.connectionId)) !== actor.id) return fail('unknown-connection');
+    const next = { connectionId: (choice?.connectionId as string | undefined) ?? null, model: (choice?.model as string | undefined) ?? null };
+    if (cur.connectionId !== next.connectionId || cur.model !== next.model) {
+      this.modelChanges.push({ chatId, choice: choice === null ? null : (next as { connectionId: string; model: string }) });
+    }
+    const c = { ...cur, ...next };
+    this.chats[i] = c;
+    return okv(c);
+  }
+  async listChats(actor: ChatActor, options: { readonly cursor?: string; readonly limit?: number } = {}): Promise<ChatResult<ChatPage>> {
+    const limit = options.limit ?? 50;
+    const mine = this.chats.filter((c) => c.ownerId === actor.id).reverse();
+    const start = options.cursor ? Number(options.cursor) : 0;
+    const page = mine.slice(start, start + limit).map((c) => (this.locked && c.title !== null ? { ...c, title: null, titleHidden: true } : c));
+    return okv({ chats: page, nextCursor: start + limit < mine.length ? String(start + limit) : null });
+  }
+  async getChat(actor: ChatActor, chatId: string): Promise<ChatResult<Chat>> {
+    const c = this.chatOf(actor, chatId);
+    return c ? okv(c) : fail('not-found');
+  }
+  async appendMessage(actor: ChatActor, chatId: string, m: NewMessage): Promise<ChatResult<{ id: string; seq: number }>> {
+    if (!this.chatOf(actor, chatId)) return fail('not-found');
+    this.seal();
+    const seq = this.messages.filter((x) => x.chatId === chatId).length + 1;
+    const r = (m.responder ?? { connectionId: null, provider: null, model: null }) as Responder;
+    const msg: ChatMessage = {
+      id: this.id('msg'),
+      chatId,
+      seq,
+      role: m.role as ChatMessage['role'],
+      authorId: m.role === 'person' ? actor.id : null,
+      status: (m.status ?? 'done') as MessageStatus,
+      errorReason: (m.errorReason ?? null) as ChatMessage['errorReason'],
+      responder: r,
+      usage: { input: null, output: null, extra: null },
+      formatVersion: 1,
+      parts: m.parts as MessagePart[],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    this.messages.push(msg);
+    return okv({ id: msg.id, seq });
+  }
+  async updateMessage(actor: ChatActor, messageId: string, patch: MessagePatch): Promise<ChatResult<ChatMessage>> {
+    const i = this.messages.findIndex((m) => m.id === messageId && this.chatOf(actor, m.chatId));
+    const cur = this.messages[i];
+    if (!cur) return fail('not-found');
+    if (cur.status !== 'streaming') return fail('finished');
+    this.updates.push({ id: messageId, patch, at: Date.now() });
+    const next: ChatMessage = {
+      ...cur,
+      ...(patch.parts !== undefined ? { parts: patch.parts as MessagePart[] } : {}),
+      ...(patch.status !== undefined ? { status: patch.status as MessageStatus } : {}),
+      ...(patch.errorReason !== undefined ? { errorReason: patch.errorReason as ChatMessage['errorReason'] } : {}),
+      ...(patch.usage !== undefined ? { usage: patch.usage as ChatMessage['usage'] } : {}),
+    };
+    this.messages[i] = next;
+    return okv(next);
+  }
+  async readMessages(actor: ChatActor, chatId: string, options: { readonly before?: number; readonly limit?: number } = {}): Promise<ChatResult<MessagePage>> {
+    if (!this.chatOf(actor, chatId)) return fail('not-found');
+    this.seal();
+    const limit = options.limit ?? 50;
+    const all = this.messages.filter((m) => m.chatId === chatId && (options.before === undefined || m.seq < options.before)).sort((a, b) => b.seq - a.seq);
+    const page = all.slice(0, limit);
+    const last = page[page.length - 1];
+    return okv({ messages: page, nextBefore: all.length > limit && last ? last.seq : null });
+  }
+  async getMessage(actor: ChatActor, chatId: string, messageId: string): Promise<ChatResult<ChatMessage>> {
+    const m = this.messages.find((x) => x.id === messageId && x.chatId === chatId && this.chatOf(actor, chatId));
+    return m ? okv(m) : fail('not-found');
+  }
+  async interruptStreaming(): Promise<number> {
+    let n = 0;
+    this.messages = this.messages.map((m) => (m.status === 'streaming' ? (n++, { ...m, status: 'error' as const, errorReason: 'interrupted' as const }) : m));
+    this.interrupted += n;
+    return n;
+  }
+}
+
+/** Поставщик-сценарий: куски с паузой; слушает signal; записывает запросы и обрывы. */
+class FakeModels implements ModelGateway {
+  pickError: 'no-connection' | 'no-model' | null = null;
+  locked = false;
+  chunks: string[] = ['При', 'вет', '!'];
+  delayMs = 0;
+  /** Итог после кусков: null — поток просто кончается. */
+  end: ModelEvent | null = { type: 'done', usage: { input: 10, output: 3, extra: null } };
+  throwAt: number | null = null;
+  requests: ModelRequest[] = [];
+  aborted = 0;
+  closed = 0;
+  /** Модели подключений у поставщика (проверка выбора). */
+  lists = new Map<string, string[]>([
+    ['conn-a', ['model-a', 'model-a2']],
+    ['conn-b', ['model-b']],
+    ['conn-bob', ['model-x']],
+  ]);
+  /** Отказ поставщика при проверке выбора (HttpError 502/429 настоящего слоя). */
+  checkThrows: Error | null = null;
+  checks: { actor: string; connectionId: string; model: string }[] = [];
+  /** Как настоящий слой: свой выбор чата (удалённое подключение — no-connection), иначе умолчание. */
+  async pick(_actor: ChatActor, chat: Chat): Promise<PickResult> {
+    if (chat.model !== null) {
+      if (chat.connectionId === null) return { ok: false, error: 'no-connection' };
+      return { ok: true, target: { connectionId: chat.connectionId, provider: chat.connectionId === 'conn-b' ? 'anthropic' : 'openai', model: chat.model } };
+    }
+    if (this.pickError) return { ok: false, error: this.pickError };
+    return { ok: true, target: { connectionId: 'conn-1', provider: 'openai-compatible', model: 'stub-fast' } };
+  }
+  async check(actor: ChatActor, connectionId: string, model: string): Promise<ChoiceCheck> {
+    this.checks.push({ actor: actor.id, connectionId, model });
+    if (this.checkThrows) throw this.checkThrows;
+    if (!(connectionId === 'conn-bob' ? actor.id === 'bob' : actor.id === 'alice') || !this.lists.has(connectionId)) return 'unknown-connection';
+    if (this.limit && !this.priced) return 'no-price';
+    return this.lists.get(connectionId)?.includes(model) ? 'ok' : 'unknown-model';
+  }
+  /** Подключения, к которым открыт ответ (карточка 3.8: к другому поставщику Система сама не уходит). */
+  opened: string[] = [];
+  /** Подключение, которое отказывает этой причиной (поставщик не отвечает и т. п.). */
+  failing: { connectionId: string; reason: 'provider-unavailable' | 'no-funds' } | null = null;
+  async open(_actor: ChatActor, target: { connectionId: string }): Promise<(request: ModelRequest, signal: AbortSignal) => AsyncIterable<ModelEvent>> {
+    if (this.locked) throw new PersonalClosedError();
+    this.opened.push(target.connectionId);
+    const failing = this.failing?.connectionId === target.connectionId ? this.failing.reason : null;
+    if (failing) {
+      return async function* (request) {
+        void request;
+        yield { type: 'error', reason: failing };
+      };
+    }
+    return (request, signal) => this.stream(request, signal);
+  }
+  /** Лимит трат (3.9) на всех подключениях; null — лимита нет. Расход каждого записанного ответа — cost µUSD. */
+  limit: { amount: number; period: LimitPeriod } | null = null;
+  priced = true;
+  cost = 1;
+  recorded: SpendEntry[] = [];
+  spendChecks: Date[] = [];
+  /** Как шов: израсходовано в периоде момента at по записям этого подключения. */
+  async spend(_actor: ChatActor, target: { connectionId: string }, at: Date): Promise<SpendGate> {
+    this.spendChecks.push(at);
+    if (!this.limit) return { limit: null, priced: this.priced };
+    const { start, end } = periodOf(at, this.limit.period, 'UTC');
+    const spent = this.recorded.filter((e) => e.target.connectionId === target.connectionId && e.at >= start && e.at < end).length * this.cost;
+    return {
+      limit: { amount: this.limit.amount, period: this.limit.period, currency: 'USD', spent, periodStart: start, resetsAt: end, reached: spent >= this.limit.amount },
+      priced: this.priced,
+    };
+  }
+  async record(_actor: ChatActor, entry: SpendEntry): Promise<void> {
+    this.recorded.push(entry);
+  }
+  private async *stream(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent> {
+    this.requests.push(request);
+    signal.addEventListener('abort', () => this.aborted++);
+    try {
+      for (let i = 0; i < this.chunks.length; i++) {
+        if (this.delayMs > 0) await sleep(this.delayMs, signal);
+        if (signal.aborted) {
+          yield { type: 'stopped', parts: [], usage: { input: 10, output: i, extra: null } };
+          return;
+        }
+        if (this.throwAt === i) throw new Error('сеть');
+        yield { type: 'text', text: this.chunks[i] ?? '' };
+      }
+      if (this.end) yield this.end;
+    } finally {
+      this.closed++;
+    }
+  }
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener('abort', () => {
+      clearTimeout(t);
+      resolve();
+    });
+  });
+}
+
+let store: FakeStore;
+let models: FakeModels;
+let chats: ChatRoutes;
+let server: Server;
+let base: string;
+let bare: Server;
+let bareBase: string;
+
+beforeAll(async () => {
+  bare = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI }));
+  await new Promise<void>((r) => bare.listen(0, '127.0.0.1', r));
+  bareBase = `http://127.0.0.1:${(bare.address() as AddressInfo).port}`;
+});
+beforeEach(async () => {
+  if (server) await new Promise<void>((r) => server.close(() => r()));
+  store = new FakeStore();
+  models = new FakeModels();
+  chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
+  server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+afterAll(async () => {
+  await chats.idle();
+  await new Promise<void>((r) => server.close(() => r()));
+  await new Promise<void>((r) => bare.close(() => r()));
+});
+
+const ALICE = 'employee:alice';
+const BOB = 'employee:bob';
+const MASTER = 'master';
+const cookie = (who: string | null): Record<string, string> => ({ cookie: `system-stub-user=${who ?? 'nobody!'}` });
+const get = (who: string | null, path: string, at = base): Promise<Response> => fetch(at + path, { headers: cookie(who) });
+const post = (who: string | null, path: string, body: unknown = {}, at = base): Promise<Response> =>
+  fetch(at + path, { method: 'POST', body: JSON.stringify(body), headers: { ...cookie(who), origin: at, 'Content-Type': 'application/json' } });
+
+async function newChat(who = ALICE): Promise<string> {
+  const r = await post(who, '/api/chats', {});
+  expect(r.status).toBe(201);
+  return ((await r.json()) as { chat: { id: string } }).chat.id;
+}
+
+interface Sent {
+  person: { id: string; seq: number };
+  agent: { id: string; seq: number; status: string; provider: string; model: string };
+}
+async function send(chatId: string, text = 'Привет', who = ALICE): Promise<Sent> {
+  const r = await post(who, `/api/chats/${chatId}/messages`, { text });
+  expect(r.status).toBe(202);
+  return (await r.json()) as Sent;
+}
+
+interface Update {
+  position: number;
+  text: string;
+  status: string;
+  errorReason: string | null;
+  provider: string | null;
+  model: string | null;
+  reset: boolean;
+}
+async function poll(chatId: string, messageId: string, after: number, who = ALICE): Promise<Update> {
+  const r = await get(who, `/api/chats/${chatId}/messages/${messageId}/updates?after=${after}`);
+  expect(r.status).toBe(200);
+  return (await r.json()) as Update;
+}
+
+/** Как браузер: спрашивает «что нового», пока ответ идёт; возвращает весь текст и итог. */
+async function readAll(chatId: string, messageId: string, who = ALICE): Promise<{ text: string; last: Update; calls: number }> {
+  let text = '';
+  let position = 0;
+  let calls = 0;
+  for (;;) {
+    const u = await poll(chatId, messageId, position, who);
+    calls++;
+    text = u.reset ? u.text : text + u.text;
+    position = u.position;
+    if (u.status !== 'streaming') return { text, last: u, calls };
+  }
+}
+
+describe('чат: вход, наличие шва, методы', () => {
+  it('без входа — 401 not-signed-in на все адреса', async () => {
+    for (const r of [
+      await get(null, '/api/agents'),
+      await get(null, '/api/chats'),
+      await post(null, '/api/chats'),
+      await get(null, '/api/chats/c1'),
+      await get(null, '/api/chats/c1/messages'),
+      await post(null, '/api/chats/c1/messages', { text: 'x' }),
+      await get(null, '/api/chats/c1/messages/m1/updates'),
+      await post(null, '/api/chats/c1/stop'),
+    ]) {
+      expect(r.status).toBe(401);
+      expect(await r.json()).toEqual({ error: 'not-signed-in' });
+    }
+  });
+
+  it('без шва чата и слоя моделей — 503', async () => {
+    const r = await get(ALICE, '/api/chats', bareBase);
+    expect(r.status).toBe(503);
+    expect(r.headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('чужой метод — 405 с Allow; чужой Origin у отправки — 403', async () => {
+    const r = await fetch(`${base}/api/chats/c1/messages`, { method: 'DELETE', headers: { ...cookie(ALICE), origin: base } });
+    expect(r.status).toBe(405);
+    expect(r.headers.get('allow')).toBe('GET, POST');
+    const foreign = await fetch(`${base}/api/chats/c1/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ text: 'x' }),
+      headers: { ...cookie(ALICE), origin: 'https://evil.example', 'Content-Type': 'application/json' },
+    });
+    expect(foreign.status).toBe(403);
+    expect(models.requests).toEqual([]);
+  });
+});
+
+describe('агенты и чаты', () => {
+  it('агент по умолчанию создаётся при первом запросе, список не пуст', async () => {
+    const r = await get(ALICE, '/api/agents');
+    expect(r.status).toBe(200);
+    const { agents } = (await r.json()) as { agents: { isDefault: boolean; connectionId: unknown; model: unknown }[] };
+    expect(agents).toHaveLength(1);
+    expect(agents[0]).toMatchObject({ isDefault: true, connectionId: null, model: null });
+    await get(ALICE, '/api/agents');
+    expect(store.agents).toHaveLength(1);
+  });
+
+  it('создание, чтение, список новых сверху с курсором', async () => {
+    const r = await post(ALICE, '/api/chats', { title: '  План  ' });
+    expect(r.status).toBe(201);
+    const { chat } = (await r.json()) as { chat: Record<string, unknown> };
+    expect(chat).toMatchObject({ title: 'План', personal: true, lastMessageAt: null, runningMessageId: null });
+    expect(typeof chat['createdAt']).toBe('string');
+    const one = await get(ALICE, `/api/chats/${String(chat['id'])}`);
+    expect(((await one.json()) as { chat: unknown }).chat).toEqual(chat);
+
+    const second = await newChat();
+    const page = (await (await get(ALICE, '/api/chats?limit=1')).json()) as { chats: { id: string }[]; nextCursor: string; titlesLocked: boolean };
+    expect(page.chats.map((c) => c.id)).toEqual([second]);
+    expect(page.titlesLocked).toBe(false);
+    const rest = (await (await get(ALICE, `/api/chats?limit=1&cursor=${page.nextCursor}`)).json()) as { chats: { id: string }[]; nextCursor: null };
+    expect(rest.chats.map((c) => c.id)).toEqual([chat['id']]);
+    expect(rest.nextCursor).toBeNull();
+  });
+
+  it('неверные поля — 400 с field', async () => {
+    for (const [body, field] of [
+      [{ title: '' }, 'title'],
+      [{ title: 'x'.repeat(201) }, 'title'],
+      [{ agentId: 5 }, 'agentId'],
+      [{ agentId: '../x' }, 'agentId'],
+    ] as const) {
+      const r = await post(ALICE, '/api/chats', body);
+      expect(r.status).toBe(400);
+      expect(await r.json()).toEqual({ error: 'bad-request', field });
+    }
+    expect((await get(ALICE, '/api/chats?limit=0')).status).toBe(400);
+    expect((await get(ALICE, '/api/chats?limit=abc')).status).toBe(400);
+    expect((await post(ALICE, '/api/chats', { agentId: 'agent-404' })).status).toBe(404);
+  });
+
+  it('при запертом хранилище — названий нет, titlesLocked; новый чат — 423', async () => {
+    await post(ALICE, '/api/chats', { title: 'Тайна' });
+    store.locked = true;
+    const page = (await (await get(ALICE, '/api/chats')).json()) as { chats: { title: unknown }[]; titlesLocked: boolean };
+    expect(page.titlesLocked).toBe(true);
+    expect(page.chats.every((c) => c.title === null)).toBe(true);
+    const r = await post(ALICE, '/api/chats', {});
+    expect(r.status).toBe(423);
+    expect(await r.json()).toEqual({ error: 'personal-closed' });
+  });
+});
+
+describe('Т11.04, Т08.22: чужой чат отвечает как несуществующий', () => {
+  it('другой человек и Мастер получают тот же 404 на все адреса чужого чата', async () => {
+    const chatId = await newChat(ALICE);
+    const sent = await send(chatId);
+    await readAll(chatId, sent.agent.id);
+    const missing = 'chat-404';
+    for (const who of [BOB, MASTER]) {
+      for (const id of [chatId, missing]) {
+        for (const r of [
+          await get(who, `/api/chats/${id}`),
+          await get(who, `/api/chats/${id}/messages`),
+          await post(who, `/api/chats/${id}/messages`, { text: 'чужое' }),
+          await get(who, `/api/chats/${id}/messages/${sent.agent.id}/updates?after=0`),
+          await post(who, `/api/chats/${id}/stop`),
+        ]) {
+          expect(r.status).toBe(404);
+          expect(await r.json()).toEqual({ error: 'not-found' });
+        }
+      }
+      const list = (await (await get(who, '/api/chats')).json()) as { chats: unknown[] };
+      expect(list.chats).toEqual([]);
+    }
+    expect(models.requests).toHaveLength(1);
+  });
+
+  it('чужой идущий ответ: «что нового» и «стоп» чужим не отвечают и ответ не останавливают', async () => {
+    models.delayMs = 40;
+    models.chunks = Array.from({ length: 10 }, (_, i) => `w${i} `);
+    const chatId = await newChat(ALICE);
+    const sent = await send(chatId);
+    expect((await get(BOB, `/api/chats/${chatId}/messages/${sent.agent.id}/updates?after=0`)).status).toBe(404);
+    expect((await post(BOB, `/api/chats/${chatId}/stop`)).status).toBe(404);
+    const { last } = await readAll(chatId, sent.agent.id);
+    expect(last.status).toBe('done');
+  });
+});
+
+describe('отправка и доставка ответа', () => {
+  it('Т01.06: 202 сразу, ответ по кускам, итог done, расход и модель записаны', async () => {
+    const chatId = await newChat();
+    const sent = await send(chatId, 'Как дела?');
+    expect(sent.person.seq).toBe(1);
+    expect(sent.agent).toMatchObject({ seq: 2, status: 'streaming', provider: 'openai-compatible', model: 'stub-fast' });
+    const { text, last } = await readAll(chatId, sent.agent.id);
+    expect(text).toBe('Привет!');
+    expect(last).toMatchObject({ status: 'done', errorReason: null, provider: 'openai-compatible', model: 'stub-fast', position: 7 });
+    await chats.idle();
+    const stored = must(store.messages.find((m) => m.id === sent.agent.id));
+    expect(stored.status).toBe('done');
+    expect(textOf(stored.parts)).toBe('Привет!');
+    const final = must(store.updates.filter((u) => u.id === sent.agent.id).at(-1));
+    expect(final.patch).toMatchObject({ status: 'done', usage: { input: 10, output: 3, extra: null } });
+  });
+
+  it('Т07.05, Т07.06: запрос к модели — общая подсказка и история чата по порядку, без инструментов', async () => {
+    const chatId = await newChat();
+    await readAll(chatId, (await send(chatId, 'Первое')).agent.id);
+    await chats.idle();
+    await readAll(chatId, (await send(chatId, 'Второе')).agent.id);
+    const req = must(models.requests[1]);
+    expect(req.system).toBe(CHAT_SYSTEM_PROMPT);
+    expect(Object.keys(req).sort()).toEqual(['messages', 'system']);
+    expect(req.messages.map((m) => [m.role, textOf(m.parts)])).toEqual([
+      ['person', 'Первое'],
+      ['agent', 'Привет!'],
+      ['person', 'Второе'],
+    ]);
+  });
+
+  it('пустой ответ с ошибкой в историю модели не идёт', async () => {
+    const chatId = await newChat();
+    models.chunks = [];
+    models.end = { type: 'error', reason: 'rate-limited' };
+    await readAll(chatId, (await send(chatId, 'Раз')).agent.id);
+    await chats.idle();
+    models.chunks = ['ок'];
+    models.end = { type: 'done' };
+    await readAll(chatId, (await send(chatId, 'Два')).agent.id);
+    expect(must(models.requests[1]).messages.map((m) => textOf(m.parts))).toEqual(['Раз', 'Два']);
+  });
+
+  it('Т02.03: нет подключения или модели — 409, ничего не сохранено, к поставщику не ушло', async () => {
+    const chatId = await newChat();
+    for (const error of ['no-connection', 'no-model'] as const) {
+      models.pickError = error;
+      const r = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Привет' });
+      expect(r.status).toBe(409);
+      expect(await r.json()).toEqual({ error });
+    }
+    expect(store.messages).toEqual([]);
+    expect(models.requests).toEqual([]);
+    // Чат не остался занятым.
+    models.pickError = null;
+    await readAll(chatId, (await send(chatId)).agent.id);
+  });
+
+  it('запертое хранилище — 423 personal-closed, ничего не сохранено', async () => {
+    const chatId = await newChat();
+    store.locked = true;
+    const r = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Привет' });
+    expect(r.status).toBe(423);
+    expect(await r.json()).toEqual({ error: 'personal-closed' });
+    expect(store.messages).toEqual([]);
+    expect(models.requests).toEqual([]);
+  });
+
+  it('неверный текст — 400 field text', async () => {
+    const chatId = await newChat();
+    for (const body of [{}, { text: '' }, { text: '   ' }, { text: 7 }, { text: 'я'.repeat(CHAT_LIMITS.textMax + 1) }]) {
+      const r = await post(ALICE, `/api/chats/${chatId}/messages`, body);
+      expect(r.status).toBe(400);
+      expect(await r.json()).toEqual({ error: 'bad-request', field: 'text' });
+    }
+    // Предельная длина проходит.
+    await readAll(chatId, (await send(chatId, 'я'.repeat(CHAT_LIMITS.textMax))).agent.id);
+  });
+
+  it('ошибка поставщика — status error с причиной; неизвестная причина и обрыв сети — other', async () => {
+    const chatId = await newChat();
+    models.end = { type: 'error', reason: 'bad-key' };
+    let r = await readAll(chatId, (await send(chatId)).agent.id);
+    expect(r.last).toMatchObject({ status: 'error', errorReason: 'bad-key' });
+    expect(r.text).toBe('Привет!');
+    await chats.idle();
+    models.end = { type: 'error', reason: 'что-то своё' as never };
+    r = await readAll(chatId, (await send(chatId)).agent.id);
+    expect(r.last.errorReason).toBe('other');
+    await chats.idle();
+    models.end = { type: 'done' };
+    models.throwAt = 1;
+    r = await readAll(chatId, (await send(chatId)).agent.id);
+    expect(r.last).toMatchObject({ status: 'error', errorReason: 'other' });
+    expect(r.text).toBe('При');
+  });
+});
+
+describe('пределы', () => {
+  it('в чате один идущий ответ (409 busy), у человека не больше четырёх (429)', async () => {
+    models.delayMs = 50;
+    models.chunks = Array.from({ length: 20 }, () => '.');
+    const ids = [await newChat(), await newChat(), await newChat(), await newChat(), await newChat()];
+    const first = await send(must(ids[0]));
+    const busy = await post(ALICE, `/api/chats/${ids[0]}/messages`, { text: 'ещё' });
+    expect(busy.status).toBe(409);
+    expect(await busy.json()).toEqual({ error: 'busy' });
+    for (const id of ids.slice(1, 4)) await send(id);
+    const fifth = await post(ALICE, `/api/chats/${ids[4]}/messages`, { text: 'пятый' });
+    expect(fifth.status).toBe(429);
+    expect(fifth.headers.get('retry-after')).toBe('5');
+    // У другого человека свой счёт.
+    await send(await newChat(BOB), 'Привет', BOB);
+    // Стоп освобождает место: пятый чат проходит.
+    expect(await (await post(ALICE, `/api/chats/${ids[0]}/stop`)).json()).toEqual({ stopped: true, messageId: first.agent.id });
+    await send(must(ids[4]));
+  });
+
+  it('две одновременные отправки в один чат — одна 202, другая 409', async () => {
+    models.delayMs = 30;
+    const chatId = await newChat();
+    const [a, b] = await Promise.all([post(ALICE, `/api/chats/${chatId}/messages`, { text: 'a' }), post(ALICE, `/api/chats/${chatId}/messages`, { text: 'b' })]);
+    expect([a.status, b.status].sort()).toEqual([202, 409]);
+    expect(store.messages.filter((m) => m.role === 'person')).toHaveLength(1);
+  });
+});
+
+describe('Т05.24: стоп', () => {
+  it('обрывает запрос к поставщику, сказанное остаётся, ждущий запрос сразу получает stopped', async () => {
+    models.delayMs = 60;
+    models.chunks = Array.from({ length: 50 }, (_, i) => `слово ${i} `);
+    const chatId = await newChat();
+    const sent = await send(chatId);
+    let u = await poll(chatId, sent.agent.id, 0);
+    while (u.position < 10) u = await poll(chatId, sent.agent.id, u.position);
+    const waiting = poll(chatId, sent.agent.id, u.position);
+    const started = Date.now();
+    const r = await post(ALICE, `/api/chats/${chatId}/stop`);
+    expect(r.status).toBe(200);
+    expect(await r.json()).toEqual({ stopped: true, messageId: sent.agent.id });
+    const w = await waiting;
+    expect(w.status).toBe('stopped');
+    expect(Date.now() - started).toBeLessThan(POLL_MS);
+    await chats.idle();
+    expect(models.aborted).toBe(1);
+    expect(models.closed).toBe(1);
+    const stored = must(store.messages.find((m) => m.id === sent.agent.id));
+    expect(stored.status).toBe('stopped');
+    const said = textOf(stored.parts);
+    expect(said.length).toBeGreaterThanOrEqual(10);
+    expect(said).toBe((await readAll(chatId, sent.agent.id)).text);
+    expect(said.length).toBeLessThan(models.chunks.join('').length);
+    // Повторный стоп — без ошибки; чат снова свободен.
+    expect(await (await post(ALICE, `/api/chats/${chatId}/stop`)).json()).toEqual({ stopped: false, messageId: null });
+    models.delayMs = 0;
+    models.chunks = ['ок'];
+    expect((await readAll(chatId, (await send(chatId)).agent.id)).text).toBe('ок');
+  });
+});
+
+describe('Т05.05: «что нового» и продолжение после перезагрузки', () => {
+  it('пустой запрос ждёт и отвечает пустым; новый кусок приходит сразу', async () => {
+    models.delayMs = POLL_MS * 2;
+    models.chunks = ['a', 'b'];
+    const chatId = await newChat();
+    const sent = await send(chatId);
+    const t0 = Date.now();
+    const empty = await poll(chatId, sent.agent.id, 0);
+    expect(empty).toMatchObject({ text: '', position: 0, status: 'streaming', reset: false });
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(POLL_MS - 20);
+    const t1 = Date.now();
+    const first = await poll(chatId, sent.agent.id, 0);
+    expect(first.text).toBe('a');
+    expect(Date.now() - t1).toBeLessThan(POLL_MS * 2);
+    await post(ALICE, `/api/chats/${chatId}/stop`);
+  });
+
+  it('после «перезагрузки»: история отдаёт идущий ответ из памяти, показ продолжается с его позиции', async () => {
+    models.delayMs = 40;
+    models.chunks = Array.from({ length: 12 }, (_, i) => `${i};`);
+    const chatId = await newChat();
+    const sent = await send(chatId);
+    let u = await poll(chatId, sent.agent.id, 0);
+    while (u.position < 6) u = await poll(chatId, sent.agent.id, u.position);
+    // Перезагрузка: экран берёт чат и историю заново.
+    const chat = ((await (await get(ALICE, `/api/chats/${chatId}`)).json()) as { chat: { runningMessageId: string } }).chat;
+    expect(chat.runningMessageId).toBe(sent.agent.id);
+    const hist = (await (await get(ALICE, `/api/chats/${chatId}/messages`)).json()) as {
+      messages: { id: string; role: string; status: string; parts: { text: string }[]; position: number; provider: string; model: string }[];
+      nextBefore: null;
+    };
+    const live = must(hist.messages[0]);
+    expect(live).toMatchObject({ id: sent.agent.id, role: 'agent', status: 'streaming', provider: 'openai-compatible', model: 'stub-fast' });
+    expect(live.position).toBeGreaterThanOrEqual(6);
+    expect(hist.messages[1]).toMatchObject({ role: 'person', status: 'done', position: 6 });
+    let text = live.parts.map((p) => p.text).join('');
+    let pos = live.position;
+    for (;;) {
+      const n = await poll(chatId, sent.agent.id, pos);
+      text = n.reset ? n.text : text + n.text;
+      pos = n.position;
+      if (n.status !== 'streaming') break;
+    }
+    expect(text).toBe(models.chunks.join(''));
+    const after = ((await (await get(ALICE, `/api/chats/${chatId}`)).json()) as { chat: { runningMessageId: unknown; lastMessageAt: unknown } }).chat;
+    expect(after.runningMessageId).toBeNull();
+  });
+
+  it('позиция больше известной — reset и весь текст; неверная позиция — 400', async () => {
+    const chatId = await newChat();
+    const sent = await send(chatId);
+    await readAll(chatId, sent.agent.id);
+    const r = await poll(chatId, sent.agent.id, 999);
+    expect(r).toMatchObject({ reset: true, text: 'Привет!', position: 7, status: 'done' });
+    for (const bad of ['-1', 'x', '1.5']) {
+      const b = await get(ALICE, `/api/chats/${chatId}/messages/${sent.agent.id}/updates?after=${bad}`);
+      expect(b.status).toBe(400);
+      expect(await b.json()).toEqual({ error: 'bad-request', field: 'after' });
+    }
+  });
+
+  it('законченный ответ, которого уже нет в памяти, читается из базы', async () => {
+    const chatId = await newChat();
+    const sent = await send(chatId);
+    await readAll(chatId, sent.agent.id);
+    await chats.idle();
+    // Новый экземпляр сервера (как после перезапуска): памяти о ходе ответа нет.
+    const fresh = createChatRoutes({ whoAmI: stubWhoAmI, store, models, pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
+    const s2 = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats: fresh }));
+    await new Promise<void>((r) => s2.listen(0, '127.0.0.1', r));
+    const b2 = `http://127.0.0.1:${(s2.address() as AddressInfo).port}`;
+    const r = (await (await get(ALICE, `/api/chats/${chatId}/messages/${sent.agent.id}/updates?after=3`, b2)).json()) as Update;
+    expect(r).toMatchObject({ text: 'вет!', position: 7, status: 'done', model: 'stub-fast' });
+    expect((await get(BOB, `/api/chats/${chatId}/messages/${sent.agent.id}/updates?after=0`, b2)).status).toBe(404);
+    await new Promise<void>((r2) => s2.close(() => r2()));
+  });
+});
+
+describe('запись в базу и перезапуск', () => {
+  it('идущий ответ пишется не чаще раза в интервал и один раз в конце', async () => {
+    models.delayMs = 20;
+    models.chunks = Array.from({ length: 40 }, () => 'x');
+    const chatId = await newChat();
+    const sent = await send(chatId);
+    const started = Date.now();
+    await readAll(chatId, sent.agent.id);
+    await chats.idle();
+    const elapsed = Date.now() - started;
+    const writes = store.updates.filter((u) => u.id === sent.agent.id);
+    const mid = writes.filter((w) => w.patch.status === undefined);
+    expect(mid.length).toBeGreaterThanOrEqual(1);
+    expect(mid.length).toBeLessThanOrEqual(Math.ceil(elapsed / FLUSH_MS) + 1);
+    for (let i = 1; i < mid.length; i++) expect(must(mid[i]).at - must(mid[i - 1]).at).toBeGreaterThanOrEqual(FLUSH_MS - 30);
+    expect(writes.filter((w) => w.patch.status !== undefined)).toHaveLength(1);
+    expect(must(writes.at(-1)).patch.status).toBe('done');
+  });
+
+  it('при старте оборванные ответы получают interrupted, сказанное до записи остаётся', async () => {
+    models.delayMs = 30;
+    models.chunks = Array.from({ length: 30 }, () => 'y');
+    const chatId = await newChat();
+    const sent = await send(chatId);
+    await new Promise((r) => setTimeout(r, FLUSH_MS + 150));
+    const saved = textOf(must(store.messages.find((m) => m.id === sent.agent.id)).parts);
+    expect(saved.length).toBeGreaterThan(0);
+    // «Перезапуск»: новый сервер видит то, что в базе.
+    await interruptLeftovers(store);
+    expect(store.interrupted).toBe(1);
+    const m = must(store.messages.find((x) => x.id === sent.agent.id));
+    expect(m).toMatchObject({ status: 'error', errorReason: 'interrupted' });
+    expect(textOf(m.parts)).toBe(saved);
+    await post(ALICE, `/api/chats/${chatId}/stop`);
+    await chats.idle();
+  });
+
+  it('отметка при старте не бросает, даже если шов упал', async () => {
+    const broken = { interruptStreaming: () => Promise.reject(new Error('база недоступна')) } as unknown as Pick<Chats, 'interruptStreaming'>;
+    await expect(interruptLeftovers(broken)).resolves.toBeUndefined();
+  });
+});
+
+describe('Т05.03: история листается страницами', () => {
+  it('before и nextBefore доходят до первого сообщения', async () => {
+    const chatId = await newChat();
+    for (let i = 0; i < 4; i++) {
+      await readAll(chatId, (await send(chatId, `m${i}`)).agent.id);
+      await chats.idle();
+    }
+    const seqs: number[] = [];
+    let before: number | null = null;
+    for (;;) {
+      const q: string = before === null ? '?limit=3' : `?limit=3&before=${before}`;
+      const page = (await (await get(ALICE, `/api/chats/${chatId}/messages${q}`)).json()) as { messages: { seq: number }[]; nextBefore: number | null };
+      seqs.push(...page.messages.map((m) => m.seq));
+      before = page.nextBefore;
+      if (before === null) break;
+    }
+    expect(seqs).toEqual([8, 7, 6, 5, 4, 3, 2, 1]);
+    for (const q of ['?limit=201', '?limit=0', '?before=0', '?before=x']) {
+      expect((await get(ALICE, `/api/chats/${chatId}/messages${q}`)).status).toBe(400);
+    }
+  });
+});
+
+describe('3.7: своя модель у чата (Т02.08, Т02.09, Т02.23, Т02.24, Т02.25)', () => {
+  const put = (who: string | null, path: string, body: unknown): Promise<Response> =>
+    fetch(base + path, { method: 'PUT', body: JSON.stringify(body), headers: { ...cookie(who), origin: base, 'Content-Type': 'application/json' } });
+  const del = (who: string, path: string): Promise<Response> => fetch(base + path, { method: 'DELETE', headers: { ...cookie(who), origin: base } });
+  type ChatJson = { id: string; connectionId: string | null; model: string | null; connectionMissing: boolean };
+  const chatOf = async (r: Response): Promise<ChatJson> => ((await r.json()) as { chat: ChatJson }).chat;
+
+  it('создание с выбором: оба поля или ни одного; чужое подключение и модель не из списка — 400 с полем', async () => {
+    const r = await post(ALICE, '/api/chats', { connectionId: 'conn-a', model: 'model-a' });
+    expect(r.status).toBe(201);
+    expect(await chatOf(r)).toMatchObject({ connectionId: 'conn-a', model: 'model-a', connectionMissing: false });
+    const plain = await post(ALICE, '/api/chats', {});
+    expect(await chatOf(plain)).toMatchObject({ connectionId: null, model: null, connectionMissing: false });
+    const refusals: [unknown, number, unknown][] = [
+      [{ connectionId: 'conn-a' }, 400, { error: 'bad-request', field: 'model' }],
+      [{ model: 'model-a' }, 400, { error: 'bad-request', field: 'connectionId' }],
+      [{ connectionId: 'conn-a', model: '' }, 400, { error: 'bad-request', field: 'model' }],
+      [{ connectionId: 7, model: 'model-a' }, 400, { error: 'bad-request', field: 'connectionId' }],
+      [{ connectionId: 'conn-bob', model: 'model-x' }, 400, { error: 'unknown-connection', field: 'connectionId' }],
+      [{ connectionId: 'conn-none', model: 'model-x' }, 400, { error: 'unknown-connection', field: 'connectionId' }],
+      [{ connectionId: 'conn-a', model: 'model-b' }, 400, { error: 'unknown-model', field: 'model' }],
+    ];
+    const before = store.chats.length;
+    for (const [body, status, answer] of refusals) {
+      const x = await post(ALICE, '/api/chats', body);
+      expect(x.status, JSON.stringify(body)).toBe(status);
+      expect(await x.json()).toEqual(answer);
+    }
+    expect(store.chats.length).toBe(before);
+  });
+
+  it('смена и возврат к умолчанию; повтор без ошибки и без второй записи; чужой чат — 404 без обращения к поставщику', async () => {
+    const chatId = await newChat();
+    const r = await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-b', model: 'model-b' });
+    expect(r.status).toBe(200);
+    expect(await chatOf(r)).toMatchObject({ id: chatId, connectionId: 'conn-b', model: 'model-b', connectionMissing: false });
+    expect((await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-b', model: 'model-b' })).status).toBe(200);
+    expect(store.modelChanges).toHaveLength(1);
+    expect(await chatOf(await get(ALICE, `/api/chats/${chatId}`))).toMatchObject({ connectionId: 'conn-b', model: 'model-b' });
+
+    const checks = models.checks.length;
+    expect((await put(BOB, `/api/chats/${chatId}/model`, { connectionId: 'conn-bob', model: 'model-x' })).status).toBe(404);
+    expect((await del(BOB, `/api/chats/${chatId}/model`)).status).toBe(404);
+    expect(models.checks.length).toBe(checks);
+    expect((await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-a' })).status).toBe(400);
+    expect(await (await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-a', model: 'nope' })).json()).toEqual({ error: 'unknown-model', field: 'model' });
+
+    for (let i = 0; i < 2; i++) {
+      const d = await del(ALICE, `/api/chats/${chatId}/model`);
+      expect(d.status).toBe(200);
+      expect(await chatOf(d)).toMatchObject({ connectionId: null, model: null, connectionMissing: false });
+    }
+    expect(store.modelChanges).toEqual([
+      { chatId, choice: { connectionId: 'conn-b', model: 'model-b' } },
+      { chatId, choice: null },
+    ]);
+    expect((await post(ALICE, `/api/chats/${chatId}/model`, {})).status).toBe(405);
+    expect((await put(null, `/api/chats/${chatId}/model`, { connectionId: 'conn-a', model: 'model-a' })).status).toBe(401);
+  });
+
+  it('отказ поставщика при проверке — его код и причина; выбор не меняется', async () => {
+    const chatId = await newChat();
+    const { HttpError } = await import('./http.js');
+    models.checkThrows = new HttpError(502, { error: 'bad-key' });
+    const r = await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-a', model: 'model-a' });
+    expect(r.status).toBe(502);
+    expect(await r.json()).toEqual({ error: 'bad-key' });
+    models.checkThrows = new HttpError(429, { error: 'too-many' }, { 'Retry-After': '30' });
+    const t = await post(ALICE, '/api/chats', { connectionId: 'conn-a', model: 'model-a' });
+    expect(t.status).toBe(429);
+    expect(t.headers.get('retry-after')).toBe('30');
+    expect(store.modelChanges).toHaveLength(0);
+    // Хранилище заперто: проверка выбора расшифровывает ключ — 423, ничего не меняется.
+    models.checkThrows = new PersonalClosedError();
+    expect((await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-a', model: 'model-a' })).status).toBe(423);
+    expect(store.modelChanges).toHaveLength(0);
+  });
+
+  it('Т02.24, Т02.25: после смены новая модель получает всю историю, старые ответы остаются за прежней моделью', async () => {
+    const chatId = await newChat();
+    expect((await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-a', model: 'model-a' })).status).toBe(200);
+    models.chunks = ['Ответ A1'];
+    const a1 = await send(chatId, 'Вопрос 1');
+    expect(a1.agent).toMatchObject({ provider: 'openai', model: 'model-a' });
+    await readAll(chatId, a1.agent.id);
+    await chats.idle();
+    models.chunks = ['Ответ A2'];
+    await readAll(chatId, (await send(chatId, 'Вопрос 2')).agent.id);
+    await chats.idle();
+
+    expect((await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-b', model: 'model-b' })).status).toBe(200);
+    models.chunks = ['Ответ B'];
+    const b = await send(chatId, 'Вопрос 3');
+    expect(b.agent).toMatchObject({ provider: 'anthropic', model: 'model-b' });
+    expect((await readAll(chatId, b.agent.id)).last).toMatchObject({ provider: 'anthropic', model: 'model-b' });
+    await chats.idle();
+
+    // Запрос к Б несёт сообщения 1–2 и ответы А.
+    const toB = must(models.requests.at(-1));
+    expect(toB.messages.map((m) => [m.role, textOf(m.parts)])).toEqual([
+      ['person', 'Вопрос 1'],
+      ['agent', 'Ответ A1'],
+      ['person', 'Вопрос 2'],
+      ['agent', 'Ответ A2'],
+      ['person', 'Вопрос 3'],
+    ]);
+    // Каждый ответ — за своей моделью: в истории и в «что нового».
+    const page = (await (await get(ALICE, `/api/chats/${chatId}/messages`)).json()) as { messages: { role: string; provider: string | null; model: string | null }[] };
+    expect(page.messages.filter((m) => m.role === 'agent').map((m) => [m.provider, m.model])).toEqual([
+      ['anthropic', 'model-b'],
+      ['openai', 'model-a'],
+      ['openai', 'model-a'],
+    ]);
+    expect(await poll(chatId, a1.agent.id, 0)).toMatchObject({ provider: 'openai', model: 'model-a' });
+  });
+
+  it('смена во время идущего ответа принимается и действует со следующего ответа', async () => {
+    const chatId = await newChat();
+    models.delayMs = 40;
+    models.chunks = ['раз ', 'два ', 'три'];
+    const first = await send(chatId, 'Долгий');
+    expect(first.agent).toMatchObject({ provider: 'openai-compatible', model: 'stub-fast' });
+    const r = await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-b', model: 'model-b' });
+    expect(r.status).toBe(200);
+    const done = await readAll(chatId, first.agent.id);
+    expect(done.last).toMatchObject({ status: 'done', provider: 'openai-compatible', model: 'stub-fast' });
+    expect(done.text).toBe('раз два три');
+    await chats.idle();
+    models.delayMs = 0;
+    const next = await send(chatId, 'Следующий');
+    expect(next.agent).toMatchObject({ provider: 'anthropic', model: 'model-b' });
+    await readAll(chatId, next.agent.id);
+  });
+
+  it('Т02.39 (3.8, #206): основная не отвечает — причина в чате, ко второй сама не уходит; человек выбрал вторую — отвечает она', async () => {
+    const chatId = await newChat();
+    models.failing = { connectionId: 'conn-1', reason: 'provider-unavailable' };
+    const failed = await send(chatId, 'Есть кто?');
+    expect((await readAll(chatId, failed.agent.id)).last).toMatchObject({ status: 'error', errorReason: 'provider-unavailable' });
+    await chats.idle();
+    expect(models.opened).toEqual(['conn-1']);
+
+    expect((await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-b', model: 'model-b' })).status).toBe(200);
+    models.chunks = ['Ответ второй'];
+    const next = await send(chatId, 'А теперь?');
+    expect(next.agent).toMatchObject({ provider: 'anthropic', model: 'model-b' });
+    expect((await readAll(chatId, next.agent.id)).last).toMatchObject({ status: 'done', provider: 'anthropic', model: 'model-b' });
+    await chats.idle();
+    expect(models.opened).toEqual(['conn-1', 'conn-b']);
+  });
+
+  it('выбранное подключение удалено: чат показывает это, отправка — 409 no-connection, ничего не сохраняется', async () => {
+    const chatId = await newChat();
+    expect((await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-a', model: 'model-a' })).status).toBe(200);
+    // Как база после удаления подключения (SET NULL): модель осталась, подключения нет.
+    const i = store.chats.findIndex((c) => c.id === chatId);
+    store.chats[i] = { ...must(store.chats[i]), connectionId: null };
+    expect(await chatOf(await get(ALICE, `/api/chats/${chatId}`))).toMatchObject({ connectionId: null, model: 'model-a', connectionMissing: true });
+    const list = (await (await get(ALICE, '/api/chats')).json()) as { chats: ChatJson[] };
+    expect(list.chats.find((c) => c.id === chatId)).toMatchObject({ connectionMissing: true });
+    const before = store.messages.length;
+    const r = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Есть кто?' });
+    expect(r.status).toBe(409);
+    expect(await r.json()).toEqual({ error: 'no-connection' });
+    expect(store.messages.length).toBe(before);
+    expect(models.requests).toHaveLength(0);
+  });
+});
+
+describe('лимит трат на подключение (3.9, договор #214 7919982824, пп. 3–6; Т02.34, Т02.37, Т02.38)', () => {
+  const put = (who: string | null, path: string, body: unknown): Promise<Response> =>
+    fetch(base + path, { method: 'PUT', body: JSON.stringify(body), headers: { ...cookie(who), origin: base, 'Content-Type': 'application/json' } });
+
+  it('каждый закончившийся ответ — в учёт: расход поставщика, знаки запроса и ответа, момент', async () => {
+    const chatId = await newChat();
+    const sent = await send(chatId, 'Привет');
+    await readAll(chatId, sent.agent.id);
+    await chats.idle();
+    expect(models.recorded).toHaveLength(1);
+    const e = must(models.recorded[0]);
+    expect(e).toMatchObject({
+      target: { connectionId: 'conn-1', provider: 'openai-compatible', model: 'stub-fast' },
+      messageId: sent.agent.id,
+      usage: { input: 10, output: 3, extra: null },
+      inputChars: CHAT_SYSTEM_PROMPT.length + 'Привет'.length,
+      outputChars: 'Привет!'.length,
+      refusedBeforeStream: false,
+    });
+    expect(e.at).toBeInstanceOf(Date);
+  });
+
+  it('без расхода от поставщика — null (шов считает оценку); отказ сразу, без текста — отказ до потока', async () => {
+    const chatId = await newChat();
+    models.end = null; // поток кончился без итога — оборван
+    const cut = await send(chatId, 'Раз');
+    await readAll(chatId, cut.agent.id);
+    await chats.idle();
+    expect(models.recorded[0]).toMatchObject({ usage: null, outputChars: 'Привет!'.length, refusedBeforeStream: false });
+
+    models.failing = { connectionId: 'conn-1', reason: 'no-funds' };
+    const refused = await send(chatId, 'Два');
+    expect((await readAll(chatId, refused.agent.id)).last).toMatchObject({ status: 'error', errorReason: 'no-funds' });
+    await chats.idle();
+    expect(models.recorded[1]).toMatchObject({ usage: null, outputChars: 0, refusedBeforeStream: true });
+  });
+
+  it('стоп — расход того, что пришло, тоже в учёт', async () => {
+    const chatId = await newChat();
+    models.delayMs = 30;
+    const sent = await send(chatId);
+    await post(ALICE, `/api/chats/${chatId}/stop`);
+    await chats.idle();
+    expect(models.recorded).toHaveLength(1);
+    expect(models.recorded[0]).toMatchObject({ messageId: sent.agent.id, refusedBeforeStream: false });
+  });
+
+  it('лимит достигнут: оба сообщения сохранены, у ответа limit-reached, к поставщику ни одного запроса; в ответе — limit', async () => {
+    models.limit = { amount: 1, period: 'month' };
+    const chatId = await newChat();
+    const first = await send(chatId, 'Первый');
+    await readAll(chatId, first.agent.id);
+    await chats.idle();
+    expect(models.opened).toEqual(['conn-1']);
+
+    const r = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Второй' });
+    expect(r.status).toBe(202);
+    const body = (await r.json()) as Sent & { agent: { errorReason: string }; limit: Record<string, unknown> };
+    expect(body.agent).toMatchObject({ status: 'error', errorReason: 'limit-reached', provider: 'openai-compatible', model: 'stub-fast' });
+    expect(body.limit).toMatchObject({ amount: 1, period: 'month', currency: 'USD', spent: 1, reached: true });
+    expect(typeof body.limit['periodStart']).toBe('string');
+    expect(typeof body.limit['resetsAt']).toBe('string');
+    // Ни запроса к поставщику, ни к другому подключению; учёт не растёт.
+    expect(models.opened).toEqual(['conn-1']);
+    expect(models.requests).toHaveLength(1);
+    expect(models.recorded).toHaveLength(1);
+    const saved = store.messages.filter((m) => m.chatId === chatId);
+    expect(saved.map((m) => [m.role, m.status, m.errorReason])).toEqual([
+      ['person', 'done', null],
+      ['agent', 'done', null],
+      ['person', 'done', null],
+      ['agent', 'error', 'limit-reached'],
+    ]);
+    expect((await poll(chatId, body.agent.id, 0)).errorReason).toBe('limit-reached');
+    // Чат свободен: следующая отправка не «занято», а снова limit-reached.
+    const again = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Третий' });
+    expect(((await again.json()) as { agent: { errorReason: string } }).agent.errorReason).toBe('limit-reached');
+  });
+
+  it('продолжение само: лимит подняли или сняли — следующая отправка уходит к поставщику', async () => {
+    models.limit = { amount: 1, period: 'month' };
+    const chatId = await newChat();
+    await readAll(chatId, (await send(chatId)).agent.id);
+    await chats.idle();
+    expect(((await (await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'x' })).json()) as { agent: { status: string } }).agent.status).toBe('error');
+    models.limit = { amount: 2, period: 'month' };
+    const raised = await send(chatId, 'Подняли');
+    expect(raised.agent.status).toBe('streaming');
+    await readAll(chatId, raised.agent.id);
+    await chats.idle();
+    models.limit = null;
+    expect((await send(chatId, 'Сняли')).agent.status).toBe('streaming');
+    await chats.idle();
+    expect(models.requests).toHaveLength(3);
+  });
+
+  it('идущий ответ не обрывается; перерасход пишется целиком; две отправки у порога проходят обе, третья — limit-reached', async () => {
+    models.limit = { amount: 2, period: 'month' };
+    models.cost = 5;
+    models.delayMs = 20;
+    // Израсходовано 0 < 2: обе проходят без резерва (п. 6); каждая стоит 5 — перерасход 8.
+    const a = await send(await newChat(), 'А');
+    const b = await send(await newChat(), 'Б');
+    expect([a.agent.status, b.agent.status]).toEqual(['streaming', 'streaming']);
+    await chats.idle();
+    expect(models.recorded).toHaveLength(2);
+    expect(store.messages.filter((m) => m.role === 'agent').every((m) => m.status === 'done')).toBe(true);
+    const third = await post(ALICE, `/api/chats/${await newChat()}/messages`, { text: 'В' });
+    const body = (await third.json()) as { agent: { errorReason: string }; limit: { spent: number; amount: number } };
+    expect(body.agent.errorReason).toBe('limit-reached');
+    expect(body.limit).toMatchObject({ spent: 10, amount: 2 });
+  });
+
+  it('модель без цены на подключении с лимитом: отправка 409 no-price, ничего не сохраняется; выбор в чате — 400', async () => {
+    models.limit = { amount: 100, period: 'month' };
+    models.priced = false;
+    const chatId = await newChat();
+    const before = store.messages.length;
+    const r = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Есть цена?' });
+    expect([r.status, await r.json()]).toEqual([409, { error: 'no-price' }]);
+    expect(store.messages.length).toBe(before);
+    expect(models.opened).toEqual([]);
+    const choose = await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-a', model: 'model-a' });
+    expect([choose.status, await choose.json()]).toEqual([400, { error: 'no-price', field: 'model' }]);
+    const create = await post(ALICE, '/api/chats', { connectionId: 'conn-a', model: 'model-a' });
+    expect([create.status, await create.json()]).toEqual([400, { error: 'no-price', field: 'model' }]);
+    // Без лимита цена не нужна.
+    models.limit = null;
+    expect((await send(chatId)).agent.status).toBe('streaming');
+    await chats.idle();
+  });
+
+  it('граница периода по часам сервера (now): лимит достигнут 31.12 в 23:59:59 UTC, с 00:00:00 следующего дня — уходит', async () => {
+    let clock = Date.parse('2026-12-31T23:59:58.000Z');
+    const timed = createChatRoutes({ whoAmI: stubWhoAmI, store, models, pollWaitMs: POLL_MS, flushMs: FLUSH_MS, now: () => clock });
+    const srv = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats: timed }));
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    const at = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    try {
+      for (const period of ['day', 'month'] as const) {
+        models.limit = { amount: 1, period };
+        models.recorded = [];
+        models.spendChecks = [];
+        clock = Date.parse('2026-12-31T23:59:58.000Z');
+        const chatId = ((await (await post(ALICE, '/api/chats', {}, at)).json()) as { chat: { id: string } }).chat.id;
+        const first = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'До полуночи' }, at);
+        expect(first.status).toBe(202);
+        await timed.idle();
+        expect(must(models.recorded[0]).at.toISOString()).toBe('2026-12-31T23:59:58.000Z');
+
+        clock = Date.parse('2026-12-31T23:59:59.999Z');
+        const stopped = (await (await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Ещё' }, at)).json()) as {
+          agent: { errorReason: string };
+          limit: { periodStart: string; resetsAt: string };
+        };
+        expect(stopped.agent.errorReason).toBe('limit-reached');
+        expect(stopped.limit.resetsAt).toBe('2027-01-01T00:00:00.000Z');
+        expect(stopped.limit.periodStart).toBe(period === 'day' ? '2026-12-31T00:00:00.000Z' : '2026-12-01T00:00:00.000Z');
+
+        clock = Date.parse('2027-01-01T00:00:00.000Z');
+        const next = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Новый период' }, at);
+        expect(((await next.json()) as { agent: { status: string } }).agent.status).toBe('streaming');
+        await timed.idle();
+        expect(models.spendChecks.map((d) => d.toISOString())).toEqual([
+          '2026-12-31T23:59:58.000Z',
+          '2026-12-31T23:59:59.999Z',
+          '2027-01-01T00:00:00.000Z',
+        ]);
+      }
+    } finally {
+      await timed.idle();
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+});

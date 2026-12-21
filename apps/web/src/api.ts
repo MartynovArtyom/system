@@ -29,6 +29,8 @@ export class ApiError extends Error {
     readonly reasonCode?: string,
     /** Техническая подробность отказа (код ошибки системы, ответ хранилища). */
     readonly detail?: string,
+    /** Поле, которое сервер не принял (400 bad-request у подключений к моделям, #184). */
+    readonly field?: string,
   ) {
     super(`${status} ${code}`);
   }
@@ -38,9 +40,9 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, { credentials: 'same-origin', ...init });
   if (res.status === 401) throw new NotSignedIn();
   if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { error?: string; reason?: unknown; reasonCode?: unknown; detail?: unknown };
+    const body = (await res.json().catch(() => ({}))) as { error?: string; reason?: unknown; reasonCode?: unknown; detail?: unknown; field?: unknown };
     const text = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
-    throw new ApiError(res.status, body.error ?? 'error', text(body.reason), text(body.reasonCode), text(body.detail));
+    throw new ApiError(res.status, body.error ?? 'error', text(body.reason), text(body.reasonCode), text(body.detail), text(body.field));
   }
   return (await res.json()) as T;
 }
@@ -181,3 +183,120 @@ const postJson = <T>(path: string, body: unknown): Promise<T> =>
 export const createPersonalKey = async (): Promise<string> => (await postJson<{ code: string }>(PERSONAL_KEY_API, {})).code;
 export const openPersonalKey = async (code: string): Promise<PersonalKeyState> =>
   (await postJson<{ state: PersonalKeyState }>(`${PERSONAL_KEY_API}/open`, { code })).state;
+
+/** Смена своего пароля (карточка 2.22, адрес — договор в #178, комментарий 7904504403). */
+export const PASSWORD_API = '/api/me/password';
+export const changePassword = async (currentPassword: string, newPassword: string): Promise<void> => {
+  await postJson<{ ok: true }>(PASSWORD_API, { currentPassword, newPassword });
+};
+
+/** Подключения к моделям (карточка 3.2, договор адресов #184 7904653327, 7904795878, 7904862055). Только свои. */
+export type LlmProvider = 'anthropic' | 'openai' | 'openai-compatible' | 'google';
+/** Роль подключения (карточка 3.6, #194 7908541601 п. 3): основная одна всегда, вторая не больше одной. */
+export type LlmRole = 'main' | 'secondary' | null;
+export type LlmStoreState = 'open' | 'closed' | 'absent' | 'unavailable';
+export interface LlmConnection {
+  id: string;
+  provider: LlmProvider;
+  name: string;
+  baseUrl: string | null;
+  /** Ключ наружу не отдаётся — только последние четыре знака. */
+  keyLast4: string;
+  defaultModel: string | null;
+  /** Нет в ответах до 3.6 — тогда «без роли». */
+  role?: LlmRole;
+  createdAt: string;
+}
+export interface LlmModel {
+  id: string;
+  name: string;
+}
+export const LLM_API = '/api/me/llm-connections';
+const llmOne = (id: string): string => `${LLM_API}/${encodeURIComponent(id)}`;
+export const getLlmConnections = (): Promise<{ store: LlmStoreState; connections: LlmConnection[] }> =>
+  call<{ store: LlmStoreState; connections: LlmConnection[] }>(LLM_API);
+export const createLlmConnection = async (input: { provider: LlmProvider; name: string; key: string; baseUrl?: string }): Promise<LlmConnection> =>
+  (await postJson<{ connection: LlmConnection }>(LLM_API, input)).connection;
+export const checkLlmConnection = async (id: string): Promise<void> => {
+  await postJson<{ ok: true }>(`${llmOne(id)}/check`, {});
+};
+export const getLlmModels = async (id: string): Promise<LlmModel[]> => (await call<{ models: LlmModel[] }>(`${llmOne(id)}/models`)).models;
+export const putLlmDefaultModel = async (id: string, model: string | null): Promise<LlmConnection> =>
+  (await putJson<{ connection: LlmConnection }>(`${llmOne(id)}/default-model`, { model })).connection;
+/** Смена роли (3.6): сервер отвечает всем списком — роли могли поменяться у двух подключений. */
+export const putLlmRole = async (id: string, role: LlmRole): Promise<{ store: LlmStoreState; connections: LlmConnection[] }> =>
+  putJson<{ store: LlmStoreState; connections: LlmConnection[] }>(`${llmOne(id)}/role`, { role });
+export const deleteLlmConnection = async (id: string): Promise<void> => {
+  const res = await fetch(llmOne(id), { method: 'DELETE', credentials: 'same-origin' });
+  if (res.status === 401) throw new NotSignedIn();
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new ApiError(res.status, body.error ?? 'error');
+  }
+};
+/** Чаты с агентом (карточка 3.4, договор адресов #186 7904831906, поправка 7904836603: позиция непрозрачна). */
+export interface Chat {
+  id: string;
+  agentId: string;
+  title: string | null;
+  personal: boolean;
+  createdAt: string;
+  lastMessageAt: string | null;
+  runningMessageId: string | null;
+  /** Своя модель чата (3.7, #204 7913431269 п. 3): оба null — отвечает умолчание. Нет в ответах до 3.7. */
+  connectionId?: string | null;
+  model?: string | null;
+  /** Выбранное подключение удалено: model остался, connectionId стал null. */
+  connectionMissing?: boolean;
+}
+/** Выбор модели чата: подключение и модель только вместе (3.7). */
+export interface ChatModelChoice {
+  connectionId: string;
+  model: string;
+}
+export type MessageStatus = 'streaming' | 'done' | 'stopped' | 'error';
+export interface ChatMessage {
+  id: string;
+  seq: number;
+  role: 'person' | 'agent';
+  status: MessageStatus;
+  errorReason: string | null;
+  parts: { type: string; text?: string }[];
+  /** Непрозрачная позиция для «что нового»: браузер только возвращает её серверу. */
+  position: number;
+  provider: string | null;
+  model: string | null;
+  createdAt: string;
+}
+export interface MessageUpdate {
+  position: number;
+  text: string;
+  status: MessageStatus;
+  errorReason: string | null;
+  provider: string | null;
+  model: string | null;
+  reset: boolean;
+}
+export const CHATS_API = '/api/chats';
+const chatOne = (id: string): string => `${CHATS_API}/${encodeURIComponent(id)}`;
+export const getChats = (cursor?: string): Promise<{ chats: Chat[]; nextCursor: string | null; titlesLocked: boolean }> =>
+  call(`${CHATS_API}${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''}`);
+export const createChat = async (title?: string, choice?: ChatModelChoice): Promise<Chat> =>
+  (await postJson<{ chat: Chat }>(CHATS_API, { ...(title ? { title } : {}), ...(choice ?? {}) })).chat;
+/** Смена модели чата (3.7): действует со следующего ответа. */
+export const putChatModel = async (id: string, choice: ChatModelChoice): Promise<Chat> =>
+  (await putJson<{ chat: Chat }>(`${chatOne(id)}/model`, choice)).chat;
+/** Вернуть чат к умолчанию (3.7); повтор без ошибки. */
+export const deleteChatModel = async (id: string): Promise<Chat> =>
+  (await call<{ chat: Chat }>(`${chatOne(id)}/model`, { method: 'DELETE' })).chat;
+export const getChat = async (id: string): Promise<Chat> => (await call<{ chat: Chat }>(chatOne(id))).chat;
+export const getMessages = (id: string, before?: number): Promise<{ messages: ChatMessage[]; nextBefore: number | null }> =>
+  call(`${chatOne(id)}/messages${before !== undefined ? `?before=${before}` : ''}`);
+export const sendMessage = (
+  id: string,
+  text: string,
+): Promise<{ person: { id: string; seq: number }; agent: { id: string; seq: number; status: MessageStatus; provider: string | null; model: string | null } }> =>
+  postJson(`${chatOne(id)}/messages`, { text });
+export const getMessageUpdates = (chatId: string, messageId: string, after: number, signal?: AbortSignal): Promise<MessageUpdate> =>
+  call<MessageUpdate>(`${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/updates?after=${after}`, signal ? { signal } : undefined);
+export const stopChat = (id: string): Promise<{ stopped: boolean; messageId: string | null }> => postJson(`${chatOne(id)}/stop`, {});

@@ -32,6 +32,8 @@ const MAX_MODEL_PAGES = 20;
 export function anthropicReason(err: unknown): ModelErrorReason {
   if (err instanceof APIConnectionError) return 'provider-unavailable';
   if (!(err instanceof APIError)) return 'other';
+  // Предел трат уровня приходит как 429, но ждать бесполезно: это «нет денег» (договор #206 7914465941, п. 1).
+  if (spendCode(err.error) === 'enforced_spend_limit_reached') return 'no-funds';
   switch (err.type) {
     case 'authentication_error':
     case 'permission_error':
@@ -49,6 +51,12 @@ export function anthropicReason(err: unknown): ModelErrorReason {
     default:
       return reasonByStatus(err.status);
   }
+}
+
+/** error.details.error_code из тела ошибки Anthropic — код, не текст. */
+function spendCode(body: unknown): string | undefined {
+  const code = (body as { error?: { details?: { error_code?: unknown } } } | null | undefined)?.error?.details?.error_code;
+  return typeof code === 'string' ? code : undefined;
 }
 
 function toModelError(err: unknown): ModelError {
@@ -203,6 +211,7 @@ export function createAnthropicAdapter(key: string, options: AdapterOptions = {}
       let outputUnits = 0;
       let extra: Record<string, unknown> | null = null;
       let stop: StopReason | null = null;
+      let ended = false;
       const usage = (): Usage => ({ inputUnits, outputUnits, extra });
       const parts = (): Part[] =>
         [...blocks.entries()]
@@ -290,6 +299,7 @@ export function createAnthropicAdapter(key: string, options: AdapterOptions = {}
               break;
             }
             case 'message_stop':
+              ended = true;
               break;
           }
         }
@@ -305,6 +315,8 @@ export function createAnthropicAdapter(key: string, options: AdapterOptions = {}
         yield { type: 'stopped', parts: parts(), usage: usage() };
         return;
       }
+      // Поток закрыт без message_stop — ответ оборван поставщиком, не закончен (договор #206 7914465941, п. 1).
+      if (!ended) throw new ModelError('provider-unavailable');
       yield { type: 'done', parts: parts(), usage: usage(), finish: finishOf(stop) };
     },
   };

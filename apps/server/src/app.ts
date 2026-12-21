@@ -14,8 +14,7 @@ import {
   type UserLanguageStore,
 } from './appearance.js';
 // Клиент базы и SQL живут в @system/db (шов, карточка 1.1); здесь — функции и типы, которые он отдаёт.
-import { journalOptionsFromEnv, type Database, type JobQueue, type LlmConnections, type PersonalKeys } from '@system/db';
-import type { AdapterOptions } from '@system/models';
+import { journalOptionsFromEnv, type Database, type JobQueue, type LlmConnections, type LlmPrices, type PersonalKeys } from '@system/db';
 import { canOpenSystem, nobody, whoAmIFromSession, type WhoAmI } from './auth.js';
 import { createRoutes, type Routes } from './routes.js';
 import { DEFAULT_BRAND, sendManifest, sendServiceWorker } from './pwa.js';
@@ -24,11 +23,15 @@ import { dbTileStore, memoryTileStore, saveTiles, tilesFor, type TileStore } fro
 import { handleJournal, isJournalPath, type JournalReader } from './journal.js';
 import { defineSelftest, handleJobs, isJobsPath } from './jobs.js';
 import { createPersonalKeyRoutes, isPersonalKeyPath, notifyIfPersonalClosed } from './personal-key.js';
-import { createLlmConnectionRoutes, isLlmConnectionsPath } from './llm-connections.js';
+import { createLlmConnectionRoutes, createLlmService, isLlmConnectionsPath, type LlmServiceOptions } from './llm-connections.js';
+import type { Resolve } from './model-address.js';
 import { sendMail } from '@system/mail';
 import { DEFAULT_BACKUP_DIR } from './backup-store.js';
 import { defineBackupJob, handleBackups, isBackupsPath, scheduleBackups, type BackupDeps } from './backups.js';
 import { refuseForeignOrigin, setSecurityHeaders } from './security.js';
+import { createChatRoutes, createModelGateway, interruptLeftovers, isChatsPath, type ChatRoutes } from './chats.js';
+import { HttpError } from './http.js';
+import { RateLimiter, RULES } from './rate-limit.js';
 
 /** Полный хеш правки git: SHA-1 (40 знаков) или SHA-256 (64 знака), строчные hex. */
 export const FULL_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -73,10 +76,18 @@ export interface HandlerOptions {
   backups?: BackupDeps;
   /** Подключения к моделям (карточка 3.2); без них /api/me/llm-connections отвечает 503. */
   llmConnections?: LlmConnections;
+  /** Таблица цен моделей (карточка 3.9); без неё /api/llm-prices отвечает 503. */
+  llmPrices?: LlmPrices;
   /** Запросы к поставщикам моделей: в модульных тестах — записанные ответы. */
-  modelAdapterOptions?: AdapterOptions;
+  modelAdapterOptions?: LlmServiceOptions;
+  /** Разрешение имён для проверки адреса «совместимого» (карточка 3.6): в модульных тестах — подмена. */
+  modelResolve?: Resolve;
+  /** Общий предел обращений к поставщику (адреса подключений и выбор модели чата). */
+  providerLimit?: RateLimiter;
   /** Прошла ли установка (есть Мастер). Без неё установка считается прошедшей. */
   installed?: () => Promise<boolean>;
+  /** Чат с агентом (карточка 3.4); без него /api/agents и /api/chats отвечают 503. */
+  chats?: ChatRoutes;
 }
 
 /** Отказ поставщика модели: его подробности в лог не идут. */
@@ -271,11 +282,16 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
   const webDir = options.webDir;
   const installed = options.installed ?? (async () => true);
   const personalKeyRoute = createPersonalKeyRoutes({ keys: options.personalKeys, whoAmI: ctx.whoAmI });
+  // Без шва чата и слоя моделей адреса чата отвечают 503 (после проверки входа).
+  const chatRoute = options.chats ?? createChatRoutes({ whoAmI: ctx.whoAmI });
   const llmRoute = createLlmConnectionRoutes({
     llm: options.llmConnections,
+    ...(options.llmPrices ? { prices: options.llmPrices } : {}),
     keys: options.personalKeys,
     whoAmI: ctx.whoAmI,
     ...(options.modelAdapterOptions ? { adapterOptions: options.modelAdapterOptions } : {}),
+    ...(options.modelResolve ? { resolve: options.modelResolve } : {}),
+    ...(options.providerLimit ? { providerLimit: options.providerLimit } : {}),
   });
   return (req, res) => {
     const path = new URL(req.url ?? '/', 'http://localhost').pathname;
@@ -332,6 +348,23 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     if (isBackupsPath(path)) {
       handleBackups(req, res, path, method, ctx.whoAmI, options.backups, options.jobs).catch((err: unknown) => {
         console.error(err);
+        if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+        else res.end();
+      });
+      return;
+    }
+
+    // Чат с агентом: агенты, чаты, история, отправка, «что нового», стоп (карточка 3.4).
+    if (isChatsPath(path)) {
+      chatRoute(req, res, path, method).catch((err: unknown) => {
+        if (err instanceof HttpError) {
+          if (!res.headersSent) {
+            res.writeHead(err.status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...err.headers });
+            res.end(JSON.stringify(err.body));
+          } else res.end();
+          return;
+        }
+        console.error(err instanceof Error ? err.message : 'чат: ошибка');
         if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
         else res.end();
       });
@@ -542,6 +575,18 @@ export async function startServer(
     }).catch(() => console.error('ключ личного: проверка после старта оборвалась, письма не будет'));
   }
   await scheduleBackups(jobs);
+  // Чат с агентом (карточка 3.4): ответы, оборванные прошлым перезапуском, — interrupted до приёма запросов.
+  const llmConnections = db.openLlmConnections(journal, personalKeys);
+  const llmPrices = db.openLlmPrices(journal);
+  const chatStore = db.openChats(journal, personalKeys);
+  await interruptLeftovers(chatStore);
+  // Один предел обращений к поставщику на человека для адресов подключений и выбора модели чата (3.2, 3.7).
+  const providerLimit = new RateLimiter(RULES.modelProvider);
+  const chats = createChatRoutes({
+    whoAmI: whoAmIFromSession(auth),
+    store: chatStore,
+    models: createModelGateway(llmConnections, createLlmService(llmConnections), { providerLimit }),
+  });
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
     createHandler(version, async () => (await db.isReady()) && (await journal.isReady()), routes, {
@@ -554,7 +599,10 @@ export async function startServer(
       jobs,
       ...(personalKeys ? { personalKeys } : {}),
       backups,
-      llmConnections: db.openLlmConnections(journal, personalKeys),
+      llmConnections,
+      llmPrices,
+      providerLimit,
+      chats,
       installed: () => auth.hasMaster(),
     }),
   );

@@ -1,0 +1,915 @@
+// Сервер чата с агентом (карточка 3.4; Т01.06, Т05.05, Т05.24, Т07.05, Т07.06, Т11.04).
+// Договор адресов — комментарий 7904831906 в #186 (принят тимлидом, 7904836603). Доставка ответа — короткими
+// запросами с ожиданием (решение #181, 7904769386). Хранение и право — шов 3.1 (ChatStore), модель — слой 3.2
+// (ModelGateway); здесь только HTTP, ход ответа в памяти сервера и пределы.
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import {
+  JOURNAL_UNAVAILABLE,
+  KEYS_UNAVAILABLE,
+  PERSONAL_ABSENT,
+  PERSONAL_CLOSED,
+  type Agent,
+  type Chat,
+  type ChatError,
+  type ChatMessage,
+  type ChatResult,
+  type Chats,
+  type JournalActor,
+  type LlmConnections,
+  type MessagePart,
+  type MessageStatus,
+  type ModelProvider,
+  type ProviderUsage,
+  type SpendGate,
+  type Usage,
+} from '@system/db';
+import { isModelError, type ModelMessage, type Usage as ModelUsage } from '@system/models';
+import type { WhoAmI } from './auth.js';
+import { CHAT_SYSTEM_PROMPT } from './chat-prompt.js';
+import { HttpError, readJson, sendJson } from './http.js';
+import { limitJson, type LlmService } from './llm-connections.js';
+import { RateLimiter, RULES, type RateRule } from './rate-limit.js';
+
+export const AGENTS_API = '/api/agents';
+export const CHATS_API = '/api/chats';
+
+export function isChatsPath(path: string): boolean {
+  return path === AGENTS_API || path === CHATS_API || path.startsWith(`${CHATS_API}/`);
+}
+
+// ---- Шов 3.1 (Chats из @system/db) и слой моделей 3.2 ----
+
+export type ChatActor = JournalActor;
+
+/** Причины ошибки ответа, которые ставит сервер чата (список шва 3.1). */
+export const ERROR_REASONS = [
+  'provider-unavailable',
+  'bad-key',
+  'no-funds',
+  'model-unavailable',
+  'rate-limited',
+  // Адрес «совместимого» ведёт во внутреннюю сеть (карточка 3.6, решение #194 7909152402, п. 4).
+  'address-refused',
+  // Лимит трат подключения достигнут: к поставщику запрос не ушёл (карточка 3.9, договор #214 7919982824, п. 5).
+  'limit-reached',
+  'interrupted',
+  'other',
+] as const;
+export type ErrorReason = (typeof ERROR_REASONS)[number];
+
+export interface ModelTarget {
+  readonly connectionId: string;
+  readonly provider: ModelProvider;
+  readonly model: string;
+}
+
+/** Расход в виде шва 3.1 (input/output). */
+export type ModelEvent =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'done'; readonly parts?: readonly MessagePart[]; readonly usage?: Usage }
+  | { readonly type: 'stopped'; readonly parts?: readonly MessagePart[]; readonly usage?: Usage }
+  | { readonly type: 'error'; readonly reason: ErrorReason; readonly usage?: Usage };
+
+export interface ModelRequest {
+  readonly system: string;
+  readonly messages: readonly { readonly role: 'person' | 'agent'; readonly parts: readonly MessagePart[] }[];
+}
+
+export type PickResult = { ok: true; target: ModelTarget } | { ok: false; error: 'no-connection' | 'no-model' };
+
+/**
+ * Проверка выбора модели (карточка 3.7): своё подключение и модель из его списка у поставщика; на подключении с
+ * лимитом трат — ещё и цена модели в таблице (3.9, договор #214 7919982824, п. 4).
+ */
+export type ChoiceCheck = 'ok' | 'unknown-connection' | 'unknown-model' | 'no-price';
+
+/** Учёт расхода закончившегося ответа (3.9): что знает сервер чата; цену и сумму считает шов. */
+export interface SpendEntry {
+  readonly target: ModelTarget;
+  readonly messageId: string;
+  /** Расход от поставщика; null — не вернул. */
+  readonly usage: Usage | null;
+  readonly inputChars: number;
+  readonly outputChars: number;
+  /** Поставщик отказал сразу, ничего не начав: сумма 0. */
+  readonly refusedBeforeStream: boolean;
+  readonly at: Date;
+}
+
+/** Что серверу чата нужно от слоя моделей 3.2; настоящий — createModelGateway, в модульных тестах — сценарий. */
+export interface ModelGateway {
+  /**
+   * Модель ответа (Т02.23, решение #204 7913444006, п. 3), по порядку: свой выбор чата → модель агента → умолчание
+   * проекта → основное подключение и его модель по умолчанию (defaultFor 3.6), взятые в момент ответа. Выбор чата или
+   * агента с удалённым подключением — no-connection: к умолчанию Система сама не уходит (Т02.09).
+   */
+  pick(actor: ChatActor, chat: Chat, agent: Agent | undefined): Promise<PickResult>;
+  /**
+   * Выбор при создании и смене: подключение своё и модель есть в его списке у поставщика. Обращение к поставщику идёт
+   * под общим пределом 3.2 (429 too-many); отказ поставщика — 502 с причиной; хранилище ключей — ошибки шва 2.4.
+   */
+  check(actor: ChatActor, connectionId: string, model: string): Promise<ChoiceCheck>;
+  /**
+   * Готовый к потоку вызов: ключ расшифрован (заперто — ошибки шва 2.4, до сохранения сообщений). Обрыв signal
+   * обрывает запрос к поставщику. Текст поставщика об ошибке наружу не отдаётся.
+   */
+  open(actor: ChatActor, target: ModelTarget): Promise<(request: ModelRequest, signal: AbortSignal) => AsyncIterable<ModelEvent>>;
+  /** Лимит трат подключения в периоде момента at и есть ли цена модели (3.9) — перед каждым запросом к модели. */
+  spend(actor: ChatActor, target: ModelTarget, at: Date): Promise<SpendGate>;
+  /** Записать расход закончившегося ответа (3.9). */
+  record(actor: ChatActor, entry: SpendEntry): Promise<void>;
+}
+
+const usageOf = (u: ModelUsage): Usage => ({ input: u.inputUnits, output: u.outputUnits, extra: (u.extra as Usage['extra']) ?? null });
+
+/** Умолчание человека из 3.6 (#194, договор 7908541601): основное подключение и его модель; нет — ModelError. */
+export interface DefaultModelSource {
+  defaultFor(actor: ChatActor): Promise<{ readonly connectionId: string; readonly provider: ModelProvider; readonly model: string }>;
+}
+
+export interface ModelGatewayOptions {
+  /** Общий с адресами подключений предел обращений к поставщику (20 в минуту на человека, 3.2). */
+  readonly providerLimit?: RateLimiter;
+}
+
+/** Настоящий слой моделей: подключения человека (шов 3.2), умолчание 3.6 и адаптер поставщика (#184, 7904945003). */
+export function createModelGateway(
+  connections: Pick<LlmConnections, 'list' | 'spendStatus' | 'recordSpend'>,
+  llm: Pick<LlmService, 'adapterFor'> & DefaultModelSource,
+  options: ModelGatewayOptions = {},
+): ModelGateway {
+  const providerLimit = options.providerLimit ?? new RateLimiter(RULES.modelProvider);
+  return {
+    async pick(actor, chat, agent) {
+      // 1. Свой выбор чата; 2. модель агента (ставится с 3.14, до этого — только напрямую в базе).
+      for (const own of [chat, agent]) {
+        if (!own || (own.connectionId === null && own.model === null)) continue;
+        if (own.model === null) return { ok: false, error: 'no-model' };
+        // Подключение удалено (SET NULL) или его уже нет в списке человека.
+        if (own.connectionId === null) return { ok: false, error: 'no-connection' };
+        const c = (await connections.list(actor)).find((x) => x.id === own.connectionId);
+        if (!c) return { ok: false, error: 'no-connection' };
+        return { ok: true, target: { connectionId: c.id, provider: c.provider, model: own.model } };
+      }
+      // 3. Умолчание проекта (Т02.23): проектов в Системе ещё нет; ветка встанет здесь вместе с ними.
+      // 4. Основное подключение человека и его модель по умолчанию — в момент этого ответа, в чате не запоминается.
+      try {
+        const d = await llm.defaultFor(actor);
+        return { ok: true, target: { connectionId: d.connectionId, provider: d.provider, model: d.model } };
+      } catch (err) {
+        if (isModelError(err) && (err.reason === 'no-connection' || err.reason === 'no-model')) return { ok: false, error: err.reason };
+        throw err;
+      }
+    },
+    async check(actor, connectionId, model) {
+      // Своё ли подключение — до обращения к поставщику: чужое и несуществующее предел не тратят и отвечают одинаково.
+      if (!(await connections.list(actor)).some((c) => c.id === connectionId)) return 'unknown-connection';
+      // На подключении с лимитом модель без цены не выбрать (3.9) — тоже до обращения к поставщику.
+      const gate = await connections.spendStatus(actor, connectionId, model, new Date());
+      if (!gate.ok) return 'unknown-connection';
+      if (gate.value.limit !== null && !gate.value.priced) return 'no-price';
+      if (!providerLimit.take(actor.id)) {
+        throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': String(providerLimit.retryAfterSeconds(actor.id)) });
+      }
+      let adapter;
+      try {
+        adapter = await llm.adapterFor(actor, connectionId);
+      } catch (err) {
+        // Подключение удалили между проверками.
+        if (err instanceof HttpError && err.status === 404) return 'unknown-connection';
+        // Адрес «совместимого» отклонён до запроса (3.6: address-refused) — как отказ поставщика.
+        if (isModelError(err)) throw new HttpError(502, { error: err.reason });
+        throw err;
+      }
+      try {
+        const models = await adapter.listModels();
+        return models.some((m) => m.id === model) ? 'ok' : 'unknown-model';
+      } catch (err) {
+        if (isModelError(err)) throw new HttpError(502, { error: err.reason });
+        throw err;
+      }
+    },
+    async open(actor, target) {
+      const adapter = await llm.adapterFor(actor, target.connectionId);
+      return async function* (request, signal) {
+        const messages: ModelMessage[] = [
+          { role: 'system', parts: [{ type: 'text', text: request.system }] },
+          ...request.messages.map((m) => ({ role: m.role, parts: m.parts as ModelMessage['parts'] })),
+        ];
+        try {
+          for await (const ev of adapter.stream({ model: target.model, messages, signal })) {
+            if (ev.type === 'text-delta') yield { type: 'text', text: ev.text };
+            else if (ev.type === 'done') yield { type: 'done', parts: ev.parts as readonly MessagePart[], usage: usageOf(ev.usage) };
+            else if (ev.type === 'stopped') yield { type: 'stopped', parts: ev.parts as readonly MessagePart[], usage: usageOf(ev.usage) };
+            // reasoning-delta не показывается в этапе 3; tool-call не бывает: инструменты не передаются (Т07.06).
+          }
+        } catch (err) {
+          if (isModelError(err)) {
+            yield { type: 'error', reason: (ERROR_REASONS as readonly string[]).includes(err.reason) ? (err.reason as ErrorReason) : 'other' };
+            return;
+          }
+          throw err;
+        }
+      };
+    },
+    async spend(actor, target, at) {
+      const r = await connections.spendStatus(actor, target.connectionId, target.model, at);
+      // Подключение удалили между выбором и проверкой — как удалённое подключение выбора (3.4).
+      if (!r.ok) throw new HttpError(409, { error: 'no-connection' });
+      return r.value;
+    },
+    async record(actor, entry) {
+      // Частичный расход (есть вход без выхода или наоборот) идёт в шов как есть, недостающее — 0: шов оценит
+      // только недостающую сторону (договор #214 7919982824, п. 3). Нет ни входа, ни выхода — null, оценка целиком.
+      const usage: ProviderUsage | null =
+        entry.usage !== null && (entry.usage.input !== null || entry.usage.output !== null)
+          ? { input: entry.usage.input ?? 0, output: entry.usage.output ?? 0, extra: entry.usage.extra }
+          : null;
+      await connections.recordSpend(actor, {
+        connectionId: entry.target.connectionId,
+        messageId: entry.messageId,
+        provider: entry.target.provider,
+        model: entry.target.model,
+        usage,
+        inputChars: entry.inputChars,
+        outputChars: entry.outputChars,
+        refusedBeforeStream: entry.refusedBeforeStream,
+        at: entry.at,
+      });
+    },
+  };
+}
+
+// ---- Пределы (выбор разработчика, названы в договоре) ----
+
+export const CHAT_LIMITS = {
+  /** Идущих ответов у одного человека. */
+  runningPerPerson: 4,
+  /** Отправок сообщений на человека. */
+  send: { max: 30, windowMs: 60_000 },
+  /** Запросов «что нового» на человека. */
+  updates: { max: 600, windowMs: 60_000 },
+  /** Одновременно ждущих запросов «что нового» на человека. */
+  waitingPerPerson: 8,
+  /** Знаков в сообщении человека. */
+  textMax: 100_000,
+  /** Тело отправки: 100 000 знаков даже экранированными \uXXXX помещаются. */
+  sendBodyMax: 1024 * 1024,
+  /** Сообщений истории в запросе к модели (одна страница шва). */
+  historyMax: 200,
+  titleMax: 200,
+} as const satisfies Record<string, number | RateRule>;
+
+/** Сколько ждёт пустой запрос «что нового». */
+export const POLL_WAIT_MS = 20_000;
+/** Как часто идущий ответ пишется в базу (решение 7904637004, п. 4). */
+export const FLUSH_MS = 2_000;
+/** Сколько закончившийся ответ ещё держится в памяти для запросов «что нового». */
+export const KEEP_FINISHED_MS = 60_000;
+
+// ---- Ход ответа в памяти ----
+
+interface Run {
+  readonly messageId: string;
+  readonly chatId: string;
+  readonly owner: ChatActor;
+  readonly target: ModelTarget;
+  readonly abort: AbortController;
+  readonly waiters: Set<() => void>;
+  text: string;
+  /** Итоговые части от поставщика (done/stopped); без них — текст. */
+  finalParts: readonly MessagePart[] | undefined;
+  status: MessageStatus;
+  errorReason: ErrorReason | null;
+  usage: Usage | undefined;
+  /** Знаков запроса к модели (подсказка и история) — для оценки расхода, если поставщик его не вернул (3.9). */
+  readonly inputChars: number;
+  lastWrite: number;
+  flushTimer: ReturnType<typeof setTimeout> | undefined;
+  writing: Promise<void>;
+}
+
+const partsOf = (text: string): MessagePart[] => (text === '' ? [] : [{ type: 'text', text }]);
+
+/** Текст сообщения: все части text по порядку. */
+export function textOf(parts: readonly MessagePart[]): string {
+  let out = '';
+  for (const p of parts) if (p.type === 'text') out += p.text;
+  return out;
+}
+
+export interface ChatRoutesOptions {
+  readonly whoAmI: WhoAmI;
+  /** Без шва или слоя моделей адреса отвечают 503. */
+  readonly store?: Chats | undefined;
+  readonly models?: ModelGateway | undefined;
+  readonly now?: () => number;
+  /** Подмена времён ожидания — только модульные тесты. */
+  readonly pollWaitMs?: number;
+  readonly flushMs?: number;
+}
+
+export interface ChatRoutes {
+  (req: IncomingMessage, res: ServerResponse, path: string, method: string): Promise<void>;
+  /** Для тестов и остановки сервера: дождаться окончания всех идущих ответов. */
+  idle(): Promise<void>;
+}
+
+const ID = '([0-9A-Za-z-]{1,64})';
+const CHAT_RE = new RegExp(`^${CHATS_API}/${ID}$`);
+const MESSAGES_RE = new RegExp(`^${CHATS_API}/${ID}/messages$`);
+const UPDATES_RE = new RegExp(`^${CHATS_API}/${ID}/messages/${ID}/updates$`);
+const STOP_RE = new RegExp(`^${CHATS_API}/${ID}/stop$`);
+const MODEL_RE = new RegExp(`^${CHATS_API}/${ID}/model$`);
+
+const NOT_FOUND = { error: 'not-found' } as const;
+
+/** Поле запроса, к которому относится отказ шва. */
+const FIELD: Partial<Record<ChatError, string>> = {
+  'bad-title': 'title',
+  'bad-cursor': 'cursor',
+  'bad-parts': 'text',
+  'too-large': 'text',
+  'bad-model': 'model',
+};
+
+/** Отказ шва → HTTP. Чужое (forbidden, чужой агент) отвечает как несуществующее (Т11.04). */
+function storeFail(error: ChatError): never {
+  if (error === 'not-found' || error === 'forbidden' || error === 'bad-agent') throw new HttpError(404, NOT_FOUND);
+  if (error === 'unknown-connection') throw new HttpError(400, { error: 'unknown-connection', field: 'connectionId' });
+  throw new HttpError(400, { error: 'bad-request', field: FIELD[error] ?? 'body' });
+}
+
+function ok<T>(r: ChatResult<T>): T {
+  if (!r.ok) storeFail(r.error);
+  return r.value;
+}
+
+const codeOf = (err: unknown): unknown => (err as { code?: unknown } | null)?.code;
+
+/** Ошибки хранилища ключей и журнала (бросает шов) → HTTP; прочее — дальше как есть. */
+function storeThrown(err: unknown): never {
+  const code = codeOf(err);
+  if (code === PERSONAL_CLOSED) throw new HttpError(423, { error: 'personal-closed' });
+  if (code === PERSONAL_ABSENT) throw new HttpError(409, { error: 'not-created' });
+  if (code === KEYS_UNAVAILABLE) throw new HttpError(503, { error: 'keys-unavailable' });
+  if (code === JOURNAL_UNAVAILABLE) throw new HttpError(503, { error: 'journal-unavailable' });
+  throw err;
+}
+
+function allow(method: string, allowed: readonly string[]): void {
+  if (!allowed.includes(method)) throw new HttpError(405, { error: 'method' }, { Allow: allowed.join(', ') });
+}
+
+function badRequest(field: string): never {
+  throw new HttpError(400, { error: 'bad-request', field });
+}
+
+/** Целое из строки запроса: нет — undefined; не целое или вне [min, max] — 400. */
+function intParam(params: URLSearchParams, name: string, min: number, max: number): number | undefined {
+  const raw = params.get(name);
+  if (raw === null || raw === '') return undefined;
+  if (!/^\d{1,16}$/.test(raw)) badRequest(name);
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < min || n > max) badRequest(name);
+  return n;
+}
+
+const iso = (d: Date | null): string | null => (d === null ? null : d.toISOString());
+
+const agentJson = (a: Agent) => ({ id: a.id, name: a.name, isDefault: a.isDefault, connectionId: a.connectionId, model: a.model });
+
+/** Выбор модели в теле: оба поля или ни одного (null — ни одного); одно без другого или не строка — 400 с полем. */
+function choiceOf(body: Record<string, unknown>, required: boolean): { connectionId: string; model: string } | null {
+  const conn = body['connectionId'];
+  const model = body['model'];
+  const noConn = conn === undefined || conn === null;
+  const noModel = model === undefined || model === null;
+  if (noConn && noModel && !required) return null;
+  if (noConn || typeof conn !== 'string' || !/^[0-9A-Za-z-]{1,64}$/.test(conn)) badRequest('connectionId');
+  if (noModel || typeof model !== 'string' || model.trim() === '' || model.length > 200) badRequest('model');
+  return { connectionId: conn, model: model.trim() };
+}
+
+export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
+  const { whoAmI } = options;
+  const now = options.now ?? Date.now;
+  const pollWaitMs = options.pollWaitMs ?? POLL_WAIT_MS;
+  const flushMs = options.flushMs ?? FLUSH_MS;
+  const sendLimit = new RateLimiter(CHAT_LIMITS.send, now);
+  const updatesLimit = new RateLimiter(CHAT_LIMITS.updates, now);
+
+  /** Идущие ответы по id сообщения агента; закончившиеся держатся KEEP_FINISHED_MS. */
+  const runs = new Map<string, Run>();
+  /** Чат → id идущего ответа (или 'reserved' на время проверок отправки). */
+  const busyChats = new Map<string, string>();
+  /** Человек → число идущих ответов (с учётом резерва). */
+  const runningOf = new Map<string, number>();
+  const waitingOf = new Map<string, number>();
+  const active = new Set<Promise<void>>();
+
+  const inc = (m: Map<string, number>, k: string, d: number): void => {
+    const v = (m.get(k) ?? 0) + d;
+    if (v <= 0) m.delete(k);
+    else m.set(k, v);
+  };
+
+  async function signedIn(req: IncomingMessage): Promise<ChatActor> {
+    const user = await whoAmI(req);
+    if (!user) throw new HttpError(401, { error: 'not-signed-in' });
+    return { id: user.id, email: user.email ?? user.id };
+  }
+
+  function store(): Chats {
+    if (!options.store) throw new HttpError(503, { error: 'unavailable' });
+    return options.store;
+  }
+
+  function models(): ModelGateway {
+    if (!options.models) throw new HttpError(503, { error: 'unavailable' });
+    return options.models;
+  }
+
+  const runningIdOf = (chatId: string): string | null => {
+    const id = busyChats.get(chatId);
+    return id !== undefined && runs.has(id) ? id : null;
+  };
+
+  const chatJson = (c: Chat) => ({
+    id: c.id,
+    agentId: c.agentId,
+    title: c.title,
+    personal: c.personal,
+    // Своя модель чата (3.7); null — отвечает умолчание. connectionMissing — выбранное подключение удалено.
+    connectionId: c.connectionId,
+    model: c.model,
+    connectionMissing: c.model !== null && c.connectionId === null,
+    createdAt: c.createdAt.toISOString(),
+    lastMessageAt: iso(c.lastMessageAt),
+    runningMessageId: runningIdOf(c.id),
+  });
+
+  /** Сообщение для истории: у идущего ответа — свежий текст из памяти, а не из базы. */
+  function messageJson(m: ChatMessage) {
+    const run = runs.get(m.id);
+    const parts = run ? (run.finalParts ?? partsOf(run.text)) : m.parts;
+    return {
+      id: m.id,
+      seq: m.seq,
+      role: m.role,
+      status: run ? run.status : m.status,
+      errorReason: run ? run.errorReason : m.errorReason,
+      parts,
+      position: run ? run.text.length : textOf(parts).length,
+      provider: m.responder.provider,
+      model: m.responder.model,
+      createdAt: m.createdAt.toISOString(),
+    };
+  }
+
+  // ---- Запись идущего ответа в базу: не чаще раза в flushMs и один раз в конце ----
+
+  function write(run: Run, patch: Parameters<Chats['updateMessage']>[2]): Promise<void> {
+    run.lastWrite = now();
+    run.writing = run.writing
+      .then(async () => {
+        const r = await store().updateMessage(run.owner, run.messageId, patch);
+        // Не записалось (например, хранилище заперли на ходу): в памяти ответ цел, после перезапуска сообщение
+        // получит interrupted. Текст ответа в лог не пишется.
+        if (!r.ok) console.error(`чат: запись ответа не прошла (${r.error})`);
+      })
+      .catch((err: unknown) => console.error(`чат: запись ответа оборвалась (${String(codeOf(err) ?? 'ошибка')})`));
+    return run.writing;
+  }
+
+  function scheduleFlush(run: Run): void {
+    if (run.flushTimer !== undefined || run.status !== 'streaming') return;
+    const wait = Math.max(0, run.lastWrite + flushMs - now());
+    run.flushTimer = setTimeout(() => {
+      run.flushTimer = undefined;
+      if (run.status === 'streaming') void write(run, { parts: partsOf(run.text) });
+    }, wait);
+  }
+
+  function notify(run: Run): void {
+    for (const w of [...run.waiters]) w();
+  }
+
+  /** Конец ответа: состояние в памяти, разбудить ждущих, освободить чат. Запись в базу — finish(). */
+  function settle(run: Run, status: Exclude<MessageStatus, 'streaming'>, reason: ErrorReason | null): void {
+    if (run.status !== 'streaming') return;
+    run.status = status;
+    run.errorReason = reason;
+    if (busyChats.get(run.chatId) === run.messageId) busyChats.delete(run.chatId);
+    inc(runningOf, run.owner.id, -1);
+    notify(run);
+  }
+
+  async function finish(run: Run): Promise<void> {
+    if (run.flushTimer !== undefined) {
+      clearTimeout(run.flushTimer);
+      run.flushTimer = undefined;
+    }
+    // Итоговые части поставщика берутся, только если их текст совпадает с показанным (иначе — показанный текст).
+    const parts = run.finalParts !== undefined && textOf(run.finalParts) === run.text ? run.finalParts : partsOf(run.text);
+    run.finalParts = parts;
+    await write(run, {
+      parts,
+      status: run.status,
+      ...(run.errorReason !== null ? { errorReason: run.errorReason } : {}),
+      ...(run.usage !== undefined ? { usage: run.usage } : {}),
+    });
+    await recordSpend(run);
+    setTimeout(() => {
+      if (runs.get(run.messageId) === run) runs.delete(run.messageId);
+    }, KEEP_FINISHED_MS).unref();
+  }
+
+  /**
+   * Расход ответа в учёт подключения (3.9): каждый закончившийся ответ, и сверх лимита — целиком. Без расхода от
+   * поставщика шов считает оценку по знакам; отказ поставщика сразу, без текста и расхода, стоит 0. Учёт не
+   * записался — ответ цел, в лог только причина.
+   */
+  async function recordSpend(run: Run): Promise<void> {
+    const usage = run.usage !== undefined && (run.usage.input !== null || run.usage.output !== null) ? run.usage : null;
+    const reported = usage !== null && ((usage.input ?? 0) > 0 || (usage.output ?? 0) > 0);
+    try {
+      await models().record(run.owner, {
+        target: run.target,
+        messageId: run.messageId,
+        usage,
+        inputChars: run.inputChars,
+        outputChars: run.text.length,
+        refusedBeforeStream: run.status === 'error' && run.text === '' && !reported,
+        at: new Date(now()),
+      });
+    } catch (err) {
+      console.error(`чат: учёт расхода не записался (${String(codeOf(err) ?? 'ошибка')})`);
+    }
+  }
+
+  async function drive(run: Run, stream: AsyncIterable<ModelEvent>): Promise<void> {
+    try {
+      for await (const event of stream) {
+        if (event.type === 'text') {
+          if (run.status !== 'streaming') break;
+          if (event.text === '') continue;
+          run.text += event.text;
+          notify(run);
+          scheduleFlush(run);
+        } else if (event.type === 'done') {
+          if (run.status !== 'streaming') break;
+          run.usage = event.usage;
+          run.finalParts = event.parts;
+          settle(run, 'done', null);
+        } else if (event.type === 'stopped') {
+          // Стоп уже отмечен в stop(); здесь — расход того, что успело прийти.
+          run.usage = event.usage;
+          settle(run, 'stopped', null);
+        } else {
+          run.usage = event.usage;
+          settle(run, 'error', (ERROR_REASONS as readonly string[]).includes(event.reason) ? event.reason : 'other');
+        }
+      }
+      // Поток кончился без итога: стоп уже отмечен, иначе — оборван.
+      if (run.abort.signal.aborted) settle(run, 'stopped', null);
+      else settle(run, 'error', 'other');
+    } catch {
+      if (run.abort.signal.aborted) settle(run, 'stopped', null);
+      else settle(run, 'error', 'other');
+    }
+    await finish(run);
+  }
+
+  // ---- Обработчики ----
+
+  async function sendMessage(req: IncomingMessage, res: ServerResponse, actor: ChatActor, chatId: string): Promise<void> {
+    if (!sendLimit.take(actor.id)) {
+      throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': String(sendLimit.retryAfterSeconds(actor.id)) });
+    }
+    const body = await readJson(req, CHAT_LIMITS.sendBodyMax);
+    const text = body['text'];
+    if (typeof text !== 'string' || text.trim() === '' || text.length > CHAT_LIMITS.textMax) badRequest('text');
+
+    const s = store();
+    const chat = ok(await s.getChat(actor, chatId));
+    // Чат открывает не только владелец (вещь с доступом), но писать и получать ответы — только владелец (карточка, п. 7).
+    if (chat.ownerId !== actor.id) throw new HttpError(404, NOT_FOUND);
+    // Проверка занятости и резерв — без await между ними: две отправки подряд не пройдут обе.
+    if (busyChats.has(chat.id)) throw new HttpError(409, { error: 'busy' });
+    if ((runningOf.get(actor.id) ?? 0) >= CHAT_LIMITS.runningPerPerson) {
+      throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': '5' });
+    }
+    busyChats.set(chat.id, 'reserved');
+    inc(runningOf, actor.id, 1);
+    let started = false;
+    try {
+      const agents = await s.listAgents(actor);
+      const agent = agents.find((a) => a.id === chat.agentId);
+      const picked = await models().pick(actor, chat, agent);
+      if (!picked.ok) throw new HttpError(409, { error: picked.error });
+      // Лимит трат подключения и цена модели — перед каждым запросом к модели (3.9, договор #214 7919982824, пп. 4–6).
+      const gate = await models().spend(actor, picked.target, new Date(now()));
+      // Модель без цены на подключении с лимитом: ничего не сохраняется, как no-model (3.4).
+      if (gate.limit !== null && !gate.priced) throw new HttpError(409, { error: 'no-price' });
+      const responder = { connectionId: picked.target.connectionId, provider: picked.target.provider, model: picked.target.model };
+      if (gate.limit !== null && gate.limit.reached) {
+        // Лимит достигнут: оба сообщения сохраняются, у ответа — limit-reached; к поставщику ни одного запроса и к
+        // другому подключению Система сама не уходит (3.8). Продолжение — сама, когда лимит подняли, сняли или
+        // начался новый период.
+        const person = ok(await s.appendMessage(actor, chat.id, { role: 'person', status: 'done', parts: [{ type: 'text', text }] }));
+        const agentMsg = ok(await s.appendMessage(actor, chat.id, { role: 'agent', status: 'error', errorReason: 'limit-reached', parts: [], responder }));
+        sendJson(res, 202, {
+          person: { id: person.id, seq: person.seq },
+          agent: { id: agentMsg.id, seq: agentMsg.seq, status: 'error', errorReason: 'limit-reached', provider: responder.provider, model: responder.model },
+          limit: limitJson(gate.limit),
+        });
+        return;
+      }
+      // Ключ расшифровывается до сохранения: при запертом хранилище ничего не пишется (423).
+      const call = await models().open(actor, picked.target);
+      const history = ok(await s.readMessages(actor, chat.id, { limit: CHAT_LIMITS.historyMax })).messages;
+      const person = ok(await s.appendMessage(actor, chat.id, { role: 'person', status: 'done', parts: [{ type: 'text', text }] }));
+      const agentMsg = ok(
+        await s.appendMessage(actor, chat.id, {
+          role: 'agent',
+          status: 'streaming',
+          parts: [],
+          responder,
+        }),
+      );
+      const request: ModelRequest = {
+        system: CHAT_SYSTEM_PROMPT,
+        messages: [
+          ...[...history]
+            .reverse()
+            .filter((m): m is ChatMessage & { role: 'person' | 'agent' } => m.role === 'person' || m.role === 'agent')
+            .filter((m) => m.status !== 'streaming' && textOf(m.parts).trim() !== '')
+            .map((m) => ({ role: m.role, parts: partsOf(textOf(m.parts)) })),
+          { role: 'person' as const, parts: [{ type: 'text', text }] },
+        ],
+      };
+
+      const run: Run = {
+        messageId: agentMsg.id,
+        chatId: chat.id,
+        owner: actor,
+        target: picked.target,
+        abort: new AbortController(),
+        waiters: new Set(),
+        text: '',
+        finalParts: undefined,
+        status: 'streaming',
+        errorReason: null,
+        usage: undefined,
+        inputChars: request.system.length + request.messages.reduce((n, m) => n + textOf(m.parts).length, 0),
+        lastWrite: now(),
+        flushTimer: undefined,
+        writing: Promise.resolve(),
+      };
+      runs.set(run.messageId, run);
+      busyChats.set(chat.id, run.messageId);
+      started = true;
+
+      const p = drive(run, call(request, run.abort.signal)).finally(() => active.delete(p));
+      active.add(p);
+
+      sendJson(res, 202, {
+        person: { id: person.id, seq: person.seq },
+        agent: { id: agentMsg.id, seq: agentMsg.seq, status: 'streaming', provider: picked.target.provider, model: picked.target.model },
+      });
+    } catch (err) {
+      storeThrown(err);
+    } finally {
+      if (!started) {
+        if (busyChats.get(chat.id) === 'reserved') busyChats.delete(chat.id);
+        inc(runningOf, actor.id, -1);
+      }
+    }
+  }
+
+  interface View {
+    text: string;
+    status: MessageStatus;
+    errorReason: string | null;
+    provider: string | null;
+    model: string | null;
+  }
+
+  function updateJson(v: View, after: number) {
+    const reset = after > v.text.length;
+    return {
+      position: v.text.length,
+      text: reset ? v.text : v.text.slice(after),
+      status: v.status,
+      errorReason: v.errorReason,
+      provider: v.provider,
+      model: v.model,
+      reset,
+    };
+  }
+
+  async function updates(req: IncomingMessage, res: ServerResponse, actor: ChatActor, chatId: string, messageId: string): Promise<void> {
+    if (!updatesLimit.take(actor.id)) {
+      throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': String(updatesLimit.retryAfterSeconds(actor.id)) });
+    }
+    const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
+    const after = intParam(params, 'after', 0, Number.MAX_SAFE_INTEGER) ?? 0;
+
+    const run = runs.get(messageId);
+    if (!run || run.owner.id !== actor.id || run.chatId !== chatId) {
+      // Не в памяти (или чужое — тогда шов ответит not-found так же, как на несуществующее).
+      const m = ok(await store().getMessage(actor, chatId, messageId));
+      const chat = ok(await store().getChat(actor, chatId));
+      if (chat.ownerId !== actor.id) throw new HttpError(404, NOT_FOUND);
+      sendJson(res, 200, updateJson({ text: textOf(m.parts), status: m.status, errorReason: m.errorReason, provider: m.responder.provider, model: m.responder.model }, after));
+      return;
+    }
+    const view = () => updateJson({ text: run.text, status: run.status, errorReason: run.errorReason, provider: run.target.provider, model: run.target.model }, after);
+    if (run.text.length !== after || run.status !== 'streaming') {
+      sendJson(res, 200, view());
+      return;
+    }
+    if ((waitingOf.get(actor.id) ?? 0) >= CHAT_LIMITS.waitingPerPerson) {
+      throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': '1' });
+    }
+    inc(waitingOf, actor.id, 1);
+    await new Promise<void>((resolve) => {
+      const done = (): void => {
+        clearTimeout(timer);
+        run.waiters.delete(done);
+        res.off('close', done);
+        resolve();
+      };
+      const timer = setTimeout(done, pollWaitMs);
+      run.waiters.add(done);
+      res.once('close', done);
+    });
+    inc(waitingOf, actor.id, -1);
+    if (!res.writableEnded && !res.destroyed) sendJson(res, 200, view());
+  }
+
+  async function stop(res: ServerResponse, actor: ChatActor, chatId: string): Promise<void> {
+    const id = busyChats.get(chatId);
+    const run = id !== undefined ? runs.get(id) : undefined;
+    if (!run || run.owner.id !== actor.id) {
+      // Ничего не идёт (или чужой чат): чужой и несуществующий — 404.
+      const chat = ok(await store().getChat(actor, chatId));
+      if (chat.ownerId !== actor.id) throw new HttpError(404, NOT_FOUND);
+      sendJson(res, 200, { stopped: false, messageId: null });
+      return;
+    }
+    settle(run, 'stopped', null);
+    run.abort.abort();
+    sendJson(res, 200, { stopped: true, messageId: run.messageId });
+  }
+
+  /** Свой чат (владелец); чужой, даже открытый как вещь, отвечает как несуществующий. */
+  async function ownChat(actor: ChatActor, chatId: string): Promise<Chat> {
+    const chat = ok(await store().getChat(actor, chatId));
+    if (chat.ownerId !== actor.id) throw new HttpError(404, NOT_FOUND);
+    return chat;
+  }
+
+  /** Выбор модели годится: своё подключение и модель из его списка; иначе 400 с полем. */
+  async function checkChoice(actor: ChatActor, choice: { connectionId: string; model: string }): Promise<void> {
+    const verdict = await models().check(actor, choice.connectionId, choice.model);
+    if (verdict === 'unknown-connection') throw new HttpError(400, { error: 'unknown-connection', field: 'connectionId' });
+    if (verdict === 'unknown-model') throw new HttpError(400, { error: 'unknown-model', field: 'model' });
+    if (verdict === 'no-price') throw new HttpError(400, { error: 'no-price', field: 'model' });
+  }
+
+  async function route(req: IncomingMessage, res: ServerResponse, path: string, method: string): Promise<void> {
+    if (path === AGENTS_API) {
+      allow(method, ['GET']);
+      const actor = await signedIn(req);
+      const s = store();
+      const def = await s.defaultAgent(actor);
+      const all = await s.listAgents(actor);
+      const agents = all.some((a) => a.id === def.id) ? all : [def, ...all];
+      sendJson(res, 200, { agents: agents.map(agentJson) });
+      return;
+    }
+
+    if (path === CHATS_API) {
+      allow(method, ['GET', 'POST']);
+      const actor = await signedIn(req);
+      if (method === 'GET') {
+        const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
+        const limit = intParam(params, 'limit', 1, 100) ?? 50;
+        const cursor = params.get('cursor') ?? undefined;
+        if (cursor !== undefined && (cursor === '' || cursor.length > 200)) badRequest('cursor');
+        const page = ok(await store().listChats(actor, { limit, ...(cursor !== undefined ? { cursor } : {}) }));
+        // Только свои чаты: чужие, открытые как вещь, здесь не показываются (карточка, п. 7).
+        const mine = page.chats.filter((c) => c.ownerId === actor.id);
+        sendJson(res, 200, { chats: mine.map(chatJson), nextCursor: page.nextCursor, titlesLocked: mine.some((c) => c.titleHidden) });
+        return;
+      }
+      const body = await readJson(req);
+      const input: { agentId?: string; title?: string; connectionId?: string; model?: string } = {};
+      if (body['agentId'] !== undefined && body['agentId'] !== null) {
+        if (typeof body['agentId'] !== 'string' || !/^[0-9A-Za-z-]{1,64}$/.test(body['agentId'])) badRequest('agentId');
+        input.agentId = body['agentId'];
+      }
+      if (body['title'] !== undefined && body['title'] !== null) {
+        if (typeof body['title'] !== 'string' || body['title'].trim() === '' || body['title'].length > CHAT_LIMITS.titleMax) badRequest('title');
+        input.title = body['title'].trim();
+      }
+      const choice = choiceOf(body, false);
+      if (choice !== null) {
+        store();
+        await checkChoice(actor, choice);
+        input.connectionId = choice.connectionId;
+        input.model = choice.model;
+      }
+      const chat = ok(await store().createChat(actor, input));
+      sendJson(res, 201, { chat: chatJson(chat) });
+      return;
+    }
+
+    const one = CHAT_RE.exec(path);
+    if (one) {
+      allow(method, ['GET']);
+      const actor = await signedIn(req);
+      sendJson(res, 200, { chat: chatJson(await ownChat(actor, one[1] ?? '')) });
+      return;
+    }
+
+    const mod = MODEL_RE.exec(path);
+    if (mod) {
+      allow(method, ['PUT', 'DELETE']);
+      const actor = await signedIn(req);
+      const chatId = mod[1] ?? '';
+      if (method === 'DELETE') {
+        // Вернуть к умолчанию; повтор — без ошибки и без записи в журнал.
+        await ownChat(actor, chatId);
+        sendJson(res, 200, { chat: chatJson(ok(await store().setChatModel(actor, chatId, null))) });
+        return;
+      }
+      const choice = choiceOf(await readJson(req), true) as { connectionId: string; model: string };
+      // Чужой чат — 404 до обращения к поставщику. Идущий ответ не мешает: новая модель — со следующего ответа.
+      await ownChat(actor, chatId);
+      await checkChoice(actor, choice);
+      sendJson(res, 200, { chat: chatJson(ok(await store().setChatModel(actor, chatId, choice))) });
+      return;
+    }
+
+    const msgs = MESSAGES_RE.exec(path);
+    if (msgs) {
+      allow(method, ['GET', 'POST']);
+      const actor = await signedIn(req);
+      const chatId = msgs[1] ?? '';
+      if (method === 'POST') return sendMessage(req, res, actor, chatId);
+      const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
+      const limit = intParam(params, 'limit', 1, 200) ?? 50;
+      const before = intParam(params, 'before', 1, Number.MAX_SAFE_INTEGER);
+      await ownChat(actor, chatId);
+      const page = ok(await store().readMessages(actor, chatId, { limit, ...(before !== undefined ? { before } : {}) }));
+      sendJson(res, 200, { messages: page.messages.map(messageJson), nextBefore: page.nextBefore });
+      return;
+    }
+
+    const upd = UPDATES_RE.exec(path);
+    if (upd) {
+      allow(method, ['GET']);
+      const actor = await signedIn(req);
+      return updates(req, res, actor, upd[1] ?? '', upd[2] ?? '');
+    }
+
+    const st = STOP_RE.exec(path);
+    if (st) {
+      allow(method, ['POST']);
+      const actor = await signedIn(req);
+      // Тело не нужно, но изменяющий запрос принимается только как JSON со своего Origin.
+      await readJson(req);
+      return stop(res, actor, st[1] ?? '');
+    }
+
+    // Прочие адреса под /api/chats — как несуществующий чат (после входа).
+    await signedIn(req);
+    throw new HttpError(404, NOT_FOUND);
+  }
+
+  const handler = (async (req, res, path, method) => {
+    try {
+      await route(req, res, path, method);
+    } catch (err) {
+      storeThrown(err);
+    }
+  }) as ChatRoutes;
+
+  handler.idle = async () => {
+    while (active.size > 0) await Promise.all([...active]);
+  };
+  return handler;
+}
+
+/** Старт сервера: оборванные перезапуском ответы — «ошибка»/interrupted. Не бросает: чат не держит старт. */
+export async function interruptLeftovers(store: Pick<Chats, 'interruptStreaming'>): Promise<void> {
+  try {
+    const n = await store.interruptStreaming();
+    if (n > 0) console.error(`чат: ${n} ответ(ов) оборвано перезапуском, отмечены interrupted`);
+  } catch {
+    console.error('чат: отметка оборванных ответов не прошла');
+  }
+}

@@ -1,0 +1,82 @@
+{
+  "source": "Gemini API, models.streamGenerateContent (alt=sse): https://ai.google.dev/api/generate-content#method:-models.streamgeneratecontent; Gemini API, thought signatures: https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures — запись обрезана: поставщик закрыл поток без знака конца (договор #206 7914465941, п. 1)",
+  "request": {
+    "method": "POST",
+    "path": "/v1beta/models/gemini-test:streamGenerateContent"
+  },
+  "response": {
+    "status": 200,
+    "sse": [
+      [
+        "",
+        {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "text": "Думаю ",
+                    "thought": true
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      [
+        "",
+        {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "text": "над ответом",
+                    "thought": true
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      [
+        "",
+        {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "text": "При"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      [
+        "",
+        {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "text": "вет!"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    ]
+  }
+}

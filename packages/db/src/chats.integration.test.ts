@@ -463,4 +463,85 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
     const ms = Buffer.from(JSON.stringify(['2030-01-01T00:00:00.123Z', ids[0]]), 'utf8').toString('base64url');
     expect(await chats.listChats(carol, { cursor: ms })).toEqual({ ok: false, error: 'bad-cursor' });
   });
+
+  it('своя модель чата (3.7): при создании и сменой, только своё подключение, журнал без названия, повтор без записи', async () => {
+    const conn = async (owner: Person, provider: string): Promise<string> => {
+      const r = await admin.query<{ id: string }>(
+        `INSERT INTO "llm_connection" ("ownerId", "provider", "name", "baseUrl", "keySealed", "keyLast4")
+         VALUES ($1, $2, 'c', $3, '\\x00', '0000') RETURNING "id"`,
+        [owner.id, provider, provider === 'openai-compatible' ? 'http://127.0.0.1:1' : null],
+      );
+      return r.rows[0]?.id ?? '';
+    };
+    const a = await conn(alice, 'openai');
+    const b = await conn(alice, 'anthropic');
+    const foreign = await conn(bob, 'openai');
+    journal.records.length = 0;
+
+    const c = await chats.createChat(alice, { title: TITLE_MARKER, connectionId: a, model: 'model-a' });
+    if (!c.ok) throw new Error(c.error);
+    expect(c.value).toMatchObject({ connectionId: a, model: 'model-a', title: TITLE_MARKER });
+    expect(journal.records.find((e) => e.action === 'thing.created')?.change).toEqual({
+      kind: { after: 'chat' },
+      visibility: { after: 'personal' },
+      connection: { after: a },
+      provider: { after: 'openai' },
+      model: { after: 'model-a' },
+    });
+    // Чужое и несуществующее подключение — один ответ; одно поле без другого — отказ.
+    expect(await chats.createChat(alice, { connectionId: foreign, model: 'm' })).toEqual({ ok: false, error: 'unknown-connection' });
+    expect(await chats.createChat(alice, { connectionId: '00000000-0000-4000-8000-000000000000', model: 'm' })).toEqual({ ok: false, error: 'unknown-connection' });
+    expect(await chats.createChat(alice, { connectionId: a })).toEqual({ ok: false, error: 'bad-model' });
+    expect(await chats.createChat(alice, { model: 'm' })).toEqual({ ok: false, error: 'unknown-connection' });
+
+    journal.records.length = 0;
+    const changes = () => journal.records.filter((e) => e.action === 'chat.model-changed');
+    const changed = await chats.setChatModel(alice, c.value.id, { connectionId: b, model: 'model-b' });
+    expect(changed).toMatchObject({ ok: true, value: { connectionId: b, model: 'model-b', title: TITLE_MARKER } });
+    expect(changes()).toHaveLength(1);
+    expect(changes()[0]).toMatchObject({
+      action: 'chat.model-changed',
+      person: { id: alice.id },
+      object: { type: 'thing', id: c.value.id },
+      change: {
+        connection: { before: a, after: b },
+        provider: { before: 'openai', after: 'anthropic' },
+        model: { before: 'model-a', after: 'model-b' },
+      },
+    });
+    expect(JSON.stringify(journal.records)).not.toContain(TITLE_MARKER);
+    // Тот же выбор повторно — без записи.
+    expect(await chats.setChatModel(alice, c.value.id, { connectionId: b, model: 'model-b' })).toMatchObject({ ok: true });
+    expect(changes()).toHaveLength(1);
+    expect(await chats.setChatModel(alice, c.value.id, { connectionId: foreign, model: 'x' })).toEqual({ ok: false, error: 'unknown-connection' });
+    expect(await chats.setChatModel(alice, c.value.id, { connectionId: b, model: '' })).toEqual({ ok: false, error: 'bad-model' });
+    // Чужой чат: не видит — not-found; видит как вещь (неличный у Мастера) — forbidden.
+    expect(await chats.setChatModel(bob, c.value.id, null)).toEqual({ ok: false, error: 'not-found' });
+    const open = await chats.createChat(alice, { personal: false, title: 'Открытый' });
+    if (!open.ok) throw new Error(open.error);
+    expect(await chats.setChatModel(master, open.value.id, null)).toEqual({ ok: false, error: 'forbidden' });
+    expect(changes()).toHaveLength(1);
+
+    // Вернуть к умолчанию: after — null; повтор без записи.
+    expect(await chats.setChatModel(alice, c.value.id, null)).toMatchObject({ ok: true, value: { connectionId: null, model: null } });
+    expect(changes()[1]).toMatchObject({
+      action: 'chat.model-changed',
+      change: { connection: { before: b, after: null }, provider: { before: 'anthropic', after: null }, model: { before: 'model-b', after: null } },
+    });
+    expect(await chats.setChatModel(alice, c.value.id, null)).toMatchObject({ ok: true });
+    expect(changes()).toHaveLength(2);
+
+    // Подключения без модели у чата не бывает (ограничение базы).
+    await expect(admin.query('UPDATE "chat" SET "connectionId" = $2, "model" = NULL WHERE "id" = $1', [c.value.id, a])).rejects.toMatchObject({ code: '23514' });
+    // Выбранное подключение удалено: модель остаётся, подключения нет (экран покажет «подключение удалено»).
+    expect(await chats.setChatModel(alice, c.value.id, { connectionId: b, model: 'model-b' })).toMatchObject({ ok: true });
+    await admin.query('DELETE FROM "llm_connection" WHERE "id" = $1', [b]);
+    expect(await chats.getChat(alice, c.value.id)).toMatchObject({ ok: true, value: { connectionId: null, model: 'model-b' } });
+
+    // Модель агента (решение #204 7913444006, п. 3): адреса, который её ставит, нет до 3.14 — значение ставится напрямую.
+    const agent = await chats.defaultAgent(alice);
+    await admin.query('UPDATE "agent" SET "connectionId" = $2, "model" = $3 WHERE "id" = $1', [agent.id, a, 'agent-model']);
+    expect((await chats.listAgents(alice)).find((x) => x.id === agent.id)).toMatchObject({ connectionId: a, model: 'agent-model' });
+    await admin.query('UPDATE "agent" SET "connectionId" = NULL, "model" = NULL WHERE "id" = $1', [agent.id]);
+  });
 });

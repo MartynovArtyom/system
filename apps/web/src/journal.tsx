@@ -19,10 +19,16 @@ export const JOURNAL_ACTIONS = [
   'auth.recovered',
   'install.recovery-code-reissued',
   'auth.recovery-code-revoked',
+  'auth.password-changed',
   'llm-connection.created',
   'llm-connection.deleted',
   'llm-connection.default-model-changed',
+  'llm-connection.role-changed',
+  'llm-connection.limit-changed',
+  'llm-price.changed',
+  'llm-price.deleted',
   'thing.created',
+  'chat.model-changed',
   'thing.changed',
   'thing.access-granted',
   'thing.access-revoked',
@@ -93,6 +99,21 @@ export const JOURNAL_FIELDS = [
   'vault-reason',
   'provider',
   'model',
+  'role',
+  'cause',
+  'connection',
+  // Лимит трат и таблица цен (карточка 3.9): суммы — целые микродоллары (µUSD), цены — µUSD за миллион единиц.
+  'limit',
+  'period',
+  'input',
+  'output',
+  'cachedInput',
+  'cacheWrite',
+  'tierThreshold',
+  'tierInput',
+  'tierOutput',
+  'tierCachedInput',
+  'tierCacheWrite',
 ] as const;
 export const JOURNAL_VALUES = [
   'none',
@@ -139,8 +160,14 @@ export const JOURNAL_VALUES = [
   'old-policy',
   'unavailable',
   'write-failed',
+  'main',
+  'secondary',
+  'person',
+  'main-deleted',
+  'day',
+  'month',
 ] as const;
-export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection'] as const;
+export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection', 'llm-price'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */
 export const JOURNAL_SETTINGS = ['mail', 'login', 'login-google', 'login-microsoft', 'appearance', 'backup-target'] as const;
 export const JOURNAL_VIA = ['agent', 'process', 'system'] as const;

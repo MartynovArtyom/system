@@ -2,7 +2,19 @@
 // Наружу идёт только причина: текст поставщика, заголовки и тело ответа не попадают ни в сообщение ошибки, ни в лог —
 // в них может оказаться часть запроса.
 
-export const MODEL_ERROR_REASONS = ['bad-key', 'no-funds', 'model-unavailable', 'rate-limited', 'provider-unavailable', 'other'] as const;
+export const MODEL_ERROR_REASONS = [
+  'bad-key',
+  'no-funds',
+  'model-unavailable',
+  'rate-limited',
+  'provider-unavailable',
+  // Карточка 3.6 (#194): адрес «совместимого» поставщика ведёт во внутреннюю сеть; у человека нет подключений;
+  // у основного подключения не выбрана модель по умолчанию.
+  'address-refused',
+  'no-connection',
+  'no-model',
+  'other',
+] as const;
 export type ModelErrorReason = (typeof MODEL_ERROR_REASONS)[number];
 
 export const MODEL_ERROR = 'MODEL_ERROR';

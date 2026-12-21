@@ -1,0 +1,328 @@
+// Заглушка поставщика модели для приёмочных тестов этапа 3 (карточка 3.0, #182; способ — #181, комментарий 7904676096).
+// Отвечает как API OpenAI Chat Completions, Система подключает её как поставщика «совместимый с OpenAI» по адресу
+// http://<адрес машины тестов>:<порт>/v1. Живых поставщиков и настоящих ключей в тестах нет. Без зависимостей: node:http.
+// Адрес — тот же, что у заглушек почты и S3 (hostForSystem): Система в CI идёт в контейнере и видит машину тестов
+// по адресу моста docker.
+//
+// Договор:
+// - ключ, начинающийся с BAD_KEY_PREFIX, — 401 invalid_api_key; любой другой ключ принимается;
+// - GET /v1/models — модели FAST_MODEL, ALT_MODEL и SLOW_MODEL;
+// - POST /v1/chat/completions, stream: true:
+//     FAST_MODEL и ALT_MODEL — сразу, несколькими кусками: «Ответ заглушки: <текст последнего сообщения человека>»
+//       (вторая быстрая модель нужна, чтобы у двух подключений были разные модели по умолчанию, Т02.31);
+//     SLOW_MODEL — кусок «слово N » раз в SLOW_STEP_MS, до SLOW_STEPS кусков (успеть нажать «стоп»);
+//   stream: false — тот же текст одним ответом;
+// - каждый запрос записывается: путь, модель, сообщения, последние 4 знака ключа, оборвал ли клиент поток.
+//
+// Отказы поставщика (карточка 3.8, #206; таблица причин — договор 7914465941, принят в 7914475632). Тело отказа —
+// как у OpenAI: { error: { message, type, code } }. В message всегда RAW_PROVIDER_TEXT: по нему тесты проверяют,
+// что сырой текст поставщика никуда не попадает.
+// - ключ ERR_KEY_PREFIX + <вид из STUB_FAILURES> + '-…' — этот отказ на любой запрос (список моделей, проверка ключа, ответ);
+// - failCompletions(вид) — этот отказ на каждый следующий запрос ответа, пока не снят failCompletions(null);
+//   вид 'no-finish' — поток с текстом, который обрывается без finish_reason и без [DONE];
+// - dropModel(id) — модели нет ни в списке, ни в ответе (404 model_not_found), пока не вернули restoreModels().
+
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { hostForSystem } from '../../stage1/support/smtp';
+
+export const BAD_KEY_PREFIX = 'sk-stub-bad';
+export const FAST_MODEL = 'stub-fast';
+export const SLOW_MODEL = 'stub-slow';
+export const ALT_MODEL = 'stub-fast-alt';
+export const SLOW_STEP_MS = 250;
+export const SLOW_STEPS = 120;
+export const ANSWER_PREFIX = 'Ответ заглушки: ';
+export const ERR_KEY_PREFIX = 'sk-stub-err-';
+/** Текст поставщика в каждом отказе заглушки: его не должно быть ни в ответах Системы, ни в сообщениях. */
+export const RAW_PROVIDER_TEXT = 'stub-raw-provider-text-9c41';
+/** Текст, который заглушка успевает отдать в потоке вида 'no-finish' до обрыва. */
+export const NO_FINISH_TEXT = 'начало ответа до обрыва ';
+
+/** Отказы заглушки: HTTP-код и тело в виде OpenAI. 'no-finish' — не отказ, а поток без знака конца. */
+export const STUB_FAILURES = {
+  'invalid-key': { status: 401, type: 'invalid_request_error', code: 'invalid_api_key' },
+  'quota-code': { status: 429, type: 'insufficient_quota', code: 'insufficient_quota' },
+  'quota-type': { status: 429, type: 'insufficient_quota', code: null },
+  'credit-exhausted': { status: 429, type: 'invalid_request_error', code: 'credit_balance_exhausted' },
+  'project-spend-limit': { status: 429, type: 'invalid_request_error', code: 'project_spend_limit_exceeded' },
+  'rate-limit': { status: 429, type: 'requests', code: 'rate_limit_exceeded' },
+  'model-gone': { status: 404, type: 'invalid_request_error', code: 'model_not_found' },
+  'server-error': { status: 500, type: 'server_error', code: null },
+  'forbidden-no-code': { status: 403, type: 'invalid_request_error', code: null },
+  'no-finish': { status: 200, type: '', code: null },
+} as const;
+export type StubFailure = keyof typeof STUB_FAILURES;
+
+export type StubMessage = { role: string; content: unknown };
+export type StubCall = {
+  path: string;
+  method: string;
+  model?: string;
+  stream?: boolean;
+  messages: StubMessage[];
+  keyLast4: string;
+  /** Тело запроса как пришло (3.12: по нему видно, нет ли меток кэша). */
+  raw: string;
+  /** Описания инструментов из запроса (поле tools), если есть. */
+  tools?: unknown[];
+  /** Клиент закрыл соединение раньше, чем заглушка дописала поток. */
+  aborted: boolean;
+  /** Заглушка дописала поток до конца. */
+  finished: boolean;
+};
+
+export type LlmStub = {
+  /** Адрес для поля «адрес» подключения: http://<адрес машины для Системы>:<порт>/v1. */
+  baseUrl: string;
+  port: number;
+  calls: StubCall[];
+  /** Запросы ответа (chat/completions). */
+  completions(): StubCall[];
+  /** Отказ на каждый следующий запрос ответа; null — снять. */
+  failCompletions(kind: StubFailure | null): void;
+  /** Убрать модель у поставщика: её нет в списке, запрос к ней — 404 model_not_found. */
+  dropModel(id: string): void;
+  /** Вернуть все убранные модели. */
+  restoreModels(): void;
+  /** Добавить модель в список поставщика (3.12: имена вида claude-… и gpt-… для семейств); отвечает как FAST_MODEL. */
+  addModel(id: string): void;
+  /** Следующий запрос ответа, в котором есть tools, получит вызов инструмента name с аргументами args (3.13).
+   *  Круг с результатом инструмента (последнее сообщение — role 'tool') заглушка отвечает fastAnswer(текст результата). */
+  queueToolCall(name: string, args: Record<string, unknown>): void;
+  close(): Promise<void>;
+};
+
+/** Текст сообщения в виде OpenAI: строка или массив частей { type: 'text', text }. */
+export function messageText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((p) => (p && typeof p === 'object' && typeof (p as { text?: unknown }).text === 'string' ? (p as { text: string }).text : ''))
+      .join('');
+  }
+  return '';
+}
+
+/** Начало системной подсказки запроса пересказа (3.13, #222, 7926630377): на такой запрос заглушка отвечает первыми
+ *  SUMMARY_CHARS знаками сообщения человека, то есть началом переписки от старых сообщений к новым. */
+export const SUMMARY_SYSTEM_PREFIX = 'You write a summary of an earlier part of a conversation.';
+export const SUMMARY_CHARS = 4_000;
+
+/** id вызова инструмента в ответе заглушки (поле tool_calls[].id по виду OpenAI). */
+const STUB_TOOL_CALL_ID = 'call_stub_1';
+
+/** Что ответит FAST_MODEL на последнее сообщение человека. */
+export function fastAnswer(lastUserText: string): string {
+  return `${ANSWER_PREFIX}${lastUserText}`;
+}
+
+function readBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const parts: Buffer[] = [];
+    req.on('data', (c: Buffer) => parts.push(c));
+    req.on('end', () => resolve(Buffer.concat(parts).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const text = JSON.stringify(body);
+  res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) });
+  res.end(text);
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function sendFailure(res: ServerResponse, kind: Exclude<StubFailure, 'no-finish'>): void {
+  const f = STUB_FAILURES[kind];
+  sendJson(res, f.status, { error: { message: `${RAW_PROVIDER_TEXT} (${kind})`, type: f.type, param: null, code: f.code } });
+}
+
+/** Вид отказа из ключа ERR_KEY_PREFIX<вид>-…; null — ключ обычный. */
+function failureOfKey(key: string): Exclude<StubFailure, 'no-finish'> | null {
+  if (!key.startsWith(ERR_KEY_PREFIX)) return null;
+  const rest = key.slice(ERR_KEY_PREFIX.length);
+  const kind = (Object.keys(STUB_FAILURES) as StubFailure[]).find((k) => k !== 'no-finish' && rest.startsWith(`${k}-`));
+  return (kind as Exclude<StubFailure, 'no-finish'> | undefined) ?? null;
+}
+
+export async function startLlmStub(): Promise<LlmStub> {
+  const calls: StubCall[] = [];
+  let seq = 0;
+  let failing: StubFailure | null = null;
+  const dropped = new Set<string>();
+  const extra = new Set<string>();
+  const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const known = (m: string) => (m === FAST_MODEL || m === ALT_MODEL || m === SLOW_MODEL || extra.has(m)) && !dropped.has(m);
+
+  const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const url = new URL(req.url ?? '/', 'http://stub');
+    const auth = String(req.headers.authorization ?? '');
+    const key = auth.replace(/^Bearer\s+/i, '');
+    const raw = req.method === 'POST' ? await readBody(req) : '';
+    let body: { model?: string; stream?: boolean; messages?: StubMessage[]; tools?: unknown[] } = {};
+    try {
+      body = raw ? (JSON.parse(raw) as typeof body) : {};
+    } catch {
+      sendJson(res, 400, { error: { type: 'invalid_request_error', message: 'bad json' } });
+      return;
+    }
+    const call: StubCall = {
+      path: url.pathname,
+      method: req.method ?? 'GET',
+      ...(body.model !== undefined ? { model: body.model } : {}),
+      ...(body.stream !== undefined ? { stream: body.stream } : {}),
+      messages: Array.isArray(body.messages) ? body.messages : [],
+      keyLast4: key.slice(-4),
+      raw,
+      ...(Array.isArray(body.tools) ? { tools: body.tools } : {}),
+      aborted: false,
+      finished: false,
+    };
+    calls.push(call);
+
+    if (!key || key.startsWith(BAD_KEY_PREFIX)) {
+      sendFailure(res, 'invalid-key');
+      return;
+    }
+    const keyFailure = failureOfKey(key);
+    if (keyFailure) {
+      sendFailure(res, keyFailure);
+      return;
+    }
+    const path = url.pathname.replace(/\/+$/, '');
+    if (req.method === 'GET' && path === '/v1/models') {
+      const created = Math.floor(Date.now() / 1000);
+      sendJson(res, 200, {
+        object: 'list',
+        data: [FAST_MODEL, ALT_MODEL, SLOW_MODEL, ...extra].filter(known).map((id) => ({ id, object: 'model', created, owned_by: 'stub' })),
+      });
+      return;
+    }
+    if (req.method === 'POST' && path === '/v1/chat/completions') {
+      const model = body.model ?? '';
+      if (failing && failing !== 'no-finish') {
+        sendFailure(res, failing);
+        return;
+      }
+      if (!known(model)) {
+        sendFailure(res, 'model-gone');
+        return;
+      }
+      const id = `chatcmpl-stub-${++seq}`;
+      const created = Math.floor(Date.now() / 1000);
+      const last = call.messages.at(-1);
+      const queued = call.tools && call.tools.length > 0 && last?.role !== 'tool' ? toolCalls.shift() : undefined;
+      if (queued) {
+        const tc = { id: STUB_TOOL_CALL_ID, type: 'function', function: { name: queued.name, arguments: JSON.stringify(queued.args) } };
+        const usage = { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 };
+        call.finished = true;
+        if (!body.stream) {
+          sendJson(res, 200, {
+            id,
+            object: 'chat.completion',
+            created,
+            model,
+            choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [tc] }, finish_reason: 'tool_calls' }],
+            usage,
+          });
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+        const chunk = (delta: Record<string, unknown>, finish: string | null) =>
+          `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+        res.write(chunk({ role: 'assistant', content: null, tool_calls: [{ index: 0, ...tc }] }, null));
+        res.write(chunk({}, 'tool_calls'));
+        res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [], usage })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      const lastUser = last?.role === 'tool' ? last : [...call.messages].reverse().find((m) => m.role === 'user');
+      const system = call.messages.find((m) => m.role === 'system');
+      const summary = messageText(system?.content).startsWith(SUMMARY_SYSTEM_PREFIX);
+      const cut = failing === 'no-finish';
+      const pieces = cut
+        ? NO_FINISH_TEXT.match(/.{1,8}/gsu) ?? ['']
+        : summary
+          ? messageText(lastUser?.content).slice(0, SUMMARY_CHARS).match(/.{1,8}/gsu) ?? ['']
+          : model !== SLOW_MODEL
+          ? fastAnswer(messageText(lastUser?.content)).match(/.{1,8}/gsu) ?? ['']
+          : Array.from({ length: SLOW_STEPS }, (_, i) => `слово ${i + 1} `);
+      const usage = { prompt_tokens: 10, completion_tokens: pieces.length, total_tokens: 10 + pieces.length };
+      if (!body.stream) {
+        call.finished = true;
+        sendJson(res, 200, {
+          id,
+          object: 'chat.completion',
+          created,
+          model,
+          choices: [{ index: 0, message: { role: 'assistant', content: pieces.join('') }, finish_reason: 'stop' }],
+          usage,
+        });
+        return;
+      }
+      res.on('close', () => {
+        if (!call.finished) call.aborted = true;
+      });
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+      const chunk = (delta: Record<string, unknown>, finish: string | null, extra: Record<string, unknown> = {}) =>
+        `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`;
+      res.write(chunk({ role: 'assistant', content: '' }, null));
+      for (const piece of pieces) {
+        if (call.aborted || res.destroyed) return;
+        res.write(chunk({ content: piece }, null));
+        if (model === SLOW_MODEL) await sleep(SLOW_STEP_MS);
+      }
+      if (call.aborted || res.destroyed) return;
+      if (cut) {
+        // Поставщик закрыл поток без знака конца: ни finish_reason, ни [DONE].
+        res.end();
+        return;
+      }
+      res.write(chunk({}, 'stop'));
+      res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [], usage })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      call.finished = true;
+      res.end();
+      return;
+    }
+    sendJson(res, 404, { error: { type: 'invalid_request_error', message: `unknown path ${url.pathname}` } });
+  };
+
+  const server: Server = createServer((req, res) => {
+    handle(req, res).catch(() => {
+      if (!res.headersSent) sendJson(res, 500, { error: { type: 'server_error', message: 'stub failed' } });
+      else res.end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '0.0.0.0', resolve));
+  const port = (server.address() as AddressInfo).port;
+  return {
+    baseUrl: `http://${hostForSystem()}:${port}/v1`,
+    port,
+    calls,
+    completions: () => calls.filter((c) => c.path.replace(/\/+$/, '') === '/v1/chat/completions'),
+    failCompletions: (kind) => {
+      failing = kind;
+    },
+    dropModel: (id) => {
+      dropped.add(id);
+    },
+    restoreModels: () => {
+      dropped.clear();
+    },
+    addModel: (id) => {
+      extra.add(id);
+    },
+    queueToolCall: (name, args) => {
+      toolCalls.push({ name, args });
+    },
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
+}
