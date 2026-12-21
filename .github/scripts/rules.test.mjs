@@ -56,10 +56,11 @@ test('что считается кодом', () => {
   assert.equal(isCode('docs/decisions/stage-0.md'), false);
 });
 
-test('ослабление ci.yml: защищён, робот не сливает никогда, нужны три ревьюера', () => {
+test('правка ci.yml: защищён, правила робота, нужны четыре проверки', () => {
   const v = classify({ ...base, files: files('.github/workflows/ci.yml') });
   assert.ok(v.protectedHits.length > 0);
-  assert.deepEqual(v.neverMergeHits, ['.github/workflows/ci.yml']);
+  assert.deepEqual(v.robotRulesHits, ['.github/workflows/ci.yml']);
+  assert.deepEqual(v.refusals, []);
   assert.deepEqual(v.requiredChecks, ['ci', 'review', 'security-review', 'independent-review']);
 });
 
@@ -68,12 +69,36 @@ test('переименование из защищённого пути тоже
   assert.ok(v.protectedHits.some((h) => h.startsWith('tests/support/test.ts')));
 });
 
-test('ops/server и ops/watcher — не сливать никогда; tsconfig — три проверки, сливать можно', () => {
-  assert.equal(classify({ ...base, files: files('ops/server/deploy.sh') }).neverMergeHits.length, 1);
-  assert.equal(classify({ ...base, files: files('ops/watcher/src/i.ts') }).neverMergeHits.length, 1);
+test('ops/server и ops/watcher — правила робота, четыре проверки; вместе с apps/ или packages/ — отказ; tsconfig — не правила робота', () => {
+  for (const f of ['ops/server/deploy.sh', 'ops/watcher/src/i.ts']) {
+    const v = classify({ ...base, files: files(f) });
+    assert.equal(v.robotRulesHits.length, 1);
+    assert.deepEqual(v.requiredChecks, ['ci', 'review', 'security-review', 'independent-review']);
+    assert.deepEqual(v.refusals, []);
+  }
+  const mixed = classify({ ...base, files: files('ops/watcher/src/i.ts', 'packages/db/src/a.ts', 'apps/web/src/b.tsx') });
+  assert.equal(mixed.refusals.length, 1);
+  assert.match(mixed.refusals[0], /код приложения \(apps\/web\/src\/b\.tsx, packages\/db\/src\/a\.ts\)/);
+  const compose = classify({ ...base, files: files('ops/server/check-compose.sh', 'docker-compose.yml', 'Dockerfile', 'tests/support/x.ts', 'docs/decisions/stage-2.md') });
+  assert.deepEqual(compose.refusals, []);
   const ts = classify({ ...base, files: files('apps/server/tsconfig.json') });
-  assert.equal(ts.neverMergeHits.length, 0);
+  assert.equal(ts.robotRulesHits.length, 0);
   assert.ok(ts.needsIndependent && ts.needsSecurity);
+});
+
+test('В1 (#158): список защищённых путей без .github/ и ops/ — правила робота всё равно требуют четыре проверки', () => {
+  const narrowed = loadProtected({ version: 1, paths: ['tests/support/'] });
+  for (const f of ['ops/server/deploy.sh', '.github/workflows/merge.yml', 'ops/watcher/src/worker.ts']) {
+    const v = classify({ ...base, protectedList: narrowed, files: files(f) });
+    assert.deepEqual(v.protectedHits, [], f);
+    assert.deepEqual(v.requiredChecks, ['ci', 'review', 'security-review', 'independent-review'], f);
+  }
+});
+
+test('В2 (#158): ops/server/smoke.sh — робот не сливает никогда; остальное в ops/server/ — можно', () => {
+  assert.deepEqual(classify({ ...base, files: files('ops/server/smoke.sh', 'ops/server/deploy.sh') }).neverMergeHits, ['ops/server/smoke.sh']);
+  assert.deepEqual(classify({ ...base, files: [{ filename: 'ops/server/check.sh', previous_filename: 'ops/server/smoke.sh' }] }).neverMergeHits, ['ops/server/smoke.sh']);
+  assert.deepEqual(classify({ ...base, files: files('ops/server/deploy.sh') }).neverMergeHits, []);
 });
 
 test('команды в package.json — защищено; зависимости — нет', () => {
