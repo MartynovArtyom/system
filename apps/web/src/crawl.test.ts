@@ -10,12 +10,13 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type Page } from '@playwright/test';
 import { build } from 'vite';
+import type { LlmConnections, PersonalKeys } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
-const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/system', '/system/appearance'];
+const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/cabinet/settings/models', '/system', '/system/appearance'];
 const CLICKABLE = 'a[href], button, [role="menuitem"]';
 
 /** Журнал с одной записью (карточка 2.2): у экрана Э87 есть что открыть. Право проверяют тесты сервера и ядра. */
@@ -44,6 +45,20 @@ const fakeJournal = {
   },
 };
 
+/**
+ * Вкладка «Модели» (карточка 3.3): хранилище открыто, подключений нет — видны пустое состояние и форма добавления.
+ * Добавить подключение обход не может (поля пустые), к поставщикам он не ходит.
+ */
+const fakeKeys = { async state() { return 'open' as const; } } as unknown as PersonalKeys;
+const fakeLlm = {
+  async list() {
+    return [];
+  },
+  async create() {
+    return { ok: false as const, error: 'bad-name' as const };
+  },
+} as unknown as LlmConnections;
+
 let outDir: string;
 let server: Server;
 let base: string;
@@ -56,7 +71,7 @@ beforeAll(async () => {
     logLevel: 'error',
     build: { outDir, emptyOutDir: true },
   });
-  server = createServer(createHandler(SHA, async () => true, undefined, { webDir: outDir, whoAmI: stubWhoAmI, journal: fakeJournal }));
+  server = createServer(createHandler(SHA, async () => true, undefined, { webDir: outDir, whoAmI: stubWhoAmI, journal: fakeJournal, personalKeys: fakeKeys, llmConnections: fakeLlm }));
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   // В CI модульные тесты идут до установки браузера Playwright; тогда берётся Chrome, который уже стоит на машине.
