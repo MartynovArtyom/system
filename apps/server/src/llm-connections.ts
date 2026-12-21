@@ -104,6 +104,8 @@ export interface LlmConnectionRoutesOptions {
   readonly now?: () => number;
   /** Разрешение имён для проверки адреса «совместимого» при сохранении (модульные тесты). */
   readonly resolve?: Resolve;
+  /** Общий с чатом предел обращений к поставщику (карточка 3.7: проверка выбора модели чата). */
+  readonly providerLimit?: RateLimiter;
 }
 
 export type LlmConnectionHandler = (req: IncomingMessage, res: ServerResponse, path: string, method: string) => Promise<void>;
@@ -161,7 +163,7 @@ export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): 
   const { llm, keys, whoAmI } = options;
   const service = createLlmService(llm, options.adapterOptions);
   const resolve = options.resolve;
-  const providerLimit = new RateLimiter(RULES.modelProvider, options.now);
+  const providerLimit = options.providerLimit ?? new RateLimiter(RULES.modelProvider, options.now);
 
   async function store(actor: JournalActor): Promise<StoreState> {
     if (!keys) return 'unavailable';

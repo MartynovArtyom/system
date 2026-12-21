@@ -38,6 +38,7 @@ export const JOURNAL_ACTIONS = [
   'llm-connection.default-model-changed',
   'llm-connection.role-changed',
   'thing.created',
+  'chat.model-changed',
   'thing.changed',
   'thing.access-granted',
   'thing.access-revoked',

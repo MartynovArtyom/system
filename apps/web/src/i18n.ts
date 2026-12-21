@@ -403,6 +403,8 @@ const dict = {
   'field.model': { en: 'Model', uk: 'Модель' },
   'field.role': { en: 'Role', uk: 'Роль' },
   'field.cause': { en: 'Cause', uk: 'Причина' },
+  'field.connection': { en: 'Model connection', uk: 'Підключення до моделі' },
+  'action.chat.model-changed': { en: 'Chat model changed', uk: 'Модель чату змінено' },
   'action.thing.created': { en: 'Item created', uk: 'Річ створено' },
   'action.thing.changed': { en: 'Item changed', uk: 'Річ змінено' },
   'action.thing.access-granted': { en: 'Item shared', uk: 'Річчю поділилися' },

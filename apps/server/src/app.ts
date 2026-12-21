@@ -31,6 +31,7 @@ import { defineBackupJob, handleBackups, isBackupsPath, scheduleBackups, type Ba
 import { refuseForeignOrigin, setSecurityHeaders } from './security.js';
 import { createChatRoutes, createModelGateway, interruptLeftovers, isChatsPath, type ChatRoutes } from './chats.js';
 import { HttpError } from './http.js';
+import { RateLimiter, RULES } from './rate-limit.js';
 
 /** Полный хеш правки git: SHA-1 (40 знаков) или SHA-256 (64 знака), строчные hex. */
 export const FULL_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -79,6 +80,8 @@ export interface HandlerOptions {
   modelAdapterOptions?: LlmServiceOptions;
   /** Разрешение имён для проверки адреса «совместимого» (карточка 3.6): в модульных тестах — подмена. */
   modelResolve?: Resolve;
+  /** Общий предел обращений к поставщику (адреса подключений и выбор модели чата). */
+  providerLimit?: RateLimiter;
   /** Прошла ли установка (есть Мастер). Без неё установка считается прошедшей. */
   installed?: () => Promise<boolean>;
   /** Чат с агентом (карточка 3.4); без него /api/agents и /api/chats отвечают 503. */
@@ -285,6 +288,7 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     whoAmI: ctx.whoAmI,
     ...(options.modelAdapterOptions ? { adapterOptions: options.modelAdapterOptions } : {}),
     ...(options.modelResolve ? { resolve: options.modelResolve } : {}),
+    ...(options.providerLimit ? { providerLimit: options.providerLimit } : {}),
   });
   return (req, res) => {
     const path = new URL(req.url ?? '/', 'http://localhost').pathname;
@@ -572,10 +576,12 @@ export async function startServer(
   const llmConnections = db.openLlmConnections(journal, personalKeys);
   const chatStore = db.openChats(journal, personalKeys);
   await interruptLeftovers(chatStore);
+  // Один предел обращений к поставщику на человека для адресов подключений и выбора модели чата (3.2, 3.7).
+  const providerLimit = new RateLimiter(RULES.modelProvider);
   const chats = createChatRoutes({
     whoAmI: whoAmIFromSession(auth),
     store: chatStore,
-    models: createModelGateway(llmConnections, createLlmService(llmConnections)),
+    models: createModelGateway(llmConnections, createLlmService(llmConnections), { providerLimit }),
   });
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
@@ -590,6 +596,7 @@ export async function startServer(
       ...(personalKeys ? { personalKeys } : {}),
       backups,
       llmConnections,
+      providerLimit,
       chats,
       installed: () => auth.hasMaster(),
     }),

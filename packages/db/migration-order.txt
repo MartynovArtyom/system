@@ -16,3 +16,4 @@
 1797210000000_chats
 1797220000000_llm_connections
 1797230000000_llm_connection_roles
+1797240000000_chat_model_choice
