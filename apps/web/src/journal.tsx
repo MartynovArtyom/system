@@ -19,6 +19,7 @@ export const JOURNAL_ACTIONS = [
   'auth.recovered',
   'install.recovery-code-reissued',
   'auth.recovery-code-revoked',
+  'auth.password-changed',
   'thing.created',
   'thing.changed',
   'thing.access-granted',

@@ -387,6 +387,7 @@ const dict = {
   'action.settings.changed': { en: 'Installation setting changed', uk: 'Налаштування встановлення змінено' },
   'action.install.recovery-code-reissued': { en: 'Recovery code reissued during installation', uk: 'Запасний код перевипущено під час встановлення' },
   'action.auth.recovery-code-revoked': { en: 'Recovery code revoked and replaced', uk: 'Запасний код відкликано й замінено' },
+  'action.auth.password-changed': { en: 'Password changed', uk: 'Пароль змінено' },
   'action.auth.recovered': { en: 'Access recovered with the recovery code', uk: 'Доступ відновлено запасним кодом' },
   'action.thing.created': { en: 'Item created', uk: 'Річ створено' },
   'action.thing.changed': { en: 'Item changed', uk: 'Річ змінено' },
