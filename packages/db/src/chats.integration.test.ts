@@ -435,4 +435,32 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
     expect([...ids].sort()).toEqual(all.rows.map((r) => r.id).sort());
     expect(await chats.listChats(alice, { cursor: 'кривой' })).toEqual({ ok: false, error: 'bad-cursor' });
   });
+
+  it('курсор списка чатов не теряет микросекунды: три чата в одной миллисекунде по одному на страницу — все, по порядку, без повторов', async () => {
+    const carol = await person('carol@example.invalid');
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const c = await chats.createChat(carol);
+      if (!c.ok) throw new Error(c.error);
+      ids.push(c.value.id);
+    }
+    // Одна миллисекунда .123, разные микросекунды: 401, 402, 403.
+    for (const [i, id] of ids.entries()) {
+      await admin.query(`UPDATE "chat" SET "createdAt" = $2::timestamptz, "lastMessageAt" = NULL WHERE "id" = $1`, [id, `2030-01-01T00:00:00.12340${i + 1}Z`]);
+    }
+    const seen: string[] = [];
+    let cursor: string | null | undefined;
+    for (let page = 0; page < 10; page += 1) {
+      const r = await chats.listChats(carol, cursor ? { limit: 1, cursor } : { limit: 1 });
+      if (!r.ok) throw new Error(r.error);
+      seen.push(...r.value.chats.map((c) => c.id));
+      cursor = r.value.nextCursor;
+      if (cursor === null) break;
+    }
+    // Новые раньше: 403, 402, 401.
+    expect(seen).toEqual([...ids].reverse());
+    // Курсор с временем без микросекунд (как отдал бы Date) — отказ, а не тихая потеря строк.
+    const ms = Buffer.from(JSON.stringify(['2030-01-01T00:00:00.123Z', ids[0]]), 'utf8').toString('base64url');
+    expect(await chats.listChats(carol, { cursor: ms })).toEqual({ ok: false, error: 'bad-cursor' });
+  });
 });

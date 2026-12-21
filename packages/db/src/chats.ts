@@ -408,21 +408,31 @@ function toMessage(r: MessageRow, parts: MessagePart[]): ChatMessage {
   };
 }
 
-/** Курсор списка чатов: время последнего сообщения (или создания) и id — непрозрачная строка. */
-function encodeCursor(at: Date, id: string): string {
-  return Buffer.from(JSON.stringify([at.toISOString(), id]), 'utf8').toString('base64url');
+/**
+ * Курсор списка чатов: время последнего сообщения (или создания) и id — непрозрачная строка. Время — строкой из базы
+ * с микросекундами (UTC, SORT_AT_TEXT), без JS Date: Date режет до миллисекунд, и чат между усечённым и настоящим
+ * временем последней строки страницы пропал бы (возврат робота, решение #183, 7906756651).
+ */
+const CURSOR_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+
+function encodeCursor(at: string, id: string): string {
+  return Buffer.from(JSON.stringify([at, id]), 'utf8').toString('base64url');
 }
 
-function decodeCursor(cursor: string): { at: Date; id: string } | null {
+function decodeCursor(cursor: string): { at: string; id: string } | null {
   try {
     const v: unknown = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
     if (!Array.isArray(v) || v.length !== 2 || typeof v[0] !== 'string' || typeof v[1] !== 'string' || !isUuid(v[1])) return null;
-    const at = new Date(v[0]);
-    return Number.isNaN(at.getTime()) ? null : { at, id: v[1] };
+    if (!CURSOR_AT.test(v[0]) || Number.isNaN(new Date(v[0]).getTime())) return null;
+    return { at: v[0], id: v[1] };
   } catch {
     return null;
   }
 }
+
+/** Время сортировки списка чатов строкой с микросекундами в UTC — для курсора. */
+const SORT_AT = `coalesce(c."lastMessageAt", c."createdAt")`;
+const SORT_AT_TEXT = `to_char(${SORT_AT} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 
 /** Размер страницы: не число, не конечное или вне 1…MAX_PAGE — по умолчанию или до границы (решение #183, 7906266942). */
 export function pageLimit(v: unknown): number {
@@ -669,12 +679,12 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       const cursor = options.cursor === undefined ? null : decodeCursor(options.cursor);
       if (options.cursor !== undefined && cursor === null) return { ok: false, error: 'bad-cursor' };
       const master = await isMaster(pool, actor.id);
-      const r = await pool.query<ChatRow & { sortAt: Date }>(
-        `SELECT ${CHAT_COLUMNS}, coalesce(c."lastMessageAt", c."createdAt") AS "sortAt"
+      const r = await pool.query<ChatRow & { sortAt: string }>(
+        `SELECT ${CHAT_COLUMNS}, ${SORT_AT_TEXT} AS "sortAt"
          FROM "chat" c JOIN "thing" t ON t."id" = c."id"
          WHERE ${opens('t', '$1', '$2')}
-           AND ($3::timestamptz IS NULL OR (coalesce(c."lastMessageAt", c."createdAt"), c."id") < ($3::timestamptz, $4::uuid))
-         ORDER BY coalesce(c."lastMessageAt", c."createdAt") DESC, c."id" DESC
+           AND ($3::timestamptz IS NULL OR (${SORT_AT}, c."id") < ($3::timestamptz, $4::uuid))
+         ORDER BY ${SORT_AT} DESC, c."id" DESC
          LIMIT $5`,
         [actor.id, master, cursor?.at ?? null, cursor?.id ?? null, limit + 1],
       );
