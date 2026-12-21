@@ -300,7 +300,7 @@ describe('поток через настоящий адаптер 3.2', () => {
   it('куски текста, итог done с частями и расходом; подсказка — сообщение system, инструментов нет', async () => {
     const events = await collect(gateway([connection('c1', 'stub-fast', 1)]), { connectionId: 'c1', provider: 'openai-compatible', model: 'stub-fast' });
     expect(events.filter((e) => e.type === 'text').map((e) => (e.type === 'text' ? e.text : '')).join('')).toBe('Ответ заглушки!');
-    expect(events.at(-1)).toEqual({ type: 'done', parts: [{ type: 'text', text: 'Ответ заглушки!' }], usage: { input: 11, output: 5, extra: null } });
+    expect(events.at(-1)).toEqual({ type: 'done', parts: [{ type: 'text', text: 'Ответ заглушки!' }], usage: { input: 11, output: 5, extra: null }, finish: 'end' });
     const req = stub.log.at(-1);
     expect(req?.messages).toEqual([
       { role: 'system', content: 'Подсказка Системы' },

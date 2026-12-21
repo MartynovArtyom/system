@@ -343,7 +343,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
           try {
             const text = await summaryText(row);
             const title = await chatTitle(chat);
-            if (text !== null) record = { ref: `chat:${chat.id}`, title, text: [...`Chat: ${title}\nSummary:\n${text}`].slice(0, MEMORY_LIMITS.recordMax).join('') };
+            if (text !== null) record = { ref: `chat:${chat.id}`, title, text: [...`Title: ${title}\nKind: chat summary\nSummary:\n${text}`].slice(0, MEMORY_LIMITS.recordMax).join('') };
           } catch (err) {
             if (!vaultShut(err)) throw err;
           }
