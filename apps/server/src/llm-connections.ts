@@ -217,7 +217,7 @@ export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): 
         if (prov === 'openai-compatible') {
           const url = parseUrl(body['baseUrl']);
           if (url === null) throw new HttpError(400, { error: 'bad-request', field: 'baseUrl' });
-          privateNetwork = isPrivateLiteral(url.hostname);
+          privateNetwork = compatibleUrlAllowed(url.href);
           if (!privateNetwork) {
             // Вне частной сети — для всех, но только https и только на внешние адреса (#194 7908541601, п. 2).
             const problem = await checkPublicUrl(url.href, resolve);
