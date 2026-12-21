@@ -532,6 +532,35 @@ describe('проверка ключа и список моделей', () => {
     expect(logged.join('\n')).not.toContain('invalid x-api-key');
   });
 
+  // Карточка 3.8 (#206, договор 7914465941): причина проверки ключа на вкладке «Модели» по каждому поставщику.
+  // Метка в тексте поставщика не доходит ни до ответа сервера, ни до лога.
+  const RAW_TEXT = 'ТЕКСТ-ПОСТАВЩИКА-3-8';
+  it.each([
+    ['anthropic', 402, { type: 'error', error: { type: 'billing_error', message: RAW_TEXT } }, 'no-funds'],
+    ['anthropic', 429, { type: 'error', error: { type: 'rate_limit_error', message: RAW_TEXT, details: { error_code: 'enforced_spend_limit_reached' } } }, 'no-funds'],
+    ['anthropic', 429, { type: 'error', error: { type: 'rate_limit_error', message: RAW_TEXT } }, 'rate-limited'],
+    ['anthropic', 404, { type: 'error', error: { type: 'not_found_error', message: RAW_TEXT } }, 'model-unavailable'],
+    ['anthropic', 529, { type: 'error', error: { type: 'overloaded_error', message: RAW_TEXT } }, 'provider-unavailable'],
+    ['openai', 429, { error: { type: 'insufficient_quota', code: 'credit_balance_exhausted', message: RAW_TEXT } }, 'no-funds'],
+    ['openai', 429, { error: { type: 'insufficient_quota', code: 'project_spend_limit_exceeded', message: RAW_TEXT } }, 'no-funds'],
+    ['openai', 429, { error: { type: 'requests', code: 'rate_limit_exceeded', message: RAW_TEXT } }, 'rate-limited'],
+    ['openai', 401, { error: { type: 'invalid_request_error', code: 'invalid_api_key', message: RAW_TEXT } }, 'bad-key'],
+    ['openai', 403, { error: { type: 'invalid_request_error', code: 'unsupported_country_region_territory', message: RAW_TEXT } }, 'other'],
+    ['google', 402, { error: { code: 402, status: 'RESOURCE_EXHAUSTED', message: RAW_TEXT } }, 'no-funds'],
+    ['google', 429, { error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: RAW_TEXT } }, 'rate-limited'],
+    ['google', 400, { error: { code: 400, status: 'INVALID_ARGUMENT', message: RAW_TEXT, details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'API_KEY_INVALID' }] } }, 'bad-key'],
+    ['google', 503, { error: { code: 503, status: 'UNAVAILABLE', message: RAW_TEXT } }, 'provider-unavailable'],
+  ] as const)('проверка ключа %s: %i → 502 %s', async (provider, status, body, reason) => {
+    const id = await addOk('employee:olga', { provider, name: provider });
+    providerReply = json(status, body);
+    logged.length = 0;
+    const r = await call('employee:olga', 'POST', `${API}/${id}/check`, {});
+    const text = await r.text();
+    expect([r.status, JSON.parse(text)]).toEqual([502, { error: reason }]);
+    expect(text).not.toContain(RAW_TEXT);
+    expect(logged.join('\n')).not.toContain(RAW_TEXT);
+  });
+
   it('поставщик не отвечает — 502 provider-unavailable', async () => {
     const id = await addOk('employee:anna');
     providerReply = () => {

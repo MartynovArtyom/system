@@ -31,6 +31,21 @@ const DEFAULT_MAX_OUTPUT = 8192;
  */
 const NOT_CHAT = /(^|[-:])(text-embedding|embedding|tts|whisper|dall-e|gpt-image|image|moderation|omni-moderation|transcribe|realtime|audio|davinci|babbage|sora)([-:]|$)/;
 
+/**
+ * Коды «нет денег или жёсткий предел трат»: повтор не поможет, нужны деньги или другой предел
+ * (https://developers.openai.com/api/docs/guides/error-codes; договор #206 7914465941).
+ */
+const NO_FUNDS: ReadonlySet<string> = new Set([
+  'insufficient_quota',
+  'billing_hard_limit_reached',
+  'billing_not_active',
+  'credit_balance_exhausted',
+  'organization_spend_limit_exceeded',
+  'project_spend_limit_exceeded',
+  'api_key_spend_limit_exceeded',
+  'organization_usage_limit_exceeded',
+]);
+
 /** Разбор отказа OpenAI: код ошибки из тела, затем HTTP-код. Текст поставщика не читается. */
 export function openaiReason(err: unknown): ModelErrorReason {
   if (isModelError(err)) return err.reason;
@@ -38,10 +53,12 @@ export function openaiReason(err: unknown): ModelErrorReason {
   if (err instanceof APIConnectionError) return isModelError(err.cause) ? err.cause.reason : 'provider-unavailable';
   if (!(err instanceof APIError)) return 'other';
   const code = err.code ?? undefined;
-  if (code === 'insufficient_quota' || code === 'billing_hard_limit_reached' || code === 'billing_not_active') return 'no-funds';
+  if ((code !== undefined && NO_FUNDS.has(code)) || err.type === 'insufficient_quota') return 'no-funds';
   if (code === 'invalid_api_key' || code === 'account_deactivated') return 'bad-key';
   if (code === 'model_not_found') return 'model-unavailable';
-  if (code === 'rate_limit_exceeded') return 'rate-limited';
+  if (code === 'rate_limit_exceeded' || code === 'slow_down') return 'rate-limited';
+  // 403 у OpenAI — страна или регион не поддерживаются: ключ исправен (решение #206 7914475632).
+  if (err.status === 403) return 'other';
   return reasonByStatus(err.status);
 }
 
@@ -225,6 +242,8 @@ export function createOpenAIAdapter(
         yield { type: 'stopped', parts: parts(false), usage };
         return;
       }
+      // Поток закрыт без finish_reason — ответ оборван поставщиком (договор #206 7914465941, п. 1).
+      if (finish === null) throw new ModelError('provider-unavailable');
       const done = parts(true);
       for (const p of done) if (p.type === 'tool-call') yield { type: 'tool-call', part: p };
       yield { type: 'done', parts: done, usage, finish: finishOf(finish) };
