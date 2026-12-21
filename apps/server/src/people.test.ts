@@ -48,6 +48,7 @@ function fakeAuth(): Auth & { signIns: string[] } {
     loginProviders: async () => ({ google: false, microsoft: false }),
     loginSettings: async () => ({ totp: false, google: { clientId: '', hasSecret: false }, microsoft: { clientId: '', hasSecret: false } }),
     revokeRecoveryCode: async () => null,
+    changeOwnPassword: async () => 'wrong-current',
     setTotpEnabled: async () => undefined,
     setProvider: async () => 'ok' as const,
     async signIn(email, password) {

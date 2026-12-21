@@ -5,8 +5,10 @@ import { signOut } from './auth/api';
 import { LOGIN_PATH } from './auth/screens';
 import { LANGS, isLang, type Key, type Lang } from './i18n';
 import { Link, Page } from './layout';
-import { navigate } from './router';
+import { navigate, replace } from './router';
+import { LlmConnectionsTab, MODELS_PATH } from './llm-connections';
 import { add, addable, move, remove, restoreAt, TILE_TARGET, type Tile, type TileId } from './tiles';
+import { PasswordChangeBlock } from './password-change';
 
 /** Переключатель EN / UK (Э10; Э95 «язык»). Выбор хранится за человеком на сервере (Т04.23). */
 function LangSwitch(): ReactNode {
@@ -223,36 +225,6 @@ export function CabinetScreen(): ReactNode {
   );
 }
 
-/** Э23 Комп (пока заглушка с входами): общие чаты, проекты, создание процессов ведут на заглушки разделов (Т04.24). */
-export function CompScreen(): ReactNode {
-  const { tr } = useApp();
-  return (
-    <Page
-      testId="screen-comp"
-      title={tr('compTitle')}
-      back={{ fallback: '/cabinet', crumbs: [{ label: CABINET, to: '/cabinet' }, { label: 'compTitle' }] }}
-    >
-      <ul className="list">
-        <li>
-          <Link to="/stub/chats" testId="comp-shared-chats">
-            {tr('compChats')}
-          </Link>
-        </li>
-        <li>
-          <Link to="/stub/projects" testId="comp-projects">
-            {tr('compProjects')}
-          </Link>
-        </li>
-        <li>
-          <Link to="/stub/processes" testId="comp-create-process">
-            {tr('compProcesses')}
-          </Link>
-        </li>
-      </ul>
-    </Page>
-  );
-}
-
 /** Э50 Полка: сохранённые скиллы — пока пустой список с местом для них (Т04.26). */
 export function ShelfScreen(): ReactNode {
   const { tr } = useApp();
@@ -276,8 +248,58 @@ export function ShelfScreen(): ReactNode {
   );
 }
 
-/** Э95 Настройки кабинета: открываются из кабинета (Т04.27); сейчас язык и главный экран. */
-export function SettingsScreen(): ReactNode {
+/**
+ * Ряд вкладок настроек (карточка 3.3, договор #185 7904791672): вкладка не уводит со страницы — заголовок и ряд
+ * на месте, меняется только содержимое; переход по вкладке не добавляет шаг в историю («← Назад» — туда, откуда пришёл).
+ */
+function SettingsTabs({ tab }: { tab: SettingsTab }): ReactNode {
+  const { tr } = useApp();
+  const tabs: { id: SettingsTab; to: string; label: Key }[] = [
+    { id: 'general', to: '/cabinet/settings', label: 'settingsTabGeneral' },
+    { id: 'models', to: MODELS_PATH, label: 'settingsTabModels' },
+  ];
+  return (
+    <nav className="tabs" role="tablist" aria-label={tr('settingsTabs')}>
+      {tabs.map((x) => (
+        <a
+          key={x.id}
+          href={x.to}
+          role="tab"
+          aria-selected={tab === x.id}
+          aria-current={tab === x.id ? 'page' : undefined}
+          data-testid={`settings-tab-${x.id}`}
+          onClick={(e) => {
+            if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+            e.preventDefault();
+            if (tab !== x.id) replace(x.to);
+          }}
+        >
+          {tr(x.label)}
+        </a>
+      ))}
+    </nav>
+  );
+}
+
+export type SettingsTab = 'general' | 'models';
+
+/** Э95 Настройки кабинета: открываются из кабинета (Т04.27); язык, главный экран и смена своего пароля (Т03.16). Вкладка «Модели» — карточка 3.3. */
+export function SettingsScreen({ tab = 'general' }: { tab?: SettingsTab }): ReactNode {
+  const { tr } = useApp();
+  return (
+    <Page
+      testId="cabinet-settings-page"
+      title={tr('settingsTitle')}
+      back={{ fallback: '/cabinet', crumbs: [{ label: CABINET, to: '/cabinet' }, { label: 'settingsTitle' }] }}
+    >
+      <SettingsTabs tab={tab} />
+      {tab === 'models' ? <LlmConnectionsTab /> : <GeneralSettings />}
+    </Page>
+  );
+}
+
+/** Вкладка «Общие»: язык, главный экран, пароль, «Выйти» внизу. */
+function GeneralSettings(): ReactNode {
   const { tr } = useApp();
   const [logoutFailed, setLogoutFailed] = useState(false);
   const logout = async (): Promise<void> => {
@@ -288,11 +310,7 @@ export function SettingsScreen(): ReactNode {
     else setLogoutFailed(true);
   };
   return (
-    <Page
-      testId="cabinet-settings-page"
-      title={tr('settingsTitle')}
-      back={{ fallback: '/cabinet', crumbs: [{ label: CABINET, to: '/cabinet' }, { label: 'settingsTitle' }] }}
-    >
+    <>
       <section className="block">
         <h2>{tr('language')}</h2>
         <LangSwitch />
@@ -302,6 +320,7 @@ export function SettingsScreen(): ReactNode {
           {tr('settingsHome')}
         </Link>
       </section>
+      <PasswordChangeBlock />
       <Link to="/cabinet" testId="settings-back-to-cabinet">
         {tr('backToCabinet')}
       </Link>
@@ -316,7 +335,7 @@ export function SettingsScreen(): ReactNode {
           </p>
         )}
       </section>
-    </Page>
+    </>
   );
 }
 

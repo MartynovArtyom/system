@@ -85,12 +85,13 @@ function parseUrl(raw: unknown): URL | null {
 }
 
 /**
- * Адрес «совместимого» в частной сети числом (правило 3.2 и места копий 2.5): http или https, localhost или частная
- * сеть числом. Такой заводит только Мастер (#184 7904862055); запросы идут без проверки адреса соединения.
+ * Адрес «совместимого» в частной сети числом (#184 7904862055; договор 3.6 #194 7908541601, п. 2): http или https,
+ * петля или частная сеть числом. Такой заводит только Мастер; запросы идут без проверки адреса соединения.
+ * Имя (в том числе localhost) — как любое имя: разрешается и проверяется, во внутреннюю сеть — address-refused.
  */
 export function compatibleUrlAllowed(raw: unknown): boolean {
   const url = parseUrl(raw);
-  return url !== null && isPrivateLiteral(url.hostname);
+  return url !== null && url.hostname !== 'localhost' && isPrivateLiteral(url.hostname);
 }
 
 export interface LlmConnectionRoutesOptions {

@@ -149,6 +149,7 @@ const resolve: Resolve = async (host) => {
     'inner.example.com': ['10.0.0.7'],
     'mixed.example.com': ['8.8.8.8', '169.254.169.254'],
     'v6inner.example.com': ['fd00:ec2::254'],
+    localhost: ['127.0.0.1', '::1'],
   };
   const found = table[host];
   if (!found) throw Object.assign(new Error('нет имени'), { code: 'ENOTFOUND' });
@@ -374,6 +375,9 @@ describe('поставщики: google и «совместимый» (карто
       ['https://100.64.0.1/v1', { error: 'address-refused', field: 'baseUrl' }],
       ['https://[::ffff:169.254.169.254]/', { error: 'address-refused', field: 'baseUrl' }],
       ['https://nx.example.com/v1', { error: 'address-unresolved', field: 'baseUrl' }],
+      // localhost — имя, а не число: разрешается в петлю и отклоняется (договор #194 7908541601, п. 2).
+      ['https://localhost:8443/v1', { error: 'address-refused', field: 'baseUrl' }],
+      ['http://localhost:8080/v1', { error: 'bad-request', field: 'baseUrl' }],
       ['ftp://api.example.com', { error: 'bad-request', field: 'baseUrl' }],
       [undefined, { error: 'bad-request', field: 'baseUrl' }],
     ];
@@ -392,11 +396,11 @@ describe('поставщики: google и «совместимый» (карто
     expect([e.status, await e.json()]).toEqual([403, { error: 'forbidden' }]);
   });
 
-  it('правило частного адреса: localhost и частные сети числом, http и https', () => {
-    for (const ok of ['http://127.0.0.1:11434/v1', 'https://10.1.2.3/v1', 'http://172.16.0.1', 'http://192.168.1.10:8000', 'http://[::1]:8080', 'http://[fd00::1]/', 'http://localhost:8080']) {
+  it('правило частного адреса: петля и частные сети числом, http и https; localhost по имени — нет', () => {
+    for (const ok of ['http://127.0.0.1:11434/v1', 'https://10.1.2.3/v1', 'http://172.16.0.1', 'http://192.168.1.10:8000', 'http://[::1]:8080', 'http://[fd00::1]/']) {
       expect(compatibleUrlAllowed(ok), ok).toBe(true);
     }
-    for (const no of ['https://8.8.8.8/v1', 'http://172.32.0.1', 'http://[::ffff:10.0.0.1]/', 'ftp://10.0.0.1', 'not a url', 42]) {
+    for (const no of ['https://8.8.8.8/v1', 'http://172.32.0.1', 'http://[::ffff:10.0.0.1]/', 'ftp://10.0.0.1', 'http://localhost:8080', 'not a url', 42]) {
       expect(compatibleUrlAllowed(no), String(no)).toBe(false);
     }
   });
