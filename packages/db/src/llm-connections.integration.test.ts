@@ -262,6 +262,8 @@ describe.skipIf(url === '')('подключения к моделям на на�
     expect(r.rows).toEqual([
       { t: 'agent', fk: 'FOREIGN KEY ("connectionId") REFERENCES llm_connection(id) ON DELETE SET NULL' },
       { t: 'chat', fk: 'FOREIGN KEY ("connectionId") REFERENCES llm_connection(id) ON DELETE SET NULL' },
+      // Учёт расхода (3.9, решение #214 7919994229, п. 7): удаление подключения стирает его учёт.
+      { t: 'llm_spend', fk: 'FOREIGN KEY ("connectionId") REFERENCES llm_connection(id) ON DELETE CASCADE' },
     ]);
   });
 

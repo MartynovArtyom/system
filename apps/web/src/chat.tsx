@@ -15,15 +15,18 @@ import {
 import {
   ApiError,
   createChat,
+  deleteChatModel,
   getChat,
   getChats,
   getMessages,
   getMessageUpdates,
   NotSignedIn,
+  putChatModel,
   sendMessage,
   stopChat,
   type Chat,
   type ChatMessage,
+  type LlmConnection,
   type MessageStatus,
 } from "./api";
 import { useApp } from "./app-context";
@@ -32,6 +35,21 @@ import type { Key } from "./i18n";
 import { Link, Page } from "./layout";
 import { MODELS_PATH } from "./llm-connections";
 import { Markdown } from "./markdown";
+import {
+  choiceError,
+  choiceOf,
+  choiceText,
+  DefaultLine,
+  defaultOf,
+  EMPTY_PICK,
+  modelLabel,
+  ModelPicker,
+  PROVIDER_REASONS,
+  useConnections,
+  useModelCache,
+  type ChoiceError,
+  type PickerValue,
+} from "./chat-model";
 import { navigate, replace } from "./router";
 
 export const COMP_PATH = "/cabinet/comp";
@@ -57,15 +75,26 @@ export const CHAT_ERRORS = [
   "not-created",
   "too-many",
   "address-refused",
+  // Лимит трат подключения достигнут (3.9, #214 7919982824, п. 5); суммы и «Поднять лимит» — экран 3.20.
+  "limit-reached",
+  "no-price",
   "failed",
 ] as const;
 export type ChatError = (typeof CHAT_ERRORS)[number] | "busy" | "bad-request";
 
-/** Причина из сообщения или ответа сервера → код на экране; всё, чего нет в списке (limit-reached до 3.9), — failed. */
+/** Причина из сообщения или ответа сервера → код на экране; всё, чего нет в списке, — failed. */
 export function chatReason(code: string | null | undefined): ChatError {
   return (CHAT_ERRORS as readonly string[]).includes(code ?? "")
     ? (code as ChatError)
     : "failed";
+}
+
+/** Отказ на создание чата или смену модели: сначала коды чата (#186), затем отказы выбора модели (3.7). */
+export function createError(err: unknown): ChoiceError {
+  const c = chatRequestError(err);
+  if (c === "too-many" || c === "personal-closed" || c === "not-created" || c === "bad-request")
+    return c;
+  return choiceError(err);
 }
 
 /** Отказ на запрос → код. 409/423/429/400 — по договору #186; прочее, включая сеть, — failed. */
@@ -272,7 +301,10 @@ function CreateChat({ onClose }: { onClose: () => void }): ReactNode {
   const { tr, me } = useApp();
   const [title, setTitle] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<ChatError | null>(null);
+  const [error, setError] = useState<ChoiceError | null>(null);
+  const [pick, setPick] = useState<PickerValue>(EMPTY_PICK);
+  const { conns } = useConnections();
+  const modelCache = useModelCache();
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent): void => {
       if (e.key === "Escape") onClose();
@@ -282,14 +314,19 @@ function CreateChat({ onClose }: { onClose: () => void }): ReactNode {
   }, [onClose]);
   const submit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    const choice = choiceOf(pick);
+    if (choice === "incomplete") {
+      setError("pick-model");
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
-      const chat = await createChat(title.trim() || undefined);
+      const chat = await createChat(title.trim() || undefined, choice ?? undefined);
       navigate(chatPath(chat.id));
     } catch (err) {
       if (signedOut(err)) return;
-      setError(chatRequestError(err));
+      setError(createError(err));
       setBusy(false);
     }
   };
@@ -314,6 +351,22 @@ function CreateChat({ onClose }: { onClose: () => void }): ReactNode {
             onChange={(e) => setTitle(e.target.value)}
           />
         </label>
+        <DefaultLine conns={conns} testId="chat-create-default" />
+        <ModelPicker
+          ids={{
+            connection: "chat-create-connection",
+            model: "chat-create-model",
+            loading: "chat-create-model-loading",
+            error: "chat-create-model-error",
+          }}
+          conns={conns}
+          cache={modelCache}
+          value={pick}
+          onChange={(v) => {
+            setPick(v);
+            setError(null);
+          }}
+        />
         <p className="hint">{tr("chatCreateHint")}</p>
         {error && (
           <div
@@ -321,6 +374,11 @@ function CreateChat({ onClose }: { onClose: () => void }): ReactNode {
             className="save-error"
             data-testid="chat-create-error"
             data-error={error}
+            {...(error === "unknown-connection"
+              ? { "data-field": "connectionId" }
+              : error === "unknown-model" || error === "pick-model"
+                ? { "data-field": "model" }
+                : {})}
           >
             <p>
               {tr(
@@ -328,7 +386,7 @@ function CreateChat({ onClose }: { onClose: () => void }): ReactNode {
                   ? "chatClosed"
                   : error === "not-created"
                     ? "chatNotCreated"
-                    : `chatError_${error}`,
+                    : choiceText(error),
               )}
             </p>
             {error === "not-created" && me.canOpenSystem && (
@@ -485,6 +543,15 @@ function ChatPane({
   onActivity,
 }: PaneProps): ReactNode {
   const { tr, me } = useApp();
+  const [chat, setChatLocal] = useState<Chat | null>(null);
+  const applyChat = useCallback(
+    (c: Chat) => {
+      setChatLocal(c);
+      setChat(c);
+    },
+    [setChat],
+  );
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [nextBefore, setNextBefore] = useState<number | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -570,9 +637,9 @@ function ChatPane({
     let on = true;
     (async () => {
       try {
-        const chat = await getChat(id);
+        const loaded = await getChat(id);
         if (!on) return;
-        setChat(chat);
+        applyChat(loaded);
       } catch (err) {
         if (!on || signedOut(err)) return;
         const e = err instanceof ApiError ? err : null;
@@ -614,7 +681,7 @@ function ChatPane({
     return () => {
       on = false;
     };
-  }, [id, follow, setChat, setView]);
+  }, [id, follow, applyChat, setView]);
 
   /** Т05.03: страница истории раньше самой ранней показанной. */
   const loadOlder = useCallback(async () => {
@@ -667,6 +734,7 @@ function ChatPane({
   const running = msgs.some(
     (m) => m.role === "agent" && m.status === "streaming",
   );
+  const lastAgentId = msgs.findLast((m) => m.role === "agent")?.id ?? null;
 
   const send = async (): Promise<void> => {
     const text = input;
@@ -710,7 +778,11 @@ function ChatPane({
     } catch (err) {
       if (signedOut(err)) return;
       const code = chatRequestError(err);
-      if (code === "no-connection" || code === "no-model")
+      // Выбранное подключение удалено (3.7): не «модель не подключена», а «выберите модель» — выбор открыт рядом.
+      if (code === "no-connection" && chat?.connectionMissing) {
+        setSendError("no-connection");
+        setPickerOpen(true);
+      } else if (code === "no-connection" || code === "no-model")
         setBanner("no-model");
       else if (code === "personal-closed") setBanner("closed");
       else if (code === "not-created") setBanner("not-created");
@@ -782,6 +854,17 @@ function ChatPane({
       data-chat-id={id}
     >
       {back}
+      <ChatModelBar
+        chat={chat}
+        running={running}
+        open={pickerOpen}
+        setOpen={setPickerOpen}
+        onChat={(c) => {
+          applyChat(c);
+          setSendError(null);
+          setBanner(null);
+        }}
+      />
       <div
         className="chat-history"
         data-testid="chat-history"
@@ -811,7 +894,13 @@ function ChatPane({
           </p>
         )}
         {msgs.map((m) => (
-          <MessageView key={m.id} m={m} />
+          <MessageView
+            key={m.id}
+            m={m}
+            onSwitch={
+              m.id === lastAgentId ? () => setPickerOpen(true) : undefined
+            }
+          />
         ))}
       </div>
       {banner === "no-model" && (
@@ -833,7 +922,11 @@ function ChatPane({
           data-testid="chat-send-error"
           data-error={sendError}
         >
-          {tr(`chatError_${sendError}`)}
+          {tr(
+            sendError === "no-connection" && chat?.connectionMissing
+              ? "chatModelMissing"
+              : `chatError_${sendError}`,
+          )}
         </p>
       )}
       <form
@@ -908,7 +1001,17 @@ function NotCreatedNotice({ master }: { master: boolean }): ReactNode {
   );
 }
 
-function MessageView({ m }: { m: Msg }): ReactNode {
+/** Причины, при которых рядом предлагается сменить модель (#211 7918635107 п. 4; при interrupted — нет). */
+const SWITCH_REASONS: readonly string[] = PROVIDER_REASONS;
+
+function MessageView({
+  m,
+  onSwitch,
+}: {
+  m: Msg;
+  /** Только у последнего ответа агента: открыть выбор модели. */
+  onSwitch?: (() => void) | undefined;
+}): ReactNode {
   const { tr } = useApp();
   const agent = m.role === "agent";
   const reason = m.status === "error" ? chatReason(m.error) : null;
@@ -948,11 +1051,210 @@ function MessageView({ m }: { m: Msg }): ReactNode {
           {tr(`chatError_${reason}`)}
         </p>
       )}
+      {reason && onSwitch && SWITCH_REASONS.includes(reason) && (
+        <button
+          type="button"
+          className="chat-switch"
+          data-testid="chat-message-switch"
+          onClick={onSwitch}
+        >
+          {tr("chatModelSwitch")}
+        </button>
+      )}
       {agent && m.status !== "streaming" && m.model && (
         <p className="hint chat-model" data-testid="chat-message-model">
           {tr("chatModel")}: {m.model}
         </p>
       )}
     </article>
+  );
+}
+
+/**
+ * Строка модели над историей (Т02.08, Т02.09, Т02.24): чем чат отвечает сейчас, «Сменить модель ▾» с выбором на месте,
+ * «Вернуть к умолчанию». Смена во время идущего ответа действует со следующего ответа — одна строка об этом.
+ * Модель агента (решение 7913444006 п. 3) в объекте чата не приходит и до 3.14 не ставится — показывается умолчание.
+ */
+function ChatModelBar({
+  chat,
+  running,
+  open,
+  setOpen,
+  onChat,
+}: {
+  chat: Chat | null;
+  running: boolean;
+  open: boolean;
+  setOpen: (v: boolean) => void;
+  onChat: (c: Chat) => void;
+}): ReactNode {
+  const { tr } = useApp();
+  const { conns } = useConnections();
+  const modelCache = useModelCache();
+  const [pick, setPick] = useState<PickerValue>(EMPTY_PICK);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<ChoiceError | null>(null);
+  const [next, setNext] = useState(false);
+  const missing = chat?.connectionMissing === true;
+  const own = !missing && Boolean(chat?.connectionId && chat.model);
+  const source = missing ? "missing" : own ? "own" : "default";
+  const shown = open || missing;
+
+  // Строка «со следующего ответа» живёт, пока идёт ответ, при котором сменили модель.
+  useEffect(() => {
+    if (!running) setNext(false);
+  }, [running]);
+
+  const startPick = (): void => {
+    setError(null);
+    setPick(
+      own && chat?.connectionId && chat.model
+        ? { connectionId: chat.connectionId, model: chat.model }
+        : EMPTY_PICK,
+    );
+  };
+  // Открыли выбор извне («Выбрать другую модель» у ответа или отказ отправки) — начать с текущего выбора.
+  const wasShown = useRef(false);
+  useEffect(() => {
+    if (shown && !wasShown.current) startPick();
+    wasShown.current = shown;
+    // startPick читает chat — достаточно момента открытия.
+  }, [shown]);
+
+  if (!chat) return null;
+
+  const apply = async (
+    act: () => Promise<Chat>,
+  ): Promise<void> => {
+    setBusy(true);
+    setError(null);
+    try {
+      const c = await act();
+      onChat(c);
+      setOpen(false);
+      if (running) setNext(true);
+    } catch (err) {
+      if (signedOut(err)) return;
+      setError(createError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const save = (): void => {
+    const choice = choiceOf(pick);
+    if (choice === "incomplete") {
+      setError("pick-model");
+      return;
+    }
+    void apply(() =>
+      choice === null ? deleteChatModel(chat.id) : putChatModel(chat.id, choice),
+    );
+  };
+
+  const conn = (cid: string | null | undefined): LlmConnection | null =>
+    conns?.find((c) => c.id === cid) ?? null;
+  const d = defaultOf(conns);
+  const current =
+    source === "own" && chat.model
+      ? `${modelLabel(chat.model, conn(chat.connectionId))} — ${tr("chatModelOwn")}`
+      : source === "missing"
+        ? `${chat.model ?? ""}`
+        : d.state === "ok"
+          ? `${tr("chatModelDefault")}: ${modelLabel(d.model, d.connection)}`
+          : d.state === "unknown"
+            ? tr("chatModelDefault")
+            : tr("chatModelDefaultNone");
+
+  return (
+    <div className="chat-model-bar" data-testid="chat-model" data-source={source}>
+      <div className="chat-model-row">
+        <span className="chat-model-current" data-testid="chat-model-current">
+          {current}
+        </span>
+        {!missing && (
+          <button
+            type="button"
+            data-testid="chat-model-change"
+            aria-expanded={shown}
+            onClick={() => setOpen(!shown)}
+          >
+            {tr("chatModelChange")} ▾
+          </button>
+        )}
+        {(own || missing) && (
+          <button
+            type="button"
+            data-testid="chat-model-reset"
+            disabled={busy}
+            onClick={() => void apply(() => deleteChatModel(chat.id))}
+          >
+            {tr("chatModelReset")}
+          </button>
+        )}
+      </div>
+      {missing && (
+        <p className="notice" role="alert" data-testid="chat-model-missing">
+          {tr("chatModelMissing")}
+        </p>
+      )}
+      {shown && (
+        <div className="chat-model-pick">
+          <ModelPicker
+            ids={{
+              connection: "chat-model-connection",
+              model: "chat-model-select",
+              loading: "chat-model-loading",
+              error: "chat-model-list-error",
+            }}
+            conns={conns}
+            cache={modelCache}
+            value={pick}
+            onChange={(v) => {
+              setPick(v);
+              setError(null);
+            }}
+          />
+          <div className="actions">
+            <button
+              type="button"
+              className="primary"
+              data-testid="chat-model-save"
+              disabled={busy}
+              onClick={save}
+            >
+              {tr("chatModelSave")}
+            </button>
+            {!missing && (
+              <button
+                type="button"
+                data-testid="chat-model-cancel"
+                onClick={() => {
+                  setOpen(false);
+                  setError(null);
+                }}
+              >
+                {tr("chatCreateCancel")}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+      {error && (
+        <p
+          role="alert"
+          className="save-error"
+          data-testid="chat-model-error"
+          data-error={error}
+        >
+          {tr(choiceText(error))}
+        </p>
+      )}
+      {next && (
+        <p className="hint" role="status" data-testid="chat-model-next">
+          {tr("chatModelNext")}
+        </p>
+      )}
+    </div>
   );
 }

@@ -14,7 +14,7 @@ import {
   type UserLanguageStore,
 } from './appearance.js';
 // Клиент базы и SQL живут в @system/db (шов, карточка 1.1); здесь — функции и типы, которые он отдаёт.
-import { journalOptionsFromEnv, type Database, type JobQueue, type LlmConnections, type PersonalKeys } from '@system/db';
+import { journalOptionsFromEnv, type Database, type JobQueue, type LlmConnections, type LlmPrices, type PersonalKeys } from '@system/db';
 import { canOpenSystem, nobody, whoAmIFromSession, type WhoAmI } from './auth.js';
 import { createRoutes, type Routes } from './routes.js';
 import { DEFAULT_BRAND, sendManifest, sendServiceWorker } from './pwa.js';
@@ -76,6 +76,8 @@ export interface HandlerOptions {
   backups?: BackupDeps;
   /** Подключения к моделям (карточка 3.2); без них /api/me/llm-connections отвечает 503. */
   llmConnections?: LlmConnections;
+  /** Таблица цен моделей (карточка 3.9); без неё /api/llm-prices отвечает 503. */
+  llmPrices?: LlmPrices;
   /** Запросы к поставщикам моделей: в модульных тестах — записанные ответы. */
   modelAdapterOptions?: LlmServiceOptions;
   /** Разрешение имён для проверки адреса «совместимого» (карточка 3.6): в модульных тестах — подмена. */
@@ -284,6 +286,7 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
   const chatRoute = options.chats ?? createChatRoutes({ whoAmI: ctx.whoAmI });
   const llmRoute = createLlmConnectionRoutes({
     llm: options.llmConnections,
+    ...(options.llmPrices ? { prices: options.llmPrices } : {}),
     keys: options.personalKeys,
     whoAmI: ctx.whoAmI,
     ...(options.modelAdapterOptions ? { adapterOptions: options.modelAdapterOptions } : {}),
@@ -574,6 +577,7 @@ export async function startServer(
   await scheduleBackups(jobs);
   // Чат с агентом (карточка 3.4): ответы, оборванные прошлым перезапуском, — interrupted до приёма запросов.
   const llmConnections = db.openLlmConnections(journal, personalKeys);
+  const llmPrices = db.openLlmPrices(journal);
   const chatStore = db.openChats(journal, personalKeys);
   await interruptLeftovers(chatStore);
   // Один предел обращений к поставщику на человека для адресов подключений и выбора модели чата (3.2, 3.7).
@@ -596,6 +600,7 @@ export async function startServer(
       ...(personalKeys ? { personalKeys } : {}),
       backups,
       llmConnections,
+      llmPrices,
       providerLimit,
       chats,
       installed: () => auth.hasMaster(),
