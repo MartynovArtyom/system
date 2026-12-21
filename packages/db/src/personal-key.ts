@@ -517,10 +517,6 @@ export async function keysInitialized(options: KeysRestoreOptions): Promise<bool
   return r.body['initialized'];
 }
 
-/**
- * Хранилище ключей создано временным ключом, но снимок в него не загрузился и после повторов (#154, 7897169446):
- * временный ключ потерян вместе с вызовом, хранилище остаётся созданным и непустым. Команда restore — код выхода 5.
- */
 /** Сколько символов текста ошибки хранилища попадает в сообщение о сбое подъёма. */
 export const KEYS_ERROR_TEXT_MAX = 200;
 
@@ -538,10 +534,15 @@ export function baoFailure(r: { status: number; body: Record<string, unknown> | 
   for (const secret of [...secrets].sort((x, y) => y.length - x.length)) if (secret !== '') text = text.split(secret).join('***');
   text = [...text].map((c) => (c.charCodeAt(0) < 0x20 || c === '\u007f' ? ' ' : c)).join('').replace(/ {2,}/g, ' ').trim();
   const chars = [...text];
-  if (chars.length > KEYS_ERROR_TEXT_MAX) text = `${chars.slice(0, KEYS_ERROR_TEXT_MAX).join('')}…`;
+  // Вместе с многоточием — не длиннее предела.
+  if (chars.length > KEYS_ERROR_TEXT_MAX) text = `${chars.slice(0, KEYS_ERROR_TEXT_MAX - 1).join('')}…`;
   return `ответ ${r.status}: ${text}`;
 }
 
+/**
+ * Хранилище ключей создано временным ключом, но снимок в него не загрузился и после повторов (#154, 7897169446):
+ * временный ключ потерян вместе с вызовом, хранилище остаётся созданным и непустым. Команда restore — код выхода 5.
+ */
 export class KeysRestoreFailedError extends Error {
   readonly code = 'KEYS_RESTORE_FAILED';
   constructor(readonly step: 'create' | 'open' | 'active' | 'load', detail: string) {

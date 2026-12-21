@@ -111,8 +111,16 @@ describe('baoFailure', () => {
     const text = baoFailure({ status: 400, body: { errors: [long] } }, [KEY_B64]);
     expect(text).not.toContain(KEY_B64.slice(0, 5));
     const shown = text.replace(/^ответ 400: /, '');
-    expect([...shown].length).toBeLessThanOrEqual(KEYS_ERROR_TEXT_MAX + 1);
+    expect([...shown].length).toBeLessThanOrEqual(KEYS_ERROR_TEXT_MAX);
     expect(shown.endsWith('…')).toBe(true);
+  });
+
+  it(`граница ${KEYS_ERROR_TEXT_MAX} знаков: ровно предел — без обрезки, на знак больше — предел вместе с многоточием`, () => {
+    const exact = 'я'.repeat(KEYS_ERROR_TEXT_MAX);
+    expect(baoFailure({ status: 400, body: { errors: [exact] } })).toBe(`ответ 400: ${exact}`);
+    const over = baoFailure({ status: 400, body: { errors: [`${exact}ю`] } }).replace(/^ответ 400: /, '');
+    expect([...over]).toHaveLength(KEYS_ERROR_TEXT_MAX);
+    expect(over).toBe(`${'я'.repeat(KEYS_ERROR_TEXT_MAX - 1)}…`);
   });
 
   it('секрет, вложенный в более длинный, не оставляет хвост длинного', () => {
