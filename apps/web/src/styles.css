@@ -210,6 +210,14 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .price-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px 16px; }
 .price-fields .field input, .llm-price-form .field select, .llm-price-form .field input { width: 100%; box-sizing: border-box; }
 .chat-limit { margin: 4px 0; }
+/* Таблица цен на телефоне — карточками: подпись колонки слева у каждого значения. */
+@media (max-width: 640px) {
+  .llm-prices thead { display: none; }
+  .llm-prices, .llm-prices tbody, .llm-prices tr, .llm-prices td { display: block; width: 100%; box-sizing: border-box; }
+  .llm-prices tr { border-bottom: 1px solid var(--border); padding: 8px 0; }
+  .llm-prices td { border: 0; padding: 2px 0; display: flex; gap: 8px; }
+  .llm-prices td[data-label]::before { content: attr(data-label); color: var(--text-muted); flex: 0 0 45%; }
+}
 .chat-message-actions { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin: 4px 0; }
 .chat-message-actions .chat-switch { margin-top: 0; }
 .notice { border-left: 3px solid var(--accent); padding: 8px 12px; margin: 0 0 16px; background: var(--surface); }

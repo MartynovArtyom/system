@@ -559,17 +559,17 @@ export function PricesTab(): ReactNode {
                 return (
                   <Fragment key={key}>
                     <tr data-testid="llm-price" data-provider={p.provider} data-model={p.model}>
-                      <td>{tr(`llmProvider_${p.provider}`)}</td>
-                      <td>
+                      <td data-label={tr('llmPriceProvider')}>{tr(`llmProvider_${p.provider}`)}</td>
+                      <td data-label={tr('llmPriceModel')}>
                         <strong>{p.model}</strong>
                       </td>
-                      <td>{cell(p.input)}</td>
-                      <td>{cell(p.output)}</td>
-                      <td>{p.cachedInput === null ? tr('llmPriceAsInput') : cell(p.cachedInput)}</td>
-                      <td>{p.cacheWrite === null ? tr('llmPriceAsInput') : cell(p.cacheWrite)}</td>
-                      <td>{p.tierThreshold ?? '—'}</td>
-                      <td>{p.tierThreshold === null ? '—' : `${cell(p.tierInput)} / ${cell(p.tierOutput)}`}</td>
-                      <td>{dateTime(p.updatedAt, lang)}</td>
+                      <td data-label={tr('llmPriceInput')}>{cell(p.input)}</td>
+                      <td data-label={tr('llmPriceOutput')}>{cell(p.output)}</td>
+                      <td data-label={tr('llmPriceCachedInput')}>{p.cachedInput === null ? tr('llmPriceAsInput') : cell(p.cachedInput)}</td>
+                      <td data-label={tr('llmPriceCacheWrite')}>{p.cacheWrite === null ? tr('llmPriceAsInput') : cell(p.cacheWrite)}</td>
+                      <td data-label={tr('llmPriceTierThreshold')}>{p.tierThreshold ?? '—'}</td>
+                      <td data-label={tr('llmPriceTier')}>{p.tierThreshold === null ? '—' : `${cell(p.tierInput)} / ${cell(p.tierOutput)}`}</td>
+                      <td data-label={tr('llmPriceUpdated')}>{dateTime(p.updatedAt, lang)}</td>
                       <td>
                         {deleteAsk ? (
                           <div className="inline-confirm" role="group">
