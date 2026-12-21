@@ -1,6 +1,6 @@
 import type { Browser, Page } from '@playwright/test';
 import { expect, test } from '../../support/test';
-import { browserFetch } from '../stage1/support/browser-api';
+import { browserFetch, type BrowserResponse } from '../stage1/support/browser-api';
 import { ensureInstalled } from '../stage1/support/install';
 import { signInAsInvitedUser } from '../stage1/support/people';
 import { CABINET_COMP } from '../stage1/support/paths';
@@ -29,8 +29,33 @@ import {
   type Message,
   type Sent,
 } from './support/llm';
-import { ALT_MODEL, BAD_KEY_PREFIX, FAST_MODEL, SLOW_MODEL, fastAnswer, messageText, startLlmStub, type LlmStub } from './support/llm-stub';
-import { CHATS_API, LLM_CONNECTIONS_API, SETTINGS_MODELS, chatMessagesApi, chatPage, chatStopApi, llmCheckApi, llmModelsApi, llmRoleApi } from './support/paths';
+import {
+  ALT_MODEL,
+  BAD_KEY_PREFIX,
+  ERR_KEY_PREFIX,
+  FAST_MODEL,
+  NO_FINISH_TEXT,
+  RAW_PROVIDER_TEXT,
+  SLOW_MODEL,
+  fastAnswer,
+  messageText,
+  startLlmStub,
+  type LlmStub,
+  type StubFailure,
+} from './support/llm-stub';
+import {
+  CHATS_API,
+  LLM_CONNECTIONS_API,
+  SETTINGS_MODELS,
+  chatMessagesApi,
+  chatModelApi,
+  chatPage,
+  chatStopApi,
+  llmCheckApi,
+  llmModelsApi,
+  llmRoleApi,
+  messageUpdatesApi,
+} from './support/paths';
 import { JOURNAL_API } from '../stage2/support/paths';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
@@ -187,16 +212,55 @@ test('Т02.01, Т02.29: во вкладке «Модели» настроек к
   expect((await page.content()).includes(key), 'ключ целиком виден на странице после перезагрузки').toBe(false);
 });
 
-test('Т02.01: во вкладке «Модели» человеку без права «Система» не предлагается подключение к модели в своей сети', async ({ browser, page }) => {
+// Правило 3.2 «совместимый только с правом „Система“» заменено в 3.6 (#194, решение 7909152402): «совместимый» и поле
+// адреса есть у всех, публичный адрес по https разрешён всем, адрес своей сети у человека без права «Система» даёт
+// отказ. Экран — карточка 3.18 (#203: testid 7913419465, решение 7913428893, п. 3 и 4).
+test('Т02.01: во вкладке «Модели» человек без права «Система» выбирает «совместимый» и видит поле адреса; адрес во внутренней сети отклоняется, подключение не появляется', async ({ browser, page }) => {
   await ensureInstalled(browser);
   await ensurePersonalKey(browser);
   await signInAsInvitedUser(page, browser);
   await openLlmTab(page);
   const provider = page.getByTestId('llm-add-provider');
-  await expect(provider.locator('option[value="anthropic"]'), 'в форме нет поставщика Anthropic').toHaveCount(1);
-  await expect(provider.locator('option[value="openai"]'), 'в форме нет поставщика OpenAI').toHaveCount(1);
-  await expect(provider.locator('option[value="openai-compatible"]'), 'человеку без права «Система» предложен «совместимый» с адресом в своей сети').toHaveCount(0);
-  await expect(page.getByTestId('llm-add-base-url'), 'человеку без права «Система» показано поле адреса').toHaveCount(0);
+  for (const value of ['anthropic', 'openai', 'openai-compatible']) {
+    await expect(provider.locator(`option[value="${value}"]`), `в форме нет поставщика ${value}`).toHaveCount(1);
+  }
+  await provider.selectOption('openai-compatible');
+  await expect(page.getByTestId('llm-add-base-url'), 'при «совместимом» нет поля адреса').toBeVisible();
+
+  const error = page.getByTestId('llm-add-error');
+  // Каждая попытка — со своим именем; отказ проверяется по ответу сервера именно на эту попытку,
+  // а не по блоку ошибки, который мог остаться от прошлой.
+  const tryAdd = async (baseUrl: string, name: string) => {
+    await page.getByTestId('llm-add-base-url').fill(baseUrl);
+    await page.getByTestId('llm-add-name').fill(name);
+    await page.getByTestId('llm-add-key').fill(stubKey());
+    const answer = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === LLM_CONNECTIONS_API);
+    await page.getByTestId('llm-add-save').click();
+    const res = await answer;
+    return { status: res.status(), body: (await res.json().catch(() => ({}))) as { error?: string; field?: string } };
+  };
+
+  // Имя, которое ведёт во внутреннюю сеть: сервер разрешает имя и отказывает (address-refused).
+  const byName = marker('внутренняя сеть по имени');
+  const first = await tryAdd(`https://localhost:${stubA.port}/v1`, byName);
+  expect(first.status, 'сервер не отказал адресу во внутренней сети по имени').toBe(400);
+  expect(first.body.error, 'причина отказа сервера не address-refused').toBe('address-refused');
+  await expect(error, 'адрес во внутренней сети по имени не дал отказа на экране').toBeVisible();
+  await expect(error, 'причина отказа на экране не address-refused').toHaveAttribute('data-error', 'address-refused');
+  await expect(error, 'отказ не указывает на поле адреса').toHaveAttribute('data-field', 'baseUrl');
+
+  // Адрес своей сети числом — только с правом «Система» (решение #184, 7904862055).
+  const byNumber = marker('внутренняя сеть числом');
+  const second = await tryAdd(stubA.baseUrl.replace(/^http:/, 'https:'), byNumber);
+  expect(second.status >= 400 && second.status < 500, `сервер не отказал адресу своей сети числом (статус ${second.status})`).toBe(true);
+  await expect(error, 'адрес своей сети числом не дал отказа на экране').toBeVisible();
+
+  // Подключений с этими именами и адресами нет ни на экране, ни в списке.
+  for (const name of [byName, byNumber]) {
+    await expect(page.getByTestId('llm-connection').filter({ hasText: name }), `на экране появилось подключение «${name}»`).toHaveCount(0);
+  }
+  const leaked = (await listConnections(page)).filter((c) => c.name === byName || c.name === byNumber || (c.baseUrl ?? '').includes(`:${stubA.port}`));
+  expect(leaked, 'у человека без права «Система» появилось подключение к внутренней сети').toEqual([]);
 });
 
 // --- Чат: адреса сервера (3.4) ---
@@ -692,4 +756,422 @@ test('Т02.30: смена основной и второй пишется в ж�
   expect(roleOf(promoted), 'запись о новой основной: роль не «вторая → основная»').toEqual({ before: 'secondary', after: 'main' });
   expect(causeOf(promoted), 'причина смены после удаления основной (change.cause) не main-deleted').toBe('main-deleted');
   noKey(promoted);
+});
+
+// --- Модель у чата: выбор при создании, смена посреди чата, возврат к умолчанию (3.7) ---
+// Договор — #204, 7913431269; решение тимлида 7913444006: смена во время идущего ответа принимается и действует со
+// следующего ответа; пропажа модели у поставщика — причина model-unavailable из ответа поставщика; выбранное
+// подключение удалено — 409 no-connection, к умолчанию Система сама не уходит. Экран выбора модели — отдельная
+// карточка, здесь только адреса сервера. Модель агента ставится с экрана только с 3.14, здесь не проверяется.
+
+type ChatView = { id: string; connectionId?: string | null; model?: string | null; connectionMissing?: boolean };
+type Reply = Message & { provider?: string | null; model?: string | null };
+
+const MISSING_ID = '00000000-0000-4000-8000-000000000000';
+const MODEL_CHANGED = 'chat.model-changed';
+const chatOf = (res: BrowserResponse): ChatView => parse<{ chat: ChatView }>(res).chat;
+const chatState = (c: ChatView) => ({ connectionId: c.connectionId, model: c.model, connectionMissing: c.connectionMissing });
+const rand = () => Math.random().toString(36).slice(2, 10);
+
+/** Запрос, который может упереться в предел обращений к поставщику (20 в минуту на человека, 3.2): на 429 too-many
+ *  ждём окно и повторяем один раз; предел в тестах не ослабляется. */
+async function withProviderBudget(page: Page, call: () => Promise<BrowserResponse>): Promise<BrowserResponse> {
+  let res = await call();
+  if (res.status === 429) {
+    test.info().setTimeout(test.info().timeout + 70_000);
+    await page.waitForTimeout(65_000);
+    res = await call();
+  }
+  return res;
+}
+
+function createChatWith(page: Page, body: Record<string, unknown>): Promise<BrowserResponse> {
+  return withProviderBudget(page, () => browserFetch(page, CHATS_API, { method: 'POST', ...json(body) }));
+}
+
+function putChatModel(page: Page, chatId: string, connectionId: string, model: string): Promise<BrowserResponse> {
+  return withProviderBudget(page, () => browserFetch(page, chatModelApi(chatId), { method: 'PUT', ...json({ connectionId, model }) }));
+}
+
+const resetChatModel = (page: Page, chatId: string) => browserFetch(page, chatModelApi(chatId), { method: 'DELETE' });
+
+async function getChat(page: Page, chatId: string): Promise<ChatView> {
+  const res = await browserFetch(page, `${CHATS_API}/${chatId}`);
+  expect(res.status, `чат не открывается (${res.text.slice(0, 200)})`).toBe(200);
+  return chatOf(res);
+}
+
+function expectRefusal(res: BrowserResponse, status: number, error: string, field: string | undefined, what: string): void {
+  expect(res.status, `${what}: ответ не ${status} (${res.text.slice(0, 200)})`).toBe(status);
+  const body = parse<{ error?: string; field?: string }>(res);
+  expect(body.error, `${what}: причина не ${error}`).toBe(error);
+  if (field) expect(body.field, `${what}: отказ не указывает на поле ${field}`).toBe(field);
+}
+
+/** Мастер прогона с двумя подключениями: A (основная, FAST_MODEL по умолчанию) и B (ALT_MODEL по умолчанию). */
+async function masterWithTwo(page: Page, browser: Browser, modelA = FAST_MODEL): Promise<{ a: string; b: string }> {
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await signInAsMaster(page, browser);
+  await clearConnections(page);
+  const a = (await connectStub(page, stubA, modelA)).id;
+  const b = (await connectStub(page, stubB, ALT_MODEL)).id;
+  return { a, b };
+}
+
+test('Т02.08, Т02.25: чат, созданный со своим подключением и моделью, отвечает ими, а не основной; чужое, несуществующее и неполное не выбирается', async ({ browser, page }) => {
+  test.setTimeout(60_000);
+  const { b } = await masterWithTwo(page, browser);
+  const created = await createChatWith(page, { connectionId: b, model: FAST_MODEL });
+  expect(created.status, `чат со своим выбором не создан (${created.text.slice(0, 200)})`).toBe(201);
+  const chat = chatOf(created);
+  expect(chatState(chat), 'в созданном чате не записан свой выбор подключения и модели').toEqual({ connectionId: b, model: FAST_MODEL, connectionMissing: false });
+  expect(chatState(await getChat(page, chat.id)), 'чат по адресу сервера не показывает свой выбор').toEqual({ connectionId: b, model: FAST_MODEL, connectionMissing: false });
+
+  const fromA = stubA.completions().length;
+  const fromB = stubB.completions().length;
+  const text = marker('свой выбор');
+  const reply = await sendAndWait(page, chat.id, text);
+  expect(reply.status, 'ответ не завершён').toBe('done');
+  expect(reply.text, 'ответ не от модели').toBe(fastAnswer(text));
+  expect(stubA.completions().length, 'ответ ушёл к основной, а не к выбранному подключению').toBe(fromA);
+  expect(stubB.completions().length, 'запрос к выбранному подключению не ушёл').toBe(fromB + 1);
+  expect(stubB.completions().at(-1)?.model, 'запрос ушёл не к выбранной модели, а к модели по умолчанию подключения').toBe(FAST_MODEL);
+  const saved = agentReplies(await readAllMessages(page, chat.id)).at(-1) as Reply | undefined;
+  expect({ provider: saved?.provider, model: saved?.model }, 'у ответа не записаны поставщик и модель, которые его дали').toEqual({
+    provider: 'openai-compatible',
+    model: FAST_MODEL,
+  });
+
+  // Отказы при создании: оба поля или ни одного; несуществующее подключение; модели нет у поставщика.
+  for (const [body, what] of [
+    [{ connectionId: b }, 'подключение без модели'],
+    [{ model: FAST_MODEL }, 'модель без подключения'],
+  ] as const) {
+    const res = await createChatWith(page, body);
+    expect(res.status, `${what}: чат создан или ответ не 400 (${res.text.slice(0, 200)})`).toBe(400);
+    const refusal = parse<{ error?: string; field?: string }>(res);
+    expect(refusal.error, `${what}: причина не bad-request`).toBe('bad-request');
+    expect(['connectionId', 'model'], `${what}: отказ не указывает на поле подключения или модели`).toContain(refusal.field);
+  }
+  expectRefusal(await createChatWith(page, { connectionId: MISSING_ID, model: FAST_MODEL }), 400, 'unknown-connection', 'connectionId', 'несуществующее подключение');
+  expectRefusal(await createChatWith(page, { connectionId: b, model: 'stub-no-such-model' }), 400, 'unknown-model', 'model', 'модель, которой нет у поставщика');
+
+  // Чужое подключение не выбирается ни при создании, ни сменой; чужой чат не меняется — как несуществующий.
+  const ctx = await browser.newContext();
+  try {
+    const other = await ctx.newPage();
+    await signInAsInvitedUser(other, browser);
+    const foreign = await createChatWith(other, { connectionId: b, model: FAST_MODEL });
+    expectRefusal(foreign, 400, 'unknown-connection', 'connectionId', 'приглашённый создаёт чат с подключением Мастера');
+    const ghost = await createChatWith(other, { connectionId: MISSING_ID, model: FAST_MODEL });
+    expect(foreign.text, 'отказ на чужое подключение отличается от отказа на несуществующее').toBe(ghost.text);
+    const own = await createChatApi(other);
+    expectRefusal(await putChatModel(other, own, b, FAST_MODEL), 400, 'unknown-connection', 'connectionId', 'приглашённый ставит в свой чат подключение Мастера');
+    const intoForeign = await putChatModel(other, chat.id, b, ALT_MODEL);
+    const intoMissing = await putChatModel(other, MISSING_ID, b, ALT_MODEL);
+    expect(intoForeign.status, `смена модели в чужом чате не 404 (${intoForeign.text.slice(0, 200)})`).toBe(404);
+    expect(intoForeign.text, 'ответ на смену в чужом чате отличается от ответа на несуществующий').toBe(intoMissing.text);
+    expect((await resetChatModel(other, chat.id)).status, 'возврат к умолчанию в чужом чате не 404').toBe(404);
+  } finally {
+    await ctx.close();
+  }
+  expect(chatState(await getChat(page, chat.id)), 'после чужих попыток выбор в чате Мастера изменился').toEqual({ connectionId: b, model: FAST_MODEL, connectionMissing: false });
+});
+
+test('Т02.09, Т02.24, Т02.25: смена модели посреди чата — следующий ответ даёт новая с прежней историей, старые ответы помнят свою модель; возврат к умолчанию', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { b } = await masterWithTwo(page, browser);
+  const chatId = await createChatApi(page);
+  const t1 = marker('первое');
+  const t2 = marker('второе');
+  for (const t of [t1, t2]) expect((await sendAndWait(page, chatId, t)).status, 'ответ до смены не завершён').toBe('done');
+  const fromA = stubA.completions().length;
+
+  const put = await putChatModel(page, chatId, b, ALT_MODEL);
+  expect(put.status, `смена модели не принята (${put.text.slice(0, 200)})`).toBe(200);
+  expect(chatState(chatOf(put)), 'после смены в чате не новый выбор').toEqual({ connectionId: b, model: ALT_MODEL, connectionMissing: false });
+
+  const fromB = stubB.completions().length;
+  const t3 = marker('после смены');
+  const r3 = await sendAndWait(page, chatId, t3);
+  expect(r3.status, 'ответ после смены не завершён').toBe('done');
+  expect(r3.text).toBe(fastAnswer(t3));
+  expect(stubA.completions().length, 'после смены запрос ушёл к прежнему поставщику').toBe(fromA);
+  expect(stubB.completions().length, 'после смены запрос к новому поставщику не ушёл').toBe(fromB + 1);
+  const call = stubB.completions().at(-1)!;
+  expect(call.model, 'после смены запрос ушёл не к выбранной модели').toBe(ALT_MODEL);
+  const history = call.messages.filter((m) => m.role === 'user' || m.role === 'assistant').map((m) => `${m.role}: ${messageText(m.content)}`);
+  expect(history, 'новый поставщик не получил прежнюю историю чата: сообщения человека и ответы прежней модели').toEqual([
+    `user: ${t1}`,
+    `assistant: ${fastAnswer(t1)}`,
+    `user: ${t2}`,
+    `assistant: ${fastAnswer(t2)}`,
+    `user: ${t3}`,
+  ]);
+
+  const replies = agentReplies(await readAllMessages(page, chatId)) as Reply[];
+  expect(replies.map((m) => `${m.provider}/${m.model}`), 'у ответов не те поставщик и модель: до смены — прежние, после — новые').toEqual([
+    `openai-compatible/${FAST_MODEL}`,
+    `openai-compatible/${FAST_MODEL}`,
+    `openai-compatible/${ALT_MODEL}`,
+  ]);
+  const first = await browserFetch(page, messageUpdatesApi(chatId, replies[0]!.id, 0));
+  expect(first.status, `«что нового» первого ответа не читается (${first.text.slice(0, 200)})`).toBe(200);
+  expect(parse<{ model?: string }>(first).model, '«что нового» первого ответа после смены называет не прежнюю модель').toBe(FAST_MODEL);
+
+  // Отказы смены: выбор в чате не меняется.
+  expectRefusal(await putChatModel(page, chatId, b, 'stub-no-such-model'), 400, 'unknown-model', 'model', 'смена на модель, которой нет у поставщика');
+  expectRefusal(await putChatModel(page, chatId, MISSING_ID, FAST_MODEL), 400, 'unknown-connection', 'connectionId', 'смена на несуществующее подключение');
+  const down = await addConnection(page, stubA, `${ERR_KEY_PREFIX}server-error-${rand()}`, 'поставщик не отвечает');
+  expect(down.status, `подключение не добавилось (${down.text.slice(0, 200)})`).toBe(201);
+  expectRefusal(await putChatModel(page, chatId, connectionOf(down).id, FAST_MODEL), 502, 'provider-unavailable', undefined, 'смена на подключение, у которого не получить список моделей');
+  expect(chatState(await getChat(page, chatId)), 'после отказов выбор в чате изменился').toEqual({ connectionId: b, model: ALT_MODEL, connectionMissing: false });
+
+  // Вернуть к умолчанию: отвечает основная; повтор без ошибки.
+  const reset = await resetChatModel(page, chatId);
+  expect(reset.status, `возврат к умолчанию не принят (${reset.text.slice(0, 200)})`).toBe(200);
+  expect(chatState(chatOf(reset)), 'после возврата к умолчанию в чате остался свой выбор').toEqual({ connectionId: null, model: null, connectionMissing: false });
+  expect((await resetChatModel(page, chatId)).status, 'повторный возврат к умолчанию дал ошибку').toBe(200);
+  const a4 = stubA.completions().length;
+  expect((await sendAndWait(page, chatId, marker('снова умолчание'))).status, 'после возврата к умолчанию ответ не завершён').toBe('done');
+  expect(stubA.completions().length, 'после возврата к умолчанию ответ дала не основная').toBe(a4 + 1);
+  expect(stubA.completions().at(-1)?.model, 'после возврата к умолчанию запрос ушёл не к модели по умолчанию основной').toBe(FAST_MODEL);
+});
+
+test('Т02.09: смена модели во время идущего ответа принимается и действует со следующего ответа', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { b } = await masterWithTwo(page, browser, SLOW_MODEL);
+  const chatId = await createChatApi(page);
+  const beforeA = stubA.completions().length;
+  const sent = await sendApi(page, chatId, marker('долгий ответ'));
+  expect(sent.status, `сообщение не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
+  const agentId = parse<Sent>(sent).agent.id;
+  await expect.poll(() => stubA.completions().length, { message: 'запрос к поставщику не ушёл', timeout: 15_000 }).toBe(beforeA + 1);
+  const running = stubA.completions().at(-1)!;
+  await page.waitForTimeout(1_000);
+
+  const put = await putChatModel(page, chatId, b, ALT_MODEL);
+  expect(put.status, `смена модели во время идущего ответа не принята (${put.text.slice(0, 200)})`).toBe(200);
+  expect(chatState(chatOf(put))).toEqual({ connectionId: b, model: ALT_MODEL, connectionMissing: false });
+  await page.waitForTimeout(1_000);
+  expect(running.aborted, 'смена модели оборвала идущий ответ').toBe(false);
+  const mid = parse<{ status?: string; model?: string }>(await browserFetch(page, messageUpdatesApi(chatId, agentId, 0)));
+  expect(mid.status, 'идущий ответ закончился после смены модели').toBe('streaming');
+  expect(mid.model, 'идущий ответ после смены приписан новой модели').toBe(SLOW_MODEL);
+
+  const stop = await browserFetch(page, chatStopApi(chatId), { method: 'POST', ...json({}) });
+  expect(stop.status, `«стоп» не принят (${stop.text.slice(0, 200)})`).toBe(200);
+  expect((await waitAgent(page, chatId, agentId, 10_000)).status, 'прерванный ответ не в состоянии «остановлено»').toBe('stopped');
+
+  const fromA = stubA.completions().length;
+  const fromB = stubB.completions().length;
+  const t = marker('следующий');
+  const next = await sendAndWait(page, chatId, t);
+  expect(next.status, 'следующий ответ не завершён').toBe('done');
+  expect(next.text).toBe(fastAnswer(t));
+  expect(stubB.completions().length, 'следующий ответ дала не новая модель').toBe(fromB + 1);
+  expect(stubA.completions().length, 'следующий ответ ушёл к прежней модели').toBe(fromA);
+  const replies = agentReplies(await readAllMessages(page, chatId)) as Reply[];
+  expect(replies.map((m) => m.model), 'у ответов не те модели: прерванный — прежняя, следующий — новая').toEqual([SLOW_MODEL, ALT_MODEL]);
+});
+
+test('Т02.08, Т02.09: выбранное подключение удалено или модель пропала у поставщика — ответа нет, причина названа, к другой модели Система сама не уходит', async ({ browser, page }) => {
+  test.setTimeout(60_000);
+  const { a, b } = await masterWithTwo(page, browser);
+  const created = await createChatWith(page, { connectionId: b, model: ALT_MODEL });
+  expect(created.status, `чат со своим выбором не создан (${created.text.slice(0, 200)})`).toBe(201);
+  const chatId = chatOf(created).id;
+
+  const del = await browserFetch(page, `${LLM_CONNECTIONS_API}/${b}`, { method: 'DELETE' });
+  expect(del.status, `подключение не удалилось (${del.text.slice(0, 200)})`).toBe(204);
+  expect(chatState(await getChat(page, chatId)), 'чат не показывает, что выбранное подключение удалено').toEqual({ connectionId: null, model: ALT_MODEL, connectionMissing: true });
+  const calls = stubA.completions().length + stubB.completions().length;
+  expectRefusal(await sendApi(page, chatId, marker('подключение удалено')), 409, 'no-connection', undefined, 'отправка при удалённом выбранном подключении');
+  expect(stubA.completions().length + stubB.completions().length, 'при удалённом выбранном подключении ответ ушёл к другой модели').toBe(calls);
+  expect(await readAllMessages(page, chatId), 'при удалённом выбранном подключении в чате что-то сохранилось').toEqual([]);
+
+  // Модель выбрана, но поставщик её снял: причина из ответа поставщика, повтора и ухода к умолчанию нет.
+  expect((await putChatModel(page, chatId, a, ALT_MODEL)).status, 'смена на модель основной не принята').toBe(200);
+  stubA.dropModel(ALT_MODEL);
+  try {
+    const before = stubA.completions().length;
+    const r = await sendAndWait(page, chatId, marker('модель пропала'));
+    expect(r.status, 'при пропавшей модели ответ не в состоянии «ошибка»').toBe('error');
+    const saved = agentReplies(await readAllMessages(page, chatId)).at(-1);
+    expect(saved?.errorReason, 'причина не «модель недоступна»').toBe('model-unavailable');
+    expect(stubA.completions().length, 'запрос повторён или ушёл не туда').toBe(before + 1);
+    expect(stubA.completions().at(-1)?.model, 'Система сама ушла к модели по умолчанию').toBe(ALT_MODEL);
+    expect(chatState(await getChat(page, chatId)), 'выбор в чате сбросился сам').toEqual({ connectionId: a, model: ALT_MODEL, connectionMissing: false });
+  } finally {
+    stubA.restoreModels();
+  }
+});
+
+test('Т02.09: смена модели чата пишется в журнал — прежние и новые подключение, поставщик и модель; повтор той же модели записи не даёт', async ({ browser, page }) => {
+  test.setTimeout(60_000);
+  const { a, b } = await masterWithTwo(page, browser);
+  const chatId = await createChatApi(page);
+  // Форма записи — договор 3.7 (#204, 7913431269, п. 6): объект — чат; change.connection, change.provider,
+  // change.model с before/after; возврат к умолчанию — after null; названия чата и ключа в записи нет.
+  const seen = new Set((await journalOf(page, MODEL_CHANGED)).entries.map((e) => e.id));
+  const fresh = async () => (await journalOf(page, MODEL_CHANGED)).entries.filter((e) => !seen.has(e.id) && e.object?.id === chatId);
+  const nextEntry = async (what: string): Promise<JournalEntry> => {
+    let got: JournalEntry[] = [];
+    await expect.poll(async () => (got = await fresh()).length, { message: `в журнале нет записи: ${what}`, timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+    expect(got.length, `${what}: в журнале больше одной записи`).toBe(1);
+    seen.add(got[0]!.id);
+    return got[0]!;
+  };
+  const fields = (e: JournalEntry) => ({ connection: e.change?.connection, model: e.change?.model, provider: e.change?.provider?.after });
+
+  expect((await putChatModel(page, chatId, b, ALT_MODEL)).status, 'смена «умолчание → B» не принята').toBe(200);
+  expect(fields(await nextEntry('умолчание → B')), 'запись смены «умолчание → B»: не те поля').toEqual({
+    connection: { before: null, after: b },
+    model: { before: null, after: ALT_MODEL },
+    provider: 'openai-compatible',
+  });
+
+  expect((await putChatModel(page, chatId, b, ALT_MODEL)).status, 'повторная установка той же модели дала ошибку').toBe(200);
+  await page.waitForTimeout(2_000);
+  expect(await fresh(), 'повторная установка той же модели дала запись в журнале').toEqual([]);
+
+  expect((await putChatModel(page, chatId, a, FAST_MODEL)).status, 'смена «B → A» не принята').toBe(200);
+  expect(fields(await nextEntry('B → A')), 'запись смены «B → A»: не те поля').toEqual({
+    connection: { before: b, after: a },
+    model: { before: ALT_MODEL, after: FAST_MODEL },
+    provider: 'openai-compatible',
+  });
+
+  expect((await resetChatModel(page, chatId)).status, 'возврат к умолчанию не принят').toBe(200);
+  const reset = await nextEntry('возврат к умолчанию');
+  expect(fields(reset), 'запись возврата к умолчанию: не те поля').toEqual({
+    connection: { before: a, after: null },
+    model: { before: FAST_MODEL, after: null },
+    provider: null,
+  });
+  const all = (await journalOf(page, MODEL_CHANGED)).entries.filter((e) => e.object?.id === chatId);
+  for (const e of all) expect(Object.keys(e.change ?? {}).filter((f) => /key|title/i.test(f)), 'в записи смены модели есть поле ключа или названия чата').toEqual([]);
+});
+
+// --- Причины, когда ответа нет; к другому поставщику Система сама не уходит (3.8) ---
+// Договор — #206, 7914465941, принят целиком в 7914475632. Заглушка отдаёт отказы с кодами OpenAI (подключение
+// «совместимый с OpenAI» разбирается адаптером OpenAI); в тексте каждого отказа — RAW_PROVIDER_TEXT, которого не
+// должно быть нигде в ответах Системы. Лог сервера приёмочный тест не читает.
+
+const CHECK_CASES: Array<[StubFailure, string]> = [
+  ['invalid-key', 'bad-key'],
+  ['quota-code', 'no-funds'],
+  ['quota-type', 'no-funds'],
+  ['credit-exhausted', 'no-funds'],
+  ['project-spend-limit', 'no-funds'],
+  ['rate-limit', 'rate-limited'],
+  ['server-error', 'provider-unavailable'],
+  ['forbidden-no-code', 'other'],
+];
+
+test('Т02.12: проверка ключа называет причину отказа поставщика — ключ не подходит, нет денег, предел запросов, поставщик не отвечает; текста поставщика в ответе нет', async ({ browser, page }) => {
+  test.setTimeout(60_000);
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await signInAsMaster(page, browser);
+  await clearConnections(page);
+  const got: Record<string, string> = {};
+  const leaks: string[] = [];
+  for (const [kind] of CHECK_CASES) {
+    const added = await addConnection(page, stubA, `${ERR_KEY_PREFIX}${kind}-${rand()}`, `отказ ${kind}`);
+    expect(added.status, `${kind}: подключение не добавилось (${added.text.slice(0, 200)})`).toBe(201);
+    const res = await withProviderBudget(page, () => browserFetch(page, llmCheckApi(connectionOf(added).id), { method: 'POST', ...json({}) }));
+    got[kind] = `${res.status} ${parse<{ error?: string }>(res).error ?? ''}`;
+    if (res.text.includes(RAW_PROVIDER_TEXT)) leaks.push(kind);
+  }
+  expect(got, 'причины проверки ключа не те, что в таблице договора 3.8').toEqual(Object.fromEntries(CHECK_CASES.map(([k, r]) => [k, `502 ${r}`])));
+  expect(leaks, 'в ответе проверки ключа есть текст поставщика').toEqual([]);
+  expect((await browserFetch(page, LLM_CONNECTIONS_API)).text.includes(RAW_PROVIDER_TEXT), 'в списке подключений есть текст поставщика').toBe(false);
+});
+
+const CHAT_CASES: Array<[StubFailure, string]> = [
+  ['quota-code', 'no-funds'],
+  ['quota-type', 'no-funds'],
+  ['credit-exhausted', 'no-funds'],
+  ['rate-limit', 'rate-limited'],
+  ['model-gone', 'model-unavailable'],
+  ['server-error', 'provider-unavailable'],
+  ['forbidden-no-code', 'other'],
+  ['no-finish', 'provider-unavailable'],
+];
+
+test('Т02.12, Т02.39: когда ответа нет, в чате причина; запрос не повторяется и не уходит ко второй модели, текста поставщика нигде нет', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  const { b } = await masterWithTwo(page, browser);
+  await setRole(page, b, 'secondary', 'вторая на B');
+  const chatId = await createChatApi(page);
+  const got: Record<string, string> = {};
+  const leaks: string[] = [];
+  try {
+    for (const [kind] of CHAT_CASES) {
+      stubA.failCompletions(kind);
+      const fromA = stubA.completions().length;
+      const fromB = stubB.completions().length;
+      const r = await sendAndWait(page, chatId, marker(kind));
+      const saved = agentReplies(await readAllMessages(page, chatId)).at(-1);
+      got[kind] = `${r.status} ${saved?.errorReason ?? ''}`;
+      expect(stubA.completions().length, `${kind}: запрос к основной повторён или не ушёл`).toBe(fromA + 1);
+      expect(stubB.completions().length, `${kind}: Система сама ушла ко второй модели`).toBe(fromB);
+      if (r.text.includes(RAW_PROVIDER_TEXT) || JSON.stringify(saved ?? {}).includes(RAW_PROVIDER_TEXT)) leaks.push(kind);
+      if (kind === 'no-finish') expect(saved && textOf(saved), 'текст, пришедший до обрыва потока, не остался в сообщении').toBe(NO_FINISH_TEXT);
+    }
+  } finally {
+    stubA.failCompletions(null);
+  }
+  expect(got, 'состояние и причина ответа не те, что в таблице договора 3.8').toEqual(Object.fromEntries(CHAT_CASES.map(([k, r]) => [k, `error ${r}`])));
+  expect(leaks, 'в ответе или сообщении есть текст поставщика').toEqual([]);
+  const history = await browserFetch(page, `${chatMessagesApi(chatId)}?limit=200`);
+  expect(history.text.includes(RAW_PROVIDER_TEXT), 'в истории чата есть текст поставщика').toBe(false);
+});
+
+test('Т02.39: основная не отвечает — человек сам выбирает в чате вторую, и следующий ответ даёт она', async ({ browser, page }) => {
+  test.setTimeout(60_000);
+  const { b } = await masterWithTwo(page, browser);
+  await setRole(page, b, 'secondary', 'вторая на B');
+  const chatId = await createChatApi(page);
+  stubA.failCompletions('server-error');
+  try {
+    const fromB = stubB.completions().length;
+    const failed = await sendAndWait(page, chatId, marker('основная молчит'));
+    expect(failed.status, 'при отказе основной ответ не в состоянии «ошибка»').toBe('error');
+    expect(stubB.completions().length, 'Система сама ушла ко второй модели').toBe(fromB);
+
+    const put = await putChatModel(page, chatId, b, ALT_MODEL);
+    expect(put.status, `выбор второй в чате не принят (${put.text.slice(0, 200)})`).toBe(200);
+    const fromA = stubA.completions().length;
+    const t = marker('вторая');
+    const next = await sendAndWait(page, chatId, t);
+    expect(next.status, 'после выбора второй ответ не завершён').toBe('done');
+    expect(next.text).toBe(fastAnswer(t));
+    expect(stubB.completions().length, 'после выбора второй ответ дала не она').toBe(fromB + 1);
+    expect(stubB.completions().at(-1)?.model).toBe(ALT_MODEL);
+    expect(stubA.completions().length, 'после выбора второй запрос ушёл к основной').toBe(fromA);
+  } finally {
+    stubA.failCompletions(null);
+  }
+});
+
+test('Т02.01: адрес внутренней сети в виде IPv6 — IPv4-совместимый ::a.b.c.d и 6to4 2002::/16 — у человека без права «Система» не добавляется', async ({ browser, page }) => {
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await signInAsInvitedUser(page, browser);
+  // Адреса — из договора 3.8 (#206, 7914465941, п. 4).
+  const urls = ['https://[::7f00:1]/v1', 'https://[::127.0.0.1]/v1', 'https://[::a00:1]/v1', 'https://[2002:7f00:1::1]/v1', 'https://[2002:c0a8:101::]/v1'];
+  const accepted: string[] = [];
+  try {
+    for (const baseUrl of urls) {
+      const res = await browserFetch(page, LLM_CONNECTIONS_API, { method: 'POST', ...json({ provider: 'openai-compatible', name: marker('ipv6'), baseUrl, key: stubKey() }) });
+      if (res.status !== 400 && res.status !== 403) accepted.push(`${baseUrl} → ${res.status}`);
+    }
+  } finally {
+    // Без закрытых сетей подключение добавляется; у приглашённого прогона подключений быть не должно (Т02.03).
+    await clearConnections(page);
+  }
+  expect(accepted, 'адрес внутренней сети в виде IPv6 не отклонён (ждём 400 или 403)').toEqual([]);
 });
