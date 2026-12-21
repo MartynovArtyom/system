@@ -1,0 +1,177 @@
+// Слой моделей для сервера чата (карточка 3.4): выбор модели и настоящий адаптер 3.2 (OpenAI-совместимый) против
+// заглушки поставщика на этой машине — тот же вид, что у тестов 3.0 (#181 7904676096). Подключения подменены
+// (шов 3.2 проверяется в packages/db); ключ и адрес идут через настоящий createLlmService.
+import { createServer, type IncomingMessage, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { Agent, Chat, LlmConnection, LlmConnections } from '@system/db';
+import { createModelGateway, type ModelEvent, type ModelGateway } from './chats.js';
+import { createLlmService } from './llm-connections.js';
+
+interface StubLog {
+  model: string;
+  messages: { role: string; content: unknown }[];
+  tools: unknown;
+  closedEarly: boolean;
+}
+
+/** stub-fast — три куска сразу, stub-slow — кусок раз в 50 мс; ключ sk-stub-bad… — 401. */
+function providerStub(): { server: Server; log: StubLog[] } {
+  const log: StubLog[] = [];
+  const server = createServer((req: IncomingMessage, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      if ((req.headers.authorization ?? '').startsWith('Bearer sk-stub-bad')) {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { type: 'invalid_request_error', code: 'invalid_api_key', message: 'тайна поставщика' } }));
+        return;
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { model: string; messages: StubLog['messages']; tools?: unknown };
+      const entry: StubLog = { model: body.model, messages: body.messages, tools: body.tools, closedEarly: false };
+      log.push(entry);
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const send = (o: unknown): void => void res.write(`data: ${JSON.stringify(o)}\n\n`);
+      const chunk = (choices: unknown[], extra: Record<string, unknown> = {}) => ({ id: 'c1', object: 'chat.completion.chunk', created: 1, model: body.model, choices, ...extra });
+      const delta = (content: string) => chunk([{ index: 0, delta: { content }, finish_reason: null }]);
+      const end = (): void => {
+        send(chunk([{ index: 0, delta: {}, finish_reason: 'stop' }]));
+        send(chunk([], { usage: { prompt_tokens: 11, completion_tokens: 5, total_tokens: 16 } }));
+        res.end('data: [DONE]\n\n');
+      };
+      if (body.model === 'stub-slow') {
+        let i = 0;
+        const timer = setInterval(() => {
+          if (i >= 80) {
+            clearInterval(timer);
+            end();
+            return;
+          }
+          send(delta(`слово ${i} `));
+          i += 1;
+        }, 50);
+        res.on('close', () => {
+          clearInterval(timer);
+          if (!res.writableFinished) entry.closedEarly = true;
+        });
+        return;
+      }
+      for (const c of ['Ответ ', 'заглушки', '!']) send(delta(c));
+      end();
+    });
+  });
+  return { server, log };
+}
+
+const ACTOR = { id: 'alice', email: 'alice@example.invalid' };
+let stub: ReturnType<typeof providerStub>;
+let stubBase = '';
+
+function connection(id: string, defaultModel: string | null, createdAt: number): LlmConnection {
+  return { id, provider: 'openai-compatible', name: id, baseUrl: stubBase, keyLast4: '0000', defaultModel, createdAt: new Date(createdAt) };
+}
+
+/** Подключения человека (от новых к старым, как у шва); ключ по id. */
+function gateway(list: LlmConnection[], keyOf: (id: string) => string = () => 'sk-stub-good-0000'): ModelGateway {
+  const llm = {
+    list: async () => [...list].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()),
+    secret: async (_actor: unknown, id: string) => {
+      const c = list.find((x) => x.id === id);
+      return c ? { ok: true as const, value: { provider: c.provider, key: keyOf(id), baseUrl: c.baseUrl } } : { ok: false as const, error: 'not-found' as const };
+    },
+  } as unknown as LlmConnections;
+  return createModelGateway(llm, createLlmService(llm));
+}
+
+const chat = (over: Partial<Chat> = {}): Chat => ({
+  id: 'chat-1',
+  ownerId: ACTOR.id,
+  agentId: 'agent-1',
+  personal: true,
+  title: null,
+  titleHidden: false,
+  connectionId: null,
+  model: null,
+  createdAt: new Date(),
+  lastMessageAt: null,
+  ...over,
+});
+const agent = (over: Partial<Agent> = {}): Agent => ({ id: 'agent-1', ownerId: ACTOR.id, name: 'agent', connectionId: null, model: null, isDefault: true, createdAt: new Date(), ...over });
+
+async function collect(g: ModelGateway, target: { connectionId: string; provider: 'openai-compatible'; model: string }, signal = new AbortController().signal): Promise<ModelEvent[]> {
+  const call = await g.open(ACTOR, target);
+  const out: ModelEvent[] = [];
+  for await (const ev of call({ system: 'Подсказка Системы', messages: [{ role: 'person', parts: [{ type: 'text', text: 'Привет' }] }] }, signal)) out.push(ev);
+  return out;
+}
+
+beforeAll(async () => {
+  stub = providerStub();
+  await new Promise<void>((r) => stub.server.listen(0, '127.0.0.1', r));
+  stubBase = `http://127.0.0.1:${(stub.server.address() as AddressInfo).port}/v1`;
+});
+afterAll(async () => {
+  await new Promise<void>((r) => stub.server.close(() => r()));
+});
+
+describe('выбор модели ответа', () => {
+  it('нет подключений — no-connection; есть, но без модели — no-model', async () => {
+    expect(await gateway([]).pick(ACTOR, chat(), agent())).toEqual({ ok: false, error: 'no-connection' });
+    expect(await gateway([connection('c1', null, 1)]).pick(ACTOR, chat(), agent())).toEqual({ ok: false, error: 'no-model' });
+  });
+
+  it('без своей модели у чата и агента — модель самого старого подключения, у которого она выбрана', async () => {
+    const g = gateway([connection('new', 'stub-slow', 3), connection('old-empty', null, 1), connection('old', 'stub-fast', 2)]);
+    expect(await g.pick(ACTOR, chat(), agent())).toEqual({ ok: true, target: { connectionId: 'old', provider: 'openai-compatible', model: 'stub-fast' } });
+  });
+
+  it('модель чата, затем агента; удалённое подключение агента не мешает', async () => {
+    const g = gateway([connection('a', 'stub-fast', 1), connection('b', null, 2)]);
+    expect(await g.pick(ACTOR, chat(), agent({ connectionId: 'b', model: 'stub-slow' }))).toMatchObject({ ok: true, target: { connectionId: 'b', model: 'stub-slow' } });
+    expect(await g.pick(ACTOR, chat({ connectionId: 'a', model: 'x' }), agent({ connectionId: 'b', model: 'stub-slow' }))).toMatchObject({
+      ok: true,
+      target: { connectionId: 'a', model: 'x' },
+    });
+    expect(await g.pick(ACTOR, chat(), agent({ connectionId: 'gone', model: 'stub-slow' }))).toMatchObject({ ok: true, target: { connectionId: 'a', model: 'stub-fast' } });
+  });
+});
+
+describe('поток через настоящий адаптер 3.2', () => {
+  it('куски текста, итог done с частями и расходом; подсказка — сообщение system, инструментов нет', async () => {
+    const events = await collect(gateway([connection('c1', 'stub-fast', 1)]), { connectionId: 'c1', provider: 'openai-compatible', model: 'stub-fast' });
+    expect(events.filter((e) => e.type === 'text').map((e) => (e.type === 'text' ? e.text : '')).join('')).toBe('Ответ заглушки!');
+    expect(events.at(-1)).toEqual({ type: 'done', parts: [{ type: 'text', text: 'Ответ заглушки!' }], usage: { input: 11, output: 5, extra: null } });
+    const req = stub.log.at(-1);
+    expect(req?.messages).toEqual([
+      { role: 'system', content: 'Подсказка Системы' },
+      { role: 'user', content: 'Привет' },
+    ]);
+    expect(req?.tools).toBeUndefined();
+  });
+
+  it('стоп: поток к поставщику оборван, последнее событие stopped с тем, что пришло', async () => {
+    const abort = new AbortController();
+    const g = gateway([connection('c1', 'stub-slow', 1)]);
+    const call = await g.open(ACTOR, { connectionId: 'c1', provider: 'openai-compatible', model: 'stub-slow' });
+    const events: ModelEvent[] = [];
+    for await (const ev of call({ system: 's', messages: [{ role: 'person', parts: [{ type: 'text', text: 'Долго' }] }] }, abort.signal)) {
+      events.push(ev);
+      if (events.length === 3) abort.abort();
+    }
+    expect(events.at(-1)?.type).toBe('stopped');
+    await new Promise((r) => setTimeout(r, 150));
+    expect(stub.log.at(-1)?.closedEarly).toBe(true);
+  });
+
+  it('отказ поставщика — событие error с причиной, текста поставщика нет', async () => {
+    const events = await collect(gateway([connection('c1', 'stub-fast', 1)], () => 'sk-stub-bad-0000'), { connectionId: 'c1', provider: 'openai-compatible', model: 'stub-fast' });
+    expect(events).toEqual([{ type: 'error', reason: 'bad-key' }]);
+    expect(JSON.stringify(events)).not.toContain('тайна');
+  });
+
+  it('чужое или удалённое подключение — 404 до запроса к поставщику', async () => {
+    const before = stub.log.length;
+    await expect(gateway([]).open(ACTOR, { connectionId: 'gone', provider: 'openai-compatible', model: 'stub-fast' })).rejects.toMatchObject({ status: 404 });
+    expect(stub.log.length).toBe(before);
+  });
+});

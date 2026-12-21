@@ -173,3 +173,29 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .backup-last dd { margin: 4px 0 0; }
 .backup-last code { overflow-wrap: anywhere; }
 .backup-last .bad { color: var(--danger); }
+
+/* Э95 вкладки настроек и «Модели» (карточка 3.3): ряд вкладок на месте, строка подключения на телефоне — в столбик. */
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin: 0 0 16px; flex-wrap: wrap; }
+.tabs a { padding: 8px 12px; color: var(--text-muted); text-decoration: none; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.tabs a[aria-selected='true'] { color: var(--text); font-weight: 600; border-bottom-color: var(--accent); }
+.llm-list { margin: 0 0 16px; }
+.llm-row { border: 1px solid var(--border); border-radius: var(--radius-m); padding: 12px; min-width: 0; }
+.llm-head { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: baseline; }
+.llm-head strong { overflow-wrap: anywhere; }
+.llm-facts { display: flex; flex-wrap: wrap; gap: 4px 24px; margin: 8px 0; }
+.llm-facts div { display: flex; gap: 8px; min-width: 0; }
+.llm-facts dt { color: var(--text-muted); }
+.llm-facts dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); }
+.llm-actions { margin-top: 8px; flex-wrap: wrap; }
+.llm .field select, .llm .field input { width: 100%; box-sizing: border-box; }
+.llm fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.notice { border-left: 3px solid var(--accent); padding: 8px 12px; margin: 0 0 16px; background: var(--surface); }
+.notice p { margin: 0 0 8px; }
+.dialog-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 30%); display: flex; align-items: center; justify-content: center; z-index: 40; padding: 16px; }
+.dialog { background: var(--surface); border-radius: var(--radius-l); padding: 16px 20px; max-width: 440px; width: 100%; box-sizing: border-box; }
+.dialog strong { overflow-wrap: anywhere; }
+button.danger { color: var(--danger); }
+@media (max-width: 640px) {
+  .llm-facts { flex-direction: column; }
+  .tabs a { min-height: 44px; display: inline-flex; align-items: center; }
+}
