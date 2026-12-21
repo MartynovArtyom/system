@@ -6,13 +6,15 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY apps/server/package.json apps/server/
 COPY packages/db/package.json packages/db/
 COPY packages/mail/package.json packages/mail/
+COPY packages/models/package.json packages/models/
 COPY apps/web/package.json apps/web/
 RUN pnpm install --frozen-lockfile
 COPY packages/db packages/db
 COPY packages/mail packages/mail
+COPY packages/models packages/models
 COPY apps/server apps/server
 COPY apps/web apps/web
-RUN pnpm --filter @system/db build && pnpm --filter @system/mail build && pnpm --filter @system/server build && pnpm --filter @system/web build
+RUN pnpm --filter @system/db build && pnpm --filter @system/mail build && pnpm --filter @system/models build && pnpm --filter @system/server build && pnpm --filter @system/web build
 # Сервер с одними рабочими зависимостями (pg, node-pg-migrate, @system/db с миграциями, @system/mail), без dev и исходников.
 RUN pnpm --filter @system/server deploy --legacy --prod /out
 

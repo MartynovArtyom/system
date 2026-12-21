@@ -1,0 +1,267 @@
+// Подключения к моделям (карточка 3.2; Т02.01, Т02.02, Т02.19, Т02.28, Т02.29; договор адресов — #184 7904653327).
+// По правилу шва SQL живёт здесь. Подключение видит и трогает только владелец: чужое и несуществующее — одно и то же
+// not-found, Мастер чужих подключений не видит. «Совместимого» поставщика заводит только Мастер (#184 7904862055;
+// роли с правом «Система» — этап 10); допустимость адреса проверяет сервер до вызова шва.
+// Ключ поставщика шифруется ключом личного владельца через хранилище ключей (2.4) и наружу не отдаётся: в ответах —
+// только последние 4 знака. Ключа нет ни в журнале, ни в текстах ошибок.
+import type pg from 'pg';
+import { isUuid, type Journal, type JournalActor } from './journal.js';
+import { KeysUnavailableError, type PersonalKeys } from './personal-key.js';
+
+export const LLM_PROVIDERS = ['anthropic', 'openai', 'google', 'openai-compatible'] as const;
+export type LlmProvider = (typeof LLM_PROVIDERS)[number];
+
+export const MAX_CONNECTION_NAME = 100;
+export const MIN_PROVIDER_KEY = 8;
+export const MAX_PROVIDER_KEY = 500;
+export const MAX_MODEL_ID = 200;
+export const MAX_BASE_URL = 2000;
+
+export interface LlmConnection {
+  readonly id: string;
+  readonly provider: LlmProvider;
+  readonly name: string;
+  readonly baseUrl: string | null;
+  readonly keyLast4: string;
+  readonly defaultModel: string | null;
+  readonly createdAt: Date;
+}
+
+/** Расшифрованное подключение для адаптера модели: живёт только в памяти вызова. */
+export interface LlmConnectionSecret {
+  readonly provider: LlmProvider;
+  readonly key: string;
+  readonly baseUrl: string | null;
+}
+
+export type LlmConnectionError = 'not-found' | 'forbidden' | 'bad-provider' | 'bad-name' | 'bad-key' | 'bad-url' | 'bad-model';
+export type LlmResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: LlmConnectionError };
+
+export interface NewLlmConnection {
+  readonly provider: unknown;
+  readonly name: unknown;
+  readonly key: unknown;
+  readonly baseUrl?: unknown;
+}
+
+export interface LlmConnections {
+  /** Свои подключения, от новых к старым. Хранилище не трогается: список есть и при запертом. */
+  list(actor: JournalActor): Promise<LlmConnection[]>;
+  /** Одно своё подключение; чужое или нет такого — not-found. */
+  get(actor: JournalActor, id: string): Promise<LlmResult<LlmConnection>>;
+  /**
+   * Новое подключение: ключ шифруется ключом личного владельца. Заперто — PersonalClosedError, код личного не
+   * создан — PersonalAbsentError, хранилище не отвечает — KeysUnavailableError; запись в журнал до фиксации.
+   */
+  create(actor: JournalActor, input: NewLlmConnection): Promise<LlmResult<LlmConnection>>;
+  /** Удалить своё подключение; запись в журнал до фиксации. */
+  remove(actor: JournalActor, id: string): Promise<LlmResult<void>>;
+  /** Модель по умолчанию (null — снять); поставщику не звонит; запись в журнал до фиксации. */
+  setDefaultModel(actor: JournalActor, id: string, model: unknown): Promise<LlmResult<LlmConnection>>;
+  /** Расшифровать ключ своего подключения для запроса к поставщику. Ошибки хранилища — как у create. */
+  secret(actor: JournalActor, id: string): Promise<LlmResult<LlmConnectionSecret>>;
+}
+
+interface Row {
+  id: string;
+  ownerId: string;
+  provider: LlmProvider;
+  name: string;
+  baseUrl: string | null;
+  keyLast4: string;
+  defaultModel: string | null;
+  createdAt: Date;
+}
+
+const COLUMNS = '"id", "ownerId", "provider", "name", "baseUrl", "keyLast4", "defaultModel", "createdAt"';
+
+const toConnection = (r: Row): LlmConnection => ({
+  id: r.id,
+  provider: r.provider,
+  name: r.name,
+  baseUrl: r.baseUrl,
+  keyLast4: r.keyLast4,
+  defaultModel: r.defaultModel,
+  createdAt: r.createdAt,
+});
+
+export function isLlmProvider(v: unknown): v is LlmProvider {
+  return typeof v === 'string' && (LLM_PROVIDERS as readonly string[]).includes(v);
+}
+
+/** Имя подключения: 1–100 знаков после обрезки пробелов, без управляющих символов. */
+export function cleanConnectionName(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const s = v.trim();
+  const n = [...s].length;
+  // eslint-disable-next-line no-control-regex
+  if (n < 1 || n > MAX_CONNECTION_NAME || /[\u0000-\u001f\u007f]/.test(s)) return null;
+  return s;
+}
+
+/** Ключ поставщика: 8–500 видимых знаков ASCII, без пробелов и переводов строк. */
+export function isProviderKey(v: unknown): v is string {
+  return typeof v === 'string' && v.length >= MIN_PROVIDER_KEY && v.length <= MAX_PROVIDER_KEY && /^[\x21-\x7e]+$/.test(v);
+}
+
+/** id модели у поставщика: 1–200 видимых знаков ASCII; null — снять модель по умолчанию. */
+export function cleanModelId(v: unknown): string | null | undefined {
+  if (v === null) return null;
+  if (typeof v !== 'string') return undefined;
+  const s = v.trim();
+  return s.length >= 1 && s.length <= MAX_MODEL_ID && /^[\x21-\x7e]+$/.test(s) ? s : undefined;
+}
+
+/** Адрес «совместимого»: http или https без учётных данных, до 2000 знаков. Сеть адреса проверяет сервер. */
+export function cleanBaseUrl(v: unknown): string | null {
+  if (typeof v !== 'string' || v.length > MAX_BASE_URL) return null;
+  let url: URL;
+  try {
+    url = new URL(v.trim());
+  } catch {
+    return null;
+  }
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username !== '' || url.password !== '' || url.hash !== '') return null;
+  return url.href.replace(/\/+$/, '');
+}
+
+export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKeys: PersonalKeys | undefined): LlmConnections {
+  /** Хранилище ключей; не настроено (нет SYSTEM_KEYS_ADDR) — как не отвечает. */
+  const keys = (): PersonalKeys => {
+    if (!personalKeys) throw new KeysUnavailableError('не настроено');
+    return personalKeys;
+  };
+
+  async function inTransaction<T>(work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await work(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async function isMaster(personId: string): Promise<boolean> {
+    const r = await pool.query<{ masterUserId: string }>('SELECT "masterUserId" FROM "installation"');
+    return r.rows[0]?.masterUserId === personId;
+  }
+
+  async function own(q: pg.Pool | pg.PoolClient, actor: JournalActor, id: string, lock = false): Promise<Row | null> {
+    if (!isUuid(id) || !isUuid(actor.id)) return null;
+    const r = await q.query<Row>(
+      `SELECT ${COLUMNS} FROM "llm_connection" WHERE "id" = $1 AND "ownerId" = $2${lock ? ' FOR UPDATE' : ''}`,
+      [id, actor.id],
+    );
+    return r.rows[0] ?? null;
+  }
+
+  const person = (actor: JournalActor) => ({ id: actor.id, label: actor.email });
+  const notFound = { ok: false, error: 'not-found' } as const;
+
+  return {
+    async list(actor) {
+      if (!isUuid(actor.id)) return [];
+      const r = await pool.query<Row>(`SELECT ${COLUMNS} FROM "llm_connection" WHERE "ownerId" = $1 ORDER BY "createdAt" DESC, "id" DESC`, [
+        actor.id,
+      ]);
+      return r.rows.map(toConnection);
+    },
+
+    async get(actor, id) {
+      const row = await own(pool, actor, id);
+      return row ? { ok: true, value: toConnection(row) } : notFound;
+    },
+
+    async create(actor, input) {
+      if (!isLlmProvider(input.provider)) return { ok: false, error: 'bad-provider' };
+      const provider = input.provider;
+      const name = cleanConnectionName(input.name);
+      if (name === null) return { ok: false, error: 'bad-name' };
+      if (!isProviderKey(input.key)) return { ok: false, error: 'bad-key' };
+      const key = input.key;
+      let baseUrl: string | null = null;
+      if (provider === 'openai-compatible') {
+        baseUrl = cleanBaseUrl(input.baseUrl);
+        if (baseUrl === null) return { ok: false, error: 'bad-url' };
+      } else if (input.baseUrl !== undefined && input.baseUrl !== null) {
+        return { ok: false, error: 'bad-url' };
+      }
+      if (!isUuid(actor.id)) return { ok: false, error: 'forbidden' };
+      // Адрес в своей сети компании направляет сервер туда, куда сказано: решает Мастер (роли — этап 10).
+      if (provider === 'openai-compatible' && !(await isMaster(actor.id))) return { ok: false, error: 'forbidden' };
+      // Шифруем до транзакции: запрос к хранилищу не держит соединение с базой.
+      const sealed = await keys().encryptPersonal(actor.id, new TextEncoder().encode(key));
+      const last4 = key.slice(-4);
+      return inTransaction(async (client): Promise<LlmResult<LlmConnection>> => {
+        const r = await client.query<Row>(
+          `INSERT INTO "llm_connection" ("ownerId", "provider", "name", "baseUrl", "keySealed", "keyLast4")
+           VALUES ($1, $2, $3, $4, $5, $6) RETURNING ${COLUMNS}`,
+          [actor.id, provider, name, baseUrl, Buffer.from(sealed), last4],
+        );
+        const row = r.rows[0];
+        if (row === undefined) throw new Error('подключение: база не вернула строку');
+        await journal.record({
+          action: 'llm-connection.created',
+          person: person(actor),
+          object: { type: 'llm-connection', id: row.id },
+          change: { provider: { after: provider }, name: { after: name } },
+        });
+        return { ok: true, value: toConnection(row) };
+      });
+    },
+
+    async remove(actor, id) {
+      return inTransaction(async (client): Promise<LlmResult<void>> => {
+        const row = await own(client, actor, id, true);
+        if (row === null) return notFound;
+        await client.query('DELETE FROM "llm_connection" WHERE "id" = $1', [row.id]);
+        await journal.record({
+          action: 'llm-connection.deleted',
+          person: person(actor),
+          object: { type: 'llm-connection', id: row.id },
+          change: { provider: { before: row.provider }, name: { before: row.name } },
+        });
+        return { ok: true, value: undefined };
+      });
+    },
+
+    async setDefaultModel(actor, id, model) {
+      const next = cleanModelId(model);
+      if (next === undefined) return { ok: false, error: 'bad-model' };
+      return inTransaction(async (client): Promise<LlmResult<LlmConnection>> => {
+        const row = await own(client, actor, id, true);
+        if (row === null) return notFound;
+        if (row.defaultModel === next) return { ok: true, value: toConnection(row) };
+        const r = await client.query<Row>(
+          `UPDATE "llm_connection" SET "defaultModel" = $2, "updatedAt" = now() WHERE "id" = $1 RETURNING ${COLUMNS}`,
+          [row.id, next],
+        );
+        await journal.record({
+          action: 'llm-connection.default-model-changed',
+          person: person(actor),
+          object: { type: 'llm-connection', id: row.id },
+          change: { model: { before: row.defaultModel, after: next } },
+        });
+        return { ok: true, value: toConnection(r.rows[0] as Row) };
+      });
+    },
+
+    async secret(actor, id) {
+      if (!isUuid(id) || !isUuid(actor.id)) return notFound;
+      const r = await pool.query<{ provider: LlmProvider; baseUrl: string | null; keySealed: Buffer }>(
+        'SELECT "provider", "baseUrl", "keySealed" FROM "llm_connection" WHERE "id" = $1 AND "ownerId" = $2',
+        [id, actor.id],
+      );
+      const row = r.rows[0];
+      if (!row) return notFound;
+      const plain = await keys().decryptPersonal(actor.id, new Uint8Array(row.keySealed));
+      return { ok: true, value: { provider: row.provider, key: new TextDecoder().decode(plain), baseUrl: row.baseUrl } };
+    },
+  };
+}

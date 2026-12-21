@@ -14,3 +14,4 @@
 1797190000000_backup_reason_codes
 1797200000000_backup_keys
 1797210000000_chats
+1797220000000_llm_connections
