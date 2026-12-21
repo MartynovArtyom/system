@@ -82,6 +82,11 @@ function fakeAuth() {
       calls.push(`revoke ${by.id} ${by.email}`);
       return installed ? 'NEW-RECOVERY-CODE' : null;
     },
+    async changeOwnPassword(userId, current, next) {
+      calls.push(`password ${userId}`);
+      if (next.length < 12) return 'bad-password';
+      return current === 'right-current-password' ? 'ok' : 'wrong-current';
+    },
     async setTotpEnabled(on) {
       calls.push(`totp ${on}`);
       totp = on;
@@ -307,6 +312,29 @@ describe('маршруты входа', () => {
     expect((await fetch(`${base}/api/system/login-settings/totp`)).status).toBe(405);
     expect(fake.calls).toContain('totp true');
     expect(fake.calls).toContain('provider microsoft mid ms');
+  });
+
+  it('смена своего пароля (Т03.16, карточка 2.22): только вошедший, POST; причины 400; общий предел со входом', async () => {
+    const body = { currentPassword: 'right-current-password', newPassword: 'n'.repeat(16) };
+    fake.signIn(null);
+    expect((await post('/api/me/password', body)).status).toBe(401);
+    expect(fake.calls.some((c) => c.startsWith('password'))).toBe(false);
+    fake.signIn({ id: 'u1', email: 'e@example.com', isMaster: false });
+    expect((await fetch(`${base}/api/me/password`)).status).toBe(405);
+    const wrong = await post('/api/me/password', { ...body, currentPassword: 'nope' });
+    expect(wrong.status).toBe(400);
+    expect(await wrong.json()).toEqual({ error: 'wrong-current' });
+    const short = await post('/api/me/password', { ...body, newPassword: 'short' });
+    expect(await short.json()).toEqual({ error: 'bad-password' });
+    const ok = await post('/api/me/password', body);
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ ok: true });
+    expect(fake.calls).toContain('password u1');
+    // Счётчики общие со входом по паролю: пара «адрес + почта» уже потратила 3 попытки.
+    for (let i = 3; i < RULES.signIn.max; i++) await post('/api/auth/sign-in/email', { email: 'e@example.com', password: 'p'.repeat(16) });
+    const limited = await post('/api/me/password', body);
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get('retry-after'))).toBeGreaterThan(0);
   });
 
   it('отзыв запасного кода (Т03.12, карточка 1.15) — только Мастеру, POST с JSON своего источника; новый код без кеша', async () => {

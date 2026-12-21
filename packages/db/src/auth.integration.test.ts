@@ -258,6 +258,44 @@ describe.skipIf(url === '')('вход на настоящем PostgreSQL', () =>
     expect((await signIn('master@example.com', 'n'.repeat(16))).status).toBe(200);
   });
 
+  it('смена своего пароля (Т03.16, карточка 2.22): без верного текущего нет; после — старый не пускает, новый пускает, запись в журнале без пароля', async () => {
+    await auth.createMaster('master@example.com', 'p'.repeat(16));
+    const me = await auth.currentUser(new Headers({ cookie: cookieOf(await signIn('master@example.com', 'p'.repeat(16))) }));
+    if (!me) throw new Error('вход не прошёл');
+    const before = journal.records.length;
+
+    expect(await auth.changeOwnPassword(me.id, 'x'.repeat(16), 'n'.repeat(16))).toBe('wrong-current');
+    expect(await auth.changeOwnPassword(me.id, '', 'n'.repeat(16))).toBe('wrong-current');
+    expect(await auth.changeOwnPassword(me.id, 'p'.repeat(16), 'short')).toBe('bad-password');
+    expect(journal.records.length).toBe(before);
+    expect((await signIn('master@example.com', 'p'.repeat(16))).status).toBe(200);
+
+    expect(await auth.changeOwnPassword(me.id, 'p'.repeat(16), 'n'.repeat(16))).toBe('ok');
+    expect((await signIn('master@example.com', 'p'.repeat(16))).status).toBe(401);
+    expect((await signIn('master@example.com', 'n'.repeat(16))).status).toBe(200);
+    // Старый пароль как текущий больше не годится.
+    expect(await auth.changeOwnPassword(me.id, 'p'.repeat(16), 'm'.repeat(16))).toBe('wrong-current');
+
+    const rec = journal.records.filter((r) => r.action === 'auth.password-changed');
+    expect(rec).toHaveLength(1);
+    expect(rec[0]?.person.id).toBe(me.id);
+    expect(rec[0]?.object).toEqual({ type: 'user', id: me.id });
+    const dump = JSON.stringify(rec);
+    expect(dump).not.toContain('p'.repeat(16));
+    expect(dump).not.toContain('n'.repeat(16));
+  });
+
+  it('смена своего пароля: журнал недоступен — пароль прежний', async () => {
+    await auth.createMaster('master@example.com', 'p'.repeat(16));
+    const me = await auth.currentUser(new Headers({ cookie: cookieOf(await signIn('master@example.com', 'p'.repeat(16))) }));
+    if (!me) throw new Error('вход не прошёл');
+    journal.down = true;
+    await expect(auth.changeOwnPassword(me.id, 'p'.repeat(16), 'n'.repeat(16))).rejects.toThrow();
+    journal.down = false;
+    expect((await signIn('master@example.com', 'p'.repeat(16))).status).toBe(200);
+    expect((await signIn('master@example.com', 'n'.repeat(16))).status).toBe(401);
+  });
+
   it('идентификаторы людей, учёток и сессий — UUID (правило тимлида в #31)', async () => {
     const r = await auth.createMaster('master@example.com', 'p'.repeat(16));
     if (!r.ok) throw new Error('установщик не прошёл');

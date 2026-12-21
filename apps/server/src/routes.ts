@@ -43,6 +43,8 @@ export const AUTH_ALLOWED = new Set([
 /** Настройки входа для Мастера (Э88 «Вход», Э84 службы входа) и кнопки поставщиков на Э01. */
 export const LOGIN_PROVIDERS_PATH = '/api/login/providers';
 export const LOGIN_SETTINGS_PATH = '/api/system/login-settings';
+/** Т03.16 (карточка 2.22): смена своего пароля в настройках кабинета. */
+export const OWN_PASSWORD_PATH = '/api/me/password';
 /** Э88, вкладка «Вход»: отзыв запасного кода Мастера (Т03.12) — `${LOGIN_SETTINGS_PATH}/recovery-code`. */
 const RECOVERY_CODE_NAME = 'recovery-code';
 
@@ -241,6 +243,21 @@ export function createRoutes(options: RoutesOptions): Routes {
       return;
     }
 
+    if (path === OWN_PASSWORD_PATH) {
+      // Т03.16: свой пароль меняет сам человек, введя текущий. Попытки считаются теми же счётчиками, что вход
+      // по паролю (решение тимлида в #178): с адреса и на пару «адрес + почта».
+      if (method !== 'POST') throw new HttpError(405, { error: 'method' }, { Allow: 'POST' });
+      const body = await readJson(req);
+      const user = await auth.currentUser(requestHeaders(req));
+      if (user === null) throw new HttpError(401, { error: 'unauthorized' });
+      limit(signInIpLimit, clientIp(req));
+      limit(signInLimit, `${clientIp(req)}\n${user.email.trim().toLowerCase().slice(0, 320)}`);
+      const result = await auth.changeOwnPassword(user.id, str(body['currentPassword']), str(body['newPassword']));
+      if (result !== 'ok') throw new HttpError(400, { error: result });
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
     if (path === LOGIN_SETTINGS_PATH || path.startsWith(`${LOGIN_SETTINGS_PATH}/`)) {
       // Настройки входа меняет Мастер (право раздела «Система»; права ролей — этап 10).
       const user = await auth.currentUser(requestHeaders(req));
@@ -326,6 +343,7 @@ export function createRoutes(options: RoutesOptions): Routes {
       isPeoplePath(path) ||
       isThingsPath(path) ||
       path === LOGIN_PROVIDERS_PATH ||
+      path === OWN_PASSWORD_PATH ||
       path === LOGIN_SETTINGS_PATH ||
       path.startsWith(`${LOGIN_SETTINGS_PATH}/`) ||
       path === AUTH_BASE_PATH ||

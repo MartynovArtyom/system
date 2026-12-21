@@ -5,7 +5,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type pg from 'pg';
 import { betterAuth } from 'better-auth';
 import { APIError } from 'better-auth/api';
-import { hashPassword } from 'better-auth/crypto';
+import { hashPassword, verifyPassword } from 'better-auth/crypto';
 import type { FieldChange, Journal, JournalActor } from './journal.js';
 import { loginCodePlugin, totpEnabled, type OnBadLoginCode } from './login-code.js';
 
@@ -75,6 +75,12 @@ export interface Auth {
    * null — установки ещё нет.
    */
   revokeRecoveryCode(by: JournalActor): Promise<string | null>;
+  /**
+   * Т03.16 (карточка 2.22): смена своего пароля с вводом текущего. Новый пароль проверяется теми же правилами, что
+   * при установке, приглашении и восстановлении (длина 12–128). Без верного текущего смены нет.
+   * Действие пишется в журнал до фиксации (кто, чья учётная запись; пароля в записи нет). Прочие сессии здесь не гаснут.
+   */
+  changeOwnPassword(userId: string, currentPassword: string, newPassword: string): Promise<'ok' | 'wrong-current' | 'bad-password'>;
   /** Переключатель «код из приложения» на всю установку (Э88, вкладка «Вход»); изменение пишется в журнал. */
   setTotpEnabled(on: boolean, by: JournalActor): Promise<void>;
   /**
@@ -517,6 +523,34 @@ export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth>
       });
       if (userId === undefined) return { ok: false };
       return { ok: true, resetToken, newCode };
+    },
+
+    async changeOwnPassword(userId, currentPassword, newPassword) {
+      if (!isValidPassword(newPassword)) return 'bad-password';
+      const r = await pool.query<{ password: string | null }>(
+        'SELECT "password" FROM "account" WHERE "userId" = $1 AND "providerId" = $2',
+        [userId, 'credential'],
+      );
+      const hash = r.rows[0]?.password ?? null;
+      // Нет пароля (вход только через поставщика) — сменить «свой» нечего: как неверный текущий.
+      if (hash === null || currentPassword === '' || !(await verifyPassword({ hash, password: currentPassword }))) return 'wrong-current';
+      const passwordHash = await hashPassword(newPassword);
+      const changed = await inTransaction(async (client) => {
+        // Хеш тот же, что прочитан: параллельная смена не перезаписывается молча.
+        const u = await client.query(
+          'UPDATE "account" SET "password" = $1, "updatedAt" = now() WHERE "userId" = $2 AND "providerId" = $3 AND "password" = $4',
+          [passwordHash, userId, 'credential', hash],
+        );
+        if (u.rowCount === 0) return false;
+        await journal.record({
+          action: 'auth.password-changed',
+          person: { id: userId, label: await emailOf(userId, client) },
+          object: { type: 'user', id: userId },
+          change: { password: { before: 'previous', after: 'changed' } },
+        });
+        return true;
+      });
+      return changed ? 'ok' : 'wrong-current';
     },
 
     async setPasswordWithResetToken(token, password, headers) {
