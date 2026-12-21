@@ -27,3 +27,5 @@ export const chatStopApi = (id: string): string => `${CHATS_API}/${id}/stop`;
 
 /** Э24: экран чата в компе. */
 export const chatPage = (id: string): string => `/cabinet/comp/chats/${id}`;
+/** Модель чата: смена (PUT { connectionId, model } → 200 { chat }) и возврат к умолчанию (DELETE → 200 { chat }); карточка 3.7, #204, 7913431269. */
+export const chatModelApi = (id: string): string => `${CHATS_API}/${id}/model`;
