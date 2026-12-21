@@ -5,8 +5,11 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { useApp } from './app-context';
 import { getLoginSettings, revokeRecoveryCode, saveProvider, setTotpEnabled, type LoginSettings, type Provider } from './auth/api';
+import type { Key } from './i18n';
 import { Page } from './layout';
+import { PRICES_PATH, PricesTab } from './llm-limits';
 import { MailServiceBlock } from './people/screens';
+import { replace } from './router';
 
 const SYSTEM_CRUMB = { label: 'systemTitle', to: '/system' } as const;
 
@@ -239,16 +242,62 @@ function ProviderBlock({ provider, settings, onSaved }: { provider: Provider; se
 }
 
 /** Э84 Сторонние сервисы: блоки служб входа (1.8) и почтового сервиса (1.4); каждый блок открывает свою форму. */
-export function ServicesScreen(): ReactNode {
+export type ServicesTab = 'services' | 'prices';
+export const SERVICES_PATH = '/system/services';
+
+/**
+ * Ряд вкладок Э84 (карточка 3.20, #217 7923476060 п. 3; UX ред. 497, строка решений 42): «Сервисы» и «Цены моделей».
+ * Вкладка не уводит со страницы и не добавляет шаг в историю — как вкладки «Настроек».
+ */
+function ServicesTabs({ tab }: { tab: ServicesTab }): ReactNode {
   const { tr } = useApp();
-  const [load, setSettings] = useLoginSettings();
-  const settings = load.state === 'ready' ? load.settings : null;
+  const tabs: { id: ServicesTab; to: string; label: Key }[] = [
+    { id: 'services', to: SERVICES_PATH, label: 'servicesTabServices' },
+    { id: 'prices', to: PRICES_PATH, label: 'servicesTabPrices' },
+  ];
+  return (
+    <nav className="tabs" role="tablist" aria-label={tr('servicesTabs')}>
+      {tabs.map((x) => (
+        <a
+          key={x.id}
+          href={x.to}
+          role="tab"
+          aria-selected={tab === x.id}
+          aria-current={tab === x.id ? 'page' : undefined}
+          data-testid={`services-tab-${x.id}`}
+          onClick={(e) => {
+            if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+            e.preventDefault();
+            if (tab !== x.id) replace(x.to);
+          }}
+        >
+          {tr(x.label)}
+        </a>
+      ))}
+    </nav>
+  );
+}
+
+export function ServicesScreen({ tab = 'services' }: { tab?: ServicesTab }): ReactNode {
+  const { tr } = useApp();
   return (
     <Page
       testId="system-services"
       title={tr('room_services')}
       back={{ fallback: '/system', crumbs: [SYSTEM_CRUMB, { label: 'room_services' }] }}
     >
+      <ServicesTabs tab={tab} />
+      {tab === 'prices' ? <PricesTab /> : <ServicesContent />}
+    </Page>
+  );
+}
+
+function ServicesContent(): ReactNode {
+  const { tr } = useApp();
+  const [load, setSettings] = useLoginSettings();
+  const settings = load.state === 'ready' ? load.settings : null;
+  return (
+    <>
       <LoadState load={load} />
       <section className="block" data-testid="services-login">
         <h2>{tr('servicesLogin')}</h2>
@@ -260,6 +309,6 @@ export function ServicesScreen(): ReactNode {
       </section>
       {/* Почтовый сервис (карточка 1.4): самостоятельный блок рядом со службами входа. */}
       <MailServiceBlock />
-    </Page>
+    </>
   );
 }

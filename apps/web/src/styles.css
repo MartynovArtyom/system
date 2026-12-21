@@ -193,6 +193,33 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .llm-actions { margin-top: 8px; flex-wrap: wrap; }
 .llm .field select, .llm .field input { width: 100%; box-sizing: border-box; }
 .llm fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+/* 3.20: лимит трат у подключения, справка цен, таблица цен Э84 (на телефоне таблица листается внутри себя). */
+.llm-limit-block { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); }
+.llm-limit { margin: 0 0 8px; overflow-wrap: anywhere; }
+.llm-limit.reached { color: var(--danger); }
+.llm-limit-form { margin: 8px 0; }
+.llm-limit-prices { margin: 8px 0; }
+.llm-limit-prices summary { cursor: pointer; }
+.price-mini li { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; padding: 4px 0; overflow-wrap: anywhere; }
+.table-wrap { max-width: 100%; overflow-x: auto; }
+.llm-prices { border-collapse: collapse; width: 100%; font-size: var(--fs-s); }
+.llm-prices th, .llm-prices td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.llm-prices td strong { overflow-wrap: anywhere; }
+.llm-prices .actions { flex-wrap: wrap; margin-top: 0; gap: 8px; }
+.llm-limit-block .actions { margin-top: 8px; flex-wrap: wrap; }
+.price-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px 16px; }
+.price-fields .field input, .llm-price-form .field select, .llm-price-form .field input { width: 100%; box-sizing: border-box; }
+.chat-limit { margin: 4px 0; }
+/* Таблица цен на телефоне — карточками: подпись колонки слева у каждого значения. */
+@media (max-width: 640px) {
+  .llm-prices thead { display: none; }
+  .llm-prices, .llm-prices tbody, .llm-prices tr, .llm-prices td { display: block; width: 100%; box-sizing: border-box; }
+  .llm-prices tr { border-bottom: 1px solid var(--border); padding: 8px 0; }
+  .llm-prices td { border: 0; padding: 2px 0; display: flex; gap: 8px; }
+  .llm-prices td[data-label]::before { content: attr(data-label); color: var(--text-muted); flex: 0 0 45%; }
+}
+.chat-message-actions { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin: 4px 0; }
+.chat-message-actions .chat-switch { margin-top: 0; }
 .notice { border-left: 3px solid var(--accent); padding: 8px 12px; margin: 0 0 16px; background: var(--surface); }
 .notice p { margin: 0 0 8px; }
 .dialog-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 30%); display: flex; align-items: center; justify-content: center; z-index: 40; padding: 16px; }

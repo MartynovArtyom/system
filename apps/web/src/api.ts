@@ -205,7 +205,19 @@ export interface LlmConnection {
   defaultModel: string | null;
   /** Нет в ответах до 3.6 — тогда «без роли». */
   role?: LlmRole;
+  /** Лимит трат (3.9, #214 7919982824 п. 4): null — нет лимита; нет поля в ответах до 3.9. Суммы — целые µUSD. */
+  limit?: LlmLimit | null;
   createdAt: string;
+}
+export type LimitPeriod = 'day' | 'month';
+export interface LlmLimit {
+  amount: number;
+  period: LimitPeriod;
+  currency: string;
+  spent: number;
+  periodStart: string;
+  resetsAt: string;
+  reached: boolean;
 }
 export interface LlmModel {
   id: string;
@@ -226,6 +238,33 @@ export const putLlmDefaultModel = async (id: string, model: string | null): Prom
 /** Смена роли (3.6): сервер отвечает всем списком — роли могли поменяться у двух подключений. */
 export const putLlmRole = async (id: string, role: LlmRole): Promise<{ store: LlmStoreState; connections: LlmConnection[] }> =>
   putJson<{ store: LlmStoreState; connections: LlmConnection[] }>(`${llmOne(id)}/role`, { role });
+/** Лимит трат подключения (3.9): сервер отвечает всем списком. amount — целые µUSD. */
+export const putLlmLimit = (id: string, amount: number, period: LimitPeriod): Promise<{ store: LlmStoreState; connections: LlmConnection[] }> =>
+  putJson(`${llmOne(id)}/limit`, { amount, period });
+export const deleteLlmLimit = (id: string): Promise<{ store: LlmStoreState; connections: LlmConnection[] }> =>
+  call(`${llmOne(id)}/limit`, { method: 'DELETE' });
+/** Таблица цен моделей (3.9, Т02.40): читает каждый вошедший, правит право «Система». Цены — целые µUSD за миллион. */
+export interface LlmPrice {
+  provider: LlmProvider;
+  model: string;
+  input: number;
+  output: number;
+  cachedInput: number | null;
+  cacheWrite: number | null;
+  tierThreshold: number | null;
+  tierInput: number | null;
+  tierOutput: number | null;
+  tierCachedInput: number | null;
+  tierCacheWrite: number | null;
+  updatedAt: string;
+}
+export type LlmPriceInput = Omit<LlmPrice, 'updatedAt'>;
+export const LLM_PRICES_API = '/api/llm-prices';
+export const getLlmPrices = async (): Promise<LlmPrice[]> => (await call<{ prices: LlmPrice[] }>(LLM_PRICES_API)).prices;
+export const putLlmPrice = async (price: LlmPriceInput): Promise<LlmPrice> => (await putJson<{ price: LlmPrice }>(LLM_PRICES_API, price)).price;
+export const deleteLlmPrice = async (provider: LlmProvider, model: string): Promise<void> => {
+  await call<{ ok: true }>(LLM_PRICES_API, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider, model }) });
+};
 export const deleteLlmConnection = async (id: string): Promise<void> => {
   const res = await fetch(llmOne(id), { method: 'DELETE', credentials: 'same-origin' });
   if (res.status === 401) throw new NotSignedIn();
@@ -295,7 +334,12 @@ export const getMessages = (id: string, before?: number): Promise<{ messages: Ch
 export const sendMessage = (
   id: string,
   text: string,
-): Promise<{ person: { id: string; seq: number }; agent: { id: string; seq: number; status: MessageStatus; provider: string | null; model: string | null } }> =>
+): Promise<{
+  person: { id: string; seq: number };
+  agent: { id: string; seq: number; status: MessageStatus; errorReason?: string | null; provider: string | null; model: string | null };
+  /** Лимит достигнут (3.9): ответ 202, у агента limit-reached, здесь — лимит на сейчас. */
+  limit?: LlmLimit;
+}> =>
   postJson(`${chatOne(id)}/messages`, { text });
 export const getMessageUpdates = (chatId: string, messageId: string, after: number, signal?: AbortSignal): Promise<MessageUpdate> =>
   call<MessageUpdate>(`${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/updates?after=${after}`, signal ? { signal } : undefined);
