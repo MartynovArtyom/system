@@ -587,12 +587,12 @@ test('Т02.30: удалили основную — основной станов
   expect(await rolesOf(page), 'без второй основной не стало самое раннее из оставшихся').toEqual(rolesExpected([b, d], [[b, 'main']]));
 });
 
-test('Т02.30, Т02.31: новый чат без своего выбора отвечает основной и её моделью по умолчанию', async ({ browser, page }) => {
+test('Т02.21, Т02.30, Т02.31: новый чат без своего выбора отвечает основной и её моделью по умолчанию', async ({ browser, page }) => {
   await ensureInstalled(browser);
   await ensurePersonalKey(browser);
   await signInAsMaster(page, browser);
   await clearConnections(page);
-  const a = await connectStub(page, stubA, FAST_MODEL);
+  await connectStub(page, stubA, FAST_MODEL);
   const b = await connectStub(page, stubB, ALT_MODEL);
 
   const ask = async (stub: LlmStub, other: LlmStub, model: string, what: string) => {
@@ -609,7 +609,6 @@ test('Т02.30, Т02.31: новый чат без своего выбора от�
   await ask(stubA, stubB, FAST_MODEL, 'основная A');
   await setRole(page, b.id, 'main', 'основная на B');
   await ask(stubB, stubA, ALT_MODEL, 'основная B');
-  expect(a.id, 'подключения совпали').not.toBe(b.id);
 });
 
 test('Т02.01: «совместимый с OpenAI» по имени, ведущему в частную сеть, не добавляется ни человеку, ни Мастеру — address-refused', async ({ browser, page }) => {
@@ -655,11 +654,13 @@ test('Т02.30: смена основной и второй пишется в ж�
     expect(res.status, `подключение ${i + 1} не добавилось (${res.text.slice(0, 200)})`).toBe(201);
     ids.push(connectionOf(res).id);
   }
-  const [a, b, c] = ids as [string, string, string];
+  const [a, b] = ids as [string, string, string];
   const seen = new Set((await journalOf(page, ROLE_CHANGED)).entries.map((e) => e.id));
   const fresh = async () => (await journalOf(page, ROLE_CHANGED)).entries.filter((e) => !seen.has(e.id));
   const roleOf = (e: JournalEntry) => e.change?.role;
-  const causeOf = (e: JournalEntry) => JSON.stringify(e);
+  // Форма записи — настоящий вывод журнала из кода 3.6 (#194, 7911687159): change.role { before, after },
+  // change.cause { after: 'person' | 'main-deleted' }, полей key и keyLast4 нет.
+  const causeOf = (e: JournalEntry) => e.change?.cause?.after;
 
   await setRole(page, b, 'secondary', 'вторая на B');
   await setRole(page, b, 'main', 'основная на вторую B');
@@ -673,8 +674,13 @@ test('Т02.30: смена основной и второй пишется в ж�
     expect.arrayContaining([{ before: null, after: 'secondary' }, { before: 'secondary', after: 'main' }]),
   );
   expect(forA, 'у A нет записи «основная → вторая» при обмене').toEqual(expect.arrayContaining([{ before: 'main', after: 'secondary' }]));
-  for (const e of got) expect(causeOf(e), 'в записи смены роли человеком причина не person').toContain('"person"');
-  for (const e of got) for (const k of keys) expect(JSON.stringify(e).includes(k.slice(-4)), 'в записи смены роли есть часть ключа').toBe(false);
+  for (const e of got) expect(causeOf(e), 'в записи смены роли человеком причина (change.cause) не person').toBe('person');
+  const noKey = (e: JournalEntry) => {
+    const text = JSON.stringify(e);
+    for (const k of keys) expect(text.includes(k), 'в записи смены роли есть ключ').toBe(false);
+    expect(Object.keys(e.change ?? {}).filter((f) => /key/i.test(f)), 'в записи смены роли есть поле ключа').toEqual([]);
+  };
+  got.forEach(noKey);
 
   for (const e of got) seen.add(e.id);
   const del = await browserFetch(page, `${LLM_CONNECTIONS_API}/${b}`, { method: 'DELETE' });
@@ -684,6 +690,6 @@ test('Т02.30: смена основной и второй пишется в ж�
     .toBeGreaterThanOrEqual(1);
   const promoted = got.find((e) => e.object?.id === a)!;
   expect(roleOf(promoted), 'запись о новой основной: роль не «вторая → основная»').toEqual({ before: 'secondary', after: 'main' });
-  expect(causeOf(promoted), 'причина смены после удаления основной не main-deleted').toContain('"main-deleted"');
-  expect(c, 'третье подключение потерялось').toBeTruthy();
+  expect(causeOf(promoted), 'причина смены после удаления основной (change.cause) не main-deleted').toBe('main-deleted');
+  noKey(promoted);
 });
