@@ -67,11 +67,23 @@ export function securityReasons(path) {
 }
 
 /**
- * PR, задевающий эти пути, робот не сливает никогда (стык «робот — сторож», редакция 2, п. 5):
- * его сливает техлид после «принято» независимого проверяющего.
+ * Правила робота, сторож и выкатка. До карточки 2.7 (#158) такой PR робот не сливал никогда; теперь сливает,
+ * как любой защищённый, при четырёх зелёных проверках (ci, review, security-review, independent-review —
+ * решение техлида в #158, комментарий 7896667300). Но вместе с ними PR не может трогать код приложения —
+ * apps/ и packages/ (карточка 2.7, п. 3; уточнение техлида в #158, комментарий 7896676239): правка правил
+ * робота не прячется в PR с кодом. docker-compose, Dockerfile, документы и тесты вместе с ними — можно.
  */
-export const NEVER_MERGE_PATTERNS = ['.github/', 'ops/watcher/', 'ops/server/'];
-const NEVER_MERGE = NEVER_MERGE_PATTERNS.map(patternToRegExp);
+export const APP_CODE_PREFIXES = ['apps/', 'packages/'];
+
+/**
+ * Пока не сливает никогда (замечание безопасности В2 по #158): deploy.sh на сервере запускает smoke.sh не из
+ * установленной копии, а из каталога версии, от пользователя в группе docker (равно root). Снять — после того,
+ * как deploy.sh будет брать smoke.sh из установленной копии или запускать без группы docker и это поставлено
+ * на сервер через setup.sh. До тех пор такой PR сливает человек, сторож ждёт manual-approved.
+ */
+export const NEVER_MERGE_FILES = ['ops/server/smoke.sh'];
+export const ROBOT_RULES_PATTERNS = ['.github/', 'ops/watcher/', 'ops/server/'];
+const ROBOT_RULES = ROBOT_RULES_PATTERNS.map(patternToRegExp);
 
 /** Сверить сопоставитель с парами из .github/robot-protected.cases.json; вернуть расхождения. */
 export function checkCases(compiled, casesJson) {
@@ -188,13 +200,23 @@ export function classify(facts) {
     }
   }
 
-  const neverMergeHits = all.filter((p) => NEVER_MERGE.some((re) => re.test(p)));
+  const robotRulesHits = all.filter((p) => ROBOT_RULES.some((re) => re.test(p)));
+  if (robotRulesHits.length > 0) {
+    const appCode = all.filter((p) => APP_CODE_PREFIXES.some((d) => p.startsWith(d)));
+    if (appCode.length > 0) {
+      refusals.push(`PR меняет ${ROBOT_RULES_PATTERNS.join(', ')} и вместе с ними код приложения (${appCode.join(', ')}): правила робота, сторож и выкатка — отдельным PR`);
+    }
+  }
 
-  const needsIndependent = protectedHits.length > 0;
+  // Правила робота, сторож и выкатка — четыре проверки всегда, а не по списку из main: список сам правится через PR
+  // (замечание В1 независимого проверяющего и ревьюера безопасности по #158).
+  const needsIndependent = protectedHits.length > 0 || robotRulesHits.length > 0;
   const needsSecurity = needsIndependent || securityHits.length > 0;
   const requiredChecks = ['ci', 'review'];
   if (needsSecurity) requiredChecks.push('security-review');
   if (needsIndependent) requiredChecks.push('independent-review');
 
-  return { card, files: all, protectedHits, securityHits, neverMergeHits, refusals, needsSecurity, needsIndependent, requiredChecks };
+  const neverMergeHits = all.filter((p) => NEVER_MERGE_FILES.includes(p));
+
+  return { card, files: all, protectedHits, securityHits, robotRulesHits, neverMergeHits, refusals, needsSecurity, needsIndependent, requiredChecks };
 }
