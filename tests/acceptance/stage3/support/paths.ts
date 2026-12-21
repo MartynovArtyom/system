@@ -10,6 +10,8 @@ export const llmModelsApi = (id: string): string => `${LLM_CONNECTIONS_API}/${id
 export const llmCheckApi = (id: string): string => `${LLM_CONNECTIONS_API}/${id}/check`;
 /** Модель по умолчанию у подключения (PUT { model }). */
 export const llmDefaultModelApi = (id: string): string => `${LLM_CONNECTIONS_API}/${id}/default-model`;
+/** Роль подключения: основная или вторая (PUT { role: 'main' | 'secondary' | null } → 200 { store, connections }; карточка 3.6, #194, 7908541601). */
+export const llmRoleApi = (id: string): string => `${LLM_CONNECTIONS_API}/${id}/role`;
 /** Э95, вкладка «Модели» (карточка 3.3, #185, 7904791672). */
 export const SETTINGS_MODELS = '/cabinet/settings/models';
 
