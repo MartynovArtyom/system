@@ -26,6 +26,7 @@ import { createPersonalKeyRoutes, isPersonalKeyPath, notifyIfPersonalClosed } fr
 import { sendMail } from '@system/mail';
 import { DEFAULT_BACKUP_DIR } from './backup-store.js';
 import { defineBackupJob, handleBackups, isBackupsPath, scheduleBackups, type BackupDeps } from './backups.js';
+import { refuseForeignOrigin, setSecurityHeaders } from './security.js';
 
 /** Полный хеш правки git: SHA-1 (40 знаков) или SHA-256 (64 знака), строчные hex. */
 export const FULL_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -264,6 +265,10 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
   return (req, res) => {
     const path = new URL(req.url ?? '/', 'http://localhost').pathname;
     const method = req.method ?? 'GET';
+
+    // Карточка 2.14: заголовки защиты на любой ответ и проверка Origin изменяющих запросов к API — до всех обработчиков.
+    setSecurityHeaders(req, res);
+    if (refuseForeignOrigin(req, res, path, method)) return;
 
     // Вход, установщик, восстановление и статика интерфейса (карточка 1.3).
     if (routes?.(req, res, path, method)) return;

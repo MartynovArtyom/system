@@ -27,7 +27,7 @@ afterAll(async () => {
 });
 
 const put = (body: unknown, cookie = 'system-stub-user=employee:p1', type = 'application/json'): Promise<Response> =>
-  fetch(`${base}/api/tiles`, { method: 'PUT', headers: { 'Content-Type': type, cookie }, body: JSON.stringify(body) });
+  fetch(`${base}/api/tiles`, { method: 'PUT', headers: { 'Content-Type': type, cookie, origin: base }, body: JSON.stringify(body) });
 
 describe('API интерфейса', () => {
   it('/api/me отдаёт роль и право на «Систему»; версию — только при праве на «Систему»', async () => {
@@ -43,7 +43,7 @@ describe('API интерфейса', () => {
     expect(await (await fetch(`${base}/home`, { headers: { cookie } })).text()).toContain('<html lang="en">');
     const saved = await fetch(`${base}/api/me/language`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', cookie },
+      headers: { 'Content-Type': 'application/json', cookie, origin: base },
       body: JSON.stringify({ language: 'uk' }),
     });
     expect(saved.status).toBe(200);

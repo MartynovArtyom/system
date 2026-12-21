@@ -120,7 +120,7 @@ async function open(page: Page, role: string, seed: Seed, url: string, path: str
   await page.context().addCookies([{ name: 'system-stub-user', value, url: base }]);
   if (seed === 'full') {
     const res = await page.request.put(`${base}/api/tiles`, {
-      headers: { 'Content-Type': 'application/json', cookie: `system-stub-user=${value}` },
+      headers: { 'Content-Type': 'application/json', cookie: `system-stub-user=${value}`, origin: base },
       data: { order: ALL_PINNED },
     });
     expect(res.ok()).toBe(true);

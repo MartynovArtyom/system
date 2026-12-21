@@ -75,7 +75,7 @@ describe('сервер журнала', () => {
         const res = await fetch(`${base}${path}`, { method, headers: { 'content-type': 'application/json' }, body: method === 'DELETE' ? null : '{}' });
         expect(res.status, `${method} ${path}`).toBe(405);
         expect(res.headers.get('allow')).toBe('GET, HEAD');
-        const anon = await fetch(`${base}${path}`, { method, headers: { cookie: NOBODY } });
+        const anon = await fetch(`${base}${path}`, { method, headers: { cookie: NOBODY, origin: base } });
         expect(anon.status, `${method} ${path} без входа`).toBe(401);
       }
     }

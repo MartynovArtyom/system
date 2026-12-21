@@ -132,7 +132,7 @@ describe('маршруты входа', () => {
   });
 
   const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
-    fetch(`${base}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+    fetch(`${base}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', origin: base, ...headers }, body: JSON.stringify(body) });
 
   it('регистрации нет: адреса регистрации — 404, до Better Auth запрос не доходит (Т03.07)', async () => {
     for (const path of ['/api/auth/sign-up/email', '/api/auth/signup']) {

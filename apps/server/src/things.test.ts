@@ -129,7 +129,7 @@ describe('адреса вещей и категорий', () => {
   const call = (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) =>
     fetch(`${base}${path}`, {
       method,
-      headers: { 'content-type': 'application/json', ...headers },
+      headers: { 'content-type': 'application/json', origin: base, ...headers },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
 

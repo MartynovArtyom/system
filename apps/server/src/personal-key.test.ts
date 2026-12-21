@@ -97,7 +97,7 @@ beforeEach(() => {
 const cookie = (who: string | null): Record<string, string> => ({ cookie: `system-stub-user=${who ?? 'nobody!'}` });
 const get = (who: string | null, path = '/api/system/personal-key', at = base): Promise<Response> => fetch(at + path, { headers: cookie(who) });
 const post = (who: string | null, path: string, body: unknown = {}, at = base): Promise<Response> =>
-  fetch(at + path, { method: 'POST', body: JSON.stringify(body), headers: { ...cookie(who), 'Content-Type': 'application/json' } });
+  fetch(at + path, { method: 'POST', body: JSON.stringify(body), headers: { ...cookie(who), origin: at, 'Content-Type': 'application/json' } });
 
 const KEY = '/api/system/personal-key';
 const OPEN = '/api/system/personal-key/open';
@@ -115,7 +115,7 @@ describe('адреса ключа личного: право', () => {
   });
 
   it('чужие методы — 405 с Allow', async () => {
-    const del = await fetch(base + KEY, { method: 'DELETE', headers: cookie('master') });
+    const del = await fetch(base + KEY, { method: 'DELETE', headers: { ...cookie('master'), origin: base } });
     expect(del.status).toBe(405);
     expect(del.headers.get('allow')).toBe('GET, HEAD, POST');
     const getOpen = await get('master', OPEN);
@@ -160,7 +160,7 @@ describe('адреса ключа личного: договор #133', () => {
   });
 
   it('создание и ввод кода — только JSON со своего адреса', async () => {
-    expect((await fetch(base + KEY, { method: 'POST', body: '{}', headers: { ...cookie('master'), 'Content-Type': 'text/plain' } })).status).toBe(415);
+    expect((await fetch(base + KEY, { method: 'POST', body: '{}', headers: { ...cookie('master'), origin: base, 'Content-Type': 'text/plain' } })).status).toBe(415);
     expect((await fetch(base + KEY, { method: 'POST', body: '{}', headers: { ...cookie('master'), 'Content-Type': 'application/json', Origin: 'https://evil.invalid' } })).status).toBe(403);
     expect(keys.calls).toEqual([]);
   });
