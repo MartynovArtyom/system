@@ -40,7 +40,17 @@ export function isChatsPath(path: string): boolean {
 export type ChatActor = JournalActor;
 
 /** Причины ошибки ответа, которые ставит сервер чата (список шва 3.1, без limit-reached — это 3.9). */
-export const ERROR_REASONS = ['provider-unavailable', 'bad-key', 'no-funds', 'model-unavailable', 'rate-limited', 'interrupted', 'other'] as const;
+export const ERROR_REASONS = [
+  'provider-unavailable',
+  'bad-key',
+  'no-funds',
+  'model-unavailable',
+  'rate-limited',
+  // Адрес «совместимого» ведёт во внутреннюю сеть (карточка 3.6, решение #194 7909152402, п. 4).
+  'address-refused',
+  'interrupted',
+  'other',
+] as const;
 export type ErrorReason = (typeof ERROR_REASONS)[number];
 
 export interface ModelTarget {
@@ -101,7 +111,7 @@ export interface ModelGatewayOptions {
 /** Настоящий слой моделей: подключения человека (шов 3.2), умолчание 3.6 и адаптер поставщика (#184, 7904945003). */
 export function createModelGateway(
   connections: Pick<LlmConnections, 'list'>,
-  llm: LlmService & DefaultModelSource,
+  llm: Pick<LlmService, 'adapterFor'> & DefaultModelSource,
   options: ModelGatewayOptions = {},
 ): ModelGateway {
   const providerLimit = options.providerLimit ?? new RateLimiter(RULES.modelProvider);
@@ -139,6 +149,8 @@ export function createModelGateway(
       } catch (err) {
         // Подключение удалили между проверками.
         if (err instanceof HttpError && err.status === 404) return 'unknown-connection';
+        // Адрес «совместимого» отклонён до запроса (3.6: address-refused) — как отказ поставщика.
+        if (isModelError(err)) throw new HttpError(502, { error: err.reason });
         throw err;
       }
       try {

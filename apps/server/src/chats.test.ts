@@ -778,7 +778,7 @@ describe('Т05.03: история листается страницами', () =
 });
 
 describe('3.7: своя модель у чата (Т02.08, Т02.09, Т02.23, Т02.24, Т02.25)', () => {
-  const put = (who: string, path: string, body: unknown): Promise<Response> =>
+  const put = (who: string | null, path: string, body: unknown): Promise<Response> =>
     fetch(base + path, { method: 'PUT', body: JSON.stringify(body), headers: { ...cookie(who), origin: base, 'Content-Type': 'application/json' } });
   const del = (who: string, path: string): Promise<Response> => fetch(base + path, { method: 'DELETE', headers: { ...cookie(who), origin: base } });
   type ChatJson = { id: string; connectionId: string | null; model: string | null; connectionMissing: boolean };

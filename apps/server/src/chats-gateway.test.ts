@@ -5,7 +5,6 @@ import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Agent, Chat, LlmConnection, LlmConnections } from '@system/db';
-import { ModelError } from '@system/models';
 import { createModelGateway, type ModelEvent, type ModelGateway } from './chats.js';
 import { createLlmService } from './llm-connections.js';
 import { RateLimiter } from './rate-limit.js';
@@ -77,29 +76,27 @@ const modelLists = { count: 0 };
 let stub: ReturnType<typeof providerStub>;
 let stubBase = '';
 
-function connection(id: string, defaultModel: string | null, createdAt: number): LlmConnection {
-  return { id, provider: 'openai-compatible', name: id, baseUrl: stubBase, keyLast4: '0000', defaultModel, createdAt: new Date(createdAt) };
+function connection(id: string, defaultModel: string | null, createdAt: number, role: LlmConnection['role'] = null): LlmConnection {
+  return { id, provider: 'openai-compatible', name: id, baseUrl: stubBase, keyLast4: '0000', defaultModel, role, createdAt: new Date(createdAt) };
 }
 
 type DefaultFor = () => Promise<{ connectionId: string; provider: 'openai-compatible'; model: string }>;
 
-/** Подключения человека (от новых к старым, как у шва); ключ по id; умолчание 3.6 — подмена (defaultFor). */
-function gateway(
-  list: LlmConnection[],
-  keyOf: (id: string) => string = () => 'sk-stub-good-0000',
-  defaultFor: DefaultFor = async () => {
-    throw new ModelError('no-connection');
-  },
-  providerLimit?: RateLimiter,
-): ModelGateway {
+/**
+ * Подключения человека (от новых к старым, как у шва); ключ по id. Умолчание — настоящий defaultFor 3.6 (основное
+ * подключение по role), либо подмена, когда тест считает его вызовы.
+ */
+function gateway(list: LlmConnection[], keyOf: (id: string) => string = () => 'sk-stub-good-0000', defaultFor?: DefaultFor, providerLimit?: RateLimiter): ModelGateway {
   const llm = {
     list: async () => [...list].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()),
+    main: async () => list.find((c) => c.role === 'main') ?? null,
     secret: async (_actor: unknown, id: string) => {
       const c = list.find((x) => x.id === id);
       return c ? { ok: true as const, value: { provider: c.provider, key: keyOf(id), baseUrl: c.baseUrl } } : { ok: false as const, error: 'not-found' as const };
     },
   } as unknown as LlmConnections;
-  return createModelGateway(llm, { ...createLlmService(llm), defaultFor }, providerLimit ? { providerLimit } : {});
+  const service = createLlmService(llm);
+  return createModelGateway(llm, defaultFor ? { ...service, defaultFor } : service, providerLimit ? { providerLimit } : {});
 }
 
 const chat = (over: Partial<Chat> = {}): Chat => ({
@@ -136,20 +133,26 @@ afterAll(async () => {
 describe('выбор модели ответа (3.7: чат → агент → умолчание проекта → defaultFor 3.6)', () => {
   const fromDefault: DefaultFor = async () => ({ connectionId: 'main', provider: 'openai-compatible', model: 'stub-fast' });
 
-  it('без своего выбора у чата и агента — основное подключение и его модель (defaultFor), в момент ответа', async () => {
+  it('нет подключений — no-connection; у основной нет модели — no-model, даже если модель есть у другой (3.6)', async () => {
+    expect(await gateway([]).pick(ACTOR, chat(), agent())).toEqual({ ok: false, error: 'no-connection' });
+    expect(await gateway([connection('c1', null, 1, 'main')]).pick(ACTOR, chat(), agent())).toEqual({ ok: false, error: 'no-model' });
+    expect(await gateway([connection('c1', null, 1, 'main'), connection('c2', 'stub-fast', 2)]).pick(ACTOR, chat(), agent())).toEqual({
+      ok: false,
+      error: 'no-model',
+    });
+  });
+
+  it('без своего выбора у чата и агента — основное подключение и его модель (Т02.21, Т02.30), в момент каждого ответа', async () => {
+    const g = gateway([connection('new', 'stub-slow', 3, 'main'), connection('old-empty', null, 1), connection('old', 'stub-fast', 2, 'secondary')]);
+    expect(await g.pick(ACTOR, chat(), agent())).toEqual({ ok: true, target: { connectionId: 'new', provider: 'openai-compatible', model: 'stub-slow' } });
     let calls = 0;
-    const g = gateway([connection('main', 'stub-fast', 1)], undefined, async () => (calls++, fromDefault()));
-    expect(await g.pick(ACTOR, chat(), agent())).toEqual({ ok: true, target: { connectionId: 'main', provider: 'openai-compatible', model: 'stub-fast' } });
-    await g.pick(ACTOR, chat(), agent());
+    const counted = gateway([connection('main', 'stub-fast', 1, 'main')], undefined, async () => (calls++, fromDefault()));
+    await counted.pick(ACTOR, chat(), agent());
+    await counted.pick(ACTOR, chat(), agent());
     expect(calls).toBe(2);
   });
 
-  it('отказы defaultFor — no-connection и no-model; прочие ошибки идут дальше', async () => {
-    expect(await gateway([]).pick(ACTOR, chat(), agent())).toEqual({ ok: false, error: 'no-connection' });
-    const noModel = gateway([connection('c1', null, 1)], undefined, async () => {
-      throw new ModelError('no-model');
-    });
-    expect(await noModel.pick(ACTOR, chat(), agent())).toEqual({ ok: false, error: 'no-model' });
+  it('прочие ошибки умолчания идут дальше (хранилище и т. п.)', async () => {
     const broken = gateway([], undefined, async () => {
       throw new Error('хранилище');
     });
@@ -157,7 +160,7 @@ describe('выбор модели ответа (3.7: чат → агент → �
   });
 
   it('свой выбор чата важнее агента, агент важнее умолчания', async () => {
-    const g = gateway([connection('a', null, 1), connection('b', null, 2)], undefined, fromDefault);
+    const g = gateway([connection('a', null, 1), connection('b', null, 2), connection('main', 'stub-fast', 3, 'main')]);
     expect(await g.pick(ACTOR, chat(), agent({ connectionId: 'b', model: 'stub-slow' }))).toEqual({
       ok: true,
       target: { connectionId: 'b', provider: 'openai-compatible', model: 'stub-slow' },
@@ -170,7 +173,7 @@ describe('выбор модели ответа (3.7: чат → агент → �
 
   it('подключение выбора удалено — no-connection, к умолчанию сама не уходит (у чата и у агента)', async () => {
     let calls = 0;
-    const g = gateway([connection('main', 'stub-fast', 1)], undefined, async () => (calls++, fromDefault()));
+    const g = gateway([connection('main', 'stub-fast', 1, 'main')], undefined, async () => (calls++, fromDefault()));
     // Удалено базой (SET NULL): модель осталась, подключения нет.
     expect(await g.pick(ACTOR, chat({ connectionId: null, model: 'stub-slow' }), agent())).toEqual({ ok: false, error: 'no-connection' });
     // Ещё в чате, но в списке человека уже нет.

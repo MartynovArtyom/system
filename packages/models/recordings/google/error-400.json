@@ -1,0 +1,17 @@
+{
+  "source": "Gemini API, troubleshooting / error codes: https://ai.google.dev/gemini-api/docs/troubleshooting",
+  "request": {
+    "method": "POST",
+    "path": "/v1beta/models/gemini-test:streamGenerateContent"
+  },
+  "response": {
+    "status": 400,
+    "json": {
+      "error": {
+        "code": 400,
+        "message": "Request contains an invalid argument.",
+        "status": "INVALID_ARGUMENT"
+      }
+    }
+  }
+}
