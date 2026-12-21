@@ -377,7 +377,6 @@ function intParam(params: URLSearchParams, name: string, min: number, max: numbe
 
 const iso = (d: Date | null): string | null => (d === null ? null : d.toISOString());
 
-
 const agentJson = (a: Agent) => ({ id: a.id, name: a.name, isDefault: a.isDefault, connectionId: a.connectionId, model: a.model });
 
 /** Выбор модели в теле: оба поля или ни одного (null — ни одного); одно без другого или не строка — 400 с полем. */
