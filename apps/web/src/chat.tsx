@@ -1,0 +1,956 @@
+// Комп (Э23) и чат с агентом (Э24), окно «Новый чат» (Э28) — карточка 3.5; Т01.06, Т05.01, Т05.03, Т05.05, Т05.24.
+// Сервер — карточка 3.4, договор адресов #186 (7904831906; поправка 7904836603: позиция «что нового» непрозрачна —
+// экран только возвращает серверу полученное значение). Метки data-testid — договор в #187 (7905121806, 7905133988,
+// 7909151702). Ответ модели — недоверенные данные: выводится через ./markdown, без HTML из текста.
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
+import {
+  ApiError,
+  createChat,
+  getChat,
+  getChats,
+  getMessages,
+  getMessageUpdates,
+  NotSignedIn,
+  sendMessage,
+  stopChat,
+  type Chat,
+  type ChatMessage,
+  type MessageStatus,
+} from "./api";
+import { useApp } from "./app-context";
+import { LOGIN_PATH } from "./auth/screens";
+import type { Key } from "./i18n";
+import { Link, Page } from "./layout";
+import { MODELS_PATH } from "./llm-connections";
+import { Markdown } from "./markdown";
+import { navigate, replace } from "./router";
+
+export const COMP_PATH = "/cabinet/comp";
+export const CHAT_PREFIX = "/cabinet/comp/chats/";
+export const chatPath = (id: string): string =>
+  `${CHAT_PREFIX}${encodeURIComponent(id)}`;
+const DATA_PATH = "/system/data";
+const CABINET: Key = "cabinetTitle";
+
+/** Причины ошибки ответа и отправки (договор #187 7905121806 + interrupted 7905133988 + no-model 7909151702). */
+export const CHAT_ERRORS = [
+  "bad-key",
+  "no-funds",
+  "model-unavailable",
+  "rate-limited",
+  "provider-unavailable",
+  "other",
+  "interrupted",
+  "no-connection",
+  "no-model",
+  "personal-closed",
+  "not-created",
+  "too-many",
+  "failed",
+] as const;
+export type ChatError = (typeof CHAT_ERRORS)[number] | "busy" | "bad-request";
+
+/** Причина из сообщения или ответа сервера → код на экране; всё, чего нет в списке (limit-reached до 3.9), — failed. */
+export function chatReason(code: string | null | undefined): ChatError {
+  return (CHAT_ERRORS as readonly string[]).includes(code ?? "")
+    ? (code as ChatError)
+    : "failed";
+}
+
+/** Отказ на запрос → код. 409/423/429/400 — по договору #186; прочее, включая сеть, — failed. */
+export function chatRequestError(err: unknown): ChatError {
+  if (!(err instanceof ApiError)) return "failed";
+  if (err.status === 429) return "too-many";
+  if (err.status === 423) return "personal-closed";
+  if (
+    err.status === 409 &&
+    (err.code === "busy" ||
+      err.code === "no-connection" ||
+      err.code === "no-model" ||
+      err.code === "not-created")
+  )
+    return err.code;
+  if (err.status === 400 && err.code === "bad-request") return "bad-request";
+  return "failed";
+}
+
+const textOf = (m: ChatMessage): string =>
+  m.parts
+    .map((p) => (p.type === "text" && typeof p.text === "string" ? p.text : ""))
+    .join("");
+
+interface Msg {
+  id: string;
+  seq: number;
+  role: "person" | "agent";
+  status: MessageStatus;
+  error: string | null;
+  text: string;
+  /** Непрозрачная позиция для «что нового» (поправка 7904836603). */
+  position: number;
+  model: string | null;
+}
+
+const toMsg = (m: ChatMessage): Msg => ({
+  id: m.id,
+  seq: m.seq,
+  role: m.role,
+  status: m.status,
+  error: m.errorReason,
+  text: textOf(m),
+  position: m.position,
+  model: m.model,
+});
+
+function signedOut(err: unknown): boolean {
+  if (!(err instanceof NotSignedIn)) return false;
+  replace(LOGIN_PATH);
+  return true;
+}
+
+const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
+  new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    signal.addEventListener("abort", () => {
+      clearTimeout(t);
+      resolve();
+    });
+  });
+
+/** Узкий экран (телефон, ≤640 px): список и чат — отдельные виды (#187 7905121806). */
+function useNarrow(): boolean {
+  const query = "(max-width: 640px)";
+  const [narrow, setNarrow] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const mq = window.matchMedia(query);
+    const on = (): void => setNarrow(mq.matches);
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, []);
+  return narrow;
+}
+
+// ——— Список чатов (Э23) ———
+
+function ChatList({
+  activeId,
+  version,
+}: {
+  activeId: string | null;
+  version: number;
+}): ReactNode {
+  const { tr } = useApp();
+  const [chats, setChats] = useState<Chat[] | null>(null);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [locked, setLocked] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [creating, setCreating] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    getChats()
+      .then((r) => {
+        if (!alive) return;
+        setChats(r.chats);
+        setCursor(r.nextCursor);
+        setLocked(r.titlesLocked);
+        setFailed(false);
+      })
+      .catch((err: unknown) => alive && !signedOut(err) && setFailed(true));
+    return () => {
+      alive = false;
+    };
+  }, [version]);
+
+  const more = async (): Promise<void> => {
+    if (!cursor) return;
+    try {
+      const r = await getChats(cursor);
+      setChats((prev) => [
+        ...(prev ?? []),
+        ...r.chats.filter((c) => !(prev ?? []).some((x) => x.id === c.id)),
+      ]);
+      setCursor(r.nextCursor);
+    } catch (err) {
+      if (!signedOut(err)) setFailed(true);
+    }
+  };
+
+  return (
+    <aside
+      className="comp-list"
+      data-testid="comp-chat-list"
+      aria-label={tr("compMyChats")}
+    >
+      <div className="comp-list-head">
+        <h2>{tr("compMyChats")}</h2>
+        <button
+          type="button"
+          className="primary"
+          data-testid="comp-new-chat"
+          aria-expanded={creating}
+          onClick={() => setCreating((v) => !v)}
+        >
+          {tr("compNewChat")}
+        </button>
+      </div>
+      {failed && (
+        <p role="alert" className="save-error" data-testid="comp-chats-error">
+          {tr("compChatsError")}
+        </p>
+      )}
+      {locked && (
+        <p className="hint" data-testid="comp-chats-locked">
+          {tr("compChatsLocked")}
+        </p>
+      )}
+      {chats !== null && chats.length === 0 && !failed && (
+        <p className="empty" data-testid="comp-chats-empty">
+          {tr("compChatsEmpty")}
+        </p>
+      )}
+      {chats !== null && chats.length > 0 && (
+        <ul className="list comp-chats">
+          {chats.map((c) => (
+            <li key={c.id}>
+              <a
+                href={chatPath(c.id)}
+                data-testid="comp-chat"
+                data-id={c.id}
+                aria-current={c.id === activeId ? "page" : undefined}
+                onClick={(e) => {
+                  if (
+                    e.button !== 0 ||
+                    e.metaKey ||
+                    e.ctrlKey ||
+                    e.shiftKey ||
+                    e.altKey
+                  )
+                    return;
+                  e.preventDefault();
+                  navigate(chatPath(c.id));
+                }}
+              >
+                <span className="comp-chat-title">
+                  {c.title ?? tr("chatUntitled")}
+                </span>
+                {c.runningMessageId && (
+                  <span className="hint"> · {tr("chatTyping")}</span>
+                )}
+              </a>
+            </li>
+          ))}
+        </ul>
+      )}
+      {cursor && (
+        <button
+          type="button"
+          data-testid="comp-chats-more"
+          onClick={() => void more()}
+        >
+          {tr("compChatsMore")}
+        </button>
+      )}
+      {creating && <CreateChat onClose={() => setCreating(false)} />}
+    </aside>
+  );
+}
+
+/** Э28 «Новый чат» (окно над списком): на этапе 3 — название (по желанию); модель берётся из настроек «Модели» (карточка 3.4). */
+function CreateChat({ onClose }: { onClose: () => void }): ReactNode {
+  const { tr, me } = useApp();
+  const [title, setTitle] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<ChatError | null>(null);
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent): void => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  const submit = async (e: FormEvent): Promise<void> => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const chat = await createChat(title.trim() || undefined);
+      navigate(chatPath(chat.id));
+    } catch (err) {
+      if (signedOut(err)) return;
+      setError(chatRequestError(err));
+      setBusy(false);
+    }
+  };
+  return (
+    // Окно без затемнения: лежит над списком, остальной экран доступен; Esc и «Отмена» закрывают.
+    <section
+      className="dialog chat-create"
+      role="dialog"
+      aria-labelledby="chat-create-title"
+      data-testid="chat-create"
+    >
+      <h2 id="chat-create-title">{tr("chatCreateTitle")}</h2>
+      <form noValidate onSubmit={(e) => void submit(e)}>
+        <label className="field">
+          {tr("chatCreateName")}
+          <input
+            data-testid="chat-create-name"
+            type="text"
+            maxLength={200}
+            autoComplete="off"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+          />
+        </label>
+        <p className="hint">{tr("chatCreateHint")}</p>
+        {error && (
+          <div
+            role="alert"
+            className="save-error"
+            data-testid="chat-create-error"
+            data-error={error}
+          >
+            <p>
+              {tr(
+                error === "personal-closed"
+                  ? "chatClosed"
+                  : error === "not-created"
+                    ? "chatNotCreated"
+                    : `chatError_${error}`,
+              )}
+            </p>
+            {error === "not-created" && me.canOpenSystem && (
+              <Link to={DATA_PATH} testId="chat-create-not-created-link">
+                {tr("chatNotCreatedLink")}
+              </Link>
+            )}
+          </div>
+        )}
+        <div className="actions">
+          <button
+            type="submit"
+            className="primary"
+            data-testid="chat-create-submit"
+            disabled={busy}
+          >
+            {tr("chatCreateSubmit")}
+          </button>
+          <button
+            type="button"
+            data-testid="chat-create-cancel"
+            onClick={onClose}
+          >
+            {tr("chatCreateCancel")}
+          </button>
+        </div>
+      </form>
+    </section>
+  );
+}
+
+/** Прочие входы компа — общие чаты, проекты, создание процессов: свои экраны в других этапах (Т04.24). */
+function CompOther(): ReactNode {
+  const { tr } = useApp();
+  return (
+    <nav className="comp-other" aria-label={tr("compOther")}>
+      <h2>{tr("compOther")}</h2>
+      <ul className="list">
+        <li>
+          <Link to="/stub/chats" testId="comp-shared-chats">
+            {tr("compChats")}
+          </Link>
+        </li>
+        <li>
+          <Link to="/stub/projects" testId="comp-projects">
+            {tr("compProjects")}
+          </Link>
+        </li>
+        <li>
+          <Link to="/stub/processes" testId="comp-create-process">
+            {tr("compProcesses")}
+          </Link>
+        </li>
+      </ul>
+    </nav>
+  );
+}
+
+/** Э23 Комп: слева список своих чатов и «Новый чат»; на широком экране справа — подсказка, на телефоне только список. */
+export function CompScreen(): ReactNode {
+  const { tr } = useApp();
+  const narrow = useNarrow();
+  return (
+    <Page
+      testId="screen-comp"
+      title={tr("compTitle")}
+      back={{
+        fallback: "/cabinet",
+        crumbs: [{ label: CABINET, to: "/cabinet" }, { label: "compTitle" }],
+      }}
+    >
+      <div className="comp">
+        <div className="comp-side">
+          <ChatList activeId={null} version={0} />
+          <CompOther />
+        </div>
+        {!narrow && (
+          <section className="comp-main comp-pick">
+            <p className="empty">{tr("compPick")}</p>
+          </section>
+        )}
+      </div>
+    </Page>
+  );
+}
+
+// ——— Чат (Э24) ———
+
+type View =
+  | "loading"
+  | "ready"
+  | "not-found"
+  | "closed"
+  | "not-created"
+  | "error";
+type Banner = "no-model" | "closed" | "not-created" | null;
+
+export function ChatScreen({ id }: { id: string }): ReactNode {
+  const { tr } = useApp();
+  const narrow = useNarrow();
+  const [chat, setChat] = useState<Chat | null>(null);
+  const [view, setView] = useState<View>("loading");
+  const [listVersion, setListVersion] = useState(0);
+  const onActivity = useCallback(() => setListVersion((v) => v + 1), []);
+  const title = chat ? (chat.title ?? tr("chatUntitled")) : tr("chatCrumb");
+  return (
+    <Page
+      testId="screen-chat"
+      title={title}
+      back={{
+        fallback: COMP_PATH,
+        crumbs: [
+          { label: CABINET, to: "/cabinet" },
+          { label: "compTitle", to: COMP_PATH },
+          { label: "chatCrumb" },
+        ],
+      }}
+    >
+      <div className="comp">
+        {!narrow && (
+          <div className="comp-side">
+            <ChatList activeId={id} version={listVersion} />
+          </div>
+        )}
+        <ChatPane
+          key={id}
+          id={id}
+          narrow={narrow}
+          view={view}
+          setView={setView}
+          setChat={setChat}
+          onActivity={onActivity}
+        />
+      </div>
+    </Page>
+  );
+}
+
+interface PaneProps {
+  id: string;
+  narrow: boolean;
+  view: View;
+  setView: (v: View) => void;
+  setChat: (c: Chat) => void;
+  onActivity: () => void;
+}
+
+function ChatPane({
+  id,
+  narrow,
+  view,
+  setView,
+  setChat,
+  onActivity,
+}: PaneProps): ReactNode {
+  const { tr, me } = useApp();
+  const [msgs, setMsgs] = useState<Msg[]>([]);
+  const [nextBefore, setNextBefore] = useState<number | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [banner, setBanner] = useState<Banner>(null);
+  const [sendError, setSendError] = useState<ChatError | null>(null);
+  const [input, setInput] = useState("");
+  const [sending, setSending] = useState(false);
+  const historyRef = useRef<HTMLDivElement>(null);
+  const stickRef = useRef(true);
+  const prependRef = useRef<number | null>(null);
+  const followers = useRef(new Map<string, AbortController>());
+  const alive = useRef(new AbortController());
+
+  useEffect(() => {
+    const ctl = new AbortController();
+    alive.current = ctl;
+    const map = followers.current;
+    return () => {
+      ctl.abort();
+      for (const f of map.values()) f.abort();
+      map.clear();
+    };
+  }, []);
+
+  const patch = useCallback(
+    (msgId: string, f: (m: Msg) => Msg) =>
+      setMsgs((prev) => prev.map((m) => (m.id === msgId ? f(m) : m))),
+    [],
+  );
+
+  /** Ход ответа: «что нового» после позиции, пока ответ идёт (#186). Позицию берём только из ответов сервера. */
+  const follow = useCallback(
+    (msgId: string, after: number) => {
+      if (followers.current.has(msgId)) return;
+      const ctl = new AbortController();
+      followers.current.set(msgId, ctl);
+      const signal = ctl.signal;
+      const parent = alive.current.signal;
+      parent.addEventListener("abort", () => ctl.abort());
+      void (async () => {
+        let pos = after;
+        let failures = 0;
+        while (!signal.aborted) {
+          try {
+            const u = await getMessageUpdates(id, msgId, pos, signal);
+            failures = 0;
+            pos = u.position;
+            patch(msgId, (m) => ({
+              ...m,
+              text: u.reset ? u.text : m.text + u.text,
+              position: u.position,
+              status: u.status,
+              error: u.errorReason,
+              model: u.model ?? m.model,
+            }));
+            if (u.status !== "streaming") break;
+          } catch (err) {
+            if (signal.aborted || signedOut(err)) break;
+            if (err instanceof ApiError && err.status === 404) break;
+            if (err instanceof ApiError && err.status === 423) {
+              setBanner("closed");
+              break;
+            }
+            failures++;
+            // Предел частоты или сбой сети: подождать и спросить снова с той же позиции.
+            await sleep(
+              err instanceof ApiError && err.status === 429
+                ? 5_000
+                : Math.min(10_000, 1_000 * failures),
+              signal,
+            );
+          }
+        }
+        followers.current.delete(msgId);
+        if (!signal.aborted) onActivity();
+      })();
+    },
+    [id, patch, onActivity],
+  );
+
+  // Загрузка чата и последней страницы истории; идущий ответ продолжает показываться (Т05.05).
+  useEffect(() => {
+    let on = true;
+    (async () => {
+      try {
+        const chat = await getChat(id);
+        if (!on) return;
+        setChat(chat);
+      } catch (err) {
+        if (!on || signedOut(err)) return;
+        const e = err instanceof ApiError ? err : null;
+        setView(
+          e?.status === 404
+            ? "not-found"
+            : e?.status === 423
+              ? "closed"
+              : e?.status === 409 && e.code === "not-created"
+                ? "not-created"
+                : "error",
+        );
+        return;
+      }
+      try {
+        const page = await getMessages(id);
+        if (!on) return;
+        const list = page.messages.map(toMsg).reverse();
+        setMsgs(list);
+        setNextBefore(page.nextBefore);
+        setView("ready");
+        for (const m of list)
+          if (m.role === "agent" && m.status === "streaming")
+            follow(m.id, m.position);
+      } catch (err) {
+        if (!on || signedOut(err)) return;
+        const e = err instanceof ApiError ? err : null;
+        setView(
+          e?.status === 423
+            ? "closed"
+            : e?.status === 409 && e.code === "not-created"
+              ? "not-created"
+              : e?.status === 404
+                ? "not-found"
+                : "error",
+        );
+      }
+    })();
+    return () => {
+      on = false;
+    };
+  }, [id, follow, setChat, setView]);
+
+  /** Т05.03: страница истории раньше самой ранней показанной. */
+  const loadOlder = useCallback(async () => {
+    if (nextBefore === null || loadingOlder) return;
+    setLoadingOlder(true);
+    try {
+      const page = await getMessages(id, nextBefore);
+      const older = page.messages.map(toMsg).reverse();
+      prependRef.current = historyRef.current?.scrollHeight ?? null;
+      setMsgs((prev) => [
+        ...older.filter((m) => !prev.some((x) => x.id === m.id)),
+        ...prev,
+      ]);
+      setNextBefore(page.nextBefore);
+    } catch (err) {
+      if (!signedOut(err)) setSendError(chatRequestError(err));
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [id, nextBefore, loadingOlder]);
+
+  // Прокрутка: после подгрузки старых — на прежнем месте; новый текст внизу — следом, если человек был внизу.
+  useLayoutEffect(() => {
+    const el = historyRef.current;
+    if (!el) return;
+    if (prependRef.current !== null) {
+      el.scrollTop += el.scrollHeight - prependRef.current;
+      prependRef.current = null;
+    } else if (stickRef.current) el.scrollTop = el.scrollHeight;
+  }, [msgs]);
+
+  // Поворот телефона или смена размера окна: кто был внизу, остаётся внизу (иначе идущий ответ уходит под поле ввода).
+  useEffect(() => {
+    const el = historyRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (stickRef.current) el.scrollTop = el.scrollHeight;
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [view]);
+
+  const onScroll = (): void => {
+    const el = historyRef.current;
+    if (!el) return;
+    stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+    if (el.scrollTop <= 0 && nextBefore !== null) void loadOlder();
+  };
+
+  const running = msgs.some(
+    (m) => m.role === "agent" && m.status === "streaming",
+  );
+
+  const send = async (): Promise<void> => {
+    const text = input;
+    if (text.trim() === "") {
+      setSendError("bad-request");
+      return;
+    }
+    setSending(true);
+    setSendError(null);
+    try {
+      const r = await sendMessage(id, text);
+      setBanner(null);
+      setInput("");
+      stickRef.current = true;
+      setMsgs((prev) => [
+        ...prev,
+        {
+          id: r.person.id,
+          seq: r.person.seq,
+          role: "person",
+          status: "done",
+          error: null,
+          text,
+          position: text.length,
+          model: null,
+        },
+        {
+          id: r.agent.id,
+          seq: r.agent.seq,
+          role: "agent",
+          status: r.agent.status,
+          error: null,
+          text: "",
+          position: 0,
+          model: r.agent.model,
+        },
+      ]);
+      // Позиция начала по договору: «after без значения = 0».
+      follow(r.agent.id, 0);
+      onActivity();
+    } catch (err) {
+      if (signedOut(err)) return;
+      const code = chatRequestError(err);
+      if (code === "no-connection" || code === "no-model")
+        setBanner("no-model");
+      else if (code === "personal-closed") setBanner("closed");
+      else if (code === "not-created") setBanner("not-created");
+      else setSendError(code);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const stop = async (): Promise<void> => {
+    try {
+      await stopChat(id);
+    } catch (err) {
+      if (!signedOut(err)) setSendError(chatRequestError(err));
+    }
+  };
+
+  const onKey = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
+    // Enter — отправить, Shift+Enter — новая строка; набор через IME не отправляет.
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      if (!running && !sending) void send();
+    }
+  };
+
+  const back = narrow && (
+    <Link to={COMP_PATH} className="chat-back" testId="chat-back-to-list">
+      {tr("chatBackToList")}
+    </Link>
+  );
+
+  if (view === "loading") {
+    return (
+      <section className="comp-main">
+        {back}
+        <p className="status">{tr("loading")}</p>
+      </section>
+    );
+  }
+  if (view !== "ready") {
+    return (
+      <section className="comp-main">
+        {back}
+        {view === "not-found" && (
+          <div className="notice" role="status" data-testid="chat-not-found">
+            <p>{tr("chatNotFound")}</p>
+            <Link to={COMP_PATH} testId="chat-not-found-back">
+              {tr("chatNotFoundBack")}
+            </Link>
+          </div>
+        )}
+        {view === "closed" && <ClosedNotice />}
+        {view === "not-created" && (
+          <NotCreatedNotice master={me.canOpenSystem} />
+        )}
+        {view === "error" && (
+          <p role="alert" className="save-error" data-testid="chat-load-error">
+            {tr("chatLoadError")}
+          </p>
+        )}
+      </section>
+    );
+  }
+
+  return (
+    <section
+      className="comp-main chat"
+      data-testid="chat-page"
+      data-chat-id={id}
+    >
+      {back}
+      <div
+        className="chat-history"
+        data-testid="chat-history"
+        ref={historyRef}
+        onScroll={onScroll}
+      >
+        {nextBefore !== null ? (
+          <button
+            type="button"
+            className="chat-more"
+            data-testid="chat-history-more"
+            disabled={loadingOlder}
+            onClick={() => void loadOlder()}
+          >
+            {tr("chatHistoryMore")}
+          </button>
+        ) : (
+          msgs.length > 0 && (
+            <p className="hint chat-start" data-testid="chat-history-start">
+              {tr("chatHistoryStart")}
+            </p>
+          )
+        )}
+        {msgs.length === 0 && (
+          <p className="empty" data-testid="chat-empty">
+            {tr("chatEmpty")}
+          </p>
+        )}
+        {msgs.map((m) => (
+          <MessageView key={m.id} m={m} />
+        ))}
+      </div>
+      {banner === "no-model" && (
+        <div className="notice" role="alert" data-testid="chat-no-model">
+          <p>{tr("chatNoModel")}</p>
+          <Link to={MODELS_PATH} testId="chat-no-model-setup">
+            {tr("chatNoModelSetup")}
+          </Link>
+        </div>
+      )}
+      {banner === "closed" && <ClosedNotice />}
+      {banner === "not-created" && (
+        <NotCreatedNotice master={me.canOpenSystem} />
+      )}
+      {sendError && (
+        <p
+          role="alert"
+          className="save-error"
+          data-testid="chat-send-error"
+          data-error={sendError}
+        >
+          {tr(`chatError_${sendError}`)}
+        </p>
+      )}
+      <form
+        className="chat-compose"
+        noValidate
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!running) void send();
+        }}
+      >
+        <label className="chat-input">
+          <span className="sr-only">{tr("chatInput")}</span>
+          <textarea
+            data-testid="chat-input"
+            rows={3}
+            value={input}
+            aria-describedby="chat-input-hint"
+            onChange={(e) => {
+              setInput(e.target.value);
+              setSendError(null);
+            }}
+            onKeyDown={onKey}
+          />
+        </label>
+        {running ? (
+          <button
+            type="button"
+            className="chat-stop"
+            data-testid="chat-stop"
+            onClick={() => void stop()}
+          >
+            {tr("chatStop")}
+          </button>
+        ) : (
+          <button
+            type="submit"
+            className="primary"
+            data-testid="chat-send"
+            disabled={sending}
+          >
+            {tr("chatSend")}
+          </button>
+        )}
+        <span className="hint" id="chat-input-hint">
+          {tr("chatInputHint")}
+        </span>
+      </form>
+    </section>
+  );
+}
+
+function ClosedNotice(): ReactNode {
+  const { tr } = useApp();
+  return (
+    <p className="notice" role="alert" data-testid="chat-closed">
+      {tr("chatClosed")}
+    </p>
+  );
+}
+
+function NotCreatedNotice({ master }: { master: boolean }): ReactNode {
+  const { tr } = useApp();
+  return (
+    <div className="notice" role="alert" data-testid="chat-not-created">
+      <p>{tr("chatNotCreated")}</p>
+      {master && (
+        <Link to={DATA_PATH} testId="chat-not-created-link">
+          {tr("chatNotCreatedLink")}
+        </Link>
+      )}
+    </div>
+  );
+}
+
+function MessageView({ m }: { m: Msg }): ReactNode {
+  const { tr } = useApp();
+  const agent = m.role === "agent";
+  const reason = m.status === "error" ? chatReason(m.error) : null;
+  return (
+    <article
+      className={`chat-message ${m.role}`}
+      data-testid="chat-message"
+      data-id={m.id}
+      data-role={m.role}
+      data-status={m.status}
+    >
+      <div className="chat-who">{agent ? tr("chatAgent") : tr("chatYou")}</div>
+      {agent ? (
+        <div className="chat-text md" data-testid="chat-message-text">
+          <Markdown text={m.text} />
+        </div>
+      ) : (
+        <div className="chat-text plain" data-testid="chat-message-text">
+          {m.text}
+        </div>
+      )}
+      {agent && m.status === "streaming" && (
+        <p className="hint chat-typing" role="status">
+          {tr("chatTyping")}
+        </p>
+      )}
+      {agent && m.status === "stopped" && (
+        <p className="hint">{tr("chatStopped")}</p>
+      )}
+      {reason && (
+        <p
+          role="alert"
+          className="save-error"
+          data-testid="chat-message-error"
+          data-error={reason}
+        >
+          {tr(`chatError_${reason}`)}
+        </p>
+      )}
+      {agent && m.status !== "streaming" && m.model && (
+        <p className="hint chat-model" data-testid="chat-message-model">
+          {tr("chatModel")}: {m.model}
+        </p>
+      )}
+    </article>
+  );
+}

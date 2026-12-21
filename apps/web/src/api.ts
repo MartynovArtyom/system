@@ -227,3 +227,52 @@ export const deleteLlmConnection = async (id: string): Promise<void> => {
     throw new ApiError(res.status, body.error ?? 'error');
   }
 };
+/** Чаты с агентом (карточка 3.4, договор адресов #186 7904831906, поправка 7904836603: позиция непрозрачна). */
+export interface Chat {
+  id: string;
+  agentId: string;
+  title: string | null;
+  personal: boolean;
+  createdAt: string;
+  lastMessageAt: string | null;
+  runningMessageId: string | null;
+}
+export type MessageStatus = 'streaming' | 'done' | 'stopped' | 'error';
+export interface ChatMessage {
+  id: string;
+  seq: number;
+  role: 'person' | 'agent';
+  status: MessageStatus;
+  errorReason: string | null;
+  parts: { type: string; text?: string }[];
+  /** Непрозрачная позиция для «что нового»: браузер только возвращает её серверу. */
+  position: number;
+  provider: string | null;
+  model: string | null;
+  createdAt: string;
+}
+export interface MessageUpdate {
+  position: number;
+  text: string;
+  status: MessageStatus;
+  errorReason: string | null;
+  provider: string | null;
+  model: string | null;
+  reset: boolean;
+}
+export const CHATS_API = '/api/chats';
+const chatOne = (id: string): string => `${CHATS_API}/${encodeURIComponent(id)}`;
+export const getChats = (cursor?: string): Promise<{ chats: Chat[]; nextCursor: string | null; titlesLocked: boolean }> =>
+  call(`${CHATS_API}${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''}`);
+export const createChat = async (title?: string): Promise<Chat> => (await postJson<{ chat: Chat }>(CHATS_API, title ? { title } : {})).chat;
+export const getChat = async (id: string): Promise<Chat> => (await call<{ chat: Chat }>(chatOne(id))).chat;
+export const getMessages = (id: string, before?: number): Promise<{ messages: ChatMessage[]; nextBefore: number | null }> =>
+  call(`${chatOne(id)}/messages${before !== undefined ? `?before=${before}` : ''}`);
+export const sendMessage = (
+  id: string,
+  text: string,
+): Promise<{ person: { id: string; seq: number }; agent: { id: string; seq: number; status: MessageStatus; provider: string | null; model: string | null } }> =>
+  postJson(`${chatOne(id)}/messages`, { text });
+export const getMessageUpdates = (chatId: string, messageId: string, after: number, signal?: AbortSignal): Promise<MessageUpdate> =>
+  call<MessageUpdate>(`${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/updates?after=${after}`, signal ? { signal } : undefined);
+export const stopChat = (id: string): Promise<{ stopped: boolean; messageId: string | null }> => postJson(`${chatOne(id)}/stop`, {});
