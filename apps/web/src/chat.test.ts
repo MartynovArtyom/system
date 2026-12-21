@@ -16,15 +16,16 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 import { ERROR_REASONS } from '../../server/src/chats';
-import { ApiError, type Chat, type ChatMessage, type LlmConnection, type MessageStatus } from './api';
+import { ApiError, type Chat, type ChatMessage, type LlmConnection, type LlmLimit, type MessageStatus } from './api';
 import { CHAT_ERRORS, chatReason, chatRequestError, createError } from './chat';
 import { CHOICE_ERRORS, choiceError, choiceText, PROVIDER_REASONS } from './chat-model';
 import { entry } from './i18n';
 
 describe('чат: причины', () => {
-  it('причина ответа из закрытого списка, прочее (limit-reached до 3.9) — failed', () => {
+  it('причина ответа из закрытого списка (limit-reached и no-price — 3.20), прочее — failed', () => {
     for (const r of CHAT_ERRORS) expect(chatReason(r)).toBe(r);
-    expect(chatReason('limit-reached')).toBe('failed');
+    expect(chatReason('limit-reached')).toBe('limit-reached');
+    expect(chatReason('something-new')).toBe('failed');
     expect(chatReason(null)).toBe('failed');
   });
 
@@ -33,6 +34,7 @@ describe('чат: причины', () => {
     expect(chatRequestError(new ApiError(409, 'no-model'))).toBe('no-model');
     expect(chatRequestError(new ApiError(409, 'busy'))).toBe('busy');
     expect(chatRequestError(new ApiError(409, 'not-created'))).toBe('not-created');
+    expect(chatRequestError(new ApiError(409, 'no-price'))).toBe('no-price');
     expect(chatRequestError(new ApiError(423, 'personal-closed'))).toBe('personal-closed');
     expect(chatRequestError(new ApiError(429, 'too-many'))).toBe('too-many');
     expect(chatRequestError(new ApiError(400, 'bad-request'))).toBe('bad-request');
@@ -64,6 +66,7 @@ describe('выбор модели: причины (3.19)', () => {
   it('отказы выбора по договору 3.7: 400 unknown-*, 502 причина поставщика, 429, 423, 409, 503, 404; прочее — failed', () => {
     expect(choiceError(new ApiError(400, 'unknown-connection'))).toBe('unknown-connection');
     expect(choiceError(new ApiError(400, 'unknown-model'))).toBe('unknown-model');
+    expect(choiceError(new ApiError(400, 'no-price', undefined, undefined, undefined, 'model'))).toBe('no-price');
     expect(choiceError(new ApiError(400, 'bad-request'))).toBe('bad-request');
     for (const r of PROVIDER_REASONS) expect(choiceError(new ApiError(502, r))).toBe(r);
     expect(choiceError(new ApiError(502, 'something-new'))).toBe('failed');
@@ -138,6 +141,10 @@ class FakeChats {
   /** Следующий ответ агента: куски, шаг, ошибка в конце. */
   next: { chunks: string[]; stepMs: number; error?: string } = { chunks: ['Ответ ', 'агента.'], stepMs: 50 };
   failSend: { status: number; error: string } | null = null;
+  /** Лимит достигнут (3.9): отправка отвечает 202, у ответа limit-reached и лимит на сейчас. */
+  limitSend: LlmLimit | null = null;
+  /** Поставщик ответов в истории. */
+  agentProvider = 'openai-compatible';
   failMessages: { status: number; error: string } | null = null;
   /** Отказ на создание чата и на смену модели (3.7). */
   failCreate: { status: number; error: string; field?: string } | null = null;
@@ -196,7 +203,7 @@ class FakeChats {
       errorReason: m.errorReason,
       parts: [{ type: 'text', text: m.text }],
       position: pos(m.text),
-      provider: m.role === 'agent' ? 'openai-compatible' : null,
+      provider: m.role === 'agent' ? this.agentProvider : null,
       model: m.model,
       createdAt: '2026-12-21T08:00:00.000Z',
     };
@@ -283,6 +290,15 @@ class FakeChats {
     if (method === 'POST') {
       if (this.failSend) return this.json(route, this.failSend.status, { error: this.failSend.error });
       const person = this.addMsg(chat.id, 'person', String(body?.['text']));
+      if (this.limitSend) {
+        const a = this.addMsg(chat.id, 'agent', '', 'error');
+        a.errorReason = 'limit-reached';
+        return this.json(route, 202, {
+          person: { id: person.id, seq: person.seq },
+          agent: { id: a.id, seq: a.seq, status: 'error', errorReason: 'limit-reached', provider: this.agentProvider, model: a.model },
+          limit: this.limitSend,
+        });
+      }
       const agent = this.addMsg(chat.id, 'agent', '', 'streaming', {
         chunks: this.next.chunks,
         startedAt: Date.now(),
@@ -491,7 +507,7 @@ describe('Э24 чат: отправка, ход ответа, «Стоп»', () 
     const a1 = fake.addMsg(chat.id, 'agent', 'начало', 'error');
     a1.errorReason = 'interrupted';
     const a2 = fake.addMsg(chat.id, 'agent', '', 'error');
-    a2.errorReason = 'limit-reached';
+    a2.errorReason = 'something-new';
     fake.next = { chunks: [''], stepMs: 10, error: 'bad-key' };
     const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`);
     try {
@@ -992,6 +1008,128 @@ describe('выбор и смена модели (3.19)', () => {
       await page.getByTestId('chat-model-connection').selectOption('conn-b');
       await expect.poll(() => page.getByTestId('chat-model-select').inputValue()).toBe('m-b2');
       expect(await noHScroll(page)).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
+});
+
+const LIMIT: LlmLimit = {
+  amount: 5_000_000,
+  period: 'month',
+  currency: 'USD',
+  spent: 5_120_000,
+  periodStart: '2026-12-01T00:00:00.000Z',
+  resetsAt: '2027-01-01T00:00:00.000Z',
+  reached: true,
+};
+
+describe('Э24 чат: лимит трат и модель без цены (3.20)', () => {
+  it('лимит достигнут при отправке: причина, сумма и период из ответа, «Поднять лимит» ведёт на «Модели»; за ответом не следим', async () => {
+    const fake = new FakeChats();
+    const chat = fake.addChat();
+    fake.limitSend = LIMIT;
+    const { context, page, errors } = await open(fake, `/cabinet/comp/chats/${chat.id}`);
+    try {
+      await page.getByTestId('chat-input').fill('привет');
+      await page.getByTestId('chat-send').click();
+      const last = agentMsgs(page).last();
+      await expect.poll(() => last.getByTestId('chat-message-error').getAttribute('data-error')).toBe('limit-reached');
+      expect(await last.getByTestId('chat-message-error').innerText()).toBe(entry('chatError_limit-reached').en);
+      const line = last.getByTestId('chat-message-limit');
+      const text = await line.innerText();
+      expect(text).toContain('$5.00');
+      expect(text).toContain('$5.12');
+      expect(text).toContain(entry('llmLimitPerMonth').en);
+      expect(text).not.toContain(entry('chatLimitSpentNow').en);
+      expect(await line.getAttribute('data-history')).toBeNull();
+      expect(await last.getByTestId('chat-message-switch').count()).toBe(1);
+      expect(fake.requests.some((r) => r.path.includes('/updates'))).toBe(false);
+      await last.getByTestId('chat-message-raise-limit').click();
+      await page.waitForURL('**/cabinet/settings/models');
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('из истории: числа — текущие («сейчас потрачено»), подключение — основное при том же поставщике и модели', async () => {
+    const fake = new FakeChats();
+    fake.agentProvider = 'anthropic';
+    const chat = fake.addChat();
+    fake.addMsg(chat.id, 'person', 'вопрос');
+    const a = fake.addMsg(chat.id, 'agent', '', 'error');
+    a.errorReason = 'limit-reached';
+    const llm = new FakeLlm();
+    llm.connections = llm.connections.map((c) => (c.id === 'conn-main' ? { ...c, limit: LIMIT } : c));
+    const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`, 'master', undefined, llm);
+    try {
+      const line = agentMsgs(page).last().getByTestId('chat-message-limit');
+      await expect.poll(() => line.getAttribute('data-history')).toBe('true');
+      expect(await line.innerText()).toContain(entry('chatLimitSpentNow').en);
+      expect(await line.innerText()).toContain('$5.12');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('из истории: подключение чата удалено — только причина, основное не подставляется; поставщик другой — тоже', async () => {
+    for (const setup of ['missing', 'other-provider'] as const) {
+      const fake = new FakeChats();
+      fake.agentProvider = setup === 'missing' ? 'anthropic' : 'openai';
+      const chat = fake.addChat();
+      if (setup === 'missing') {
+        chat.model = 'm-main';
+        chat.connectionMissing = true;
+      }
+      fake.addMsg(chat.id, 'person', 'вопрос');
+      const a = fake.addMsg(chat.id, 'agent', '', 'error');
+      a.errorReason = 'limit-reached';
+      const llm = new FakeLlm();
+      llm.connections = llm.connections.map((c) => ({ ...c, limit: LIMIT }));
+      const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`, 'master', undefined, llm);
+      try {
+        const last = agentMsgs(page).last();
+        await expect.poll(() => last.getByTestId('chat-message-error').getAttribute('data-error')).toBe('limit-reached');
+        await last.getByTestId('chat-message-raise-limit').waitFor();
+        expect(await last.getByTestId('chat-message-limit').count()).toBe(0);
+      } finally {
+        await context.close();
+      }
+    }
+  });
+
+  it('модель без цены на подключении с лимитом: no-price при отправке, создании чата и смене модели — с полем model', async () => {
+    const fake = new FakeChats();
+    const chat = fake.addChat();
+    fake.failSend = { status: 409, error: 'no-price' };
+    const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`);
+    try {
+      await page.getByTestId('chat-input').fill('привет');
+      await page.getByTestId('chat-send').click();
+      const sendErr = page.getByTestId('chat-send-error');
+      await expect.poll(() => sendErr.getAttribute('data-error')).toBe('no-price');
+      expect(await sendErr.innerText()).toBe(entry('chatError_no-price').en);
+
+      fake.failModel = { status: 400, error: 'no-price', field: 'model' };
+      await page.getByTestId('chat-model-change').click();
+      await page.getByTestId('chat-model-connection').selectOption('conn-main');
+      await expect.poll(() => page.getByTestId('chat-model-select').inputValue()).toBe('m-main');
+      await page.getByTestId('chat-model-save').click();
+      const modelErr = page.getByTestId('chat-model-error');
+      await expect.poll(() => modelErr.getAttribute('data-error')).toBe('no-price');
+      expect(await modelErr.getAttribute('data-field')).toBe('model');
+      expect(await modelErr.innerText()).toBe(entry('chatModelError_no-price').en);
+
+      fake.failCreate = { status: 400, error: 'no-price', field: 'model' };
+      await page.goto(base + '/cabinet/comp');
+      await page.getByTestId('comp-new-chat').click();
+      await page.getByTestId('chat-create-connection').selectOption('conn-main');
+      await expect.poll(() => page.getByTestId('chat-create-model').inputValue()).toBe('m-main');
+      await page.getByTestId('chat-create-submit').click();
+      const createErr = page.getByTestId('chat-create-error');
+      await expect.poll(() => createErr.getAttribute('data-error')).toBe('no-price');
+      expect(await createErr.getAttribute('data-field')).toBe('model');
     } finally {
       await context.close();
     }

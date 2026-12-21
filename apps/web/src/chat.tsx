@@ -27,6 +27,7 @@ import {
   type Chat,
   type ChatMessage,
   type LlmConnection,
+  type LlmLimit,
   type MessageStatus,
 } from "./api";
 import { useApp } from "./app-context";
@@ -34,6 +35,7 @@ import { LOGIN_PATH } from "./auth/screens";
 import type { Key } from "./i18n";
 import { Link, Page } from "./layout";
 import { MODELS_PATH } from "./llm-connections";
+import { ChatLimitLine } from "./llm-limits";
 import { Markdown } from "./markdown";
 import {
   choiceError,
@@ -75,11 +77,14 @@ export const CHAT_ERRORS = [
   "not-created",
   "too-many",
   "address-refused",
+  "limit-reached",
+  "no-price",
   "failed",
 ] as const;
 export type ChatError = (typeof CHAT_ERRORS)[number] | "busy" | "bad-request";
 
-/** Причина из сообщения или ответа сервера → код на экране; всё, чего нет в списке (limit-reached до 3.9), — failed. */
+/** Причина из сообщения или ответа сервера → код на экране; всё, чего нет в списке, — failed.
+ * limit-reached и no-price — 3.9 (#214 7919982824 пп. 4–5), экран — 3.20 (#217 7923476060 п. 4). */
 export function chatReason(code: string | null | undefined): ChatError {
   return (CHAT_ERRORS as readonly string[]).includes(code ?? "")
     ? (code as ChatError)
@@ -104,7 +109,8 @@ export function chatRequestError(err: unknown): ChatError {
     (err.code === "busy" ||
       err.code === "no-connection" ||
       err.code === "no-model" ||
-      err.code === "not-created")
+      err.code === "not-created" ||
+      err.code === "no-price")
   )
     return err.code;
   if (err.status === 400 && err.code === "bad-request") return "bad-request";
@@ -126,6 +132,9 @@ interface Msg {
   /** Непрозрачная позиция для «что нового» (поправка 7904836603). */
   position: number;
   model: string | null;
+  provider: string | null;
+  /** Лимит из ответа отправки (3.20): числа на момент отказа. */
+  limit?: LlmLimit;
 }
 
 const toMsg = (m: ChatMessage): Msg => ({
@@ -137,6 +146,7 @@ const toMsg = (m: ChatMessage): Msg => ({
   text: textOf(m),
   position: m.position,
   model: m.model,
+  provider: m.provider,
 });
 
 function signedOut(err: unknown): boolean {
@@ -373,7 +383,9 @@ function CreateChat({ onClose }: { onClose: () => void }): ReactNode {
             data-error={error}
             {...(error === "unknown-connection"
               ? { "data-field": "connectionId" }
-              : error === "unknown-model" || error === "pick-model"
+              : error === "unknown-model" ||
+                  error === "pick-model" ||
+                  error === "no-price"
                 ? { "data-field": "model" }
                 : {})}
           >
@@ -540,6 +552,7 @@ function ChatPane({
   onActivity,
 }: PaneProps): ReactNode {
   const { tr, me } = useApp();
+  const { conns, reload: reloadConns } = useConnections();
   const [chat, setChatLocal] = useState<Chat | null>(null);
   const applyChat = useCallback(
     (c: Chat) => {
@@ -757,20 +770,24 @@ function ChatPane({
           text,
           position: text.length,
           model: null,
+          provider: null,
         },
         {
           id: r.agent.id,
           seq: r.agent.seq,
           role: "agent",
           status: r.agent.status,
-          error: null,
+          error: r.agent.errorReason ?? null,
           text: "",
           position: 0,
           model: r.agent.model,
+          provider: r.agent.provider,
+          ...(r.limit ? { limit: r.limit } : {}),
         },
       ]);
-      // Позиция начала по договору: «after без значения = 0».
-      follow(r.agent.id, 0);
+      // Лимит достигнут (3.9: ответ 202): к поставщику запроса не было — следить не за чем.
+      if (r.agent.status !== "error") follow(r.agent.id, 0);
+      else reloadConns();
       onActivity();
     } catch (err) {
       if (signedOut(err)) return;
@@ -853,6 +870,7 @@ function ChatPane({
       {back}
       <ChatModelBar
         chat={chat}
+        conns={conns}
         running={running}
         open={pickerOpen}
         setOpen={setPickerOpen}
@@ -894,8 +912,12 @@ function ChatPane({
           <MessageView
             key={m.id}
             m={m}
+            last={m.id === lastAgentId}
             onSwitch={
               m.id === lastAgentId ? () => setPickerOpen(true) : undefined
+            }
+            historyLimit={
+              m.id === lastAgentId && !m.limit ? limitOf(m, chat, conns) : null
             }
           />
         ))}
@@ -999,15 +1021,39 @@ function NotCreatedNotice({ master }: { master: boolean }): ReactNode {
 }
 
 /** Причины, при которых рядом предлагается сменить модель (#211 7918635107 п. 4; при interrupted — нет). */
-const SWITCH_REASONS: readonly string[] = PROVIDER_REASONS;
+const SWITCH_REASONS: readonly string[] = [...PROVIDER_REASONS, "limit-reached"];
+
+/**
+ * Лимит подключения, которое ответило сообщением из истории (3.20, решение 7923488898 п. 4): у сообщения записаны
+ * только поставщик и модель, поэтому подключение — своё у чата или основное, и только если поставщик и модель
+ * совпадают. Подключение чата удалено — не подставлять основное: только причина.
+ */
+export function limitOf(
+  m: { provider: string | null; model: string | null },
+  chat: Chat | null,
+  conns: LlmConnection[] | null,
+): LlmLimit | null {
+  if (!chat || !conns || chat.connectionMissing) return null;
+  const own = chat.connectionId ? conns.find((c) => c.id === chat.connectionId) : null;
+  if (chat.connectionId && !own) return null;
+  const c = own ?? conns.find((x) => x.role === "main") ?? null;
+  const model = own ? chat.model : c?.defaultModel;
+  if (!c || c.provider !== m.provider || model !== m.model) return null;
+  return c.limit ?? null;
+}
 
 function MessageView({
   m,
+  last,
   onSwitch,
+  historyLimit,
 }: {
   m: Msg;
+  last: boolean;
   /** Только у последнего ответа агента: открыть выбор модели. */
   onSwitch?: (() => void) | undefined;
+  /** Лимит из списка подключений — для сообщения из истории (числа текущие). */
+  historyLimit: LlmLimit | null;
 }): ReactNode {
   const { tr } = useApp();
   const agent = m.role === "agent";
@@ -1048,6 +1094,17 @@ function MessageView({
           {tr(`chatError_${reason}`)}
         </p>
       )}
+      {reason === "limit-reached" && last && (m.limit ?? historyLimit) && (
+        <ChatLimitLine
+          limit={(m.limit ?? historyLimit) as LlmLimit}
+          history={!m.limit}
+        />
+      )}
+      {reason === "limit-reached" && last && (
+        <Link to={MODELS_PATH} testId="chat-message-raise-limit">
+          {tr("chatRaiseLimit")}
+        </Link>
+      )}
       {reason && onSwitch && SWITCH_REASONS.includes(reason) && (
         <button
           type="button"
@@ -1074,19 +1131,20 @@ function MessageView({
  */
 function ChatModelBar({
   chat,
+  conns,
   running,
   open,
   setOpen,
   onChat,
 }: {
   chat: Chat | null;
+  conns: LlmConnection[] | null;
   running: boolean;
   open: boolean;
   setOpen: (v: boolean) => void;
   onChat: (c: Chat) => void;
 }): ReactNode {
   const { tr } = useApp();
-  const { conns } = useConnections();
   const modelCache = useModelCache();
   const [pick, setPick] = useState<PickerValue>(EMPTY_PICK);
   const [busy, setBusy] = useState(false);
@@ -1243,6 +1301,7 @@ function ChatModelBar({
           className="save-error"
           data-testid="chat-model-error"
           data-error={error}
+          data-field={error === "no-price" ? "model" : undefined}
         >
           {tr(choiceText(error))}
         </p>
