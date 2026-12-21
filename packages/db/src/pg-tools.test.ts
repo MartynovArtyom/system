@@ -1,15 +1,16 @@
 // Помощник интеграционных тестов копий (карточка 2.5, решение тимлида #130 7707705218): pg_dump и pg_restore
 // той же основной версии, что сервер базы. Если местные другой версии (в ci на раннере 16, а база 17) или задан
-// PG_TOOLS_DOCKER=1, в PG_DUMP и PG_RESTORE подставляется обёртка: тот же инструмент из образа PostgreSQL с тем же
+// PG_TOOLS_DOCKER=1, тестам отдаётся обёртка (параметром PgTools, не окружением: карточка 2.16): тот же инструмент из образа PostgreSQL с тем же
 // digest, что в docker-compose.yml (docker run --rm --network host, папка теста томом, пользователь раннера).
 // Docker недоступен — ошибка: тесты копий падают, а не пропускаются. Код продукта это не меняет.
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { describe, expect, it } from 'vitest';
+import { PG_TOOLS, type PgTools } from './backups.js';
 
 const COMPOSE = fileURLToPath(new URL('../../../docker-compose.yml', import.meta.url));
 
@@ -45,10 +46,11 @@ export function wrapperScript(tool: 'pg_dump' | 'pg_restore', image: string, wor
 }
 
 /**
- * Поставить PG_DUMP и PG_RESTORE под основную версию сервера базы (url). Возвращает, чем пользуется тест:
- * 'local' — местные той же версии, 'docker' — обёртка. Папка work — где тест кладёт файлы копий.
+ * Подобрать pg_dump и pg_restore под основную версию сервера базы (url). Возвращает режим ('local' — местные той же
+ * версии, 'docker' — обёртка) и инструменты: тест передаёт их в openDatabase (pgTools) и restoreDatabase (tools).
+ * Папка work — где тест кладёт файлы копий.
  */
-export async function ensurePgTools(url: string, work: string): Promise<'local' | 'docker'> {
+export async function ensurePgTools(url: string, work: string): Promise<{ mode: 'local' | 'docker'; tools: PgTools }> {
   const client = new pg.Client({ connectionString: url });
   await client.connect();
   let serverMajor: number;
@@ -59,7 +61,7 @@ export async function ensurePgTools(url: string, work: string): Promise<'local' 
     await client.end();
   }
   const forced = process.env['PG_TOOLS_DOCKER'] === '1';
-  if (!forced && toolMajor('pg_dump') === serverMajor && toolMajor('pg_restore') === serverMajor) return 'local';
+  if (!forced && toolMajor('pg_dump') === serverMajor && toolMajor('pg_restore') === serverMajor) return { mode: 'local', tools: PG_TOOLS };
   const { image, major } = composeDbImage();
   if (major !== serverMajor) {
     throw new Error(`база версии ${serverMajor}, а образ в docker-compose.yml — ${major}: обёртка не поможет`);
@@ -82,10 +84,9 @@ export async function ensurePgTools(url: string, work: string): Promise<'local' 
     writeFileSync(path, wrapperScript(tool, image, work));
     chmodSync(path, 0o755);
   }
-  process.env['PG_DUMP'] = join(bin, 'pg_dump');
-  process.env['PG_RESTORE'] = join(bin, 'pg_restore');
-  if (toolMajor(process.env['PG_DUMP']) !== serverMajor) throw new Error('обёртка pg_dump не отвечает нужной версией');
-  return 'docker';
+  const tools: PgTools = { pgDump: join(bin, 'pg_dump'), pgRestore: join(bin, 'pg_restore') };
+  if (toolMajor(tools.pgDump) !== serverMajor) throw new Error('обёртка pg_dump не отвечает нужной версией');
+  return { mode: 'docker', tools };
 }
 
 describe('помощник версий pg_dump для тестов копий', () => {
@@ -106,5 +107,30 @@ describe('помощник версий pg_dump для тестов копий',
 
   it('нет инструмента — версии нет', () => {
     expect(toolMajor('/нет/такого/pg_dump')).toBeNull();
+  });
+});
+
+describe('рабочий код не берёт pg_dump и pg_restore из окружения (карточка 2.16)', () => {
+  it('в apps/*/src и packages/*/src вне тестов нет чтения PG_DUMP и PG_RESTORE; по умолчанию — инструменты образа', () => {
+    const root = fileURLToPath(new URL('../../../', import.meta.url));
+    const found: string[] = [];
+    const walk = (dir: string): void => {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        const p = join(dir, e.name);
+        if (e.isDirectory()) {
+          if (e.name !== 'node_modules' && e.name !== 'dist') walk(p);
+        } else if (/\.(ts|tsx|mjs|js)$/.test(e.name) && !/\.test\.(ts|tsx)$/.test(e.name)) {
+          if (/PG_(DUMP|RESTORE)/.test(readFileSync(p, 'utf8'))) found.push(p.slice(root.length));
+        }
+      }
+    };
+    for (const top of ['apps', 'packages']) {
+      for (const pkg of readdirSync(join(root, top), { withFileTypes: true })) {
+        const src = join(root, top, pkg.name, 'src');
+        if (pkg.isDirectory() && existsSync(src)) walk(src);
+      }
+    }
+    expect(found).toEqual([]);
+    expect(PG_TOOLS).toEqual({ pgDump: 'pg_dump', pgRestore: 'pg_restore' });
   });
 });
