@@ -225,36 +225,6 @@ export function CabinetScreen(): ReactNode {
   );
 }
 
-/** Э23 Комп (пока заглушка с входами): общие чаты, проекты, создание процессов ведут на заглушки разделов (Т04.24). */
-export function CompScreen(): ReactNode {
-  const { tr } = useApp();
-  return (
-    <Page
-      testId="screen-comp"
-      title={tr('compTitle')}
-      back={{ fallback: '/cabinet', crumbs: [{ label: CABINET, to: '/cabinet' }, { label: 'compTitle' }] }}
-    >
-      <ul className="list">
-        <li>
-          <Link to="/stub/chats" testId="comp-shared-chats">
-            {tr('compChats')}
-          </Link>
-        </li>
-        <li>
-          <Link to="/stub/projects" testId="comp-projects">
-            {tr('compProjects')}
-          </Link>
-        </li>
-        <li>
-          <Link to="/stub/processes" testId="comp-create-process">
-            {tr('compProcesses')}
-          </Link>
-        </li>
-      </ul>
-    </Page>
-  );
-}
-
 /** Э50 Полка: сохранённые скиллы — пока пустой список с местом для них (Т04.26). */
 export function ShelfScreen(): ReactNode {
   const { tr } = useApp();

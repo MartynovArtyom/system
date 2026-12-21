@@ -6,6 +6,7 @@ import { AppContext, type AppState } from './app-context';
 import { INSTALL_PATH, InstallScreen, LOGIN_PATH, LoginScreen, RECOVER_PATH, RecoverScreen } from './auth/screens';
 import { applyBrand, applyLanguage } from './brand';
 import { isLang, t, type Lang } from './i18n';
+import { CHAT_PREFIX, ChatScreen, CompScreen } from './chat';
 import { JournalScreen } from './journal';
 import { MODELS_PATH } from './llm-connections';
 import { INVITE_PREFIX, InviteScreen, PEOPLE_PATH, PeopleScreen } from './people/screens';
@@ -13,7 +14,6 @@ import { replace, usePath } from './router';
 import {
   AppearanceScreen,
   CabinetScreen,
-  CompScreen,
   HomeScreen,
   SettingsScreen,
   ShelfScreen,
@@ -73,6 +73,10 @@ function route(path: string, me: Me): ReactNode {
     case '/system/journal':
       // Э87: право на журнал на этапе 2 — у Мастера (проверка — в ядре, здесь только экран).
       return me.canOpenSystem ? <JournalScreen /> : null;
+  }
+  // Э24 чат с агентом (карточка 3.5): свой чат по адресу; чужой и несуществующий — экран «не найдено».
+  if (path.startsWith(CHAT_PREFIX) && path.length > CHAT_PREFIX.length && !path.slice(CHAT_PREFIX.length).includes('/')) {
+    return <ChatScreen id={decodeURIComponent(path.slice(CHAT_PREFIX.length))} />;
   }
   if (path.startsWith('/stub/')) return <StubScreen name={path.slice('/stub/'.length)} />;
   return null;
