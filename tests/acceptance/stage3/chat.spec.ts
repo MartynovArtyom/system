@@ -1,4 +1,4 @@
-import type { Browser, Page } from '@playwright/test';
+import type { Browser, Locator, Page } from '@playwright/test';
 import { expect, test } from '../../support/test';
 import { browserFetch, type BrowserResponse } from '../stage1/support/browser-api';
 import { ensureInstalled } from '../stage1/support/install';
@@ -1177,4 +1177,151 @@ test('Т02.01: адрес внутренней сети в виде IPv6 — IPv
     await clearConnections(page);
   }
   expect(accepted, 'адрес внутренней сети в виде IPv6 не отклонён (ждём 400 или 403)').toEqual([]);
+});
+
+// --- Экран: выбор и смена модели в чате, причины без ответа (3.19) ---
+// testid и поведение — #211, комментарий 7918635107; решение тимлида 7918643466 (принято целиком, тесты (а)–(г)).
+
+/** Имя модели в тексте целиком: stub-fast не совпадает с stub-fast-alt. */
+const modelRe = (model: string) => new RegExp(`${model.replace(/[-]/g, '\\-')}(?![\\w-])`);
+
+/** Выбрать в select пункт, текст которого содержит text (значение пункта договор не называет). */
+async function pickOption(select: Locator, text: string, what: string): Promise<void> {
+  const option = select.locator('option', { hasText: text });
+  await expect(option, `${what}: в списке нет «${text}»`).toHaveCount(1, { timeout: 15_000 });
+  await select.selectOption((await option.getAttribute('value')) ?? '');
+}
+
+/** Отправить с экрана чата с учётом предела 30 отправок в минуту (#186): на отказ too-many ждём окно, продлив тест,
+ *  и отправляем снова. Возвращает, когда сообщение появилось в чате или экран показал другой отказ. */
+async function sendUiWithinLimit(page: Page, text: string): Promise<void> {
+  for (let i = 0; i < 3; i++) {
+    await sendUi(page, text);
+    const sent = messages(page, 'person').filter({ hasText: text });
+    const refused = page.getByTestId('chat-send-error');
+    await expect(sent.or(refused).first(), 'после отправки нет ни сообщения, ни отказа').toBeVisible({ timeout: 10_000 });
+    if ((await sent.count()) > 0 || (await refused.getAttribute('data-error')) !== 'too-many') return;
+    test.info().setTimeout(test.info().timeout + 70_000);
+    await page.waitForTimeout(65_000);
+  }
+  throw new Error('отправка с экрана трижды упёрлась в предел 30 отправок в минуту');
+}
+
+/** Отправить с экрана и дождаться завершённого ответа агента с этим текстом. */
+async function askUi(page: Page, text: string): Promise<Locator> {
+  await sendUiWithinLimit(page, text);
+  const reply = messages(page, 'agent').last();
+  await expect(reply.getByTestId('chat-message-text'), 'ответ агента не пришёл').toHaveText(fastAnswer(text), { timeout: 15_000 });
+  await expect(reply, 'ответ агента не завершён').toHaveAttribute('data-status', 'done');
+  return reply;
+}
+
+test('Т02.08, Т02.25: в окне создания чата человек видит умолчание, выбирает подключение и модель — первый ответ даёт она, под ответом её имя', async ({ browser, page }) => {
+  test.setTimeout(60_000);
+  const { b } = await masterWithTwo(page, browser);
+  await page.goto(CABINET_COMP);
+  await page.getByTestId('comp-new-chat').click();
+  const defaultLine = page.getByTestId('chat-create-default');
+  await expect(defaultLine, 'в окне создания не видно, какая модель сейчас по умолчанию').toHaveAttribute('data-state', 'ok');
+  await expect(defaultLine, 'строка умолчания не называет модель основной').toContainText(modelRe(FAST_MODEL));
+  const connection = page.getByTestId('chat-create-connection');
+  await expect(connection, 'в окне создания сразу выбран не пункт «По умолчанию»').toHaveValue('');
+  await expect(page.getByTestId('chat-create-model'), 'список моделей виден до выбора подключения').toBeHidden();
+  await pickOption(connection, `заглушка ${stubB.port}`, 'выбор подключения при создании');
+  await pickOption(page.getByTestId('chat-create-model'), FAST_MODEL, 'выбор модели при создании');
+  await page.getByTestId('chat-create-submit').click();
+
+  const chat = page.getByTestId('chat-page');
+  await expect(chat, 'после «Создать» не открылся чат').toBeVisible();
+  const chatId = (await chat.getAttribute('data-chat-id')) ?? '';
+  await expect(page.getByTestId('chat-model'), 'строка модели не показывает свой выбор чата').toHaveAttribute('data-source', 'own');
+  await expect(page.getByTestId('chat-model-current'), 'строка модели не называет выбранную модель').toContainText(modelRe(FAST_MODEL));
+
+  const fromA = stubA.completions().length;
+  const fromB = stubB.completions().length;
+  const reply = await askUi(page, marker('выбор при создании'));
+  await expect(reply.getByTestId('chat-message-model'), 'под ответом не имя выбранной модели').toContainText(modelRe(FAST_MODEL));
+  expect(stubA.completions().length, 'первый ответ дала основная, а не выбранная').toBe(fromA);
+  expect(stubB.completions().length, 'запрос к выбранному подключению не ушёл').toBe(fromB + 1);
+  expect(stubB.completions().at(-1)?.model, 'запрос ушёл не к выбранной модели').toBe(FAST_MODEL);
+  expect(chatState(await getChat(page, chatId)), 'выбор из окна создания не дошёл до сервера').toEqual({ connectionId: b, model: FAST_MODEL, connectionMissing: false });
+});
+
+test('Т02.09, Т02.24, Т02.25: на экране чата человек меняет модель посреди чата — следующий ответ от новой, у прежнего ответа прежняя; «Вернуть к умолчанию» — снова основная', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  await masterWithTwo(page, browser);
+  const chatId = await createChatUi(page);
+  const line = page.getByTestId('chat-model');
+  await expect(line, 'новый чат без выбора не показывает умолчание').toHaveAttribute('data-source', 'default');
+  await expect(page.getByTestId('chat-model-current'), 'строка умолчания не называет модель основной').toContainText(modelRe(FAST_MODEL));
+  await expect(page.getByTestId('chat-model-reset'), '«Вернуть к умолчанию» видна, когда чат и так на умолчании').toBeHidden();
+  await askUi(page, marker('до смены'));
+
+  await page.getByTestId('chat-model-change').click();
+  await pickOption(page.getByTestId('chat-model-connection'), `заглушка ${stubB.port}`, 'выбор подключения в чате');
+  await pickOption(page.getByTestId('chat-model-select'), ALT_MODEL, 'выбор модели в чате');
+  await page.getByTestId('chat-model-save').click();
+  await expect(line, 'после смены строка модели не показывает свой выбор').toHaveAttribute('data-source', 'own');
+  await expect(page.getByTestId('chat-model-current'), 'после смены строка модели не называет новую модель').toContainText(modelRe(ALT_MODEL));
+
+  const fromA = stubA.completions().length;
+  const after = await askUi(page, marker('после смены'));
+  await expect(after.getByTestId('chat-message-model'), 'под ответом после смены не новая модель').toContainText(modelRe(ALT_MODEL));
+  await expect(messages(page, 'agent').first().getByTestId('chat-message-model'), 'у ответа до смены сменилась модель').toContainText(modelRe(FAST_MODEL));
+  expect(stubA.completions().length, 'после смены ответ дала прежняя модель').toBe(fromA);
+  expect(stubB.completions().at(-1)?.model, 'после смены запрос ушёл не к выбранной модели').toBe(ALT_MODEL);
+
+  await page.getByTestId('chat-model-reset').click();
+  await expect(line, 'после «Вернуть к умолчанию» строка не показывает умолчание').toHaveAttribute('data-source', 'default');
+  const back = await askUi(page, marker('снова умолчание'));
+  await expect(back.getByTestId('chat-message-model'), 'после возврата к умолчанию ответ не от основной').toContainText(modelRe(FAST_MODEL));
+  expect(stubA.completions().length, 'после возврата к умолчанию запрос к основной не ушёл').toBe(fromA + 1);
+  expect(chatState(await getChat(page, chatId)), 'возврат к умолчанию не дошёл до сервера').toEqual({ connectionId: null, model: null, connectionMissing: false });
+});
+
+test('Т02.08: выбранное в чате подключение удалено — на экране «Подключение удалено — выберите модель» и выбор, отправка даёт отказ «нет подключения»', async ({ browser, page }) => {
+  test.setTimeout(60_000);
+  const { b } = await masterWithTwo(page, browser);
+  const created = await createChatWith(page, { connectionId: b, model: ALT_MODEL });
+  expect(created.status, `чат со своим выбором не создан (${created.text.slice(0, 200)})`).toBe(201);
+  const chatId = chatOf(created).id;
+  const del = await browserFetch(page, `${LLM_CONNECTIONS_API}/${b}`, { method: 'DELETE' });
+  expect(del.status, `подключение не удалилось (${del.text.slice(0, 200)})`).toBe(204);
+
+  await page.goto(chatPage(chatId));
+  await expect(page.getByTestId('chat-model'), 'строка модели не показывает, что подключение удалено').toHaveAttribute('data-source', 'missing');
+  await expect(page.getByTestId('chat-model-missing'), 'нет строки «Подключение удалено — выберите модель»').toBeVisible();
+  await expect(page.getByTestId('chat-model-connection'), 'выбор модели не открыт сразу').toBeVisible();
+  await expect(page.getByTestId('chat-model-reset'), 'нет «Вернуть к умолчанию»').toBeVisible();
+
+  const calls = stubA.completions().length + stubB.completions().length;
+  await sendUiWithinLimit(page, marker('подключение удалено'));
+  await expect(page.getByTestId('chat-send-error'), 'отправка при удалённом подключении не дала отказа «нет подключения»').toHaveAttribute('data-error', 'no-connection');
+  expect(stubA.completions().length + stubB.completions().length, 'при удалённом подключении ответ ушёл к другой модели').toBe(calls);
+});
+
+test('Т02.12, Т02.39: ответ с причиной — на экране причина и «Выбрать другую модель»; нажатие только открывает выбор, модель не меняется', async ({ browser, page }) => {
+  test.setTimeout(60_000);
+  const { b } = await masterWithTwo(page, browser);
+  await setRole(page, b, 'secondary', 'вторая на B');
+  const chatId = await createChatUi(page);
+  stubA.failCompletions('server-error');
+  try {
+    const fromB = stubB.completions().length;
+    await sendUiWithinLimit(page, marker('основная молчит'));
+    const reply = messages(page, 'agent').last();
+    await expect(reply, 'ответ при отказе основной не в состоянии «ошибка»').toHaveAttribute('data-status', 'error', { timeout: 15_000 });
+    await expect(reply.getByTestId('chat-message-error'), 'у ответа не та причина').toHaveAttribute('data-error', 'provider-unavailable');
+    const change = reply.getByTestId('chat-message-switch');
+    await expect(change, 'рядом с причиной нет «Выбрать другую модель»').toBeVisible();
+    await change.click();
+    await expect(page.getByTestId('chat-model-connection'), '«Выбрать другую модель» не открыла выбор модели').toBeVisible();
+    await expect(page.getByTestId('chat-model'), 'нажатие само сменило модель чата').toHaveAttribute('data-source', 'default');
+    await page.waitForTimeout(1_000);
+    expect(chatState(await getChat(page, chatId)), 'нажатие само сменило модель чата на сервере').toEqual({ connectionId: null, model: null, connectionMissing: false });
+    expect(stubB.completions().length, 'Система сама ушла ко второй модели').toBe(fromB);
+    expect((await page.content()).includes(RAW_PROVIDER_TEXT), 'на экране текст поставщика').toBe(false);
+  } finally {
+    stubA.failCompletions(null);
+  }
 });
