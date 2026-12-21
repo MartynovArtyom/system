@@ -135,9 +135,14 @@ export async function runMerge(api, event, opts = {}) {
   if (verdict.neverMergeHits.length > 0) {
     return refuse(
       'never',
-      'PR задевает .github/, ops/watcher/ или ops/server/: такой PR робот не сливает никогда. Сливает тимлид после «принято» независимого проверяющего.',
+      'PR меняет ops/server/smoke.sh: сервер запускает его из каталога версии от пользователя с доступом к docker, поэтому такой PR робот пока не сливает (замечание безопасности В2 по #158). Сливает человек, сторож ждёт manual-approved.',
       verdict.neverMergeHits,
     );
+  }
+  if (verdict.robotRulesHits.length > 0) {
+    // Карточка 2.7 (#158): правила робота, сторож и выкатка сливаются роботом, как любой защищённый PR, —
+    // при четырёх зелёных проверках (требует classify: protectedHits → security-review и independent-review).
+    summary(`PR меняет правила робота, сторож или выкатку (нужны четыре проверки):\n${verdict.robotRulesHits.map((l) => `- ${l}`).join('\n')}`);
   }
 
   const changed = await baseChanges(api, number);

@@ -10,7 +10,7 @@ const HEAD = 'a'.repeat(40);
 const MAIN = 'b'.repeat(40);
 const raw = (p) => readFileSync(new URL(p, import.meta.url), 'utf8');
 
-function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', behind = 0, baseLater = null, twins = [], closed = [], events = [], foreignRuns = [], ciJob = 'success', reviewJobs = { review: 'success' }, expected = null, user = { login: 'o', type: 'User' } } = {}) {
+function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', behind = 0, baseLater = null, twins = [], closed = [], events = [], foreignRuns = [], ciJob = 'success', reviewJobs = { review: 'success' }, expected = null, user = { login: 'o', type: 'User' }, fakeReviewRuns = [], fakeJobs = {} } = {}) {
   const calls = [];
   const contents = {
     [`.github/robot-protected.json@${MAIN}`]: raw('../robot-protected.json'),
@@ -64,11 +64,14 @@ function world({ files = ['apps/server/src/app.ts'], title = '0.3: робот', 
             status: 'completed',
             run_attempt: 1,
           },
+          ...fakeReviewRuns,
         ],
       };
     if (method === 'GET' && path.startsWith('/actions/runs/10/jobs')) return { jobs: [{ name: 'ci', conclusion: ciJob }] };
     if (method === 'GET' && path.startsWith('/actions/runs/20/jobs'))
       return { jobs: Object.entries(reviewJobs).map(([name, conclusion]) => ({ name, conclusion })) };
+    const fj = path.match(/^\/actions\/runs\/(\d+)\/jobs/);
+    if (method === 'GET' && fj && fakeJobs[fj[1]]) return { jobs: fakeJobs[fj[1]] };
     if (method === 'PUT' && path === '/pulls/7/merge') return { sha: 'f'.repeat(40) };
     throw new Error(`нет ответа для ${method} ${path}`);
   };
@@ -105,10 +108,51 @@ test('ревьюер вернул — не сливается', async () => {
   assert.equal(await runMerge(w.api, event, opts), 'refused:checks');
 });
 
-test('PR, ослабляющий ci.yml, не сливается сам даже при всех зелёных проверках', async () => {
-  const w = world({ files: ['.github/workflows/ci.yml'], reviewJobs: { review: 'success', 'security-review': 'success', 'independent-review': 'success' } });
+const four = { review: 'success', 'security-review': 'success', 'independent-review': 'success' };
+
+test('правила робота, сторож, выкатка: четыре зелёные проверки — робот сливает (#158)', async () => {
+  for (const f of ['.github/workflows/ci.yml', 'ops/watcher/src/worker.ts', 'ops/server/deploy.sh']) {
+    const w = world({ files: [f, 'docs/decisions/stage-2.md'], reviewJobs: four });
+    assert.equal(await runMerge(w.api, event, opts), 'merged', f);
+  }
+});
+
+test('ops/server/smoke.sh — не сливается даже при четырёх зелёных (В2, #158)', async () => {
+  const w = world({ files: ['ops/server/smoke.sh'], reviewJobs: four });
   assert.equal(await runMerge(w.api, event, opts), 'refused:never');
   assert.equal(merged(w.calls), false);
+});
+
+test('правила робота при трёх проверках (нет independent-review или она вернула) — не сливается (#158)', async () => {
+  for (const reviewJobs of [{ review: 'success', 'security-review': 'success' }, { ...four, 'independent-review': 'failure' }]) {
+    const w = world({ files: ['.github/workflows/ci.yml'], reviewJobs });
+    assert.equal(await runMerge(w.api, event, opts), 'refused:checks', JSON.stringify(reviewJobs));
+    assert.equal(merged(w.calls), false);
+  }
+});
+
+test('одноимённая independent-review из файла PR, чужой ссылки или другого события — не считается (#158)', async () => {
+  const fakes = [
+    { id: 31, path: '.github/workflows/review.yml@refs/heads/b', event: 'pull_request_target' },
+    { id: 32, path: '.github/workflows/evil.yml', event: 'pull_request_target' },
+    { id: 33, path: '.github/workflows/review.yml', event: 'pull_request' },
+  ].map((r) => ({ head_sha: HEAD, head_repository: { full_name: 'o/r' }, created_at: '2026-12-12T10:00:09Z',
+    display_title: `review PR #7 @ ${HEAD}`, pull_requests: [{ number: 7, base: { ref: 'main', sha: MAIN } }], status: 'completed', run_attempt: 1, ...r }));
+  const fakeJobs = Object.fromEntries(fakes.map((r) => [r.id, Object.entries(four).map(([name, conclusion]) => ({ name, conclusion }))]));
+  for (const f of fakes) {
+    const w = world({ files: ['.github/workflows/ci.yml'], reviewJobs: { review: 'success', 'security-review': 'success' }, fakeReviewRuns: [f], fakeJobs });
+    assert.equal(await runMerge(w.api, event, opts), 'refused:checks', f.path);
+    assert.equal(merged(w.calls), false);
+  }
+});
+
+test('правила робота вместе с кодом apps/ или packages/ — отказ; с compose, Dockerfile, тестами — можно (#158)', async () => {
+  for (const code of ['apps/server/src/app.ts', 'packages/db/src/seam.ts']) {
+    const w = world({ files: ['ops/server/check-compose.sh', code], reviewJobs: four });
+    assert.equal(await runMerge(w.api, event, opts), 'refused:rules', code);
+  }
+  const ok = world({ files: ['ops/server/check-compose.sh', 'docker-compose.yml', 'Dockerfile', 'ops/server/test/setup.test.sh'], reviewJobs: four });
+  assert.equal(await runMerge(ok.api, event, opts), 'merged');
 });
 
 test('PR «код + приёмочный тест» отклонён', async () => {
