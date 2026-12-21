@@ -16,13 +16,33 @@ interface StubLog {
   closedEarly: boolean;
 }
 
-/** stub-fast — три куска сразу, stub-slow — кусок раз в 50 мс; ключ sk-stub-bad… — 401. */
-function providerStub(): { server: Server; log: StubLog[] } {
+/** Отказы поставщика по ключу (карточка 3.8, #206): код ответа и тело в виде OpenAI. */
+const REFUSALS: Record<string, [number, unknown]> = {
+  'sk-stub-nofunds': [429, { error: { type: 'insufficient_quota', code: 'insufficient_quota', message: 'тайна поставщика' } }],
+  'sk-stub-wait': [429, { error: { type: 'requests', code: 'rate_limit_exceeded', message: 'тайна поставщика' } }],
+  'sk-stub-gone': [404, { error: { type: 'invalid_request_error', code: 'model_not_found', message: 'тайна поставщика' } }],
+  'sk-stub-down': [503, { error: { type: 'server_error', message: 'тайна поставщика' } }],
+};
+
+/**
+ * stub-fast — три куска сразу, stub-slow — кусок раз в 50 мс; ключ sk-stub-bad… — 401, ключи REFUSALS — свой отказ,
+ * sk-stub-cut… — два куска и поток закрыт без finish_reason. hits — ключ каждого запроса, в том числе отказанного.
+ */
+function providerStub(): { server: Server; log: StubLog[]; hits: string[] } {
   const log: StubLog[] = [];
+  const hits: string[] = [];
   const server = createServer((req: IncomingMessage, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
     req.on('end', () => {
+      const key = (req.headers.authorization ?? '').replace(/^Bearer /, '');
+      hits.push(key);
+      const refusal = Object.entries(REFUSALS).find(([k]) => key.startsWith(k))?.[1];
+      if (refusal) {
+        res.writeHead(refusal[0], { 'content-type': 'application/json' });
+        res.end(JSON.stringify(refusal[1]));
+        return;
+      }
       if ((req.headers.authorization ?? '').startsWith('Bearer sk-stub-bad')) {
         res.writeHead(401, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ error: { type: 'invalid_request_error', code: 'invalid_api_key', message: 'тайна поставщика' } }));
@@ -63,11 +83,16 @@ function providerStub(): { server: Server; log: StubLog[] } {
         });
         return;
       }
+      if (key.startsWith('sk-stub-cut')) {
+        for (const c of ['Начало ', 'ответа']) send(delta(c));
+        res.end();
+        return;
+      }
       for (const c of ['Ответ ', 'заглушки', '!']) send(delta(c));
       end();
     });
   });
-  return { server, log };
+  return { server, log, hits };
 }
 
 const ACTOR = { id: 'alice', email: 'alice@example.invalid' };
@@ -250,5 +275,53 @@ describe('поток через настоящий адаптер 3.2', () => {
     const before = stub.log.length;
     await expect(gateway([]).open(ACTOR, { connectionId: 'gone', provider: 'openai-compatible', model: 'stub-fast' })).rejects.toMatchObject({ status: 404 });
     expect(stub.log.length).toBe(before);
+  });
+});
+
+describe('к другому поставщику Система сама не уходит (Т02.39, карточка 3.8, договор #206 7914465941)', () => {
+  // Основная отказывает, вторая исправна: ответ — ошибка с причиной основной, ко второй ни одного запроса, повторов нет.
+  it.each([
+    ['sk-stub-nofunds-0000', 'no-funds'],
+    ['sk-stub-wait-0000', 'rate-limited'],
+    ['sk-stub-gone-0000', 'model-unavailable'],
+    ['sk-stub-down-0000', 'provider-unavailable'],
+    ['sk-stub-bad-0000', 'bad-key'],
+  ] as const)('основная с ключом %s → error %s', async (mainKey, reason) => {
+    const g = gateway([connection('main', 'stub-fast', 1, 'main'), connection('second', 'stub-fast', 2, 'secondary')], (id) =>
+      id === 'main' ? mainKey : 'sk-stub-good-second',
+    );
+    const picked = await g.pick(ACTOR, chat(), agent());
+    expect(picked).toEqual({ ok: true, target: { connectionId: 'main', provider: 'openai-compatible', model: 'stub-fast' } });
+    stub.hits.length = 0;
+    const events = await collect(g, { connectionId: 'main', provider: 'openai-compatible', model: 'stub-fast' });
+    expect(events).toEqual([{ type: 'error', reason }]);
+    expect(JSON.stringify(events)).not.toContain('тайна');
+    expect(stub.hits).toEqual([mainKey]);
+  });
+
+  it('основная оборвала поток без конца → пришедший текст и error provider-unavailable; ко второй ни одного запроса', async () => {
+    const g = gateway([connection('main', 'stub-fast', 1, 'main'), connection('second', 'stub-fast', 2, 'secondary')], (id) =>
+      id === 'main' ? 'sk-stub-cut-0000' : 'sk-stub-good-second',
+    );
+    stub.hits.length = 0;
+    const events = await collect(g, { connectionId: 'main', provider: 'openai-compatible', model: 'stub-fast' });
+    expect(events).toEqual([
+      { type: 'text', text: 'Начало ' },
+      { type: 'text', text: 'ответа' },
+      { type: 'error', reason: 'provider-unavailable' },
+    ]);
+    expect(stub.hits).toEqual(['sk-stub-cut-0000']);
+  });
+
+  it('человек сам выбрал вторую в чате — отвечает вторая, к основной запросов нет', async () => {
+    const g = gateway([connection('main', 'stub-fast', 1, 'main'), connection('second', 'stub-fast', 2, 'secondary')], (id) =>
+      id === 'main' ? 'sk-stub-down-0000' : 'sk-stub-good-second',
+    );
+    const picked = await g.pick(ACTOR, chat({ connectionId: 'second', model: 'stub-fast' }), agent());
+    expect(picked).toEqual({ ok: true, target: { connectionId: 'second', provider: 'openai-compatible', model: 'stub-fast' } });
+    stub.hits.length = 0;
+    const events = await collect(g, { connectionId: 'second', provider: 'openai-compatible', model: 'stub-fast' });
+    expect(events.at(-1)).toMatchObject({ type: 'done' });
+    expect(stub.hits).toEqual(['sk-stub-good-second']);
   });
 });
