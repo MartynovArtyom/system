@@ -33,3 +33,6 @@ export const chatModelApi = (id: string): string => `${CHATS_API}/${id}/model`;
 export const llmLimitApi = (id: string): string => `${LLM_CONNECTIONS_API}/${id}/limit`;
 /** Таблица цен моделей: GET всем, кто вошёл; PUT строки и DELETE { provider, model } — только с правом «Система» (3.9). */
 export const LLM_PRICES_API = '/api/llm-prices';
+
+/** Вкладка «Цены моделей» экрана Э84 «Сервисы» (3.20, #217, 7923476060). */
+export const SYSTEM_SERVICES_PRICES = '/system/services/prices';

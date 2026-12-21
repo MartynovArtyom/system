@@ -3,7 +3,7 @@ import { expect, test } from '../../support/test';
 import { browserFetch, type BrowserResponse } from '../stage1/support/browser-api';
 import { ensureInstalled } from '../stage1/support/install';
 import { signInAsInvitedUser } from '../stage1/support/people';
-import { CABINET_COMP } from '../stage1/support/paths';
+import { CABINET_COMP, SYSTEM_SERVICES } from '../stage1/support/paths';
 import { signInAsMaster } from '../stage1/support/session';
 import {
   addConnection,
@@ -60,6 +60,7 @@ import {
   llmModelsApi,
   llmRoleApi,
   messageUpdatesApi,
+  SYSTEM_SERVICES_PRICES,
 } from './support/paths';
 import { JOURNAL_API } from '../stage2/support/paths';
 
@@ -1712,4 +1713,260 @@ test('Т02.34: два ответа сразу при израсходованн�
   expect(third.status).toBe(202);
   expect((await waitAgent(page, chatId, parse<Sent>(third).agent.id)).status).toBe('error');
   expect(agentReplies(await readAllMessages(page, chatId)).at(-1)?.errorReason, 'третий ответ не остановлен лимитом').toBe('limit-reached');
+});
+
+// --- Экран: лимит трат у подключения, причина в чате, таблица цен (3.20) ---
+// testid и поведение — #217, комментарий 7923476060; решение тимлида 7923488898 (принято целиком, тесты (а)–(г);
+// правка: в истории числа лимита — текущие, у сообщения с чужим подключением только причина). Суммы на экране —
+// доллары с центами («$5.00»); проверяются числа и «UTC», слова — нет: экран говорит на EN и UK.
+
+/** Цена для экранного теста чата: 10¹⁰ µUSD за миллион = 1 цент за единицу, поэтому сумма ответа видна в центах. */
+const CENT_PRICE = 10_000_000_000;
+
+const usd = (micro: number) => `$${(micro / 1_000_000).toFixed(2)}`;
+
+const connectionRow = (page: Page, id: string) => page.locator(`[data-testid="llm-connection"][data-id="${id}"]`);
+
+/** Открыть форму лимита у подключения, ввести сумму (и период) и сохранить. */
+async function fillLimit(page: Page, id: string, amount: string, period?: 'day' | 'month'): Promise<void> {
+  const row = connectionRow(page, id);
+  await row.getByTestId('llm-connection-limit-edit').click();
+  await row.getByTestId('llm-limit-amount').fill(amount);
+  if (period) await row.getByTestId('llm-limit-period').selectOption(period);
+  await row.getByTestId('llm-limit-save').click();
+}
+
+/** Год даты в часовом поясе браузера: экран показывает начало нового периода во времени человека. */
+const localYear = (page: Page, iso: string) => page.evaluate((t) => String(new Date(t).getFullYear()), iso);
+
+test('Т02.32, Т02.33: на вкладке «Модели» человек ставит лимит в долларах, меняет период на день и снимает; суммы переводятся без дробной арифметики', async ({ browser, page }) => {
+  test.setTimeout(60_000);
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await signInAsMaster(page, browser);
+  await clearConnections(page);
+  await setPrice(page, FAST_MODEL);
+  const conn = await connectStub(page, stubA, FAST_MODEL);
+  await openLlmTab(page);
+  const row = connectionRow(page, conn.id);
+  const line = row.getByTestId('llm-connection-limit');
+  await expect(line, 'у подключения без лимита строка лимита не «лимита нет»').toHaveAttribute('data-state', 'none');
+  await expect(row.getByTestId('llm-connection-limit-clear'), '«Снять лимит» видна без лимита').toBeHidden();
+
+  // Подсказка про второй замок — в форме, без ссылок.
+  await row.getByTestId('llm-connection-limit-edit').click();
+  const hint = row.getByTestId('llm-limit-hint');
+  await expect(hint, 'нет подсказки про лимит в кабинете поставщика (Т02.33)').toBeVisible();
+  await expect(hint.locator('a'), 'в подсказке про второй замок есть ссылки').toHaveCount(0);
+  await expect(row.getByTestId('llm-limit-period'), 'период по умолчанию не «месяц»').toHaveValue('month');
+
+  // Больше двух знаков после точки — местный отказ, на сервер ничего не уходит.
+  await row.getByTestId('llm-limit-amount').fill('5.255');
+  await row.getByTestId('llm-limit-save').click();
+  const error = row.getByTestId('llm-limit-error');
+  await expect(error, 'сумма с тремя знаками после точки не дала отказа').toHaveAttribute('data-error', 'bad-request');
+  await expect(error, 'отказ не про сумму').toHaveAttribute('data-field', 'amount');
+  expect(await limitOf(page, conn.id), 'сумма с тремя знаками после точки дошла до сервера').toBeNull();
+  await row.getByTestId('llm-limit-cancel').click();
+
+  // $5 на месяц: «$0.00 из $5.00», новый период — в году начала следующего месяца, с пометкой про UTC.
+  await fillLimit(page, conn.id, '5');
+  await expect(line, 'после сохранения строка лимита не «лимит стоит»').toHaveAttribute('data-state', 'set');
+  const month = await limitOf(page, conn.id);
+  expect({ amount: month?.amount, period: month?.period }, 'с экрана поставлен не тот лимит').toEqual({ amount: 5_000_000, period: 'month' });
+  await expect(line, 'строка лимита не показывает израсходованное и сумму').toContainText(`${usd(0)}`);
+  await expect(line, 'строка лимита не показывает сумму лимита').toContainText(usd(5_000_000));
+  await expect(line, 'строка лимита не говорит, что период считается по UTC').toContainText('UTC');
+  await expect(line, 'в строке лимита нет даты нового периода').toContainText(await localYear(page, month?.resetsAt ?? ''));
+  await expect(row.getByTestId('llm-connection-limit-clear'), 'при лимите нет «Снять лимит»').toBeVisible();
+
+  // Изменить на день: сумма та же. Сумма 4.35 — ловушка дробной арифметики (4.35 × 10⁶ = 4349999.999…).
+  await fillLimit(page, conn.id, '4.35', 'day');
+  await expect.poll(async () => (await limitOf(page, conn.id))?.period, { message: 'период не сменился на день', timeout: 10_000 }).toBe('day');
+  expect((await limitOf(page, conn.id))?.amount, '$4.35 переведены в микродоллары не точно').toBe(4_350_000);
+  await expect(line, 'после смены строка лимита не показывает новую сумму').toContainText(usd(4_350_000));
+
+  // Снять.
+  await row.getByTestId('llm-connection-limit-clear').click();
+  await expect(line, 'после «Снять лимит» строка не «лимита нет»').toHaveAttribute('data-state', 'none');
+  expect(await limitOf(page, conn.id), 'после «Снять лимит» лимит остался на сервере').toBeNull();
+  await page.reload();
+  await expect(connectionRow(page, conn.id).getByTestId('llm-connection-limit'), 'после перезагрузки лимит вернулся').toHaveAttribute('data-state', 'none');
+});
+
+test('Т02.36: без цены модели — лимит не ставится, модель без цены не выбирается и ответ не идёт; экран говорит «нет цены»', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { a, b } = await masterWithTwo(page, browser);
+  await setPrice(page, FAST_MODEL);
+  expect([200, 404], 'цена ALT_MODEL не удаляется').toContain((await deletePrice(page, ALT_MODEL)).status);
+  try {
+    // B: модель по умолчанию ALT_MODEL без цены — форма лимита отказывает no-price, Мастеру — ссылка на цены.
+    await openLlmTab(page);
+    await fillLimit(page, b, '5');
+    const error = connectionRow(page, b).getByTestId('llm-limit-error');
+    await expect(error, 'лимит при модели по умолчанию без цены не дал отказа «нет цены»').toHaveAttribute('data-error', 'no-price');
+    await expect(connectionRow(page, b).getByTestId('llm-limit-prices-link'), 'Мастеру нет ссылки на таблицу цен').toBeVisible();
+    expect(await limitOf(page, b), 'лимит без цены поставлен').toBeNull();
+    await connectionRow(page, b).getByTestId('llm-limit-cancel').click();
+
+    // A с лимитом: модель без цены по умолчанию не ставится.
+    await setLimit(page, a, 1_000_000, 'лимит на A');
+    await page.reload();
+    await connectionRow(page, a).getByTestId('llm-connection-model-select').selectOption(ALT_MODEL);
+    await expect(connectionRow(page, a).getByTestId('llm-connection-model-error'), 'модель без цены на подключении с лимитом: нет отказа «нет цены»').toHaveAttribute(
+      'data-error',
+      'no-price',
+    );
+    expect((await listConnections(page)).find((c) => c.id === a)?.defaultModel, 'модель без цены стала умолчанием').toBe(FAST_MODEL);
+
+    // Чат: смена на модель без цены — отказ; без цены основной отправка — отказ, к поставщику ничего.
+    const chatId = await createChatUi(page);
+    await page.getByTestId('chat-model-change').click();
+    await pickOption(page.getByTestId('chat-model-connection'), `заглушка ${stubA.port}`, 'выбор подключения в чате');
+    await pickOption(page.getByTestId('chat-model-select'), ALT_MODEL, 'выбор модели в чате');
+    await page.getByTestId('chat-model-save').click();
+    const modelError = page.getByTestId('chat-model-error');
+    await expect(modelError, 'смена на модель без цены не дала отказа «нет цены»').toHaveAttribute('data-error', 'no-price');
+    await expect(modelError, 'отказ не про модель').toHaveAttribute('data-field', 'model');
+    expect(chatState(await getChat(page, chatId)), 'модель без цены сохранилась в чате').toEqual({ connectionId: null, model: null, connectionMissing: false });
+
+    await page.reload();
+    expect((await deletePrice(page, FAST_MODEL)).status, 'цена основной модели не удалена').toBe(200);
+    const calls = stubA.completions().length;
+    await sendUiWithinLimit(page, marker('нет цены'));
+    await expect(page.getByTestId('chat-send-error'), 'отправка без цены не дала отказа «нет цены»').toHaveAttribute('data-error', 'no-price');
+    expect(stubA.completions().length, 'без цены запрос ушёл к поставщику').toBe(calls);
+  } finally {
+    await setPrice(page, FAST_MODEL);
+  }
+});
+
+test('Т02.34, Т02.37: в чате при достигнутом лимите — причина, сумма и период, «Поднять лимит» ведёт на «Модели»; лимит подняли — ответ идёт', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await signInAsMaster(page, browser);
+  await clearConnections(page);
+  const price = await putPrice(page, FAST_MODEL, { input: CENT_PRICE, output: CENT_PRICE });
+  expect(price.status, `цена в 1 цент за единицу не поставлена (${price.text.slice(0, 200)})`).toBe(200);
+  try {
+    const conn = await connectStub(page, stubA, FAST_MODEL);
+    await setLimit(page, conn.id, 100_000, 'лимит $0.10');
+    await createChatUi(page);
+
+    // Первый ответ идёт (израсходовано 0); его сумма — fastCost центов, больше лимита.
+    const t1 = marker('до лимита');
+    await askUi(page, t1);
+    const spent = fastCost(t1) * 10_000;
+    await expect.poll(async () => (await limitOf(page, conn.id))?.spent, { message: 'израсходованное не равно сумме ответа', timeout: 10_000 }).toBe(spent);
+
+    // Второй: причина limit-reached, сумма лимита, израсходованное и UTC; рядом «Поднять лимит» и «Выбрать другую модель».
+    const calls = stubA.completions().length;
+    await sendUiWithinLimit(page, marker('после лимита'));
+    const reply = messages(page, 'agent').last();
+    await expect(reply, 'ответ при достигнутом лимите не в состоянии «ошибка»').toHaveAttribute('data-status', 'error', { timeout: 15_000 });
+    await expect(reply.getByTestId('chat-message-error'), 'у ответа не причина «лимит исчерпан»').toHaveAttribute('data-error', 'limit-reached');
+    const limitLine = reply.getByTestId('chat-message-limit');
+    await expect(limitLine, 'рядом с причиной нет суммы лимита').toContainText(usd(100_000));
+    await expect(limitLine, 'рядом с причиной нет израсходованного').toContainText(usd(spent));
+    await expect(limitLine, 'рядом с причиной нет пометки, что период по UTC').toContainText('UTC');
+    await expect(reply.getByTestId('chat-message-switch'), 'рядом с причиной нет «Выбрать другую модель»').toBeVisible();
+    expect(stubA.completions().length, 'при достигнутом лимите запрос ушёл к поставщику').toBe(calls);
+
+    // В истории (после перезагрузки) — текущие числа подключения, которое ответило.
+    await page.reload();
+    const again = messages(page, 'agent').last();
+    await expect(again.getByTestId('chat-message-limit'), 'в истории у причины нет суммы лимита').toContainText(usd(100_000));
+    const chatUrl = page.url();
+
+    // «Поднять лимит» ведёт на «Модели»; там лимит поднимается до $10.
+    await again.getByTestId('chat-message-raise-limit').click();
+    await expect(page.getByTestId('llm-connections'), '«Поднять лимит» не привела на вкладку «Модели»').toBeVisible();
+    expect(new URL(page.url()).pathname, '«Поднять лимит» привела не на вкладку «Модели»').toBe(SETTINGS_MODELS);
+    await fillLimit(page, conn.id, '10');
+    await expect(connectionRow(page, conn.id).getByTestId('llm-connection-limit'), 'после поднятия лимит всё ещё исчерпан').toHaveAttribute('data-state', 'set');
+
+    await page.goto(chatUrl);
+    const t3 = marker('после поднятия');
+    await askUi(page, t3);
+    expect(stubA.completions().length, 'после поднятия лимита запрос к поставщику не ушёл').toBe(calls + 1);
+  } finally {
+    await setPrice(page, FAST_MODEL);
+  }
+});
+
+test('Т02.40: Мастер на вкладке «Цены моделей» добавляет, правит и удаляет цену; у человека без права «Система» вкладки нет; в форме лимита — свёрнутая справка цен', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { a } = await masterWithTwo(page, browser);
+  await setPrice(page, FAST_MODEL);
+  const probe = `stub-price-${rand()}`;
+  try {
+    await page.goto(SYSTEM_SERVICES);
+    await page.getByTestId('services-tab-prices').click();
+    await expect.poll(() => new URL(page.url()).pathname, { message: 'вкладка цен не на своём адресе' }).toBe(SYSTEM_SERVICES_PRICES);
+    const table = page.getByTestId('llm-prices');
+    await expect(table, 'нет таблицы цен').toBeVisible();
+    await expect(table.locator('[data-testid="llm-price"][data-provider="anthropic"][data-model="claude-opus-5-5"]'), 'в таблице нет цены коробки claude-opus-5-5').toHaveCount(1);
+    await expect(page.getByTestId('services-tab-services'), 'нет вкладки «Сервисы» рядом с ценами').toBeVisible();
+
+    // Добавить: $4.35 вход (ловушка дробной арифметики), $0.000001 выход (шесть знаков — ровно 1 µUSD).
+    await page.getByTestId('llm-price-add').click();
+    const form = page.getByTestId('llm-price-form');
+    await form.getByTestId('llm-price-provider').selectOption('openai-compatible');
+    await form.getByTestId('llm-price-model').fill(probe);
+    await form.getByTestId('llm-price-input').fill('4.35');
+    await form.getByTestId('llm-price-output').fill('0.000001');
+    await form.getByTestId('llm-price-save').click();
+    const row = table.locator(`[data-testid="llm-price"][data-provider="openai-compatible"][data-model="${probe}"]`);
+    await expect(row, 'добавленной цены нет в таблице').toHaveCount(1);
+    expect((await pricesOf(page)).find((p) => p.provider === 'openai-compatible' && p.model === probe), 'на сервере не та цена').toMatchObject({ input: 4_350_000, output: 1 });
+
+    // Править: вход обязателен (местный отказ), затем выход $3.
+    await row.getByTestId('llm-price-edit').click();
+    await form.getByTestId('llm-price-input').fill('');
+    await form.getByTestId('llm-price-save').click();
+    await expect(form.getByTestId('llm-price-error'), 'пустой вход не дал отказа').toHaveAttribute('data-error', 'bad-request');
+    await expect(form.getByTestId('llm-price-error'), 'отказ не про вход').toHaveAttribute('data-field', 'input');
+    await form.getByTestId('llm-price-input').fill('4.35');
+    await form.getByTestId('llm-price-output').fill('3');
+    await form.getByTestId('llm-price-save').click();
+    await expect
+      .poll(async () => (await pricesOf(page)).find((p) => p.provider === 'openai-compatible' && p.model === probe)?.output, { message: 'правка цены не дошла до сервера', timeout: 10_000 })
+      .toBe(3_000_000);
+    expect((await pricesOf(page)).find((p) => p.provider === 'openai-compatible' && p.model === probe)?.input, 'правка выхода изменила вход').toBe(4_350_000);
+
+    // Удалить: «Отмена» оставляет строку, подтверждение — убирает.
+    await row.getByTestId('llm-price-delete').click();
+    await page.getByTestId('llm-price-delete-cancel').click();
+    await expect(row, '«Отмена» удаления убрала строку').toHaveCount(1);
+    await row.getByTestId('llm-price-delete').click();
+    await page.getByTestId('llm-price-delete-confirm').click();
+    await expect(row, 'удалённая цена осталась в таблице').toHaveCount(0);
+    expect((await pricesOf(page)).some((p) => p.provider === 'openai-compatible' && p.model === probe), 'удалённая цена осталась на сервере').toBe(false);
+
+    // Справка цен в форме лимита: свёрнута, модель по умолчанию в ней есть; Мастеру — ссылка на правку.
+    await openLlmTab(page);
+    await connectionRow(page, a).getByTestId('llm-connection-limit-edit').click();
+    const prices = connectionRow(page, a).getByTestId('llm-limit-prices');
+    await expect(prices, 'в форме лимита нет справки цен').toBeVisible();
+    expect(await prices.evaluate((el) => el.tagName === 'DETAILS' && !(el as HTMLDetailsElement).open), 'справка цен не свёрнута').toBe(true);
+    await expect(prices.locator(`[data-testid="llm-limit-price"][data-model="${FAST_MODEL}"]`), 'в справке нет цены модели по умолчанию').toHaveCount(1);
+    await expect(prices.getByTestId('llm-limit-prices-link'), 'Мастеру в справке нет ссылки на правку цен').toHaveCount(1);
+  } finally {
+    await deletePrice(page, probe);
+  }
+
+  // Человек без права «Система»: по адресу вкладки цен экрана нет.
+  const ctx = await browser.newContext();
+  try {
+    const other = await ctx.newPage();
+    await signInAsInvitedUser(other, browser);
+    await other.goto(SYSTEM_SERVICES_PRICES);
+    await other.waitForLoadState('networkidle');
+    await expect(other.getByTestId('llm-prices'), 'человек без права открыл таблицу цен').toHaveCount(0);
+    await expect(other.getByTestId('services-tab-prices'), 'человеку без права видна вкладка цен').toHaveCount(0);
+    await expect(other.getByTestId('llm-price-add'), 'человеку без права доступно «Добавить цену»').toHaveCount(0);
+  } finally {
+    await ctx.close();
+  }
 });
