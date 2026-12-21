@@ -226,8 +226,20 @@ class FakeModels implements ModelGateway {
     if (!(connectionId === 'conn-bob' ? actor.id === 'bob' : actor.id === 'alice') || !this.lists.has(connectionId)) return 'unknown-connection';
     return this.lists.get(connectionId)?.includes(model) ? 'ok' : 'unknown-model';
   }
-  async open(): Promise<(request: ModelRequest, signal: AbortSignal) => AsyncIterable<ModelEvent>> {
+  /** Подключения, к которым открыт ответ (карточка 3.8: к другому поставщику Система сама не уходит). */
+  opened: string[] = [];
+  /** Подключение, которое отказывает этой причиной (поставщик не отвечает и т. п.). */
+  failing: { connectionId: string; reason: 'provider-unavailable' | 'no-funds' } | null = null;
+  async open(_actor: ChatActor, target: { connectionId: string }): Promise<(request: ModelRequest, signal: AbortSignal) => AsyncIterable<ModelEvent>> {
     if (this.locked) throw new PersonalClosedError();
+    this.opened.push(target.connectionId);
+    const failing = this.failing?.connectionId === target.connectionId ? this.failing.reason : null;
+    if (failing) {
+      return async function* (request) {
+        void request;
+        yield { type: 'error', reason: failing };
+      };
+    }
     return (request, signal) => this.stream(request, signal);
   }
   private async *stream(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent> {
@@ -909,6 +921,23 @@ describe('3.7: своя модель у чата (Т02.08, Т02.09, Т02.23, Т0
     const next = await send(chatId, 'Следующий');
     expect(next.agent).toMatchObject({ provider: 'anthropic', model: 'model-b' });
     await readAll(chatId, next.agent.id);
+  });
+
+  it('Т02.39 (3.8, #206): основная не отвечает — причина в чате, ко второй сама не уходит; человек выбрал вторую — отвечает она', async () => {
+    const chatId = await newChat();
+    models.failing = { connectionId: 'conn-1', reason: 'provider-unavailable' };
+    const failed = await send(chatId, 'Есть кто?');
+    expect((await readAll(chatId, failed.agent.id)).last).toMatchObject({ status: 'error', errorReason: 'provider-unavailable' });
+    await chats.idle();
+    expect(models.opened).toEqual(['conn-1']);
+
+    expect((await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-b', model: 'model-b' })).status).toBe(200);
+    models.chunks = ['Ответ второй'];
+    const next = await send(chatId, 'А теперь?');
+    expect(next.agent).toMatchObject({ provider: 'anthropic', model: 'model-b' });
+    expect((await readAll(chatId, next.agent.id)).last).toMatchObject({ status: 'done', provider: 'anthropic', model: 'model-b' });
+    await chats.idle();
+    expect(models.opened).toEqual(['conn-1', 'conn-b']);
   });
 
   it('выбранное подключение удалено: чат показывает это, отправка — 409 no-connection, ничего не сохраняется', async () => {

@@ -88,6 +88,8 @@ describe('Anthropic', () => {
     ['anthropic/error-402-billing', 'no-funds'],
     ['anthropic/error-404', 'model-unavailable'],
     ['anthropic/error-429', 'rate-limited'],
+    // Предел трат уровня — 429 с error.details.error_code: ждать бесполезно (договор #206 7914465941).
+    ['anthropic/error-429-spend-limit', 'no-funds'],
     ['anthropic/error-529', 'provider-unavailable'],
     ['anthropic/error-500', 'provider-unavailable'],
     ['anthropic/error-400', 'other'],
@@ -236,9 +238,16 @@ describe('OpenAI', () => {
 
   it.each([
     ['openai/error-401', 'bad-key'],
-    ['openai/error-403', 'bad-key'],
+    // 403 у OpenAI — регион не поддерживается, ключ исправен (решение #206 7914475632).
+    ['openai/error-403', 'other'],
     ['openai/error-429-quota', 'no-funds'],
+    ['openai/error-429-credit', 'no-funds'],
+    ['openai/error-429-project-spend', 'no-funds'],
+    ['openai/error-429-key-spend', 'no-funds'],
+    ['openai/error-429-org-usage', 'no-funds'],
+    ['openai/error-429-quota-type', 'no-funds'],
     ['openai/error-429-rate', 'rate-limited'],
+    ['openai/error-429-slow-down', 'rate-limited'],
     ['openai/error-503', 'provider-unavailable'],
   ] as const)('отказ %s → %s', async (name, reason) => {
     const { adapter, seen } = openai([name]);
@@ -502,6 +511,7 @@ describe('Google', () => {
 
   it.each([
     ['google/error-400', 'other'],
+    ['google/error-402', 'no-funds'],
     ['google/error-404-model', 'model-unavailable'],
     ['google/error-429', 'rate-limited'],
     ['google/error-503', 'provider-unavailable'],
@@ -562,6 +572,26 @@ describe('одновременная работа (Т02.20)', () => {
     expect(order.indexOf('a:text-delta')).toBeLessThan(order.indexOf('g:text-delta'));
     expect(order.indexOf('g:done')).toBeLessThan(order.indexOf('a:stopped'));
     expect(aEvents.filter((e) => e.type === 'text-delta').length).toBeGreaterThan(0);
+  });
+});
+
+describe('обрыв потока без знака конца (договор #206 7914465941, п. 1)', () => {
+  it.each([
+    ['anthropic', () => anthropic(['anthropic/stream-cut'])],
+    ['openai', () => openai(['openai/stream-cut'])],
+    ['google', () => google(['google/stream-cut'])],
+  ] as const)('%s: текст пришёл, конца нет → provider-unavailable, повторного запроса нет', async (_name, make) => {
+    const { adapter, seen } = make();
+    const events: StreamEvent[] = [];
+    const reason = await reasonOf(
+      (async () => {
+        for await (const ev of adapter.stream({ model: 'gemini-test', messages: ASK })) events.push(ev);
+      })(),
+    );
+    expect(reason).toBe('provider-unavailable');
+    expect(events.length).toBeGreaterThan(0);
+    expect(events.every((e) => e.type === 'text-delta' || e.type === 'reasoning-delta')).toBe(true);
+    expect(seen).toHaveLength(1);
   });
 });
 

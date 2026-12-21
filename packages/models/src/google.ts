@@ -76,7 +76,9 @@ export function googleReason(status: number | undefined, body: unknown): ModelEr
   const details = Array.isArray(err?.details) ? (err.details as { reason?: unknown }[]) : [];
   const reasons = details.map((d) => d?.reason).filter((r): r is string => typeof r === 'string');
   if (reasons.includes('API_KEY_INVALID') || reasons.includes('API_KEY_SERVICE_BLOCKED')) return 'bad-key';
-  // Пустой счёт Google тоже отвечает 429 RESOURCE_EXHAUSTED: не отличить, значит rate-limited (решение в #194).
+  // 402 — пустой предоплаченный счёт (no-funds через reasonByStatus). Пустой счёт бывает и 429 RESOURCE_EXHAUSTED без кода:
+  // без чтения текста не отличить, значит rate-limited (#194 7909152402, #206 7914465941). 403 — ключ, бесплатный уровень
+  // и долг одним кодом: bad-key.
   return reasonByStatus(status);
 }
 
@@ -168,9 +170,9 @@ export function toGoogleContents(messages: readonly ModelMessage[]): { system: s
   return { system: system.join('\n\n'), contents };
 }
 
-function finishOf(reason: string | null, calls: number): FinishReason {
+function finishOf(reason: string, calls: number): FinishReason {
   if (reason === 'MAX_TOKENS') return 'max-units';
-  if (reason === 'STOP' || reason === null) return calls > 0 ? 'tool-calls' : reason === 'STOP' ? 'end' : 'other';
+  if (reason === 'STOP') return calls > 0 ? 'tool-calls' : 'end';
   return 'other';
 }
 
@@ -384,6 +386,8 @@ export function createGoogleAdapter(key: string, options: AdapterOptions = {}): 
         yield { type: 'stopped', parts, usage };
         return;
       }
+      // Поток закрыт без finishReason (и без блокировки запроса) — ответ оборван поставщиком (договор #206 7914465941, п. 1).
+      if (finish === null) throw new ModelError('provider-unavailable');
       yield { type: 'done', parts, usage, finish: finishOf(finish, calls) };
     },
   };

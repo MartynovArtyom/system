@@ -1,0 +1,17 @@
+{
+  "source": "Gemini API, errors (402 Prepay credits depleted): https://ai.google.dev/gemini-api/docs/generate-content/api-errors",
+  "request": {
+    "method": "POST",
+    "path": "/v1beta/models/gemini-test:streamGenerateContent"
+  },
+  "response": {
+    "status": 402,
+    "json": {
+      "error": {
+        "code": 402,
+        "message": "Your Prepay credit balance is depleted.",
+        "status": "RESOURCE_EXHAUSTED"
+      }
+    }
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "source": "OpenAI, error codes: https://developers.openai.com/api/docs/guides/error-codes",
+  "request": {
+    "method": "GET",
+    "path": "/v1/models"
+  },
+  "response": {
+    "status": 429,
+    "json": {
+      "error": {
+        "message": "Your request rate increased too quickly.",
+        "type": "rate_limit_error",
+        "param": null,
+        "code": "slow_down"
+      }
+    }
+  }
+}
