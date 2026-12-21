@@ -194,6 +194,26 @@ describe('Anthropic', () => {
     });
   });
 
+  it('метка кэша (3.12): cache — cache_control ephemeral на последнем блоке последнего сообщения; без cache — меток нет', async () => {
+    const history: ModelMessage[] = [
+      ...ASK,
+      { role: 'agent', parts: [{ type: 'text', text: 'Здравствуйте' }] },
+      { role: 'person', parts: [{ type: 'text', text: 'Раз' }, { type: 'text', text: 'Два' }] },
+    ];
+    const on = anthropic(['anthropic/stream-text']);
+    await collect(on.adapter.stream({ model: 'claude-test', messages: history, cache: true }));
+    const body = on.seen[0]?.body as Record<string, unknown>;
+    expect(body['messages']).toEqual([
+      { role: 'user', content: [{ type: 'text', text: 'Привет' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Здравствуйте' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Раз' }, { type: 'text', text: 'Два', cache_control: { type: 'ephemeral' } }] },
+    ]);
+    expect(body['system']).toBe('Ты помощник.');
+    const off = anthropic(['anthropic/stream-text']);
+    await collect(off.adapter.stream({ model: 'claude-test', messages: history }));
+    expect(JSON.stringify(off.seen[0]?.body)).not.toContain('cache_control');
+  });
+
   it('предел ответа → finish max-units', async () => {
     const { adapter } = anthropic(['anthropic/stream-max-tokens']);
     const events = await collect(adapter.stream({ model: 'claude-test', messages: ASK }));

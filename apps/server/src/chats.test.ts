@@ -4,7 +4,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
-import { CHAT_SYSTEM_PROMPT } from './chat-prompt.js';
+import { buildRequest } from './prompt.js';
 import {
   PersonalClosedError,
   periodOf,
@@ -526,14 +526,21 @@ describe('отправка и доставка ответа', () => {
     expect(final.patch).toMatchObject({ status: 'done', usage: { input: 10, output: 3, extra: null } });
   });
 
-  it('Т07.05, Т07.06: запрос к модели — общая подсказка и история чата по порядку, без инструментов', async () => {
+  it('Т07.05, Т07.06: запрос к модели собирает сборщик 3.12 — подсказка под семейство и история чата по порядку, без инструментов', async () => {
     const chatId = await newChat();
     await readAll(chatId, (await send(chatId, 'Первое')).agent.id);
     await chats.idle();
     await readAll(chatId, (await send(chatId, 'Второе')).agent.id);
     const req = must(models.requests[1]);
-    expect(req.system).toBe(CHAT_SYSTEM_PROMPT);
-    expect(Object.keys(req).sort()).toEqual(['messages', 'system']);
+    const built = buildRequest({
+      target: { provider: 'openai-compatible', model: 'stub-fast' },
+      history: [
+        { role: 'person', parts: [{ type: 'text', text: 'Первое' }] },
+        { role: 'agent', parts: [{ type: 'text', text: 'Привет!' }] },
+      ],
+      message: 'Второе',
+    });
+    expect(req).toEqual({ system: built.system, messages: built.messages, cache: false });
     expect(req.messages.map((m) => [m.role, textOf(m.parts)])).toEqual([
       ['person', 'Первое'],
       ['agent', 'Привет!'],
@@ -998,7 +1005,7 @@ describe('лимит трат на подключение (3.9, договор #
       target: { connectionId: 'conn-1', provider: 'openai-compatible', model: 'stub-fast' },
       messageId: sent.agent.id,
       usage: { input: 10, output: 3, extra: null },
-      inputChars: CHAT_SYSTEM_PROMPT.length + 'Привет'.length,
+      inputChars: buildRequest({ target: { provider: 'openai-compatible', model: 'stub-fast' }, history: [], message: 'Привет' }).system.length + 'Привет'.length,
       outputChars: 'Привет!'.length,
       refusedBeforeStream: false,
     });

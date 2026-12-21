@@ -8,6 +8,7 @@ import type { Agent, Chat, LlmConnection, LlmConnections, SpendGate, SpendInput 
 import { createModelGateway, type ModelEvent, type ModelGateway } from './chats.js';
 import { createLlmService } from './llm-connections.js';
 import { RateLimiter } from './rate-limit.js';
+import type { ModelRequest as ModelAdapterRequest } from '@system/models';
 
 interface StubLog {
   model: string;
@@ -154,7 +155,7 @@ const agent = (over: Partial<Agent> = {}): Agent => ({ id: 'agent-1', ownerId: A
 async function collect(g: ModelGateway, target: { connectionId: string; provider: 'openai-compatible'; model: string }, signal = new AbortController().signal): Promise<ModelEvent[]> {
   const call = await g.open(ACTOR, target);
   const out: ModelEvent[] = [];
-  for await (const ev of call({ system: 'Подсказка Системы', messages: [{ role: 'person', parts: [{ type: 'text', text: 'Привет' }] }] }, signal)) out.push(ev);
+  for await (const ev of call({ system: 'Подсказка Системы', messages: [{ role: 'person', parts: [{ type: 'text', text: 'Привет' }] }], cache: false }, signal)) out.push(ev);
   return out;
 }
 
@@ -313,7 +314,7 @@ describe('поток через настоящий адаптер 3.2', () => {
     const g = gateway([connection('c1', 'stub-slow', 1)]);
     const call = await g.open(ACTOR, { connectionId: 'c1', provider: 'openai-compatible', model: 'stub-slow' });
     const events: ModelEvent[] = [];
-    for await (const ev of call({ system: 's', messages: [{ role: 'person', parts: [{ type: 'text', text: 'Долго' }] }] }, abort.signal)) {
+    for await (const ev of call({ system: 's', messages: [{ role: 'person', parts: [{ type: 'text', text: 'Долго' }] }], cache: false }, abort.signal)) {
       events.push(ev);
       if (events.length === 3) abort.abort();
     }
@@ -380,5 +381,30 @@ describe('к другому поставщику Система сама не у
     const events = await collect(g, { connectionId: 'second', provider: 'openai-compatible', model: 'stub-fast' });
     expect(events.at(-1)).toMatchObject({ type: 'done' });
     expect(stub.hits).toEqual(['sk-stub-good-second']);
+  });
+});
+
+describe('метка кэша (3.12): сервер чата передаёт cache адаптеру как есть', () => {
+  it('cache: true доходит до адаптера, cache: false — поля нет', async () => {
+    const seen: ModelAdapterRequest[] = [];
+    const adapter = {
+      provider: 'anthropic',
+      check: async () => undefined,
+      listModels: async () => [],
+      async *stream(r: ModelAdapterRequest) {
+        seen.push(r);
+        yield { type: 'done' as const, parts: [], usage: { inputUnits: 1, outputUnits: 1, extra: null }, finish: 'end' as const };
+      },
+    };
+    const llm = { adapterFor: async () => adapter, defaultFor: async () => { throw new Error('not used'); } } as unknown as Parameters<typeof createModelGateway>[1];
+    const g = createModelGateway({ list: async () => [] } as unknown as Parameters<typeof createModelGateway>[0], llm);
+    const target = { connectionId: 'c1', provider: 'anthropic' as const, model: 'claude-test' };
+    for (const cache of [true, false]) {
+      const call = await g.open(ACTOR, target);
+      for await (const ev of call({ system: 's', messages: [{ role: 'person', parts: [{ type: 'text', text: 'Привет' }] }], cache }, new AbortController().signal)) void ev;
+    }
+    expect(seen[0]?.cache).toBe(true);
+    expect(seen[0]?.messages[0]).toEqual({ role: 'system', parts: [{ type: 'text', text: 's' }] });
+    expect(seen[1] && 'cache' in seen[1]).toBe(false);
   });
 });
