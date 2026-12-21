@@ -75,11 +75,14 @@ export const CHAT_ERRORS = [
   "not-created",
   "too-many",
   "address-refused",
+  // Лимит трат подключения достигнут (3.9, #214 7919982824, п. 5); суммы и «Поднять лимит» — экран 3.20.
+  "limit-reached",
+  "no-price",
   "failed",
 ] as const;
 export type ChatError = (typeof CHAT_ERRORS)[number] | "busy" | "bad-request";
 
-/** Причина из сообщения или ответа сервера → код на экране; всё, чего нет в списке (limit-reached до 3.9), — failed. */
+/** Причина из сообщения или ответа сервера → код на экране; всё, чего нет в списке, — failed. */
 export function chatReason(code: string | null | undefined): ChatError {
   return (CHAT_ERRORS as readonly string[]).includes(code ?? "")
     ? (code as ChatError)

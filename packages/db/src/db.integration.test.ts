@@ -68,6 +68,12 @@ describe.skipIf(url === '')('шов к базе на настоящем PostgreS
       for (const table of await tables()) {
         // Учёт миграций: основных и схемы очереди.
         if (table === 'pgmigrations' || table === 'queue_migration') continue;
+        // Таблица цен моделей приходит с коробкой (карточка 3.9, договор #214 7919982824, п. 2): это справочник
+        // Системы, а не документ, подключение или настройка человека.
+        if (table === 'llm_price') {
+          expect((await admin.query('SELECT 1 FROM "llm_price" WHERE "provider" = \'openai-compatible\'')).rowCount).toBe(0);
+          continue;
+        }
         const rows = await admin.query(`SELECT 1 FROM "${table}"`);
         expect(rows.rowCount, table).toBe(0);
       }

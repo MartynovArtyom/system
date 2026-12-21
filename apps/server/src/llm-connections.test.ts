@@ -11,9 +11,13 @@ import {
   type JournalActor,
   type LlmConnection,
   type LlmConnections,
+  type LlmPrice,
+  type LlmPrices,
   type LlmProvider,
+  type LimitStatus,
   type PersonalKeyState,
   type PersonalKeys,
+  periodOf,
 } from '@system/db';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHandler } from './app.js';
@@ -74,6 +78,8 @@ const memory: LlmConnections = {
       keyLast4: input.key.slice(-4),
       defaultModel: null,
       role: rows.some((x) => x.ownerId === actor.id) ? null : 'main',
+      limitAmount: null,
+      limitPeriod: 'month',
       createdAt: new Date('2026-12-21T07:00:00Z'),
       key: input.key,
     };
@@ -114,6 +120,7 @@ const memory: LlmConnections = {
     const r = rows.find((x) => x.id === id && x.ownerId === actor.id);
     if (!r) return { ok: false, error: 'not-found' };
     if (model !== null && (typeof model !== 'string' || model === '')) return { ok: false, error: 'bad-model' };
+    if (model !== null && r.limitAmount !== null && !priceTable.has(`${r.provider}/${model}`)) return { ok: false, error: 'no-price' };
     const next = { ...r, defaultModel: model };
     rows = rows.map((x) => (x === r ? next : x));
     return { ok: true, value: next };
@@ -123,6 +130,78 @@ const memory: LlmConnections = {
     if (!r) return { ok: false, error: 'not-found' };
     guard();
     return { ok: true, value: { provider: r.provider, key: r.key, baseUrl: r.baseUrl } };
+  },
+  // Лимит (3.9) — те же правила, что в шве: целое 1..10¹² µUSD, day|month, модель по умолчанию с ценой.
+  async setLimit(actor, id, limit) {
+    const r = rows.find((x) => x.id === id && x.ownerId === actor.id);
+    if (!r) return { ok: false, error: 'not-found' };
+    if (limit === null) {
+      const next = { ...r, limitAmount: null };
+      rows = rows.map((x) => (x === r ? next : x));
+      return { ok: true, value: next };
+    }
+    const amount = limit.amount;
+    if (typeof amount !== 'number' || !Number.isSafeInteger(amount) || amount < 1 || amount > 1e12) return { ok: false, error: 'bad-amount' };
+    const period = limit.period ?? 'month';
+    if (period !== 'day' && period !== 'month') return { ok: false, error: 'bad-period' };
+    if (r.defaultModel !== null && !priceTable.has(`${r.provider}/${r.defaultModel}`)) return { ok: false, error: 'no-price' };
+    const next: Stored = { ...r, limitAmount: amount, limitPeriod: period };
+    rows = rows.map((x) => (x === r ? next : x));
+    return { ok: true, value: next };
+  },
+  async limits(actor, at) {
+    const out = new Map<string, LimitStatus>();
+    for (const r of rows) {
+      if (r.ownerId !== actor.id || r.limitAmount === null) continue;
+      const { start, end } = periodOf(at, r.limitPeriod, 'UTC');
+      const spent = spends.filter((x) => x.connectionId === r.id && x.at >= start && x.at < end).reduce((n, x) => n + x.amount, 0);
+      out.set(r.id, { amount: r.limitAmount, period: r.limitPeriod, currency: 'USD', spent, periodStart: start, resetsAt: end, reached: spent >= r.limitAmount });
+    }
+    return out;
+  },
+  async spendStatus() {
+    throw new Error('не нужно адресам подключений');
+  },
+  async recordSpend() {
+    throw new Error('не нужно адресам подключений');
+  },
+};
+
+/** Расход по подключениям (пишет тест) и таблица цен в памяти (только Мастер правит, как в шве). */
+let spends: { connectionId: string; amount: number; at: Date }[] = [];
+const priceTable = new Map<string, LlmPrice>();
+const prices: LlmPrices = {
+  async list() {
+    return [...priceTable.values()];
+  },
+  async get(provider, model) {
+    return priceTable.get(`${provider}/${model}`) ?? null;
+  },
+  async put(actor, input) {
+    if (actor.id !== 'master') return { ok: false, error: 'forbidden' };
+    if (typeof input['model'] !== 'string' || input['model'] === '') return { ok: false, error: 'bad-model' };
+    if (typeof input['input'] !== 'number' || input['input'] < 0) return { ok: false, error: 'bad-input' };
+    const p: LlmPrice = {
+      provider: input['provider'] as LlmProvider,
+      model: input['model'],
+      input: input['input'],
+      output: Number(input['output']),
+      cachedInput: null,
+      cacheWrite: null,
+      tierThreshold: null,
+      tierInput: null,
+      tierOutput: null,
+      tierCachedInput: null,
+      tierCacheWrite: null,
+      updatedAt: new Date('2026-12-21T07:00:00Z'),
+    };
+    priceTable.set(`${p.provider}/${p.model}`, p);
+    return { ok: true, value: p };
+  },
+  async remove(actor, provider, model) {
+    if (actor.id !== 'master') return { ok: false, error: 'forbidden' };
+    priceTable.delete(`${String(provider)}/${String(model)}`);
+    return { ok: true, value: undefined };
   },
 };
 
@@ -183,6 +262,7 @@ beforeAll(async () => {
       whoAmI: stubWhoAmI,
       personalKeys: keys,
       llmConnections: memory,
+      llmPrices: prices,
       modelAdapterOptions: { fetch: providerFetch, publicCompatibleFetch: publicFetch },
       modelResolve: resolve,
     }),
@@ -204,6 +284,8 @@ beforeEach(() => {
   providerSeen.length = 0;
   publicSeen.length = 0;
   providerReply = ANTHROPIC_MODELS;
+  spends = [];
+  priceTable.clear();
 });
 
 const cookie = (who: string | null): Record<string, string> => ({ cookie: `system-stub-user=${who ?? 'nobody!'}` });
@@ -293,6 +375,8 @@ describe('подключения: добавить, список, удалить
         keyLast4: 'x8Qw',
         defaultModel: null,
         role: 'main',
+        // Лимита трат нет (3.9).
+        limit: null,
         createdAt: '2026-12-21T07:00:00.000Z',
       },
     });
@@ -641,5 +725,124 @@ describe('адаптер для потока (3.4)', () => {
     await expect(service.adapterFor({ id: 'boris', email: 'boris' }, id)).rejects.toMatchObject({ status: 404 });
     keyState = 'closed';
     await expect(service.adapterFor(anna, id)).rejects.toBeInstanceOf(PersonalClosedError);
+  });
+});
+
+describe('лимит трат на подключение (3.9, договор #214 7919982824, п. 4)', () => {
+  const limit = (who: string, id: string, body?: unknown, method = 'PUT'): Promise<Response> => call(who, method, `${API}/${id}/limit`, body);
+  type Listed = { store: string; connections: { id: string; limit: Record<string, unknown> | null }[] };
+
+  it('поставить, поменять, снять: 200 {store, connections}; в списке поле limit с периодом и границами по UTC', async () => {
+    const id = await addOk('employee:anna');
+    const listed = (await (await call('employee:anna', 'GET', API)).json()) as Listed;
+    expect(listed.connections[0]?.limit).toBeNull();
+
+    const r = await limit('employee:anna', id, { amount: 5_000_000 });
+    expect(r.status).toBe(200);
+    const body = (await r.json()) as Listed;
+    expect(body.store).toBe('open');
+    const now = new Date();
+    const { start, end } = periodOf(now, 'month', 'UTC');
+    expect(body.connections[0]?.limit).toEqual({
+      amount: 5_000_000,
+      period: 'month',
+      currency: 'USD',
+      spent: 0,
+      periodStart: start.toISOString(),
+      resetsAt: end.toISOString(),
+      reached: false,
+    });
+
+    spends.push({ connectionId: id, amount: 5_000_000, at: now });
+    const day = (await (await limit('employee:anna', id, { amount: 7, period: 'day' })).json()) as Listed;
+    expect(day.connections[0]?.limit).toMatchObject({ amount: 7, period: 'day', spent: 5_000_000, reached: true, periodStart: periodOf(now, 'day').start.toISOString() });
+
+    const off = await limit('employee:anna', id, undefined, 'DELETE');
+    expect(off.status).toBe(200);
+    expect(((await off.json()) as Listed).connections[0]?.limit).toBeNull();
+    // Повтор снятия — без ошибки.
+    expect((await limit('employee:anna', id, undefined, 'DELETE')).status).toBe(200);
+  });
+
+  it('неверная сумма или период — 400 с полем; чужое и несуществующее — 404; метод — 405', async () => {
+    const id = await addOk('employee:anna');
+    for (const amount of [0, -1, 1.5, '5', null, 1e12 + 1]) {
+      const r = await limit('employee:anna', id, { amount });
+      expect([r.status, await r.json()]).toEqual([400, { error: 'bad-request', field: 'amount' }]);
+    }
+    const p = await limit('employee:anna', id, { amount: 1, period: 'week' });
+    expect([p.status, await p.json()]).toEqual([400, { error: 'bad-request', field: 'period' }]);
+    const foreign = await limit('employee:boris', id, { amount: 1 });
+    expect([foreign.status, await foreign.json()]).toEqual([404, { error: 'not-found' }]);
+    const none = await limit('employee:anna', '00000000-0000-4000-8000-999999999999', { amount: 1 });
+    expect(none.status).toBe(404);
+    const get = await call('employee:anna', 'GET', `${API}/${id}/limit`);
+    expect(get.status).toBe(405);
+    expect(get.headers.get('allow')).toBe('PUT, DELETE');
+  });
+
+  it('модель по умолчанию без цены: лимит не поставить (409 no-price, поле defaultModel); с лимитом не выбрать такую модель', async () => {
+    const id = await addOk('employee:anna');
+    expect((await call('employee:anna', 'PUT', `${API}/${id}/default-model`, { model: 'claude-test-a' })).status).toBe(200);
+    const r = await limit('employee:anna', id, { amount: 100 });
+    expect([r.status, await r.json()]).toEqual([409, { error: 'no-price', field: 'defaultModel' }]);
+
+    priceTable.set('anthropic/claude-test-a', { ...PRICE, model: 'claude-test-a' });
+    expect((await limit('employee:anna', id, { amount: 100 })).status).toBe(200);
+    const other = await call('employee:anna', 'PUT', `${API}/${id}/default-model`, { model: 'claude-test-b' });
+    expect([other.status, await other.json()]).toEqual([409, { error: 'no-price' }]);
+  });
+});
+
+const PRICE: LlmPrice = {
+  provider: 'anthropic',
+  model: 'm',
+  input: 1_000_000,
+  output: 5_000_000,
+  cachedInput: null,
+  cacheWrite: null,
+  tierThreshold: null,
+  tierInput: null,
+  tierOutput: null,
+  tierCachedInput: null,
+  tierCacheWrite: null,
+  updatedAt: new Date('2026-12-21T07:00:00Z'),
+};
+
+describe('таблица цен /api/llm-prices (3.9, договор #214 7919982824, пп. 2, 9)', () => {
+  const PRICES = '/api/llm-prices';
+
+  it('читает любой, кто вошёл: валюта, единица и строки; без входа — 401', async () => {
+    priceTable.set('anthropic/m', PRICE);
+    const r = await call('employee:anna', 'GET', PRICES);
+    expect(r.status).toBe(200);
+    expect(await r.json()).toEqual({
+      currency: 'USD',
+      unit: 'micro-usd-per-million',
+      prices: [{ ...PRICE, updatedAt: PRICE.updatedAt.toISOString() }],
+    });
+    expect((await call(null, 'GET', PRICES)).status).toBe(401);
+  });
+
+  it('правит и убирает только Мастер: не Мастеру — 403 forbidden; неверное поле — 400 с полем', async () => {
+    const put = await call('master', 'PUT', PRICES, { provider: 'anthropic', model: 'm', input: 1, output: 2 });
+    expect(put.status).toBe(200);
+    expect(((await put.json()) as { price: { input: number } }).price).toMatchObject({ provider: 'anthropic', model: 'm', input: 1, output: 2 });
+    const bad = await call('master', 'PUT', PRICES, { provider: 'anthropic', model: 'm', input: -1, output: 2 });
+    expect([bad.status, await bad.json()]).toEqual([400, { error: 'bad-request', field: 'input' }]);
+    const no = await call('employee:anna', 'PUT', PRICES, { provider: 'anthropic', model: 'm', input: 1, output: 2 });
+    expect([no.status, await no.json()]).toEqual([403, { error: 'forbidden' }]);
+    const del = await call('employee:anna', 'DELETE', PRICES, { provider: 'anthropic', model: 'm' });
+    expect([del.status, await del.json()]).toEqual([403, { error: 'forbidden' }]);
+    expect((await call('master', 'DELETE', PRICES, { provider: 'anthropic', model: 'm' })).status).toBe(200);
+    expect((await call('master', 'DELETE', PRICES, { provider: 'anthropic', model: 'm' })).status).toBe(200);
+    expect(priceTable.size).toBe(0);
+  });
+
+  it('без таблицы — 503; чужой метод — 405; к поставщику не ходит', async () => {
+    expect((await call('employee:anna', 'GET', PRICES, undefined, baseNoDb)).status).toBe(503);
+    const r = await call('master', 'POST', PRICES, {});
+    expect(r.status).toBe(405);
+    expect(providerSeen).toHaveLength(0);
   });
 });

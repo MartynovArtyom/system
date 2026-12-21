@@ -100,6 +100,17 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
       setRole: async () => ({ ok: false as const, error: 'not-found' as const }),
       main: async () => null,
       secret: async () => ({ ok: false as const, error: 'not-found' as const }),
+      setLimit: async () => ({ ok: false as const, error: 'not-found' as const }),
+      limits: async () => new Map(),
+      spendStatus: async () => ({ ok: false as const, error: 'not-found' as const }),
+      recordSpend: async () => ({ ok: false as const, error: 'not-found' as const }),
+    }),
+    // Таблица цен (карточка 3.9): в этом тесте не нужна.
+    openLlmPrices: () => ({
+      list: async () => [],
+      get: async () => null,
+      put: async () => ({ ok: false as const, error: 'forbidden' as const }),
+      remove: async () => ({ ok: false as const, error: 'forbidden' as const }),
     }),
     // Чаты (карточка 3.4): при старте — только отметка оборванных ответов; остальное в этом тесте не нужно.
     openChats: () =>
