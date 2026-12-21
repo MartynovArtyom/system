@@ -11,7 +11,7 @@ import { createPeople, type People } from './people.js';
 import { createAppearance, type AppearanceRepository } from './appearance.js';
 import { createThings, type Things } from './things.js';
 import { createPersonalKeys, type PersonalKeys, type PersonalKeysOptions } from './personal-key.js';
-import { createBackups, type Backups } from './backups.js';
+import { createBackups, type Backups, type PgTools } from './backups.js';
 import { QUEUE_MIGRATIONS_DIR, createJobQueue, migrateQueue, queueMigrated, type JobQueue, type JobQueueOptions } from './queue.js';
 
 export { databaseConfigFromEnv, type DatabaseConfig } from './config.js';
@@ -91,12 +91,14 @@ export {
   BACKUP_KEEP,
   BACKUP_SCHEDULE_UTC,
   BACKUP_SECRET,
+  PG_TOOLS,
   BackupsForbiddenError,
   RestoreRefusedError,
   backupTargetChange,
   restoreDatabase,
   checkRestoreTarget,
   type BackupLast,
+  type PgTools,
   type BackupKeysState,
   type BackupResult,
   type BackupTarget,
@@ -195,6 +197,8 @@ export interface DatabaseOptions {
   readonly queueMigrationsDir?: string | null;
   /** Куда писать сообщения; по умолчанию console. */
   readonly log?: (message: string) => void;
+  /** pg_dump и pg_restore другой версии; по умолчанию инструменты образа. Другие — только для тестов (карточка 2.16). */
+  readonly pgTools?: PgTools;
 }
 
 /** Плитки главного экрана человека: порядок идентификаторов плиток (карточка 1.5). */
@@ -401,7 +405,7 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
     },
 
     openBackups(journal) {
-      return createBackups(config, pool, journal, isMasterViewer);
+      return createBackups(config, pool, journal, isMasterViewer, options.pgTools);
     },
 
     async close() {

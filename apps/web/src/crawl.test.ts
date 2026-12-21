@@ -109,6 +109,29 @@ async function snapshot(page: Page): Promise<string> {
   return `${page.url()}\n${await page.locator('#root').innerHTML()}`;
 }
 
+/** Сколько ждать отклика на клик, мс. Отклик, который идёт через запрос к серверу, не мгновенный. */
+const SETTLE_MS = 3_000;
+
+/**
+ * Снимок после клика (карточка 2.17). Кнопка, которая сначала ждёт ответа сервера («Выйти»: запрос выхода, затем
+ * переход на вход), меняет страницу не сразу: прежний снимок через 20 мс под нагрузкой видел её «мёртвой».
+ * Ждём, пока страница изменится, но не дольше SETTLE_MS: элемент, который ничего не делает, остаётся мёртвым.
+ */
+async function settled(page: Page, before: string): Promise<string> {
+  const until = Date.now() + SETTLE_MS;
+  for (;;) {
+    let now: string | null = null;
+    try {
+      now = await snapshot(page);
+    } catch {
+      // Страница сменилась прямо во время снимка (переход по адресу): ждём новую и снимаем ещё раз.
+      await page.waitForLoadState('domcontentloaded').catch(() => undefined);
+    }
+    if ((now !== null && now !== before) || Date.now() >= until) return now ?? (await snapshot(page));
+    await page.waitForTimeout(50);
+  }
+}
+
 /** Два набора плиток: свежий (по умолчанию) и со всеми закреплёнными — чтобы были видны ✕, коридор, «Усе вже додано». */
 type Seed = 'fresh' | 'full';
 const ALL_PINNED = ['cabinet', 'knowledge', 'system', 'desk', 'comp', 'shelf', 'project', 'agent', 'process'];
@@ -171,7 +194,7 @@ async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicke
         dead.push(`${role}/${seed} ${item.url} [${item.path.join(' > ')}]: «${c.label}» не нажимается: ${String(err).split('\n')[0]}`);
         continue;
       }
-      const after = await snapshot(page);
+      const after = await settled(page, before);
       const newUrl = new URL(page.url()).pathname;
       if (after === before) {
         dead.push(`${role}/${seed} ${item.url} [${item.path.join(' > ')}]: «${c.label}» (${c.key})`);
