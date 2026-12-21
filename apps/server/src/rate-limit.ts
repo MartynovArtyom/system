@@ -39,6 +39,8 @@ export const RULES = {
    * говорит, есть ли человек с такой почтой в установке, — предел против перебора почт.
    */
   llmShare: { max: 30, windowMs: 60 * 60_000 },
+  /** Новые агенты: 10 в час на человека — инструментом create_agent в чате и адресом POST /api/agents (карточка 3.14). */
+  agentCreate: { max: 10, windowMs: 60 * 60_000 },
 } as const satisfies Record<string, RateRule>;
 
 /** Предел числа ключей в учёте одного ограничителя. */

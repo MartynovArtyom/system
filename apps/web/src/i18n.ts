@@ -406,9 +406,12 @@ const dict = {
   'field.cause': { en: 'Cause', uk: 'Причина' },
   'field.connection': { en: 'Model connection', uk: 'Підключення до моделі' },
   'action.chat.model-changed': { en: 'Chat model changed', uk: 'Модель чату змінено' },
+  'action.agent.changed': { en: 'Agent changed', uk: 'Агента змінено' },
   // Обращение модели к инструменту «достать запись» (3.13, Т07.03): ссылка на запись и итог, без содержания.
   'action.memory.read': { en: 'Agent read a memory record', uk: 'Агент прочитав запис пам’яті' },
   'field.ref': { en: 'Record', uk: 'Запис' },
+  'field.prompt': { en: 'Agent instructions', uk: 'Інструкції агента' },
+  'field.source': { en: 'Copied from agent', uk: 'Перенесено з агента' },
   'field.result': { en: 'Result', uk: 'Результат' },
   'value.found': { en: 'found', uk: 'знайдено' },
   'value.denied': { en: 'not given', uk: 'не видано' },

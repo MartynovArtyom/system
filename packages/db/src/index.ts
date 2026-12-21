@@ -182,6 +182,7 @@ export {
 } from './things.js';
 export {
   DEFAULT_AGENT_NAME,
+  MAX_AGENT_PROMPT,
   MAX_PAGE as MAX_CHAT_PAGE,
   MESSAGE_ERROR_REASONS,
   MESSAGE_FORMAT_VERSION,
@@ -191,6 +192,8 @@ export {
   SEALED_CHAT_TITLE,
   parseParts,
   type Agent,
+  type AgentPatch,
+  type NewAgent,
   type Chat,
   type ChatError,
   type ChatMessage,
