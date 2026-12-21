@@ -1817,7 +1817,10 @@ test('Т02.36: без цены модели — лимит не ставится
     // A с лимитом: модель без цены по умолчанию не ставится.
     await setLimit(page, a, 1_000_000, 'лимит на A');
     await page.reload();
-    await connectionRow(page, a).getByTestId('llm-connection-model-select').selectOption(ALT_MODEL);
+    // Список моделей грузится при открытии выбора (3.18): открыть выбор фокусом и дождаться пункта, потом выбрать.
+    const modelSelect = connectionRow(page, a).getByTestId('llm-connection-model-select');
+    await modelSelect.focus();
+    await pickOption(modelSelect, ALT_MODEL, 'выбор модели по умолчанию');
     await expect(connectionRow(page, a).getByTestId('llm-connection-model-error'), 'модель без цены на подключении с лимитом: нет отказа «нет цены»').toHaveAttribute(
       'data-error',
       'no-price',
