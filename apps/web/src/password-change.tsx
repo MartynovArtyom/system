@@ -9,9 +9,10 @@ import type { Key } from './i18n';
 export const MIN_PASSWORD = 12;
 
 /** Причина отказа: значение data-error и текст. */
-export type PasswordError = 'wrong-current' | 'bad-password' | 'too-many' | 'failed';
+export type PasswordError = 'empty-current' | 'wrong-current' | 'bad-password' | 'too-many' | 'failed';
 
 const ERROR_TEXT: Record<PasswordError, Key> = {
+  'empty-current': 'passwordEmptyCurrent',
   'wrong-current': 'passwordWrongCurrent',
   'bad-password': 'badPassword',
   'too-many': 'tooMany',
@@ -27,10 +28,13 @@ export function passwordError(err: unknown): PasswordError {
   return 'failed';
 }
 
-/** Отказ, который виден без сервера: новый короче 12 знаков (bad-password), текущий не введён (wrong-current). */
+/**
+ * Отказ, который виден без сервера (решение 7905470224, п. 3): текущий не введён (empty-current, не wrong-current),
+ * новый короче 12 знаков (bad-password). Сервер проверяет то же сам.
+ */
 export function localError(current: string, next: string): PasswordError | null {
+  if (current === '') return 'empty-current';
   if (next.length < MIN_PASSWORD) return 'bad-password';
-  if (current === '') return 'wrong-current';
   return null;
 }
 

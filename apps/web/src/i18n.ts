@@ -129,6 +129,7 @@ const dict = {
   passwordChangeSave: { en: 'Change password', uk: 'Змінити пароль' },
   passwordChanged: { en: 'Password changed.', uk: 'Пароль змінено.' },
   passwordWrongCurrent: { en: 'The current password is wrong.', uk: 'Поточний пароль неправильний.' },
+  passwordEmptyCurrent: { en: 'Enter your current password.', uk: 'Введіть поточний пароль.' },
   langSaveFailed: { en: 'Could not save the language. Try again.', uk: 'Не вдалося зберегти мову. Спробуйте ще раз.' },
   backToSystem: { en: 'Back to System', uk: 'Назад до Системи' },
   logoAlt: { en: 'Company logo', uk: 'Логотип компанії' },

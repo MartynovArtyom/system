@@ -26,10 +26,10 @@ describe('смена пароля: причина отказа', () => {
     expect(passwordError(new Error('network'))).toBe('failed');
   });
 
-  it('без сервера: короткий новый — bad-password, пустой текущий — wrong-current, в порядке сервера', () => {
+  it('без сервера: пустой текущий — empty-current (не wrong-current), короткий новый — bad-password', () => {
+    expect(localError('', 'short')).toBe('empty-current');
+    expect(localError('', 'n'.repeat(12))).toBe('empty-current');
     expect(localError('x', 'short')).toBe('bad-password');
-    expect(localError('', 'short')).toBe('bad-password');
-    expect(localError('', 'n'.repeat(12))).toBe('wrong-current');
     expect(localError('x', 'n'.repeat(12))).toBeNull();
   });
 });
@@ -141,17 +141,18 @@ describe('Э95 «Настройки»: блок «Пароль»', () => {
     }
   });
 
-  it('пустая форма и новый короче 12 знаков: причина сразу, запроса нет; сервер отказал bad-password — причина bad-password', async () => {
+  it('пустой текущий и новый короче 12 знаков: причина сразу, запроса нет; сервер отказал bad-password — причина bad-password', async () => {
     const fake = new FakePassword();
     const { context, page } = await open(fake);
     try {
       expect(await page.getByTestId('settings-password-new').getAttribute('minlength')).toBe('12');
       await page.getByTestId('settings-password-save').click();
-      await expect.poll(() => page.getByTestId('settings-password-error').getAttribute('data-error')).toBe('bad-password');
+      await expect.poll(() => page.getByTestId('settings-password-error').getAttribute('data-error')).toBe('empty-current');
+      expect(await page.getByTestId('settings-password-error').textContent()).toBe('Enter your current password.');
       await fill(page, CURRENT, 'short');
-      expect(await page.getByTestId('settings-password-error').getAttribute('data-error')).toBe('bad-password');
+      await expect.poll(() => page.getByTestId('settings-password-error').getAttribute('data-error')).toBe('bad-password');
       await fill(page, '', NEXT);
-      expect(await page.getByTestId('settings-password-error').getAttribute('data-error')).toBe('wrong-current');
+      await expect.poll(() => page.getByTestId('settings-password-error').getAttribute('data-error')).toBe('empty-current');
       await page.waitForTimeout(300);
       expect(fake.bodies).toHaveLength(0);
 
