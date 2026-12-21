@@ -22,9 +22,10 @@ import { CHOICE_ERRORS, choiceError, choiceText, PROVIDER_REASONS } from './chat
 import { entry } from './i18n';
 
 describe('чат: причины', () => {
-  it('причина ответа из закрытого списка, прочее (limit-reached до 3.9) — failed', () => {
+  it('причина ответа из закрытого списка (limit-reached — с 3.9), прочее — failed', () => {
     for (const r of CHAT_ERRORS) expect(chatReason(r)).toBe(r);
-    expect(chatReason('limit-reached')).toBe('failed');
+    expect(chatReason('limit-reached')).toBe('limit-reached');
+    expect(chatReason('future-reason')).toBe('failed');
     expect(chatReason(null)).toBe('failed');
   });
 
@@ -491,7 +492,7 @@ describe('Э24 чат: отправка, ход ответа, «Стоп»', () 
     const a1 = fake.addMsg(chat.id, 'agent', 'начало', 'error');
     a1.errorReason = 'interrupted';
     const a2 = fake.addMsg(chat.id, 'agent', '', 'error');
-    a2.errorReason = 'limit-reached';
+    a2.errorReason = 'future-reason';
     fake.next = { chunks: [''], stepMs: 10, error: 'bad-key' };
     const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`);
     try {

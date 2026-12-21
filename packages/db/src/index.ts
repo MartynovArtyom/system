@@ -29,7 +29,32 @@ export {
   type LlmResult,
   type LlmRole,
   type NewLlmConnection,
+  type SpendGate,
+  type SpendInput,
 } from './llm-connections.js';
+export {
+  LIMIT_PERIODS,
+  MAX_LIMIT,
+  MAX_PRICE,
+  PRICE_FIELDS,
+  PRICE_UNIT,
+  SPEND_CURRENCY,
+  appliedPrice,
+  costOf,
+  estimateUnits,
+  periodOf,
+  unitsOf,
+  type LimitPeriod,
+  type LimitStatus,
+  type LlmPrice,
+  type LlmPriceError,
+  type LlmPriceResult,
+  type LlmPrices,
+  type PriceField,
+  type ProviderUsage,
+  type SpendUnits,
+} from './llm-spend.js';
+import { createLlmPrices, type LlmPrices } from './llm-spend.js';
 import { createBackups, type Backups, type PgTools } from './backups.js';
 import { createLlmConnections, type LlmConnections } from './llm-connections.js';
 import { QUEUE_MIGRATIONS_DIR, createJobQueue, migrateQueue, queueMigrated, type JobQueue, type JobQueueOptions } from './queue.js';
@@ -320,6 +345,8 @@ export interface Database {
    * через хранилище keys (undefined — хранилище не настроено, шифрование отвечает KeysUnavailableError).
    */
   openLlmConnections(journal: Journal, keys: PersonalKeys | undefined): LlmConnections;
+  /** Таблица цен моделей (карточка 3.9, Т02.40): читают все, правит Мастер (право «Система»). */
+  openLlmPrices(journal: Journal): LlmPrices;
   /** Закрыть соединения. */
   close(): Promise<void>;
 }
@@ -469,6 +496,10 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
     openLlmConnections(journal, keys) {
       return createLlmConnections(pool, journal, keys);
+    },
+
+    openLlmPrices(journal) {
+      return createLlmPrices(pool, journal);
     },
 
     openChats(journal, keys) {

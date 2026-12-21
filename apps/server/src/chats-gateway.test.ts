@@ -4,7 +4,7 @@
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { Agent, Chat, LlmConnection, LlmConnections } from '@system/db';
+import type { Agent, Chat, LlmConnection, LlmConnections, SpendGate, SpendInput } from '@system/db';
 import { createModelGateway, type ModelEvent, type ModelGateway } from './chats.js';
 import { createLlmService } from './llm-connections.js';
 import { RateLimiter } from './rate-limit.js';
@@ -102,8 +102,14 @@ let stub: ReturnType<typeof providerStub>;
 let stubBase = '';
 
 function connection(id: string, defaultModel: string | null, createdAt: number, role: LlmConnection['role'] = null): LlmConnection {
-  return { id, provider: 'openai-compatible', name: id, baseUrl: stubBase, keyLast4: '0000', defaultModel, role, createdAt: new Date(createdAt) };
+  return { id, provider: 'openai-compatible', name: id, baseUrl: stubBase, keyLast4: '0000', defaultModel, role, limitAmount: null, limitPeriod: 'month', createdAt: new Date(createdAt) };
 }
+
+/** Лимит и цена (3.9) — подмена шва: по подключению; записи расхода — как их передал слой моделей. */
+const spend: { gate: (id: string, model: string) => SpendGate; recorded: SpendInput[] } = {
+  gate: () => ({ limit: null, priced: true }),
+  recorded: [],
+};
 
 type DefaultFor = () => Promise<{ connectionId: string; provider: 'openai-compatible'; model: string }>;
 
@@ -118,6 +124,12 @@ function gateway(list: LlmConnection[], keyOf: (id: string) => string = () => 's
     secret: async (_actor: unknown, id: string) => {
       const c = list.find((x) => x.id === id);
       return c ? { ok: true as const, value: { provider: c.provider, key: keyOf(id), baseUrl: c.baseUrl } } : { ok: false as const, error: 'not-found' as const };
+    },
+    spendStatus: async (_actor: unknown, id: string, model: string) =>
+      list.some((c) => c.id === id) ? { ok: true as const, value: spend.gate(id, model) } : { ok: false as const, error: 'not-found' as const },
+    recordSpend: async (_actor: unknown, input: SpendInput) => {
+      spend.recorded.push(input);
+      return { ok: true as const, value: { amount: 0, estimated: false } };
     },
   } as unknown as LlmConnections;
   const service = createLlmService(llm);
@@ -235,6 +247,51 @@ describe('проверка выбора модели (3.7) через насто
     expect(await g.check(ACTOR, 'c1', 'stub-fast')).toBe('ok');
     expect(limit.take(ACTOR.id)).toBe(true); // обращение адресов подключений тем же пределом
     await expect(g.check(ACTOR, 'c1', 'stub-fast')).rejects.toMatchObject({ status: 429, body: { error: 'too-many' } });
+  });
+
+  it('подключение с лимитом и модель без цены — no-price, без обращения к поставщику (3.9); без лимита цена не нужна', async () => {
+    const LIMIT = { amount: 5, period: 'month' as const, currency: 'USD' as const, spent: 0, periodStart: new Date(0), resetsAt: new Date(0), reached: false };
+    try {
+      spend.gate = (id) => (id === 'c1' ? { limit: LIMIT, priced: false } : { limit: null, priced: false });
+      const before = modelLists.count;
+      const g = gateway([connection('c1', null, 1), connection('c2', null, 2)]);
+      expect(await g.check(ACTOR, 'c1', 'stub-fast')).toBe('no-price');
+      expect(modelLists.count).toBe(before);
+      expect(await g.check(ACTOR, 'c2', 'stub-fast')).toBe('ok');
+    } finally {
+      spend.gate = () => ({ limit: null, priced: true });
+    }
+  });
+});
+
+describe('лимит и учёт расхода через слой моделей (3.9, договор #214 7919982824)', () => {
+  it('spend — состояние лимита и цена шва; удалённое подключение — 409 no-connection', async () => {
+    const g = gateway([connection('c1', 'stub-fast', 1)]);
+    expect(await g.spend(ACTOR, { connectionId: 'c1', provider: 'openai-compatible', model: 'stub-fast' }, new Date())).toEqual({ limit: null, priced: true });
+    await expect(g.spend(ACTOR, { connectionId: 'gone', provider: 'openai-compatible', model: 'stub-fast' }, new Date())).rejects.toMatchObject({
+      status: 409,
+      body: { error: 'no-connection' },
+    });
+  });
+
+  it('record — расход поставщика как есть; частичный — недостающее 0 (шов оценит его); ни входа, ни выхода — null', async () => {
+    spend.recorded.length = 0;
+    const g = gateway([connection('c1', 'stub-fast', 1)]);
+    const target = { connectionId: 'c1', provider: 'openai-compatible' as const, model: 'stub-fast' };
+    const at = new Date('2026-12-21T10:00:00Z');
+    const base = { target, messageId: 'm1', inputChars: 30, outputChars: 9, refusedBeforeStream: false, at };
+    await g.record(ACTOR, { ...base, usage: { input: 12, output: 3, extra: { prompt_tokens_details: { cached_tokens: 2 } } } });
+    await g.record(ACTOR, { ...base, usage: { input: null, output: 3, extra: null } });
+    await g.record(ACTOR, { ...base, usage: { input: 40, output: null, extra: { cache_read_input_tokens: 5 } } });
+    await g.record(ACTOR, { ...base, usage: { input: null, output: null, extra: null } });
+    await g.record(ACTOR, { ...base, usage: null, refusedBeforeStream: true });
+    expect(spend.recorded).toEqual([
+      { connectionId: 'c1', messageId: 'm1', provider: 'openai-compatible', model: 'stub-fast', usage: { input: 12, output: 3, extra: { prompt_tokens_details: { cached_tokens: 2 } } }, inputChars: 30, outputChars: 9, refusedBeforeStream: false, at },
+      { connectionId: 'c1', messageId: 'm1', provider: 'openai-compatible', model: 'stub-fast', usage: { input: 0, output: 3, extra: null }, inputChars: 30, outputChars: 9, refusedBeforeStream: false, at },
+      { connectionId: 'c1', messageId: 'm1', provider: 'openai-compatible', model: 'stub-fast', usage: { input: 40, output: 0, extra: { cache_read_input_tokens: 5 } }, inputChars: 30, outputChars: 9, refusedBeforeStream: false, at },
+      { connectionId: 'c1', messageId: 'm1', provider: 'openai-compatible', model: 'stub-fast', usage: null, inputChars: 30, outputChars: 9, refusedBeforeStream: false, at },
+      { connectionId: 'c1', messageId: 'm1', provider: 'openai-compatible', model: 'stub-fast', usage: null, inputChars: 30, outputChars: 9, refusedBeforeStream: true, at },
+    ]);
   });
 });
 

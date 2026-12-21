@@ -8,6 +8,22 @@
 import type pg from 'pg';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { KeysUnavailableError, type PersonalKeys } from './personal-key.js';
+import {
+  appliedPrice,
+  costOf,
+  estimateUnits,
+  LIMIT_PERIODS,
+  MAX_LIMIT,
+  periodOf,
+  PRICE_COLUMNS,
+  SPEND_CURRENCY,
+  toPrice,
+  unitsOf,
+  type LimitPeriod,
+  type LimitStatus,
+  type ProviderUsage,
+  type SpendUnits,
+} from './llm-spend.js';
 
 export const LLM_PROVIDERS = ['anthropic', 'openai', 'google', 'openai-compatible'] as const;
 export type LlmProvider = (typeof LLM_PROVIDERS)[number];
@@ -30,7 +46,33 @@ export interface LlmConnection {
   readonly keyLast4: string;
   readonly defaultModel: string | null;
   readonly role: LlmRole | null;
+  /** Лимит трат в µUSD (3.9, Т02.32); null — лимита нет. */
+  readonly limitAmount: number | null;
+  readonly limitPeriod: LimitPeriod;
   readonly createdAt: Date;
+}
+
+/** Расход одного запроса к модели для учёта (3.9, договор #214 7919982824, п. 3). */
+export interface SpendInput {
+  readonly connectionId: string;
+  readonly messageId: string | null;
+  readonly provider: LlmProvider;
+  readonly model: string;
+  /** Расход от поставщика; null — не вернул (обрыв, «стоп» до итога): считается оценка по знакам. */
+  readonly usage: ProviderUsage | null;
+  /** Знаков запроса и пришедшего ответа — для оценки, если usage нет. */
+  readonly inputChars: number;
+  readonly outputChars: number;
+  /** Отказ до потока: поставщик ничего не начал — сумма 0, без оценки. */
+  readonly refusedBeforeStream?: boolean;
+  readonly at: Date;
+}
+
+/** Проверка перед запросом к модели: цена модели (нужна только с лимитом) и состояние лимита. */
+export interface SpendGate {
+  readonly limit: LimitStatus | null;
+  /** Есть ли цена модели в таблице. */
+  readonly priced: boolean;
 }
 
 /** Расшифрованное подключение для адаптера модели: живёт только в памяти вызова. */
@@ -49,7 +91,10 @@ export type LlmConnectionError =
   | 'bad-url'
   | 'bad-model'
   | 'bad-role'
-  | 'main-required';
+  | 'main-required'
+  | 'bad-amount'
+  | 'bad-period'
+  | 'no-price';
 export type LlmResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: LlmConnectionError };
 
 export interface NewLlmConnection {
@@ -89,6 +134,17 @@ export interface LlmConnections {
   main(actor: JournalActor): Promise<LlmConnection | null>;
   /** Модель по умолчанию (null — снять); поставщику не звонит; запись в журнал до фиксации. */
   setDefaultModel(actor: JournalActor, id: string, model: unknown): Promise<LlmResult<LlmConnection>>;
+  /**
+   * Лимит трат (3.9): { amount µUSD, period } или null — снять. Модель по умолчанию без цены — no-price. Запись
+   * limit-changed до фиксации; тот же лимит — без записи.
+   */
+  setLimit(actor: JournalActor, id: string, limit: { readonly amount: unknown; readonly period?: unknown } | null): Promise<LlmResult<LlmConnection>>;
+  /** Состояние лимитов своих подключений на момент at (только у подключений с лимитом). */
+  limits(actor: JournalActor, at: Date): Promise<Map<string, LimitStatus>>;
+  /** Перед запросом к модели: лимит подключения на момент at и есть ли цена модели. Чужое или нет — not-found. */
+  spendStatus(actor: JournalActor, id: string, model: string, at: Date): Promise<LlmResult<SpendGate>>;
+  /** Записать расход одного запроса по цене на момент записи; возвращает сумму в µUSD. Чужое или нет — not-found. */
+  recordSpend(actor: JournalActor, input: SpendInput): Promise<LlmResult<{ amount: number; estimated: boolean }>>;
   /** Расшифровать ключ своего подключения для запроса к поставщику. Ошибки хранилища — как у create. */
   secret(actor: JournalActor, id: string): Promise<LlmResult<LlmConnectionSecret>>;
 }
@@ -102,10 +158,12 @@ interface Row {
   keyLast4: string;
   defaultModel: string | null;
   role: LlmRole | null;
+  limitAmount: string | null;
+  limitPeriod: LimitPeriod;
   createdAt: Date;
 }
 
-const COLUMNS = '"id", "ownerId", "provider", "name", "baseUrl", "keyLast4", "defaultModel", "role", "createdAt"';
+const COLUMNS = '"id", "ownerId", "provider", "name", "baseUrl", "keyLast4", "defaultModel", "role", "limitAmount", "limitPeriod", "createdAt"';
 
 const toConnection = (r: Row): LlmConnection => ({
   id: r.id,
@@ -115,6 +173,8 @@ const toConnection = (r: Row): LlmConnection => ({
   keyLast4: r.keyLast4,
   defaultModel: r.defaultModel,
   role: r.role,
+  limitAmount: r.limitAmount === null ? null : Number(r.limitAmount),
+  limitPeriod: r.limitPeriod,
   createdAt: r.createdAt,
 });
 
@@ -217,6 +277,27 @@ export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKe
   }
   const notFound = { ok: false, error: 'not-found' } as const;
 
+  async function hasPrice(q: pg.Pool | pg.PoolClient, provider: LlmProvider, model: string): Promise<boolean> {
+    return ((await q.query('SELECT 1 FROM "llm_price" WHERE "provider" = $1 AND "model" = $2', [provider, model])).rowCount ?? 0) > 0;
+  }
+
+  /** Израсходовано подключением в [start, end). */
+  async function spentIn(q: pg.Pool | pg.PoolClient, connectionId: string, start: Date, end: Date): Promise<number> {
+    const r = await q.query<{ sum: string | null }>(
+      'SELECT sum("amount") AS "sum" FROM "llm_spend" WHERE "connectionId" = $1 AND "at" >= $2 AND "at" < $3',
+      [connectionId, start, end],
+    );
+    return Number(r.rows[0]?.sum ?? 0);
+  }
+
+  async function statusOf(q: pg.Pool | pg.PoolClient, row: Row, at: Date): Promise<LimitStatus | null> {
+    if (row.limitAmount === null) return null;
+    const amount = Number(row.limitAmount);
+    const { start, end } = periodOf(at, row.limitPeriod);
+    const spent = await spentIn(q, row.id, start, end);
+    return { amount, period: row.limitPeriod, currency: SPEND_CURRENCY, spent, periodStart: start, resetsAt: end, reached: spent >= amount };
+  }
+
   return {
     async list(actor) {
       if (!isUuid(actor.id)) return [];
@@ -304,6 +385,8 @@ export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKe
         const row = await own(client, actor, id, true);
         if (row === null) return notFound;
         if (row.defaultModel === next) return { ok: true, value: toConnection(row) };
+        // С лимитом модель без цены не ставится: расход нечем считать (3.9, договор #214, п. 4).
+        if (row.limitAmount !== null && next !== null && !(await hasPrice(client, row.provider, next))) return { ok: false, error: 'no-price' };
         const r = await client.query<Row>(
           `UPDATE "llm_connection" SET "defaultModel" = $2, "updatedAt" = now() WHERE "id" = $1 RETURNING ${COLUMNS}`,
           [row.id, next],
@@ -344,6 +427,115 @@ export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKe
       if (!isUuid(actor.id)) return null;
       const r = await pool.query<Row>(`SELECT ${COLUMNS} FROM "llm_connection" WHERE "ownerId" = $1 AND "role" = 'main'`, [actor.id]);
       return r.rows[0] ? toConnection(r.rows[0]) : null;
+    },
+
+    async setLimit(actor, id, limit) {
+      let amount: number | null = null;
+      let period: LimitPeriod = 'month';
+      if (limit !== null) {
+        const a = limit.amount;
+        if (typeof a !== 'number' || !Number.isSafeInteger(a) || a < 1 || a > MAX_LIMIT) return { ok: false, error: 'bad-amount' };
+        amount = a;
+        if (limit.period !== undefined && limit.period !== null) {
+          if (!(LIMIT_PERIODS as readonly unknown[]).includes(limit.period)) return { ok: false, error: 'bad-period' };
+          period = limit.period as LimitPeriod;
+        }
+      }
+      return inTransaction(async (client): Promise<LlmResult<LlmConnection>> => {
+        const row = await own(client, actor, id, true);
+        if (row === null) return notFound;
+        const was = row.limitAmount === null ? null : Number(row.limitAmount);
+        // Снять лимит — период остаётся прежним (он без лимита ничего не значит).
+        const nextPeriod = amount === null ? row.limitPeriod : period;
+        if (was === amount && row.limitPeriod === nextPeriod) return { ok: true, value: toConnection(row) };
+        if (amount !== null && row.defaultModel !== null && !(await hasPrice(client, row.provider, row.defaultModel))) {
+          return { ok: false, error: 'no-price' };
+        }
+        const r = await client.query<Row>(
+          `UPDATE "llm_connection" SET "limitAmount" = $2, "limitPeriod" = $3, "updatedAt" = now() WHERE "id" = $1 RETURNING ${COLUMNS}`,
+          [row.id, amount, nextPeriod],
+        );
+        await journal.record({
+          action: 'llm-connection.limit-changed',
+          person: person(actor),
+          object: { type: 'llm-connection', id: row.id },
+          change: {
+            provider: { after: row.provider },
+            name: { after: row.name },
+            limit: { before: was, after: amount },
+            period: { before: row.limitPeriod, after: nextPeriod },
+          },
+        });
+        return { ok: true, value: toConnection(r.rows[0] as Row) };
+      });
+    },
+
+    async limits(actor, at) {
+      const out = new Map<string, LimitStatus>();
+      if (!isUuid(actor.id)) return out;
+      const r = await pool.query<Row>(`SELECT ${COLUMNS} FROM "llm_connection" WHERE "ownerId" = $1 AND "limitAmount" IS NOT NULL`, [actor.id]);
+      for (const row of r.rows) {
+        const s = await statusOf(pool, row, at);
+        if (s) out.set(row.id, s);
+      }
+      return out;
+    },
+
+    async spendStatus(actor, id, model, at) {
+      const row = await own(pool, actor, id);
+      if (row === null) return notFound;
+      return { ok: true, value: { limit: await statusOf(pool, row, at), priced: await hasPrice(pool, row.provider, model) } };
+    },
+
+    async recordSpend(actor, input) {
+      if (!isUuid(actor.id) || !isUuid(input.connectionId)) return notFound;
+      const row = await own(pool, actor, input.connectionId);
+      if (row === null) return notFound;
+      const pr = await pool.query(`SELECT ${PRICE_COLUMNS} FROM "llm_price" WHERE "provider" = $1 AND "model" = $2`, [input.provider, input.model]);
+      const price = pr.rows[0] ? toPrice(pr.rows[0]) : null;
+      let units: SpendUnits;
+      let estimated = false;
+      if (input.refusedBeforeStream) units = { input: 0, cached: 0, cacheWrite: 0, output: 0 };
+      else if (input.usage !== null && (input.usage.input > 0 || input.usage.output > 0)) {
+        units = unitsOf(input.provider, input.usage);
+        // Поставщик вернул только часть расхода (Anthropic присылает вход в начале потока): настоящее берётся как есть,
+        // недостающая сторона оценивается по знакам (договор, п. 3).
+        const guess = estimateUnits(input.inputChars, input.outputChars);
+        if (units.output === 0 && guess.output > 0) {
+          units = { ...units, output: guess.output };
+          estimated = true;
+        }
+        if (units.input + units.cached + units.cacheWrite === 0 && guess.input > 0) {
+          units = { ...units, input: guess.input };
+          estimated = true;
+        }
+      } else {
+        units = estimateUnits(input.inputChars, input.outputChars);
+        estimated = true;
+      }
+      const applied = price ? appliedPrice(price, units) : null;
+      const amount = applied ? costOf(units, applied) : 0;
+      await pool.query(
+        `INSERT INTO "llm_spend" ("ownerId", "connectionId", "messageId", "provider", "model", "inputUnits", "cachedUnits",
+           "cacheWriteUnits", "outputUnits", "price", "amount", "estimated", "at")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+        [
+          actor.id,
+          row.id,
+          input.messageId !== null && isUuid(input.messageId) ? input.messageId : null,
+          input.provider,
+          input.model,
+          units.input,
+          units.cached,
+          units.cacheWrite,
+          units.output,
+          applied === null ? null : JSON.stringify(applied),
+          amount,
+          estimated,
+          input.at,
+        ],
+      );
+      return { ok: true, value: { amount, estimated } };
     },
 
     async secret(actor, id) {

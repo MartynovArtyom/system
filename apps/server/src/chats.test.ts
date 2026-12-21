@@ -7,6 +7,7 @@ import { createHandler } from './app.js';
 import { CHAT_SYSTEM_PROMPT } from './chat-prompt.js';
 import {
   PersonalClosedError,
+  periodOf,
   type Agent,
   type Chat,
   type ChatError,
@@ -14,6 +15,7 @@ import {
   type ChatPage,
   type ChatResult,
   type Chats,
+  type LimitPeriod,
   type MessagePage,
   type MessagePart,
   type MessagePatch,
@@ -21,6 +23,7 @@ import {
   type ModelChoiceInput,
   type NewMessage,
   type Responder,
+  type SpendGate,
 } from '@system/db';
 import {
   CHAT_LIMITS,
@@ -34,6 +37,7 @@ import {
   type ModelGateway,
   type ModelRequest,
   type PickResult,
+  type SpendEntry,
 } from './chats.js';
 import { stubWhoAmI } from './whoami-stub.test.js';
 
@@ -142,7 +146,7 @@ class FakeStore implements Chats {
       role: m.role as ChatMessage['role'],
       authorId: m.role === 'person' ? actor.id : null,
       status: (m.status ?? 'done') as MessageStatus,
-      errorReason: null,
+      errorReason: (m.errorReason ?? null) as ChatMessage['errorReason'],
       responder: r,
       usage: { input: null, output: null, extra: null },
       formatVersion: 1,
@@ -224,6 +228,7 @@ class FakeModels implements ModelGateway {
     this.checks.push({ actor: actor.id, connectionId, model });
     if (this.checkThrows) throw this.checkThrows;
     if (!(connectionId === 'conn-bob' ? actor.id === 'bob' : actor.id === 'alice') || !this.lists.has(connectionId)) return 'unknown-connection';
+    if (this.limit && !this.priced) return 'no-price';
     return this.lists.get(connectionId)?.includes(model) ? 'ok' : 'unknown-model';
   }
   /** Подключения, к которым открыт ответ (карточка 3.8: к другому поставщику Система сама не уходит). */
@@ -241,6 +246,26 @@ class FakeModels implements ModelGateway {
       };
     }
     return (request, signal) => this.stream(request, signal);
+  }
+  /** Лимит трат (3.9) на всех подключениях; null — лимита нет. Расход каждого записанного ответа — cost µUSD. */
+  limit: { amount: number; period: LimitPeriod } | null = null;
+  priced = true;
+  cost = 1;
+  recorded: SpendEntry[] = [];
+  spendChecks: Date[] = [];
+  /** Как шов: израсходовано в периоде момента at по записям этого подключения. */
+  async spend(_actor: ChatActor, target: { connectionId: string }, at: Date): Promise<SpendGate> {
+    this.spendChecks.push(at);
+    if (!this.limit) return { limit: null, priced: this.priced };
+    const { start, end } = periodOf(at, this.limit.period, 'UTC');
+    const spent = this.recorded.filter((e) => e.target.connectionId === target.connectionId && e.at >= start && e.at < end).length * this.cost;
+    return {
+      limit: { amount: this.limit.amount, period: this.limit.period, currency: 'USD', spent, periodStart: start, resetsAt: end, reached: spent >= this.limit.amount },
+      priced: this.priced,
+    };
+  }
+  async record(_actor: ChatActor, entry: SpendEntry): Promise<void> {
+    this.recorded.push(entry);
   }
   private async *stream(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent> {
     this.requests.push(request);
@@ -955,5 +980,181 @@ describe('3.7: своя модель у чата (Т02.08, Т02.09, Т02.23, Т0
     expect(await r.json()).toEqual({ error: 'no-connection' });
     expect(store.messages.length).toBe(before);
     expect(models.requests).toHaveLength(0);
+  });
+});
+
+describe('лимит трат на подключение (3.9, договор #214 7919982824, пп. 3–6; Т02.34, Т02.37, Т02.38)', () => {
+  const put = (who: string | null, path: string, body: unknown): Promise<Response> =>
+    fetch(base + path, { method: 'PUT', body: JSON.stringify(body), headers: { ...cookie(who), origin: base, 'Content-Type': 'application/json' } });
+
+  it('каждый закончившийся ответ — в учёт: расход поставщика, знаки запроса и ответа, момент', async () => {
+    const chatId = await newChat();
+    const sent = await send(chatId, 'Привет');
+    await readAll(chatId, sent.agent.id);
+    await chats.idle();
+    expect(models.recorded).toHaveLength(1);
+    const e = must(models.recorded[0]);
+    expect(e).toMatchObject({
+      target: { connectionId: 'conn-1', provider: 'openai-compatible', model: 'stub-fast' },
+      messageId: sent.agent.id,
+      usage: { input: 10, output: 3, extra: null },
+      inputChars: CHAT_SYSTEM_PROMPT.length + 'Привет'.length,
+      outputChars: 'Привет!'.length,
+      refusedBeforeStream: false,
+    });
+    expect(e.at).toBeInstanceOf(Date);
+  });
+
+  it('без расхода от поставщика — null (шов считает оценку); отказ сразу, без текста — отказ до потока', async () => {
+    const chatId = await newChat();
+    models.end = null; // поток кончился без итога — оборван
+    const cut = await send(chatId, 'Раз');
+    await readAll(chatId, cut.agent.id);
+    await chats.idle();
+    expect(models.recorded[0]).toMatchObject({ usage: null, outputChars: 'Привет!'.length, refusedBeforeStream: false });
+
+    models.failing = { connectionId: 'conn-1', reason: 'no-funds' };
+    const refused = await send(chatId, 'Два');
+    expect((await readAll(chatId, refused.agent.id)).last).toMatchObject({ status: 'error', errorReason: 'no-funds' });
+    await chats.idle();
+    expect(models.recorded[1]).toMatchObject({ usage: null, outputChars: 0, refusedBeforeStream: true });
+  });
+
+  it('стоп — расход того, что пришло, тоже в учёт', async () => {
+    const chatId = await newChat();
+    models.delayMs = 30;
+    const sent = await send(chatId);
+    await post(ALICE, `/api/chats/${chatId}/stop`);
+    await chats.idle();
+    expect(models.recorded).toHaveLength(1);
+    expect(models.recorded[0]).toMatchObject({ messageId: sent.agent.id, refusedBeforeStream: false });
+  });
+
+  it('лимит достигнут: оба сообщения сохранены, у ответа limit-reached, к поставщику ни одного запроса; в ответе — limit', async () => {
+    models.limit = { amount: 1, period: 'month' };
+    const chatId = await newChat();
+    const first = await send(chatId, 'Первый');
+    await readAll(chatId, first.agent.id);
+    await chats.idle();
+    expect(models.opened).toEqual(['conn-1']);
+
+    const r = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Второй' });
+    expect(r.status).toBe(202);
+    const body = (await r.json()) as Sent & { agent: { errorReason: string }; limit: Record<string, unknown> };
+    expect(body.agent).toMatchObject({ status: 'error', errorReason: 'limit-reached', provider: 'openai-compatible', model: 'stub-fast' });
+    expect(body.limit).toMatchObject({ amount: 1, period: 'month', currency: 'USD', spent: 1, reached: true });
+    expect(typeof body.limit['periodStart']).toBe('string');
+    expect(typeof body.limit['resetsAt']).toBe('string');
+    // Ни запроса к поставщику, ни к другому подключению; учёт не растёт.
+    expect(models.opened).toEqual(['conn-1']);
+    expect(models.requests).toHaveLength(1);
+    expect(models.recorded).toHaveLength(1);
+    const saved = store.messages.filter((m) => m.chatId === chatId);
+    expect(saved.map((m) => [m.role, m.status, m.errorReason])).toEqual([
+      ['person', 'done', null],
+      ['agent', 'done', null],
+      ['person', 'done', null],
+      ['agent', 'error', 'limit-reached'],
+    ]);
+    expect((await poll(chatId, body.agent.id, 0)).errorReason).toBe('limit-reached');
+    // Чат свободен: следующая отправка не «занято», а снова limit-reached.
+    const again = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Третий' });
+    expect(((await again.json()) as { agent: { errorReason: string } }).agent.errorReason).toBe('limit-reached');
+  });
+
+  it('продолжение само: лимит подняли или сняли — следующая отправка уходит к поставщику', async () => {
+    models.limit = { amount: 1, period: 'month' };
+    const chatId = await newChat();
+    await readAll(chatId, (await send(chatId)).agent.id);
+    await chats.idle();
+    expect(((await (await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'x' })).json()) as { agent: { status: string } }).agent.status).toBe('error');
+    models.limit = { amount: 2, period: 'month' };
+    const raised = await send(chatId, 'Подняли');
+    expect(raised.agent.status).toBe('streaming');
+    await readAll(chatId, raised.agent.id);
+    await chats.idle();
+    models.limit = null;
+    expect((await send(chatId, 'Сняли')).agent.status).toBe('streaming');
+    await chats.idle();
+    expect(models.requests).toHaveLength(3);
+  });
+
+  it('идущий ответ не обрывается; перерасход пишется целиком; две отправки у порога проходят обе, третья — limit-reached', async () => {
+    models.limit = { amount: 2, period: 'month' };
+    models.cost = 5;
+    models.delayMs = 20;
+    // Израсходовано 0 < 2: обе проходят без резерва (п. 6); каждая стоит 5 — перерасход 8.
+    const a = await send(await newChat(), 'А');
+    const b = await send(await newChat(), 'Б');
+    expect([a.agent.status, b.agent.status]).toEqual(['streaming', 'streaming']);
+    await chats.idle();
+    expect(models.recorded).toHaveLength(2);
+    expect(store.messages.filter((m) => m.role === 'agent').every((m) => m.status === 'done')).toBe(true);
+    const third = await post(ALICE, `/api/chats/${await newChat()}/messages`, { text: 'В' });
+    const body = (await third.json()) as { agent: { errorReason: string }; limit: { spent: number; amount: number } };
+    expect(body.agent.errorReason).toBe('limit-reached');
+    expect(body.limit).toMatchObject({ spent: 10, amount: 2 });
+  });
+
+  it('модель без цены на подключении с лимитом: отправка 409 no-price, ничего не сохраняется; выбор в чате — 400', async () => {
+    models.limit = { amount: 100, period: 'month' };
+    models.priced = false;
+    const chatId = await newChat();
+    const before = store.messages.length;
+    const r = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Есть цена?' });
+    expect([r.status, await r.json()]).toEqual([409, { error: 'no-price' }]);
+    expect(store.messages.length).toBe(before);
+    expect(models.opened).toEqual([]);
+    const choose = await put(ALICE, `/api/chats/${chatId}/model`, { connectionId: 'conn-a', model: 'model-a' });
+    expect([choose.status, await choose.json()]).toEqual([400, { error: 'no-price', field: 'model' }]);
+    const create = await post(ALICE, '/api/chats', { connectionId: 'conn-a', model: 'model-a' });
+    expect([create.status, await create.json()]).toEqual([400, { error: 'no-price', field: 'model' }]);
+    // Без лимита цена не нужна.
+    models.limit = null;
+    expect((await send(chatId)).agent.status).toBe('streaming');
+    await chats.idle();
+  });
+
+  it('граница периода по часам сервера (now): лимит достигнут 31.12 в 23:59:59 UTC, с 00:00:00 следующего дня — уходит', async () => {
+    let clock = Date.parse('2026-12-31T23:59:58.000Z');
+    const timed = createChatRoutes({ whoAmI: stubWhoAmI, store, models, pollWaitMs: POLL_MS, flushMs: FLUSH_MS, now: () => clock });
+    const srv = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats: timed }));
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    const at = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    try {
+      for (const period of ['day', 'month'] as const) {
+        models.limit = { amount: 1, period };
+        models.recorded = [];
+        models.spendChecks = [];
+        clock = Date.parse('2026-12-31T23:59:58.000Z');
+        const chatId = ((await (await post(ALICE, '/api/chats', {}, at)).json()) as { chat: { id: string } }).chat.id;
+        const first = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'До полуночи' }, at);
+        expect(first.status).toBe(202);
+        await timed.idle();
+        expect(must(models.recorded[0]).at.toISOString()).toBe('2026-12-31T23:59:58.000Z');
+
+        clock = Date.parse('2026-12-31T23:59:59.999Z');
+        const stopped = (await (await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Ещё' }, at)).json()) as {
+          agent: { errorReason: string };
+          limit: { periodStart: string; resetsAt: string };
+        };
+        expect(stopped.agent.errorReason).toBe('limit-reached');
+        expect(stopped.limit.resetsAt).toBe('2027-01-01T00:00:00.000Z');
+        expect(stopped.limit.periodStart).toBe(period === 'day' ? '2026-12-31T00:00:00.000Z' : '2026-12-01T00:00:00.000Z');
+
+        clock = Date.parse('2027-01-01T00:00:00.000Z');
+        const next = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Новый период' }, at);
+        expect(((await next.json()) as { agent: { status: string } }).agent.status).toBe('streaming');
+        await timed.idle();
+        expect(models.spendChecks.map((d) => d.toISOString())).toEqual([
+          '2026-12-31T23:59:58.000Z',
+          '2026-12-31T23:59:59.999Z',
+          '2027-01-01T00:00:00.000Z',
+        ]);
+      }
+    } finally {
+      await timed.idle();
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
   });
 });
