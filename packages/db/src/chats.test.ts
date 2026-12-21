@@ -1,6 +1,6 @@
 // Формат сообщения версии 1 (карточка 3.1, схема #183): проверка частей без базы.
 import { describe, expect, it } from 'vitest';
-import { MAX_PART_TEXT, MAX_PARTS, parseParts } from './chats.js';
+import { DEFAULT_PAGE, MAX_PAGE, MAX_PART_TEXT, MAX_PARTS, pageLimit, parseParts } from './chats.js';
 
 describe('формат сообщения, версия 1', () => {
   it('четыре вида частей принимаются как есть', () => {
@@ -31,5 +31,20 @@ describe('формат сообщения, версия 1', () => {
     ['частей больше предела', Array.from({ length: MAX_PARTS + 1 }, () => ({ type: 'text', text: 'a' }))],
   ])('%s — отказ', (_name, value) => {
     expect(parseParts(value)).toBeNull();
+  });
+});
+
+describe('размер страницы', () => {
+  it.each([
+    [undefined, DEFAULT_PAGE],
+    [Number.NaN, DEFAULT_PAGE],
+    [Number.POSITIVE_INFINITY, DEFAULT_PAGE],
+    ['10', DEFAULT_PAGE],
+    [0, 1],
+    [-5, 1],
+    [7.9, 7],
+    [10_000, MAX_PAGE],
+  ])('%s → %s', (value, expected) => {
+    expect(pageLimit(value)).toBe(expected);
   });
 });

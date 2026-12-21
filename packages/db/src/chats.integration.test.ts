@@ -175,7 +175,11 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
     const named = await chats.createAgent(alice, { name: '  Помощник  ' });
     expect(named).toMatchObject({ ok: true, value: { name: 'Помощник', isDefault: false } });
     expect((await chats.listAgents(alice)).map((x) => x.isDefault)).toEqual([true, false]);
-    expect(await chats.listAgents(bob)).toEqual((await chats.listAgents(bob)).filter((x) => x.ownerId === bob.id));
+    // У другого человека агентов alice нет: свой список — только свои.
+    const bobAgents = await chats.listAgents(bob);
+    const aliceIds = (await chats.listAgents(alice)).map((x) => x.id);
+    expect(bobAgents.every((x) => x.ownerId === bob.id)).toBe(true);
+    expect(bobAgents.some((x) => aliceIds.includes(x.id))).toBe(false);
     expect(await chats.createAgent(alice, { name: '' })).toEqual({ ok: false, error: 'bad-name' });
   });
 
@@ -355,6 +359,37 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
       value: { status: 'error', errorReason: 'interrupted', parts: [{ type: 'text', text: 'обрыв' }] },
     });
   }, 60_000);
+
+  it('размер страницы NaN, бесконечность — страница по умолчанию, а не ошибка базы', async () => {
+    const list = await chats.listChats(alice, { limit: Number.NaN });
+    expect(list.ok).toBe(true);
+    const page = await chats.readMessages(alice, aliceChat, { limit: Number.POSITIVE_INFINITY });
+    expect(page.ok && page.value.messages.length).toBeGreaterThan(0);
+    const nan = await chats.readMessages(alice, aliceChat, { limit: Number.NaN });
+    expect(nan.ok && nan.value.messages.length).toBeGreaterThan(0);
+  });
+
+  it('пакетная расшифровка: ошибка одного элемента или неполный ответ хранилища — KeysUnavailableError, а не чужие данные', async () => {
+    // Подмена ответа хранилища: настоящий ответ, у которого испорчен один элемент batch_results.
+    let mode: 'item-error' | 'short' = 'item-error';
+    const spoiled: typeof fetch = async (input, init) => {
+      const res = await fetch(input, init);
+      const target = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!target.includes('/decrypt/') || typeof init?.body !== 'string' || !init.body.includes('batch_input')) return res;
+      const body = (await res.json()) as { data: { batch_results: { plaintext?: string; error?: string }[] } };
+      const results = body.data.batch_results;
+      if (mode === 'item-error') results[results.length - 1] = { error: 'cipher: message authentication failed' };
+      else results.pop();
+      return new Response(JSON.stringify(body), { status: res.status, headers: res.headers });
+    };
+    const spoiledKeys = db.openPersonalKeys(journal, { address, fetch: spoiled });
+    const spoiledChats = db.openChats(journal, spoiledKeys);
+    await expect(spoiledChats.readMessages(alice, aliceChat, { limit: 5 })).rejects.toBeInstanceOf(KeysUnavailableError);
+    mode = 'short';
+    await expect(spoiledChats.readMessages(alice, aliceChat, { limit: 5 })).rejects.toBeInstanceOf(KeysUnavailableError);
+    // Без подмены тот же запрос читается.
+    expect((await chats.readMessages(alice, aliceChat, { limit: 5 })).ok).toBe(true);
+  });
 
   it('чат на 5000 сообщений читается страницами по 200: всё по порядку, без пропусков и повторов', async () => {
     const c = await chats.createChat(alice, { title: 'длинный' });

@@ -424,6 +424,12 @@ function decodeCursor(cursor: string): { at: Date; id: string } | null {
   }
 }
 
+/** Размер страницы: не число, не конечное или вне 1…MAX_PAGE — по умолчанию или до границы (решение #183, 7906266942). */
+export function pageLimit(v: unknown): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return DEFAULT_PAGE;
+  return Math.min(Math.max(Math.trunc(v), 1), MAX_PAGE);
+}
+
 const isUniqueViolation = (err: unknown): boolean => (err as { code?: unknown } | null)?.code === '23505';
 
 export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys): Chats {
@@ -659,7 +665,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
 
     async listChats(actor, options = {}) {
       if (!isUuid(actor.id)) return { ok: true, value: { chats: [], nextCursor: null } };
-      const limit = Math.min(Math.max(Math.trunc(options.limit ?? DEFAULT_PAGE), 1), MAX_PAGE);
+      const limit = pageLimit(options.limit);
       const cursor = options.cursor === undefined ? null : decodeCursor(options.cursor);
       if (options.cursor !== undefined && cursor === null) return { ok: false, error: 'bad-cursor' };
       const master = await isMaster(pool, actor.id);
@@ -859,7 +865,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     },
 
     async readMessages(actor, chatId, options = {}) {
-      const limit = Math.min(Math.max(Math.trunc(options.limit ?? DEFAULT_PAGE), 1), MAX_PAGE);
+      const limit = pageLimit(options.limit);
       const before = options.before;
       if (before !== undefined && !(Number.isSafeInteger(before) && before > 0)) return { ok: false, error: 'bad-cursor' };
       const chat = await lookupChat(pool, actor, chatId);
