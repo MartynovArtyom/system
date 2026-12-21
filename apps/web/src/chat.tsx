@@ -644,6 +644,17 @@ function ChatPane({
     } else if (stickRef.current) el.scrollTop = el.scrollHeight;
   }, [msgs]);
 
+  // Поворот телефона или смена размера окна: кто был внизу, остаётся внизу (иначе идущий ответ уходит под поле ввода).
+  useEffect(() => {
+    const el = historyRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (stickRef.current) el.scrollTop = el.scrollHeight;
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [view]);
+
   const onScroll = (): void => {
     const el = historyRef.current;
     if (!el) return;

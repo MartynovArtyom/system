@@ -423,6 +423,26 @@ describe('Э24 чат: история', () => {
     }
   });
 
+  it('кто был внизу ленты, остаётся внизу после смены размера окна (поворот телефона)', async () => {
+    const fake = new FakeChats();
+    const chat = fake.addChat();
+    for (let i = 1; i <= 20; i++) {
+      fake.addMsg(chat.id, 'person', `вопрос ${i}`);
+      fake.addMsg(chat.id, 'agent', `ответ ${i}`);
+    }
+    const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`);
+    const gap = () =>
+      page.getByTestId('chat-history').evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight);
+    try {
+      await page.getByTestId('chat-message').first().waitFor();
+      await expect.poll(gap, { timeout: 5_000 }).toBeLessThan(2);
+      await page.setViewportSize({ width: 390, height: 600 });
+      await expect.poll(gap, { timeout: 5_000 }).toBeLessThan(2);
+    } finally {
+      await context.close();
+    }
+  });
+
   it('прокрутка к верху ленты сама подгружает раннее', async () => {
     const fake = new FakeChats();
     const chat = fake.addChat();
