@@ -112,7 +112,7 @@ describe('адреса копий (Т11.03, Т01.11)', () => {
   afterAll(async () => new Promise<void>((r) => server.close(() => r())));
 
   const as = (who: string | null, path: string, init: RequestInit = {}): Promise<Response> =>
-    fetch(base + path, { ...init, headers: { cookie: `system-stub-user=${who ?? 'nobody!'}`, ...init.headers } });
+    fetch(base + path, { ...init, headers: { cookie: `system-stub-user=${who ?? 'nobody!'}`, origin: base, ...init.headers } });
   const json = (who: string | null, path: string, method: string, body: unknown): Promise<Response> =>
     as(who, path, { method, body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } });
 
