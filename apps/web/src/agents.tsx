@@ -10,6 +10,7 @@ import {
   deleteAgentModel,
   getAgent,
   getAgents,
+  getNotificationsChatId,
   NotSignedIn,
   patchAgent,
   putAgentModel,
@@ -356,7 +357,8 @@ export function AgentScreen({ id }: { id: string }): ReactNode {
     };
   }, [id, version]);
 
-  const title = agent?.name ?? tr("agentCrumb");
+  // Имя агента уведомлений сервер хранит кодом: слово на языке смотрящего даёт экран (карточка 4.2).
+  const title = agent?.system ? tr("notifications") : (agent?.name ?? tr("agentCrumb"));
   return (
     <Page
       testId="screen-agent"
@@ -391,7 +393,8 @@ export function AgentScreen({ id }: { id: string }): ReactNode {
           </button>
         </div>
       )}
-      {view === "ready" && agent && (
+      {view === "ready" && agent?.system && <SystemAgent />}
+      {view === "ready" && agent && !agent.system && (
         <AgentPage agent={agent} setAgent={setAgent} prompt={prompt} setPrompt={setPrompt} conns={conns} />
       )}
     </Page>
@@ -399,6 +402,33 @@ export function AgentScreen({ id }: { id: string }): ReactNode {
 }
 
 type Saved = "name" | "prompt" | "model" | null;
+
+/** Агент уведомлений (4.2, Т14.04): его ведёт Система, править нечего — пояснение и ссылка на его чат. */
+function SystemAgent(): ReactNode {
+  const { tr } = useApp();
+  const [chatId, setChatId] = useState<string | null>(null);
+  useEffect(() => {
+    let on = true;
+    getNotificationsChatId().then(
+      (found) => on && setChatId(found),
+      // Не прочиталось — ссылка ведёт в «Комп»: строка чата уведомлений там.
+      (err: unknown) => {
+        signedOut(err);
+      },
+    );
+    return () => {
+      on = false;
+    };
+  }, []);
+  return (
+    <div className="notice" data-testid="agent-system">
+      <p>{tr("agentSystem")}</p>
+      <Link to={chatId ? chatPath(chatId) : COMP_PATH} testId="agent-system-chat">
+        {tr("agentSystemOpen")}
+      </Link>
+    </div>
+  );
+}
 
 function AgentPage({
   agent,

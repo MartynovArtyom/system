@@ -8,9 +8,11 @@ import { INSTALL_PATH, InstallScreen, LOGIN_PATH, LoginScreen, RECOVER_PATH, Rec
 import { applyBrand, applyLanguage } from './brand';
 import { isLang, t, type Lang } from './i18n';
 import { CHAT_PREFIX, ChatScreen, CompScreen } from './chat';
+import { DESK_PATH, DeskScreen } from './desk';
 import { JournalScreen } from './journal';
 import { MODELS_PATH } from './llm-connections';
 import { PRICES_PATH } from './llm-limits';
+import { NotificationsProvider } from './notifications-context';
 import { INVITE_PREFIX, InviteScreen, PEOPLE_PATH, PeopleScreen } from './people/screens';
 import { replace, usePath } from './router';
 import {
@@ -50,6 +52,8 @@ function route(path: string, me: Me): ReactNode {
       return <CabinetScreen />;
     case '/cabinet/comp':
       return <CompScreen />;
+    case DESK_PATH:
+      return <DeskScreen />;
     case '/cabinet/shelf':
       return <ShelfScreen />;
     case '/cabinet/settings':
@@ -245,5 +249,9 @@ function Shell({ path, lang, setLang, langFailed, onMeLang, brand, setBrand }: S
       </p>
     );
   }
-  return <AppContext.Provider value={ctx}>{screen}</AppContext.Provider>;
+  return (
+    <AppContext.Provider value={ctx}>
+      <NotificationsProvider>{screen}</NotificationsProvider>
+    </AppContext.Provider>
+  );
 }

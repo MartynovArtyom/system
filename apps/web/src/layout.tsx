@@ -1,35 +1,16 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { useApp } from './app-context';
 import type { Key } from './i18n';
-import { goBack, navigate, usePath } from './router';
+import { Link } from './link';
+import { NotificationsButton, NotificationsPanel } from './notifications';
+import { goBack } from './router';
 import { TILE_TARGET } from './tiles';
 
-/**
- * Ссылка внутри Системы: настоящий <a href>, клик без перезагрузки страницы.
- * Ссылка на страницу, где человек уже стоит, помечена aria-current="page": это отметка «вы здесь», а не действие.
- */
-export function Link(props: { to: string; className?: string; testId?: string; children: ReactNode }): ReactNode {
-  const current = usePath() === props.to;
-  return (
-    <a
-      href={props.to}
-      aria-current={current ? 'page' : undefined}
-      className={props.className}
-      data-testid={props.testId}
-      onClick={(e) => {
-        if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-        e.preventDefault();
-        navigate(props.to);
-      }}
-    >
-      {props.children}
-    </a>
-  );
-}
+export { Link };
 
 /**
- * Коридор слева (UX «Общие элементы»): «Домой», закреплённое вами, «Настройки».
- * Поиска и «Уведомлений» на этом этапе нет (договор в карточке 1.5).
+ * Коридор слева (UX «Общие элементы»): «Домой», «Уведомления» со счётчиком (карточка 4.2), закреплённое вами,
+ * «Настройки». Поиска пока нет.
  */
 function Corridor(): ReactNode {
   const { tr, tiles, brand } = useApp();
@@ -40,6 +21,7 @@ function Corridor(): ReactNode {
       <Link to="/home" className="corridor-home" testId="nav-home">
         {tr('home')}
       </Link>
+      <NotificationsButton testId="nav-notifications" />
       {pinned.length > 0 && (
         <div className="corridor-pinned" data-testid="corridor-pinned">
           <span className="label">{tr('pinnedByYou')}</span>
@@ -64,7 +46,7 @@ function Corridor(): ReactNode {
 /**
  * Коридор на телефоне (Э99): нижняя полоса из четырёх пунктов — Домой, Закреплённое, Поиск, Уведомления.
  * «Комп» в полосе нет, он внутри кабинета. «Закреплённое» открывает список снизу на пол-экрана.
- * Поиск и «Уведомления» на этапе 1 ведут на честные заглушки (сами экраны — в других этапах).
+ * «Уведомления» открывают центр уведомлений (Э22, карточка 4.2); поиск пока ведёт на честную заглушку.
  * На широком экране полоса скрыта стилями, на узком скрыт коридор слева.
  */
 function MobileNav(): ReactNode {
@@ -128,9 +110,7 @@ function MobileNav(): ReactNode {
         <Link to="/stub/search" testId="mobile-nav-search">
           {tr('search')}
         </Link>
-        <Link to="/stub/notifications" testId="mobile-nav-notifications">
-          {tr('notifications')}
-        </Link>
+        <NotificationsButton testId="mobile-nav-notifications" />
       </nav>
     </>
   );
@@ -186,6 +166,7 @@ export function Page(props: {
   return (
     <div className="shell">
       <Corridor />
+      <NotificationsPanel />
       <main className="page" data-testid={props.testId}>
         {props.back && <BackBar fallback={props.back.fallback} crumbs={props.back.crumbs} />}
         <h1 data-testid={props.titleTestId}>{props.title}</h1>

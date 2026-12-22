@@ -16,7 +16,7 @@ function currentIdx(): number {
 }
 
 export function navigate(to: string): void {
-  if (to === window.location.pathname) return;
+  if (to === window.location.pathname + window.location.search) return;
   window.history.pushState({ idx: currentIdx() + 1 } satisfies NavState, '', to);
   window.dispatchEvent(new Event(EVENT));
 }
@@ -32,16 +32,24 @@ export function goBack(fallback: string): void {
   else navigate(fallback);
 }
 
-export function usePath(): string {
-  const [path, setPath] = useState(() => window.location.pathname);
+/** Часть адреса, за которой следит экран: меняется при переходе внутри Системы и по «Назад» браузера. */
+function useLocation(read: () => string): string {
+  const [value, setValue] = useState(read);
   useEffect(() => {
-    const on = (): void => setPath(window.location.pathname);
+    const on = (): void => setValue(read());
     window.addEventListener('popstate', on);
     window.addEventListener(EVENT, on);
     return () => {
       window.removeEventListener('popstate', on);
       window.removeEventListener(EVENT, on);
     };
-  }, []);
-  return path;
+  }, [read]);
+  return value;
 }
+
+const readPath = (): string => window.location.pathname;
+const readSearch = (): string => window.location.search;
+
+export const usePath = (): string => useLocation(readPath);
+/** Строка запроса (?message= у чата): переход к другому сообщению того же чата путь не меняет. */
+export const useSearch = (): string => useLocation(readSearch);

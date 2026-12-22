@@ -21,8 +21,8 @@ import {
   getChats,
   getMessages,
   getMessageUpdates,
-  NotSignedIn,
   putChatModel,
+  putChatRead,
   sendMessage,
   stopChat,
   type Agent,
@@ -33,14 +33,14 @@ import {
   type ChatLimit,
   type MessageStatus,
   type MessagesPage,
+  type SystemEvent,
 } from "./api";
 import { AgentsBlock, agentPath } from "./agents";
 import { useApp } from "./app-context";
-import { LOGIN_PATH } from "./auth/screens";
 import type { Key } from "./i18n";
 import { Link, Page } from "./layout";
 import { MODELS_PATH } from "./llm-connections";
-import { ChatLimitLine } from "./llm-limits";
+import { ChatLimitLine, dateTime } from "./llm-limits";
 import { Markdown } from "./markdown";
 import {
   choiceError,
@@ -57,7 +57,9 @@ import {
   type ChoiceError,
   type PickerValue,
 } from "./chat-model";
-import { navigate, replace } from "./router";
+import { capped, eventLink, eventText } from "./notification-text";
+import { signedOut, useNotifications, useVisible } from "./notifications-context";
+import { navigate, replace, useSearch } from "./router";
 
 export const COMP_PATH = "/cabinet/comp";
 export const CHAT_PREFIX = "/cabinet/comp/chats/";
@@ -130,7 +132,7 @@ const textOf = (m: ChatMessage): string =>
 interface Msg {
   id: string;
   seq: number;
-  role: "person" | "agent";
+  role: ChatMessage["role"];
   status: MessageStatus;
   error: string | null;
   text: string;
@@ -143,6 +145,9 @@ interface Msg {
   /** Записи памяти, использованные в ответе (3.13), и созданные в нём агенты (3.14) — экран 3.23. */
   memoryUsed?: { ref: string; title: string }[];
   agentsCreated?: { id: string; name: string }[];
+  /** Событие Системы вместо текста (4.2) и когда оно случилось. */
+  event?: SystemEvent;
+  createdAt?: string;
 }
 
 const toMsg = (m: ChatMessage): Msg => ({
@@ -157,13 +162,17 @@ const toMsg = (m: ChatMessage): Msg => ({
   provider: m.provider,
   ...(m.memoryUsed ? { memoryUsed: m.memoryUsed } : {}),
   ...(m.agentsCreated ? { agentsCreated: m.agentsCreated } : {}),
+  ...(m.event ? { event: m.event } : {}),
+  createdAt: m.createdAt,
 });
 
-function signedOut(err: unknown): boolean {
-  if (!(err instanceof NotSignedIn)) return false;
-  replace(LOGIN_PATH);
-  return true;
-}
+/** Добавить сообщения, которых ещё нет: одно и то же может прийти и ответом на отправку, и догрузкой. */
+const addNew = (prev: Msg[], more: Msg[]): Msg[] =>
+  [...prev, ...more.filter((m) => !prev.some((x) => x.id === m.id))].sort((a, b) => a.seq - b.seq);
+
+/** Название чата: у чата уведомлений сервер хранит код, слово на языке смотрящего даёт экран (4.1, решение 7944334934). */
+const titleOf = (c: Chat, tr: (k: Key) => string): string =>
+  c.system ? tr("notifications") : (c.title ?? tr("chatUntitled"));
 
 const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
   new Promise((resolve) => {
@@ -197,7 +206,11 @@ function ChatList({
   version: number;
 }): ReactNode {
   const { tr } = useApp();
+  const { version: unreadVersion } = useNotifications();
   const [chats, setChats] = useState<Chat[] | null>(null);
+  const [system, setSystem] = useState<Chat | null>(null);
+  // Сколько страниц показано: перечитывая список, вернуть столько же, иначе «Ещё» сворачивалось бы само.
+  const pages = useRef(1);
   const [cursor, setCursor] = useState<string | null>(null);
   const [locked, setLocked] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -205,19 +218,30 @@ function ChatList({
 
   useEffect(() => {
     let alive = true;
-    getChats()
-      .then((r) => {
+    (async () => {
+      try {
+        const first = await getChats();
+        const all = [...first.chats];
+        let next = first.nextCursor;
+        for (let got = 1; next !== null && got < pages.current && alive; got++) {
+          const r = await getChats(next);
+          all.push(...r.chats.filter((c) => !all.some((x) => x.id === c.id)));
+          next = r.nextCursor;
+        }
         if (!alive) return;
-        setChats(r.chats);
-        setCursor(r.nextCursor);
-        setLocked(r.titlesLocked);
+        setChats(all);
+        setSystem(first.notifications?.chat ?? null);
+        setCursor(next);
+        setLocked(first.titlesLocked);
         setFailed(false);
-      })
-      .catch((err: unknown) => alive && !signedOut(err) && setFailed(true));
+      } catch (err) {
+        if (alive && !signedOut(err)) setFailed(true);
+      }
+    })();
     return () => {
       alive = false;
     };
-  }, [version]);
+  }, [version, unreadVersion]);
 
   const more = async (): Promise<void> => {
     if (!cursor) return;
@@ -228,6 +252,7 @@ function ChatList({
         ...r.chats.filter((c) => !(prev ?? []).some((x) => x.id === c.id)),
       ]);
       setCursor(r.nextCursor);
+      pages.current++;
     } catch (err) {
       if (!signedOut(err)) setFailed(true);
     }
@@ -239,6 +264,11 @@ function ChatList({
       data-testid="comp-chat-list"
       aria-label={tr("compMyChats")}
     >
+      {system && (
+        <p className="comp-chats">
+          <ChatLink chat={system} active={system.id === activeId} testId="comp-notifications" unreadId="comp-notifications-unread" />
+        </p>
+      )}
       <div className="comp-list-head">
         <h2>{tr("compMyChats")}</h2>
         <button
@@ -270,31 +300,7 @@ function ChatList({
         <ul className="list comp-chats">
           {chats.map((c) => (
             <li key={c.id}>
-              <a
-                href={chatPath(c.id)}
-                data-testid="comp-chat"
-                data-id={c.id}
-                aria-current={c.id === activeId ? "page" : undefined}
-                onClick={(e) => {
-                  if (
-                    e.button !== 0 ||
-                    e.metaKey ||
-                    e.ctrlKey ||
-                    e.shiftKey ||
-                    e.altKey
-                  )
-                    return;
-                  e.preventDefault();
-                  navigate(chatPath(c.id));
-                }}
-              >
-                <span className="comp-chat-title">
-                  {c.title ?? tr("chatUntitled")}
-                </span>
-                {c.runningMessageId && (
-                  <span className="hint"> · {tr("chatTyping")}</span>
-                )}
-              </a>
+              <ChatLink chat={c} active={c.id === activeId} testId="comp-chat" unreadId="comp-chat-unread" />
             </li>
           ))}
         </ul>
@@ -310,6 +316,47 @@ function ChatList({
       )}
       {creating && <CreateChat onClose={() => setCreating(false)} />}
     </aside>
+  );
+}
+
+/** Строка списка: название, «Пишет…» и отметка непрочитанного (Т14.01). */
+function ChatLink({
+  chat: c,
+  active,
+  testId,
+  unreadId,
+}: {
+  chat: Chat;
+  active: boolean;
+  testId: string;
+  unreadId: string;
+}): ReactNode {
+  const { tr } = useApp();
+  const unread = c.unread ?? 0;
+  return (
+    <a
+      href={chatPath(c.id)}
+      data-testid={testId}
+      data-id={c.id}
+      data-unread={unread}
+      aria-current={active ? "page" : undefined}
+      onClick={(e) => {
+        if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        e.preventDefault();
+        navigate(chatPath(c.id));
+      }}
+    >
+      <span className="comp-chat-title">{titleOf(c, tr)}</span>
+      {c.runningMessageId && <span className="hint"> · {tr("chatTyping")}</span>}
+      {unread > 0 && (
+        <>
+          <span className="sr-only"> {tr("unreadLabel")}: </span>
+          <span className="unread" data-testid={unreadId}>
+            {capped(unread)}
+          </span>
+        </>
+      )}
+    </a>
   );
 }
 
@@ -505,7 +552,7 @@ type View =
 type Banner = "no-model" | "closed" | "not-created" | null;
 
 /** Сообщение из адреса «?message=» (переход из журнала, 3.16/3.23): окно переписки вокруг него. */
-const focusFromUrl = (): string | null => new URLSearchParams(window.location.search).get("message");
+const focusFrom = (search: string): string | null => new URLSearchParams(search).get("message");
 
 export function ChatScreen({ id }: { id: string }): ReactNode {
   const { tr } = useApp();
@@ -514,7 +561,16 @@ export function ChatScreen({ id }: { id: string }): ReactNode {
   const [view, setView] = useState<View>("loading");
   const [listVersion, setListVersion] = useState(0);
   const onActivity = useCallback(() => setListVersion((v) => v + 1), []);
-  const title = chat ? (chat.title ?? tr("chatUntitled")) : tr("chatCrumb");
+  // Переход к другому сообщению того же чата (из центра уведомлений) открывает переписку заново вокруг него.
+  // Адрес без ?message= переписку не трогает: его ставит сама отправка сообщения.
+  const asked = focusFrom(useSearch());
+  const [pane, setPane] = useState({ id, focus: asked, n: 0 });
+  if (pane.id !== id || (asked !== null && asked !== pane.focus)) {
+    if (pane.id !== id) setChat(null);
+    setView("loading");
+    setPane({ id, focus: asked, n: pane.n + 1 });
+  } else if (asked === null && pane.focus !== null) setPane({ ...pane, focus: null });
+  const title = chat ? titleOf(chat, tr) : tr("chatCrumb");
   return (
     <Page
       testId="screen-chat"
@@ -535,9 +591,9 @@ export function ChatScreen({ id }: { id: string }): ReactNode {
           </div>
         )}
         <ChatPane
-          key={id}
+          key={pane.n}
           id={id}
-          focus={focusFromUrl()}
+          focus={asked}
           narrow={narrow}
           view={view}
           setView={setView}
@@ -570,6 +626,8 @@ function ChatPane({
   onActivity,
 }: PaneProps): ReactNode {
   const { tr, me } = useApp();
+  const { version: unreadVersion, setCounters } = useNotifications();
+  const visible = useVisible();
   const { conns, reload: reloadConns } = useConnections();
   const [chat, setChatLocal] = useState<Chat | null>(null);
   const applyChat = useCallback(
@@ -617,6 +675,25 @@ function ChatPane({
     [],
   );
 
+  /** Взять сообщение из истории (after = seq − 1): записи памяти и созданные агенты приходят только там. */
+  const reread = useCallback(
+    async (msgId: string, seq: number): Promise<void> => {
+      try {
+        const page = await getMessages(id, { after: seq - 1 }, 1);
+        const fresh = page.messages.find((x) => x.id === msgId);
+        if (fresh)
+          patch(msgId, (m) => ({
+            ...m,
+            ...(fresh.memoryUsed ? { memoryUsed: fresh.memoryUsed } : {}),
+            ...(fresh.agentsCreated ? { agentsCreated: fresh.agentsCreated } : {}),
+          }));
+      } catch (err) {
+        signedOut(err);
+      }
+    },
+    [id, patch],
+  );
+
   /** Ход ответа: «что нового» после позиции, пока ответ идёт (#186). Позицию берём только из ответов сервера. */
   const follow = useCallback(
     (msgId: string, after: number, seq: number) => {
@@ -626,12 +703,19 @@ function ChatPane({
       const signal = ctl.signal;
       const parent = alive.current.signal;
       parent.addEventListener("abort", () => ctl.abort());
+      // Вкладку скрыли или вернули: текущий запрос оборвать и спросить с того же места, сказав серверу, смотрит ли
+      // человек (4.1, п. 4). Иначе ответ, законченный при скрытой вкладке, остался бы без уведомления.
+      let request = new AbortController();
+      const onVisibility = (): void => request.abort();
+      signal.addEventListener("abort", onVisibility);
+      document.addEventListener("visibilitychange", onVisibility);
       void (async () => {
         let pos = after;
         let failures = 0;
         while (!signal.aborted) {
           try {
-            const u = await getMessageUpdates(id, msgId, pos, signal);
+            request = new AbortController();
+            const u = await getMessageUpdates(id, msgId, pos, document.visibilityState === "hidden", request.signal);
             failures = 0;
             pos = u.position;
             patch(msgId, (m) => ({
@@ -644,7 +728,9 @@ function ChatPane({
             }));
             if (u.status !== "streaming") break;
           } catch (err) {
-            if (signal.aborted || signedOut(err)) break;
+            if (signal.aborted) break;
+            if (request.signal.aborted) continue;
+            if (signedOut(err)) break;
             if (err instanceof ApiError && err.status === 404) break;
             if (err instanceof ApiError && err.status === 423) {
               setBanner("closed");
@@ -661,24 +747,13 @@ function ChatPane({
           }
         }
         followers.current.delete(msgId);
+        document.removeEventListener("visibilitychange", onVisibility);
         if (signal.aborted) return;
         onActivity();
-        // Ответ дописан: записи памяти и созданные агенты приходят только в истории — взять это сообщение (after = seq − 1).
-        try {
-          const page = await getMessages(id, { after: seq - 1 }, 1);
-          const fresh = page.messages.find((x) => x.id === msgId);
-          if (fresh)
-            patch(msgId, (m) => ({
-              ...m,
-              ...(fresh.memoryUsed ? { memoryUsed: fresh.memoryUsed } : {}),
-              ...(fresh.agentsCreated ? { agentsCreated: fresh.agentsCreated } : {}),
-            }));
-        } catch (err) {
-          signedOut(err);
-        }
+        await reread(msgId, seq);
       })();
     },
-    [id, patch, onActivity],
+    [id, patch, onActivity, reread],
   );
 
   // Загрузка чата и последней страницы истории; идущий ответ продолжает показываться (Т05.05).
@@ -773,7 +848,7 @@ function ChatPane({
       if (from === null) return null;
       const page = await getMessages(id, { after: from });
       const newer = page.messages.map(toMsg).reverse();
-      setMsgs((prev) => [...prev, ...newer.filter((m) => !prev.some((x) => x.id === m.id))]);
+      setMsgs((prev) => addNew(prev, newer));
       const next = page.nextAfter ?? null;
       setNextAfter(next);
       for (const m of newer)
@@ -844,6 +919,36 @@ function ChatPane({
   const lastAgentId =
     nextAfter === null ? (msgs.findLast((m) => m.role === "agent")?.id ?? null) : null;
 
+  // Чат на экране и вкладка видна — прочитано всё до последнего законченного сообщения (#247 7944376979 п. 6).
+  // Не записалось — чат работает, повтор при следующем поводе: новое сообщение, перемена счётчиков, возвращение на вкладку.
+  const lastDone = msgs.findLast((m) => m.role !== "person" && m.status !== "streaming")?.id ?? null;
+  const readUpTo = useRef<string | null>(null);
+  useEffect(() => {
+    if (view !== "ready" || !visible || lastDone === null || readUpTo.current === lastDone) return;
+    putChatRead(id, lastDone).then(
+      (counters) => {
+        readUpTo.current = lastDone;
+        setCounters(counters);
+        onActivity();
+      },
+      (err: unknown) => {
+        signedOut(err);
+      },
+    );
+  }, [id, view, visible, lastDone, unreadVersion, setCounters, onActivity]);
+
+  // Счётчики изменились, пока чат открыт: в нём могло появиться новое (событие Системы, ответ на вопрос из другой вкладки).
+  const lastSeq = msgs.at(-1)?.seq ?? 0;
+  const quiet = view === "ready" && nextAfter === null && !running && !sending;
+  const caughtUp = useRef(unreadVersion);
+  useEffect(() => {
+    if (!quiet || caughtUp.current === unreadVersion) return;
+    caughtUp.current = unreadVersion;
+    loadNewer(lastSeq).catch((err: unknown) => {
+      signedOut(err);
+    });
+  }, [quiet, unreadVersion, lastSeq, loadNewer]);
+
   const send = async (): Promise<void> => {
     const text = input;
     if (text.trim() === "") {
@@ -863,8 +968,7 @@ function ChatPane({
       setBanner(null);
       setInput("");
       stickRef.current = true;
-      setMsgs((prev) => [
-        ...prev,
+      setMsgs((prev) => addNew(prev, [
         {
           id: r.person.id,
           seq: r.person.seq,
@@ -887,11 +991,13 @@ function ChatPane({
           model: r.agent.model,
           provider: r.agent.provider,
           ...(r.limit ? { limit: r.limit } : {}),
+          ...(r.agent.event ? { event: r.agent.event } : {}),
         },
-      ]);
+      ]));
       // Лимит достигнут (3.9: ответ 202): к поставщику запроса не было — следить не за чем.
-      if (r.agent.status !== "error") follow(r.agent.id, 0, r.agent.seq);
-      else reloadConns();
+      if (r.agent.status === "error") reloadConns();
+      // Чат уведомлений: ответ готов сразу (событием), модель не зовут.
+      else if (r.agent.status === "streaming") follow(r.agent.id, 0, r.agent.seq);
       onActivity();
     } catch (err) {
       if (signedOut(err)) return;
@@ -970,20 +1076,23 @@ function ChatPane({
       className="comp-main chat"
       data-testid="chat-page"
       data-chat-id={id}
+      data-system={chat?.system ?? undefined}
     >
       {back}
-      <ChatModelBar
-        chat={chat}
-        conns={conns}
-        running={running}
-        open={pickerOpen}
-        setOpen={setPickerOpen}
-        onChat={(c) => {
-          applyChat(c);
-          setSendError(null);
-          setBanner(null);
-        }}
-      />
+      {!chat?.system && (
+        <ChatModelBar
+          chat={chat}
+          conns={conns}
+          running={running}
+          open={pickerOpen}
+          setOpen={setPickerOpen}
+          onChat={(c) => {
+            applyChat(c);
+            setSendError(null);
+            setBanner(null);
+          }}
+        />
+      )}
       {focusMissing && (
         <p className="notice" role="status" data-testid="chat-focus-missing">
           {tr("chatFocusMissing")}
@@ -1013,8 +1122,8 @@ function ChatPane({
           )
         )}
         {msgs.length === 0 && (
-          <p className="empty" data-testid="chat-empty">
-            {tr("chatEmpty")}
+          <p className="empty" data-testid={chat?.system ? "chat-notifications-empty" : "chat-empty"}>
+            {tr(chat?.system ? "notificationsChatEmpty" : "chatEmpty")}
           </p>
         )}
         {msgs.map((m) => (
@@ -1208,8 +1317,10 @@ function MessageView({
   /** Сообщение, к которому перешли из журнала (3.16): подсвечено. */
   focus?: boolean;
 }): ReactNode {
-  const { tr } = useApp();
+  const { tr, lang } = useApp();
   const agent = m.role === "agent";
+  const system = m.role === "system";
+  const link = m.event ? eventLink(m.event.code) : null;
   const reason = m.status === "error" ? chatReason(m.error) : null;
   return (
     <article
@@ -1221,8 +1332,20 @@ function MessageView({
       data-focus={focus ? "true" : undefined}
       aria-current={focus ? "true" : undefined}
     >
-      <div className="chat-who">{agent ? tr("chatAgent") : tr("chatYou")}</div>
-      {agent ? (
+      <div className="chat-who">{tr(system ? "chatSystem" : agent ? "chatAgent" : "chatYou")}</div>
+      {m.event ? (
+        <div className="chat-text" data-testid="chat-message-text">
+          <p className="chat-event" data-testid="chat-event" data-code={m.event.code}>
+            {eventText(m.event, lang)}
+          </p>
+          {link && (
+            <Link to={link.to} testId="chat-event-link">
+              {tr(link.label)}
+            </Link>
+          )}
+          {system && m.createdAt && <p className="hint chat-event-time">{dateTime(m.createdAt, lang)}</p>}
+        </div>
+      ) : agent ? (
         <div className="chat-text md" data-testid="chat-message-text">
           <Markdown text={m.text} />
         </div>

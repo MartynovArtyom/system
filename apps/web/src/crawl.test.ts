@@ -16,7 +16,7 @@ import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
-const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/cabinet/settings/models', '/system', '/system/appearance'];
+const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/desk', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/cabinet/settings/models', '/system', '/system/appearance'];
 const CLICKABLE = 'a[href], button, [role="menuitem"]';
 
 /** Журнал с одной записью (карточка 2.2): у экрана Э87 есть что открыть. Право проверяют тесты сервера и ядра. */
@@ -187,6 +187,26 @@ async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicke
     const body = path === '/api/agents' && route.request().method() === 'GET' ? { agents: [agent] } : { agent: { ...agent, prompt: null } };
     return route.fulfill({ status: path === '/api/agents' && route.request().method() === 'POST' ? 201 : 200, contentType: 'application/json', body: JSON.stringify(body) });
   });
+  // Уведомления (4.2): один непрочитанный ответ и одно системное; «Отметить всё» обнуляет счётчики до следующего открытия.
+  await context.route(/\/api\/notifications(\/.*)?(\?.*)?$/, (route) => {
+    const path = new URL(route.request().url()).pathname;
+    const answer = {
+      id: 'b0000000-0000-4000-8000-000000000001',
+      kind: 'answer',
+      code: 'answer.ready',
+      params: {},
+      chat: { id: 'c0000000-0000-4000-8000-000000000001', title: 'Report', titleHidden: false, system: null },
+      messageId: 'd0000000-0000-4000-8000-000000000001',
+      createdAt: '2026-12-22T08:00:00.000Z',
+      read: false,
+    };
+    const body = path.endsWith('/counters')
+      ? { answers: 1, system: 1 }
+      : path === '/api/notifications'
+        ? { notifications: [answer], nextCursor: null }
+        : { counters: { answers: 0, system: 0 } };
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+  });
   const page = await context.newPage();
   page.setDefaultTimeout(5_000);
   const errors: string[] = [];
@@ -228,7 +248,9 @@ async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicke
       } else if (item.path.length < 2) {
         const revealed = (await controls(page)).some((x) => !keys.has(kind(x.key)));
         const pathKey = `${item.url}|${[...item.path, c.key].join('>')}`;
-        if (revealed && !queued.has(pathKey)) {
+        // Центр уведомлений (4.2) на всех экранах один и тот же: кнопка нажата на каждом, изнутри он обойдён один раз.
+        const samePanel = c.key === 'nav-notifications' && item.url !== START[0];
+        if (revealed && !samePanel && !queued.has(pathKey)) {
           queued.add(pathKey);
           queue.push({ url: item.url, path: [...item.path, c.key] });
         }
