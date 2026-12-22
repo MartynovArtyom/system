@@ -53,7 +53,10 @@ function keysWith(answer: (body: { batch_input: { ciphertext: string }[] }) => {
     most = Math.max(most, now);
     await new Promise((resolve) => setTimeout(resolve, 2));
     now -= text.length;
-    const body = JSON.parse(text) as { batch_input: { ciphertext: string }[] };
+    const body = JSON.parse(text) as { batch_input: { ciphertext: string }[]; plaintext?: string; ciphertext?: string };
+    // Одна штука: шифрование и расшифровка возвращают то же содержимое.
+    if (body.plaintext !== undefined) return reply(200, { data: { ciphertext: body.plaintext } });
+    if (body.ciphertext !== undefined) return reply(200, { data: { plaintext: body.ciphertext } });
     sent.push(body.batch_input.length);
     const r = answer(body);
     return reply(r.status, r.body);
@@ -76,6 +79,23 @@ describe('decryptPersonalMany порциями', () => {
     for (const one of got) expect(one.map((x) => Buffer.from(x.subarray(0, 2)).toString())).toEqual(items.map((x) => x.subarray(0, 2).toString()));
     expect(Math.max(...sent)).toBe(4);
     expect(most()).toBeGreaterThan(KEYS_PORTION.bytes);
+    expect(most()).toBeLessThan(KEYS_PORTION.inFlight + MB / 16);
+  });
+
+  it('одиночные шифрование и расшифровка — под тем же общим пределом, что и набор', async () => {
+    const { keys, most } = keysWith(echo);
+    const plain = Buffer.alloc((3 * MB) / 4, 'я');
+    const sealed = Buffer.from(plain.toString('base64'));
+    const set = Array.from({ length: 8 }, () => sealed);
+    const got = await Promise.all([
+      ...Array.from({ length: 8 }, () => keys.encryptPersonal(PERSON, plain)),
+      ...Array.from({ length: 8 }, () => keys.decryptPersonal(PERSON, sealed)),
+      keys.decryptPersonalMany(PERSON, set).then((x) => x[7] as Uint8Array),
+    ]);
+    for (const x of got.slice(0, 8)) expect(Buffer.from(x).equals(sealed)).toBe(true);
+    for (const x of got.slice(8, 16)) expect(Buffer.from(x).equals(plain)).toBe(true);
+    expect(Buffer.from(got[16] as Uint8Array).equals(sealed)).toBe(true);
+    expect(most()).toBeGreaterThan(KEYS_PORTION.inFlight - MB);
     expect(most()).toBeLessThan(KEYS_PORTION.inFlight + MB / 16);
   });
 
