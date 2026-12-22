@@ -1,8 +1,10 @@
 // Тест проверки шва (карточка 1.1, п. 3): сама проверка — scripts/check-db-seam.mjs.
 // Первый тест прогоняет её по всему репозиторию: нарушение шва валит «Модульные тесты» в CI.
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { checkFiles, checkRepo, codeViolations, isClientPackage, looksLikeSql, migrationViolations } from '../../../scripts/check-db-seam.mjs';
+import { checkFiles, checkRepo, codeViolations, isClientPackage, KNOWN_EXCEPTIONS, looksLikeSql, migrationViolations } from '../../../scripts/check-db-seam.mjs';
 
 const ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 
@@ -83,11 +85,52 @@ describe('миграции только добавляющие', () => {
     ['TRUNCATE', '-- Up Migration\nTRUNCATE t;'],
     ['DELETE', '-- Up Migration\nDELETE FROM t;'],
     ['UPDATE', '-- Up Migration\nUPDATE t SET a = 1;'],
+    // Карточка 3.22: псевдоним таблицы и ONLY.
+    ['UPDATE с псевдонимом', '-- Up Migration\nUPDATE t x SET a = 1;'],
+    ['UPDATE … AS псевдоним', '-- Up Migration\nUPDATE t AS x SET a = 1;'],
+    ['UPDATE схема, кавычки, AS', '-- Up Migration\nUPDATE "s"."t" AS "x" SET "a" = 1;'],
+    ['UPDATE ONLY', '-- Up Migration\nUPDATE ONLY t SET a = 1;'],
+    ['UPDATE ONLY с псевдонимом', '-- Up Migration\nupdate only "t" c set a = 1;'],
+    ['UPDATE многострочный', '-- Up Migration\nUPDATE\n  "llm_connection"\n  c\nSET "role" = \'main\';'],
     ['смена типа', '-- Up Migration\nALTER TABLE t ALTER COLUMN a TYPE text;'],
     ['SET NOT NULL', '-- Up Migration\nALTER TABLE t ALTER COLUMN a SET NOT NULL;'],
     ['нет отметки Up', 'CREATE TABLE t (id integer);'],
   ])('ловит: %s', (_n, src) => {
     expect(migrationViolations(p, src).length).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['ON UPDATE SET NULL', 'CREATE TABLE u (t_id uuid REFERENCES t (id) ON UPDATE SET NULL ON DELETE CASCADE);'],
+    ['ON UPDATE SET DEFAULT', 'CREATE TABLE u (t_id uuid REFERENCES t (id) ON UPDATE SET DEFAULT);'],
+    ['ON UPDATE CASCADE', 'CREATE TABLE u (t_id uuid REFERENCES t (id) ON UPDATE CASCADE, a text);'],
+  ])('не ловит внешний ключ: %s (карточка 3.22)', (_n, sql) => {
+    expect(migrationViolations(p, `-- Up Migration\n${sql}\n`)).toEqual([]);
+  });
+
+  describe('известные исключения (карточка 3.22)', () => {
+    const roles = 'packages/db/migrations/1797230000000_llm_connection_roles.sql';
+    const source = readFileSync(join(ROOT, roles), 'utf8');
+
+    it('одно исключение: миграция 3.6, только UPDATE, с причиной и sha256', () => {
+      expect(KNOWN_EXCEPTIONS.map((e) => [e.path, e.rule])).toEqual([[roles, 'UPDATE']]);
+      expect(KNOWN_EXCEPTIONS[0]?.sha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(KNOWN_EXCEPTIONS[0]?.reason).toContain('3.6');
+    });
+
+    it('миграция 3.6 нарушает правило по новому шаблону, но снята исключением', () => {
+      expect(migrationViolations('packages/db/migrations/1000_x.sql', source)).toEqual([
+        'packages/db/migrations/1000_x.sql: только добавляющие миграции, а здесь UPDATE',
+      ]);
+      expect(migrationViolations(roles, source)).toEqual([]);
+    });
+
+    it('изменённый на байт файл снова падает; другое нарушение в нём исключением не снимается', () => {
+      expect(migrationViolations(roles, `${source} `)).toEqual([`${roles}: только добавляющие миграции, а здесь UPDATE`]);
+      expect(migrationViolations(roles, `${source}\nDROP TABLE t;\n`)).toEqual([
+        `${roles}: только добавляющие миграции, а здесь DROP`,
+        `${roles}: только добавляющие миграции, а здесь UPDATE`,
+      ]);
+    });
   });
 
   it.each([
