@@ -160,15 +160,21 @@ test('Т02.01: неверный ключ — проверка подключен
   await ensurePersonalKey(browser);
   await signInAsMaster(page, browser);
   await clearConnections(page);
-  const added = await addConnection(page, stubA, `${BAD_KEY_PREFIX}-${Math.random().toString(36).slice(2, 10)}`);
+  // Ключ был годен при добавлении, потом поставщик его отозвал: с негодным сразу подключение не сохраняется (3.31).
+  const added = await addConnection(page, stubA, stubKey());
   expect(added.status, `подключение не добавилось (${added.text.slice(0, 200)})`).toBe(201);
   const conn = connectionOf(added);
-  for (const [what, res] of [
-    ['проверка ключа', await browserFetch(page, llmCheckApi(conn.id), { method: 'POST', ...json({}) })],
-    ['список моделей', await browserFetch(page, llmModelsApi(conn.id))],
-  ] as const) {
-    expect(res.status, `${what} с неверным ключом не 502 (${res.text.slice(0, 200)})`).toBe(502);
-    expect(parse<{ error?: string }>(res).error, `${what}: причина не «ключ неверен»`).toBe('bad-key');
+  stubA.revokeKeys(true);
+  try {
+    for (const [what, res] of [
+      ['проверка ключа', await withProviderBudget(page, () => browserFetch(page, llmCheckApi(conn.id), { method: 'POST', ...json({}) }))],
+      ['список моделей', await withProviderBudget(page, () => browserFetch(page, llmModelsApi(conn.id)))],
+    ] as const) {
+      expect(res.status, `${what} с неверным ключом не 502 (${res.text.slice(0, 200)})`).toBe(502);
+      expect(parse<{ error?: string }>(res).error, `${what}: причина не «ключ неверен»`).toBe('bad-key');
+    }
+  } finally {
+    stubA.revokeKeys(false);
   }
 });
 
@@ -1104,9 +1110,12 @@ test('Т02.12: проверка ключа называет причину от�
   const got: Record<string, string> = {};
   const leaks: string[] = [];
   for (const [kind] of CHECK_CASES) {
-    const added = await addConnection(page, stubA, `${ERR_KEY_PREFIX}${kind}-${rand()}`, `отказ ${kind}`);
+    // Негодный ключ сразу не сохраняется (3.31): этот добавлен годным и отозван потом.
+    const revoked = kind === 'invalid-key';
+    const added = await addConnection(page, stubA, revoked ? stubKey() : `${ERR_KEY_PREFIX}${kind}-${rand()}`, `отказ ${kind}`);
     expect(added.status, `${kind}: подключение не добавилось (${added.text.slice(0, 200)})`).toBe(201);
-    const res = await withProviderBudget(page, () => browserFetch(page, llmCheckApi(connectionOf(added).id), { method: 'POST', ...json({}) }));
+    stubA.revokeKeys(revoked);
+    const res = await withProviderBudget(page, () => browserFetch(page, llmCheckApi(connectionOf(added).id), { method: 'POST', ...json({}) })).finally(() => stubA.revokeKeys(false));
     got[kind] = `${res.status} ${parse<{ error?: string }>(res).error ?? ''}`;
     if (res.text.includes(RAW_PROVIDER_TEXT)) leaks.push(kind);
   }
@@ -4472,7 +4481,7 @@ test('Т02.48: после ключа Система сама ставит сре
       expect((await sendAndWait(page, await createChatApi(page), text)).text, 'после ключа агент сразу не ответил').toBe(fastAnswer(text));
       expect(stub.completions().at(-1)?.model, 'ответила не средняя модель').toBe(middle);
 
-      const own = await browserFetch(page, llmDefaultModelApi(four.id), { method: 'PUT', ...json({ model: costly }) });
+      const own = await withProviderBudget(page, () => browserFetch(page, llmDefaultModelApi(four.id), { method: 'PUT', ...json({ model: costly }) }));
       expect(own.status, `человек не сменил модель (${own.text.slice(0, 200)})`).toBe(200);
       const again = await auto(four.id, 'после выбора человека');
       expect(again.connection.defaultModel, 'Система сменила выбор человека').toBe(costly);
@@ -4485,11 +4494,56 @@ test('Т02.48: после ключа Система сама ставит сре
 
 test('Т02.48, Т02.12: ключ не подошёл — видна причина, списка и модели нет', async ({ browser, page }) => {
   await withOwnStub(page, browser, [`m-${rand()}`], async (stub) => {
-    const conn = await connectByKey(page, stub, `${BAD_KEY_PREFIX}-${rand()}`);
-    const res = await autoDefault(page, conn.id);
-    expectRefusal(res, 502, 'bad-key', undefined, 'ключ не подошёл');
-    expect(res.text.includes(RAW_PROVIDER_TEXT), 'в ответе сырой текст поставщика').toBe(false);
-    expect((await listConnections(page)).find((c) => c.id === conn.id)?.defaultModel ?? null, 'при неверном ключе поставлена модель').toBeNull();
+    // Сверх предела проверок (20 в минуту) ключ не проверен и подключение сохраняется: ждём окно и добавляем заново,
+    // под новым именем, чтобы запись той попытки не приняли за эту.
+    const addWithCheck = async (key: string): Promise<{ res: BrowserResponse; name: string }> => {
+      for (let i = 0; ; i += 1) {
+        const name = `проверка ${rand()}`;
+        const res = await addByKey(page, { key, baseUrl: stub.baseUrl, name, auto: true });
+        if (i === 2 || res.status !== 201 || parse<{ reason?: string }>(res).reason !== 'too-many') return { res, name };
+        test.info().setTimeout(test.info().timeout + 70_000);
+        await clearConnections(page);
+        await page.waitForTimeout(65_000);
+      }
+    };
+    const bad = await addWithCheck(`${BAD_KEY_PREFIX}-${rand()}`);
+    expectRefusal(bad.res, 502, 'bad-key', undefined, 'ключ не подошёл');
+    expect(bad.res.text.includes(RAW_PROVIDER_TEXT), 'в ответе сырой текст поставщика').toBe(false);
+    expect(await listConnections(page), 'подключение с негодным ключом сохранено').toEqual([]);
+
+    const good = await addWithCheck(stubKey());
+    expect(good.res.status, `годный ключ не принят (${good.res.text.slice(0, 200)})`).toBe(201);
+    const names = (await journalOf(page, 'llm-connection.created')).entries.map((e) => e.change?.['name']?.after);
+    expect(names, 'в журнале нет записи о добавлении с годным ключом').toContain(good.name);
+    expect(names, 'в журнале есть запись о добавлении с негодным ключом').not.toContain(bad.name);
+  });
+});
+
+test('Т02.48: первая проверка упёрлась в предел обращений — после «Проверить ключ» стоит средняя модель; выбор человека следующая проверка не меняет', async ({ browser, page }) => {
+  test.setTimeout(200_000);
+  const [first, second] = [`a-${rand()}`, `b-${rand()}`];
+  await withOwnStub(page, browser, [first, second], async (stub) => {
+    const used = await connectByKey(page, stub);
+    const check = (id: string) => browserFetch(page, llmCheckApi(id), { method: 'POST', ...json({}) });
+    const defaultOf = async (id: string) => (await listConnections(page)).find((c) => c.id === id)?.defaultModel ?? null;
+    let last = 0;
+    for (let i = 0; i < 25 && last !== 429; i += 1) last = (await check(used.id)).status;
+    expect(last, 'предел обращений к поставщику не наступил').toBe(429);
+
+    const added = await addByKey(page, { key: stubKey(), baseUrl: stub.baseUrl, auto: true });
+    expect(added.status, `сверх предела подключение не добавлено (${added.text.slice(0, 200)})`).toBe(201);
+    expect(parse<{ models?: unknown; reason?: string }>(added), 'не сказано, что проверка упёрлась в предел').toMatchObject({ models: null, reason: 'too-many' });
+    const conn = connectionOf(added);
+    expect(await defaultOf(conn.id), 'модель стоит, хотя проверки не было').toBeNull();
+
+    const checked = await withProviderBudget(page, () => check(conn.id));
+    expect(checked.status, `ключ не проверен (${checked.text.slice(0, 200)})`).toBe(200);
+    expect(await defaultOf(conn.id), 'после успешной проверки модель не поставлена').toBe(first);
+
+    const own = await withProviderBudget(page, () => browserFetch(page, llmDefaultModelApi(conn.id), { method: 'PUT', ...json({ model: second }) }));
+    expect(own.status, `человек не сменил модель (${own.text.slice(0, 200)})`).toBe(200);
+    expect((await withProviderBudget(page, () => check(conn.id))).status, 'повторная проверка не прошла').toBe(200);
+    expect(await defaultOf(conn.id), 'проверка сменила выбор человека').toBe(second);
   });
 });
 

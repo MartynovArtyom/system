@@ -20,6 +20,7 @@
 // как у OpenAI: { error: { message, type, code } }. В message всегда RAW_PROVIDER_TEXT: по нему тесты проверяют,
 // что сырой текст поставщика никуда не попадает.
 // - ключ ERR_KEY_PREFIX + <вид из STUB_FAILURES> + '-…' — этот отказ на любой запрос (список моделей, проверка ключа, ответ);
+// - revokeKeys(true) — поставщик отозвал все ключи: каждый запрос получает 401 invalid_api_key, пока не revokeKeys(false);
 // - failCompletions(вид) — этот отказ на каждый следующий запрос ответа, пока не снят failCompletions(null);
 //   с { afterMs } отказ приходит не сразу, а через столько миллисекунд (4.1: человек успевает уйти);
 //   вид 'no-finish' — поток с текстом, который обрывается без finish_reason и без [DONE];
@@ -94,6 +95,8 @@ export type LlmStub = {
    *  а со steps — как SLOW_MODEL: steps кусков раз в SLOW_STEP_MS (4.1: ответ, от которого успевают отойти);
    *  unlisted — отвечает, но в списке моделей её нет (3.31: имя, вписанное руками). */
   addModel(id: string, options?: { steps?: number; unlisted?: boolean }): void;
+  /** Поставщик отозвал ключи, которые раньше принимал; false — снова принимает. */
+  revokeKeys(revoked: boolean): void;
   /** Отвечать и без ключа. */
   acceptNoKey(): void;
   /** Следующий запрос ответа, в котором есть tools, получит вызов инструмента name с аргументами args (3.13).
@@ -164,6 +167,7 @@ export async function startLlmStub(): Promise<LlmStub> {
   const dropped = new Set<string>();
   const extra = new Set<string>();
   const unlisted = new Set<string>();
+  let keysRevoked = false;
   let noKeyOk = false;
   const stepsOf = new Map<string, number>([[SLOW_MODEL, SLOW_STEPS]]);
   const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
@@ -196,7 +200,7 @@ export async function startLlmStub(): Promise<LlmStub> {
     };
     calls.push(call);
 
-    if ((!key && !noKeyOk) || key.startsWith(BAD_KEY_PREFIX)) {
+    if (keysRevoked || (!key && !noKeyOk) || key.startsWith(BAD_KEY_PREFIX)) {
       sendFailure(res, 'invalid-key');
       return;
     }
@@ -335,6 +339,9 @@ export async function startLlmStub(): Promise<LlmStub> {
       extra.add(id);
       if (options?.unlisted) unlisted.add(id);
       if (options?.steps !== undefined) stepsOf.set(id, options.steps);
+    },
+    revokeKeys: (revoked) => {
+      keysRevoked = revoked;
     },
     acceptNoKey: () => {
       noKeyOk = true;
