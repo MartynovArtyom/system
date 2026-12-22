@@ -300,6 +300,60 @@ describe.skipIf(url === '')('снимок хранилища ключей в к�
     expect(st).toMatchObject({ initialized: true, sealed: true });
   });
 
+  it('хранилище принимает снимок раньше, чем применит (#264): «открыто» после ответа — не сбой; снимок не применён — загрузка повторяется; не заперлось за срок — ошибка без повтора', async () => {
+    if (!snapshotBytes) throw new Error('нет снимка из первого теста');
+    const bytes = snapshotBytes;
+    const json = (body: unknown): Response => new Response(JSON.stringify(body), { status: 200 });
+    /** fetch, который после принятой загрузки openTimes раз отвечает «открыто»; lose — первая загрузка до хранилища не доходит. */
+    const tracked = (o: { openTimes: number; lose?: boolean }) => {
+      let loads = 0;
+      let open = 0;
+      const f = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const path = String(input).split('/v1/')[1];
+        if (path === 'sys/storage/raft/snapshot-force') {
+          loads += 1;
+          if (o.lose && loads === 1) return new Response(null, { status: 204 });
+        }
+        if (path === 'sys/seal-status' && loads > 0) {
+          if (o.lose && loads === 1) return json({ initialized: true, sealed: true });
+          if (open < o.openTimes) {
+            open += 1;
+            return json({ initialized: true, sealed: false });
+          }
+        }
+        return fetch(input, init);
+      }) as typeof fetch;
+      return { fetch: f, loads: () => loads };
+    };
+    const real = async (address: string) => (await (await fetch(`${address}/v1/sys/seal-status`)).json()) as { initialized: boolean; sealed: boolean };
+    const vaults = await Promise.all([startKeys(), startKeys(), startKeys()]);
+    for (const v of vaults) containers.push(v.id);
+    const [early, lost, never] = vaults as [typeof vaults[0], typeof vaults[0], typeof vaults[0]];
+
+    await Promise.all([
+      (async () => {
+        const t = tracked({ openTimes: 3 });
+        await restoreKeysSnapshot({ address: early.address, fetch: t.fetch, retryDelayMs: 10 }, bytes);
+        expect(t.loads()).toBe(1);
+        expect(await real(early.address)).toMatchObject({ initialized: true, sealed: true });
+      })(),
+      (async () => {
+        const t = tracked({ openTimes: 0, lose: true });
+        await restoreKeysSnapshot({ address: lost.address, fetch: t.fetch, retryDelayMs: 10 }, bytes);
+        expect(t.loads()).toBe(2);
+        expect(await real(lost.address)).toMatchObject({ initialized: true, sealed: true });
+      })(),
+      (async () => {
+        const t = tracked({ openTimes: Number.POSITIVE_INFINITY });
+        const err = await restoreKeysSnapshot({ address: never.address, fetch: t.fetch, retryDelayMs: 10, sealTimeoutMs: 600 }, bytes).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(KeysRestoreFailedError);
+        expect((err as KeysRestoreFailedError).step).toBe('load');
+        expect((err as KeysRestoreFailedError).message).toContain('хранилище не заперлось');
+        expect(t.loads()).toBe(1);
+      })(),
+    ]);
+  });
+
   it('код создан до 2.13 (политика без права на снимок): снимок пропущен с причиной old-policy, личное работает', async () => {
     const c = await startKeys();
     containers.push(c.id);
