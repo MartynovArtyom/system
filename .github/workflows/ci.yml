@@ -171,6 +171,26 @@ jobs:
           docker compose down -v
           docker compose up -d --no-build --wait --wait-timeout 60
           pnpm exec playwright test tests/acceptance/stage1/totp.spec.ts tests/acceptance/stage2/journal-totp.spec.ts --workers=1
+      # Карточка 2.20 (#176), часть 2: обновление с данными. Образ прежней версии собирается из основания PR
+      # (BASE_SHA — правка main, на которую идёт PR) по его же Dockerfile, в отдельной рабочей копии; код PR в эту
+      # сборку не попадает. Тест сам поднимает отдельную установку (свой проект compose, порт 3110, свой файл пароля)
+      # из образа прежней версии, наполняет её данными, переводит на образ PR на тех же томах и сносит с томами.
+      # Основную установку (порт 3000) не трогает. В короткой проверке документов шага нет (нужен браузер).
+      - name: Сборка образа прежней версии (основание PR)
+        id: baseimage
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: |
+          base_dir="$RUNNER_TEMP/base-$BASE_SHA"
+          git worktree add --detach "$base_dir" "$BASE_SHA"
+          docker build --build-arg SYSTEM_VERSION="$BASE_SHA" -t "system:$BASE_SHA" "$base_dir"
+          git worktree remove --force "$base_dir"
+      - name: Приёмочный тест обновления с данными
+        if: ${{ !cancelled() && steps.baseimage.outcome == 'success' }}
+        env:
+          UPGRADE: '1'
+          UPGRADE_FROM_SHA: ${{ github.event.pull_request.base.sha }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: pnpm exec playwright test tests/acceptance/stage2/upgrade.spec.ts --workers=1
       - name: Журнал Системы при сбое
         if: ${{ failure() && steps.up.outcome != 'skipped' }}
         env:
