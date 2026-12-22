@@ -2963,7 +2963,9 @@ test('Т13.05: у записи журнала из своего чата мес�
   test.setTimeout(120_000);
   stubA.addModel(GPT_STUB);
   const { a } = await masterWithTwo(page, browser);
-  const title = `Заметка места ${rand()}`;
+  // Индекс (и с ним get_record) модель получает, только когда слова сообщения есть в названии записи (3.13).
+  const word = `zebra${rand()}`;
+  const title = `Заметка места ${word}`;
   const ref = `thing:${await createThingApi(page, title)}`;
   const seenModel = await seenOf(page, MODEL_CHANGED);
   const seenRead = await seenOf(page, MEMORY_READ);
@@ -2977,7 +2979,7 @@ test('Т13.05: у записи журнала из своего чата мес�
   const ids: string[] = [];
   for (let i = 1; i <= 5; i++) {
     if (i === 3) stubA.queueToolCall('get_record', { id: ref });
-    ids.push(await sendForId(page, chatId, marker(`круг ${i}`)));
+    ids.push(await sendForId(page, chatId, i === 3 ? `Что известно про ${word}?` : marker(`круг ${i}`)));
   }
   const target = ids[2]!;
   const read = await oneNewEntryWhere(page, MEMORY_READ, seenRead, (e) => valueOf(e.change?.ref) === ref, 'чтение записи в чате');
@@ -3028,10 +3030,11 @@ test('Т13.06: запись из чужого личного чата Масте
 
   const { chatId, messageId, ref, email } = await asGrantee(browser, async (other, email) => {
     await shareWith(page, conn.id, email);
-    const ref = `thing:${await createThingApi(other, `Своя заметка ${rand()}`)}`;
+    const word = `zebra${rand()}`;
+    const ref = `thing:${await createThingApi(other, `Своя заметка ${word}`)}`;
     const chatId = await createChatApi(other);
     stubA.queueToolCall('get_record', { id: ref });
-    const messageId = await sendForId(other, chatId, marker('личный чат'));
+    const messageId = await sendForId(other, chatId, `Что известно про ${word}?`);
     return { chatId, messageId, ref, email };
   });
 
