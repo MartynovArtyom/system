@@ -4,7 +4,7 @@
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, join, normalize, sep } from 'node:path';
-import { AUTH_BASE_PATH, INSTALL_PENDING_TTL_MS, LOGIN_PROVIDERS, SOCIAL_CALLBACK, SOCIAL_ERROR_CALLBACK, type Auth, type LoginProvider, type People, type Roles, type SignInLimitKind, type Things } from '@system/db';
+import { type AccessRequests, AUTH_BASE_PATH, INSTALL_PENDING_TTL_MS, LOGIN_PROVIDERS, SOCIAL_CALLBACK, SOCIAL_ERROR_CALLBACK, type Auth, type LoginProvider, type People, type Roles, type SignInLimitKind, type Things } from '@system/db';
 import {
   clientIp,
   HttpError,
@@ -21,6 +21,7 @@ import {
 import { createPeopleRoutes, INVITE_PAGE_PREFIX, isPeoplePath, type SendInviteMail } from './people.js';
 import { createThingRoutes, isThingsPath } from './things.js';
 import { createCategoryRoutes, isCategoriesPath } from './categories.js';
+import { createAccessRequestRoutes, isAccessRequestsPath } from './access-requests.js';
 import { createRoleRoutes, isRolesPath } from './roles.js';
 import { RateLimiter, RULES } from './rate-limit.js';
 import { withPageLanguage } from './static.js';
@@ -71,6 +72,8 @@ export interface RoutesOptions {
   readonly things?: Things;
   /** Роли (карточка 5.1); без шва адреса ролей отвечают 503. */
   readonly roles?: Roles;
+  /** Запросы доступа к вещам (карточка 5.5). */
+  readonly accessRequests?: AccessRequests;
   /** Отправка письма; подменяется только в тестах. */
   readonly send?: SendInviteMail;
   /** Папка собранного интерфейса (apps/web/dist): index.html и assets/. */
@@ -131,7 +134,12 @@ export function createRoutes(options: RoutesOptions): Routes {
     ...(options.send ? { send: options.send } : {}),
   });
 
-  const thingRoute = createThingRoutes({ auth, ...(options.things ? { things: options.things } : {}) });
+  const thingRoute = createThingRoutes({
+    auth,
+    ...(options.things ? { things: options.things } : {}),
+    ...(options.accessRequests ? { requests: options.accessRequests } : {}),
+  });
+  const accessRequestRoute = createAccessRequestRoutes({ auth, ...(options.accessRequests ? { requests: options.accessRequests } : {}) });
   const categoryRoute = createCategoryRoutes({ auth, ...(options.things ? { categories: options.things } : {}) });
   const roleRoute = createRoleRoutes({ auth, ...(options.roles ? { roles: options.roles } : {}) });
 
@@ -248,6 +256,7 @@ export function createRoutes(options: RoutesOptions): Routes {
     if (await thingRoute(req, res, path, method)) return;
     if (await categoryRoute(req, res, path, method)) return;
     if (await roleRoute(req, res, path, method)) return;
+    if (await accessRequestRoute(req, res, path, method)) return;
     if (path === LOGIN_PROVIDERS_PATH) {
       if (method !== 'GET') throw new HttpError(405, { error: 'method' }, { Allow: 'GET' });
       // Э01: кнопки только настроенных служб входа (Т03.02).
@@ -357,6 +366,7 @@ export function createRoutes(options: RoutesOptions): Routes {
       isThingsPath(path) ||
       isCategoriesPath(path) ||
       isRolesPath(path) ||
+      isAccessRequestsPath(path) ||
       path === LOGIN_PROVIDERS_PATH ||
       path === OWN_PASSWORD_PATH ||
       path === LOGIN_SETTINGS_PATH ||

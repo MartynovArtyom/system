@@ -49,6 +49,8 @@ export const JOURNAL_ACTIONS = [
   'thing.changed',
   'thing.access-granted',
   'thing.access-revoked',
+  'access.requested',
+  'access.denied',
   'category.created',
   'category.changed',
   'category.deleted',

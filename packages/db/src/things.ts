@@ -12,6 +12,7 @@ import {
   type Access,
   type CategoryTree,
 } from './access.js';
+import { answerRequest, lockOpenRequest } from './access-answer.js';
 import { createCategories, type Categories } from './categories.js';
 import { isUuid as isUuidText, likePattern, type FieldChange, type Journal, type JournalActor } from './journal.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
@@ -110,9 +111,15 @@ export interface Things extends Categories {
    * ещё и тот, кто вещь открывает и вправе их присваивать (Т16.32); список — из видимых ему, прочие остаются.
    */
   update(actor: JournalActor, id: string, patch: ThingPatch): Promise<ThingResult<Thing>>;
-  /** Поделиться вещью с человеком; права как у update. Пишется в журнал (thing.access-granted), если доступа не было. */
+  /**
+   * Поделиться вещью с человеком; права — автор и Мастер. Пишется в журнал (thing.access-granted), если доступа не было.
+   * Человек просил доступ — это выдача по его запросу (5.5).
+   */
   share(actor: JournalActor, id: string, personId: string): Promise<ThingResult<void>>;
-  /** Забрать доступ; права как у update. Пишется в журнал (thing.access-revoked), если доступ был. */
+  /**
+   * Забрать доступ: автор и Мастер — любой, роль с правом на категорию — выданный по запросу (Т11.34). Пишется в журнал
+   * (thing.access-revoked), если доступ был.
+   */
   unshare(actor: JournalActor, id: string, personId: string): Promise<ThingResult<void>>;
   /** Правило «кто открывает» для одной вещи (то же условие, что у get, list и изменений). */
   canOpen(personId: string, thingId: string): Promise<boolean>;
@@ -178,6 +185,29 @@ export function opens(t: string, viewer: string, master: string): string {
         JOIN "role_category" rc ON rc."categoryId" = up.id
         JOIN "person_role" pr ON pr."roleId" = rc."roleId" AND pr."userId" = ${viewer}
       ))
+    ))
+  ))`;
+}
+
+/**
+ * Кто вправе дать доступ к вещи по запросу и забрать его (Т11.34): автор, Мастер и человек, чья роль открывает вещь по
+ * категории и вправе присваивать категории, — то же чтение «роли с правом на категорию», что у «делиться» в 5.1
+ * (решение #253 7945596812, п. 1). Личное по происхождению и системное не выдаёт никто.
+ */
+export function grants(t: string, viewer: string, master: string): string {
+  return `(NOT ${t}."personalOrigin" AND NOT ${t}."system" AND ${t}."deletedAt" IS NULL AND (
+    ${t}."authorId" = ${viewer}
+    OR ${master}
+    OR (${t}."visibility" <> 'personal' AND EXISTS (
+      WITH RECURSIVE up(id) AS (
+        SELECT tc."categoryId" FROM "thing_category" tc WHERE tc."thingId" = ${t}."id"
+        UNION
+        SELECT c."parentId" FROM "category" c JOIN up ON c."id" = up.id WHERE c."parentId" IS NOT NULL
+      )
+      SELECT 1 FROM up
+      JOIN "role_category" rc ON rc."categoryId" = up.id
+      JOIN "role" ro ON ro."id" = rc."roleId" AND ro."canAssignCategories"
+      JOIN "person_role" pr ON pr."roleId" = rc."roleId" AND pr."userId" = ${viewer}
     ))
   ))`;
 }
@@ -505,9 +535,15 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         const who = await client.query<{ email: string }>('SELECT "email" FROM "user" WHERE "id" = $1', [personId]);
         const email = who.rows[0]?.email;
         if (email === undefined) return { ok: false, error: 'bad-person' };
+        // Человек уже просил доступ: «поделиться» — это ответ на его запрос (решение #253, п. 3).
+        const asked = await lockOpenRequest(client, found.value.id, personId);
+        if (asked !== null) {
+          await answerRequest(client, journal, actor, found.value, { ...asked, requester: { id: personId, email } }, 'granted');
+          return { ok: true, value: undefined };
+        }
         const r = await client.query(
-          'INSERT INTO "thing_access" ("thingId", "userId") VALUES ($1, $2) ON CONFLICT DO NOTHING',
-          [found.value.id, personId],
+          'INSERT INTO "thing_access" ("thingId", "userId", "grantedById") VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+          [found.value.id, personId, actor.id],
         );
         if ((r.rowCount ?? 0) > 0) {
           await journal.record({
@@ -523,21 +559,36 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
 
     async unshare(actor, id, personId) {
       return inTransaction(async (client): Promise<ThingResult<void>> => {
-        const found = await editable(client, actor, id);
-        if (!found.ok) return found;
+        await lockAccess(client, 'use');
+        const row = await lookup(client, actor.id, id, true);
+        if (row === null) return { ok: false, error: 'not-found' };
+        const master = await isMaster(client, actor.id);
+        const owner = row.authorId === actor.id || master;
+        if (!owner) {
+          const may = await client.query<{ grants: boolean }>(`SELECT ${grants('t', '$2', '$3')} AS "grants" FROM "thing" t WHERE t."id" = $1`, [row.id, actor.id, master]);
+          if (may.rows[0]?.grants !== true) return { ok: false, error: 'forbidden' };
+        }
         if (!isUuid(personId)) return { ok: false, error: 'bad-person' };
+        const given = await client.query<{ requestId: string | null }>('SELECT "requestId" FROM "thing_access" WHERE "thingId" = $1 AND "userId" = $2 FOR UPDATE', [
+          row.id,
+          personId,
+        ]);
+        const access = given.rows[0];
+        if (access === undefined) return { ok: true, value: undefined };
+        // Роль забирает только выданное по запросу (Т11.34); чем поделился автор, забирают он и Мастер.
+        if (!owner && access.requestId === null) return { ok: false, error: 'forbidden' };
         const r = await client.query<{ email: string }>(
           `DELETE FROM "thing_access" a USING "user" u
            WHERE a."thingId" = $1 AND a."userId" = $2 AND u."id" = a."userId" RETURNING u."email"`,
-          [found.value.id, personId],
+          [row.id, personId],
         );
         const email = r.rows[0]?.email;
         if (email !== undefined) {
           await journal.record({
             action: 'thing.access-revoked',
             person: person(actor),
-            object: { type: 'thing', id: found.value.id },
-            change: { 'shared-with': { before: email } },
+            object: { type: 'thing', id: row.id },
+            change: { 'shared-with': { before: email }, ...(access.requestId === null ? {} : { request: { before: access.requestId } }) },
           });
         }
         return { ok: true, value: undefined };

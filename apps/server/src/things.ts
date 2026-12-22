@@ -2,7 +2,8 @@
 // Договор адресов — в карточке #125 (и уточнение тимлида 7699443350). Право решает ядро (@system/db, Things):
 // здесь только вход, разбор запроса и перевод ответа шва в HTTP.
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { Auth, Thing, ThingError, ThingListItem, Things } from '@system/db';
+import type { AccessRequests, Auth, Thing, ThingError, ThingListItem, Things } from '@system/db';
+import { accessRequestJson, failRequest } from './access-requests.js';
 import { HttpError, readJson, requestHeaders, seamThrown, sendJson } from './http.js';
 
 export const THINGS_API = '/api/things';
@@ -15,12 +16,16 @@ export interface ThingRoutesOptions {
   readonly auth: Auth;
   /** Шов вещей; без него адреса отвечают 503. */
   readonly things?: Things;
+  /** Запросы доступа (карточка 5.5); без них закрытая вещь отвечает 403 без названия, а адреса запроса — 503. */
+  readonly requests?: AccessRequests;
 }
 
 export type ThingRoute = (req: IncomingMessage, res: ServerResponse, path: string, method: string) => Promise<boolean>;
 
 const ID = '([0-9A-Za-z-]{1,64})';
 const THING_RE = new RegExp(`^${THINGS_API}/${ID}$`);
+const GRANTS_RE = new RegExp(`^${THINGS_API}/${ID}/access$`);
+const ASK_RE = new RegExp(`^${THINGS_API}/${ID}/access-requests$`);
 const ACCESS_RE = new RegExp(`^${THINGS_API}/${ID}/access/${ID}$`);
 
 /** Ответ «нет такой вещи» один и тот же, есть она или её не видят. */
@@ -87,6 +92,11 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
     return options.things;
   }
 
+  function requests(): AccessRequests {
+    if (options.requests === undefined) throw new HttpError(503, { error: 'unavailable' });
+    return options.requests;
+  }
+
   return async (req, res, path, method) => {
     if (path === THINGS_API) {
       allow(method, ['GET', 'POST']);
@@ -103,6 +113,30 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
       const r = await store().create(actor, { kind: input.kind, title: input.title, ...input });
       if (!r.ok) fail(r.error);
       sendJson(res, 201, thingJson(r.value));
+      return true;
+    }
+
+    const ask = ASK_RE.exec(path);
+    if (ask) {
+      allow(method, ['POST']);
+      const actor = await signedIn(req);
+      // Тело не нужно, но изменяющий запрос принимается только как JSON.
+      await readJson(req);
+      const r = await requests().create(actor, ask[1] ?? '');
+      if (!r.ok) failRequest(r);
+      sendJson(res, r.value.created ? 201 : 200, { request: accessRequestJson(r.value.request) });
+      return true;
+    }
+
+    const given = GRANTS_RE.exec(path);
+    if (given) {
+      allow(method, ['GET']);
+      const actor = await signedIn(req);
+      const r = await requests().grantsOf(actor, given[1] ?? '');
+      if (!r.ok) failRequest(r);
+      sendJson(res, 200, {
+        items: r.value.map((g) => ({ person: g.person, grantedAt: g.grantedAt.toISOString(), grantedBy: g.grantedBy, byRequest: g.byRequest })),
+      });
       return true;
     }
 
@@ -125,7 +159,12 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
       if (method === 'GET') {
         const actor = await signedIn(req);
         const r = await store().get(actor, id);
-        if (!r.ok) fail(r.error);
+        if (!r.ok) {
+          // Закрытая вещь, видная названием: экрану — что закрыто и просил ли уже человек (Т11.24).
+          const closed = r.error === 'forbidden' && options.requests ? await options.requests.closed(actor, id) : null;
+          if (closed) throw new HttpError(403, { error: 'forbidden', thing: closed.thing, request: closed.request && accessRequestJson(closed.request) });
+          fail(r.error);
+        }
         sendJson(res, 200, thingJson(r.value));
         return true;
       }
