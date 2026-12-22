@@ -1,7 +1,7 @@
-import type { Browser, Locator, Page } from '@playwright/test';
+import { request as playwrightRequest, type Browser, type Locator, type Page } from '@playwright/test';
 import { expect, test } from '../../support/test';
 import { browserFetch, type BrowserResponse } from '../stage1/support/browser-api';
-import { ensureInstalled, type MasterState } from '../stage1/support/install';
+import { baseUrl, ensureInstalled, readState, withMasterCredentials, writeState, type MasterState } from '../stage1/support/install';
 import { signInAsInvitedUser } from '../stage1/support/people';
 import { CABINET_COMP, SYSTEM_SERVICES } from '../stage1/support/paths';
 import { signInAsMaster } from '../stage1/support/session';
@@ -56,10 +56,15 @@ import {
   agentPage,
   SETTINGS_MODELS,
   chatMessagesApi,
+  chatReadApi,
   chatModelApi,
   chatPage,
   chatStopApi,
   LLM_PRICES_API,
+  NOTIFICATIONS_API,
+  NOTIFICATIONS_READ_ALL_API,
+  NOTIFICATION_COUNTERS_API,
+  notificationReadApi,
   llmCheckApi,
   llmDefaultModelApi,
   llmLimitApi,
@@ -3422,4 +3427,460 @@ test('Т05.04, Т13.05: на телефоне 390 px по-украински с�
   } finally {
     await ctx.close();
   }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Карточка 4.0 (#246): уведомления и непрочитанное на сервере, карточка 4.1 (#245). Договор — 7944319771, решение тимлида —
+// 7944334934. Строки ТЗ ревизии 542: Т14.04, Т14.06 (события этапа 4), Т02.14 и серверная часть Т14.01–Т14.03, Т04.25.
+// Тесты стоят в этом файле, потому что меняют подключения Мастера и заглушку модели. Экраны — карточка 4.2.
+// «Человек смотрит в чат» — открыт или только что закончился запрос «что нового» (…/updates) без away=1; история (GET
+// …/messages) отметку не двигает, поэтому конца ответа «не глядя» тест ждёт по ней. Счётчик system Мастера может
+// вырасти из-за событий входа в соседних файлах, поэтому точные числа system сверяются только у приглашённого.
+// Не проверяются: ответ, оборванный перезапуском сервера, повтор события по истечении часа или периода — тесты
+// разработчика; процессы, скиллы, корзина, ревизор, запрос доступа и код личного (Т14.06) — свои этапы (#245, п. 9).
+
+type Unread = { answers: number; system: number };
+type NoticeEvent = { code?: string; params?: Record<string, unknown> };
+type Notice = NoticeEvent & {
+  id: string;
+  kind?: string;
+  chat?: { id?: string; title?: string | null; titleHidden?: boolean; system?: string | null };
+  messageId?: string;
+  createdAt?: string;
+  read?: boolean;
+};
+type NoticeMessage = Message & { event?: NoticeEvent | null };
+type ListedChat = ChatView & { unread?: number; system?: string | null };
+
+const BRIEF_STUB = 'stub-brief';
+const BRIEF_STEPS = 16; // 16 кусков по 250 мс — ответ около 4 с
+
+async function noticesPage(page: Page, query = ''): Promise<{ notifications: Notice[]; nextCursor?: string | null }> {
+  const res = await browserFetch(page, `${NOTIFICATIONS_API}${query}`);
+  expect(res.status, `уведомления не читаются (${res.text.slice(0, 200)})`).toBe(200);
+  return parse<{ notifications: Notice[]; nextCursor?: string | null }>(res);
+}
+
+const noticesOf = async (page: Page, query = ''): Promise<Notice[]> => (await noticesPage(page, query)).notifications;
+
+async function countersOf(page: Page): Promise<Unread> {
+  const res = await browserFetch(page, NOTIFICATION_COUNTERS_API);
+  expect(res.status, `счётчики уведомлений не читаются (${res.text.slice(0, 200)})`).toBe(200);
+  return parse<Unread>(res);
+}
+
+/** Начать с чистого листа: у человека нет непрочитанного. */
+async function readAllNotices(page: Page): Promise<void> {
+  const res = await browserFetch(page, NOTIFICATIONS_READ_ALL_API, { method: 'POST', ...json({}) });
+  expect(res.status, `«отметить всё прочитанным» не принято (${res.text.slice(0, 200)})`).toBe(200);
+  expect(parse<{ counters: Unread }>(res).counters.answers, 'после «отметить всё» остались непрочитанные ответы').toBe(0);
+}
+
+async function unreadOf(page: Page, chatId: string): Promise<number | undefined> {
+  const res = await browserFetch(page, `${CHATS_API}?limit=100`);
+  expect(res.status, 'список чатов не читается').toBe(200);
+  const chat = listOf<ListedChat>(res).find((c) => c.id === chatId);
+  expect(chat, 'чата нет в списке').toBeTruthy();
+  return chat!.unread;
+}
+
+/**
+ * Отправить и уйти, вернуть id сообщения агента. Отправка сама значит «человек здесь» ещё 5 с, а запрос с away=1 снимает
+ * это сразу; поэтому ответ должен идти дольше, чем этот запрос доходит, — модель BRIEF_STUB, не мгновенная FAST_MODEL.
+ * Конец ответа виден по истории чата, без запросов «что нового».
+ */
+async function askAndLeave(page: Page, chatId: string, text: string, status = 'done'): Promise<string> {
+  const res = await sendWithinLimit(page, chatId, text);
+  expect(res.status, `сообщение не отправлено (${res.text.slice(0, 200)})`).toBe(202);
+  const id = parse<Sent>(res).agent.id;
+  const left = await browserFetch(page, `${messageUpdatesApi(chatId, id, 0)}&away=1`);
+  expect(left.status, `«что нового» с away=1 не читается (${left.text.slice(0, 200)})`).toBe(200);
+  await expect
+    .poll(async () => (await readAllMessages(page, chatId)).find((m) => m.id === id)?.status, { message: `ответ не дошёл до состояния «${status}»`, timeout: 20_000 })
+    .toBe(status);
+  return id;
+}
+
+/** Системные события человека с кодом code, которых не было в seen, от новых к старым. */
+async function eventsOf(page: Page, code: string, seen: Set<string> = new Set()): Promise<Notice[]> {
+  return (await noticesOf(page, '?kind=system&limit=100')).filter((n) => n.code === code && !seen.has(n.id));
+}
+
+const seenEvents = async (page: Page): Promise<Set<string>> => new Set((await noticesOf(page, '?kind=system&limit=100')).map((n) => n.id));
+
+/** Дождаться ровно одного нового события code и вернуть его. */
+async function oneEvent(page: Page, code: string, seen: Set<string>, what: string): Promise<Notice> {
+  await expect.poll(async () => (await eventsOf(page, code, seen)).length, { message: `нет системного уведомления: ${what}`, timeout: 10_000 }).toBeGreaterThanOrEqual(1);
+  const got = await eventsOf(page, code, seen);
+  expect(got.length, `${what}: уведомление не одно`).toBe(1);
+  seen.add(got[0]!.id);
+  return got[0]!;
+}
+
+/** Агент и чат уведомлений человека: отдаются рядом со списками агентов и чатов. */
+async function noticeHome(page: Page): Promise<{ agentId: string; chatId: string }> {
+  const agents = await browserFetch(page, AGENTS_API);
+  expect(agents.status, 'список агентов не читается').toBe(200);
+  const home = parse<{ notifications?: { agent?: { id?: string; system?: string | null }; chatId?: string } }>(agents).notifications;
+  expect(home?.agent?.id, 'у человека нет агента уведомлений').toBeTruthy();
+  expect(home?.agent?.system, 'агент уведомлений без признака системного').toBe('notifications');
+  expect(home?.chatId, 'у агента уведомлений нет чата').toBeTruthy();
+  expect(listOf<{ id: string }>(agents).map((a) => a.id), 'агент уведомлений стоит среди рабочих агентов').not.toContain(home!.agent!.id);
+  return { agentId: home!.agent!.id!, chatId: home!.chatId! };
+}
+
+test('Т14.04: у каждого человека есть свой агент уведомлений с одним чатом вне рабочих списков — его не изменить, другим и Мастеру он не виден, на сообщение в нём модель не отвечает', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  await masterWithStub(page, browser, stubA, FAST_MODEL);
+  await asGrantee(browser, async (other) => {
+    const master = await noticeHome(page);
+    const invited = await noticeHome(other);
+    expect(invited, 'у двух людей один агент или чат уведомлений').not.toEqual(master);
+    expect(await noticeHome(other), 'агент уведомлений пересоздаётся').toEqual(invited);
+
+    for (const [who, p, own, foreign] of [
+      ['Мастер', page, master, invited],
+      ['приглашённый', other, invited, master],
+    ] as const) {
+      const chats = await browserFetch(p, CHATS_API);
+      expect(listOf<ListedChat>(chats).map((c) => c.id), `${who}: чат уведомлений стоит среди рабочих чатов`).not.toContain(own.chatId);
+      expect(parse<{ notifications?: { chat?: ListedChat } }>(chats).notifications?.chat, `${who}: чат уведомлений не отдан рядом со списком чатов`).toMatchObject({ id: own.chatId, system: 'notifications' });
+
+      for (const [what, res] of [
+        ['переименование агента', await browserFetch(p, agentApi(own.agentId), { method: 'PATCH', ...json({ name: 'Другое имя' }) })],
+        ['подсказка агента', await browserFetch(p, agentApi(own.agentId), { method: 'PATCH', ...json({ prompt: 'Другая подсказка' }) })],
+        ['возврат модели агента', await browserFetch(p, agentModelApi(own.agentId), { method: 'DELETE' })],
+        ['возврат модели чата', await browserFetch(p, chatModelApi(own.chatId), { method: 'DELETE' })],
+        ['второй чат с агентом уведомлений', await browserFetch(p, CHATS_API, { method: 'POST', ...json({ agentId: own.agentId }) })],
+      ] as const) {
+        expectRefusal(res, 409, 'system-agent', undefined, `${who}: ${what}`);
+      }
+
+      // Чужой агент и чат отвечают как несуществующие; как вещь системные не открываются никому, и самому человеку.
+      for (const [path, ghost] of [
+        [agentApi(foreign.agentId), agentApi(MISSING_ID)],
+        [`${CHATS_API}/${foreign.chatId}`, `${CHATS_API}/${MISSING_ID}`],
+        [chatMessagesApi(foreign.chatId), chatMessagesApi(MISSING_ID)],
+        ...[own.agentId, own.chatId, foreign.agentId, foreign.chatId].map((id) => [`${THINGS_API}/${id}`, `${THINGS_API}/${MISSING_ID}`] as const),
+      ] as const) {
+        const res = await browserFetch(p, path);
+        expect(res.status, `${who}: GET ${path} — не 404`).toBe(404);
+        expect(res.text, `${who}: GET ${path} отличается от ответа на несуществующее`).toBe((await browserFetch(p, ghost)).text);
+      }
+    }
+
+    // Писать в чат уведомлений можно; отвечает не модель, а готовое пояснение.
+    const calls = stubA.completions().length;
+    const text = marker('вопрос уведомлениям');
+    const sent = await sendWithinLimit(page, master.chatId, text);
+    expect(sent.status, `сообщение в чат уведомлений не принято (${sent.text.slice(0, 200)})`).toBe(202);
+    const all = (await readAllMessages(page, master.chatId)) as NoticeMessage[];
+    const at = all.findIndex((m) => textOf(m) === text);
+    expect(at, 'сообщения человека нет в чате уведомлений').toBeGreaterThanOrEqual(0);
+    const reply = all.slice(at + 1).find((m) => m.event?.code === 'chat.notifications-only');
+    expect(reply?.status, 'на сообщение нет готового пояснения «это чат уведомлений»').toBe('done');
+    expect(reply?.event?.params, 'у пояснения лишние параметры').toEqual({});
+    expect(stubA.completions().length, 'сообщение в чат уведомлений ушло модели').toBe(calls);
+  });
+});
+
+test('Т14.01, Т14.02, Т04.25: ответ, законченный без человека, — непрочитанное у своего чата и запись в уведомлениях со ссылкой на чат и сообщение; ошибка тоже, остановка — нет', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(BRIEF_STUB, { steps: BRIEF_STEPS });
+  await masterWithStub(page, browser, stubA, BRIEF_STUB);
+  await readAllNotices(page);
+  const quiet = await createChatApi(page);
+  const chatId = await createChatApi(page);
+  const messageId = await askAndLeave(page, chatId, marker('ответ без меня'));
+
+  await expect.poll(() => unreadOf(page, chatId), { message: 'у чата с новым ответом нет непрочитанного' }).toBe(1);
+  expect(await unreadOf(page, quiet), 'непрочитанное появилось у другого чата').toBe(0);
+  expect((await countersOf(page)).answers, 'счётчик ответов не 1').toBe(1);
+  const fresh = await noticesOf(page, '?kind=answer&unread=1');
+  expect(fresh.length, 'непрочитанное уведомление об ответе не одно').toBe(1);
+  const notice = fresh[0]!;
+  expect(notice, 'уведомление не о том ответе').toMatchObject({ kind: 'answer', code: 'answer.ready', params: {}, messageId, read: false });
+  expect(notice.chat?.id, 'уведомление ведёт не в тот чат').toBe(chatId);
+  expect(Number.isNaN(Date.parse(notice.createdAt ?? '')), 'у уведомления нет времени').toBe(false);
+  // Отчёт лежит в чате, второй копии нет: ни текста ответа, ни его частей в уведомлении.
+  expect(JSON.stringify(notice).includes('слово 1'), 'в уведомлении копия ответа').toBe(false);
+  // Чтение истории ничего не гасит.
+  await readAllMessages(page, chatId);
+  expect(await unreadOf(page, chatId), 'чтение истории погасило непрочитанное').toBe(1);
+
+  // Ошибка — тоже результат, о котором человек должен узнать.
+  stubA.failCompletions('server-error', { afterMs: 2_000 });
+  let failedId: string;
+  try {
+    failedId = await askAndLeave(page, chatId, marker('ответ с ошибкой'), 'error');
+  } finally {
+    stubA.failCompletions(null);
+  }
+  await expect
+    .poll(async () => (await noticesOf(page, '?kind=answer&unread=1')).map((n) => [n.code, n.messageId]), { message: 'нет уведомления об ответе с ошибкой или прежнее не прочитано своим сообщением' })
+    .toEqual([['answer.failed', failedId]]);
+  expect(await unreadOf(page, chatId), 'своё сообщение не отметило прежний ответ прочитанным').toBe(1);
+
+  // Остановленный человеком ответ уведомления не даёт.
+  const sent = await sendWithinLimit(page, quiet, marker('остановлю сам'));
+  expect(sent.status).toBe(202);
+  const stoppedId = parse<Sent>(sent).agent.id;
+  const stop = await browserFetch(page, chatStopApi(quiet), { method: 'POST', ...json({}) });
+  expect(parse<{ stopped?: boolean }>(stop).stopped, '«стоп» ответил, что ничего не шло').toBe(true);
+  await expect.poll(async () => (await readAllMessages(page, quiet)).find((m) => m.id === stoppedId)?.status).toBe('stopped');
+  expect(await unreadOf(page, quiet), 'остановленный ответ стал непрочитанным').toBe(0);
+  expect((await noticesOf(page, '?kind=answer&limit=100')).map((n) => n.messageId), 'остановленный ответ попал в уведомления').not.toContain(stoppedId);
+});
+
+test('Т14.02: ответ, законченный на глазах, уведомления не даёт, а при скрытой вкладке (away=1) — даёт', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  stubA.addModel(BRIEF_STUB, { steps: BRIEF_STEPS });
+  await masterWithStub(page, browser, stubA, BRIEF_STUB);
+  await readAllNotices(page);
+
+  const watched = await createChatApi(page);
+  expect((await sendAndWait(page, watched, marker('смотрю'))).status).toBe('done');
+  expect(await unreadOf(page, watched), 'ответ, законченный на глазах, остался непрочитанным').toBe(0);
+  expect(await countersOf(page), 'ответ, законченный на глазах, попал в счётчик').toMatchObject({ answers: 0 });
+
+  const hidden = await createChatApi(page);
+  const sent = await sendWithinLimit(page, hidden, marker('вкладка скрыта'));
+  expect(sent.status).toBe(202);
+  const messageId = parse<Sent>(sent).agent.id;
+  let after = 0;
+  for (let status = 'streaming'; status === 'streaming'; ) {
+    const res = await browserFetch(page, `${messageUpdatesApi(hidden, messageId, after)}&away=1`);
+    expect(res.status, `«что нового» с away=1 не читается (${res.text.slice(0, 200)})`).toBe(200);
+    ({ position: after, status } = parse<{ position: number; status: string }>(res));
+  }
+  await expect.poll(() => unreadOf(page, hidden), { message: 'ответ при скрытой вкладке не стал непрочитанным' }).toBe(1);
+  expect((await noticesOf(page, '?kind=answer&unread=1')).map((n) => n.messageId), 'нет уведомления об ответе при скрытой вкладке').toEqual([messageId]);
+});
+
+test('Т14.02, Т14.03: открытое гаснет везде — отметка чата, уведомления или «отметить всё»; список листается курсором, чужое уведомление — 404', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(BRIEF_STUB, { steps: BRIEF_STEPS });
+  await masterWithStub(page, browser, stubA, BRIEF_STUB);
+  await readAllNotices(page);
+  const chats: Array<{ chatId: string; messageId: string }> = [];
+  for (let i = 1; i <= 3; i++) {
+    const chatId = await createChatApi(page);
+    chats.push({ chatId, messageId: await askAndLeave(page, chatId, marker(`ответ ${i}`)) });
+  }
+  const [first, second, third] = chats as [(typeof chats)[0], (typeof chats)[0], (typeof chats)[0]];
+  await expect.poll(async () => (await countersOf(page)).answers, { message: 'три ответа не посчитаны' }).toBe(3);
+
+  // От новых к старым, страницами без повторов и пропусков.
+  const seen: Array<string | undefined> = [];
+  let cursor: string | null | undefined;
+  for (let i = 0; i < 3; i++) {
+    const got = await noticesPage(page, `?kind=answer&unread=1&limit=1${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+    expect(got.notifications.length, 'на странице не одно уведомление').toBe(1);
+    seen.push(got.notifications[0]!.messageId);
+    cursor = got.nextCursor;
+  }
+  expect(seen, 'страницы идут не от новых к старым, с повтором или пропуском').toEqual([third, second, first].map((c) => c.messageId));
+
+  // Открыл чат.
+  const read = await browserFetch(page, chatReadApi(first.chatId), { method: 'PUT', ...json({}) });
+  expect(read.status, `чат не отмечен прочитанным (${read.text.slice(0, 200)})`).toBe(200);
+  expect(parse<{ unread: number; counters: Unread }>(read), 'ответ на отметку чата не тот').toMatchObject({ unread: 0, counters: { answers: 2 } });
+  const all = await noticesOf(page, '?kind=answer&limit=100');
+  expect(all.find((n) => n.messageId === first.messageId)?.read, 'уведомление открытого чата осталось непрочитанным').toBe(true);
+
+  // Отметил уведомление — гаснет и чат.
+  const notice = all.find((n) => n.messageId === second.messageId)!;
+  await asGrantee(browser, async (other) => {
+    const foreign = await browserFetch(other, notificationReadApi(notice.id), { method: 'POST', ...json({}) });
+    const ghost = await browserFetch(other, notificationReadApi(MISSING_ID), { method: 'POST', ...json({}) });
+    expect(foreign.status, 'чужое уведомление отмечено').toBe(404);
+    expect(foreign.text, 'ответ на чужое уведомление отличается от ответа на несуществующее').toBe(ghost.text);
+    expect((await noticesOf(other, '?limit=100')).map((n) => n.id), 'в списке чужое уведомление').not.toContain(notice.id);
+  });
+  expect(await unreadOf(page, second.chatId), 'чужой человек погасил непрочитанное').toBe(1);
+  const one = await browserFetch(page, notificationReadApi(notice.id), { method: 'POST', ...json({}) });
+  expect(one.status, `уведомление не отмечено (${one.text.slice(0, 200)})`).toBe(200);
+  expect(parse<{ counters: Unread }>(one).counters.answers).toBe(1);
+  expect(await unreadOf(page, second.chatId), 'отметка уведомления не погасила чат').toBe(0);
+
+  // Отметил всё.
+  await readAllNotices(page);
+  expect(await unreadOf(page, third.chatId), '«отметить всё» не погасило чат').toBe(0);
+  expect(await noticesOf(page, '?kind=answer&unread=1'), '«отметить всё» оставило непрочитанное').toEqual([]);
+
+  for (const [query, field] of [['kind=mention', 'kind'], ['limit=0', 'limit'], ['limit=101', 'limit'], ['cursor=!', 'cursor']] as const) {
+    expectRefusal(await browserFetch(page, `${NOTIFICATIONS_API}?${query}`), 400, 'bad-request', field, `?${query}`);
+  }
+  const anon = await playwrightRequest.newContext({ baseURL: baseUrl() });
+  try {
+    for (const path of [NOTIFICATIONS_API, NOTIFICATION_COUNTERS_API]) expect((await anon.get(path)).status(), `без входа GET ${path} — не 401`).toBe(401);
+  } finally {
+    await anon.dispose();
+  }
+});
+
+test('Т14.04, Т14.06: доступ к подключению выдан, снят и пропал с подключением — каждое событие приходит получателю в чат уведомлений, а не в рабочий чат', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { master, conn, key } = await masterWithKey(page, browser);
+  const from = { id: parse<{ user: { id: string } }>(await browserFetch(page, '/api/me')).user.id, email: master.email };
+  await asGrantee(browser, async (other, email) => {
+    const home = await noticeHome(other);
+    const work = await createChatApi(other);
+    await readAllNotices(other);
+    expect(await countersOf(other), 'после «отметить всё» у человека остались непрочитанные').toEqual({ answers: 0, system: 0 });
+    const seen = await seenEvents(other);
+    const common = { name: conn.name, provider: 'openai-compatible', from };
+
+    const share = await shareWith(page, conn.id, email);
+    const granted = await oneEvent(other, 'llm-access.granted', seen, 'доступ выдан');
+    expect(granted.params, 'доступ выдан: не те параметры').toEqual({ connectionId: conn.id, ...common });
+    expect(granted, 'событие не системное или не в чате уведомлений').toMatchObject({ kind: 'system', read: false, chat: { id: home.chatId } });
+    expect(await countersOf(other), 'счётчики после первого события не те').toEqual({ answers: 0, system: 1 });
+
+    const del = await browserFetch(page, llmShareApi(conn.id, share.person?.id ?? ''), { method: 'DELETE' });
+    expect(del.status, `право не забрано (${del.text.slice(0, 200)})`).toBeLessThan(300);
+    const revoked = await oneEvent(other, 'llm-access.revoked', seen, 'доступ снят');
+    expect(revoked.params, 'доступ снят: не те параметры').toEqual({ ...common, cause: 'revoked' });
+
+    await shareWith(page, conn.id, email);
+    await oneEvent(other, 'llm-access.granted', seen, 'доступ выдан снова');
+    expect((await browserFetch(page, `${LLM_CONNECTIONS_API}/${conn.id}`, { method: 'DELETE' })).status, 'подключение не удалено').toBe(204);
+    const gone = await oneEvent(other, 'llm-access.revoked', seen, 'подключение удалено');
+    expect(gone.params, 'подключение удалено: не те параметры').toEqual({ ...common, cause: 'connection-deleted' });
+    expect(await countersOf(other), 'счётчики после четырёх событий не те').toEqual({ answers: 0, system: 4 });
+
+    // Событие — сообщение в чате уведомлений; в рабочем чате ничего.
+    const said = ((await readAllMessages(other, home.chatId)) as NoticeMessage[]).filter((m) => m.role === 'system');
+    for (const n of [granted, revoked, gone]) {
+      const m = said.find((x) => x.id === n.messageId);
+      expect(m?.event, `${n.code}: сообщения с событием нет в чате уведомлений`).toEqual({ code: n.code, params: n.params });
+      expect(m?.parts, `${n.code}: у системного сообщения есть текст`).toEqual([]);
+    }
+    expect(JSON.stringify(said).includes(key), 'в уведомлениях ключ подключения').toBe(false);
+    expect(await readAllMessages(other, work), 'системное уведомление попало в рабочий чат').toEqual([]);
+
+    // Одно прочитанное системное гасит и более ранние в том же чате.
+    const read = await browserFetch(other, notificationReadApi(revoked.id), { method: 'POST', ...json({}) });
+    expect(parse<{ counters: Unread }>(read).counters, 'отметка не погасила более ранние или погасила более поздние').toEqual({ answers: 0, system: 2 });
+  });
+});
+
+test('Т02.14, Т14.06: коллега работает на чужом ключе, а ключ неверен или деньги кончились — владельцу системное уведомление о том, кто, какой ключ и почему; повтор той же причины не шумит', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  const { conn } = await masterWithKey(page, browser);
+  await asGrantee(browser, async (other, email) => {
+    const person = { id: (await shareWith(page, conn.id, email)).person?.id, email };
+    const seen = await seenEvents(page);
+    const UNAVAILABLE = 'llm-key.unavailable';
+    const fail = async (who: Page, kind: StubFailure) => {
+      stubA.failCompletions(kind);
+      try {
+        expect((await sendAndWait(who, await createChatApi(who), marker(`отказ ${kind}`))).status, `ответ при отказе ${kind} не ошибка`).toBe('error');
+      } finally {
+        stubA.failCompletions(null);
+      }
+    };
+
+    // Свой сбой владелец видит в своём чате сам: уведомления нет.
+    await fail(page, 'invalid-key');
+    for (const [kind, reason] of [['invalid-key', 'bad-key'], ['quota-code', 'no-funds'], ['server-error', 'provider-unavailable']] as const) {
+      await fail(other, kind);
+      const event = await oneEvent(page, UNAVAILABLE, seen, `${kind} у получателя`);
+      expect(event.params, `${kind}: не те параметры`).toEqual({ connectionId: conn.id, name: conn.name, provider: 'openai-compatible', person, reason });
+      await fail(other, kind);
+      expect(await eventsOf(page, UNAVAILABLE, seen), `${kind}: повтор той же причины дал второе уведомление`).toEqual([]);
+    }
+    const all = JSON.stringify(await noticesOf(page, '?limit=100'));
+    expect(all.includes(RAW_PROVIDER_TEXT), 'в уведомлении сырой текст поставщика').toBe(false);
+    expect(await eventsOf(other, UNAVAILABLE), 'уведомление о чужом ключе пришло получателю').toEqual([]);
+  });
+});
+
+test('Т14.06: получатель упёрся в лимит — владельцу одно системное уведомление с лимитом и человеком; новая сумма лимита — новое', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  const { conn } = await masterWithKey(page, browser);
+  await setPrice(page, FAST_MODEL);
+  await asGrantee(browser, async (other, email) => {
+    const person = { id: (await shareWith(page, conn.id, email)).person?.id ?? '', email };
+    const seen = await seenEvents(page);
+    const LIMIT = 'llm-limit.reached';
+    const resetsAt = utcMonth(new Date(), 1);
+    const common = { connectionId: conn.id, name: conn.name, provider: 'openai-compatible', person, period: 'month' };
+    const chatId = await createChatApi(other);
+    const refused = async (what: string) => {
+      const sent = await sendWithinLimit(other, chatId, marker(what));
+      expect(parse<Sent & { limit?: SendLimit }>(sent).limit?.reached, `${what}: ответ не остановлен лимитом`).toBe(true);
+    };
+    const personLimit = async (amount: number) =>
+      expect((await browserFetch(page, llmShareLimitApi(conn.id, person.id), { method: 'PUT', ...json({ amount }) })).status, 'лимит человеку не поставлен').toBe(200);
+
+    await personLimit(1);
+    expect((await sendForLimit(other, chatId, marker('до лимита'))).status).toBe('done');
+    await expect
+      .poll(async () => ((await listConnections(other)).find((c) => c.id === conn.id) as SharedConnection | undefined)?.limit?.reached, { message: 'расход получателя не посчитан', timeout: 10_000 })
+      .toBe(true);
+    expect(await eventsOf(page, LIMIT, seen), 'уведомление пришло до отказа получателю').toEqual([]);
+
+    await refused('лимит человека');
+    const own = await oneEvent(page, LIMIT, seen, 'лимит человека');
+    expect({ ...own.params, resetsAt: new Date(String(own.params?.resetsAt)).toISOString() }, 'лимит человека: не те параметры').toEqual({ ...common, scope: 'person', amount: 1, resetsAt });
+    await refused('лимит человека ещё раз');
+    expect(await eventsOf(page, LIMIT, seen), 'повторный отказ по тому же лимиту дал второе уведомление').toEqual([]);
+
+    await personLimit(2);
+    await refused('новая сумма лимита');
+    expect((await oneEvent(page, LIMIT, seen, 'новая сумма лимита')).params, 'новая сумма: не те параметры').toMatchObject({ scope: 'person', amount: 2 });
+
+    // Общий лимит подключения.
+    expect((await browserFetch(page, llmShareLimitApi(conn.id, person.id), { method: 'DELETE' })).status).toBe(200);
+    await setLimit(page, conn.id, 1, 'общий лимит');
+    await refused('общий лимит');
+    expect((await oneEvent(page, LIMIT, seen, 'общий лимит')).params, 'общий лимит: не те параметры').toMatchObject({ ...common, scope: 'connection', amount: 1 });
+    expect(await eventsOf(other, LIMIT), 'уведомление о лимите владельца пришло получателю').toEqual([]);
+  });
+});
+
+test('Т14.06: уведомления безопасности — слишком много попыток входа и отзыв запасного кода — приходят Мастеру и только ему, без пароля и кода', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  await ensureInstalled(browser);
+  await signInAsMaster(page, browser);
+  await asGrantee(browser, async (other) => {
+    const seen = await seenEvents(page);
+    // Предел продукта — 20 входов в минуту на пару «адрес + почта»: почта своя, соседним тестам не мешает.
+    const email = `nobody-${rand()}@example.com`;
+    const password = `wrong-${rand()}-${rand()}`;
+    const guest = await browser.newContext({ baseURL: baseUrl() });
+    try {
+      const door = await guest.newPage();
+      await door.goto('/login');
+      let last = 0;
+      for (let i = 0; i < 45 && last !== 429; i++) {
+        last = (await browserFetch(door, '/api/auth/sign-in/email', { method: 'POST', ...json({ email, password }) })).status;
+      }
+      expect(last, 'предел попыток входа не сработал').toBe(429);
+    } finally {
+      await guest.close();
+    }
+    const limit = await oneEvent(page, 'security.sign-in-limit', seen, 'слишком много попыток входа');
+    expect(limit.params, 'попытки входа: не те параметры').toEqual({ kind: 'password', email });
+
+    // Отзыв запасного кода: новый код — сразу в состояние прогона, старый уже не действует.
+    let codes: string[] = [];
+    // Под замком: восстановление и отзыв в соседних тестах тоже дают это событие.
+    await withMasterCredentials(async () => {
+      const before = await seenEvents(page);
+      const old = readState().currentCode;
+      const res = await browserFetch(page, '/api/system/login-settings/recovery-code', { method: 'POST', ...json({}) });
+      expect(res.status, 'запасной код не отозван').toBe(200);
+      const { recoveryCode } = parse<{ recoveryCode: string }>(res);
+      writeState({ ...readState(), currentCode: recoveryCode });
+      codes = [old, recoveryCode];
+      const revoked = await oneEvent(page, 'security.recovery-code', before, 'запасной код отозван');
+      expect(revoked.params, 'запасной код: не те параметры').toEqual({ cause: 'revoked' });
+    });
+
+    const text = JSON.stringify(await noticesOf(page, '?limit=100'));
+    for (const secret of [password, ...codes]) expect(text.includes(secret), 'в уведомлениях пароль или запасной код').toBe(false);
+    expect((await noticesOf(other, '?kind=system&limit=100')).filter((n) => n.code?.startsWith('security.')), 'уведомление безопасности пришло не Мастеру').toEqual([]);
+  });
 });
