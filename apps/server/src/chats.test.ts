@@ -1450,6 +1450,31 @@ describe('память чата: пересказ длинного чата (Т0
     expect(models.recorded.filter((e) => e.messageId === sent.agent.id)).toHaveLength(2);
   });
 
+  it('в пересказ идут сообщения человека и только законченные ответы агента: оборванный и ошибочный — нет', async () => {
+    const chatId = await claudeChat();
+    await seedLong(chatId, 30, 3_000, 'кодовое слово ZEBRA-17');
+    const mark = (seq: number, status: MessageStatus, text: string) => {
+      const i = store.messages.findIndex((m) => m.chatId === chatId && m.seq === seq);
+      const m = must(store.messages[i]);
+      expect(m.role).toBe('agent');
+      store.messages[i] = { ...m, status, errorReason: status === 'error' ? 'other' : null, parts: [{ type: 'text', text: text + 'y'.repeat(2_900) }] };
+    };
+    mark(2, 'stopped', 'ОБОРВАННЫЙ-ОТВЕТ');
+    mark(4, 'error', 'ОШИБОЧНЫЙ-ОТВЕТ');
+    models.scripts = [answer('Ранее: ZEBRA-17.'), answer('ZEBRA-17.')];
+    const sent = await send(chatId, 'Какое было кодовое слово?');
+    await readAll(chatId, sent.agent.id);
+    await chats.idle();
+    const summary = allText(must(models.requests[0]));
+    expect(must(models.requests[0]).system).toContain(SUMMARY_MARK);
+    expect(summary).toContain('[1] person: кодовое слово ZEBRA-17');
+    expect(summary).toContain('[3] person: сообщение 3');
+    expect(summary).toContain('[6] agent: сообщение 6');
+    expect(summary).not.toContain('ОБОРВАННЫЙ-ОТВЕТ');
+    expect(summary).not.toContain('ОШИБОЧНЫЙ-ОТВЕТ');
+    expect(summary).not.toMatch(/\[(2|4)\] agent:/);
+  });
+
   it('пересказ отстал от окна — ответ идёт с ним и окном, после ответа пересказ догоняет и заменяется', async () => {
     const chatId = await claudeChat();
     await seedLong(chatId, 30, 3_000, 'кодовое слово ZEBRA-17');

@@ -753,6 +753,14 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       .map((m) => ({ seq: m.seq, role: m.role, text: textOf(m.parts) }));
   }
 
+  /**
+   * Сообщения для пересказа (вид запроса 7926630377, возврат робота по #236): сообщения человека и только законченные
+   * (done) ответы агента с непустым текстом — оборванный или ошибочный ответ в пересказ не идёт.
+   */
+  function summaryItems(newestFirst: readonly ChatMessage[]): HistoryItem[] {
+    return historyItems(newestFirst.filter((m) => m.role === 'person' || m.status === 'done'));
+  }
+
   /** Сообщения чата с seq в (after, before), от старых к новым; страницами назад, не больше 20 страниц. */
   async function messagesBetween(actor: ChatActor, chatId: string, after: number, before: number): Promise<HistoryItem[]> {
     const out: ChatMessage[] = [];
@@ -765,7 +773,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const oldest = r.messages[r.messages.length - 1];
       cursor = r.nextBefore !== null && oldest !== undefined && oldest.seq > after + 1 ? r.nextBefore : null;
     }
-    return historyItems(out);
+    return summaryItems(out);
   }
 
   /**
