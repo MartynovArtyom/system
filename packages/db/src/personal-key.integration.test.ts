@@ -158,6 +158,28 @@ describe.skipIf(url === '')('ключ личного на настоящих Pos
     await expect(keys.decryptPersonal(OTHER, ct)).rejects.toThrow();
   });
 
+  it('порции (2.26): набор больше предела хранилища по числу и по объёму расшифрован по порядку, хранилище живо и открыто', async () => {
+    const seal = async (text: string) => keys.encryptPersonal(PERSON, Buffer.from(text));
+    const small = await Promise.all(Array.from({ length: 30 }, (_, i) => seal(`имя ${i}`)));
+    // Одним запросом хранилище столько не принимает: больше 499 штук.
+    const many = await keys.decryptPersonalMany(PERSON, Array.from({ length: 1234 }, (_, i) => small[i % 30] as Uint8Array));
+    expect(many.map((x) => Buffer.from(x).toString())).toEqual(Array.from({ length: 1234 }, (_, i) => `имя ${i % 30}`));
+
+    // Около 30 МБ шифротекста в вызове и пять вызовов сразу; одна штука больше порции.
+    const letters = 'абвгдежз';
+    const large = await Promise.all([...letters].map((c) => seal(c.repeat(200_000))));
+    const huge = await seal('ю'.repeat(1_500_000));
+    expect(huge.length).toBeGreaterThan(3_900_000);
+    const set = [...Array.from({ length: 48 }, (_, i) => large[i % 8] as Uint8Array), huge];
+    expect(set.reduce((n, x) => n + x.length, 0)).toBeGreaterThan(25_000_000);
+    const calls = await Promise.all(Array.from({ length: 5 }, async () => (await keys.decryptPersonalMany(PERSON, set)).map((x) => `${Buffer.from(x.subarray(0, 2)).toString()}${x.length}`)));
+    const want = [...Array.from({ length: 48 }, (_, i) => `${letters[i % 8] as string}400000`), 'ю3000000'];
+    for (const got of calls) expect(got).toEqual(want);
+
+    expect(docker('inspect', container, '--format', '{{.State.Status}} {{.State.OOMKilled}} {{.RestartCount}}')).toBe('running false 0');
+    expect(await keys.state(MASTER)).toBe('open');
+  }, 120_000);
+
   it('доступ Системы — только свои операции: в управление хранилищем её токен не пускают', async () => {
     const ids = await admin.query<{ name: string; value: string }>('SELECT "name", "value" FROM "system_secret"');
     const get = (n: string): string => ids.rows.find((r) => r.name === n)?.value ?? '';
