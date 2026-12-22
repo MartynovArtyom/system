@@ -346,6 +346,11 @@ export interface Chats {
    * тот, кому чат выдан поимённо (5.5, Т11.32). По нему же журнал решает, открыто ли место записи.
    */
   transcriptOpen(actor: { readonly id: string }, chatIds: readonly string[]): Promise<ReadonlySet<string>>;
+  /**
+   * Человек открыл чужой чат, выданный ему поимённо (5.5): запись в журнал — кто, чей чат, когда; ни названия, ни текста.
+   * Свой чат не пишется. Журнал недоступен — исключение: переписку без записи не отдают.
+   */
+  recordOpened(actor: JournalActor, chatId: string): Promise<void>;
 }
 
 /**
@@ -1310,6 +1315,14 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
 
     async transcriptOpen(actor, chatIds) {
       return openTranscripts(pool, actor.id, chatIds);
+    },
+
+    async recordOpened(actor, chatId) {
+      if (!isUuid(chatId)) return;
+      const r = await pool.query<{ ownerId: string; email: string }>('SELECT c."ownerId", u."email" FROM "chat" c JOIN "user" u ON u."id" = c."ownerId" WHERE c."id" = $1', [chatId]);
+      const chat = r.rows[0];
+      if (!chat || chat.ownerId === actor.id) return;
+      await journal.record({ action: 'chat.opened', person: person(actor), object: { type: 'thing', id: chatId }, place: { chatId }, change: { owner: { after: chat.email } } });
     },
 
     async readMessages(actor, chatId, options = {}) {

@@ -348,10 +348,20 @@ describe.skipIf(url === '')('запрос доступа к вещи на нас
       await good(requests.answer(ann, r.id, 'granted'));
       expect(await reads(bob)).toEqual([chat.id]);
       expect((await good(chats.readMessages(bob, chat.id))).messages.map((m) => m.parts)).toEqual([[{ type: 'text', text: 'привет' }]]);
+      // Открытие чужого — в журнале: кто, чей, какой чат; ни названия, ни текста. Своё не пишется.
+      journal.records.length = 0;
+      await chats.recordOpened(bob, chat.id);
+      await chats.recordOpened(ann, chat.id);
+      expect(journal.records.map((x) => ({ action: x.action, by: x.person.label, object: x.object, place: x.place, change: x.change }))).toEqual([
+        { action: 'chat.opened', by: bob.email, object: { type: 'thing', id: chat.id }, place: { chatId: chat.id }, change: { owner: { after: ann.email } } },
+      ]);
       // Мастер открывает вещь, но не переписку; роль с правом — тоже.
       for (const who of [master, kim, eve]) expect(await reads(who), who.email).toEqual([]);
       expect(await reads(ann)).toEqual([...all].sort());
       expect((await chats.setChatModel(bob, chat.id, null)).ok).toBe(false);
+      // Попросить доступ к личному чату нельзя: ответ как на несуществующий.
+      expect(await requests.create(bob, personal.id)).toEqual(await requests.create(bob, MISSING));
+      expect(await requests.create(bob, personal.id)).toEqual(no('not-found'));
       // Строка доступа к личному, откуда бы ни взялась, переписку не открывает (Т08.22).
       await admin.query('INSERT INTO "thing_access" ("thingId", "userId", "grantedById") VALUES ($1, $2, $3)', [personal.id, bob.id, ann.id]);
       expect(await reads(bob)).toEqual([chat.id]);

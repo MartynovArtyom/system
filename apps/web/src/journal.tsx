@@ -34,6 +34,7 @@ export const JOURNAL_ACTIONS = [
   'llm-price.deleted',
   'thing.created',
   'chat.model-changed',
+  'chat.opened',
   'agent.changed',
   'thing.changed',
   'thing.access-granted',

@@ -298,6 +298,12 @@ class FakeStore implements Chats {
   async transcriptOpen(actor: { readonly id: string }, chatIds: readonly string[]): Promise<ReadonlySet<string>> {
     return new Set(this.chats.filter((c) => c.ownerId === actor.id && chatIds.includes(c.id)).map((c) => c.id));
   }
+  readonly opened: string[] = [];
+  journalDown = false;
+  async recordOpened(actor: ChatActor, chatId: string): Promise<void> {
+    if (this.journalDown) throw Object.assign(new Error('журнал'), { code: 'JOURNAL_UNAVAILABLE' });
+    this.opened.push(`${actor.id} ${chatId}`);
+  }
   async getMessage(actor: ChatActor, chatId: string, messageId: string): Promise<ChatResult<ChatMessage>> {
     const m = this.messages.find((x) => x.id === messageId && x.chatId === chatId && this.chatOf(actor, chatId));
     return m ? okv(m) : fail('not-found');
@@ -659,12 +665,18 @@ describe('Т11.04, Т08.22: чужой чат отвечает как несущ
     store.getChat = async (actor, id) => (id === chatId ? { ok: true, value: chat } : real.get(actor, id));
     store.transcriptOpen = async () => new Set([chatId]);
     store.readMessages = async (_actor, id, o) => real.read({ id: 'alice', email: 'alice' }, id, o);
+    // Без записи в журнал чужая переписка не отдаётся.
+    store.journalDown = true;
+    expect([await card(BOB), await page(BOB)]).toEqual([503, 503]);
+    store.journalDown = false;
     expect(await card(BOB)).toMatchObject({ canSend: false, connectionId: null, connectionMissing: false, unread: 0, runningMessageId: null });
     const seen = (await page(BOB)) as { canSend: boolean; messages: Record<string, unknown>[] };
     expect(seen.canSend).toBe(false);
     expect(seen.messages.map((m) => m['parts'])).toEqual([[{ type: 'text', text: 'ответ' }]]);
     expect(JSON.stringify(seen)).not.toMatch(/секрет|память|мысли/);
     expect(((await page(ALICE)) as typeof seen).messages[0]?.['parts']).toHaveLength(4);
+    // Карточка и лента подряд — одно открытие; своё не пишется.
+    expect(store.opened).toEqual([`bob ${chatId}`]);
     expect((await post(BOB, `/api/chats/${chatId}/messages`, { text: 'чужое' })).status).toBe(404);
     expect((await post(BOB, `/api/chats/${chatId}/stop`, {})).status).toBe(404);
     expect(models.requests).toHaveLength(0);

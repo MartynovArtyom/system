@@ -406,6 +406,7 @@ const dict = {
   'field.cause': { en: 'Cause', uk: 'Причина' },
   'field.connection': { en: 'Model connection', uk: 'Підключення до моделі' },
   'action.chat.model-changed': { en: 'Chat model changed', uk: 'Модель чату змінено' },
+  'action.chat.opened': { en: 'Someone else’s chat opened', uk: 'Відкрито чужий чат' },
   'action.agent.changed': { en: 'Agent changed', uk: 'Агента змінено' },
   // Обращение модели к инструменту «достать запись» (3.13, Т07.03): ссылка на запись и итог, без содержания.
   'action.memory.read': { en: 'Agent read a memory record', uk: 'Агент прочитав запис пам’яті' },

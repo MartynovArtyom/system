@@ -554,6 +554,9 @@ function intParam(params: URLSearchParams, name: string, min: number, max: numbe
   return n;
 }
 
+/** Чтение чужого чата одним человеком в пределах этого срока — одно открытие в журнале. */
+const OPENED_ONCE_MS = 15 * 60_000;
+
 /** Писать в чат и получать ответы может только его владелец; одно правило для отправки и признака canSend. */
 const mayWrite = (actor: ChatActor, chat: Chat): boolean => chat.ownerId === actor.id;
 
@@ -631,6 +634,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   const runs = new Map<string, Run>();
   /** Чат → id идущего ответа (или 'reserved' на время проверок отправки). */
   const busyChats = new Map<string, string>();
+  /** Когда человек последний раз открыл чужой чат (ключ — человек и чат): чтобы не писать в журнал каждую страницу. */
+  const openedAt = new Map<string, number>();
   /** Человек → число идущих ответов (с учётом резерва). */
   const runningOf = new Map<string, number>();
   /** Закончившийся ответ чата, которого ещё нет в базе: следующая отправка его ждёт (3.24). */
@@ -1518,7 +1523,19 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   /** Чат, переписку которого человек читает: свой или выданный ему поимённо (5.5, Т11.32); прочие — как несуществующий. */
   async function readableChat(actor: ChatActor, chatId: string): Promise<Chat> {
     if (!(await store().transcriptOpen(actor, [chatId])).has(chatId)) throw new HttpError(404, NOT_FOUND);
-    return ok(await store().getChat(actor, chatId));
+    const chat = ok(await store().getChat(actor, chatId));
+    if (chat.ownerId !== actor.id) await noteOpened(actor, chatId);
+    return chat;
+  }
+
+  /** Открыт чужой чат — запись в журнал до ответа. Карточка, лента и её страницы за 15 минут — одно открытие. */
+  async function noteOpened(actor: ChatActor, chatId: string): Promise<void> {
+    const key = `${actor.id} ${chatId}`;
+    const at = now();
+    if (at - (openedAt.get(key) ?? -Infinity) < OPENED_ONCE_MS) return;
+    await store().recordOpened(actor, chatId);
+    for (const [k, t] of openedAt) if (at - t >= OPENED_ONCE_MS) openedAt.delete(k);
+    openedAt.set(key, at);
   }
 
   /** Свой чат (владелец); чужой, даже открытый как вещь, отвечает как несуществующий. */
