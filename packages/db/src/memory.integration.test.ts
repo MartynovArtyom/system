@@ -247,12 +247,26 @@ describe.skipIf(url === '')('память чата на настоящих Postg
       via: { kind: 'agent', id: agentId },
       object: { type: 'thing', id: own },
       change: { ref: { after: `thing:${own}` }, result: { after: 'found' } },
+      // Место записи — чат вызова (3.16); сообщения в этом вызове нет.
+      place: { chatId: personal, messageId: null },
     });
     expect(reads.slice(2).map((r) => r.change?.['result']?.after)).toEqual(['denied', 'denied', 'denied', 'denied']);
     // Отказ не раскрывает, что запись есть: у чужой вещи и у несуществующей запись журнала одного вида (без object).
     expect(reads[2]?.object).toBeUndefined();
     expect(reads[3]?.object).toBeUndefined();
     expect(JSON.stringify(reads)).not.toContain('40 тысяч');
+  });
+
+  it('get_record из ответа в чате: запись memory.read несёт место — чат и сообщение ответа (3.16, Т13.05)', async () => {
+    const own = await thing(alice, 'Место чтения', 'personal');
+    const messageId = '33333333-3333-4333-8333-333333333333';
+    journal.records.length = 0;
+    expect(await memory.readRecord({ actor: alice, agentId, chatId: other, messageId }, `thing:${own}`)).not.toBeNull();
+    expect(await memory.readRecord({ actor: alice, agentId, chatId: other, messageId }, 'thing:00000000-0000-4000-8000-000000000999')).toBeNull();
+    expect(journal.records.filter((r) => r.action === 'memory.read').map((r) => r.place)).toEqual([
+      { chatId: other, messageId },
+      { chatId: other, messageId },
+    ]);
   });
 
   it('хранилище заперто: личные пересказы молча не в индексе и не отдаются; неличные — как были', async () => {

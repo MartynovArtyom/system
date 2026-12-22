@@ -276,7 +276,8 @@ export function ModelPicker({
           <option value="">{tr("chatModelDefaultOption")}</option>
           {(conns ?? []).map((c) => (
             <option key={c.id} value={c.id}>
-              {c.name}
+              {/* Выданное другим (3.21): «имя · от почта владельца». */}
+              {c.shared ? `${c.name} · ${tr("chatSharedFrom")} ${c.shared.from.email}` : c.name}
             </option>
           ))}
         </select>

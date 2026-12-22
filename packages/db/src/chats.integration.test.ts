@@ -544,4 +544,92 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
     expect((await chats.listAgents(alice)).find((x) => x.id === agent.id)).toMatchObject({ connectionId: a, model: 'agent-model' });
     await admin.query('UPDATE "agent" SET "connectionId" = NULL, "model" = NULL WHERE "id" = $1', [agent.id]);
   });
+
+  it('агенты 3.14: подсказка зашифрована, в журнале без текста; модель и правка — agent.changed; через чат — via и source; чужой — not-found', async () => {
+    const PROMPT = 'PROMPT-MARKER-3-14 отвечай как юрист';
+    const conn = await admin.query<{ id: string }>(
+      `INSERT INTO "llm_connection" ("ownerId", "provider", "name", "baseUrl", "keySealed", "keyLast4")
+       VALUES ($1, 'anthropic', 'c', NULL, '\\x00', '0000') RETURNING "id"`,
+      [alice.id],
+    );
+    const a = conn.rows[0]?.id ?? '';
+    journal.records.length = 0;
+    const made = await chats.createAgent(alice, { name: 'Юрист', prompt: `  ${PROMPT}  `, connectionId: a, model: 'claude-x' });
+    if (!made.ok) throw new Error(made.error);
+    expect(made.value).toMatchObject({ name: 'Юрист', isDefault: false, connectionId: a, model: 'claude-x', hasPrompt: true });
+    // В базе нет открытого текста подсказки; в журнале — только отметка, что она есть.
+    const raw = await admin.query<{ p: Buffer }>('SELECT "promptSealed" AS p FROM "agent" WHERE "id" = $1', [made.value.id]);
+    expect(raw.rows[0]?.p.toString('utf8')).not.toContain('PROMPT-MARKER');
+    expect(JSON.stringify(journal.records)).not.toContain('PROMPT-MARKER');
+    expect(journal.records.find((e) => e.action === 'thing.created')?.change).toEqual({
+      kind: { after: 'agent' },
+      title: { after: 'Юрист' },
+      prompt: { after: 'set' },
+      connection: { after: a },
+      provider: { after: 'anthropic' },
+      model: { after: 'claude-x' },
+    });
+    expect(await chats.agentPrompt(alice, made.value.id)).toEqual({ ok: true, value: PROMPT });
+    expect(await chats.getAgent(alice, made.value.id)).toMatchObject({ ok: true, value: { id: made.value.id, hasPrompt: true } });
+
+    // Чужой агент: ни прочитать, ни поменять, ни подсказку — одинаково not-found.
+    expect(await chats.getAgent(bob, made.value.id)).toEqual({ ok: false, error: 'not-found' });
+    expect(await chats.agentPrompt(bob, made.value.id)).toEqual({ ok: false, error: 'not-found' });
+    expect(await chats.updateAgent(bob, made.value.id, { name: 'Чужой' })).toEqual({ ok: false, error: 'not-found' });
+    expect(await chats.setAgentModel(bob, made.value.id, null)).toEqual({ ok: false, error: 'not-found' });
+    expect(await chats.getAgent(alice, 'not-a-uuid')).toEqual({ ok: false, error: 'not-found' });
+    // Чужое подключение и плохие поля.
+    const foreign = await admin.query<{ id: string }>(
+      `INSERT INTO "llm_connection" ("ownerId", "provider", "name", "baseUrl", "keySealed", "keyLast4") VALUES ($1, 'openai', 'c', NULL, '\\x00', '0000') RETURNING "id"`,
+      [bob.id],
+    );
+    expect(await chats.createAgent(alice, { name: 'X', connectionId: foreign.rows[0]?.id, model: 'm' })).toEqual({ ok: false, error: 'unknown-connection' });
+    expect(await chats.setAgentModel(alice, made.value.id, { connectionId: foreign.rows[0]?.id, model: 'm' })).toEqual({ ok: false, error: 'unknown-connection' });
+    expect(await chats.createAgent(alice, { name: 'X', prompt: 'x'.repeat(20_001) })).toEqual({ ok: false, error: 'bad-prompt' });
+    expect(await chats.updateAgent(alice, made.value.id, { name: '' })).toEqual({ ok: false, error: 'bad-name' });
+
+    journal.records.length = 0;
+    const renamed = await chats.updateAgent(alice, made.value.id, { name: 'Юрист-2', prompt: '' });
+    expect(renamed).toMatchObject({ ok: true, value: { name: 'Юрист-2', hasPrompt: false } });
+    expect(await chats.agentPrompt(alice, made.value.id)).toEqual({ ok: true, value: null });
+    const reset = await chats.setAgentModel(alice, made.value.id, null);
+    expect(reset).toMatchObject({ ok: true, value: { connectionId: null, model: null } });
+    // Повтор того же — без записи.
+    await chats.setAgentModel(alice, made.value.id, null);
+    await chats.updateAgent(alice, made.value.id, { name: 'Юрист-2', prompt: null });
+    expect(journal.records.filter((e) => e.action === 'agent.changed').map((e) => e.change)).toEqual([
+      { name: { before: 'Юрист', after: 'Юрист-2' }, prompt: { before: 'set', after: 'none' } },
+      { connection: { before: a, after: null }, provider: { before: 'anthropic', after: null }, model: { before: 'claude-x', after: null } },
+    ]);
+
+    // Создан через чат: via — агент чата, source — агент-источник.
+    journal.records.length = 0;
+    const via = (await chats.defaultAgent(alice)).id;
+    const askedIn = { chatId: '44444444-4444-4444-8444-444444444444', messageId: '55555555-5555-4555-8555-555555555555' };
+    const copy = await chats.createAgent(alice, { name: 'Копия', prompt: 'p', viaAgentId: via, viaPlace: askedIn, sourceAgentId: made.value.id });
+    if (!copy.ok) throw new Error(copy.error);
+    expect(journal.records.find((e) => e.action === 'thing.created')).toMatchObject({
+      via: { kind: 'agent', id: via },
+      change: { kind: { after: 'agent' }, title: { after: 'Копия' }, prompt: { after: 'set' }, source: { after: made.value.id } },
+      // Место записи — чат и сообщение, где попросили (3.16).
+      place: askedIn,
+    });
+    const thing = await admin.query<{ visibility: string; personalOrigin: boolean }>('SELECT "visibility", "personalOrigin" FROM "thing" WHERE "id" = $1', [copy.value.id]);
+    expect(thing.rows[0]).toEqual({ visibility: 'hidden', personalOrigin: true });
+  });
+
+  it('агенты 3.14: хранилище заперто — агента с подсказкой не создать (ничего не записано), подсказку не прочитать; список работает', async () => {
+    const before = (await chats.listAgents(alice)).length;
+    const withPrompt = (await chats.listAgents(alice)).find((x) => x.hasPrompt);
+    if (!withPrompt) throw new Error('нет агента с подсказкой');
+    docker('restart', container);
+    await waitKeys();
+    await expect(chats.createAgent(alice, { name: 'Заперто', prompt: 'p' })).rejects.toBeInstanceOf(PersonalClosedError);
+    await expect(chats.agentPrompt(alice, withPrompt.id)).rejects.toBeInstanceOf(PersonalClosedError);
+    await expect(chats.updateAgent(alice, withPrompt.id, { prompt: 'новая' })).rejects.toBeInstanceOf(PersonalClosedError);
+    expect((await chats.listAgents(alice)).length).toBe(before);
+    expect(await chats.createAgent(alice, { name: 'Без подсказки' })).toMatchObject({ ok: true });
+    expect(await keys.open(code, { id: master.id, email: master.email })).toEqual({ ok: true });
+    expect((await chats.agentPrompt(alice, withPrompt.id)).ok).toBe(true);
+  }, 60_000);
 });

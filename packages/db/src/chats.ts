@@ -91,7 +91,32 @@ export interface Agent {
   readonly connectionId: string | null;
   readonly model: string | null;
   readonly isDefault: boolean;
+  /** Есть ли у агента подсказка (3.14); сам текст — agentPrompt, он зашифрован ключом личного владельца. */
+  readonly hasPrompt: boolean;
   readonly createdAt: Date;
+}
+
+/** Предел подсказки агента, знаков (договор #227 7927789034, п. 1). */
+export const MAX_AGENT_PROMPT = 20_000;
+
+/** Создание агента (3.14): имя, необязательные подсказка и модель; via — создан агентом в чате, source — откуда перенесено. */
+export interface NewAgent {
+  readonly name: unknown;
+  readonly prompt?: unknown;
+  readonly connectionId?: unknown;
+  readonly model?: unknown;
+  /** Создан через чат: агент, который вызвал инструмент (журнал: via kind agent). */
+  readonly viaAgentId?: string;
+  /** Где в переписке попросили (3.16, Т13.05): чат и сообщение агента, в ответе которого вызван инструмент. */
+  readonly viaPlace?: { readonly chatId: string; readonly messageId: string };
+  /** Агент-источник переноса (журнал: поле source). */
+  readonly sourceAgentId?: string;
+}
+
+/** Правка агента (3.14): что не передано — не меняется; prompt null или пустой — подсказку снять. */
+export interface AgentPatch {
+  readonly name?: unknown;
+  readonly prompt?: unknown;
 }
 
 /** Имя агента по умолчанию — код, а не фраза: язык выбирает экран. */
@@ -170,6 +195,7 @@ export type ChatError =
   | 'bad-cursor'
   | 'too-large'
   | 'bad-model'
+  | 'bad-prompt'
   | 'unknown-connection';
 
 /** Выбор модели чата на входе шва (проверяется здесь же). */
@@ -185,6 +211,10 @@ export interface MessagePage {
   readonly messages: ChatMessage[];
   /** Курсор следующей (более старой) страницы: передать как before; null — дальше нет. */
   readonly nextBefore: number | null;
+  /** Курсор более новой страницы (только для after и around, 3.16): передать как after; null — это последние. */
+  readonly nextAfter?: number | null;
+  /** Сообщение, вокруг которого окно (around). */
+  readonly focus?: string;
 }
 
 export interface ChatPage {
@@ -195,9 +225,21 @@ export interface ChatPage {
 export interface Chats {
   /** Агент по умолчанию человека; при первом обращении создаётся (пишется в журнал). */
   defaultAgent(actor: JournalActor): Promise<Agent>;
-  createAgent(actor: JournalActor, input: { readonly name: unknown }): Promise<ChatResult<Agent>>;
+  /**
+   * Новый агент человека (3.14): подсказка шифруется ключом личного (заперто — ошибки шва 2.4, ничего не пишется),
+   * подключение модели — только своё (unknown-connection). Журнал thing.created; через чат — с via агента и source.
+   */
+  createAgent(actor: JournalActor, input: NewAgent): Promise<ChatResult<Agent>>;
   /** Свои агенты человека. */
   listAgents(actor: JournalActor): Promise<Agent[]>;
+  /** Свой агент; чужой и несуществующий — not-found одинаково. */
+  getAgent(actor: JournalActor, agentId: string): Promise<ChatResult<Agent>>;
+  /** Текст подсказки своего агента (null — нет); расшифровка ключом личного — при запертом хранилище ошибки шва 2.4. */
+  agentPrompt(actor: JournalActor, agentId: string): Promise<ChatResult<string | null>>;
+  /** Имя и подсказка своего агента (3.14). Журнал agent.changed: имя before/after, у подсказки только отметка смены. */
+  updateAgent(actor: JournalActor, agentId: string, patch: AgentPatch): Promise<ChatResult<Agent>>;
+  /** Модель своего агента (3.14), как setChatModel; null — умолчание. Журнал agent.changed. */
+  setAgentModel(actor: JournalActor, agentId: string, choice: ModelChoiceInput | null): Promise<ChatResult<Agent>>;
   /** Чат с агентом человека (без agentId — агент по умолчанию); личный по умолчанию. Пишется в журнал без названия личного. */
   createChat(
     actor: JournalActor,
@@ -230,12 +272,29 @@ export interface Chats {
    * их число. Содержимое не читает и не расшифровывает (работает при запертом хранилище), в журнал не пишет.
    */
   interruptStreaming(): Promise<number>;
-  /** История страницами от новых к старым: before — seq, раньше которого брать. */
+  /**
+   * История страницами от новых к старым: before — seq, раньше которого брать; after — seq, позже которого (страница
+   * сразу после него, 3.16); around — id сообщения этого чата, окно вокруг него (3.16, переход из журнала). Сообщения
+   * нет в этом чате — not-found, как нет чата. Вместе before, after и around не задаются — bad-cursor.
+   */
   readMessages(
     actor: JournalActor,
     chatId: string,
-    options?: { readonly before?: number; readonly limit?: number },
+    options?: { readonly before?: number; readonly after?: number; readonly around?: string; readonly limit?: number },
   ): Promise<ChatResult<MessagePage>>;
+  /**
+   * Каким из чатов человек читает переписку (3.16, договор #229): то же правило, что у адреса сообщений — сейчас
+   * только владелец чата. По нему же журнал решает, открыто ли место записи.
+   */
+  transcriptOpen(actor: { readonly id: string }, chatIds: readonly string[]): Promise<ReadonlySet<string>>;
+}
+
+/** Правило чтения переписки (3.16) — одно для адреса сообщений и места записи журнала: сейчас владелец чата. */
+export async function openTranscripts(q: pg.Pool | pg.PoolClient, viewerId: string, chatIds: readonly string[]): Promise<ReadonlySet<string>> {
+  const ids = chatIds.filter(isUuid);
+  if (!isUuid(viewerId) || ids.length === 0) return new Set();
+  const r = await q.query<{ id: string }>('SELECT "id" FROM "chat" WHERE "id" = ANY($1::uuid[]) AND "ownerId" = $2', [ids, viewerId]);
+  return new Set(r.rows.map((x) => x.id));
 }
 
 // ---------- Проверка формата ----------
@@ -362,10 +421,12 @@ interface AgentRow {
   connectionId: string | null;
   model: string | null;
   isDefault: boolean;
+  hasPrompt: boolean;
   createdAt: Date;
 }
 
-const AGENT_COLUMNS = `a."id", a."ownerId", t."title" AS "name", a."connectionId", a."model", a."isDefault", a."createdAt"`;
+const AGENT_COLUMNS = `a."id", a."ownerId", t."title" AS "name", a."connectionId", a."model", a."isDefault",
+  (a."promptSealed" IS NOT NULL) AS "hasPrompt", a."createdAt"`;
 const toAgent = (r: AgentRow): Agent => ({ ...r });
 
 interface ChatRow {
@@ -463,6 +524,14 @@ export function pageLimit(v: unknown): number {
   return Math.min(Math.max(Math.trunc(v), 1), MAX_PAGE);
 }
 
+/** Подсказка агента на входе: undefined/null/пустая (после пробелов) — нет (null); не строка или длиннее предела — undefined (отказ). */
+function promptOf(v: unknown): string | null | undefined {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== 'string' || v.length > MAX_AGENT_PROMPT) return undefined;
+  const t = v.trim();
+  return t === '' ? null : t;
+}
+
 const isUniqueViolation = (err: unknown): boolean => (err as { code?: unknown } | null)?.code === '23505';
 
 export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys): Chats {
@@ -536,7 +605,19 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     };
   }
 
-  async function insertAgent(client: pg.PoolClient, actor: JournalActor, name: string, isDefault: boolean): Promise<Agent> {
+  async function insertAgent(
+    client: pg.PoolClient,
+    actor: JournalActor,
+    name: string,
+    isDefault: boolean,
+    extra: {
+      promptSealed?: Buffer | null;
+      choice?: { connectionId: string; model: string; provider: ModelProvider } | null;
+      viaAgentId?: string;
+      viaPlace?: { chatId: string; messageId: string };
+      sourceAgentId?: string;
+    } = {},
+  ): Promise<Agent> {
     const t = await client.query<{ id: string }>(
       `INSERT INTO "thing" ("kind", "title", "authorId", "type", "subtype", "visibility", "personalOrigin")
        VALUES ('agent', $1, $2, 'agent', NULL, 'hidden', TRUE) RETURNING "id"`,
@@ -544,15 +625,45 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     );
     const id = t.rows[0]?.id;
     if (id === undefined) throw new Error('агент: база не вернула id');
-    await client.query('INSERT INTO "agent" ("id", "ownerId", "isDefault") VALUES ($1, $2, $3)', [id, actor.id, isDefault]);
+    await client.query('INSERT INTO "agent" ("id", "ownerId", "isDefault", "promptSealed", "connectionId", "model") VALUES ($1, $2, $3, $4, $5, $6)', [
+      id,
+      actor.id,
+      isDefault,
+      extra.promptSealed ?? null,
+      extra.choice?.connectionId ?? null,
+      extra.choice?.model ?? null,
+    ]);
+    // Текста подсказки в журнале нет (личное): только отметка, что она есть.
+    const change: Record<string, FieldChange> = { kind: { after: 'agent' }, title: { after: name } };
+    if (extra.promptSealed) change['prompt'] = { after: 'set' };
+    if (extra.choice) {
+      change['connection'] = { after: extra.choice.connectionId };
+      change['provider'] = { after: extra.choice.provider };
+      change['model'] = { after: extra.choice.model };
+    }
+    if (extra.sourceAgentId !== undefined) change['source'] = { after: extra.sourceAgentId };
     await journal.record({
       action: 'thing.created',
       person: person(actor),
       object: { type: 'thing', id },
-      change: { kind: { after: 'agent' }, title: { after: name } },
+      change,
+      // Создан агентом по просьбе в чате (Т05.04): отметка «через чат» — штатное поле via.
+      ...(extra.viaAgentId !== undefined ? { via: { kind: 'agent' as const, id: extra.viaAgentId } } : {}),
+      // Место в переписке, где попросили (3.16).
+      ...(extra.viaPlace !== undefined ? { place: extra.viaPlace } : {}),
     });
     const r = await client.query<AgentRow>(`SELECT ${AGENT_COLUMNS} FROM "agent" a JOIN "thing" t ON t."id" = a."id" WHERE a."id" = $1`, [id]);
     return toAgent(r.rows[0] as AgentRow);
+  }
+
+  /** Свой агент человека (агенты видит только владелец); иначе null. */
+  async function ownAgent(q: pg.Pool | pg.PoolClient, actor: JournalActor, agentId: string, lock = false): Promise<AgentRow | null> {
+    if (!isUuid(agentId) || !isUuid(actor.id)) return null;
+    const r = await q.query<AgentRow>(
+      `SELECT ${AGENT_COLUMNS} FROM "agent" a JOIN "thing" t ON t."id" = a."id" WHERE a."id" = $1 AND a."ownerId" = $2${lock ? ' FOR UPDATE OF a' : ''}`,
+      [agentId, actor.id],
+    );
+    return r.rows[0] ?? null;
   }
 
   async function findDefault(q: pg.Pool | pg.PoolClient, ownerId: string): Promise<Agent | null> {
@@ -643,8 +754,103 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     async createAgent(actor, input) {
       const name = cleanText(input.name, MAX_NAME);
       if (name === null) return { ok: false, error: 'bad-name' };
+      const prompt = promptOf(input.prompt);
+      if (prompt === undefined) return { ok: false, error: 'bad-prompt' };
+      const checked = checkChoice(input);
+      if (!checked.ok) return checked;
       if (!isUuid(actor.id)) return { ok: false, error: 'not-found' };
-      return { ok: true, value: await inTransaction((client) => insertAgent(client, actor, name, false)) };
+      // Шифрование — до транзакции: при запертом хранилище ничего не пишется.
+      const promptSealed = prompt === null ? null : await seal(actor.id, prompt);
+      return inTransaction(async (client): Promise<ChatResult<Agent>> => {
+        let choice: { connectionId: string; model: string; provider: ModelProvider } | null = null;
+        if (checked.choice !== null) {
+          const provider = await ownProvider(client, actor.id, checked.choice.connectionId);
+          if (provider === null) return { ok: false, error: 'unknown-connection' };
+          choice = { ...checked.choice, provider };
+        }
+        const agent = await insertAgent(client, actor, name, false, {
+          promptSealed,
+          choice,
+          ...(input.viaAgentId !== undefined ? { viaAgentId: input.viaAgentId } : {}),
+          ...(input.viaPlace !== undefined ? { viaPlace: { chatId: input.viaPlace.chatId, messageId: input.viaPlace.messageId } } : {}),
+          ...(input.sourceAgentId !== undefined ? { sourceAgentId: input.sourceAgentId } : {}),
+        });
+        return { ok: true, value: agent };
+      });
+    },
+
+    async getAgent(actor, agentId) {
+      const row = await ownAgent(pool, actor, agentId);
+      return row ? { ok: true, value: toAgent(row) } : { ok: false, error: 'not-found' };
+    },
+
+    async agentPrompt(actor, agentId) {
+      if (!isUuid(agentId) || !isUuid(actor.id)) return { ok: false, error: 'not-found' };
+      const r = await pool.query<{ promptSealed: Buffer | null }>('SELECT "promptSealed" FROM "agent" WHERE "id" = $1 AND "ownerId" = $2', [
+        agentId,
+        actor.id,
+      ]);
+      const row = r.rows[0];
+      if (!row) return { ok: false, error: 'not-found' };
+      if (row.promptSealed === null) return { ok: true, value: null };
+      const [v] = await unsealMany(actor.id, [row.promptSealed]);
+      return { ok: true, value: typeof v === 'string' ? v : null };
+    },
+
+    async updateAgent(actor, agentId, patch) {
+      const name = patch.name === undefined ? undefined : cleanText(patch.name, MAX_NAME);
+      if (name === null) return { ok: false, error: 'bad-name' };
+      const prompt = patch.prompt === undefined ? undefined : promptOf(patch.prompt);
+      if (patch.prompt !== undefined && prompt === undefined) return { ok: false, error: 'bad-prompt' };
+      if (!(await ownAgent(pool, actor, agentId))) return { ok: false, error: 'not-found' };
+      const promptSealed = prompt === undefined || prompt === null ? null : await seal(actor.id, prompt);
+      return inTransaction(async (client): Promise<ChatResult<Agent>> => {
+        const row = await ownAgent(client, actor, agentId, true);
+        if (!row) return { ok: false, error: 'not-found' };
+        const change: Record<string, FieldChange> = {};
+        if (name !== undefined && name !== row.name) {
+          await client.query('UPDATE "thing" SET "title" = $2 WHERE "id" = $1', [row.id, name]);
+          change['name'] = { before: row.name, after: name };
+        }
+        // Подсказка: в журнал только отметка смены, без текста; снять уже пустую — не смена.
+        if (prompt !== undefined && !(prompt === null && !row.hasPrompt)) {
+          await client.query('UPDATE "agent" SET "promptSealed" = $2 WHERE "id" = $1', [row.id, promptSealed]);
+          change['prompt'] = { before: row.hasPrompt ? 'set' : 'none', after: prompt !== null ? 'set' : 'none' };
+        }
+        if (Object.keys(change).length > 0) {
+          await journal.record({ action: 'agent.changed', person: person(actor), object: { type: 'thing', id: row.id }, change });
+        }
+        const after = await ownAgent(client, actor, agentId);
+        return { ok: true, value: toAgent(after as AgentRow) };
+      });
+    },
+
+    async setAgentModel(actor, agentId, input) {
+      const checked = input === null ? { ok: true as const, choice: null } : checkChoice(input);
+      if (!checked.ok) return checked;
+      const choice = checked.choice;
+      if (input !== null && choice === null) return { ok: false, error: 'unknown-connection' };
+      return inTransaction(async (client): Promise<ChatResult<Agent>> => {
+        const row = await ownAgent(client, actor, agentId, true);
+        if (!row) return { ok: false, error: 'not-found' };
+        const provider = choice === null ? null : await ownProvider(client, actor.id, choice.connectionId);
+        if (choice !== null && provider === null) return { ok: false, error: 'unknown-connection' };
+        const next = { connectionId: choice?.connectionId ?? null, model: choice?.model ?? null };
+        if (row.connectionId === next.connectionId && row.model === next.model) return { ok: true, value: toAgent(row) };
+        const wasProvider = row.connectionId === null ? null : await ownProvider(client, actor.id, row.connectionId);
+        await client.query('UPDATE "agent" SET "connectionId" = $2, "model" = $3 WHERE "id" = $1', [row.id, next.connectionId, next.model]);
+        await journal.record({
+          action: 'agent.changed',
+          person: person(actor),
+          object: { type: 'thing', id: row.id },
+          change: {
+            connection: { before: row.connectionId, after: next.connectionId },
+            provider: { before: wasProvider, after: provider },
+            model: { before: row.model, after: next.model },
+          },
+        });
+        return { ok: true, value: { ...toAgent(row), connectionId: next.connectionId, model: next.model } };
+      });
     },
 
     async listAgents(actor) {
@@ -706,7 +912,8 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
           change['provider'] = { after: provider };
           change['model'] = { after: choice.model };
         }
-        await journal.record({ action: 'thing.created', person: person(actor), object: { type: 'thing', id }, change });
+        // Место записи — сам чат (3.16).
+        await journal.record({ action: 'thing.created', person: person(actor), object: { type: 'thing', id }, change, place: { chatId: id } });
         const row = await client.query<ChatRow>(`SELECT ${CHAT_COLUMNS} FROM "chat" c JOIN "thing" t ON t."id" = c."id" WHERE c."id" = $1`, [id]);
         const r = row.rows[0] as ChatRow;
         return {
@@ -812,6 +1019,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
           action: 'chat.model-changed',
           person: person(actor),
           object: { type: 'thing', id: row.id },
+          place: { chatId: row.id },
           change: {
             connection: { before: row.connectionId, after: next.connectionId },
             provider: { before: wasProvider, after: provider },
@@ -965,12 +1173,70 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       return r.rowCount ?? 0;
     },
 
+    async transcriptOpen(actor, chatIds) {
+      return openTranscripts(pool, actor.id, chatIds);
+    },
+
     async readMessages(actor, chatId, options = {}) {
       const limit = pageLimit(options.limit);
-      const before = options.before;
+      const { before, after, around } = options;
+      const cursors = [before, after, around].filter((x) => x !== undefined).length;
+      if (cursors > 1) return { ok: false, error: 'bad-cursor' };
       if (before !== undefined && !(Number.isSafeInteger(before) && before > 0)) return { ok: false, error: 'bad-cursor' };
+      if (after !== undefined && !(Number.isSafeInteger(after) && after >= 0)) return { ok: false, error: 'bad-cursor' };
+      if (around !== undefined && !isUuid(around)) return { ok: false, error: 'not-found' };
       const chat = await lookupChat(pool, actor, chatId);
       if (!chat) return { ok: false, error: 'not-found' };
+      const newer = async (from: number, count: number): Promise<{ rows: MessageRow[]; more: boolean }> => {
+        const n = await pool.query<MessageRow>(
+          `SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m WHERE m."chatId" = $1 AND m."seq" > $2 ORDER BY m."seq" ASC LIMIT $3`,
+          [chatId, from, count + 1],
+        );
+        return { rows: n.rows.slice(0, count), more: n.rows.length > count };
+      };
+      const older = async (upto: number, count: number): Promise<{ rows: MessageRow[]; more: boolean }> => {
+        const o = await pool.query<MessageRow>(
+          `SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m WHERE m."chatId" = $1 AND m."seq" <= $2 ORDER BY m."seq" DESC LIMIT $3`,
+          [chatId, upto, count + 1],
+        );
+        return { rows: o.rows.slice(0, count), more: o.rows.length > count };
+      };
+      if (after !== undefined) {
+        // Страница сразу после after; отдаётся от новых к старым, как остальные.
+        const n = await newer(after, limit);
+        const rows = [...n.rows].reverse();
+        const top = rows[0];
+        const bottom = rows[rows.length - 1];
+        return {
+          ok: true,
+          value: {
+            messages: await messagesOf(chat, rows),
+            nextBefore: bottom && Number(bottom.seq) > 1 ? Number(bottom.seq) : null,
+            nextAfter: n.more && top ? Number(top.seq) : null,
+          },
+        };
+      }
+      if (around !== undefined) {
+        const t = await pool.query<{ seq: string }>('SELECT "seq" FROM "chat_message" WHERE "id" = $1 AND "chatId" = $2', [around, chatId]);
+        const target = t.rows[0];
+        if (!target) return { ok: false, error: 'not-found' };
+        const seq = Number(target.seq);
+        // Окно: половина новее цели, остальное — цель и старше.
+        const n = await newer(seq, Math.floor((limit - 1) / 2));
+        const o = await older(seq, limit - n.rows.length);
+        const rows = [...[...n.rows].reverse(), ...o.rows];
+        const top = n.rows[n.rows.length - 1];
+        const bottom = o.rows[o.rows.length - 1];
+        return {
+          ok: true,
+          value: {
+            messages: await messagesOf(chat, rows),
+            nextBefore: o.more && bottom ? Number(bottom.seq) : null,
+            nextAfter: n.more ? Number(top?.seq ?? seq) : null,
+            focus: around,
+          },
+        };
+      }
       const r = await pool.query<MessageRow>(
         `SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m
          WHERE m."chatId" = $1 AND ($2::bigint IS NULL OR m."seq" < $2)

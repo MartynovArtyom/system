@@ -32,6 +32,7 @@ export const JOURNAL_ACTIONS = [
   'llm-price.deleted',
   'thing.created',
   'chat.model-changed',
+  'agent.changed',
   'thing.changed',
   'thing.access-granted',
   'thing.access-revoked',
@@ -123,6 +124,9 @@ export const JOURNAL_FIELDS = [
   // Обращение модели к инструменту «достать запись» (3.13): ссылка на запись (как есть) и итог.
   'ref',
   'result',
+  // Агент (3.14): подсказка — только отметка «есть / нет» (текст личный), источник переноса — id агента.
+  'prompt',
+  'source',
 ] as const;
 export const JOURNAL_VALUES = [
   'none',
