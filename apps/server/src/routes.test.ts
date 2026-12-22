@@ -462,18 +462,27 @@ describe('RateLimiter', () => {
     expect(limiter.size).toBe(MAX_KEYS);
   });
 
-  it('полный учёт: уходит самая старая запись, остальные помнят свои попытки', () => {
+  it('полный учёт, истёкших нет: уходит одна самая старая запись, остальные помнят свои попытки', () => {
+    const limiter = new RateLimiter({ max: 1, windowMs: 1000 }, () => 0);
+    for (let i = 0; i < MAX_KEYS; i++) limiter.take(`k${i}`);
+    expect(limiter.take('new')).toBe(true);
+    expect(limiter.size).toBe(MAX_KEYS);
+    // Живы все, кроме k0: отказ ничего в учёте не меняет, поэтому спросить можно каждую.
+    const alive = ['new', ...Array.from({ length: MAX_KEYS - 1 }, (_, i) => `k${i + 1}`)];
+    expect(alive.filter((key) => limiter.take(key))).toEqual([]);
+    // k0 забыт; его новая попытка вытесняет следующего по старшинству — k1.
+    expect([limiter.take('k0'), limiter.take('k2'), limiter.take('k1')]).toEqual([true, false, true]);
+  });
+
+  it('полный учёт, запись сама истекла: начинает окно заново и никого не вытесняет', () => {
     let now = 0;
     const limiter = new RateLimiter({ max: 1, windowMs: 1000 }, () => now);
-    for (let i = 0; i < MAX_KEYS; i++) limiter.take(`k${i}`);
-    limiter.take('new');
-    expect([limiter.take('k1'), limiter.take(`k${MAX_KEYS - 1}`), limiter.take('new')]).toEqual([false, false, false]);
-    // k0 забыт, его новая попытка вытесняет следующего по старшинству — k1.
-    expect([limiter.take('k0'), limiter.take('k2'), limiter.take('k1')]).toEqual([true, false, true]);
-    // Окно истекло у всех: k5 начинает заново и становится самым новым, вытеснять ради него некого.
+    limiter.take('first');
+    now = 500;
+    for (let i = 1; i < MAX_KEYS; i++) limiter.take(`k${i}`);
     now = 1000;
-    expect([limiter.take('k5'), limiter.take('k5')]).toEqual([true, false]);
-    for (let i = 0; i < MAX_KEYS - 1; i++) limiter.take(`later${i}`);
-    expect(limiter.take('k5')).toBe(false);
+    expect([limiter.take('first'), limiter.take('first')]).toEqual([true, false]);
+    expect(limiter.size).toBe(MAX_KEYS);
+    expect(limiter.take('k1')).toBe(false);
   });
 });
