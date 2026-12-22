@@ -605,11 +605,14 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
     // Создан через чат: via — агент чата, source — агент-источник.
     journal.records.length = 0;
     const via = (await chats.defaultAgent(alice)).id;
-    const copy = await chats.createAgent(alice, { name: 'Копия', prompt: 'p', viaAgentId: via, sourceAgentId: made.value.id });
+    const askedIn = { chatId: '44444444-4444-4444-8444-444444444444', messageId: '55555555-5555-4555-8555-555555555555' };
+    const copy = await chats.createAgent(alice, { name: 'Копия', prompt: 'p', viaAgentId: via, viaPlace: askedIn, sourceAgentId: made.value.id });
     if (!copy.ok) throw new Error(copy.error);
     expect(journal.records.find((e) => e.action === 'thing.created')).toMatchObject({
       via: { kind: 'agent', id: via },
       change: { kind: { after: 'agent' }, title: { after: 'Копия' }, prompt: { after: 'set' }, source: { after: made.value.id } },
+      // Место записи — чат и сообщение, где попросили (3.16).
+      place: askedIn,
     });
     const thing = await admin.query<{ visibility: string; personalOrigin: boolean }>('SELECT "visibility", "personalOrigin" FROM "thing" WHERE "id" = $1', [copy.value.id]);
     expect(thing.rows[0]).toEqual({ visibility: 'hidden', personalOrigin: true });
