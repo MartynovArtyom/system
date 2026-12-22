@@ -4,11 +4,12 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Browser, BrowserContext, Request as PwRequest, Response as PwResponse } from '@playwright/test';
+import type { Browser, BrowserContext, Page, Request as PwRequest, Response as PwResponse } from '@playwright/test';
 import { expect, test } from '../../support/test';
 import { browserFetch, expectSessionCarried } from './support/browser-api';
 import { expectSignedIn, newPassword, runInstaller, submitLogin, type MasterState } from './support/install';
 import { CABINET_COMP, HOME, INSTALL, LOGIN, SYSTEM_PEOPLE } from './support/paths';
+import { acceptInvitation, invite, shownInviteLink } from './support/people';
 import {
   BACKUPS_API,
   BACKUPS_RUN_API,
@@ -25,7 +26,7 @@ import {
 import { startS3Stub } from '../stage2/support/s3stub';
 import { connectStub, createChatApi, json, messages, parse, sendAndWait, sendApi } from '../stage3/support/llm';
 import { FAST_MODEL, fastAnswer, startLlmStub } from '../stage3/support/llm-stub';
-import { AGENTS_API, agentPage, chatMessagesApi, chatPage } from '../stage3/support/paths';
+import { AGENTS_API, SETTINGS_MODELS, agentPage, chatMessagesApi, chatPage } from '../stage3/support/paths';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -72,6 +73,8 @@ const I: Install = { name: `system-i-${suffix}`, port: 3109, base: 'http://127.0
 const J: Install = { name: `system-j-${suffix}`, port: 3111, base: 'http://127.0.0.1:3111', envDir: '' };
 // Одиннадцатая — только для теста экрана агента при запертом хранилище (карточка 3.23): тест перезапускает её хранилище ключей.
 const K: Install = { name: `system-k-${suffix}`, port: 3112, base: 'http://127.0.0.1:3112', envDir: '' };
+// Двенадцатая — только для теста вкладки «Модели» до кода личного (карточка 3.30): код создаёт сам тест.
+const L: Install = { name: `system-l-${suffix}`, port: 3113, base: 'http://127.0.0.1:3113', envDir: '' };
 
 // Идентификатор записи: UUID или длинный шестнадцатеричный/числовой код. В пути — только сегмент целиком.
 const ID_IN_PATH = /\/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\d+)(?:\/|$)/i;
@@ -154,7 +157,7 @@ function bothInstalls(browser: Browser): Promise<void> {
 }
 
 test.afterAll(() => {
-  for (const inst of [A, B, C, D, E, F, G, H, I, J, K]) {
+  for (const inst of [A, B, C, D, E, F, G, H, I, J, K, L]) {
     try {
       down(inst);
     } catch (e) {
@@ -1016,6 +1019,107 @@ test('Т05.04: при запертом хранилище ключей спис�
     expect(await page.locator('body').innerText(), 'при запертом хранилище на странице текст подсказки').not.toContain(prompt);
     await expect(page.getByTestId('agent-name'), 'при запертом хранилище не видно имени агента').toHaveValue(name);
   } finally {
+    await ctx.close();
+  }
+});
+
+// Карточка 3.30 (#296): пока ключ модели сохранить некуда, на вкладке «Модели» нет неработающей формы, вместо неё один
+// понятный шаг. На своей установке L: до кода личного и при запертом хранилище — Мастеру кнопка в «Система → Данные»,
+// приглашённому — слова без кнопки; после кода Мастер возвращается кнопкой, и форма рабочая без обновления страницы,
+// у приглашённого с открытой вкладкой она появляется сама. Метки — #296, 7963007105. Состав формы не проверяется: его решает владелец. Пометка «ждём падения» — «3.30».
+test('Т02.01, Т08.29: пока код личного не создан или хранилище заперто, на вкладке «Модели» вместо формы один шаг — Мастеру с переходом в «Данные», остальным без него; после кода форма сразу рабочая', async ({ browser }) => {
+  test.setTimeout(400_000);
+  expect(SHA, 'EXPECTED_SHA должен быть полным хешем образа system:<хеш>').toMatch(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
+  up(L);
+  const master = await runInstaller(browser, L.base);
+  const ctx = await context(browser, L);
+  let guest: BrowserContext | undefined;
+  try {
+    const page = await ctx.newPage();
+    await submitLogin(page, master.email, master.password);
+    await expectSignedIn(page);
+
+    /** Вместо формы — шаг state; у кого есть доступ в «Система → Данные», тот переходит туда прямо из шага. */
+    const expectStep = async (who: string, p: Page, state: 'absent' | 'closed', canFix: boolean): Promise<void> => {
+      await p.goto(SETTINGS_MODELS);
+      const step = p.getByTestId(`llm-store-${state}`);
+      await expect(step, `${who}: на вкладке «Модели» не сказано, что ключ сохранить некуда`).toBeVisible({ timeout: 15_000 });
+      for (const field of ['provider', 'name', 'key', 'save']) {
+        await expect(p.getByTestId(`llm-add-${field}`), `${who}: видна неработающая форма подключения`).toHaveCount(0);
+      }
+      const link = p.getByTestId(`llm-store-${state}-link`);
+      if (!canFix) {
+        await expect(link, `${who}: предложен переход туда, куда человека не пустят`).toHaveCount(0);
+        return;
+      }
+      await link.click();
+      await expect(p, `${who}: шаг не ведёт в «Система → Данные»`).toHaveURL(new RegExp(`${SYSTEM_DATA}(?:[?#].*)?$`));
+      await expect(p.getByTestId('personal-key-state'), `${who}: в «Данных» другое состояние`).toHaveAttribute('data-state', state, { timeout: 15_000 });
+    };
+    /** Вкладка уже открыта и не обновляется: форма должна ожить сама. */
+    const expectForm = async (when: string, p: Page): Promise<void> => {
+      await expect(p.getByTestId('llm-add-provider'), `${when}: форма подключения не работает`).toBeEnabled({ timeout: 30_000 });
+      await expect(p.getByTestId('llm-add-key'), `${when}: ключ ввести нельзя`).toBeEditable();
+      for (const state of ['absent', 'closed', 'unavailable']) {
+        await expect(p.getByTestId(`llm-store-${state}`), `${when}: сказано, что ключ сохранить некуда`).toHaveCount(0);
+      }
+    };
+    /** Из «Данных», куда привёл шаг, обратно на «Модели» — кнопкой, а не адресом. */
+    const backToModels = async (): Promise<void> => {
+      await page.getByTestId('personal-key-to-models').click();
+      await expect(page, 'из «Данных» не вернуться на «Модели»').toHaveURL(new RegExp(`${SETTINGS_MODELS}$`));
+    };
+
+    const email = `guest-${suffix}@example.com`;
+    await invite(page, email);
+    const link = await shownInviteLink(page);
+    expect(link, 'без почты Мастеру не показана ссылка приглашения').toBeTruthy();
+    const { pathname, search, hash } = new URL(link ?? '', L.base);
+    const invited = await acceptInvitation(browser, new URL(pathname + search + hash, L.base).toString());
+    await invited.context.close();
+    guest = await context(browser, L);
+    const guestPage = await guest.newPage();
+    await submitLogin(guestPage, email, invited.password);
+    await expectSignedIn(guestPage);
+
+    await expectStep('приглашённый до кода', guestPage, 'absent', false);
+    await expectStep('Мастер до кода', page, 'absent', true);
+
+    // Телефон 390 px по-украински: язык подменяем в ответе только этой странице.
+    const phone = await ctx.newPage();
+    await phone.setViewportSize({ width: 390, height: 844 });
+    await phone.route('**/api/me', async (route) => {
+      const res = await route.fetch();
+      await route.fulfill({ response: res, json: { ...((await res.json()) as object), language: 'uk' } });
+    });
+    await phone.goto(SETTINGS_MODELS);
+    await expect(phone.getByTestId('llm-store-absent-link'), 'на телефоне нет перехода в «Данные»').toBeInViewport({ timeout: 15_000 });
+    const overflow = await phone.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    expect(overflow, 'на телефоне у шага боковая прокрутка').toBeLessThanOrEqual(1);
+    await phone.close();
+
+    await page.getByTestId('personal-key-create').click();
+    const codeBox = page.getByTestId('personal-key-code');
+    await expect(codeBox, 'код личного не показан').toBeVisible({ timeout: 30_000 });
+    const code = (await codeBox.evaluate((el) => (el instanceof HTMLInputElement ? el.value : (el.textContent ?? '')))).trim();
+    await page.getByTestId('personal-key-saved').check();
+    await page.getByTestId('personal-key-done').click();
+    await backToModels();
+    await expectForm('сразу после создания кода', page);
+
+    compose(L, ['restart', 'keys']);
+    const state = async (): Promise<string> => parse<{ state?: string }>(await browserFetch(page, PERSONAL_KEY_API)).state ?? '';
+    await expect.poll(state, { message: 'после перезапуска хранилища ключей личное не закрылось за 60 с', timeout: 60_000, intervals: [500, 1_000] }).toBe('closed');
+    await expectStep('приглашённый при запертом хранилище', guestPage, 'closed', false);
+    await expectStep('Мастер при запертом хранилище', page, 'closed', true);
+    await page.getByTestId('personal-key-input').fill(code);
+    await page.getByTestId('personal-key-open').click();
+    await expect(page.getByTestId('personal-key-state'), 'верный код не открыл хранилище').toHaveAttribute('data-state', 'open', { timeout: 60_000 });
+    await backToModels();
+    await expectForm('сразу после ввода кода', page);
+    await expectForm('приглашённый с открытой вкладкой после ввода кода', guestPage);
+  } finally {
+    await guest?.close();
     await ctx.close();
   }
 });
