@@ -678,26 +678,31 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     title: c.title,
     personal: c.personal,
     // Своя модель чата (3.7); null — отвечает умолчание. connectionMissing — выбранное подключение удалено.
-    connectionId: c.connectionId,
+    // Подключение и непрочитанное — дело владельца: читающему по доступу их не показываем.
+    connectionId: mayWrite(actor, c) ? c.connectionId : null,
     model: c.model,
-    connectionMissing: c.model !== null && c.connectionId === null,
+    connectionMissing: mayWrite(actor, c) && c.model !== null && c.connectionId === null,
     modelSource: modelSourceOf(c, agents.find((a) => a.id === c.agentId)),
     // Даст ли Система память и инструменты модели, которая ответит сейчас (3.24); null — отвечать некому.
-    tools: c.system !== null ? null : tools(c, agents.find((a) => a.id === c.agentId)),
+    tools: c.system !== null || !mayWrite(actor, c) ? null : tools(c, agents.find((a) => a.id === c.agentId)),
     createdAt: c.createdAt.toISOString(),
     lastMessageAt: iso(c.lastMessageAt),
-    runningMessageId: runningIdOf(c.id),
+    // Следить за идущим ответом может владелец; читающий увидит его, открыв ленту снова.
+    runningMessageId: mayWrite(actor, c) ? runningIdOf(c.id) : null,
     // Непрочитанное (4.1): 100 — «100 и больше». system — чат агента уведомлений.
-    unread: c.unread,
+    unread: mayWrite(actor, c) ? c.unread : 0,
     system: c.system,
     // Вправе ли человек писать сюда (5.5): тем же правилом, что отправка. Чужой чат, открытый по доступу, — только чтение.
     canSend: mayWrite(actor, c),
   });
 
   /** Сообщение для истории: у идущего ответа — свежий текст из памяти, а не из базы. */
-  function messageJson(m: ChatMessage) {
+  function messageJson(m: ChatMessage, own: boolean) {
     const run = runs.get(m.id);
-    const parts = run ? (run.finalParts ?? liveParts(run)) : m.parts;
+    const all = run ? (run.finalParts ?? liveParts(run)) : m.parts;
+    // Читающий по доступу видит сказанное. Работа инструментов и рассуждения могут нести память и вещи владельца,
+    // которые ему не выданы (Т11.32: доступ — к одной вещи), поэтому дальше сервера они не идут.
+    const parts = own ? all : all.filter((p) => p.type === 'text');
     return {
       id: m.id,
       seq: m.seq,
@@ -706,8 +711,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       errorReason: run ? run.errorReason : m.errorReason,
       // Законченный ответ неполный (3.24): length — предел длины, filter — фильтр поставщика; иначе null.
       cut: run ? run.cut : (m.outcome?.cut ?? null),
-      // Лимит трат на момент отказа (3.24, Т02.38): снимок, а не нынешние числа.
-      limit: run ? run.limit : (m.outcome?.limit ?? null),
+      // Лимит трат на момент отказа (3.24, Т02.38): снимок, а не нынешние числа. Деньги владельца читающему не показываем.
+      limit: !own ? null : run ? run.limit : (m.outcome?.limit ?? null),
       parts,
       position: run ? run.text.length : textOf(parts).length,
       provider: m.responder.provider,
@@ -1510,6 +1515,12 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     sendJson(res, 200, { stopped: true, messageId: run.messageId });
   }
 
+  /** Чат, переписку которого человек читает: свой или выданный ему поимённо (5.5, Т11.32); прочие — как несуществующий. */
+  async function readableChat(actor: ChatActor, chatId: string): Promise<Chat> {
+    if (!(await store().transcriptOpen(actor, [chatId])).has(chatId)) throw new HttpError(404, NOT_FOUND);
+    return ok(await store().getChat(actor, chatId));
+  }
+
   /** Свой чат (владелец); чужой, даже открытый как вещь, отвечает как несуществующий. */
   async function ownChat(actor: ChatActor, chatId: string): Promise<Chat> {
     const chat = ok(await store().getChat(actor, chatId));
@@ -1649,7 +1660,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (one) {
       allow(method, ['GET']);
       const actor = await signedIn(req);
-      const chat = await ownChat(actor, one[1] ?? '');
+      const chat = await readableChat(actor, one[1] ?? '');
       sendJson(res, 200, { chat: (await chatView(actor))(chat) });
       return;
     }
@@ -1705,8 +1716,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const around = params.get('around') ?? undefined;
       if ([before, after, around].filter((x) => x !== undefined).length > 1) badRequest('cursor');
       // Чтение переписки — по одному правилу с местом записи журнала (3.16): чужое и несуществующее — 404.
-      if (!(await store().transcriptOpen(actor, [chatId])).has(chatId)) throw new HttpError(404, NOT_FOUND);
-      const canSend = mayWrite(actor, ok(await store().getChat(actor, chatId)));
+      const canSend = mayWrite(actor, await readableChat(actor, chatId));
       const page = ok(
         await store().readMessages(actor, chatId, {
           limit,
@@ -1716,7 +1726,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         }),
       );
       sendJson(res, 200, {
-        messages: page.messages.map(messageJson),
+        messages: page.messages.map((m) => messageJson(m, canSend)),
         canSend,
         nextBefore: page.nextBefore,
         ...(page.nextAfter !== undefined ? { nextAfter: page.nextAfter } : {}),

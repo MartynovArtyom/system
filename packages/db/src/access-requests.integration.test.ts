@@ -334,6 +334,31 @@ describe.skipIf(url === '')('запрос доступа к вещи на нас
       for (const who of [eve, bob, dan]) expect(await requests.grantsOf(who, t.id), who.email).toEqual(no('forbidden'));
     });
 
+    it('чат по выданному доступу: просивший читает переписку, остальным она закрыта, писать нельзя; забрали — снова закрыта (Т11.27, Т11.32)', async () => {
+      const chats = db.openChats(journal);
+      const chat = await good(chats.createChat(ann, { personal: false, title: 'Наём в отдел' }));
+      await good(chats.appendMessage(ann, chat.id, { role: 'person', status: 'done', parts: [{ type: 'text', text: 'привет' }] }));
+      const other = await good(chats.createChat(ann, { personal: false, title: 'Другой' }));
+      const personal = await good(chats.createChat(ann));
+      await good(things.update(ann, chat.id, { visibility: 'public' }));
+      const all = [chat.id, other.id, personal.id];
+      const reads = async (who: Person) => [...(await chats.transcriptOpen(who, all))].sort();
+      expect(await reads(bob)).toEqual([]);
+      const r = await ask(bob, chat);
+      await good(requests.answer(ann, r.id, 'granted'));
+      expect(await reads(bob)).toEqual([chat.id]);
+      expect((await good(chats.readMessages(bob, chat.id))).messages.map((m) => m.parts)).toEqual([[{ type: 'text', text: 'привет' }]]);
+      // Мастер открывает вещь, но не переписку; роль с правом — тоже.
+      for (const who of [master, kim, eve]) expect(await reads(who), who.email).toEqual([]);
+      expect(await reads(ann)).toEqual([...all].sort());
+      expect((await chats.setChatModel(bob, chat.id, null)).ok).toBe(false);
+      // Строка доступа к личному, откуда бы ни взялась, переписку не открывает (Т08.22).
+      await admin.query('INSERT INTO "thing_access" ("thingId", "userId", "grantedById") VALUES ($1, $2, $3)', [personal.id, bob.id, ann.id]);
+      expect(await reads(bob)).toEqual([chat.id]);
+      await good(things.unshare(ann, chat.id, bob.id));
+      expect(await reads(bob)).toEqual([]);
+    });
+
     it.each(['автор', 'Мастер', 'роль'])('забирает %s, хотя выдал не он: вещь снова закрыта, журнал, можно просить снова', async (who) => {
       const by = who === 'автор' ? ann : who === 'Мастер' ? master : kim;
       const { t, r } = await granted();

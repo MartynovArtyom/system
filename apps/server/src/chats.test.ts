@@ -626,28 +626,47 @@ describe('Т11.04, Т08.22: чужой чат отвечает как несущ
     expect(models.requests).toHaveLength(1);
   });
 
-  it('canSend — тем же правилом, что отправка (5.5): в карточке, списке и ленте; чужой чат, открытый шовом, — false, отправка 404', async () => {
+  it('canSend — тем же правилом, что отправка (5.5): своему — true; выданный чат читают, но не пишут, без дел владельца', async () => {
     const chatId = await newChat(ALICE);
-    const seen = async (who: string): Promise<unknown[]> => {
-      const card = await get(who, `/api/chats/${chatId}`);
-      const page = await get(who, `/api/chats/${chatId}/messages`);
-      const list = (await (await get(who, '/api/chats')).json()) as { chats: { canSend: unknown }[] };
-      return [
-        card.status === 200 ? ((await card.json()) as { chat: { canSend: unknown } }).chat.canSend : card.status,
-        page.status === 200 ? ((await page.json()) as { canSend: unknown }).canSend : page.status,
-        list.chats.map((c) => c.canSend),
-      ];
+    const card = async (who: string) => {
+      const r = await get(who, `/api/chats/${chatId}`);
+      return r.status === 200 ? ((await r.json()) as { chat: Record<string, unknown> }).chat : r.status;
     };
-    expect(await seen(ALICE)).toEqual([true, true, [true]]);
-    expect(await seen(BOB)).toEqual([404, 404, []]);
-    // Шов открыл переписку другому человеку: читать можно, писать — нет.
-    const real = { get: store.getChat.bind(store), open: store.transcriptOpen.bind(store), read: store.readMessages.bind(store) };
-    const chat = store.chats.find((c) => c.id === chatId);
-    store.getChat = async (actor, id) => (id === chatId && chat ? { ok: true, value: chat } : real.get(actor, id));
+    const page = async (who: string) => {
+      const r = await get(who, `/api/chats/${chatId}/messages`);
+      return r.status === 200 ? ((await r.json()) as { canSend: boolean; messages: Record<string, unknown>[] }) : r.status;
+    };
+    const list = async (who: string) => ((await (await get(who, '/api/chats')).json()) as { chats: { canSend: unknown }[] }).chats.map((c) => c.canSend);
+    expect(await card(ALICE)).toMatchObject({ canSend: true });
+    expect(await page(ALICE)).toMatchObject({ canSend: true });
+    expect(await list(ALICE)).toEqual([true]);
+    expect([await card(BOB), await page(BOB), await list(BOB)]).toEqual([404, 404, []]);
+
+    const chat = store.chats.find((c) => c.id === chatId) as (typeof store.chats)[number];
+    Object.assign(chat, { connectionId: 'conn-alice', model: 'm', unread: 3 });
+    await store.appendMessage({ id: 'alice', email: 'alice' }, chatId, {
+      role: 'agent',
+      status: 'done',
+      parts: [
+        { type: 'reasoning', text: 'мысли' },
+        { type: 'tool-call', id: 't1', name: 'get_record', args: { ref: 'секрет' } },
+        { type: 'tool-result', callId: 't1', isError: false, parts: [{ type: 'text', text: 'чужая память' }] },
+        { type: 'text', text: 'ответ' },
+      ],
+    });
+    // Шов открыл переписку Бобу (выдача поимённо): читать можно, писать, следить, останавливать и менять модель — нет.
+    const real = { get: store.getChat.bind(store), read: store.readMessages.bind(store) };
+    store.getChat = async (actor, id) => (id === chatId ? { ok: true, value: chat } : real.get(actor, id));
     store.transcriptOpen = async () => new Set([chatId]);
     store.readMessages = async (_actor, id, o) => real.read({ id: 'alice', email: 'alice' }, id, o);
-    expect((await seen(BOB))[1]).toBe(false);
+    expect(await card(BOB)).toMatchObject({ canSend: false, connectionId: null, connectionMissing: false, unread: 0, runningMessageId: null });
+    const seen = (await page(BOB)) as { canSend: boolean; messages: Record<string, unknown>[] };
+    expect(seen.canSend).toBe(false);
+    expect(seen.messages.map((m) => m['parts'])).toEqual([[{ type: 'text', text: 'ответ' }]]);
+    expect(JSON.stringify(seen)).not.toMatch(/секрет|память|мысли/);
+    expect(((await page(ALICE)) as typeof seen).messages[0]?.['parts']).toHaveLength(4);
     expect((await post(BOB, `/api/chats/${chatId}/messages`, { text: 'чужое' })).status).toBe(404);
+    expect((await post(BOB, `/api/chats/${chatId}/stop`, {})).status).toBe(404);
     expect(models.requests).toHaveLength(0);
   });
 
