@@ -168,7 +168,7 @@ describe.skipIf(url === '')('резервные копии на настояще
     await fresh(TARGET);
     await restoreDatabase({ connectionString: urlOf(TARGET) }, file, { tools: pgTools });
     const applied = await withDb(TARGET, (db) => db.migrate());
-    expect(applied).toEqual(['1797160000000_job_checkpoint', '1797170000000_backups', '1797180000000_personal_key', '1797190000000_backup_reason_codes', '1797200000000_backup_keys', '1797210000000_chats', '1797220000000_llm_connections', '1797230000000_llm_connection_roles', '1797240000000_chat_model_choice', '1797250000000_llm_spend', '1797260000000_llm_shares', '1797160000000_pgboss_v49']);
+    expect(applied).toEqual(['1797160000000_job_checkpoint', '1797170000000_backups', '1797180000000_personal_key', '1797190000000_backup_reason_codes', '1797200000000_backup_keys', '1797210000000_chats', '1797220000000_llm_connections', '1797230000000_llm_connection_roles', '1797240000000_chat_model_choice', '1797250000000_llm_spend', '1797260000000_llm_shares', '1797270000000_chat_memory', '1797160000000_pgboss_v49']);
     expect(await withDb(TARGET, (db) => db.isReady())).toBe(true);
     const signedIn = await withDb(TARGET, async (db) => (await db.openAuth(memoryJournal())).signIn('master@example.com', PASSWORD, new Headers()));
     expect(signedIn.status).toBe(200);

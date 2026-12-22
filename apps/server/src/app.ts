@@ -586,6 +586,8 @@ export async function startServer(
     whoAmI: whoAmIFromSession(auth),
     store: chatStore,
     models: createModelGateway(llmConnections, createLlmService(llmConnections), { providerLimit }),
+    // Память чата (3.13): пересказ, индекс, get_record — права и журнал в шве.
+    memory: db.openMemory(journal, personalKeys),
   });
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(

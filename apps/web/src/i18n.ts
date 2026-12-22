@@ -406,6 +406,12 @@ const dict = {
   'field.cause': { en: 'Cause', uk: 'Причина' },
   'field.connection': { en: 'Model connection', uk: 'Підключення до моделі' },
   'action.chat.model-changed': { en: 'Chat model changed', uk: 'Модель чату змінено' },
+  // Обращение модели к инструменту «достать запись» (3.13, Т07.03): ссылка на запись и итог, без содержания.
+  'action.memory.read': { en: 'Agent read a memory record', uk: 'Агент прочитав запис пам’яті' },
+  'field.ref': { en: 'Record', uk: 'Запис' },
+  'field.result': { en: 'Result', uk: 'Результат' },
+  'value.found': { en: 'found', uk: 'знайдено' },
+  'value.denied': { en: 'not given', uk: 'не видано' },
   'action.llm-connection.limit-changed': { en: 'Spending limit changed', uk: 'Ліміт витрат змінено' },
   'action.llm-connection.shared': { en: 'Model connection shared with a person', uk: 'Підключення до моделі надано людині' },
   'action.llm-connection.unshared': { en: 'Access to a model connection taken back', uk: 'Доступ до підключення до моделі забрано' },
