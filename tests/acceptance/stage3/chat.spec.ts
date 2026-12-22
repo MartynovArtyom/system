@@ -2350,7 +2350,8 @@ test('Т02.07, Т02.25: семейство модели меняет тольк�
   const tagAt = (tag: string) => c.indexOf(`<${tag}>`);
   for (const tag of ['identity', 'harness', 'language', 'format']) expect(tagAt(tag), `у claude нет части <${tag}>`).toBeGreaterThanOrEqual(0);
   expect(tagAt('identity') < tagAt('harness') && tagAt('harness') < tagAt('language') && tagAt('language') < tagAt('format'), 'у claude части не по порядку').toBe(true);
-  for (const empty of ['agent', 'tools', 'personalizer']) expect(c.includes(`<${empty}>`), `у claude в запросе пустое место <${empty}>`).toBe(false);
+  // Место tools заполняется, когда модели выданы инструменты (договор 3.14, #227, 7927789034; #197, 7933854163).
+  for (const empty of ['agent', 'personalizer']) expect(c.includes(`<${empty}>`), `у claude в запросе пустое место <${empty}>`).toBe(false);
   // gpt: разделы с заголовками Markdown, без тегов.
   expect(o, 'у gpt нет раздела «# Identity»').toMatch(/^# Identity\b/m);
   expect(o.includes('<identity>'), 'у gpt теги вместо заголовков').toBe(false);
