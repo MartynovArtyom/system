@@ -104,6 +104,10 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
       limits: async () => new Map(),
       spendStatus: async () => ({ ok: false as const, error: 'not-found' as const }),
       recordSpend: async () => ({ ok: false as const, error: 'not-found' as const }),
+      shares: async () => ({ ok: false as const, error: 'not-found' as const }),
+      grant: async () => ({ ok: false as const, error: 'not-found' as const }),
+      revoke: async () => ({ ok: false as const, error: 'not-found' as const }),
+      setPersonLimit: async () => ({ ok: false as const, error: 'not-found' as const }),
     }),
     // Таблица цен (карточка 3.9): в этом тесте не нужна.
     openLlmPrices: () => ({

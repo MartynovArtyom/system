@@ -25,6 +25,9 @@ export const JOURNAL_ACTIONS = [
   'llm-connection.default-model-changed',
   'llm-connection.role-changed',
   'llm-connection.limit-changed',
+  'llm-connection.shared',
+  'llm-connection.unshared',
+  'llm-connection.person-limit-changed',
   'llm-price.changed',
   'llm-price.deleted',
   'thing.created',
@@ -106,6 +109,8 @@ export const JOURNAL_FIELDS = [
   // Лимит трат и таблица цен (карточка 3.9): суммы — целые микродоллары (µUSD), цены — µUSD за миллион единиц.
   'limit',
   'period',
+  // Выдача своего подключения (карточка 3.10): кому выдано — почта человека.
+  'grantee',
   'input',
   'output',
   'cachedInput',
@@ -168,6 +173,7 @@ export const JOURNAL_VALUES = [
   'secondary',
   'person',
   'main-deleted',
+  'share-revoked',
   'day',
   'month',
   'found',

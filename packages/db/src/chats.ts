@@ -627,12 +627,13 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     return { ok: true, choice: { connectionId: input.connectionId, model } };
   }
 
-  /** Поставщик своего подключения человека; чужое или нет такого — null. */
+  /** Поставщик своего или выданного человеку подключения (3.10); чужое или нет такого — null. */
   async function ownProvider(q: pg.Pool | pg.PoolClient, ownerId: string, connectionId: string): Promise<ModelProvider | null> {
-    const r = await q.query<{ provider: ModelProvider }>('SELECT "provider" FROM "llm_connection" WHERE "id" = $1 AND "ownerId" = $2', [
-      connectionId,
-      ownerId,
-    ]);
+    const r = await q.query<{ provider: ModelProvider }>(
+      `SELECT c."provider" FROM "llm_connection" c WHERE c."id" = $1 AND (c."ownerId" = $2
+         OR EXISTS (SELECT 1 FROM "llm_share" s WHERE s."connectionId" = c."id" AND s."granteeId" = $2))`,
+      [connectionId, ownerId],
+    );
     return r.rows[0]?.provider ?? null;
   }
 

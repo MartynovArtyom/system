@@ -21,6 +21,7 @@ export {
   MAX_PROVIDER_KEY,
   MIN_PROVIDER_KEY,
   cleanBaseUrl,
+  cleanShareEmail,
   isLlmProvider,
   type LlmConnection,
   type LlmConnectionError,
@@ -29,7 +30,10 @@ export {
   type LlmProvider,
   type LlmResult,
   type LlmRole,
+  type LlmShare,
   type NewLlmConnection,
+  type SharePerson,
+  type ShareReport,
   type SpendGate,
   type SpendInput,
 } from './llm-connections.js';
