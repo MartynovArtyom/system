@@ -1044,6 +1044,47 @@ describe('выбор и смена модели (3.19)', () => {
     }
   });
 
+  it('имя модели руками: в чате и в новом чате; негодное имя не уходит; вписанную модель открытие списка не подменяет (Т02.47)', async () => {
+    const fake = new FakeChats();
+    const chat = fake.addChat();
+    chat.connectionId = 'conn-b';
+    chat.model = 'typed/old-1';
+    const llm = new FakeLlm();
+    const { context, page, errors } = await open(fake, `/cabinet/comp/chats/${chat.id}`, 'master', undefined, llm);
+    try {
+      await page.getByTestId('chat-model-change').click();
+      const field = page.getByTestId('chat-model-select-name');
+      // Модели нет в списке поставщика: её вписали, поле открыто с ней.
+      await expect.poll(() => field.inputValue()).toBe('typed/old-1');
+      await page.getByTestId('chat-model-select-manual').click();
+      await expect.poll(() => page.getByTestId('chat-model-select').inputValue()).toBe('m-b2');
+      await page.getByTestId('chat-model-select-manual').click();
+      expect(await field.inputValue()).toBe('');
+      await field.fill('две модели');
+      await page.getByTestId('chat-model-save').click();
+      await expect.poll(() => page.getByTestId('chat-model-error').getAttribute('data-error')).toBe('pick-model');
+      expect(fake.requests.some((r) => r.method === 'PUT')).toBe(false);
+      await field.fill(' typed/new-2 ');
+      await page.getByTestId('chat-model-save').click();
+      await expect.poll(() => current(page).innerText()).toContain('typed/new-2');
+      expect(fake.requests.filter((r) => r.method === 'PUT').map((r) => r.body)).toEqual([{ connectionId: 'conn-b', model: 'typed/new-2', manual: true }]);
+
+      // Новый чат, список не пришёл: поле имени открыто сразу.
+      llm.modelsFail['conn-main'] = { status: 502, error: 'provider-unavailable' };
+      await page.goto(`${base}/cabinet/comp`);
+      await page.getByTestId('comp-new-chat').click();
+      await page.getByTestId('chat-create-connection').selectOption('conn-main');
+      await page.getByTestId('chat-create-model-name').fill('vendor/any');
+      expect(await page.getByTestId('chat-create-model-error').getAttribute('data-error')).toBe('provider-unavailable');
+      await page.getByTestId('chat-create-submit').click();
+      await page.getByTestId('chat-page').waitFor();
+      expect(fake.requests.filter((r) => r.method === 'POST' && r.path === '').at(-1)?.body).toEqual({ connectionId: 'conn-main', model: 'vendor/any', manual: true });
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
   it('отказ на смену — причина рядом, выбор остаётся; «Отмена» закрывает выбор', async () => {
     const fake = new FakeChats();
     const chat = fake.addChat();
@@ -1492,6 +1533,22 @@ describe('Э23 комп и страница агента (3.23, Т05.04)', () =>
       await expect.poll(() => err.getAttribute('data-error')).toBe('too-many');
       await page.keyboard.press('Escape');
       await expect.poll(() => page.getByTestId('agent-create').count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('«Новый агент»: имя модели вписано руками — уходит с отметкой manual (Т02.47)', async () => {
+    const agents = new FakeAgents();
+    const { context, page } = await open(new FakeChats(), '/cabinet/comp', 'master', undefined, new FakeLlm(), agents);
+    try {
+      await page.getByTestId('comp-new-agent').click();
+      await page.getByTestId('agent-create-name').fill('Агент');
+      await page.getByTestId('agent-create-connection').selectOption('conn-b');
+      await page.getByTestId('agent-create-model-manual').click();
+      await page.getByTestId('agent-create-model-name').fill('vendor/any');
+      await page.getByTestId('agent-create-submit').click();
+      await expect.poll(() => agents.requests.find((r) => r.method === 'POST')?.body).toMatchObject({ connectionId: 'conn-b', model: 'vendor/any', manual: true });
     } finally {
       await context.close();
     }
