@@ -296,6 +296,8 @@ button.danger { color: var(--danger); }
 .comp-agents-list a { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
 .comp-agent-name { overflow-wrap: anywhere; }
 .comp-agent-model { flex-basis: 100%; overflow-wrap: anywhere; }
+.comp-agents > *, .agent-page > *, .agent-block > * { min-width: 0; }
+.chat-create select, .agent-page select { max-width: 100%; }
 .agent-page { display: grid; gap: 20px; max-width: 720px; min-width: 0; }
 .agent-block { display: grid; gap: 8px; min-width: 0; }
 .agent-block h2 { margin: 0; font-size: var(--fs-l); }
