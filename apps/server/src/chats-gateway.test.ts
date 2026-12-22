@@ -150,7 +150,7 @@ const chat = (over: Partial<Chat> = {}): Chat => ({
   lastMessageAt: null,
   ...over,
 });
-const agent = (over: Partial<Agent> = {}): Agent => ({ id: 'agent-1', ownerId: ACTOR.id, name: 'agent', connectionId: null, model: null, isDefault: true, createdAt: new Date(), ...over });
+const agent = (over: Partial<Agent> = {}): Agent => ({ id: 'agent-1', ownerId: ACTOR.id, name: 'agent', connectionId: null, model: null, isDefault: true, hasPrompt: false, createdAt: new Date(), ...over });
 
 async function collect(g: ModelGateway, target: { connectionId: string; provider: 'openai-compatible'; model: string }, signal = new AbortController().signal): Promise<ModelEvent[]> {
   const call = await g.open(ACTOR, target);
