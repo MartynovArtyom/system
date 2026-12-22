@@ -50,6 +50,11 @@ export const MAX_KEYS = 10_000;
 
 export class RateLimiter {
   private readonly hits = new Map<string, { count: number; resetAt: number }>();
+  /**
+   * Обход от самой старой записи к новым; один на всю жизнь учёта. Он не начинается заново: новый обход каждый раз
+   * проходил бы места уже убранных записей, а этот проходит каждое место один раз.
+   */
+  private readonly oldest = this.hits.keys();
 
   constructor(
     private readonly rule: RateRule,
@@ -61,8 +66,8 @@ export class RateLimiter {
     const t = this.now();
     const entry = this.hits.get(key);
     if (entry === undefined || t >= entry.resetAt) {
-      if (this.hits.size >= MAX_KEYS) this.prune(t);
       this.hits.delete(key);
+      if (this.hits.size >= MAX_KEYS) this.dropOldest();
       this.hits.set(key, { count: 1, resetAt: t + this.rule.windowMs });
       return true;
     }
@@ -83,14 +88,12 @@ export class RateLimiter {
   }
 
   /**
-   * Убрать истёкшие; если ключей всё ещё не меньше MAX_KEYS (ключ входа несёт почту от клиента), убрать самые старые,
-   * чтобы перебор разных почт не раздувал память сервера.
+   * Освободить место для одной записи, чтобы перебор разных почт (ключ входа несёт почту от клиента) не раздувал
+   * память сервера. Окно у всех записей одно, а начатое заново окно ставит запись в конец, поэтому самая старая
+   * истекает первой: если истёкшие есть, она среди них, и перебирать остальные незачем.
    */
-  private prune(t: number): void {
-    for (const [key, entry] of this.hits) if (t >= entry.resetAt) this.hits.delete(key);
-    for (const key of this.hits.keys()) {
-      if (this.hits.size < MAX_KEYS) break;
-      this.hits.delete(key);
-    }
+  private dropOldest(): void {
+    const { value } = this.oldest.next();
+    if (value !== undefined) this.hits.delete(value);
   }
 }

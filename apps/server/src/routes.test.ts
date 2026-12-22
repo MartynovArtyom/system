@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Auth, CreateMasterResult, People, SignedInUser } from '@system/db';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHandler } from './app.js';
 import { MAX_KEYS, RateLimiter, RULES } from './rate-limit.js';
 import { createRoutes } from './routes.js';
@@ -445,5 +445,44 @@ describe('RateLimiter', () => {
     expect(limiter.size).toBeLessThanOrEqual(MAX_KEYS);
     // Свежий ключ по-прежнему учитывается.
     expect(limiter.take(`k${MAX_KEYS * 3 - 1}`)).toBe(false);
+  });
+
+  it('полный учёт: новая запись стоит один шаг обхода, сколько бы записей ни было', () => {
+    const limiter = new RateLimiter({ max: 1, windowMs: 60_000 }, () => 0);
+    for (let i = 0; i < MAX_KEYS; i++) limiter.take(`k${i}`);
+    const steps = vi.spyOn(Object.getPrototypeOf(new Map().keys()) as Iterator<unknown>, 'next');
+    let counted: number;
+    try {
+      for (let i = 0; i < 100; i++) limiter.take(`new${i}`);
+      counted = steps.mock.calls.length;
+    } finally {
+      steps.mockRestore();
+    }
+    expect(counted).toBe(100);
+    expect(limiter.size).toBe(MAX_KEYS);
+  });
+
+  it('полный учёт, истёкших нет: уходит одна самая старая запись, остальные помнят свои попытки', () => {
+    const limiter = new RateLimiter({ max: 1, windowMs: 1000 }, () => 0);
+    for (let i = 0; i < MAX_KEYS; i++) limiter.take(`k${i}`);
+    expect(limiter.take('new')).toBe(true);
+    expect(limiter.size).toBe(MAX_KEYS);
+    // Живы все, кроме k0: отказ ничего в учёте не меняет, поэтому спросить можно каждую.
+    const alive = ['new', ...Array.from({ length: MAX_KEYS - 1 }, (_, i) => `k${i + 1}`)];
+    expect(alive.filter((key) => limiter.take(key))).toEqual([]);
+    // k0 забыт; его новая попытка вытесняет следующего по старшинству — k1.
+    expect([limiter.take('k0'), limiter.take('k2'), limiter.take('k1')]).toEqual([true, false, true]);
+  });
+
+  it('полный учёт, запись сама истекла: начинает окно заново и никого не вытесняет', () => {
+    let now = 0;
+    const limiter = new RateLimiter({ max: 1, windowMs: 1000 }, () => now);
+    limiter.take('first');
+    now = 500;
+    for (let i = 1; i < MAX_KEYS; i++) limiter.take(`k${i}`);
+    now = 1000;
+    expect([limiter.take('first'), limiter.take('first')]).toEqual([true, false]);
+    expect(limiter.size).toBe(MAX_KEYS);
+    expect(limiter.take('k1')).toBe(false);
   });
 });
