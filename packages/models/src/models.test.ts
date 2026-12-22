@@ -307,6 +307,15 @@ describe('OpenAI', () => {
     });
   });
 
+  it('единицы записи в кеш доходят до расхода как есть (3.29)', async () => {
+    const { adapter } = openai(['openai/stream-cache-write']);
+    const events = await collect(adapter.stream({ model: 'gpt-test-a', messages: ASK }));
+    expect(events.at(-1)).toMatchObject({
+      type: 'done',
+      usage: { inputUnits: 12_000, outputUnits: 9, extra: { prompt_tokens_details: { cached_tokens: 4000, cache_write_tokens: 7000 } } },
+    });
+  });
+
   it('вызовы инструментов собираются из кусков; история с результатами переводится обратно', async () => {
     const { adapter } = openai(['openai/stream-tool']);
     const events = await collect(adapter.stream({ model: 'gpt-test-a', messages: ASK }));
