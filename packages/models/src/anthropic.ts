@@ -127,6 +127,25 @@ export function toAnthropicMessages(messages: readonly ModelMessage[]): { system
   return { system: system.length > 0 ? system.join('\n\n') : undefined, messages: out };
 }
 
+/**
+ * Метка кэша (3.12, #221 решение 7926519272, п. 4): cache_control ephemeral на последнем блоке последнего сообщения —
+ * поставщик кэширует весь префикс (system и историю) на 5 минут. Подсказка короче минимума модели не кэшируется, ошибки
+ * нет. https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+ */
+export function markCache(messages: MessageParam[]): void {
+  const last = messages[messages.length - 1];
+  if (!last) return;
+  if (typeof last.content === 'string') {
+    last.content = [{ type: 'text', text: last.content, cache_control: { type: 'ephemeral' } }];
+    return;
+  }
+  const block = last.content[last.content.length - 1];
+  if (!block) return;
+  // У блоков рассуждения метки нет в API; здесь последний блок — всегда сообщение человека или результат инструмента.
+  if (block.type === 'thinking' || block.type === 'redacted_thinking') return;
+  (block as { cache_control?: { type: 'ephemeral' } }).cache_control = { type: 'ephemeral' };
+}
+
 function finishOf(reason: StopReason | null): FinishReason {
   if (reason === 'end_turn' || reason === 'stop_sequence') return 'end';
   if (reason === 'tool_use') return 'tool-calls';
@@ -201,6 +220,7 @@ export function createAnthropicAdapter(key: string, options: AdapterOptions = {}
 
     async *stream(request: ModelRequest): AsyncGenerator<StreamEvent> {
       const { system, messages } = toAnthropicMessages(request.messages);
+      if (request.cache === true) markCache(messages);
       const tools: Tool[] | undefined = request.tools?.map((t) => ({
         name: t.name,
         description: t.description,

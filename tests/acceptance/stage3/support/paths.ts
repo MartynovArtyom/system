@@ -45,3 +45,10 @@ export const llmShareApi = (id: string, personId: string): string => `${llmShare
 
 /** Лимит человеку на выданном подключении: PUT ставит, DELETE снимает. */
 export const llmShareLimitApi = (id: string, personId: string): string => `${llmShareApi(id, personId)}/limit`;
+
+/** Агенты своего человека: список (GET) и создание (POST { name, prompt?, connectionId?, model? } → 201 { agent });
+ *  один — agentApi (GET с текстом подсказки, PATCH { name?, prompt? }); 3.14, #227, 7927789034. */
+export const AGENTS_API = '/api/agents';
+export const agentApi = (id: string): string => `${AGENTS_API}/${id}`;
+/** Модель агента: PUT { connectionId, model } → 200 { agent }, DELETE — возврат к умолчанию (3.14). */
+export const agentModelApi = (id: string): string => `${agentApi(id)}/model`;

@@ -4,7 +4,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
-import { CHAT_SYSTEM_PROMPT } from './chat-prompt.js';
+import { buildRequest } from './prompt.js';
 import {
   PersonalClosedError,
   periodOf,
@@ -253,15 +253,20 @@ class FakeModels implements ModelGateway {
   cost = 1;
   recorded: SpendEntry[] = [];
   spendChecks: Date[] = [];
+  /** Чей лимит (3.10): person — лимит человеку на выданном; hidden — общий лимит владельца у получателя. */
+  scope: 'person' | 'connection' = 'connection';
+  hidden = false;
   /** Как шов: израсходовано в периоде момента at по записям этого подключения. */
   async spend(_actor: ChatActor, target: { connectionId: string }, at: Date): Promise<SpendGate> {
     this.spendChecks.push(at);
-    if (!this.limit) return { limit: null, priced: this.priced };
+    if (!this.limit) return { limit: null, priced: this.priced, scope: 'connection', hidden: false };
     const { start, end } = periodOf(at, this.limit.period, 'UTC');
     const spent = this.recorded.filter((e) => e.target.connectionId === target.connectionId && e.at >= start && e.at < end).length * this.cost;
     return {
       limit: { amount: this.limit.amount, period: this.limit.period, currency: 'USD', spent, periodStart: start, resetsAt: end, reached: spent >= this.limit.amount },
       priced: this.priced,
+      scope: this.scope,
+      hidden: this.hidden,
     };
   }
   async record(_actor: ChatActor, entry: SpendEntry): Promise<void> {
@@ -526,14 +531,21 @@ describe('отправка и доставка ответа', () => {
     expect(final.patch).toMatchObject({ status: 'done', usage: { input: 10, output: 3, extra: null } });
   });
 
-  it('Т07.05, Т07.06: запрос к модели — общая подсказка и история чата по порядку, без инструментов', async () => {
+  it('Т07.05, Т07.06: запрос к модели собирает сборщик 3.12 — подсказка под семейство и история чата по порядку, без инструментов', async () => {
     const chatId = await newChat();
     await readAll(chatId, (await send(chatId, 'Первое')).agent.id);
     await chats.idle();
     await readAll(chatId, (await send(chatId, 'Второе')).agent.id);
     const req = must(models.requests[1]);
-    expect(req.system).toBe(CHAT_SYSTEM_PROMPT);
-    expect(Object.keys(req).sort()).toEqual(['messages', 'system']);
+    const built = buildRequest({
+      target: { provider: 'openai-compatible', model: 'stub-fast' },
+      history: [
+        { role: 'person', parts: [{ type: 'text', text: 'Первое' }] },
+        { role: 'agent', parts: [{ type: 'text', text: 'Привет!' }] },
+      ],
+      message: 'Второе',
+    });
+    expect(req).toEqual({ system: built.system, messages: built.messages, cache: false });
     expect(req.messages.map((m) => [m.role, textOf(m.parts)])).toEqual([
       ['person', 'Первое'],
       ['agent', 'Привет!'],
@@ -998,7 +1010,7 @@ describe('лимит трат на подключение (3.9, договор #
       target: { connectionId: 'conn-1', provider: 'openai-compatible', model: 'stub-fast' },
       messageId: sent.agent.id,
       usage: { input: 10, output: 3, extra: null },
-      inputChars: CHAT_SYSTEM_PROMPT.length + 'Привет'.length,
+      inputChars: buildRequest({ target: { provider: 'openai-compatible', model: 'stub-fast' }, history: [], message: 'Привет' }).system.length + 'Привет'.length,
       outputChars: 'Привет!'.length,
       refusedBeforeStream: false,
     });
@@ -1042,7 +1054,7 @@ describe('лимит трат на подключение (3.9, договор #
     expect(r.status).toBe(202);
     const body = (await r.json()) as Sent & { agent: { errorReason: string }; limit: Record<string, unknown> };
     expect(body.agent).toMatchObject({ status: 'error', errorReason: 'limit-reached', provider: 'openai-compatible', model: 'stub-fast' });
-    expect(body.limit).toMatchObject({ amount: 1, period: 'month', currency: 'USD', spent: 1, reached: true });
+    expect(body.limit).toMatchObject({ amount: 1, period: 'month', currency: 'USD', spent: 1, reached: true, scope: 'connection' });
     expect(typeof body.limit['periodStart']).toBe('string');
     expect(typeof body.limit['resetsAt']).toBe('string');
     // Ни запроса к поставщику, ни к другому подключению; учёт не растёт.
@@ -1060,6 +1072,28 @@ describe('лимит трат на подключение (3.9, договор #
     // Чат свободен: следующая отправка не «занято», а снова limit-reached.
     const again = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Третий' });
     expect(((await again.json()) as { agent: { errorReason: string } }).agent.errorReason).toBe('limit-reached');
+  });
+
+  it('выданное подключение (3.10, договор #220, п. 5): лимит человеку — scope person с суммами; общий лимит владельца — scope connection без сумм', async () => {
+    models.limit = { amount: 1, period: 'day' };
+    const chatId = await newChat();
+    await readAll(chatId, (await send(chatId)).agent.id);
+    await chats.idle();
+    models.scope = 'person';
+    const person = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Свой лимит' });
+    expect(person.status).toBe(202);
+    const pb = (await person.json()) as { agent: { errorReason: string }; limit: Record<string, unknown> };
+    expect(pb.agent.errorReason).toBe('limit-reached');
+    expect(pb.limit).toMatchObject({ scope: 'person', amount: 1, spent: 1, period: 'day', reached: true });
+    models.scope = 'connection';
+    models.hidden = true;
+    const common = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Общий лимит' });
+    expect(common.status).toBe(202);
+    const cb = (await common.json()) as { agent: { errorReason: string }; limit: Record<string, unknown> };
+    expect(cb.agent.errorReason).toBe('limit-reached');
+    expect(cb.limit).toMatchObject({ scope: 'connection', amount: null, spent: null, period: 'day', currency: 'USD', reached: true });
+    expect(typeof cb.limit['resetsAt']).toBe('string');
+    expect(models.requests).toHaveLength(1);
   });
 
   it('продолжение само: лимит подняли или сняли — следующая отправка уходит к поставщику', async () => {

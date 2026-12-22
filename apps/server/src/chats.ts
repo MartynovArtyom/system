@@ -25,9 +25,9 @@ import {
 } from '@system/db';
 import { isModelError, type ModelMessage, type Usage as ModelUsage } from '@system/models';
 import type { WhoAmI } from './auth.js';
-import { CHAT_SYSTEM_PROMPT } from './chat-prompt.js';
 import { HttpError, readJson, sendJson } from './http.js';
 import { limitJson, type LlmService } from './llm-connections.js';
+import { buildRequest } from './prompt.js';
 import { RateLimiter, RULES, type RateRule } from './rate-limit.js';
 
 export const AGENTS_API = '/api/agents';
@@ -70,9 +70,12 @@ export type ModelEvent =
   | { readonly type: 'stopped'; readonly parts?: readonly MessagePart[]; readonly usage?: Usage }
   | { readonly type: 'error'; readonly reason: ErrorReason; readonly usage?: Usage };
 
+/** Запрос к модели — собирает сборщик 3.12 (prompt.ts, Т07.05). */
 export interface ModelRequest {
   readonly system: string;
   readonly messages: readonly { readonly role: 'person' | 'agent'; readonly parts: readonly MessagePart[] }[];
+  /** Метка кэша подсказки (3.12: только anthropic). */
+  readonly cache: boolean;
 }
 
 export type PickResult = { ok: true; target: ModelTarget } | { ok: false; error: 'no-connection' | 'no-model' };
@@ -197,7 +200,7 @@ export function createModelGateway(
           ...request.messages.map((m) => ({ role: m.role, parts: m.parts as ModelMessage['parts'] })),
         ];
         try {
-          for await (const ev of adapter.stream({ model: target.model, messages, signal })) {
+          for await (const ev of adapter.stream({ model: target.model, messages, signal, ...(request.cache ? { cache: true } : {}) })) {
             if (ev.type === 'text-delta') yield { type: 'text', text: ev.text };
             else if (ev.type === 'done') yield { type: 'done', parts: ev.parts as readonly MessagePart[], usage: usageOf(ev.usage) };
             else if (ev.type === 'stopped') yield { type: 'stopped', parts: ev.parts as readonly MessagePart[], usage: usageOf(ev.usage) };
@@ -622,7 +625,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         sendJson(res, 202, {
           person: { id: person.id, seq: person.seq },
           agent: { id: agentMsg.id, seq: agentMsg.seq, status: 'error', errorReason: 'limit-reached', provider: responder.provider, model: responder.model },
-          limit: limitJson(gate.limit),
+          // Чей лимит — scope (3.10, договор #220, п. 5); общий лимит владельца у получателя — без сумм.
+          limit: { ...limitJson(gate.limit, gate.hidden), scope: gate.scope },
         });
         return;
       }
@@ -638,17 +642,17 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
           responder,
         }),
       );
-      const request: ModelRequest = {
-        system: CHAT_SYSTEM_PROMPT,
-        messages: [
-          ...[...history]
-            .reverse()
-            .filter((m): m is ChatMessage & { role: 'person' | 'agent' } => m.role === 'person' || m.role === 'agent')
-            .filter((m) => m.status !== 'streaming' && textOf(m.parts).trim() !== '')
-            .map((m) => ({ role: m.role, parts: partsOf(textOf(m.parts)) })),
-          { role: 'person' as const, parts: [{ type: 'text', text }] },
-        ],
-      };
+      // Весь запрос собирает сборщик 3.12 (Т07.05): подсказка под семейство модели, история, новое сообщение.
+      const built = buildRequest({
+        target: { provider: picked.target.provider, model: picked.target.model },
+        history: [...history]
+          .reverse()
+          .filter((m): m is ChatMessage & { role: 'person' | 'agent' } => m.role === 'person' || m.role === 'agent')
+          .filter((m) => m.status !== 'streaming' && textOf(m.parts).trim() !== '')
+          .map((m) => ({ role: m.role, parts: partsOf(textOf(m.parts)) })),
+        message: text,
+      });
+      const request: ModelRequest = { system: built.system, messages: built.messages, cache: built.cache };
 
       const run: Run = {
         messageId: agentMsg.id,
