@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, type Browser, type BrowserContext, type Page, type Route } from '@playwright/test';
+import type { Browser, BrowserContext, Page, Route } from '@playwright/test';
 import { build } from 'vite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from '../../server/src/app';
@@ -31,6 +31,7 @@ import {
   type PollCount,
 } from './backups';
 import { isKey, LANGS, t } from './i18n';
+import { launchWarmBrowser } from './test-browser';
 
 describe('место копий: что уходит на сервер', () => {
   const s3 = { kind: 's3' as const, endpoint: ' https://s3.example.test ', bucket: 'b', prefix: '', accessKeyId: 'AK', secretAccessKey: '' };
@@ -148,7 +149,7 @@ beforeAll(async () => {
   server = createServer(createHandler(SHA, async () => true, undefined, { webDir: outDir, whoAmI: stubWhoAmI }));
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  browser = await chromium.launch().catch(() => chromium.launch({ channel: 'chrome' }));
+  browser = await launchWarmBrowser(base);
 }, 60_000);
 
 afterAll(async () => {

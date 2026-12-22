@@ -9,7 +9,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, type Browser, type BrowserContext, type Page, type Route } from '@playwright/test';
+import type { Browser, BrowserContext, Page, Route } from '@playwright/test';
 import { build } from 'vite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from '../../server/src/app';
@@ -19,6 +19,7 @@ import { entry } from './i18n';
 import { LLM_ERRORS, llmError, localAddError, ROLE_ERRORS, roleError } from './llm-connections';
 import { REVOKE_ERRORS, revokeError, SHARE_ADD_ERRORS, shareAddError, SHARES_ERRORS, sharesError } from './llm-shares';
 import { dollarsText, LIMIT_ERRORS, limitError, parseDollars, PRICE_ERRORS, priceError, priceFromDraft, usd, type PriceDraft } from './llm-limits';
+import { launchWarmBrowser } from './test-browser';
 
 describe('подключения к моделям: причина отказа', () => {
   it('502 — причина поставщика; 429, 409, 423, 503, 403, 400 — по договору; прочее — failed', () => {
@@ -98,7 +99,7 @@ beforeAll(async () => {
   server = createServer(createHandler(SHA, async () => true, undefined, { webDir: outDir, whoAmI: stubWhoAmI }));
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  browser = await chromium.launch().catch(() => chromium.launch({ channel: 'chrome' }));
+  browser = await launchWarmBrowser(base);
 }, 60_000);
 
 afterAll(async () => {
