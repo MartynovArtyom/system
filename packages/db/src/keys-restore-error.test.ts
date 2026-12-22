@@ -140,6 +140,29 @@ describe('текст ошибки хранилища при подъёме из 
     expect(failed.message).toBe('хранилище ключей не поднято (шаг load): после загрузки: ответ 503: seal check failed ***');
   });
 
+  it('заперлось, но временный ключ подходит: снимок не применён, загрузка повторяется; не подходит — подъём успешен (2.23)', async () => {
+    let loads = 0;
+    let sealed = true;
+    const bao = fakeBao({
+      ...fresh(),
+      // Первая загрузка не применилась: внутри прежнее хранилище, временный ключ его открывает. Вторая применилась.
+      'sys/unseal': () => {
+        if (loads >= 2) return { status: 400, body: { errors: ['cipher: message authentication failed'] } };
+        sealed = false;
+        return { status: 200, body: { sealed: false } };
+      },
+      'sys/health': () => ({ status: sealed ? 503 : 200, body: {} }),
+      'sys/storage/raft/snapshot-force': () => {
+        loads += 1;
+        sealed = true;
+        return { status: 200, body: {} };
+      },
+    });
+    await expect(restoreKeysSnapshot({ address: 'http://keys.invalid', fetch: bao.fetch, retryDelayMs: 1 }, new Uint8Array([1]))).resolves.toBeUndefined();
+    expect(loads).toBe(2);
+    expect(bao.calls('sys/init')).toBe(1);
+  });
+
   it('создание: секреты из того же ответа вырезаны', async () => {
     const err = await failure({
       'sys/seal-status': () => ({ status: 200, body: { initialized: false, sealed: true } }),
