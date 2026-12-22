@@ -229,6 +229,14 @@ async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicke
   page.on('request', (r) => going.add(r));
   page.on('requestfinished', (r) => going.delete(r));
   page.on('requestfailed', (r) => going.delete(r));
+  // О запросах, оборванных переходом на другой адрес, Playwright не сообщает: без очистки один такой «в пути» навсегда, и каждый quiet() ждёт до предела.
+  let leaving = false;
+  page.on('request', (r) => (leaving ||= r.isNavigationRequest() && r.frame() === page.mainFrame()));
+  page.on('framenavigated', (f) => {
+    if (f !== page.mainFrame() || !leaving) return;
+    leaving = false;
+    going.clear();
+  });
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
   const dead: string[] = [];
