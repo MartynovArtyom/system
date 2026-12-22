@@ -645,10 +645,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     return tell('llm-limit.reached', (n) => n.limitReached(actor, target.connectionId, scope, limit));
   };
 
-  /** Ответ закончился: непрочитанный — уведомление, на глазах — прочитан; сбой выданного ключа — его владельцу. */
-  async function tellFinished(run: Run, watched: boolean): Promise<void> {
-    if (run.status === 'done' || run.status === 'error') {
-      await tell('answer', (n) => n.answerFinished(run.owner, run.chatId, run.messageId, watched));
+  /** Ответ закончился не на глазах — уведомление (на глазах «прочитано» записано вместе с ним); сбой выданного ключа — его владельцу. */
+  async function tellFinished(run: Run): Promise<void> {
+    if (!run.watched && (run.status === 'done' || run.status === 'error')) {
+      await tell('answer', (n) => n.answerFinished(run.owner, run.chatId, run.messageId));
     }
     const reason = run.errorReason;
     if (reason !== null && (KEY_TROUBLES as readonly string[]).includes(reason)) {
@@ -709,10 +709,11 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     await write(run, {
       parts,
       status: run.status,
+      seen: run.watched,
       ...(run.errorReason !== null ? { errorReason: run.errorReason } : {}),
       ...(run.usage !== undefined ? { usage: run.usage } : {}),
     });
-    await tellFinished(run, run.watched);
+    await tellFinished(run);
     await recordSpend(run);
     setTimeout(() => {
       if (runs.get(run.messageId) === run) runs.delete(run.messageId);
@@ -1099,9 +1100,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         // другому подключению Система сама не уходит (3.8). Продолжение — сама, когда лимит подняли, сняли или
         // начался новый период.
         const person = ok(await s.appendMessage(actor, chat.id, { role: 'person', status: 'done', parts: [{ type: 'text', text }] }));
-        const agentMsg = ok(await s.appendMessage(actor, chat.id, { role: 'agent', status: 'error', errorReason: 'limit-reached', parts: [], responder }));
         // Человек получает отказ сразу в ответе — он прочитан; владельцу выданного ключа — событие (4.1).
-        await tell('answer', (n) => n.answerFinished(actor, chat.id, agentMsg.id, true));
+        const agentMsg = ok(
+          await s.appendMessage(actor, chat.id, { role: 'agent', status: 'error', errorReason: 'limit-reached', parts: [], responder, seen: true }),
+        );
         await tellLimit(actor, picked.target, gate);
         sendJson(res, 202, {
           person: { id: person.id, seq: person.seq },

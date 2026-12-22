@@ -77,10 +77,11 @@ export interface Notifications {
   /** Отметить свой чат прочитанным до сообщения (без него — до последнего); возвращает непрочитанное чата. */
   readChat(actor: JournalActor, chatId: string, messageId?: string): Promise<NotificationResult<number>>;
   /**
-   * Ответ агента закончился (done или error). Человек смотрит в чат — отметка сдвигается на ответ; не смотрит —
-   * уведомление answer. Остановленный, незаписанный или уже отмеченный ответ ничего не даёт.
+   * Ответ агента закончился (done или error), а человек в чат не смотрит — уведомление answer. Остановленный,
+   * незаписанный или уже отмеченный ответ ничего не даёт. Ответ на глазах сюда не приходит: его «прочитано»
+   * пишется вместе с ним (seen в чатах).
    */
-  answerFinished(actor: JournalActor, chatId: string, messageId: string, watching: boolean): Promise<void>;
+  answerFinished(actor: JournalActor, chatId: string, messageId: string): Promise<void>;
   /** Человек написал в чат уведомлений: его сообщение и готовый ответ кодом, без модели. */
   explain(
     actor: JournalActor,
@@ -371,15 +372,14 @@ export function createNotifications(pool: pg.Pool, journal: Journal, keys?: Pers
       return { ok: true, value: u.rows[0]?.unread ?? 0 };
     },
 
-    async answerFinished(actor, chatId, messageId, watching) {
-      const r = await pool.query<{ seq: string; status: string }>(
-        `SELECT m."seq", m."status" FROM "chat_message" m JOIN "chat" c ON c."id" = m."chatId"
+    async answerFinished(actor, chatId, messageId) {
+      const r = await pool.query<{ status: string }>(
+        `SELECT m."status" FROM "chat_message" m JOIN "chat" c ON c."id" = m."chatId"
          WHERE m."id" = $1 AND c."id" = $2 AND c."ownerId" = $3 AND m."status" IN ('done', 'error')`,
         [messageId, chatId, actor.id],
       );
       const row = r.rows[0];
       if (!row) return;
-      if (watching) return advanceRead(pool, chatId, actor.id, Number(row.seq));
       await pool.query(
         `INSERT INTO "notification" ("recipientId", "kind", "code", "chatId", "messageId") VALUES ($1, 'answer', $2, $3, $4)
          ON CONFLICT ("messageId") DO NOTHING`,

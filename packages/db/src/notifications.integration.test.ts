@@ -76,15 +76,15 @@ describe.skipIf(url === '')('уведомления на настоящем Post
   const chat = async (who: Person, title?: string): Promise<string> => value(await chats.createChat(who, title === undefined ? {} : { title })).id;
   const say = async (who: Person, chatId: string): Promise<string> => value(await chats.appendMessage(who, chatId, { role: 'person', parts: [{ type: 'text', text: 'вопрос' }] })).id;
   const begin = async (who: Person, chatId: string): Promise<string> => value(await chats.appendMessage(who, chatId, { role: 'agent', status: 'streaming', parts: [] })).id;
-  const end = async (who: Person, id: string, status: 'done' | 'stopped' | 'error' = 'done'): Promise<void> => {
-    value(await chats.updateMessage(who, id, { status, parts: [{ type: 'text', text: 'ответ' }], ...(status === 'error' ? { errorReason: 'bad-key' } : {}) }));
+  const end = async (who: Person, id: string, status: 'done' | 'stopped' | 'error' = 'done', seen = false): Promise<void> => {
+    value(await chats.updateMessage(who, id, { status, seen, parts: [{ type: 'text', text: 'ответ' }], ...(status === 'error' ? { errorReason: 'bad-key' } : {}) }));
   };
   /** Вопрос и законченный ответ; watching — человек смотрел. */
   async function answered(who: Person, chatId: string, watching = false): Promise<string> {
     await say(who, chatId);
     const id = await begin(who, chatId);
-    await end(who, id);
-    await notes.answerFinished(who, chatId, id, watching);
+    await end(who, id, 'done', watching);
+    if (!watching) await notes.answerFinished(who, chatId, id);
     return id;
   }
   const unread = async (who: Person, chatId: string): Promise<number> => value(await chats.getChat(who, chatId)).unread;
@@ -201,7 +201,7 @@ describe.skipIf(url === '')('уведомления на настоящем Post
         { kind: 'answer', code: 'answer.ready', params: {}, chat: { id: chatId, title: 'План', titleHidden: false, system: false }, messageId: id, read: false },
       ]);
       // Повтор того же ответа — без второй строки.
-      await notes.answerFinished(anna, chatId, id, false);
+      await notes.answerFinished(anna, chatId, id);
       expect(await all(anna)).toHaveLength(1);
       expect(value(await chats.listChats(anna)).chats.map((c) => c.unread)).toEqual([1]);
       // Заперто хранилище: список есть, названия нет; в таблице уведомлений названия личного чата нет вовсе.
@@ -215,18 +215,48 @@ describe.skipIf(url === '')('уведомления на настоящем Post
       const chatId = await chat(anna);
       await say(anna, chatId);
       const running = await begin(anna, chatId);
-      await notes.answerFinished(anna, chatId, running, false);
+      await notes.answerFinished(anna, chatId, running);
       await end(anna, running, 'stopped');
-      await notes.answerFinished(anna, chatId, running, false);
+      await notes.answerFinished(anna, chatId, running);
       expect([await all(anna), await unread(anna, chatId)]).toEqual([[], 0]);
       await say(anna, chatId);
       const failed = await begin(anna, chatId);
       await end(anna, failed, 'error');
-      await notes.answerFinished(await person(), chatId, failed, false);
+      await notes.answerFinished(await person(), chatId, failed);
       expect(await all(anna)).toEqual([]);
-      await notes.answerFinished(anna, chatId, failed, false);
+      await notes.answerFinished(anna, chatId, failed);
       expect((await all(anna)).map((x) => x.code)).toEqual(['answer.failed']);
       expect(await unread(anna, chatId)).toBe(1);
+    });
+
+    it('ответ на глазах: конец и «прочитано» — одной транзакцией, непрочитанным его не видно ни миг', async () => {
+      const anna = await person();
+      const chatId = await chat(anna);
+      await say(anna, chatId);
+      for (const status of ['done', 'error'] as const) {
+        const id = await begin(anna, chatId);
+        // Отметку держит чужая транзакция: запись ответа ждёт её целиком, а не показывает конец раньше отметки.
+        await admin.query('BEGIN');
+        await admin.query('SELECT 1 FROM "chat_read" WHERE "chatId" = $1 FOR UPDATE', [chatId]);
+        const ending = end(anna, id, status, true);
+        try {
+          await expect.poll(async () => (await admin.query(`SELECT 1 FROM pg_locks WHERE NOT granted`)).rowCount).toBeGreaterThan(0);
+          expect(value(await chats.getMessage(anna, chatId, id)).status).toBe('streaming');
+          expect(await unread(anna, chatId)).toBe(0);
+        } finally {
+          await admin.query('COMMIT');
+        }
+        await ending;
+        expect(value(await chats.getMessage(anna, chatId, id)).status).toBe(status);
+        expect(await unread(anna, chatId)).toBe(0);
+      }
+      // Отказ одной записью (limit-reached) — тоже сразу прочитан; без seen — непрочитан.
+      const refuse = { role: 'agent', status: 'error', errorReason: 'limit-reached', parts: [] };
+      value(await chats.appendMessage(anna, chatId, { ...refuse, seen: true }));
+      expect(await unread(anna, chatId)).toBe(0);
+      value(await chats.appendMessage(anna, chatId, refuse));
+      expect(await unread(anna, chatId)).toBe(1);
+      expect(await all(anna)).toEqual([]);
     });
 
     it('прочитано в чате — гаснет уведомление; прочитано уведомление — гаснет чат и более раннее в нём', async () => {
@@ -240,7 +270,7 @@ describe.skipIf(url === '')('уведомления на настоящем Post
         );
         const r = await admin.query<{ id: string }>('SELECT "id" FROM "chat_message" WHERE "chatId" = $1 AND "seq" = $2', [chatId, i + 1]);
         ids.push(r.rows[0]?.id as string);
-        await notes.answerFinished(anna, chatId, ids[i] as string, false);
+        await notes.answerFinished(anna, chatId, ids[i] as string);
       }
       expect(await notes.readChat(anna, chatId, ids[0])).toEqual({ ok: true, value: 2 });
       expect((await all(anna)).map((x) => x.read)).toEqual([false, false, true]);
@@ -267,7 +297,7 @@ describe.skipIf(url === '')('уведомления на настоящем Post
       await notes.readChat(anna, chatId);
       await notes.readChat(anna, chatId, id);
       await end(anna, id);
-      await notes.answerFinished(anna, chatId, id, false);
+      await notes.answerFinished(anna, chatId, id);
       expect([await unread(anna, chatId), await notes.counters(anna)]).toEqual([1, { answers: 1, system: 0 }]);
     });
 

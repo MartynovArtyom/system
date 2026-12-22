@@ -74,6 +74,8 @@ class FakeStore implements Chats {
   messages: ChatMessage[] = [];
   updates: { id: string; patch: MessagePatch; at: number }[] = [];
   interrupted = 0;
+  /** Ответы, записанные сразу прочитанными (4.1). */
+  seen: string[] = [];
   private n = 0;
   private id(p: string): string {
     return `${p}-${++this.n}`;
@@ -235,6 +237,7 @@ class FakeStore implements Chats {
       updatedAt: new Date(),
     };
     this.messages.push(msg);
+    if (m.seen === true) this.seen.push(msg.id);
     return okv({ id: msg.id, seq });
   }
   async updateMessage(actor: ChatActor, messageId: string, patch: MessagePatch): Promise<ChatResult<ChatMessage>> {
@@ -1924,6 +1927,8 @@ describe('уведомления и непрочитанное (4.1, догов�
     } as unknown as Notifications;
   }
   const homes = new Map<string, Agent>();
+  /** «Прочитано» в той же записи, что и конец ответа. */
+  const seenOf = (id: string) => store.updates.find((u) => u.id === id && u.patch.status !== undefined)?.patch.seen;
 
   beforeEach(async () => {
     told = [];
@@ -1959,7 +1964,8 @@ describe('уведомления и непрочитанное (4.1, догов�
       const sent = await send(chatId);
       clock += passed;
       await chats.idle();
-      expect(told).toEqual([['answer', 'alice', chatId, sent.agent.id, watched]]);
+      expect(seenOf(sent.agent.id)).toBe(watched);
+      expect(told).toEqual(watched ? [] : [['answer', 'alice', chatId, sent.agent.id]]);
     }
   });
 
@@ -1981,7 +1987,8 @@ describe('уведомления и непрочитанное (4.1, догов�
         if (u.status !== 'streaming') break;
       }
       await chats.idle();
-      expect(told).toEqual([['answer', 'alice', chatId, sent.agent.id, watched]]);
+      expect(seenOf(sent.agent.id)).toBe(watched);
+      expect(told).toEqual(watched ? [] : [['answer', 'alice', chatId, sent.agent.id]]);
     }
   });
 
@@ -1995,10 +2002,11 @@ describe('уведомления и непрочитанное (4.1, догов�
     gone.abort();
     await wait;
     await chats.idle();
-    expect(told).toEqual([['answer', 'alice', chatId, sent.agent.id, false]]);
+    expect(seenOf(sent.agent.id)).toBe(false);
+    expect(told).toEqual([['answer', 'alice', chatId, sent.agent.id]]);
   });
 
-  it('«стоп» уведомления не даёт; сбой ключа — ответ и событие владельцу; прочие причины — только ответ', async () => {
+  it('«стоп» уведомления не даёт; сбой ключа — событие владельцу и при ответе на глазах; прочие причины — ничего', async () => {
     models.delayMs = 60;
     const chatId = await newChat();
     await send(chatId);
@@ -2012,7 +2020,8 @@ describe('уведомления и непрочитанное (4.1, догов�
       const sent = await send(chatId);
       await chats.idle();
       const key = ['bad-key', 'no-funds', 'provider-unavailable'].includes(reason) ? [['key', 'alice', 'conn-1', reason]] : [];
-      expect(told).toEqual([['answer', 'alice', chatId, sent.agent.id, true], ...key]);
+      expect(seenOf(sent.agent.id)).toBe(true);
+      expect(told).toEqual(key);
     }
   });
 
@@ -2024,8 +2033,8 @@ describe('уведомления и непрочитанное (4.1, догов�
     await chats.idle();
     told = [];
     const r = (await (await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Ещё' })).json()) as Sent;
+    expect(store.seen).toContain(r.agent.id);
     expect(told).toEqual([
-      ['answer', 'alice', chatId, r.agent.id, true],
       ['limit', 'alice', 'conn-1', 'person', expect.objectContaining({ amount: 1, period: 'day', reached: true })],
     ]);
   });

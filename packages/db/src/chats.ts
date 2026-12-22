@@ -173,6 +173,8 @@ export interface NewMessage {
   readonly errorReason?: unknown;
   readonly responder?: unknown;
   readonly usage?: unknown;
+  /** Законченный ответ (done или error) человек видит сразу: «прочитано» — той же транзакцией (4.1). */
+  readonly seen?: boolean;
 }
 
 /** Правка сообщения, пока оно идёт (поток, «стоп», ошибка). Что не передано — не меняется. */
@@ -182,6 +184,8 @@ export interface MessagePatch {
   readonly errorReason?: unknown;
   readonly responder?: unknown;
   readonly usage?: unknown;
+  /** Ответ закончился (done или error) на глазах: «прочитано» — той же транзакцией, иначе список чатов мигнёт непрочитанным (4.1). */
+  readonly seen?: boolean;
 }
 
 /**
@@ -688,6 +692,9 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     }
   }
 
+  /** Законченный ответ, который считается непрочитанным, пока его не увидели; остановленный человек видел сам. */
+  const ended = (status: MessageStatus): boolean => status === 'done' || status === 'error';
+
   /** Проверка сообщения до записи: части, роль, состояние, причина, кто ответил, расход. */
   function checkNew(message: NewMessage):
     | { ok: true; role: MessageRole; parts: MessagePart[]; status: MessageStatus; reason: MessageErrorReason | null; responder: Responder; usage: Usage }
@@ -1078,8 +1085,8 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         await client.query('UPDATE "chat" SET "lastMessageAt" = now() WHERE "id" = $1', [chatId]);
         const row = r.rows[0];
         if (!row) throw new Error('чат: база не вернула сообщение');
-        // Своё сообщение — человек в чате: всё до него прочитано (4.1).
-        if (checked.role === 'person') await advanceRead(client, chatId, actor.id, Number(row.seq));
+        // Своё сообщение или ответ на глазах — человек в чате: всё до него прочитано (4.1).
+        if (checked.role === 'person' || (message.seen === true && ended(checked.status))) await advanceRead(client, chatId, actor.id, Number(row.seq));
         return { ok: true, value: { id: row.id, seq: Number(row.seq) } };
       });
     },
@@ -1156,7 +1163,9 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
             body?.parts ?? null,
           ],
         );
-        return { ok: true, value: r.rows[0] as MessageRow };
+        const saved = r.rows[0] as MessageRow;
+        if (patch.seen === true && ended(nextStatus)) await advanceRead(client, chatId, actor.id, Number(saved.seq));
+        return { ok: true, value: saved };
       });
       if (!updated.ok) return updated;
       const [message] = await messagesOf(chat, [updated.value]);
