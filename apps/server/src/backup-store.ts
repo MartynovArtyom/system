@@ -10,6 +10,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { AwsClient } from 'aws4fetch';
 import type { BackupTarget } from '@system/db';
+import { blobPath, listBlobs, writeBlob } from './file-store.js';
 
 /** Папка копий на сервере (том backups в docker-compose.yml). */
 export const DEFAULT_BACKUP_DIR = '/var/lib/system/backups';
@@ -19,6 +20,11 @@ export const BACKUP_NAME = /^\d{8}T\d{6}Z-[0-9a-f]{40}(?:[0-9a-f]{24})?\.dump$/;
 
 /** Снимок хранилища ключей к копии (карточка 2.13): то же имя с окончанием .keys.snap вместо .dump. Пара — одна копия. */
 export const KEYS_SNAP_NAME = /^\d{8}T\d{6}Z-[0-9a-f]{40}(?:[0-9a-f]{24})?\.keys\.snap$/;
+
+/** Папка (префикс) файлов людей рядом с копиями базы (карточка 5.2). */
+export const FILES_FOLDER = 'files';
+
+const FILE_KEY = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export function keysSnapName(backup: string): string {
   return backup.replace(/\.dump$/, '.keys.snap');
@@ -48,6 +54,10 @@ export interface BackupStore {
   remove(name: string, signal?: AbortSignal): Promise<void>;
   /** Пробная запись и чтение (Т01.11): бросает ошибку с понятной причиной. */
   probe(signal?: AbortSignal): Promise<void>;
+  /** id файлов людей, которые уже лежат в месте копий: один набор на все копии (карточка 5.2). */
+  listFiles(signal?: AbortSignal): Promise<Set<string>>;
+  /** Дослать файл человека в набор. Файл после записи не меняется, поэтому второй раз не посылается. */
+  putFile(id: string, path: string, signal?: AbortSignal): Promise<void>;
 }
 
 /**
@@ -94,6 +104,7 @@ export function storageRefusal(what: string, status: number, s3Code: string | un
 }
 
 export function folderStore(dir: string): BackupStore {
+  const files = join(dir, FILES_FOLDER);
   return {
     async put(name, file) {
       const part = join(dir, `.${name}.part`);
@@ -140,6 +151,22 @@ export function folderStore(dir: string): BackupStore {
         throw folderError(err, 'папка недоступна для записи');
       } finally {
         await rm(probe, { force: true }).catch(() => undefined);
+      }
+    },
+    // Обычно это сама папка оригиналов (она в том же томе): тогда всё уже на месте и второго набора нет.
+    async listFiles() {
+      try {
+        return new Set((await listBlobs(files)).map((b) => b.id));
+      } catch (err) {
+        throw folderError(err, 'список файлов в папке копий не прочитан');
+      }
+    },
+    async putFile(id, path) {
+      if (blobPath(files, id) === path) return;
+      try {
+        await writeBlob(files, id, createReadStream(path));
+      } catch (err) {
+        throw folderError(err, 'файл не записан в папку копий');
       }
     },
   };
@@ -267,47 +294,64 @@ export function s3Store(target: Extract<BackupTarget, { kind: 's3' }>, fetchImpl
 
   const urlOf = (name: string): string => `${base}/${encodeKey(objectKey(target.prefix, name))}`;
 
+  async function put(name: string, file: string, signal?: AbortSignal): Promise<void> {
+    // Объект S3 появляется под ключом только целиком (запись атомарна), временное имя не нужно.
+    // Тело — поток файла с точной длиной: fetch шлёт поток кусками без длины, а S3 такой PUT не принимает.
+    const size = (await stat(file)).size;
+    const url = urlOf(name);
+    const signed = await client.sign(url, {
+      method: 'PUT',
+      headers: { 'content-length': String(size), 'x-amz-content-sha256': 'UNSIGNED-PAYLOAD', 'content-type': 'application/octet-stream' },
+    });
+    const headers: Record<string, string> = { 'content-length': String(size) };
+    signed.headers.forEach((value, key) => {
+      headers[key] = value;
+    });
+    const res = await sendFile(url, headers, file, signal);
+    if (res.status < 200 || res.status >= 300) {
+      const code = /<Code>([^<]{1,64})<\/Code>/.exec(res.body)?.[1];
+      throw storageRefusal('копия не записана: хранилище ответило', res.status, code);
+    }
+  }
+
+  /** Ключи под префиксом (со слешем на конце), не заходя глубже: копии и файлы людей лежат в разных «папках». */
+  async function keysUnder(folder: string, what: string, signal?: AbortSignal): Promise<{ name: string; size: number }[]> {
+    const out: { name: string; size: number }[] = [];
+    let token: string | null = null;
+    // Предел страниц — от сервера, который отдаёт продолжение без конца: миллион ключей больше любого набора файлов.
+    for (let page = 0; page < 1000; page += 1) {
+      const q = new URLSearchParams({ 'list-type': '2', delimiter: '/' });
+      if (folder !== '') q.set('prefix', folder);
+      if (token) q.set('continuation-token', token);
+      const res = await call('GET', `${base}?${q.toString()}`, signal ? { signal } : {});
+      if (!res.ok) await fail(res, what);
+      const parsed = parseListV2(await res.text());
+      for (const item of parsed.items) out.push({ name: item.key.slice(folder.length), size: item.size });
+      token = parsed.next;
+      if (!token) break;
+    }
+    return out;
+  }
+
+  const prefix = trimSlashes(target.prefix);
+  const root = prefix === '' ? '' : `${prefix}/`;
+
   return {
-    async put(name, file, signal) {
-      // Объект S3 появляется под ключом только целиком (запись атомарна), временное имя не нужно.
-      // Тело — поток файла с точной длиной: fetch шлёт поток кусками без длины, а S3 такой PUT не принимает.
-      const size = (await stat(file)).size;
-      const url = urlOf(name);
-      const signed = await client.sign(url, {
-        method: 'PUT',
-        headers: { 'content-length': String(size), 'x-amz-content-sha256': 'UNSIGNED-PAYLOAD', 'content-type': 'application/octet-stream' },
-      });
-      const headers: Record<string, string> = { 'content-length': String(size) };
-      signed.headers.forEach((value, key) => {
-        headers[key] = value;
-      });
-      const res = await sendFile(url, headers, file, signal);
-      if (res.status < 200 || res.status >= 300) {
-        const code = /<Code>([^<]{1,64})<\/Code>/.exec(res.body)?.[1];
-        throw storageRefusal('копия не записана: хранилище ответило', res.status, code);
-      }
-    },
+    put,
 
     async list(signal) {
-      const prefix = trimSlashes(target.prefix);
-      const out: StoredBackup[] = [];
-      let token: string | null = null;
-      for (let page = 0; page < 100; page++) {
-        const q = new URLSearchParams({ 'list-type': '2' });
-        if (prefix !== '') q.set('prefix', `${prefix}/`);
-        if (token) q.set('continuation-token', token);
-        const res = await call('GET', `${base}?${q.toString()}`, signal ? { signal } : {});
-        if (!res.ok) await fail(res, 'список копий не прочитан');
-        const parsed = parseListV2(await res.text());
-        for (const item of parsed.items) {
-          const name = prefix === '' ? item.key : item.key.slice(prefix.length + 1);
-          if (isBackupFile(name)) out.push({ name, sizeBytes: item.size });
-        }
-        token = parsed.next;
-        if (!token) break;
-      }
-      return out.sort((a, b) => a.name.localeCompare(b.name));
+      return (await keysUnder(root, 'список копий не прочитан', signal))
+        .filter((k) => isBackupFile(k.name))
+        .map((k) => ({ name: k.name, sizeBytes: k.size }))
+        .sort((a, b) => a.name.localeCompare(b.name));
     },
+
+    async listFiles(signal) {
+      const keys = await keysUnder(`${root}${FILES_FOLDER}/`, 'список файлов в хранилище не прочитан', signal);
+      return new Set(keys.map((k) => k.name).filter((n) => FILE_KEY.test(n)));
+    },
+
+    putFile: (id, path, signal) => put(`${FILES_FOLDER}/${id}`, path, signal),
 
     async remove(name, signal) {
       const res = await call('DELETE', urlOf(name), signal ? { signal } : {});

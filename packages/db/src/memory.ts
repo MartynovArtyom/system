@@ -5,7 +5,7 @@
 // ни в ответ инструмента (правка 3), ответ в чате идёт.
 import type pg from 'pg';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
-import { KeysUnavailableError, PersonalAbsentError, PersonalClosedError, type PersonalKeys } from './personal-key.js';
+import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
 import type { ModelProvider, Responder } from './chats.js';
 import { opens } from './things.js';
 
@@ -112,10 +112,6 @@ function cleanSummary(v: unknown): string | null {
   return t;
 }
 
-/** Хранилище личного недоступно: такие пересказы просто пропускаются (правка 3 к договору). */
-const vaultShut = (err: unknown): boolean =>
-  err instanceof PersonalClosedError || err instanceof PersonalAbsentError || err instanceof KeysUnavailableError;
-
 export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKeys): Memory {
   const person = (actor: JournalActor) => ({ id: actor.id, label: actor.email });
 
@@ -132,6 +128,16 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     if (items.length === 0) return [];
     const plain = await vault().decryptPersonalMany(ownerId, items.map((b) => new Uint8Array(b)));
     return plain.map((p) => JSON.parse(Buffer.from(p).toString('utf8')) as unknown);
+  }
+
+  /** Имена личных файлов владельца среди вещей; хранилище недоступно — пусто. */
+  async function fileNames(ownerId: string, rows: readonly { id: string; nameSealed: Buffer | null }[]): Promise<Map<string, string>> {
+    try {
+      return await openSealedNames(keys, ownerId, rows.flatMap((r) => (r.nameSealed !== null ? [{ id: r.id, sealed: r.nameSealed }] : [])));
+    } catch (err) {
+      if (!vaultShut(err)) throw err;
+      return new Map();
+    }
   }
 
   async function isMaster(q: pg.Pool | pg.PoolClient, personId: string): Promise<boolean> {
@@ -282,15 +288,18 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       if (!isUuid(actor.id)) return [];
       const master = await isMaster(pool, actor.id);
       const personal = await personalHere(actor, options.exceptChatId);
-      const things = await pool.query<{ id: string; title: string; kind: string; type: string; subtype: string | null; createdAt: Date }>(
-        `SELECT t."id", t."title", t."kind", t."type", t."subtype", t."createdAt" FROM "thing" t
+      const things = await pool.query<{ id: string; title: string; kind: string; type: string; subtype: string | null; createdAt: Date; nameSealed: Buffer | null }>(
+        `SELECT t."id", t."title", t."kind", t."type", t."subtype", t."createdAt", f."nameSealed"
+           FROM "thing" t LEFT JOIN "file" f ON f."id" = t."id"
           WHERE t."kind" NOT IN ('chat', 'agent') AND ${opens('t', '$1', '$2')} AND ${thingAllowed('t', '$1', personal)}
           ORDER BY t."createdAt" DESC, t."id" LIMIT $3`,
         [actor.id, master, MEMORY_LIMITS.thingCandidates],
       );
-      const out: IndexCandidate[] = things.rows.map((r) => ({
+      // Имена своих личных файлов (5.2); хранилище заперто — эти файлы пропускаются молча, как личные пересказы.
+      const names = await fileNames(actor.id, things.rows);
+      const out: IndexCandidate[] = things.rows.filter((r) => r.nameSealed === null || names.has(r.id)).map((r) => ({
         ref: `thing:${r.id}`,
-        title: oneLine(r.title, 300),
+        title: oneLine(names.get(r.id) ?? r.title, 300),
         line: oneLine([r.kind, r.type, r.subtype].filter((x): x is string => typeof x === 'string' && x !== '').join(' / '), MEMORY_LIMITS.lineMax),
         at: r.createdAt.toISOString(),
       }));
@@ -345,12 +354,15 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       const personal = await personalHere(reader.actor, reader.chatId);
       if (parsed.kind === 'thing') {
         const master = await isMaster(pool, reader.actor.id);
-        const r = await pool.query<{ id: string; title: string; kind: string; type: string; subtype: string | null; createdAt: Date }>(
-          `SELECT t."id", t."title", t."kind", t."type", t."subtype", t."createdAt" FROM "thing" t
+        const r = await pool.query<{ id: string; title: string; kind: string; type: string; subtype: string | null; createdAt: Date; nameSealed: Buffer | null; mime: string | null }>(
+          `SELECT t."id", t."title", t."kind", t."type", t."subtype", t."createdAt", f."nameSealed", f."mime"
+             FROM "thing" t LEFT JOIN "file" f ON f."id" = t."id"
             WHERE t."id" = $1 AND t."kind" NOT IN ('chat', 'agent') AND ${opens('t', '$2', '$3')} AND ${thingAllowed('t', '$2', personal)}`,
           [parsed.id, reader.actor.id, master],
         );
-        const t = r.rows[0];
+        const row = r.rows[0];
+        const names = await fileNames(reader.actor.id, r.rows);
+        const t = row === undefined || (row.nameSealed !== null && !names.has(row.id)) ? undefined : { ...row, title: names.get(row.id) ?? row.title };
         await journalRead(reader, shown, t ? parsed.id : null, t !== undefined);
         if (!t) return null;
         const text = [
@@ -358,6 +370,8 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
           `Kind: ${t.kind}`,
           `Type: ${t.type}${t.subtype ? ` / ${t.subtype}` : ''}`,
           `Created: ${t.createdAt.toISOString()}`,
+          // Запись о файле — не сам файл: модель не должна думать, что прочитала его (5.2, Т16.12).
+          ...(t.mime !== null ? [`File type: ${t.mime}`, 'The content of this file is not included in this record.'] : []),
         ].join('\n');
         return { ref: `thing:${t.id}`, title: t.title, text: [...text].slice(0, MEMORY_LIMITS.recordMax).join('') };
       }

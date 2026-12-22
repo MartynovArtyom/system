@@ -1,0 +1,336 @@
+// Интеграционные тесты файлов (карточка 5.2; Т16.03, Т16.09–Т16.12, Т11.20, Т17.14, Т17.20, Т04.05; договор #250
+// 7944301976, решение 7944321067) на настоящих PostgreSQL и OpenBao: права, личное имя и ключ, журнал, пределы, удаление,
+// файл в списках и памяти. OpenBao — тем же образом и настройкой, что в docker-compose.yml. Нет docker — тест падает.
+import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import pg from 'pg';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { cleanFileName, FILE_LIMITS, openDatabase, PersonalClosedError, type Chats, type Database, type Files, type Memory, type PersonalKeys, type StoredFile, type Things } from './index.js';
+import { memoryJournal } from './memory-journal.test.js';
+
+const url = process.env['TEST_DATABASE_URL'] ?? '';
+if (url === '' && process.env['CI']) {
+  throw new Error('TEST_DATABASE_URL не задан: в CI интеграционные тесты базы обязаны идти на настоящем PostgreSQL');
+}
+
+function compose(): string {
+  return readFileSync(new URL('../../../docker-compose.yml', import.meta.url), 'utf8');
+}
+
+function keysImage(): string {
+  const m = /^\s+image:\s+(openbao\/openbao:[^\s]+@sha256:[0-9a-f]{64})\s*$/m.exec(compose());
+  if (!m?.[1]) throw new Error('в docker-compose.yml нет образа openbao/openbao с digest');
+  return m[1];
+}
+
+function keysConfig(): string {
+  const m = /^\s+BAO_LOCAL_CONFIG:\s+'(.+)'\s*$/m.exec(compose());
+  if (!m?.[1]) throw new Error('в docker-compose.yml нет BAO_LOCAL_CONFIG');
+  return m[1];
+}
+
+async function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      srv.close(() => (typeof addr === 'object' && addr ? resolve(addr.port) : reject(new Error('нет порта'))));
+    });
+  });
+}
+
+function docker(...args: string[]): string {
+  return execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+const OWN_DB = 'system_files_test';
+const ownUrl = (): string => {
+  const u = new URL(url);
+  u.pathname = `/${OWN_DB}`;
+  return u.toString();
+};
+const quiet = () => undefined;
+const SECRET = `secret-${randomBytes(12).toString('hex')}`;
+
+interface Person {
+  readonly id: string;
+  readonly email: string;
+}
+
+describe('имя файла', () => {
+  it('обрезаются пробелы; путь, управляющие и разворачивающие знаки, пустое и длинное — отказ', () => {
+    expect(cleanFileName('  отчёт за 2026.txt ')).toBe('отчёт за 2026.txt');
+    expect(cleanFileName('x'.repeat(300))).toHaveLength(300);
+    for (const bad of ['', '  ', '.', '..', 'a/b', 'a\\b', 'a\nb', 'a\0', 'x\u202etxt.exe', 'x'.repeat(301), 7, null]) expect(cleanFileName(bad)).toBeNull();
+  });
+});
+
+describe.skipIf(url === '')('файлы на настоящих PostgreSQL и OpenBao', () => {
+  const server = new pg.Client({ connectionString: url });
+  let admin: pg.Client;
+  let db: Database;
+  let journal: ReturnType<typeof memoryJournal>;
+  let keys: PersonalKeys;
+  let chats: Chats;
+  let things: Things;
+  let memory: Memory;
+  let files: Files;
+  let container = '';
+  let address = '';
+  let code = '';
+  let master: Person;
+  let alice: Person;
+  let bob: Person;
+  let personal = '';
+  let shared = '';
+
+  async function person(email: string): Promise<Person> {
+    const r = await admin.query<{ id: string }>('INSERT INTO "user" ("name", "email", "emailVerified") VALUES ($1, $1, true) RETURNING "id"', [email]);
+    return { id: r.rows[0]?.id ?? '', email };
+  }
+  async function newChat(owner: Person, isPersonal: boolean): Promise<string> {
+    const c = await chats.createChat(owner, { title: 'чат', personal: isPersonal });
+    if (!c.ok) throw new Error(c.error);
+    return c.value.id;
+  }
+  async function upload(who: Person, chatId: string, name = 'смета.txt', sizeBytes = 12, settled = true): Promise<StoredFile> {
+    const t = await files.beginUpload(who, chatId, name);
+    if (!t.ok) throw new Error(t.error);
+    const r = await files.register(who, t.value, { sizeBytes, mime: 'text/plain' });
+    if (!r.ok) throw new Error(r.error);
+    if (settled) await files.settle(r.value.id, 'ready');
+    return r.value;
+  }
+  const seen = async (who: Person, id: string): Promise<string> => {
+    const r = await files.get(who, id);
+    return r.ok ? 'open' : r.error;
+  };
+
+  beforeAll(async () => {
+    const port = await freePort();
+    address = `http://127.0.0.1:${port}`;
+    container = docker('run', '-d', '-p', `127.0.0.1:${port}:8200`, '-e', `BAO_LOCAL_CONFIG=${keysConfig()}`, '--memory', '128m', '--memory-swap', '128m', keysImage(), 'server');
+    for (let i = 0; i < 100; i += 1) {
+      if (await fetch(`${address}/v1/sys/seal-status`).then((r) => r.status === 200, () => false)) break;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    await server.connect();
+    await server.query(`DROP DATABASE IF EXISTS ${OWN_DB} WITH (FORCE)`);
+    await server.query(`CREATE DATABASE ${OWN_DB}`);
+    admin = new pg.Client({ connectionString: ownUrl() });
+    await admin.connect();
+    db = openDatabase({ connectionString: ownUrl() }, { log: quiet });
+    await db.migrate();
+    journal = memoryJournal();
+    keys = db.openPersonalKeys(journal, { address });
+    chats = db.openChats(journal, keys);
+    things = db.openThings(journal, keys);
+    memory = db.openMemory(journal, keys);
+    files = db.openFiles(journal, keys);
+    master = await person('master@example.invalid');
+    alice = await person('alice@example.invalid');
+    bob = await person('bob@example.invalid');
+    await admin.query('INSERT INTO "installation" ("masterUserId") VALUES ($1)', [master.id]);
+    const created = await keys.create({ id: master.id, email: master.email });
+    if (!created.ok) throw new Error(created.error);
+    code = created.code;
+    personal = await newChat(alice, true);
+    shared = await newChat(alice, false);
+  }, 120_000);
+  afterAll(async () => {
+    if (container !== '') docker('rm', '-f', '-v', container);
+    await db?.close();
+    await admin?.end();
+    await server.query(`DROP DATABASE IF EXISTS ${OWN_DB} WITH (FORCE)`);
+    await server.end();
+  });
+  beforeEach(() => {
+    journal.records.length = 0;
+    journal.down = false;
+  });
+
+  it('Т11.20: файл личного чата открывает только автор — ни другой человек, ни Мастер; смена видимости не открывает', async () => {
+    const f = await upload(alice, personal);
+    expect(f).toMatchObject({ name: 'смета.txt', personal: true, state: 'checking', chatId: personal, source: 'chat-upload' });
+    expect(await seen(alice, f.id)).toBe('open');
+    await things.update(alice, f.id, { visibility: 'public' });
+    for (const who of [bob, master]) {
+      expect(await seen(who, f.id)).toBe('not-found');
+      expect(await files.access(who, f.id)).toEqual({ ok: false, error: 'not-found' });
+      expect(await files.remove(who, f.id)).toEqual({ ok: false, error: 'not-found' });
+      expect((await things.list(who)).some((t) => t.id === f.id)).toBe(false);
+      expect(await things.canOpen(who.id, f.id)).toBe(false);
+      expect((await files.ofChat(who, personal, [f.id])).size).toBe(0);
+    }
+  });
+
+  it('личный: имени и ключа открыто нет ни в базе, ни в журнале; автор видит имя в карточке, списке, поиске и памяти', async () => {
+    const f = await upload(alice, personal, `${SECRET}.txt`);
+    const raw = await admin.query<{ t: string; f: string; k: Buffer; n: Buffer }>(
+      'SELECT row_to_json(t)::text AS t, row_to_json(f)::text AS f, f."sealedKey" AS k, f."nameSealed" AS n FROM "file" f JOIN "thing" t ON t."id" = f."id" WHERE f."id" = $1',
+      [f.id],
+    );
+    const row = raw.rows[0];
+    expect(`${row?.t}${row?.f}${row?.k.toString('latin1')}${row?.n.toString('latin1')}`).not.toContain(SECRET);
+    expect(JSON.stringify(journal.records)).not.toContain(SECRET);
+    expect(journal.records).toEqual([
+      expect.objectContaining({ action: 'file.uploaded', object: { type: 'thing', id: f.id }, place: { chatId: personal }, change: { mime: { after: 'text/plain' }, sizeBytes: { after: 12 } } }),
+    ]);
+    expect(await files.get(alice, f.id)).toMatchObject({ ok: true, value: { name: `${SECRET}.txt` } });
+    expect((await things.list(alice)).find((t) => t.id === f.id)?.title).toBe(`${SECRET}.txt`);
+    expect((await things.list(alice, SECRET.toUpperCase())).map((t) => t.id)).toEqual([f.id]);
+    // В памяти личное — только для личного чата (3.13).
+    expect((await memory.indexCandidates(alice, { exceptChatId: personal })).find((c) => c.ref === `thing:${f.id}`)?.title).toBe(`${SECRET}.txt`);
+    expect((await memory.indexCandidates(alice, { exceptChatId: shared })).some((c) => c.ref === `thing:${f.id}`)).toBe(false);
+    // Ключ байтов один и тот же при каждом чтении и не лежит открыто.
+    const [a, b] = [await files.access(alice, f.id), await files.access(alice, f.id)];
+    if (!a.ok || !b.ok || !a.value.key || !b.value.key) throw new Error('нет ключа');
+    expect(a.value.key).toHaveLength(32);
+    expect(a.value.key.equals(b.value.key)).toBe(true);
+    expect(row?.k.includes(a.value.key)).toBe(false);
+  });
+
+  it('переименование личного файла: новое имя тоже зашифровано', async () => {
+    const f = await upload(alice, personal);
+    const next = `${SECRET}-2.txt`;
+    expect(await things.update(alice, f.id, { title: next })).toMatchObject({ ok: true });
+    expect(await files.get(alice, f.id)).toMatchObject({ ok: true, value: { name: next } });
+    expect((await admin.query<{ title: string }>('SELECT "title" FROM "thing" WHERE "id" = $1', [f.id])).rows[0]?.title).toBe('file');
+    expect(JSON.stringify(journal.records)).not.toContain(SECRET);
+  });
+
+  it('неличный: видимость, категории и доступ — как у чата; Мастер открывает; имя в журнале есть', async () => {
+    const c = await things.createCategory(master, { name: 'Склад' });
+    if (!c.ok) throw new Error(c.error);
+    const chat = await newChat(alice, false);
+    await admin.query('INSERT INTO "thing_category" ("thingId", "categoryId") VALUES ($1, $2)', [chat, c.value.id]);
+    await admin.query('INSERT INTO "thing_access" ("thingId", "userId") VALUES ($1, $2)', [chat, bob.id]);
+    const f = await upload(alice, chat);
+    const vis = await admin.query<{ id: string; visibility: string }>('SELECT "id", "visibility" FROM "thing" WHERE "id" = ANY($1::uuid[])', [[chat, f.id]]);
+    expect(new Set(vis.rows.map((r) => r.visibility)).size).toBe(1);
+    expect((await admin.query('SELECT 1 FROM "thing_category" WHERE "thingId" = $1 AND "categoryId" = $2', [f.id, c.value.id])).rowCount).toBe(1);
+    expect(await seen(master, f.id)).toBe('open');
+    expect(await seen(bob, f.id)).toBe('open');
+    expect(journal.records.find((r) => r.action === 'file.uploaded')?.change).toMatchObject({ title: { after: 'смета.txt' } });
+    expect(await files.access(master, f.id)).toMatchObject({ ok: true, value: { key: null } });
+    // Без доступа к чату место рождения не называется.
+    await admin.query('DELETE FROM "thing_access" WHERE "thingId" = $1', [chat]);
+    expect(await files.get(bob, f.id)).toMatchObject({ ok: true, value: { chatId: null } });
+  });
+
+  it('видимый только названием — forbidden; чужому и постороннему чату — not-found', async () => {
+    const f = await upload(alice, shared);
+    await things.update(alice, f.id, { visibility: 'hidden' });
+    expect(await seen(bob, f.id)).toBe('not-found');
+    await things.update(alice, f.id, { visibility: 'public' });
+    expect(await seen(bob, f.id)).toBe('forbidden');
+    for (const who of [bob, master]) expect(await files.beginUpload(who, shared, 'x')).toEqual({ ok: false, error: 'not-found' });
+    expect(await files.beginUpload(alice, 'не-uuid', 'x')).toEqual({ ok: false, error: 'not-found' });
+    expect(await files.beginUpload(alice, shared, 'a/b')).toEqual({ ok: false, error: 'bad-name' });
+  });
+
+  it('чат уведомлений файлов не принимает: files-not-here до приёма байтов; чужому он — not-found', async () => {
+    const home = await db.openNotifications(journal, keys).ensure(alice);
+    const before = journal.records.length;
+    expect(await files.beginUpload(alice, home.chatId, 'a.txt')).toEqual({ ok: false, error: 'files-not-here' });
+    expect(await files.beginUpload(master, home.chatId, 'a.txt')).toEqual({ ok: false, error: 'not-found' });
+    expect(journal.records).toHaveLength(before);
+  });
+
+  it('до проверки файл видит только автор, карантин — никто; в сообщение не идёт', async () => {
+    const f = await upload(alice, shared, 'x.txt', 1, false);
+    expect(await seen(alice, f.id)).toBe('open');
+    expect(await seen(master, f.id)).toBe('not-found');
+    expect((await files.ofChat(alice, shared, [f.id])).size).toBe(0);
+    expect(await files.stuck(3_600_000)).not.toContain(f.id);
+    expect(await files.stuck(-1000)).toContain(f.id);
+    await files.settle(f.id, 'quarantined');
+    expect(await seen(alice, f.id)).toBe('not-found');
+    // Итог проверки один раз: из карантина обратно не выходит.
+    await files.settle(f.id, 'ready');
+    expect(await seen(alice, f.id)).toBe('not-found');
+  });
+
+  it('файлы сообщения: только этого чата, готовые и не удалённые', async () => {
+    const [a, b, other, gone] = [await upload(alice, personal, 'a'), await upload(alice, personal, 'b'), await upload(alice, shared, 'c'), await upload(alice, personal, 'd')];
+    await files.remove(alice, gone.id);
+    const got = await files.ofChat(alice, personal, [a.id.toUpperCase(), b.id, other.id, gone.id, 'мусор', '00000000-0000-4000-8000-000000000999']);
+    expect([...got.values()].map((x) => x.file.name).sort()).toEqual(['a', 'b']);
+    expect([...got.values()].every((x) => x.key?.length === 32)).toBe(true);
+  });
+
+  it('удаление: автор или Мастер; пропадает из списков, памяти и ответа, место занимает', async () => {
+    const f = await upload(alice, shared, 'удалить.txt', 1000);
+    const before = await files.usedBytes();
+    await admin.query('INSERT INTO "thing_access" ("thingId", "userId") VALUES ($1, $2)', [f.id, bob.id]);
+    expect(await files.remove(bob, f.id)).toEqual({ ok: false, error: 'forbidden' });
+    expect(await files.remove(master, f.id)).toEqual({ ok: true, value: undefined });
+    expect(journal.records.at(-1)).toMatchObject({ action: 'file.deleted', person: { id: master.id }, object: { type: 'thing', id: f.id } });
+    for (const who of [alice, bob, master]) {
+      expect(await seen(who, f.id)).toBe('not-found');
+      expect((await things.list(who)).some((t) => t.id === f.id)).toBe(false);
+    }
+    expect((await memory.indexCandidates(alice)).some((c) => c.ref === `thing:${f.id}`)).toBe(false);
+    expect(await files.remove(alice, f.id)).toEqual({ ok: false, error: 'not-found' });
+    expect(await files.usedBytes()).toBe(before);
+    expect(await files.allIds()).toContain(f.id);
+    expect(await db.fileIds()).toEqual(await files.allIds());
+  });
+
+  it('журнал недоступен: загрузка, удаление и скачивание не проходят, записи не остаётся', async () => {
+    const f = await upload(alice, shared);
+    const count = (await files.allIds()).length;
+    journal.down = true;
+    await expect(upload(alice, shared)).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+    await expect(files.remove(alice, f.id)).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+    await expect(files.recordDownload(alice, f)).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+    journal.down = false;
+    expect(await files.allIds()).toHaveLength(count);
+    expect(await seen(alice, f.id)).toBe('open');
+  });
+
+  it('общий предел: две загрузки разом у края — проходит одна', async () => {
+    const filler = await upload(alice, shared, 'край', 1);
+    await admin.query('UPDATE "file" SET "sizeBytes" = $2 WHERE "id" = $1', [filler.id, FILE_LIMITS.totalMax - (await files.usedBytes()) + 1 - 100]);
+    const tickets = await Promise.all([files.beginUpload(alice, shared, 'a'), files.beginUpload(alice, shared, 'b')]);
+    const done = await Promise.all(tickets.map((t) => (t.ok ? files.register(alice, t.value, { sizeBytes: 100, mime: 'text/plain' }) : Promise.reject(new Error(t.error)))));
+    expect(done.map((d) => (d.ok ? 'ok' : d.error)).sort()).toEqual(['no-space', 'ok']);
+    await admin.query('UPDATE "file" SET "sizeBytes" = 1 WHERE "id" = $1', [filler.id]);
+  });
+
+  it('сообщение с файлом — формат 2, без файла — прежний 1; оба читаются', async () => {
+    const f = await upload(alice, personal);
+    const part = { type: 'file' as const, fileId: f.id, name: f.name, mime: f.mime, sizeBytes: f.sizeBytes };
+    const chat = await newChat(alice, true);
+    const a = await chats.appendMessage(alice, chat, { role: 'person', status: 'done', parts: [part, { type: 'text', text: SECRET }] });
+    const b = await chats.appendMessage(alice, chat, { role: 'agent', status: 'done', parts: [{ type: 'text', text: 'ответ' }] });
+    if (!a.ok || !b.ok) throw new Error('не записано');
+    const v = await admin.query<{ v: number }>('SELECT "formatVersion" AS v FROM "chat_message" WHERE "chatId" = $1 ORDER BY "seq"', [chat]);
+    expect(v.rows.map((r) => r.v)).toEqual([2, 1]);
+    const page = await chats.readMessages(alice, chat);
+    if (!page.ok) throw new Error(page.error);
+    expect(page.value.messages.map((m) => m.parts)).toEqual([[{ type: 'text', text: 'ответ' }], [part, { type: 'text', text: SECRET }]]);
+  });
+
+  it('хранилище заперто: личный — ошибка до приёма байтов, список живёт с заглушкой, неличный и удаление работают', async () => {
+    const mine = await upload(alice, personal, `${SECRET}.txt`);
+    const open = await upload(alice, shared);
+    docker('restart', container);
+    for (let i = 0; i < 100; i += 1) {
+      if (await fetch(`${address}/v1/sys/seal-status`).then((r) => r.status === 200, () => false)) break;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    await expect(files.beginUpload(alice, personal, 'x')).rejects.toBeInstanceOf(PersonalClosedError);
+    await expect(files.access(alice, mine.id)).rejects.toBeInstanceOf(PersonalClosedError);
+    await expect(things.update(alice, mine.id, { title: 'новое' })).rejects.toBeInstanceOf(PersonalClosedError);
+    expect((await things.list(alice)).find((t) => t.id === mine.id)?.title).toBe('file');
+    expect((await memory.indexCandidates(alice, { exceptChatId: personal })).some((c) => c.ref === `thing:${mine.id}`)).toBe(false);
+    expect(await seen(alice, open.id)).toBe('open');
+    expect(await files.remove(alice, mine.id)).toEqual({ ok: true, value: undefined });
+    expect((await keys.open(code, master)).ok).toBe(true);
+    expect((await files.beginUpload(alice, personal, 'x')).ok).toBe(true);
+  }, 60_000);
+});

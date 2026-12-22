@@ -3,6 +3,7 @@
 // проверяется здесь, в ядре (Т11.03): «открывает ли человек вещь» решает одно место — условие opens ниже.
 import type pg from 'pg';
 import { isUuid as isUuidText, likePattern, type FieldChange, type Journal, type JournalActor } from './journal.js';
+import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
 
 export const THING_KINDS = ['record', 'file', 'chat', 'project', 'process', 'skill', 'artifact', 'agent'] as const;
 export type ThingKind = (typeof THING_KINDS)[number];
@@ -17,6 +18,8 @@ export const MAX_TITLE = 300;
 export const MAX_CATEGORY_NAME = 200;
 /** Сколько вещей отдаёт один список (поиск по названию). */
 export const MAX_LIST = 200;
+/** Сколько своих личных файлов (новые первыми) просматривает поиск по имени: имя расшифровывается (карточка 5.2). */
+export const MAX_SEALED_SEARCH = 1000;
 
 export interface Thing {
   readonly id: string;
@@ -138,9 +141,14 @@ function cleanIds(v: unknown): string[] | null {
  *     любой её предок по дереву (Т16.31), Мастер ($master = true).
  *   — системная (агент уведомлений и его чат, 4.1): только сам человек; ни Мастер, ни роли.
  * Участник проекта — с проектами (этап 9); поле projectId пока всегда пусто.
+ * Поверх этого (карточка 5.2) для всех, включая автора и Мастера: удалённая вещь не открывается; файл в карантине не
+ * открывает никто (Т17.20); файл, который ещё проверяется, открывает только автор (Т17.14).
  */
 export function opens(t: string, viewer: string, master: string): string {
-  return `(
+  return `(${t}."deletedAt" IS NULL AND NOT EXISTS (
+    SELECT 1 FROM "file" nr WHERE nr."id" = ${t}."id" AND nr."state" <> 'ready'
+      AND (nr."state" = 'quarantined' OR ${t}."authorId" <> ${viewer})
+  ) AND (
     ${t}."authorId" = ${viewer}
     OR (NOT ${t}."personalOrigin" AND NOT ${t}."system" AND (
       EXISTS (SELECT 1 FROM "thing_access" a WHERE a."thingId" = ${t}."id" AND a."userId" = ${viewer})
@@ -156,16 +164,18 @@ export function opens(t: string, viewer: string, master: string): string {
         JOIN "person_role" pr ON pr."roleId" = rc."roleId" AND pr."userId" = ${viewer}
       ))
     ))
-  )`;
+  ))`;
 }
 
 /**
  * Кто не открывает, тот видит вещь только названием, если она public и не личная по происхождению (Т11.23, Т16.38):
  * в списке и поиске { id, kind, title, type, subtype, access: false }, по адресу — отказ 403.
  * hidden, чужая personal и личное по происхождению не видны вовсе: в списке их нет, по адресу — как несуществующая.
+ * Удалённая вещь и файл не в состоянии ready не видны и названием (карточка 5.2).
  */
-function titleVisible(t: string): string {
-  return `(${t}."visibility" = 'public' AND NOT ${t}."personalOrigin")`;
+export function titleVisible(t: string): string {
+  return `(${t}."visibility" = 'public' AND NOT ${t}."personalOrigin" AND ${t}."deletedAt" IS NULL
+    AND NOT EXISTS (SELECT 1 FROM "file" nr WHERE nr."id" = ${t}."id" AND nr."state" <> 'ready'))`;
 }
 
 interface ThingRow {
@@ -179,10 +189,13 @@ interface ThingRow {
   createdAt: Date;
   categoryIds: string[] | null;
   open: boolean;
+  /** Имя личного файла шифротекстом (карточка 5.2); тогда title — код вида, а не имя. */
+  nameSealed: Buffer | null;
 }
 
 const THING_COLUMNS = `t."id", t."kind", t."title", t."authorId", t."type", t."subtype", t."visibility", t."createdAt",
-  ARRAY(SELECT tc."categoryId"::text FROM "thing_category" tc WHERE tc."thingId" = t."id" ORDER BY tc."categoryId") AS "categoryIds"`;
+  ARRAY(SELECT tc."categoryId"::text FROM "thing_category" tc WHERE tc."thingId" = t."id" ORDER BY tc."categoryId") AS "categoryIds",
+  (SELECT f."nameSealed" FROM "file" f WHERE f."id" = t."id") AS "nameSealed"`;
 
 const toThing = (r: ThingRow): Thing => ({
   id: r.id,
@@ -197,7 +210,7 @@ const toThing = (r: ThingRow): Thing => ({
 });
 
 
-export function createThings(pool: pg.Pool, journal: Journal): Things {
+export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKeys): Things {
   async function inTransaction<T>(work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
     const client = await pool.connect();
     try {
@@ -265,6 +278,26 @@ export function createThings(pool: pg.Pool, journal: Journal): Things {
 
   const person = (actor: JournalActor) => ({ id: actor.id, label: actor.email });
 
+  /**
+   * Имена личных файлов, которые открыл их автор, — вместо кода вида (карточка 5.2); у раскрытых nameSealed снят.
+   * Личное по происхождению открывает только автор, поэтому ключ — его. Хранилище заперто или недоступно — вещь
+   * отдаётся с кодом вида, без имени.
+   */
+  async function withNames(viewerId: string, rows: ThingRow[]): Promise<ThingRow[]> {
+    const own = rows.filter((r) => r.open !== false && r.nameSealed !== null && r.authorId === viewerId);
+    if (own.length === 0) return rows;
+    let names: Map<string, string>;
+    try {
+      names = await openSealedNames(keys, viewerId, own.map((r) => ({ id: r.id, sealed: r.nameSealed as Buffer })));
+    } catch (err) {
+      if (!vaultShut(err)) throw err;
+      return rows;
+    }
+    return rows.map((r) => (names.has(r.id) ? { ...r, title: names.get(r.id) as string, nameSealed: null } : r));
+  }
+
+  const thingOf = async (viewerId: string, row: ThingRow): Promise<Thing> => toThing((await withNames(viewerId, [row]))[0] as ThingRow);
+
   return {
     async create(actor, input, marks = {}) {
       if (!isThingKind(input.kind)) return { ok: false, error: 'bad-kind' };
@@ -306,7 +339,7 @@ export function createThings(pool: pg.Pool, journal: Journal): Things {
       const row = await lookup(pool, actor.id, id);
       if (row === null) return { ok: false, error: 'not-found' };
       if (!row.open) return { ok: false, error: 'forbidden' };
-      return { ok: true, value: toThing(row) };
+      return { ok: true, value: await thingOf(actor.id, row) };
     },
 
     async list(actor, query) {
@@ -319,7 +352,24 @@ export function createThings(pool: pg.Pool, journal: Journal): Things {
          ORDER BY t."createdAt" DESC, t."id" LIMIT ${MAX_LIST}`,
         [actor.id, master, q, likePattern(q)],
       );
-      return r.rows.map((row): ThingListItem =>
+      let rows = q === '' ? await withNames(actor.id, r.rows) : r.rows.filter((x) => x.nameSealed === null);
+      if (q !== '') {
+        // Имя личного файла база не видит: искать по нему можно только после расшифровки, у себя (карточка 5.2).
+        const sealed = await pool.query<ThingRow>(
+          `SELECT ${THING_COLUMNS}, true AS "open" FROM "thing" t
+           WHERE ${opens('t', '$1', '$2')} AND t."authorId" = $1
+             AND EXISTS (SELECT 1 FROM "file" f WHERE f."id" = t."id" AND f."nameSealed" IS NOT NULL)
+           ORDER BY t."createdAt" DESC, t."id" LIMIT ${MAX_SEALED_SEARCH}`,
+          [actor.id, master],
+        );
+        const needle = q.toLowerCase();
+        // Код вида вместо имени совпадением не считается: берутся только раскрытые имена.
+        const named = (await withNames(actor.id, sealed.rows)).filter((x) => x.nameSealed === null && x.title.toLowerCase().includes(needle));
+        rows = [...rows, ...named]
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || a.id.localeCompare(b.id))
+          .slice(0, MAX_LIST);
+      }
+      return rows.map((row): ThingListItem =>
         row.open
           ? { access: true, ...toThing(row) }
           : { access: false, id: row.id, kind: row.kind, title: row.title, type: row.type, subtype: row.subtype },
@@ -333,13 +383,26 @@ export function createThings(pool: pg.Pool, journal: Journal): Things {
       if (visibility !== undefined && !isVisibility(visibility)) return { ok: false, error: 'bad-visibility' };
       const categoryIds = patch.categoryIds === undefined ? undefined : cleanIds(patch.categoryIds);
       if (categoryIds === null) return { ok: false, error: 'bad-category' };
+      // Новое имя личного файла шифруется до транзакции: заперто — ничего не меняется (как название личного чата).
+      let nameSealed: Buffer | null = null;
+      if (title !== undefined) {
+        const now = await lookup(pool, actor.id, id);
+        if (now?.open === true && now.nameSealed !== null && now.authorId === actor.id) {
+          if (!keys) throw new KeysUnavailableError('не подключено');
+          nameSealed = Buffer.from(await keys.encryptPersonal(actor.id, new Uint8Array(Buffer.from(JSON.stringify(title), 'utf8'))));
+        }
+      }
       return inTransaction(async (client): Promise<ThingResult<Thing>> => {
         const found = await editable(client, actor, id);
         if (!found.ok) return found;
         const before = found.value;
         if (categoryIds !== undefined && !(await categoriesExist(client, categoryIds))) return { ok: false, error: 'bad-category' };
         const change: Record<string, FieldChange> = {};
-        if (title !== undefined && title !== before.title) {
+        if (nameSealed !== null) {
+          // Имя личного файла — ни в базе открытым текстом, ни в журнале: только отметка, что оно сменилось.
+          await client.query('UPDATE "file" SET "nameSealed" = $2 WHERE "id" = $1', [before.id, nameSealed]);
+          change['title'] = { after: 'replaced' };
+        } else if (title !== undefined && title !== before.title) {
           await client.query('UPDATE "thing" SET "title" = $2 WHERE "id" = $1', [before.id, title]);
           change['title'] = { before: before.title, after: title };
         }
@@ -360,7 +423,7 @@ export function createThings(pool: pg.Pool, journal: Journal): Things {
           await journal.record({ action: 'thing.changed', person: person(actor), object: { type: 'thing', id: before.id }, change });
         }
         const row = await client.query<ThingRow>(`SELECT ${THING_COLUMNS} FROM "thing" t WHERE t."id" = $1`, [before.id]);
-        return { ok: true, value: toThing(row.rows[0] as ThingRow) };
+        return { ok: true, value: await thingOf(actor.id, row.rows[0] as ThingRow) };
       });
     },
 

@@ -11,10 +11,15 @@ import { isUuid, type JsonValue, type Journal, type JournalActor, type FieldChan
 import { KeysUnavailableError, type PersonalKeys } from './personal-key.js';
 import { decodeCursor, encodeCursor } from './cursor.js';
 import { advanceRead, NOTIFICATIONS_SYSTEM, UNREAD_SQL, type MessageEvent } from './notifications.js';
-import { opens } from './things.js';
+import { MAX_TITLE, opens } from './things.js';
 
 /** Версия формата содержимого сообщения. Новая часть или поле — новая версия миграцией в два шага (решение этапа 3). */
 export const MESSAGE_FORMAT_VERSION = 1;
+/**
+ * Версия 2 = версия 1 и часть file (карточка 5.2). Пишется только у сообщений с файлом: прочие остаются версией 1, и
+ * прежняя версия Системы после отката читает их как раньше.
+ */
+export const MESSAGE_FORMAT_FILES = 2;
 
 export const MESSAGE_ROLES = ['person', 'agent', 'system', 'tool'] as const;
 export type MessageRole = (typeof MESSAGE_ROLES)[number];
@@ -69,7 +74,17 @@ export type MessagePart =
       readonly type: 'reasoning';
       readonly text?: string;
       readonly opaque?: { readonly provider: ModelProvider; readonly data: string };
-    };
+    }
+  /** Файл, приложенный человеком (карточка 5.2). Право на файл проверяется при каждом обращении к нему, не здесь. */
+  | FilePart;
+
+export interface FilePart {
+  readonly type: 'file';
+  readonly fileId: string;
+  readonly name: string;
+  readonly mime: string;
+  readonly sizeBytes: number;
+}
 
 /** Кто ответил (у сообщений агента). */
 export interface Responder {
@@ -341,7 +356,7 @@ function onlyKeys(v: Record<string, unknown>, keys: readonly string[]): boolean 
   return Object.keys(v).every((k) => keys.includes(k));
 }
 
-/** Одна часть версии 1; неизвестный вид или лишнее поле — null. */
+/** Одна часть версии 1 или 2; неизвестный вид или лишнее поле — null. */
 function part(v: unknown): MessagePart | null {
   if (!isObject(v)) return null;
   switch (v['type']) {
@@ -375,12 +390,22 @@ function part(v: unknown): MessagePart | null {
       if (text === undefined && sealed === undefined) return null;
       return { type: 'reasoning', ...(text !== undefined ? { text } : {}), ...(sealed ? { opaque: sealed } : {}) };
     }
+    case 'file': {
+      if (!onlyKeys(v, ['type', 'fileId', 'name', 'mime', 'sizeBytes'])) return null;
+      const { fileId, name, mime, sizeBytes } = v;
+      if (typeof fileId !== 'string' || !isUuid(fileId) || !shortText(name, MAX_TITLE) || !shortText(mime, MAX_NAME)) return null;
+      if (typeof sizeBytes !== 'number' || !Number.isSafeInteger(sizeBytes) || sizeBytes < 1) return null;
+      return { type: 'file', fileId, name, mime, sizeBytes };
+    }
     default:
       return null;
   }
 }
 
-/** Части сообщения версии 1; что-то не так — null. Пустой список допустим (ответ, который ещё не начался). */
+/** Версия формата для записи этих частей. */
+const versionOf = (parts: readonly MessagePart[]): number => (parts.some((p) => p.type === 'file') ? MESSAGE_FORMAT_FILES : MESSAGE_FORMAT_VERSION);
+
+/** Части сообщения; что-то не так — null. Пустой список допустим (ответ, который ещё не начался). */
 export function parseParts(v: unknown): MessagePart[] | null {
   if (!Array.isArray(v) || v.length > MAX_PARTS) return null;
   const out = v.map(part);
@@ -389,9 +414,9 @@ export function parseParts(v: unknown): MessagePart[] | null {
 
 /** Содержимое сообщения в базе: { parts } в формате версии formatVersion. Неизвестная версия — ошибка шва. */
 function decodeContent(version: number, content: unknown): MessagePart[] {
-  if (version !== MESSAGE_FORMAT_VERSION) throw new Error(`чат: неизвестная версия формата сообщения ${version}`);
+  if (version !== MESSAGE_FORMAT_VERSION && version !== MESSAGE_FORMAT_FILES) throw new Error(`чат: неизвестная версия формата сообщения ${version}`);
   const parts = isObject(content) ? parseParts(content['parts']) : null;
-  if (parts === null) throw new Error('чат: содержимое сообщения не в формате версии 1');
+  if (parts === null) throw new Error(`чат: содержимое сообщения не в формате версии ${version}`);
   return parts;
 }
 
@@ -1077,7 +1102,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
             checked.usage.input,
             checked.usage.output,
             checked.usage.extra === null ? null : JSON.stringify(checked.usage.extra),
-            MESSAGE_FORMAT_VERSION,
+            versionOf(checked.parts),
             body.sealed,
             body.parts,
           ],
@@ -1143,6 +1168,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
              "usageExtra" = CASE WHEN $8 THEN $11::jsonb ELSE m."usageExtra" END,
              "sealed" = CASE WHEN $12 THEN $13::bytea ELSE m."sealed" END,
              "parts" = CASE WHEN $12 THEN $14::jsonb ELSE m."parts" END,
+             "formatVersion" = CASE WHEN $12 THEN $15::smallint ELSE m."formatVersion" END,
              "updatedAt" = now()
            WHERE m."id" = $1
            RETURNING ${MESSAGE_COLUMNS}`,
@@ -1161,6 +1187,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
             body !== undefined,
             body?.sealed ?? null,
             body?.parts ?? null,
+            versionOf(parts ?? []),
           ],
         );
         const saved = r.rows[0] as MessageRow;

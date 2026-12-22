@@ -20,6 +20,7 @@ import {
 } from '@system/db';
 import { canOpenSystem, type WhoAmI } from './auth.js';
 import { BACKUP_NAME, KEYS_SNAP_NAME, TargetError, backupName, checkEndpoint, keysSnapName, storeFor, type BackupStore } from './backup-store.js';
+import type { FileStore } from './file-store.js';
 import { HttpError, readJson } from './http.js';
 
 export const BACKUPS_API = '/api/system/backups';
@@ -44,6 +45,39 @@ export interface BackupDeps {
   readonly now?: () => Date;
   /** Хранилище ключей личного (карточка 2.13): снимок кладётся рядом с копией. Нет хранилища — снимка нет (none). */
   readonly keys?: Pick<PersonalKeys, 'snapshot'>;
+  /** Файлы людей (карточка 5.2): досылаются в место копий после копии базы. Нет — в итоге поля files нет. */
+  readonly files?: { readonly ids: () => Promise<string[]>; readonly store: Pick<FileStore, 'pathOf' | 'size'> };
+}
+
+/**
+ * Коды причин, по которым файлы людей не вошли в копию (карточка 5.2; закрытый список). Копия базы при этом удалась.
+ * missing — запись о файле есть, а байтов на диске нет: остальные файлы дослались.
+ */
+export const FILES_REASON_CODES = ['missing', 'write-failed', 'interrupted'] as const;
+export type FilesReasonCode = (typeof FILES_REASON_CODES)[number];
+type FilesOutcome = { readonly state: 'included' } | { readonly state: 'skipped'; readonly reason: FilesReasonCode };
+
+/**
+ * Дослать файлы людей, которых в месте копий ещё нет. Идёт после копии базы: всё, на что она ссылается, к этому времени
+ * уже на диске и в копию попадёт. Файл не меняется, поэтому набор один на все копии, и ротация копий его не трогает.
+ */
+async function putFiles(files: NonNullable<BackupDeps['files']>, store: BackupStore, name: string, signal: AbortSignal): Promise<FilesOutcome> {
+  try {
+    const have = await store.listFiles(signal);
+    const lost: string[] = [];
+    for (const id of await files.ids()) {
+      signal.throwIfAborted();
+      if (have.has(id)) continue;
+      if ((await files.store.size(id)) === null) lost.push(id);
+      else await store.putFile(id, files.store.pathOf(id), signal);
+    }
+    if (lost.length === 0) return { state: 'included' };
+    console.error(`копии: копия ${name} записана, на диске нет файлов: ${lost.length} (${lost.slice(0, 20).join(', ')}${lost.length > 20 ? ', …' : ''})`);
+    return { state: 'skipped', reason: 'missing' };
+  } catch (err) {
+    console.error(`копии: копия ${name} записана, файлы к ней — не все: ${messageOf(err)}`);
+    return { state: 'skipped', reason: signal.aborted ? 'interrupted' : 'write-failed' };
+  }
 }
 
 /**
@@ -151,15 +185,16 @@ export async function runBackup(deps: BackupDeps, run: Pick<JobRun, 'actor' | 's
       throw err;
     }
     const keys = await putKeysSnapshot(deps, store, name, work, run.signal);
+    const files = deps.files ? await putFiles(deps.files, store, name, run.signal) : undefined;
     let cleanup: Reason | undefined;
     try {
       // Пара «копия + снимок ключей» — одна копия (#154 п. 2): хранятся последние BACKUP_KEEP копий, снимок удаляется
       // вместе со своей копией; снимок без копии (осиротевший после сбоя) удаляется тоже.
-      const files = (await store.list(run.signal)).map((b) => b.name).sort();
-      const dumps = files.filter((n) => BACKUP_NAME.test(n));
+      const stored = (await store.list(run.signal)).map((b) => b.name).sort();
+      const dumps = stored.filter((n) => BACKUP_NAME.test(n));
       const keep = new Set([...dumps.slice(Math.max(0, dumps.length - BACKUP_KEEP)), name]);
       for (const dump of dumps.filter((n) => !keep.has(n))) await store.remove(dump, run.signal);
-      for (const snap of files.filter((n) => KEYS_SNAP_NAME.test(n) && !keep.has(n.replace(/\.keys\.snap$/, '.dump')))) {
+      for (const snap of stored.filter((n) => KEYS_SNAP_NAME.test(n) && !keep.has(n.replace(/\.keys\.snap$/, '.dump')))) {
         await store.remove(snap, run.signal);
       }
     } catch (err) {
@@ -169,7 +204,7 @@ export async function runBackup(deps: BackupDeps, run: Pick<JobRun, 'actor' | 's
     const cleanupFields = cleanup
       ? { cleanupError: cleanup.reason, cleanupErrorCode: cleanup.code, ...(cleanup.detail ? { cleanupErrorDetail: cleanup.detail } : {}) }
       : {};
-    await deps.backups.recordResult({ name, sizeBytes, ok: true, ...cleanupFields, keys }, run.actor);
+    await deps.backups.recordResult({ name, sizeBytes, ok: true, ...cleanupFields, keys, ...(files ? { files } : {}) }, run.actor);
   } finally {
     await rm(work, { recursive: true, force: true });
   }
@@ -207,6 +242,10 @@ function lastView(last: BackupLast | null): Record<string, unknown> | null {
   // Вошли ли ключи (карточка 2.13); у копий до 2.13 поля нет — экран ничего не показывает.
   if (last.ok && last.keysState) {
     out['keys'] = last.keysState === 'skipped' ? { state: 'skipped', reason: last.keysReason ?? 'unavailable' } : { state: last.keysState };
+  }
+  // Вошли ли файлы людей (карточка 5.2); у копий до 5.2 поля нет.
+  if (last.ok && last.filesState) {
+    out['files'] = last.filesState === 'skipped' ? { state: 'skipped', reason: last.filesReason ?? 'write-failed' } : { state: 'included' };
   }
   return out;
 }

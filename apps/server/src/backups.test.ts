@@ -1,7 +1,8 @@
 // Адреса резервных копий, задание backup.run и разбор команды restore (карточка 2.5, договор #130).
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { KeysRestoreFailedError, RestoreRefusedError, type BackupLast, type BackupResult, type KeysSnapshot, type BackupTarget, type BackupTargetInput, type BackupTargetView, type Backups, type JobActor, type JobQueue, type JobSchedule } from '@system/db';
@@ -9,7 +10,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { createHandler } from './app.js';
 import { TargetError, backupName, folderStore, keysSnapName, type BackupStore } from './backup-store.js';
 import { BACKUP_JOB, INVALID_REASON_CODES, KEYS_REASON_CODES, defineBackupJob, parseTarget, runBackup, scheduleBackups, type BackupDeps } from './backups.js';
-import { EXIT, KEYS_STEP, main as restoreMain, parseArgs, resolveSource, type RestoreSteps } from './restore.js';
+import { folderFileStore } from './file-store.js';
+import { EXIT, KEYS_STEP, main as restoreMain, parseArgs, resolveSource, restoreFiles, type RestoreSteps } from './restore.js';
 import { stubWhoAmI } from './whoami-stub.test.js';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
@@ -64,6 +66,8 @@ function fakeBackups(): Backups & {
         cleanupErrorDetail: result.cleanupErrorDetail ?? null,
         keysState: result.keys?.state ?? null,
         keysReason: result.keys?.reason ?? null,
+        filesState: result.files?.state ?? null,
+        filesReason: result.files?.reason ?? null,
       };
     },
     async dump(file: string) {
@@ -100,6 +104,8 @@ describe('адреса копий (Т11.03, Т01.11)', () => {
         probes.push(target);
         if (probeFails) throw probeFails;
       },
+      listFiles: async () => new Set<string>(),
+      putFile: async () => undefined,
     }),
   };
   let server: Server;
@@ -620,6 +626,7 @@ describe('команда restore: порядок «проверки базы →
       restoreKeys: async () => void calls.push('restoreKeys'),
       restoreDatabase: async () => void calls.push('restoreDatabase'),
       migrate: async () => (calls.push('migrate'), []),
+      fileIds: async () => [],
       ...over,
     };
   }
@@ -699,5 +706,102 @@ describe('команда restore: порядок «проверки базы →
       q.restore();
     }
     expect(s.calls).toEqual(['checkDatabase', 'restoreDatabase', 'migrate']);
+  });
+});
+
+describe('файлы людей в копии (карточка 5.2)', () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'backup-files-'));
+    return async () => rm(dir, { recursive: true, force: true });
+  });
+  const signal = new AbortController().signal;
+  const now = new Date('2026-12-22T03:00:00Z');
+  const one = async function* (text: string) {
+    yield Buffer.from(text);
+  };
+  const run = (backups: ReturnType<typeof fakeBackups>, extra: Partial<BackupDeps>, at = now) =>
+    runBackup({ backups, version: SHA, dir, now: () => at, ...extra }, { actor: { kind: 'system' }, signal });
+
+  it('уборка и ротация копий файлы не трогают: 12 копий подряд, остаются 10, файл на месте', async () => {
+    const store = folderFileStore(join(dir, 'files'));
+    const id = randomUUID();
+    await store.put(id, one('байты'));
+    const backups = fakeBackups();
+    for (let i = 0; i < 12; i++) await run(backups, { files: { ids: async () => [id], store } }, new Date(Date.UTC(2026, 11, 1 + i, 3)));
+    expect((await folderStore(dir).list()).length).toBe(10);
+    expect((await readFile(store.pathOf(id))).toString()).toBe('байты');
+    expect(await readdir(join(dir, 'files', id.slice(0, 2)))).toEqual([id]);
+    expect(backups.results.at(-1)?.result.files).toEqual({ state: 'included' });
+  });
+
+  it('в другое место досылаются только новые; потерянный — missing, остальные дошли; сбой — write-failed, копия удалась', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const store = folderFileStore(join(dir, 'files'));
+      const target = folderStore(join(dir, 'away'));
+      const [a, b, lost] = [randomUUID(), randomUUID(), randomUUID()];
+      for (const id of [a, b]) await store.put(id, one(id));
+      const sent: string[] = [];
+      let broken = false;
+      const away: BackupStore = {
+        ...target,
+        putFile: async (id, path, s) => {
+          if (broken) throw new Error('сеть');
+          sent.push(id);
+          await target.putFile(id, path, s);
+        },
+      };
+      const backups = fakeBackups();
+      await run(backups, { storeFor: () => away, files: { ids: async () => [a], store } });
+      await run(backups, { storeFor: () => away, files: { ids: async () => [a, lost, b], store } });
+      expect(sent).toEqual([a, b]);
+      expect(await away.listFiles()).toEqual(new Set([a, b]));
+      expect(backups.results.map((r) => r.result.files)).toEqual([{ state: 'included' }, { state: 'skipped', reason: 'missing' }]);
+      broken = true;
+      const c = randomUUID();
+      await store.put(c, one('c'));
+      await run(backups, { storeFor: () => away, files: { ids: async () => [c], store } });
+      expect(backups.results.at(-1)?.result).toMatchObject({ ok: true, files: { state: 'skipped', reason: 'write-failed' } });
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('подъём: недостающие берутся рядом с копией — по папкам и плоско; чего нет, перечислено; что есть, не трогается', async () => {
+    const from = join(dir, 'from');
+    const to = join(dir, 'to');
+    const [nested, flat, have, lost] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    await folderFileStore(from).put(nested, one('n'));
+    await mkdir(from, { recursive: true });
+    await writeFile(join(from, flat), 'f');
+    await folderFileStore(from).put(have, one('другое'));
+    await folderFileStore(to).put(have, one('своё'));
+    expect(await restoreFiles([nested, flat, have, lost], from, to)).toEqual({ copied: 2, lost: [lost] });
+    const text = async (id: string): Promise<string> => (await readFile(folderFileStore(to).pathOf(id))).toString();
+    expect([await text(nested), await text(flat), await text(have)]).toEqual(['n', 'f', 'своё']);
+  });
+
+  it('команда restore: потерянные файлы — предупреждение со списком, код 0; сбой проверки файлов — код 1', async () => {
+    const name = backupName(now, SHA);
+    await writeFile(join(dir, name), 'dump');
+    const id = randomUUID();
+    const steps = (fileIds: () => Promise<string[]>): RestoreSteps => ({
+      checkDatabase: async () => undefined,
+      keysInitialized: async () => false,
+      restoreKeys: async () => undefined,
+      restoreDatabase: async () => undefined,
+      migrate: async () => [],
+      fileIds,
+    });
+    const env = { SYSTEM_KEYS_ADDR: '', PGHOST: 'db.invalid', POSTGRES_PASSWORD: 'x', SYSTEM_FILES_DIR: join(dir, 'to') } as NodeJS.ProcessEnv;
+    const spies = (['log', 'warn', 'error'] as const).map((l) => vi.spyOn(console, l).mockImplementation(() => undefined));
+    try {
+      expect(await restoreMain(['--from', join(dir, name)], env, steps(async () => [id]))).toBe(EXIT.ok);
+      expect(spies.flatMap((s) => s.mock.calls.flat()).join(' ')).toContain(`нет байтов файлов (1): ${id}`);
+      expect(await restoreMain(['--from', join(dir, name)], env, steps(async () => Promise.reject(new Error('база'))))).toBe(EXIT.failed);
+    } finally {
+      spies.forEach((s) => s.mockRestore());
+    }
   });
 });

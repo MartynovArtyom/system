@@ -13,6 +13,7 @@ import { createThings, type Things } from './things.js';
 import { createChats, openTranscripts, type Chats } from './chats.js';
 import { createMemory, type Memory } from './memory.js';
 import { createNotifications, type Notifications } from './notifications.js';
+import { createFiles, listFileIds, type Files } from './files.js';
 import { createPersonalKeys, type PersonalKeys, type PersonalKeysOptions } from './personal-key.js';
 export {
   KEY_TROUBLES,
@@ -167,6 +168,7 @@ export {
   checkRestoreTarget,
   type BackupLast,
   type PgTools,
+  type BackupFilesState,
   type BackupKeysState,
   type BackupResult,
   type BackupTarget,
@@ -203,6 +205,7 @@ export {
   MAX_AGENT_PROMPT,
   MAX_PAGE as MAX_CHAT_PAGE,
   MESSAGE_ERROR_REASONS,
+  MESSAGE_FORMAT_FILES,
   MESSAGE_FORMAT_VERSION,
   MESSAGE_ROLES,
   MESSAGE_STATUSES,
@@ -218,6 +221,7 @@ export {
   type ChatPage,
   type ChatResult,
   type Chats,
+  type FilePart,
   type MessageErrorReason,
   type MessagePage,
   type MessagePart,
@@ -231,6 +235,22 @@ export {
   type Usage,
   openTranscripts,
 } from './chats.js';
+export {
+  FILE_FORMAT_VERSION,
+  FILE_LIMITS,
+  FILE_SOURCES,
+  FILE_STATES,
+  SEALED_FILE_NAME,
+  cleanFileName,
+  type FileAccess,
+  type FileError,
+  type FileResult,
+  type FileSource,
+  type FileState,
+  type Files,
+  type StoredFile,
+  type UploadTicket,
+} from './files.js';
 export {
   MEMORY_FORMAT_VERSION,
   MEMORY_LIMITS,
@@ -358,8 +378,11 @@ export interface Database {
   openPeople(journal: Journal): People;
   /** Язык встречи и оформление установки (карточка 1.6); изменения пишутся в журнал (2.2). */
   openAppearance(journal: Journal): AppearanceRepository;
-  /** Вещи, категории и доступ (карточка 2.1); правило «кто открывает» внутри; действия пишутся в журнал (2.2). */
-  openThings(journal: Journal): Things;
+  /**
+   * Вещи, категории и доступ (карточка 2.1); правило «кто открывает» внутри; действия пишутся в журнал (2.2).
+   * keys — имена своих личных файлов (5.2): без него они показываются кодом вида.
+   */
+  openThings(journal: Journal, keys?: PersonalKeys): Things;
   /**
    * Очередь заданий (карточка 2.3): pg-boss за швом; схема — из migrate(). Постановка, сбой и завершение — в журнал.
    * Список заданий — только Мастеру (проверка внутри).
@@ -384,6 +407,10 @@ export interface Database {
   openMemory(journal: Journal, keys?: PersonalKeys): Memory;
   /** Уведомления и непрочитанное (карточка 4.1); keys — только названия личных чатов в списке. */
   openNotifications(journal: Journal, keys?: PersonalKeys): Notifications;
+  /** Файлы (карточка 5.2): запись, право, ключ байтов, журнал. Байты — у сервера. */
+  openFiles(journal: Journal, keys?: PersonalKeys): Files;
+  /** id всех файлов без журнала и ключей: команде restore, чтобы донести недостающие байты. */
+  fileIds(): Promise<string[]>;
   /**
    * Подключения к моделям (карточка 3.2): свои у каждого человека; ключ поставщика шифруется ключом личного владельца
    * через хранилище keys (undefined — хранилище не настроено, шифрование отвечает KeysUnavailableError).
@@ -523,8 +550,8 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
       return createAppearance(pool, journal);
     },
 
-    openThings(journal) {
-      return createThings(pool, journal);
+    openThings(journal, keys) {
+      return createThings(pool, journal, keys);
     },
 
     openJobs(journal, jobOptions = {}) {
@@ -555,6 +582,12 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
     },
     openNotifications(journal, keys) {
       return createNotifications(pool, journal, keys);
+    },
+    openFiles(journal, keys) {
+      return createFiles(pool, journal, keys);
+    },
+    fileIds() {
+      return listFileIds(pool);
     },
 
     async close() {

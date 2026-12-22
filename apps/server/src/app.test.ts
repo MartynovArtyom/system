@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { Auth, Chats, Database, Journal, Memory, Notifications, People, Things } from '@system/db';
+import type { Auth, Chats, Database, Files, Journal, Memory, Notifications, People, Things } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler, migrateWithRetry, resolveVersion, startServer } from './app.js';
 
@@ -129,6 +129,9 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     openMemory: () => ({}) as unknown as Memory,
     // Уведомления (4.1): открываются при старте, в этом тесте не вызываются.
     openNotifications: () => ({}) as unknown as Notifications,
+    // Файлы (5.2): то же.
+    openFiles: () => ({}) as unknown as Files,
+    fileIds: async () => [],
     async close() {},
   };
   return db;

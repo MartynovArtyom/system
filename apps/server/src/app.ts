@@ -31,6 +31,8 @@ import { defineBackupJob, handleBackups, isBackupsPath, scheduleBackups, type Ba
 import { refuseForeignOrigin, setSecurityHeaders } from './security.js';
 import { createChatRoutes, createModelGateway, interruptLeftovers, isChatsPath, type ChatRoutes } from './chats.js';
 import { createNotificationRoutes, isNotificationsPath, signInLimitReporter, type NotificationRoutes } from './notifications.js';
+import { createChatFiles, createFileRoutes, defineFileCleanup, isFilesPath, scheduleFileCleanup, type FileRoutes } from './files.js';
+import { DEFAULT_FILES_DIR, folderFileStore } from './file-store.js';
 import { HttpError } from './http.js';
 import { RateLimiter, RULES } from './rate-limit.js';
 
@@ -91,6 +93,8 @@ export interface HandlerOptions {
   chats?: ChatRoutes;
   /** Уведомления (карточка 4.1); без них /api/notifications отвечает 503. */
   notifications?: NotificationRoutes;
+  /** Файлы (карточка 5.2); без них /api/files и загрузка в чат отвечают 503. */
+  files?: FileRoutes;
 }
 
 /** Отказ поставщика модели: его подробности в лог не идут. */
@@ -288,6 +292,7 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
   // Без шва чата и слоя моделей адреса чата отвечают 503 (после проверки входа).
   const chatRoute = options.chats ?? createChatRoutes({ whoAmI: ctx.whoAmI });
   const notificationRoute = options.notifications ?? createNotificationRoutes({ whoAmI: ctx.whoAmI });
+  const fileRoute = options.files ?? createFileRoutes({ whoAmI: ctx.whoAmI });
   const llmRoute = createLlmConnectionRoutes({
     llm: options.llmConnections,
     ...(options.llmPrices ? { prices: options.llmPrices } : {}),
@@ -358,9 +363,11 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
       return;
     }
 
-    // Чат с агентом: агенты, чаты, история, отправка, «что нового», стоп (карточка 3.4).
-    if (isChatsPath(path)) {
-      chatRoute(req, res, path, method).catch((err: unknown) => {
+    // Файлы (карточка 5.2) — раньше чата: загрузка живёт под адресом чата. Чат с агентом: агенты, чаты, история,
+    // отправка, «что нового», стоп (карточка 3.4).
+    const files = isFilesPath(path);
+    if (files || isChatsPath(path)) {
+      (files ? fileRoute : chatRoute)(req, res, path, method).catch((err: unknown) => {
         if (err instanceof HttpError) {
           if (!res.headersSent) {
             res.writeHead(err.status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...err.headers });
@@ -368,7 +375,7 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
           } else res.end();
           return;
         }
-        console.error(err instanceof Error ? err.message : 'чат: ошибка');
+        console.error(err instanceof Error ? err.message : files ? 'файлы: ошибка' : 'чат: ошибка');
         if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
         else res.end();
       });
@@ -565,15 +572,19 @@ export async function startServer(
   const webRoot = options.webRoot ?? resolveWebRoot(env);
   const appearanceStore = dbAppearanceStore(db.openAppearance(journal));
   const events = db.openNotifications(journal);
-  // Экраны входа сразу на языке встречи (Т04.22).
-  const routes = createRoutes({ auth, people: db.openPeople(journal), things: db.openThings(journal), webRoot, onSignInLimit: signInLimitReporter(events), pageLanguage: async () => (await appearanceStore.get()).language });
-  // Очередь заданий (карточка 2.3): схема уже стоит (migrate), задания берутся с момента старта.
-  const jobs = db.openJobs(journal);
-  defineSelftest(jobs);
   // Ключ личного (карточка 2.4): хранилище — сервис keys по адресу из SYSTEM_KEYS_ADDR. /health от него не зависит
   // (#133 п. 6): запертое или недоступное хранилище версию негодной не делает.
   const keysAddress = env['SYSTEM_KEYS_ADDR']?.trim() ?? '';
   const personalKeys = keysAddress !== '' ? db.openPersonalKeys(journal, { address: keysAddress }) : undefined;
+  // Экраны входа сразу на языке встречи (Т04.22).
+  const routes = createRoutes({ auth, people: db.openPeople(journal), things: db.openThings(journal, personalKeys), webRoot, onSignInLimit: signInLimitReporter(events), pageLanguage: async () => (await appearanceStore.get()).language });
+  // Очередь заданий (карточка 2.3): схема уже стоит (migrate), задания берутся с момента старта.
+  const jobs = db.openJobs(journal);
+  defineSelftest(jobs);
+  // Файлы (карточка 5.2): байты — в папке тома backups; папка создаётся при первой загрузке, не при старте.
+  const fileStore = folderFileStore(env['SYSTEM_FILES_DIR']?.trim() || DEFAULT_FILES_DIR);
+  const fileSeam = db.openFiles(journal, personalKeys);
+  defineFileCleanup(jobs, fileSeam, fileStore);
   // Резервные копии (карточка 2.5): задание очереди и расписание раз в сутки; папка места server — том backups.
   // Снимок хранилища ключей — рядом с копией (карточка 2.13).
   const backups: BackupDeps = {
@@ -581,6 +592,7 @@ export async function startServer(
     version,
     dir: env['SYSTEM_BACKUP_DIR']?.trim() || DEFAULT_BACKUP_DIR,
     ...(personalKeys ? { keys: personalKeys } : {}),
+    files: { ids: () => fileSeam.allIds(), store: fileStore },
   };
   defineBackupJob(jobs, backups);
   await jobs.start();
@@ -598,6 +610,7 @@ export async function startServer(
     }).catch(() => console.error('ключ личного: проверка после старта оборвалась, письма не будет'));
   }
   await scheduleBackups(jobs);
+  await scheduleFileCleanup(jobs);
   // Чат с агентом (карточка 3.4): ответы, оборванные прошлым перезапуском, — interrupted до приёма запросов.
   const llmConnections = db.openLlmConnections(journal, personalKeys);
   const llmPrices = db.openLlmPrices(journal);
@@ -616,6 +629,7 @@ export async function startServer(
     memory: db.openMemory(journal, personalKeys),
     notifications,
     notificationsLimit,
+    files: createChatFiles(fileSeam, fileStore),
   });
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
@@ -634,6 +648,7 @@ export async function startServer(
       providerLimit,
       chats,
       notifications: createNotificationRoutes({ whoAmI: whoAmIFromSession(auth), notifications, limit: notificationsLimit }),
+      files: createFileRoutes({ whoAmI: whoAmIFromSession(auth), files: fileSeam, store: fileStore }),
       installed: () => auth.hasMaster(),
     }),
   );

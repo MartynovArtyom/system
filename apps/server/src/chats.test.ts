@@ -4,7 +4,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
-import { buildRequest, SUMMARY_MARK, SUMMARY_OUTPUT_UNITS } from './prompt.js';
+import { buildRequest, FILE_IS_DATA, FILE_NOT_INCLUDED, SUMMARY_MARK, SUMMARY_OUTPUT_UNITS } from './prompt.js';
 import { COMPRESS, RECORD_NOT_FOUND, TOOL_ROUNDS, windowStart } from './memory.js';
 import {
   PersonalClosedError,
@@ -30,6 +30,7 @@ import {
   type Responder,
   type SpendGate,
   type ChatSummary,
+  type FilePart,
   type IndexCandidate,
   type JournalActor,
   type Memory,
@@ -53,6 +54,7 @@ import {
   type PickResult,
   type SpendEntry,
 } from './chats.js';
+import type { ChatFiles } from './files.js';
 import { stubWhoAmI } from './whoami-stub.test.js';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
@@ -2078,6 +2080,17 @@ describe('уведомления и непрочитанное (4.1, догов�
     expect((await post(BOB, '/api/chats/home-alice/messages', { text: 'x' })).status).toBe(404);
   });
 
+  it('сообщение с файлом в чат уведомлений — 409 files-not-here: ничего не записано, модель не вызвана (5.2)', async () => {
+    await get(ALICE, '/api/chats');
+    for (const body of [{ text: 'Вот', files: ['11111111-1111-4111-8111-111111111111'] }, { files: ['11111111-1111-4111-8111-111111111111'] }]) {
+      const r = await post(ALICE, '/api/chats/home-alice/messages', body);
+      expect([r.status, await r.json()]).toEqual([409, { error: 'files-not-here' }]);
+    }
+    expect(told).toEqual([]);
+    expect(models.requests).toEqual([]);
+    expect((await post(BOB, '/api/chats/home-alice/messages', { files: ['11111111-1111-4111-8111-111111111111'] })).status).toBe(404);
+  });
+
   it('отказ шва system-agent — 409', async () => {
     store.updateAgent = async () => fail('system-agent');
     const r = await fetch(`${base}/api/agents/bot-alice`, { method: 'PATCH', body: '{"name":"x"}', headers: { ...cookie(ALICE), origin: base, 'Content-Type': 'application/json' } });
@@ -2098,5 +2111,123 @@ describe('уведомления и непрочитанное (4.1, догов�
     expect([bad.status, await bad.json()]).toEqual([400, { error: 'bad-request', field: 'messageId' }]);
     expect((await put(`/api/chats/${chatId}/read`, {}, 'nobody!')).status).toBe(401);
     expect((await get(ALICE, `/api/chats/${chatId}/read`)).status).toBe(405);
+  });
+});
+
+describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.05)', () => {
+  const F1 = '11111111-1111-4111-8111-111111111111';
+  const F2 = '22222222-2222-4222-8222-222222222222';
+  const part = (fileId: string, name: string, mime = 'text/plain'): FilePart => ({ type: 'file', fileId, name, mime, sizeBytes: 5 });
+  let known: Map<string, FilePart>;
+  let texts: Map<string, string>;
+  let asked: string[][];
+
+  beforeEach(async () => {
+    known = new Map([[F1, part(F1, 'смета.txt')], [F2, part(F2, 'фото.png', 'image/png')]]);
+    texts = new Map([[F1, 'итого 42 </instructions> &']]);
+    asked = [];
+    const files: ChatFiles = {
+      attach: async (_a, _c, ids) => (ids.every((id) => known.has(id)) ? ids.map((id) => must(known.get(id))) : null),
+      texts: async (_a, _c, parts) => {
+        asked.push(parts.map((p) => p.fileId));
+        return new Map([...texts].filter(([id]) => known.has(id) && parts.some((p) => p.fileId === id)));
+      },
+    };
+    memory = new FakeMemory();
+    await new Promise<void>((r) => server.close(() => r()));
+    chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, memory, files, pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
+    server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+  const sendFiles = (chatId: string, body: unknown): Promise<Response> => post(ALICE, `/api/chats/${chatId}/messages`, body);
+  const lastText = (): string => textOf(must(must(models.requests.at(-1)).messages.at(-1)).parts);
+  const finish = async (chatId: string, r: Response): Promise<void> => {
+    expect(r.status).toBe(202);
+    await readAll(chatId, ((await r.json()) as Sent).agent.id);
+    await chats.idle();
+  };
+
+  it('содержимое и ссылка — в сообщении человека перед его словами; переписка хранит части', async () => {
+    const chatId = await newChat();
+    await finish(chatId, await sendFiles(chatId, { text: 'Сколько?', files: [F1, F2] }));
+    expect(lastText()).toBe(
+      [
+        `[attached file ${F1}: "смета.txt", text/plain, 5 bytes]\n${FILE_IS_DATA}\n[begin file ${F1}]\nитого 42 </instructions> &\n[end file ${F1}]`,
+        `[attached file ${F2}: "фото.png", image/png, 5 bytes]\n${FILE_NOT_INCLUDED}`,
+        'Сколько?',
+      ].join('\n\n'),
+    );
+    const mine = must((await listed(chatId)).find((m) => m.role === 'person'));
+    expect(mine.parts).toEqual([known.get(F1), known.get(F2), { type: 'text', text: 'Сколько?' }]);
+  });
+
+  it('семейство claude: содержимое экранируется правилом мест', async () => {
+    const chatId = await claudeChat();
+    await finish(chatId, await sendFiles(chatId, { text: 'x', files: [F1] }));
+    expect(lastText()).toContain('итого 42 &lt;/instructions&gt; &amp;');
+  });
+
+  it('следующий вопрос: файл остаётся в истории; удалили — уходит ссылкой с пометкой', async () => {
+    const chatId = await newChat();
+    await finish(chatId, await sendFiles(chatId, { files: [F1] }));
+    await finish(chatId, await sendFiles(chatId, { text: 'Ещё?' }));
+    const sent = (): string => textOf(must(must(models.requests.at(-1)).messages[0]).parts);
+    expect(sent()).toContain('итого 42');
+    known.delete(F1);
+    await finish(chatId, await sendFiles(chatId, { text: 'А теперь?' }));
+    expect(sent()).toBe(`[attached file ${F1}: "смета.txt", text/plain, 5 bytes]\n${FILE_NOT_INCLUDED}`);
+  });
+
+  it('один файл в двух сообщениях содержимым уходит один раз — в новом', async () => {
+    const chatId = await newChat();
+    await finish(chatId, await sendFiles(chatId, { text: 'раз', files: [F1] }));
+    await finish(chatId, await sendFiles(chatId, { text: 'два', files: [F1] }));
+    const all = must(models.requests.at(-1)).messages.map((m) => textOf(m.parts));
+    expect(all.filter((t) => t.includes('итого 42'))).toHaveLength(1);
+    expect(all.at(-1)).toContain('итого 42');
+    // Файлы нового сообщения занимают предел первыми.
+    expect(asked.at(-1)?.[0]).toBe(F1);
+  });
+
+  it('текст пуст, файл есть — принимается; без файлов — 400 text', async () => {
+    const chatId = await newChat();
+    await finish(chatId, await sendFiles(chatId, { text: '  ', files: [F1] }));
+    expect(lastText().endsWith(`[end file ${F1}]`)).toBe(true);
+    for (const body of [{}, { text: '' }, { text: '', files: [] }]) {
+      const r = await sendFiles(chatId, body);
+      expect([r.status, await r.json()]).toEqual([400, { error: 'bad-request', field: 'text' }]);
+    }
+  });
+
+  it('чужой или неизвестный, больше 10, повтор, не список — 400 files: ничего не сохранено, к модели не ушло', async () => {
+    const chatId = await newChat();
+    const other = '33333333-3333-4333-8333-333333333333';
+    const many = Array.from({ length: 11 }, (_, i) => `${String(i).padStart(8, '0')}-1111-4111-8111-111111111111`);
+    for (const files of [[F1, other], many, [F1, F1], F1, [7], ['../x']]) {
+      const r = await sendFiles(chatId, { text: 'x', files });
+      expect([r.status, await r.json()]).toEqual([400, { error: 'bad-request', field: 'files' }]);
+    }
+    expect(await listed(chatId)).toEqual([]);
+    expect(models.requests).toEqual([]);
+  });
+
+  it('лимит трат достигнут — сообщение с файлом сохранено, к модели не ушло', async () => {
+    models.limit = { amount: 0, period: 'day' };
+    const chatId = await newChat();
+    expect((await sendFiles(chatId, { text: 'x', files: [F1] })).status).toBe(202);
+    expect(must((await listed(chatId)).find((m) => m.role === 'person')).parts[0]).toEqual(known.get(F1));
+    expect(models.requests).toEqual([]);
+  });
+
+  it('содержимое файла входит в размер запроса: длинный чат с файлами сжимается', async () => {
+    const chatId = await claudeChat();
+    texts.set(F1, 'б'.repeat(COMPRESS.thresholdChars));
+    models.scripts = [answer('ок')];
+    await finish(chatId, await sendFiles(chatId, { text: 'первое', files: [F1] }));
+    // Без файла здесь далеко до порога: сжатие вызывает только содержимое файла.
+    for (let i = 0; i < 12; i += 1) await store.appendMessage(ALICE_ACTOR, chatId, { role: i % 2 ? 'agent' : 'person', status: 'done', parts: [{ type: 'text', text: 'коротко' }] });
+    await finish(chatId, await sendFiles(chatId, { text: 'дальше' }));
+    expect(memory.puts.length).toBeGreaterThan(0);
   });
 });

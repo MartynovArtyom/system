@@ -45,6 +45,25 @@ export class KeysRequestTooLargeError extends Error {
   }
 }
 
+/** Хранилище личного закрыто, не создано или не отвечает: зашифрованное сейчас не открыть. */
+export const vaultShut = (err: unknown): boolean =>
+  err instanceof PersonalClosedError || err instanceof PersonalAbsentError || err instanceof KeysUnavailableError;
+
+/**
+ * Имена личных файлов (карточка 5.2: file.nameSealed — JSON-строка, закрытая ключом личного автора) одним обращением к
+ * хранилищу. Ошибки хранилища — наружу.
+ */
+export async function openSealedNames(
+  keys: Pick<PersonalKeys, 'decryptPersonalMany'> | undefined,
+  ownerId: string,
+  items: readonly { readonly id: string; readonly sealed: Buffer }[],
+): Promise<Map<string, string>> {
+  if (items.length === 0) return new Map();
+  if (!keys) throw new KeysUnavailableError('не подключено');
+  const plain = await keys.decryptPersonalMany(ownerId, items.map((x) => new Uint8Array(x.sealed)));
+  return new Map(items.map((x, i) => [x.id, String(JSON.parse(Buffer.from(plain[i] as Uint8Array).toString('utf8')))]));
+}
+
 export type CreateResult = { readonly ok: true; readonly code: string } | { readonly ok: false; readonly error: 'exists' | 'foreign' };
 export type OpenResult = { readonly ok: true } | { readonly ok: false; readonly error: 'wrong-code' | 'not-created' | 'foreign' };
 

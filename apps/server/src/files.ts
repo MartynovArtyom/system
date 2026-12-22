@@ -1,0 +1,379 @@
+// Файлы: загрузка в чат, карточка, скачивание, удаление, файл в сообщении и у модели, уборка (карточка 5.2; Т16.03,
+// Т16.09–Т16.12, Т04.05; договор #250 7944301976, решение 7944321067, уточнения 7944461665).
+// Право, запись и журнал — шов files.ts (@system/db), байты — FileStore; здесь HTTP, порядок записи и пределы.
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { FILE_LIMITS, type FileAccess, type FileError, type FilePart, type Files, type JobQueue, type JournalActor, type StoredFile } from '@system/db';
+import type { WhoAmI } from './auth.js';
+import { openBytes, sealBytes, sealedSize } from './file-cipher.js';
+import type { FileStore } from './file-store.js';
+import { TEXTUAL, VIEWABLE, typeDetector } from './file-type.js';
+import { HttpError, seamThrown, sendJson } from './http.js';
+import { RateLimiter, RULES } from './rate-limit.js';
+
+export const FILES_API = '/api/files';
+
+const ID = '([0-9A-Za-z-]{1,64})';
+const UPLOAD_RE = new RegExp(`^/api/chats/${ID}/files$`);
+const FILE_RE = new RegExp(`^${FILES_API}/${ID}$`);
+const CONTENT_RE = new RegExp(`^${FILES_API}/${ID}/content$`);
+
+export function isFilesPath(path: string): boolean {
+  return path === FILES_API || path.startsWith(`${FILES_API}/`) || UPLOAD_RE.test(path);
+}
+
+/** Пределы сервера (приняты в #250 7944321067); размеры файла и установки — FILE_LIMITS шва. */
+export const UPLOAD_LIMITS = {
+  /** Столько свободного места остаётся на диске после загрузки: база и копии живут на том же диске. */
+  freeMin: 2 * 1024 * 1024 * 1024,
+  /** Одновременных загрузок у одного человека. */
+  parallel: 2,
+  /** Знаков в файле, который уходит модели содержимым (Т16.12). */
+  modelFileChars: 100_000,
+  /** Знаков всех файлов в одном запросе к модели. */
+  modelTotalChars: 200_000,
+} as const;
+
+/** Задание уборки: файлы без записи и недописанные старше суток. */
+export const CLEANUP_JOB = 'files.cleanup';
+export const CLEANUP_AT_UTC = '04:30';
+const DAY_MS = 24 * 60 * 60_000;
+const STUCK_MS = 60 * 60_000;
+
+/** Проверка файла до того, как он станет виден другим. Карточка 5.8 подставит сюда свою. */
+export type FileCheck = (id: string) => Promise<'ready' | 'quarantined'>;
+const NO_CHECK: FileCheck = async () => 'ready';
+
+export interface FileRoutesOptions {
+  readonly whoAmI: WhoAmI;
+  /** Без шва и хранилища адреса отвечают 503. */
+  readonly files?: Files | undefined;
+  readonly store?: FileStore | undefined;
+  readonly check?: FileCheck;
+}
+
+export type FileRoutes = (req: IncomingMessage, res: ServerResponse, path: string, method: string) => Promise<void>;
+
+const NOT_FOUND = { error: 'not-found' } as const;
+
+function fail(error: FileError): never {
+  if (error === 'not-found') throw new HttpError(404, NOT_FOUND);
+  if (error === 'forbidden') throw new HttpError(403, { error: 'forbidden' });
+  // Чат уведомлений (4.1) файлов не принимает: решение #250 7947105688.
+  if (error === 'files-not-here') throw new HttpError(409, { error: 'files-not-here' });
+  if (error === 'no-space') throw new HttpError(507, { error: 'no-space' });
+  throw new HttpError(400, { error: 'bad-request', field: 'name' });
+}
+
+function allow(method: string, allowed: readonly string[]): void {
+  if (!allowed.includes(method)) throw new HttpError(405, { error: 'method' }, { Allow: allowed.join(', ') });
+}
+
+const uploadedJson = (f: StoredFile) => ({ id: f.id, name: f.name, sizeBytes: f.sizeBytes, mime: f.mime, state: f.state, createdAt: f.createdAt.toISOString() });
+const fileJson = (f: StoredFile) => ({ ...uploadedJson(f), authorId: f.authorId, source: f.source, chatId: f.chatId });
+
+/** Имя для Content-Disposition: ASCII-замена и точное имя по RFC 5987. */
+export function disposition(kind: 'attachment' | 'inline', raw: string): string {
+  // Непарная половина знака (её можно прислать при переименовании) уронила бы encodeURIComponent.
+  const name = raw.toWellFormed();
+  const plain = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\%]/g, '_');
+  const exact = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `${kind}; filename="${plain}"; filename*=UTF-8''${exact}`;
+}
+
+/** Байты файла открытым текстом; файла нет или размер не тот — null. */
+async function plainBytes(store: FileStore, access: FileAccess): Promise<AsyncIterable<Uint8Array> | null> {
+  const { file, key } = access;
+  if ((await store.size(file.id)) !== (key === null ? file.sizeBytes : sealedSize(file.sizeBytes))) return null;
+  return key === null ? store.read(file.id) : openBytes(store.read(file.id), key, file.id);
+}
+
+/**
+ * Отказ, когда тело ещё идёт: ответ уходит сразу, остаток тела читается и выбрасывается, чтобы браузер успел увидеть
+ * ответ, но не дольше срока и не больше двух пределов файла — дальше соединение рвётся.
+ */
+function refuseEarly(req: IncomingMessage): void {
+  if (req.readableEnded || req.destroyed) return;
+  let left = FILE_LIMITS.fileMax * 2;
+  const timer = setTimeout(() => req.destroy(), 10_000);
+  timer.unref();
+  req.on('data', (chunk: Buffer) => {
+    left -= chunk.length;
+    if (left < 0) req.destroy();
+  });
+  req.on('close', () => clearTimeout(timer));
+  req.on('error', () => undefined);
+  req.resume();
+}
+
+export function createFileRoutes(options: FileRoutesOptions): FileRoutes {
+  const check = options.check ?? NO_CHECK;
+  const limit = new RateLimiter(RULES.fileUpload);
+  const uploading = new Map<string, number>();
+
+  async function signedIn(req: IncomingMessage): Promise<JournalActor> {
+    const user = await options.whoAmI(req);
+    if (!user) throw new HttpError(401, { error: 'not-signed-in' });
+    return { id: user.id, email: user.email ?? user.id };
+  }
+
+  function seam(): { files: Files; store: FileStore } {
+    if (!options.files || !options.store) throw new HttpError(503, { error: 'unavailable' });
+    return { files: options.files, store: options.store };
+  }
+
+  async function upload(req: IncomingMessage, res: ServerResponse, actor: JournalActor, chatId: string): Promise<void> {
+    const { files, store } = seam();
+    if ((req.headers['content-type'] ?? '').split(';')[0]?.trim().toLowerCase() !== 'application/octet-stream') {
+      throw new HttpError(415, { error: 'bytes-only' });
+    }
+    if ((uploading.get(actor.id) ?? 0) >= UPLOAD_LIMITS.parallel) throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': '5' });
+    if (!limit.take(actor.id)) throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': String(limit.retryAfterSeconds(actor.id)) });
+    uploading.set(actor.id, (uploading.get(actor.id) ?? 0) + 1);
+    try {
+      const declared = req.headers['content-length'] === undefined ? null : Number(req.headers['content-length']);
+      if (declared !== null && declared > FILE_LIMITS.fileMax) throw new HttpError(413, { error: 'too-large' });
+      if (declared === 0) throw new HttpError(400, { error: 'empty-file' });
+      const begun = await files.beginUpload(actor, chatId, new URL(req.url ?? '/', 'http://localhost').searchParams.get('name'));
+      if (!begun.ok) fail(begun.error);
+      const ticket = begun.value;
+      // Размер не заявлен (тело кусками) — считаем по наибольшему.
+      const expected = declared ?? FILE_LIMITS.fileMax;
+      if ((await files.usedBytes()) + (declared ?? 1) > FILE_LIMITS.totalMax) fail('no-space');
+      if ((await store.freeBytes()) - sealedSize(expected) < UPLOAD_LIMITS.freeMin) fail('no-space');
+
+      const detector = typeDetector();
+      let sizeBytes = 0;
+      async function* body(): AsyncGenerator<Uint8Array> {
+        // destroyOnReturn: false — отказ посреди тела (413) не должен рвать соединение раньше ответа.
+        for await (const chunk of req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
+          sizeBytes += chunk.length;
+          if (sizeBytes > FILE_LIMITS.fileMax) throw new HttpError(413, { error: 'too-large' });
+          detector.feed(chunk);
+          yield chunk;
+        }
+        if (sizeBytes === 0) throw new HttpError(400, { error: 'empty-file' });
+      }
+      // Порядок (договор, п. 9): байты на диске целиком, затем запись и журнал. Обрыв между ними оставляет только файл
+      // без записи — его уберёт ночное задание; обратного (записи без файла) не бывает.
+      try {
+        await store.put(ticket.id, ticket.key === null ? body() : sealBytes(body(), ticket.key, ticket.id));
+      } catch (err) {
+        if (['ENOSPC', 'EDQUOT'].includes(String((err as NodeJS.ErrnoException | null)?.code))) fail('no-space');
+        throw err;
+      }
+      let file: StoredFile;
+      try {
+        const saved = await files.register(actor, ticket, { sizeBytes, mime: detector.type() });
+        if (!saved.ok) fail(saved.error);
+        file = saved.value;
+      } catch (err) {
+        await store.remove(ticket.id).catch(() => undefined);
+        throw err;
+      }
+      const state = await check(file.id);
+      await files.settle(file.id, state);
+      sendJson(res, 201, uploadedJson({ ...file, state }));
+    } finally {
+      const n = (uploading.get(actor.id) ?? 1) - 1;
+      if (n <= 0) uploading.delete(actor.id);
+      else uploading.set(actor.id, n);
+    }
+  }
+
+  async function content(req: IncomingMessage, res: ServerResponse, actor: JournalActor, id: string): Promise<void> {
+    const { files, store } = seam();
+    const got = await files.access(actor, id);
+    if (!got.ok) fail(got.error);
+    const { file } = got.value;
+    const bytes = await plainBytes(store, got.value);
+    if (bytes === null) throw new HttpError(503, { error: 'file-missing' });
+    const it = bytes[Symbol.asyncIterator]();
+    // Первый кусок — до заголовков: испорченный личный файл отвечает ошибкой, а не пустым «200».
+    let next: IteratorResult<Uint8Array>;
+    try {
+      next = await it.next();
+    } catch {
+      console.error(`файлы: байты ${file.id} не читаются`);
+      throw new HttpError(503, { error: 'file-missing' });
+    }
+    try {
+      // Журнал — до байтов: не записалось — файл не отдаётся.
+      await files.recordDownload(actor, file);
+      const view = new URL(req.url ?? '/', 'http://localhost').searchParams.get('view') === '1' && VIEWABLE.has(file.mime);
+      res.writeHead(200, {
+        'Content-Type': file.mime.startsWith('text/') ? `${file.mime}; charset=utf-8` : file.mime,
+        'Content-Length': file.sizeBytes,
+        'Content-Disposition': disposition(view ? 'inline' : 'attachment', file.name),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+        'Cross-Origin-Resource-Policy': 'same-origin',
+      });
+      while (!next.done && !res.destroyed) {
+        if (!res.write(next.value)) {
+          await new Promise<void>((resolve) => {
+            const go = (): void => {
+              res.off('drain', go);
+              res.off('close', go);
+              resolve();
+            };
+            res.once('drain', go);
+            res.once('close', go);
+          });
+        }
+        if (!res.destroyed) next = await it.next();
+      }
+      if (!res.destroyed) res.end();
+    } catch (err) {
+      if (!res.headersSent) throw err;
+      // Кусок в середине не читается или подменён: соединение рвётся, чтобы недокачанное не сошло за целый файл.
+      console.error(`файлы: отдача ${file.id} оборвана`);
+      res.destroy();
+    } finally {
+      await it.return?.();
+    }
+  }
+
+  async function route(req: IncomingMessage, res: ServerResponse, path: string, method: string): Promise<void> {
+    const up = UPLOAD_RE.exec(path);
+    if (up) {
+      allow(method, ['POST']);
+      return upload(req, res, await signedIn(req), up[1] ?? '');
+    }
+    const bytes = CONTENT_RE.exec(path);
+    if (bytes) {
+      allow(method, ['GET']);
+      return content(req, res, await signedIn(req), bytes[1] ?? '');
+    }
+    const one = FILE_RE.exec(path);
+    if (one) {
+      allow(method, ['GET', 'DELETE']);
+      const actor = await signedIn(req);
+      const { files } = seam();
+      if (method === 'DELETE') {
+        const r = await files.remove(actor, one[1] ?? '');
+        if (!r.ok) fail(r.error);
+        res.writeHead(204, { 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      const r = await files.get(actor, one[1] ?? '');
+      if (!r.ok) fail(r.error);
+      sendJson(res, 200, fileJson(r.value));
+      return;
+    }
+    // Прочие адреса под /api/files — как несуществующий файл (после входа).
+    await signedIn(req);
+    throw new HttpError(404, NOT_FOUND);
+  }
+
+  return async (req, res, path, method) => {
+    try {
+      await route(req, res, path, method);
+    } catch (err) {
+      // Человек закрыл вкладку посреди загрузки: отвечать некому, следов на диске уже нет.
+      if (req.errored || res.destroyed) return;
+      if (UPLOAD_RE.test(path)) refuseEarly(req);
+      seamThrown(err);
+    }
+  };
+}
+
+// ---- Файл в сообщении и в запросе к модели (Т16.12) ----
+
+/** Содержимое файла для запроса к модели; null — уходит только ссылкой. */
+export interface ModelFile {
+  readonly part: FilePart;
+  readonly text: string | null;
+}
+
+/** Что нужно от файлов серверу чата. */
+export interface ChatFiles {
+  /** Части сообщения для этих файлов, в том же порядке; хоть один не из этого чата, закрыт или не готов — null. */
+  attach(actor: JournalActor, chatId: string, ids: readonly string[]): Promise<FilePart[] | null>;
+  /**
+   * Содержимое малых текстовых файлов чата для запроса к модели. parts — от самых новых: они первыми занимают общий
+   * предел. Права проверяются здесь, на каждый запрос: удалённый или закрытый файл содержимым не уходит.
+   */
+  texts(actor: JournalActor, chatId: string, parts: readonly FilePart[]): Promise<Map<string, string>>;
+}
+
+export function createChatFiles(files: Files, store: FileStore): ChatFiles {
+  return {
+    async attach(actor, chatId, ids) {
+      const found = await files.ofChat(actor, chatId, ids);
+      const out: FilePart[] = [];
+      for (const id of ids) {
+        const f = found.get(id.toLowerCase())?.file;
+        if (!f) return null;
+        out.push({ type: 'file', fileId: f.id, name: f.name, mime: f.mime, sizeBytes: f.sizeBytes });
+      }
+      return out;
+    },
+
+    async texts(actor, chatId, parts) {
+      const out = new Map<string, string>();
+      // Знак (единица UTF-16, как у текста сообщения) — не больше 3 байт UTF-8: файл больше этого в предел не войдёт.
+      const small = parts.filter((p) => TEXTUAL.has(p.mime) && p.sizeBytes <= UPLOAD_LIMITS.modelFileChars * 3);
+      if (small.length === 0) return out;
+      const open = await files.ofChat(actor, chatId, small.map((p) => p.fileId));
+      let left: number = UPLOAD_LIMITS.modelTotalChars;
+      for (const p of small) {
+        const access = open.get(p.fileId);
+        if (!access || out.has(p.fileId)) continue;
+        // Та же граница для остатка общего предела — чтобы не читать файл зря.
+        if (left <= 0 || access.file.sizeBytes > left * 3) continue;
+        try {
+          const bytes = await plainBytes(store, access);
+          if (bytes === null) continue;
+          const chunks: Uint8Array[] = [];
+          for await (const c of bytes) chunks.push(c);
+          const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+          if (text.length > UPLOAD_LIMITS.modelFileChars || text.length > left) continue;
+          left -= text.length;
+          out.set(p.fileId, text);
+        } catch {
+          // Байты не читаются: модель получит ссылку с пометкой, что содержимого нет; ответ в чате идёт.
+          console.error(`файлы: содержимое ${p.fileId} не прочитано для модели`);
+        }
+      }
+      return out;
+    },
+  };
+}
+
+// ---- Уборка ----
+
+/**
+ * Ночная уборка: файлы без записи в базе старше суток (загрузка оборвалась между диском и базой), недописанные и
+ * файлы, застрявшие в проверке после перезапуска. Удалённые человеком файлы запись имеют и не трогаются (этап 10).
+ */
+export async function cleanupFiles(files: Files, store: FileStore, check: FileCheck = NO_CHECK, signal?: AbortSignal): Promise<{ orphans: number; unfinished: number }> {
+  for (const id of await files.stuck(STUCK_MS)) await files.settle(id, await check(id));
+  // Список диска — раньше списка базы: файл, записанный между ними, в базе уже найдётся.
+  const old = (await store.list()).filter((b) => Date.now() - b.changedAt > DAY_MS);
+  const known = new Set(old.length > 0 ? await files.allIds() : []);
+  let orphans = 0;
+  for (const b of old) {
+    if (signal?.aborted) break;
+    if (known.has(b.id)) continue;
+    await store.remove(b.id);
+    orphans += 1;
+  }
+  return { orphans, unfinished: await store.dropUnfinished(DAY_MS) };
+}
+
+export function defineFileCleanup(queue: JobQueue, files: Files, store: FileStore): void {
+  queue.define({
+    name: CLEANUP_JOB,
+    retryLimit: 1,
+    handler: async (run) => {
+      const r = await cleanupFiles(files, store, NO_CHECK, run.signal);
+      if (r.orphans + r.unfinished > 0) console.log(`файлы: убрано без записи ${r.orphans}, недописанных ${r.unfinished}`);
+    },
+  });
+}
+
+export async function scheduleFileCleanup(queue: JobQueue): Promise<void> {
+  await queue.schedule(CLEANUP_JOB, { at: CLEANUP_AT_UTC });
+}
