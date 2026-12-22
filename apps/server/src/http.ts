@@ -1,6 +1,7 @@
 // Общие помощники HTTP маршрутов сервера (вынесены из routes.ts в карточке 1.4, чтобы people.ts и routes.ts
 // не импортировали друг друга по кругу).
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { JOURNAL_UNAVAILABLE, KEYS_UNAVAILABLE, PERSONAL_ABSENT, PERSONAL_CLOSED } from '@system/db';
 
 const MAX_BODY = 16 * 1024;
 
@@ -12,6 +13,16 @@ export class HttpError extends Error {
   ) {
     super(String(body['error'] ?? status));
   }
+}
+
+/** Ошибки хранилища ключей и журнала (бросает шов) → HTTP; прочее, включая HttpError, — дальше как есть. */
+export function seamThrown(err: unknown): never {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (code === PERSONAL_CLOSED) throw new HttpError(423, { error: 'personal-closed' });
+  if (code === PERSONAL_ABSENT) throw new HttpError(409, { error: 'not-created' });
+  if (code === KEYS_UNAVAILABLE) throw new HttpError(503, { error: 'keys-unavailable' });
+  if (code === JOURNAL_UNAVAILABLE) throw new HttpError(503, { error: 'journal-unavailable' });
+  throw err;
 }
 
 export function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {

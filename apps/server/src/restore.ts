@@ -5,7 +5,8 @@
 // Снимок хранилища ключей рядом с копией (<имя>.keys.snap, карточка 2.13) поднимается тоже, но только в пустое
 // хранилище. Порядок (#154, 7897169446): проверки базы → хранилище ключей → база. Ключи не поднялись — база
 // не тронута. После подъёма личное закрыто до ввода прежнего кода.
-import { isAbsolute, join } from 'node:path';
+import { createReadStream } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
 import { access, readFile } from 'node:fs/promises';
 import {
   checkRestoreTarget,
@@ -19,7 +20,8 @@ import {
   RestoreRefusedError,
   type DatabaseConfig,
 } from '@system/db';
-import { BACKUP_NAME, DEFAULT_BACKUP_DIR } from './backup-store.js';
+import { BACKUP_NAME, DEFAULT_BACKUP_DIR, FILES_FOLDER } from './backup-store.js';
+import { blobPath, DEFAULT_FILES_DIR, folderFileStore, writeBlob } from './file-store.js';
 
 /**
  * Коды выхода: 0 — поднято; 1 — ошибка; 2 — база не пустая без --force; 3 — работает сервер; 4 — хранилище ключей
@@ -40,6 +42,8 @@ export interface RestoreSteps {
   readonly restoreKeys: (address: string, bytes: Uint8Array) => Promise<void>;
   readonly restoreDatabase: (config: DatabaseConfig, file: string, options: { force?: boolean }) => Promise<void>;
   readonly migrate: (config: DatabaseConfig) => Promise<string[]>;
+  /** id файлов людей из поднятой базы (карточка 5.2). */
+  readonly fileIds: (config: DatabaseConfig) => Promise<string[]>;
 }
 
 const REAL_STEPS: RestoreSteps = {
@@ -55,7 +59,42 @@ const REAL_STEPS: RestoreSteps = {
       await db.close().catch(() => undefined);
     }
   },
+  fileIds: async (config) => {
+    const db = openDatabase(config);
+    try {
+      return await db.fileIds();
+    } finally {
+      await db.close().catch(() => undefined);
+    }
+  },
 };
+
+/**
+ * Донести файлы людей (карточка 5.2): каких нет в папке файлов, берутся из папки files рядом с копией — разложенной по
+ * двум знакам, как у Системы, или плоской, как объекты S3. Возвращает, сколько взято, и id, которых нет нигде.
+ */
+export async function restoreFiles(ids: readonly string[], from: string, dir: string): Promise<{ copied: number; lost: string[] }> {
+  const store = folderFileStore(dir);
+  let copied = 0;
+  const lost: string[] = [];
+  for (const id of ids) {
+    if ((await store.size(id)) !== null) continue;
+    let found: string | null = null;
+    for (const path of [blobPath(from, id), join(from, id)]) {
+      if (await access(path).then(() => true, () => false)) {
+        found = path;
+        break;
+      }
+    }
+    if (found === null) {
+      lost.push(id);
+      continue;
+    }
+    await writeBlob(dir, id, createReadStream(found));
+    copied += 1;
+  }
+  return { copied, lost };
+}
 
 /** Снимок хранилища ключей к копии: <копия>.keys.snap рядом с ней; нет — null. */
 async function readPair(file: string): Promise<{ file: string; bytes: Uint8Array } | null> {
@@ -185,6 +224,16 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, step
     console.log(`поднято из ${file}; миграции: ${applied.length > 0 ? applied.join(', ') : 'новых нет'}`);
   } catch (err) {
     console.error(`копия поднята, но миграции не прошли: ${err instanceof Error ? err.message : String(err)}`);
+    return EXIT.failed;
+  }
+  // Файлы людей. Каких нет — перечисляются, но база уже поднята и работает: их скачивание ответит «файла нет».
+  try {
+    const ids = await steps.fileIds(config);
+    const { copied, lost } = await restoreFiles(ids, join(dirname(file), FILES_FOLDER), env['SYSTEM_FILES_DIR']?.trim() || DEFAULT_FILES_DIR);
+    console.log(`файлы людей: в базе ${ids.length}, взято из копии ${copied}, нет ${lost.length}`);
+    if (lost.length > 0) console.warn(`предупреждение: нет байтов файлов (${lost.length}): ${lost.join(', ')}`);
+  } catch (err) {
+    console.error(`база поднята, но файлы людей не проверены: ${err instanceof Error ? err.message : String(err)}`);
     return EXIT.failed;
   }
   return EXIT.ok;

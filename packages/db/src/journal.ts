@@ -60,6 +60,9 @@ export const JOURNAL_ACTIONS = [
   'backup.completed',
   'backup.failed',
   'memory.read',
+  'file.uploaded',
+  'file.downloaded',
+  'file.deleted',
 ] as const;
 export type JournalAction = (typeof JOURNAL_ACTIONS)[number];
 

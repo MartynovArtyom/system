@@ -49,6 +49,9 @@ export const JOURNAL_ACTIONS = [
   'backup.completed',
   'backup.failed',
   'memory.read',
+  'file.uploaded',
+  'file.downloaded',
+  'file.deleted',
 ] as const;
 
 /**
@@ -129,6 +132,11 @@ export const JOURNAL_FIELDS = [
   // Агент (3.14): подсказка — только отметка «есть / нет» (текст личный), источник переноса — id агента.
   'prompt',
   'source',
+  // Файл (5.2): тип и размер; файлы людей в копии.
+  'mime',
+  'sizeBytes',
+  'backup-files',
+  'files-reason',
 ] as const;
 export const JOURNAL_VALUES = [
   'none',
@@ -184,6 +192,7 @@ export const JOURNAL_VALUES = [
   'month',
   'found',
   'denied',
+  'missing',
 ] as const;
 export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection', 'llm-price'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */

@@ -84,8 +84,12 @@ export interface BackupLast {
   readonly keysState: BackupKeysState | null;
   /** Код причины пропуска снимка; иначе null. */
   readonly keysReason: string | null;
+  /** Файлы людей (карточка 5.2): вошли или нет; у копий до 5.2 — null. */
+  readonly filesState: BackupFilesState | null;
+  readonly filesReason: string | null;
 }
 
+export type BackupFilesState = 'included' | 'skipped';
 export type BackupKeysState = 'included' | 'none' | 'skipped';
 
 export interface BackupResult {
@@ -102,6 +106,8 @@ export interface BackupResult {
   readonly cleanupErrorDetail?: string;
   /** Снимок хранилища ключей рядом с копией (карточка 2.13); причина пропуска — код из закрытого списка сервера. */
   readonly keys?: { readonly state: BackupKeysState; readonly reason?: string };
+  /** Файлы людей рядом с копией (карточка 5.2); причина пропуска — код из закрытого списка сервера. */
+  readonly files?: { readonly state: BackupFilesState; readonly reason?: string };
 }
 
 export class BackupsForbiddenError extends Error {
@@ -215,9 +221,11 @@ export function createBackups(
         cleanup_error_detail: string | null;
         keys_state: BackupKeysState | null;
         keys_reason: string | null;
+        files_state: BackupFilesState | null;
+        files_reason: string | null;
       }>(
         `SELECT "at", "name", "size_bytes", "ok", "error", "cleanup_error", "error_code", "error_detail", "cleanup_error_code", "cleanup_error_detail",
-           "keys_state", "keys_reason"
+           "keys_state", "keys_reason", "files_state", "files_reason"
          FROM "backup_last"`,
       );
       const row = r.rows[0];
@@ -235,6 +243,8 @@ export function createBackups(
         cleanupErrorDetail: row.cleanup_error_detail,
         keysState: row.keys_state,
         keysReason: row.keys_reason,
+        filesState: row.files_state,
+        filesReason: row.files_reason,
       };
     },
 
@@ -306,6 +316,10 @@ export function createBackups(
         change['backup-vault'] = { after: result.keys.state };
         if (result.keys.state === 'skipped' && result.keys.reason) change['vault-reason'] = { after: result.keys.reason.slice(0, 64) };
       }
+      if (result.files) {
+        change['backup-files'] = { after: result.files.state };
+        if (result.files.state === 'skipped' && result.files.reason) change['files-reason'] = { after: result.files.reason.slice(0, 64) };
+      }
       await journal.record({
         action: result.ok ? 'backup.completed' : 'backup.failed',
         person: personOf(actor),
@@ -318,15 +332,18 @@ export function createBackups(
       const cleanup = result.ok && Boolean(result.cleanupError);
       const keysState = result.keys?.state ?? null;
       const keysReason = result.keys?.state === 'skipped' ? cut(result.keys.reason ?? 'unavailable', 64) : null;
+      const filesState = result.files?.state ?? null;
+      const filesReason = result.files?.state === 'skipped' ? cut(result.files.reason ?? 'unavailable', 64) : null;
       await pool.query(
         `INSERT INTO "backup_last" ("at", "name", "size_bytes", "ok", "error", "cleanup_error", "error_code", "error_detail", "cleanup_error_code", "cleanup_error_detail",
-           "keys_state", "keys_reason")
-         VALUES (now(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+           "keys_state", "keys_reason", "files_state", "files_reason")
+         VALUES (now(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          ON CONFLICT ("single") DO UPDATE SET "at" = now(), "name" = EXCLUDED."name", "size_bytes" = EXCLUDED."size_bytes",
            "ok" = EXCLUDED."ok", "error" = EXCLUDED."error", "cleanup_error" = EXCLUDED."cleanup_error",
            "error_code" = EXCLUDED."error_code", "error_detail" = EXCLUDED."error_detail",
            "cleanup_error_code" = EXCLUDED."cleanup_error_code", "cleanup_error_detail" = EXCLUDED."cleanup_error_detail",
-           "keys_state" = EXCLUDED."keys_state", "keys_reason" = EXCLUDED."keys_reason"`,
+           "keys_state" = EXCLUDED."keys_state", "keys_reason" = EXCLUDED."keys_reason",
+           "files_state" = EXCLUDED."files_state", "files_reason" = EXCLUDED."files_reason"`,
         [
           result.name,
           result.sizeBytes,
@@ -339,6 +356,8 @@ export function createBackups(
           cleanup ? cut(result.cleanupErrorDetail, 500) : null,
           keysState,
           keysReason,
+          filesState,
+          filesReason,
         ],
       );
     },

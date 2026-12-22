@@ -3,7 +3,7 @@
 // здесь только вход, разбор запроса и перевод ответа шва в HTTP.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Auth, Category, Thing, ThingError, ThingListItem, Things } from '@system/db';
-import { HttpError, readJson, requestHeaders, sendJson } from './http.js';
+import { HttpError, readJson, requestHeaders, seamThrown, sendJson } from './http.js';
 
 export const THINGS_API = '/api/things';
 export const CATEGORIES_API = '/api/categories';
@@ -149,7 +149,8 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
       }
       const actor = await signedIn(req);
       const body = await readJson(req);
-      const r = await store().update(actor, id, pick(body, ['title', 'visibility', 'categoryIds'] as const));
+      // Имя личного файла шифруется (5.2): хранилище заперто — 423, как у личного чата.
+      const r = await store().update(actor, id, pick(body, ['title', 'visibility', 'categoryIds'] as const)).catch(seamThrown);
       if (!r.ok) fail(r.error);
       sendJson(res, 200, thingJson(r.value));
       return true;

@@ -228,6 +228,14 @@ describe('хранилище S3 (заглушка по пути, подпись 
     expect(await store.list()).toEqual([{ name, sizeBytes: 2048 }]);
     await store.remove(name);
     expect(await store.list()).toEqual([]);
+    // Файлы людей (5.2) — под files/, в списке копий их нет, удаление копий их не касается.
+    const fileId = '0f0e0d0c-0b0a-4909-8807-060504030201';
+    await store.putFile(fileId, file);
+    expect([...objects.keys()]).toContain(`sys/files/${fileId}`);
+    objects.set('sys/files/чужое', Buffer.from('x'));
+    expect(await store.listFiles()).toEqual(new Set([fileId]));
+    expect(await store.list()).toEqual([]);
+    expect(seen.filter((s) => s.url.includes('list-type')).every((s) => s.url.includes('delimiter=%2F'))).toBe(true);
     expect(seen.every((s) => !s.auth.includes('SECRET'))).toBe(true);
     await rm(dir, { recursive: true, force: true });
   });
