@@ -296,6 +296,8 @@ export interface ChatFiles {
   texts(actor: JournalActor, chatId: string, parts: readonly FilePart[]): Promise<Map<string, string>>;
   /** Состояния файлов ленты для этого человека (5.8); не открыт ему или удалён — id нет. */
   states(actor: JournalActor, ids: readonly string[]): Promise<Map<string, OutwardState>>;
+  /** Какие из них пойманы проверкой (5.8): модели они не уходят вовсе, даже названием. */
+  caught(parts: readonly FilePart[]): Promise<ReadonlySet<string>>;
   /** Подождать, пока файлы проверятся, но не дольше срока; остановка ответа — раньше. */
   checked(parts: readonly FilePart[], signal: AbortSignal): Promise<void>;
 }
@@ -344,6 +346,11 @@ export function createChatFiles(files: Files, store: FileStore, waitMs: number =
 
     async states(actor, ids) {
       return new Map([...(await files.statesFor(actor, ids))].map(([id, s]) => [id, OUTWARD[s]]));
+    },
+
+    async caught(parts) {
+      const states = await files.statesOf([...new Set(parts.map((p) => p.fileId))]);
+      return new Set([...states].filter(([, s]) => s === 'quarantined').map(([id]) => id));
     },
 
     async checked(parts, signal) {

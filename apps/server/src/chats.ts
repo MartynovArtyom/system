@@ -53,7 +53,7 @@ import {
 } from './memory.js';
 import { agentsCreatedOf, CREATE_AGENT, CREATE_AGENT_TOOL, ONE_PER_ANSWER, runCreateAgent, toolsText } from './agents.js';
 import { takeNotificationsLimit } from './notifications.js';
-import { attachedFile, buildRequest, buildSummaryRequest, escapeSlot, modelFamily, modelHasTools, type PromptSlots, type RequestPart } from './prompt.js';
+import { attachedFile, FILE_NOT_UPLOADED, buildRequest, buildSummaryRequest, escapeSlot, modelFamily, modelHasTools, type PromptSlots, type RequestPart } from './prompt.js';
 import { RateLimiter, RULES, type RateRule } from './rate-limit.js';
 
 export const AGENTS_API = '/api/agents';
@@ -1079,12 +1079,16 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       (m): m is ChatMessage & { role: 'person' | 'agent' } =>
         (m.role === 'person' || m.role === 'agent') && m.status !== 'streaming' && (textOf(m.parts).trim() !== '' || filesOf(m.parts).length > 0),
     );
-    const all = [...latest, ...used.flatMap((m) => filesOf(m.parts))];
+    const named = [...latest, ...used.flatMap((m) => filesOf(m.parts))];
+    // Пойманный проверкой в запрос не попадает ничем (5.8, #265): на его месте — только что файл не загрузился.
+    const caught = options.files && named.length > 0 ? await options.files.caught(named) : new Set<string>();
+    const all = named.filter((f) => !caught.has(f.fileId));
     const texts = options.files && all.length > 0 ? await options.files.texts(actor, chatId, all) : new Map<string, string>();
     const shown = new Set<string>();
     /** Блоки файлов одного сообщения; один и тот же файл содержимым уходит один раз — в самом новом сообщении. */
     const blocks = (files: readonly FilePart[]): string[] =>
       files.map((f) => {
+        if (caught.has(f.fileId)) return FILE_NOT_UPLOADED;
         const text = shown.has(f.fileId) ? undefined : texts.get(f.fileId);
         shown.add(f.fileId);
         return attachedFile(f, text ?? null, escape);

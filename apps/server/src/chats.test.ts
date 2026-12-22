@@ -4,7 +4,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
-import { buildRequest, FILE_IS_DATA, FILE_NOT_INCLUDED, SUMMARY_MARK, SUMMARY_OUTPUT_UNITS } from './prompt.js';
+import { buildRequest, FILE_IS_DATA, FILE_NOT_INCLUDED, FILE_NOT_UPLOADED, SUMMARY_MARK, SUMMARY_OUTPUT_UNITS } from './prompt.js';
 import { COMPRESS, RECORD_NOT_FOUND, TOOL_ROUNDS, windowStart } from './memory.js';
 import {
   PersonalClosedError,
@@ -2420,6 +2420,7 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
   let asked: string[][];
   let waited: string[][];
   let checkedBefore: number;
+  let caught: Set<string>;
 
   beforeEach(async () => {
     known = new Map([[F1, part(F1, 'смета.txt')], [F2, part(F2, 'фото.png', 'image/png')]]);
@@ -2427,6 +2428,7 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     asked = [];
     waited = [];
     checkedBefore = -1;
+    caught = new Set();
     const files: ChatFiles = {
       attach: async (_a, _c, ids) => (ids.every((id) => known.has(id)) ? ids.map((id) => must(known.get(id))) : null),
       texts: async (_a, _c, parts) => {
@@ -2434,6 +2436,7 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
         return new Map([...texts].filter(([id]) => known.has(id) && parts.some((p) => p.fileId === id)));
       },
       states: async (_a, ids) => new Map(ids.filter((id) => known.has(id)).map((id) => [id, id === F1 ? ('ready' as const) : ('processing' as const)])),
+      caught: async (parts) => new Set(parts.map((p) => p.fileId).filter((id) => caught.has(id))),
       // Проверка (5.8): до её конца содержимое не спрашивается.
       checked: async (parts) => {
         checkedBefore = asked.length;
@@ -2486,6 +2489,24 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     known.delete(F1);
     await finish(chatId, await sendFiles(chatId, { text: 'А теперь?' }));
     expect(sent()).toBe(`[attached file ${F1}: "смета.txt", text/plain, 5 bytes]\n${FILE_NOT_INCLUDED}`);
+  });
+
+  it('пойманный проверкой не уходит модели ничем: ни содержимым, ни названием, ни id — в этом запросе и в следующих (5.8; Т17.22)', async () => {
+    const chatId = await newChat();
+    caught.add(F2);
+    await finish(chatId, await sendFiles(chatId, { text: 'Сколько?', files: [F1, F2] }));
+    expect(lastText()).toContain('итого 42');
+    expect(lastText()).toContain(FILE_NOT_UPLOADED);
+    // Один пойманный файл без слов: сообщение не пустое.
+    await finish(chatId, await sendFiles(chatId, { files: [F2] }));
+    expect(lastText()).toBe(FILE_NOT_UPLOADED);
+    // Файл пойман уже после ответа — из истории он тоже уходит.
+    caught.add(F1);
+    await finish(chatId, await sendFiles(chatId, { text: 'Ещё?' }));
+    const last = JSON.stringify(must(models.requests.at(-1)));
+    for (const word of [F1, F2, 'смета.txt', 'фото.png', 'итого 42']) expect(last).not.toContain(word);
+    for (const r of models.requests) expect(JSON.stringify(r)).not.toContain(F2);
+    expect(asked.flat()).not.toContain(F2);
   });
 
   it('один файл в двух сообщениях содержимым уходит один раз — в новом', async () => {

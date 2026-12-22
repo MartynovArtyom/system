@@ -312,6 +312,12 @@ describe('адреса файлов', () => {
     const chatFiles = createChatFiles(files, store);
     expect([...(await chatFiles.states({ id: 'alice', email: 'a' }, [id]))]).toEqual([[id, 'failed']]);
     expect((await chatFiles.states({ id: 'bob', email: 'b' }, [id])).size).toBe(0);
+    // Для модели пойманный — отдельным списком, и после удаления тоже.
+    const part: FilePart = { type: 'file', fileId: id, name: 'a', mime: 'text/plain', sizeBytes: 1 };
+    files.deleted.add(id);
+    expect([...(await chatFiles.caught([part, part]))]).toEqual([id]);
+    files.to(id, 'ready');
+    expect((await chatFiles.caught([part])).size).toBe(0);
   });
 
   it('ответ ждёт проверку файла, но не дольше срока; остановка ответа — раньше (5.8)', async () => {
