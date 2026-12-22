@@ -153,6 +153,30 @@ describe('Э90 «Данные»: блок «Код личного»', () => {
     }
   });
 
+  it('пришли с «Моделей» (3.30): блок кода первый, обратный переход — когда код создан и сохранён; иначе перехода нет', async () => {
+    const fake = new FakeKey('absent');
+    const { context, page } = await master(fake);
+    try {
+      const back = page.getByTestId('personal-key-to-models');
+      await page.goto(`${base}/system/data?from=models`);
+      await page.getByTestId('personal-key-create').waitFor();
+      expect(await page.locator('main section h2').first().textContent()).toBe('Personal data code');
+      expect(await back.count()).toBe(0);
+      await page.getByTestId('personal-key-create').click();
+      await page.getByTestId('personal-key-code').waitFor();
+      expect(await back.count()).toBe(0);
+      await page.getByTestId('personal-key-saved').check();
+      await page.getByTestId('personal-key-done').click();
+      await back.click();
+      await page.waitForURL('**/cabinet/settings/models');
+      await page.goto(`${base}/system/data`);
+      await expect.poll(() => stateOf(page)).toBe('open');
+      expect(await back.count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+
   it('слишком часто (429): сказано подождать минуту', async () => {
     const fake = new FakeKey('closed');
     fake.attempts = 5;

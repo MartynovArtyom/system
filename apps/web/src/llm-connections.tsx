@@ -30,10 +30,14 @@ import type { Key } from './i18n';
 import { Link } from './layout';
 import { LimitControls } from './llm-limits';
 import { SharesBlock } from './llm-shares';
+import { FROM_MODELS } from './models-path';
 import { replace } from './router';
 
-export const MODELS_PATH = '/cabinet/settings/models';
-const DATA_PATH = '/system/data';
+/** «Данные» с пометкой, откуда пришли: блок кода покажет обратный переход. */
+const DATA_FROM_MODELS = `/system/data?${FROM_MODELS}`;
+/** Как часто перечитывать запертое хранилище: первую минуту раз в 3 с, дальше раз в 15 с. */
+const STORE_POLL_MS = [3_000, 15_000] as const;
+const STORE_POLL_FAST = 20;
 const MIN_KEY = 8;
 
 /** Закрытый список причин (договор #184): значение data-error и текст на языке человека. */
@@ -174,6 +178,44 @@ export function LlmConnectionsTab(): ReactNode {
     };
   }, []);
 
+  /**
+   * Хранилище откроют на другом экране или другой человек: форма появляется сама. Без кода — только при возвращении на
+   * вкладку: опрос во время создания чаще заставал бы его на полпути (#296).
+   */
+  const store = load.state === 'ready' ? load.store : 'open';
+  useEffect(() => {
+    if (store === 'open') return;
+    let alive = true;
+    let timer = 0;
+    let turns = 0;
+    const plan = (): void => {
+      window.clearTimeout(timer);
+      if (alive && store !== 'absent') timer = window.setTimeout(() => void again(), STORE_POLL_MS[turns++ < STORE_POLL_FAST ? 0 : 1]);
+    };
+    const again = async (): Promise<void> => {
+      window.clearTimeout(timer);
+      if (document.visibilityState === 'visible') {
+        try {
+          const r = await getLlmConnections();
+          if (alive) applyList(r);
+        } catch (err) {
+          if (signedOut(err)) return;
+        }
+      }
+      plan();
+    };
+    const back = (): void => void (document.visibilityState === 'visible' && again());
+    document.addEventListener('visibilitychange', back);
+    window.addEventListener('focus', back);
+    plan();
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', back);
+      window.removeEventListener('focus', back);
+    };
+  }, [store, applyList]);
+
   const setStore = useCallback((e: LlmError) => {
     const store = storeAfter(e);
     if (store) setLoad((prev) => (prev.state === 'ready' ? { ...prev, store } : prev));
@@ -276,21 +318,22 @@ export function LlmConnectionsTab(): ReactNode {
     );
   }
 
-  const { store, list } = load;
+  const { list } = load;
   return (
     <section className="block llm" data-testid="llm-connections">
       <h2>{tr('llmTitle')}</h2>
-      <StoreNotice store={store} />
       {gone.map((name) => (
         <p key={name} className="notice" role="status" data-testid="llm-connection-gone">
           {tr('llmGoneBefore')} «{name}» {tr('llmGoneAfter')}
         </p>
       ))}
-      {list.length === 0 ? (
+      {store !== 'open' && <StoreStep store={store} />}
+      {list.length === 0 && store === 'open' && (
         <p className="empty" data-testid="llm-empty">
           {tr('llmEmpty')}
         </p>
-      ) : (
+      )}
+      {list.length > 0 && (
         <ul className="list llm-list">
           {list.map((c) => (
             <ConnectionRow
@@ -312,14 +355,15 @@ export function LlmConnectionsTab(): ReactNode {
           ))}
         </ul>
       )}
-      <AddForm
-        disabled={store !== 'open'}
-        onAdded={(c) => {
-          setLoad((prev) => (prev.state === 'ready' ? { ...prev, list: [c, ...prev.list.filter((x) => x.id !== c.id)] } : prev));
-          void check(c.id);
-        }}
-        onStore={setStore}
-      />
+      {store === 'open' && (
+        <AddForm
+          onAdded={(c) => {
+            setLoad((prev) => (prev.state === 'ready' ? { ...prev, list: [c, ...prev.list.filter((x) => x.id !== c.id)] } : prev));
+            void check(c.id);
+          }}
+          onStore={setStore}
+        />
+      )}
       {confirm && (
         <DeleteConfirm
           c={confirm}
@@ -338,36 +382,21 @@ export function LlmConnectionsTab(): ReactNode {
   );
 }
 
-/** Хранилище ключей: «код не создан» (Мастеру — ссылка на «Система → Данные»), «заперто», «не отвечает». */
-function StoreNotice({ store }: { store: LlmStoreState }): ReactNode {
+/** Ключи сохранять некуда (карточка 3.30): вместо формы один шаг. Мастеру — что сделать и переход, остальным — кого ждать. */
+function StoreStep({ store }: { store: Exclude<LlmStoreState, 'open'> }): ReactNode {
   const { tr, me } = useApp();
-  if (store === 'absent') {
-    return (
-      <div className="notice" role="status" data-testid="llm-store-absent">
-        <p>{tr('llmStoreAbsent')}</p>
-        {me.canOpenSystem && (
-          <Link to={DATA_PATH} testId="llm-store-absent-link">
-            {tr('llmStoreAbsentLink')}
-          </Link>
-        )}
-      </div>
-    );
-  }
-  if (store === 'closed') {
-    return (
-      <p className="notice" role="status" data-testid="llm-store-closed">
-        {tr('llmStoreClosed')}
-      </p>
-    );
-  }
-  if (store === 'unavailable') {
-    return (
-      <p className="notice" role="status" data-testid="llm-store-unavailable">
-        {tr('llmStoreUnavailable')}
-      </p>
-    );
-  }
-  return null;
+  const who = me.canOpenSystem ? 'Master' : 'Other';
+  return (
+    <div className="llm-step" role="status" data-testid={`llm-store-${store}`}>
+      <h2>{tr(store === 'unavailable' ? 'llmStepUnavailable' : `llmStep_${store}${who}`)}</h2>
+      <p>{tr(store === 'unavailable' ? 'llmStepUnavailableText' : `llmStep_${store}${who}Text`)}</p>
+      {store !== 'unavailable' && me.canOpenSystem && (
+        <Link to={DATA_FROM_MODELS} className="button primary" testId={`llm-store-${store}-link`}>
+          {tr(store === 'absent' ? 'llmStepCreate' : 'llmStepEnter')}
+        </Link>
+      )}
+    </div>
+  );
 }
 
 function providerLabel(p: LlmProvider): Key {
@@ -513,7 +542,7 @@ function ConnectionRow({ c, status, models: loaded, roleBusy, roleError, onRole,
   );
 }
 
-function AddForm({ disabled, onAdded, onStore }: { disabled: boolean; onAdded: (c: LlmConnection) => void; onStore: (e: LlmError) => void }): ReactNode {
+function AddForm({ onAdded, onStore }: { onAdded: (c: LlmConnection) => void; onStore: (e: LlmError) => void }): ReactNode {
   const { tr, me } = useApp();
   // «Совместимый с OpenAI» у всех: публичный https; частный адрес числом — только с правом «Система» (3.6, 7909152402).
   const providers: LlmProvider[] = ['anthropic', 'openai', 'google', 'openai-compatible'];
@@ -563,7 +592,7 @@ function AddForm({ disabled, onAdded, onStore }: { disabled: boolean; onAdded: (
     <section className="block llm-add" data-testid="llm-add">
       <h2>{tr('llmAddTitle')}</h2>
       <form noValidate onSubmit={(e) => void submit(e)}>
-        <fieldset disabled={disabled || busy}>
+        <fieldset disabled={busy}>
           <label className="field">
             {tr('llmProviderLabel')}
             <select

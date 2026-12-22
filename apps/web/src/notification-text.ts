@@ -3,7 +3,7 @@
 import type { SystemEvent } from './api';
 import { isKey, t, type Key, type Lang } from './i18n';
 import { dateTime, usd } from './llm-limits';
-import { MODELS_PATH } from './llm-connections';
+import { MODELS_PATH } from './models-path';
 
 const JOURNAL_PATH = '/system/journal';
 

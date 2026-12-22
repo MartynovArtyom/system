@@ -245,6 +245,7 @@ const dict = {
   },
   personalKeyCopy: { en: 'Copy', uk: 'Скопіювати' },
   personalKeyCopied: { en: 'Copied.', uk: 'Скопійовано.' },
+  personalKeyToModels: { en: 'Back to models', uk: 'Повернутися до моделей' },
   personalKeyOpen: { en: 'Personal data is open.', uk: 'Особисте відкрито.' },
   personalKeyClosed: { en: 'Personal data is closed until the code is entered.', uk: 'Особисте закрито до введення коду.' },
   personalKeyInput: { en: 'Code', uk: 'Код' },
@@ -704,18 +705,32 @@ const dict = {
   llmKey: { en: 'Provider key', uk: 'Ключ постачальника' },
   llmKeyHint: { en: 'After saving, the key is not shown anywhere: only its last four characters.', uk: 'Після збереження ключ ніде не показується: лише чотири останні знаки.' },
   llmAdd: { en: 'Add', uk: 'Додати' },
-  llmStoreAbsent: {
-    en: 'Keys cannot be saved yet: the Master has not created the personal data code. Until then you cannot add a connection.',
-    uk: 'Ключі поки не можна зберегти: Майстер ще не створив код особистого. Доти підключення не додати.',
+  llmStep_absentMaster: { en: 'First create the personal data code', uk: 'Спершу створіть код особистого' },
+  llmStep_absentMasterText: {
+    en: 'Model keys are kept under this code. Create it once, save it, and come back here to add a model.',
+    uk: 'Ключі моделей зберігаються під цим кодом. Створіть його один раз, збережіть і поверніться сюди додати модель.',
   },
-  llmStoreAbsentLink: { en: 'Create the code in System → Data', uk: 'Створити код у Система → Дані' },
-  llmStoreClosed: {
-    en: 'The key store is locked. The Master must enter the personal data code in System → Data; until then you cannot add a connection or check a key.',
-    uk: 'Сховище ключів замкнене. Майстер має ввести код особистого в Система → Дані; доти не можна додати підключення чи перевірити ключ.',
+  llmStepCreate: { en: 'Create the code', uk: 'Створити код' },
+  llmStep_absentOther: { en: 'You cannot add a model yet', uk: 'Додати модель поки не можна' },
+  llmStep_absentOtherText: {
+    en: 'The Master has to create the personal data code first. After that the form for adding a model appears here.',
+    uk: 'Спершу Майстер має створити код особистого. Після цього тут з’явиться форма додавання моделі.',
   },
-  llmStoreUnavailable: {
-    en: 'The key store does not answer right now. Try again later.',
-    uk: 'Сховище ключів зараз не відповідає. Спробуйте пізніше.',
+  llmStep_closedMaster: { en: 'Enter the personal data code', uk: 'Введіть код особистого' },
+  llmStep_closedMasterText: {
+    en: 'The key store is locked. Until the code is entered, models do not answer and new ones cannot be added.',
+    uk: 'Сховище ключів замкнене. Доки код не введено, моделі не відповідають і нові не додати.',
+  },
+  llmStepEnter: { en: 'Enter the code', uk: 'Ввести код' },
+  llmStep_closedOther: { en: 'The key store is locked', uk: 'Сховище ключів замкнене' },
+  llmStep_closedOtherText: {
+    en: 'The Master has to enter the personal data code. After that the form for adding a model comes back here by itself.',
+    uk: 'Майстер має ввести код особистого. Після цього форма додавання моделі повернеться сюди сама.',
+  },
+  llmStepUnavailable: { en: 'The key store does not answer', uk: 'Сховище ключів не відповідає' },
+  llmStepUnavailableText: {
+    en: 'Models cannot be added right now. The page checks again by itself.',
+    uk: 'Зараз додати модель не можна. Сторінка перевіряє знову сама.',
   },
   'llmError_bad-key': { en: 'The provider did not accept the key. Check that it is copied in full.', uk: 'Постачальник не прийняв ключ. Перевірте, що його скопійовано повністю.' },
   'llmError_no-funds': { en: 'The provider account has run out of money or credits.', uk: 'На рахунку постачальника скінчилися гроші чи кредити.' },

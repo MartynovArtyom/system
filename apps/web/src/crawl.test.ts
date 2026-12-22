@@ -8,7 +8,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, type Browser, type Page } from '@playwright/test';
+import { chromium, type Browser, type Page, type Request } from '@playwright/test';
 import { build } from 'vite';
 import type { LlmConnections, PersonalKeys } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -165,7 +165,10 @@ async function open(page: Page, role: string, seed: Seed, url: string, path: str
   }
   await page.goto(base + url);
   await page.waitForSelector('main');
-  for (const key of path) await clickByKey(page, key);
+  for (const key of path) {
+    await clickByKey(page, key);
+    await quiet(page);
+  }
 }
 
 async function clickByKey(page: Page, key: string): Promise<void> {
@@ -176,6 +179,18 @@ async function clickByKey(page: Page, key: string): Promise<void> {
     await page.getByTestId(key).first().click();
   }
   await page.waitForTimeout(20);
+}
+
+const inFlight = new WeakMap<Page, Set<Request>>();
+
+/** Клик на пути к проверяемому элементу сработал: запросов в пути нет. Иначе снимок «до» видит экран без строки «Повернути», и её кнопка кажется мёртвой. */
+async function quiet(page: Page): Promise<void> {
+  const until = Date.now() + SETTLE_MS;
+  for (let calm = 0; calm < 3 && Date.now() < until; ) {
+    calm = (inFlight.get(page)?.size ?? 0) === 0 ? calm + 1 : 0;
+    // Ждать в самой странице: под нагрузкой ей нужно время, чтобы разобрать ответ и послать следующий запрос.
+    await page.evaluate(() => new Promise<void>((r) => window.setTimeout(() => window.setTimeout(r, 10), 10))).catch(() => undefined);
+  }
 }
 
 async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicked: number }> {
@@ -209,6 +224,19 @@ async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicke
   });
   const page = await context.newPage();
   page.setDefaultTimeout(5_000);
+  const going = new Set<Request>();
+  inFlight.set(page, going);
+  page.on('request', (r) => going.add(r));
+  page.on('requestfinished', (r) => going.delete(r));
+  page.on('requestfailed', (r) => going.delete(r));
+  // О запросах, оборванных переходом на другой адрес, Playwright не сообщает: без очистки один такой «в пути» навсегда, и каждый quiet() ждёт до предела.
+  let leaving = false;
+  page.on('request', (r) => (leaving ||= r.isNavigationRequest() && r.frame() === page.mainFrame()));
+  page.on('framenavigated', (f) => {
+    if (f !== page.mainFrame() || !leaving) return;
+    leaving = false;
+    going.clear();
+  });
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
   const dead: string[] = [];

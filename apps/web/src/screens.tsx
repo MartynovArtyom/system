@@ -9,7 +9,8 @@ import { DESK_PATH } from './desk';
 import { capped } from './notification-text';
 import { useNotifications } from './notifications-context';
 import { navigate, replace } from './router';
-import { LlmConnectionsTab, MODELS_PATH } from './llm-connections';
+import { LlmConnectionsTab } from './llm-connections';
+import { MODELS_PATH } from './models-path';
 import { add, addable, move, remove, restoreAt, TILE_TARGET, type Tile, type TileId } from './tiles';
 import { PasswordChangeBlock } from './password-change';
 
