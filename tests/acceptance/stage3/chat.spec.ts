@@ -3,6 +3,7 @@ import { expect, test } from '../../support/test';
 import { browserFetch, type BrowserResponse } from '../stage1/support/browser-api';
 import { baseUrl, ensureInstalled, readState, withMasterCredentials, writeState, type MasterState } from '../stage1/support/install';
 import { signInAsInvitedUser } from '../stage1/support/people';
+import { allowUpload } from '../stage5/support/roles';
 import { fileApi, uploadFile, uploadOk, type Uploaded } from '../stage5/support/files';
 import { CABINET_COMP, SYSTEM_SERVICES } from '../stage1/support/paths';
 import { signInAsMaster } from '../stage1/support/session';
@@ -2492,6 +2493,7 @@ test('Т05.26, Т07.03: чужая и невидимая запись через
   await asGrantee(browser, async (other, email) => {
     await shareWith(page, conn.id, email);
     const word = `walrus${rand()}`;
+    await allowUpload(page, other);
     await createThingApi(other, `Своя заметка ${word}`);
     const results: string[] = [];
     for (const ref of [`thing:${masterThing}`, `chat:${masterChat}`, `thing:${MISSING_ID}`]) {
@@ -3039,6 +3041,7 @@ test('Т13.06: запись из чужого личного чата Масте
   const { chatId, messageId, ref, email } = await asGrantee(browser, async (other, email) => {
     await shareWith(page, conn.id, email);
     const word = `zebra${rand()}`;
+    await allowUpload(page, other);
     const ref = `thing:${await createThingApi(other, `Своя заметка ${word}`)}`;
     const chatId = await createChatApi(other);
     stubA.queueToolCall('get_record', { id: ref });
@@ -3364,6 +3367,7 @@ test('Т13.05, Т13.06: из своей записи журнала ссылка
   const foreign = await asGrantee(browser, async (other, email) => {
     await shareWith(page, conn.id, email);
     const w = `zebra${rand()}`;
+    await allowUpload(page, other);
     const fref = `thing:${await createThingApi(other, `Своя заметка ${w}`)}`;
     const fchat = await createChatApi(other);
     stubA.queueToolCall('get_record', { id: fref });
