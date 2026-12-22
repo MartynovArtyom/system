@@ -45,7 +45,7 @@ const fresh = (): Record<string, (body: string) => Reply> => {
   };
 };
 
-async function failure(routes: Record<string, (body: string) => Reply>, extra: { activeTimeoutMs?: number } = {}): Promise<KeysRestoreFailedError> {
+async function failure(routes: Record<string, (body: string) => Reply>, extra: { activeTimeoutMs?: number; sealTimeoutMs?: number } = {}): Promise<KeysRestoreFailedError> {
   const bao = fakeBao(routes);
   const err = await restoreKeysSnapshot({ address: 'http://keys.invalid', fetch: bao.fetch, retryDelayMs: 1, ...extra }, new Uint8Array([1]))
     .catch((e: unknown) => e);
@@ -108,21 +108,36 @@ describe('текст ошибки хранилища при подъёме из 
     expect(state.step).toBe('open');
     expect(state.message).toBe('хранилище ключей не поднято (шаг open): состояние: ответ 503: sealed check failed ***');
 
-    let loaded = false;
+    let loads = 0;
     const routes = fresh();
     const after = await failure({
       ...routes,
-      // После загрузки хранилище не заперто (снимок не применился): так на каждом повторе.
-      'sys/seal-status': (body) => (loaded ? { status: 200, body: { initialized: true, sealed: false } } : must(routes['sys/seal-status'])(body)),
+      // После загрузки хранилище так и не заперлось: чем она кончилась, не узнать, поэтому загрузку не повторяем (2.23).
+      'sys/seal-status': (body) => (loads > 0 ? { status: 200, body: { initialized: true, sealed: false } } : must(routes['sys/seal-status'])(body)),
       'sys/unseal': () => ({ status: 200, body: { sealed: false } }),
       'sys/health': () => ({ status: 200, body: {} }),
       'sys/storage/raft/snapshot-force': () => {
-        loaded = true;
+        loads += 1;
         return { status: 200, body: {} };
       },
-    });
+    }, { sealTimeoutMs: 1 });
     expect(after.step).toBe('load');
-    expect(after.message).toBe('хранилище ключей не поднято (шаг load): после загрузки: ответ 200');
+    expect(after.message).toBe('хранилище ключей не поднято (шаг load): после загрузки: хранилище не заперлось');
+    expect(loads).toBe(1);
+
+    let sealed = false;
+    const again = fresh();
+    const failed = await failure({
+      ...again,
+      'sys/seal-status': (body) => (sealed ? { status: 503, body: { errors: [`seal check failed ${ROOT}`] } } : must(again['sys/seal-status'])(body)),
+      'sys/unseal': () => ({ status: 200, body: { sealed: false } }),
+      'sys/health': () => ({ status: 200, body: {} }),
+      'sys/storage/raft/snapshot-force': () => {
+        sealed = true;
+        return { status: 200, body: {} };
+      },
+    }, { sealTimeoutMs: 1 });
+    expect(failed.message).toBe('хранилище ключей не поднято (шаг load): после загрузки: ответ 503: seal check failed ***');
   });
 
   it('создание: секреты из того же ответа вырезаны', async () => {
