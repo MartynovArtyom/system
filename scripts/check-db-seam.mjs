@@ -3,10 +3,11 @@
 // 1. Вне packages/db нет клиента базы: ни импорта, ни require, ни import() пакетов-клиентов PostgreSQL и ORM.
 // 2. Вне packages/db нет строк SQL (в строковых литералах и шаблонах кода) и файлов .sql.
 // 3. Миграции packages/db/migrations и packages/db/journal-migrations только добавляющие (expand): только .sql, без «-- Down Migration»,
-//    без DROP, RENAME, TRUNCATE, DELETE, UPDATE, смены типа и NOT NULL у столбца.
+//    без DROP, RENAME, TRUNCATE, DELETE, UPDATE, смены типа и NOT NULL у столбца. Известные исключения — KNOWN_EXCEPTIONS.
 // Код читается разбором TypeScript (строки и импорты, не комментарии). Проверяются файлы под git.
 // В CI проверку запускает тест packages/db/src/seam.test.ts (идёт в «Модульные тесты»).
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -95,7 +96,9 @@ const CONTRACT = [
   [/\brename\b/i, 'RENAME'],
   [/\btruncate\b/i, 'TRUNCATE'],
   [/\bdelete\s+from\b/i, 'DELETE'],
-  [/\bupdate\s+[\w".]+\s+set\b/i, 'UPDATE'],
+  // UPDATE [ONLY] <таблица> [[AS] <псевдоним>] SET (карточка 3.22: псевдоним прежде проходил мимо).
+  // «ON UPDATE SET NULL / SET DEFAULT» у внешнего ключа сюда не попадает: после SET в нём нет второго SET.
+  [/\bupdate\s+(?:only\s+)?[\w".]+(?:\s+(?:as\s+)?(?!set\b)[\w"]+)?\s+set\b/i, 'UPDATE'],
   [/\balter\s+column\b[\s\S]*?\b(?:type|set\s+data\s+type)\b/i, 'смена типа столбца'],
   [/\bset\s+not\s+null\b/i, 'SET NOT NULL'],
 ];
@@ -105,6 +108,27 @@ const CONTRACT = [
  * Так журнал объявляет запрет правки (карточка 2.2).
  */
 const TRIGGER_EVENTS = /\b(?:before|after|instead\s+of)\s+(?:insert|update|delete|truncate)(?:\s+or\s+(?:insert|update|delete|truncate))*\s+on\b/gi;
+
+/**
+ * Известные исключения из правила «только добавляющие»: уже слитые миграции, которые прошли до правки шаблона и
+ * меняться не могут (миграция в main неизменна). Исключение снимает только названное правило и только с файла ровно
+ * этого содержимого (sha256): правка файла хоть на байт — и проверка снова падает. Новые записи — только решением
+ * тимлида в карточке.
+ */
+export const KNOWN_EXCEPTIONS = [
+  {
+    path: 'packages/db/migrations/1797230000000_llm_connection_roles.sql',
+    rule: 'UPDATE',
+    sha256: 'c987477785c6241ce1bcbc854f37bcf678a459edd033d8b5bde8fd58f84dc191',
+    reason:
+      'Карточка 3.6 (#194, PR #205): заполнение новой колонки role у подключений, заведённых до 3.6 (UPDATE с ' +
+      'псевдонимом). Слита до карточки 3.22 (#225), когда шаблон UPDATE с псевдонимом не ловил.',
+  },
+];
+
+const sha256 = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
+const excused = (path, source, rule) =>
+  KNOWN_EXCEPTIONS.some((e) => e.path === path && e.rule === rule && e.sha256 === sha256(source));
 
 /** Нарушения правила «только добавляющие миграции» в одном файле папки миграций. */
 export function migrationViolations(path, source) {
@@ -118,7 +142,9 @@ export function migrationViolations(path, source) {
   if (/^\s*--[\s-]*down\s+migration/im.test(source)) out.push(`${path}: на этапе нет обратных миграций (-- Down Migration)`);
   if (!/^\s*--[\s-]*up\s+migration/im.test(source)) out.push(`${path}: нет отметки «-- Up Migration»`);
   const body = stripSqlComments(source).replace(TRIGGER_EVENTS, ' ');
-  for (const [re, what] of CONTRACT) if (re.test(body)) out.push(`${path}: только добавляющие миграции, а здесь ${what}`);
+  for (const [re, what] of CONTRACT) {
+    if (re.test(body) && !excused(path, source, what)) out.push(`${path}: только добавляющие миграции, а здесь ${what}`);
+  }
   return out;
 }
 
