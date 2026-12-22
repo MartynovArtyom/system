@@ -17,7 +17,7 @@ import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 import { explained, trace, type Trace } from './crawl-trace';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
-const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/desk', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/cabinet/settings/models', '/system', '/system/appearance', '/system/roles', '/system/access', '/system/access/categories', '/home/things/a1000000-0000-4000-8000-000000000001', '/home/things/a1000000-0000-4000-8000-000000000002', '/home/things/a1000000-0000-4000-8000-000000000003'];
+const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/desk', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/cabinet/settings/models', '/system', '/system/appearance', '/system/roles', '/system/access', '/system/access/categories', '/home/things/a1000000-0000-4000-8000-000000000001', '/home/things/a1000000-0000-4000-8000-000000000002', '/home/things/a1000000-0000-4000-8000-000000000003', '/home/knowledge', '/home/knowledge/read', '/home/knowledge/read/a1000000-0000-4000-8000-000000000001'];
 const CLICKABLE = 'a[href], button, [role="menuitem"]';
 
 /** Журнал с одной записью (карточка 2.2): у экрана Э87 есть что открыть. Право проверяют тесты сервера и ядра. */
@@ -108,10 +108,15 @@ async function controls(page: Page): Promise<Control[]> {
           el.getAttribute('aria-current') !== 'page'
         );
       })
-      .map(({ el, i }) => ({
-        key: el.getAttribute('data-testid') ?? `#${i}:${(el.textContent ?? '').trim()}`,
-        label: (el.getAttribute('aria-label') ?? el.textContent ?? '').trim(),
-      })),
+      .map(({ el, i }) => {
+        const id = el.getAttribute('data-testid');
+        // Одинаковая метка у нескольких (строки списка, разделы читалки): «метка@номер», чтобы нажать каждую, а не первую.
+        const n = id === null ? 0 : [...document.querySelectorAll(`[data-testid="${id}"]`)].indexOf(el);
+        return {
+          key: id === null ? `#${i}:${(el.textContent ?? '').trim()}` : n > 0 ? `${id}@${n}` : id,
+          label: (el.getAttribute('aria-label') ?? el.textContent ?? '').trim(),
+        };
+      }),
   );
 }
 
@@ -119,7 +124,7 @@ async function controls(page: Page): Promise<Control[]> {
 const kind = (key: string): string =>
   key.startsWith('#')
     ? key.slice(key.indexOf(':'))
-    : key.replace(/-(cabinet|knowledge|system|desk|comp|shelf|project|agent|process)$/, '-*');
+    : key.replace(/@\d+$/, '').replace(/-(cabinet|knowledge|system|desk|comp|shelf|project|agent|process)$/, '-*');
 
 async function snapshot(page: Page): Promise<string> {
   return `${page.url()}\n${await page.locator('#root').innerHTML()}`;
@@ -154,7 +159,7 @@ const ALL_PINNED = ['cabinet', 'knowledge', 'system', 'desk', 'comp', 'shelf', '
 let userSeq = 0;
 
 /** Каждый проход начинается с нового человека: состояние сервера не тянется от прошлого клика. */
-async function open(page: Page, traced: Trace, role: string, seed: Seed, url: string, path: string[]): Promise<void> {
+async function open(page: Page, role: string, seed: Seed, url: string, path: string[]): Promise<void> {
   const value = `${role}:u${++userSeq}`;
   await page.context().addCookies([{ name: 'system-stub-user', value, url: base }]);
   if (seed === 'full') {
@@ -164,14 +169,13 @@ async function open(page: Page, traced: Trace, role: string, seed: Seed, url: st
     });
     expect(res.ok()).toBe(true);
   }
+  const traced = tracedOf(page);
   await explained(page, traced, url, 'открытие страницы', async () => {
     await page.goto(base + url);
     await page.waitForSelector('main');
   });
-  for (const [i, key] of path.entries()) {
-    await explained(page, traced, url, `нажатие ${path.slice(0, i + 1).join(' > ')}`, () => clickByKey(page, key));
-    await quiet(page, traced);
-  }
+  await quiet(page);
+  for (const [i, key] of path.entries()) await explained(page, traced, url, `нажатие ${path.slice(0, i + 1).join(' > ')}`, () => clickByKey(page, key));
 }
 
 async function clickByKey(page: Page, key: string): Promise<void> {
@@ -179,22 +183,33 @@ async function clickByKey(page: Page, key: string): Promise<void> {
     const idx = Number(key.slice(1, key.indexOf(':')));
     await page.locator(CLICKABLE).nth(idx).click();
   } else {
-    await page.getByTestId(key).first().click();
+    const [id = '', n = '0'] = key.split('@');
+    await page.getByTestId(id).nth(Number(n)).click();
   }
   await page.waitForTimeout(20);
+  await quiet(page);
 }
 
-/** Клик на пути к проверяемому элементу сработал: запросов в пути нет. Иначе снимок «до» видит экран без строки «Повернути», и её кнопка кажется мёртвой. */
-async function quiet(page: Page, traced: Trace): Promise<void> {
+/** Следы страниц обхода: запросы в пути и ошибки (0.16). */
+const traces = new WeakMap<Page, Trace>();
+function tracedOf(page: Page): Trace {
+  const known = traces.get(page) ?? trace(page);
+  traces.set(page, known);
+  return known;
+}
+
+/** Экран догружен: запросов в пути нет. Иначе пришедший ответ сойдёт за отклик на клик или сдвинет номера элементов. */
+async function quiet(page: Page): Promise<void> {
   const until = Date.now() + SETTLE_MS;
   for (let calm = 0; calm < 3 && Date.now() < until; ) {
-    calm = traced.inFlight.size === 0 ? calm + 1 : 0;
+    calm = tracedOf(page).inFlight.size === 0 ? calm + 1 : 0;
     // Ждать в самой странице: под нагрузкой ей нужно время, чтобы разобрать ответ и послать следующий запрос.
     await page.evaluate(() => new Promise<void>((r) => window.setTimeout(() => window.setTimeout(r, 10), 10))).catch(() => undefined);
   }
 }
 
-async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicked: number }> {
+/** Отдельный браузерный контекст с подменёнными адресами: у каждого работника обхода свой, cookie не пересекаются. */
+async function crawlPage(errors: string[]): Promise<Page> {
   const context = await browser.newContext();
   // Агенты (3.23): сервер чата здесь не поднят — список и страница основного агента подменены, правки отвечают тем же агентом.
   await context.route(/\/api\/agents(\/.*)?$/, (route) => {
@@ -258,11 +273,35 @@ async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicke
     const common = { id, authorId: person.id, createdAt: '2026-12-22T08:00:00.000Z' };
     return json(200, path.startsWith('/api/files/') ? { ...common, name: 'Plan.pdf', sizeBytes: 2048, mime: 'application/pdf', state: 'ready', chatId: null } : { ...common, ...thing });
   });
+  // База знаний и читалка (5.12): открытый документ …01, закрытая вещь …02 и ещё одна страница.
+  await context.route(/\/api\/(base|types)(\/.*)?(\?.*)?$/, (route) => {
+    const path = new URL(route.request().url()).pathname;
+    const item = {
+      access: true, id: 'a1000000-0000-4000-8000-000000000001', kind: 'file', type: 'document', subtype: 'regulation', title: 'Plan.pdf', author: { id: 'b1000000-0000-4000-8000-000000000001', email: 'anna@example.com' },
+      createdAt: '2026-12-22T08:00:00.000Z', categoryIds: ['f0000000-0000-4000-8000-000000000001'], visibility: 'hidden', file: { mime: 'application/pdf', sizeBytes: 2048, source: 'base-upload' }, match: null, snippet: null,
+    };
+    const closed = { access: false, id: 'a1000000-0000-4000-8000-000000000002', kind: 'file', type: 'document', subtype: null, title: 'Salaries.pdf' };
+    const body = path === '/api/types'
+      ? { items: [{ code: 'document', subtypes: [{ code: 'regulation', names: { en: 'Regulation', uk: 'Регламент' }, builtin: true }] }] }
+      : path.endsWith('/text') ? { state: 'ready', text: 'Text' }
+      : path === '/api/base' ? { items: [item, closed], next: new URL(route.request().url()).searchParams.has('cursor') ? null : 'n', personal: 'ok' }
+      : { ...item, chatId: null };
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+  });
   const page = await context.newPage();
   page.setDefaultTimeout(5_000);
-  const traced = trace(page);
-  const errors: string[] = [];
+  tracedOf(page);
   page.on('pageerror', (e) => errors.push(e.message));
+  // Файл открывается в новой вкладке; копить их незачем.
+  page.on('popup', (p) => void p.close().catch(() => undefined));
+  return page;
+}
+
+/** Сколько страниц обходят очередь сразу: одной на все экраны не хватает времени проверки. */
+const WORKERS = 2;
+
+async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicked: number }> {
+  const errors: string[] = [];
   const dead: string[] = [];
   let clicked = 0;
   // Состояние = адрес + набор видимых элементов. Глубже идём, только если клик открыл новые элементы (меню, строка «Повернути»).
@@ -270,16 +309,16 @@ async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicke
   const queued = new Set<string>(START);
   const queue: { url: string; path: string[] }[] = START.map((url) => ({ url, path: [] }));
 
-  for (let item = queue.shift(); item !== undefined; item = queue.shift()) {
-    await open(page, traced, role, seed, item.url, item.path);
+  const visit = async (page: Page, item: { url: string; path: string[] }): Promise<void> => {
+    await open(page, role, seed, item.url, item.path);
     const list = await controls(page);
     const keys = new Set(list.map((c) => kind(c.key)));
     const stateKey = `${item.url}|${[...keys].sort().join(',')}`;
-    if (seen.has(stateKey)) continue;
+    if (seen.has(stateKey)) return;
     seen.add(stateKey);
     if (process.env['CRAWL_LOG']) console.error(`[crawl] ${role}/${seed} ${item.url} ${item.path.join('>')} · ${list.length} элементов · очередь ${queue.length}`);
     for (const c of list) {
-      await open(page, traced, role, seed, item.url, item.path);
+      await open(page, role, seed, item.url, item.path);
       const before = await snapshot(page);
       clicked++;
       try {
@@ -299,7 +338,7 @@ async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicke
         }
       } else if (item.path.length < 2) {
         const revealed = (await controls(page)).some((x) => !keys.has(kind(x.key)));
-        const pathKey = `${item.url}|${[...item.path, c.key].join('>')}`;
+        const pathKey = `${item.url}|${[...item.path, c.key.replace(/@\d+$/, '')].join('>')}`;
         // Центр уведомлений (4.2) на всех экранах один и тот же: кнопка нажата на каждом, изнутри он обойдён один раз.
         const samePanel = c.key === 'nav-notifications' && item.url !== START[0];
         if (revealed && !samePanel && !queued.has(pathKey)) {
@@ -308,8 +347,27 @@ async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicke
         }
       }
     }
-  }
-  await context.close();
+  };
+  let busy = 0;
+  const work = async (): Promise<void> => {
+    const page = await crawlPage(errors);
+    // Очередь пуста, но второй работник ещё жмёт: он может добавить новые экраны.
+    while (queue.length > 0 || busy > 0) {
+      const item = queue.shift();
+      if (item === undefined) {
+        await page.waitForTimeout(50);
+        continue;
+      }
+      busy++;
+      try {
+        await visit(page, item);
+      } finally {
+        busy--;
+      }
+    }
+    await page.context().close();
+  };
+  await Promise.all(Array.from({ length: WORKERS }, work));
   expect(errors, 'ошибки в консоли страницы').toEqual([]);
   return { dead, clicked };
 }
@@ -352,7 +410,7 @@ describe('телефон (Э99, Т04.31, карточка 1.7)', () => {
       await page.getByTestId('mobile-pinned-close').tap();
       expect(await page.getByTestId('mobile-pinned-sheet').count()).toBe(0);
       await page.getByTestId('mobile-nav-search').tap();
-      await page.getByTestId('screen-stub-search').waitFor();
+      await page.getByTestId('screen-knowledge').waitFor();
 
       // «Настройки» достижимы с телефона, как с компьютера: из листа «Закреплённое» и из кабинета (зона «Настройки»).
       await page.goto(`${base}/home`);

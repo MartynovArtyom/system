@@ -691,10 +691,10 @@ export const getFile = (id: string): Promise<FileCard> => call(fileOne(id));
 export const deleteFile = (id: string): Promise<void> => sendEmpty('DELETE', fileOne(id));
 export const fileContentPath = (id: string, view = false): string => `${fileOne(id)}/content${view ? '?view=1' : ''}`;
 /** Загрузка с ходом: fetch хода отправки не сообщает, поэтому XMLHttpRequest. onProgress — от 0 до 1. */
-export const uploadFile = (chatId: string, file: File, onProgress: (part: number) => void, signal: AbortSignal): Promise<UploadedFile> =>
+const sendFile = (address: string, file: File, onProgress: (part: number) => void, signal: AbortSignal): Promise<UploadedFile> =>
   new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', `${chatOne(chatId)}/files?name=${encodeURIComponent(file.name)}`);
+    xhr.open('POST', address);
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.responseType = 'json';
     xhr.upload.onprogress = (e) => {
@@ -711,6 +711,20 @@ export const uploadFile = (chatId: string, file: File, onProgress: (part: number
     signal.addEventListener('abort', () => xhr.abort());
     xhr.send(file);
   });
+export const uploadFile = (chatId: string, file: File, onProgress: (part: number) => void, signal: AbortSignal): Promise<UploadedFile> =>
+  sendFile(`${chatOne(chatId)}/files?name=${encodeURIComponent(file.name)}`, file, onProgress, signal);
+/** Файл прямо в базу (сервер 5.6, #268). Чего нет в place, то решает роль: её категории и их видимость. */
+export const uploadToBase = (
+  file: File,
+  place: { visibility: CategoryVisibility | null; categoryIds: readonly string[] },
+  onProgress: (part: number) => void,
+  signal: AbortSignal,
+): Promise<UploadedFile> => {
+  const params = new URLSearchParams({ name: file.name });
+  if (place.visibility !== null) params.set('visibility', place.visibility);
+  for (const id of place.categoryIds) params.append('categoryId', id);
+  return sendFile(`${FILES_API}?${params.toString()}`, file, onProgress, signal);
+};
 
 // Вещь и доступ к ней (карточка 5.7; сервер 2.1 и 5.5 — #253 7945444432, 7945596812).
 export interface Person {
@@ -757,8 +771,6 @@ export async function openThing(id: string): Promise<{ thing: Thing } | { closed
     return { closed: err.status === 403 && body?.thing ? { thing: body.thing, request: body.request ?? null } : null };
   }
 }
-/** Автор вещи с почтой: в /api/things только id (5.6, #271 7950521032). */
-export const getThingAuthor = async (id: string): Promise<Person> => (await call<{ author: Person }>(`/api/base/${encodeURIComponent(id)}`)).author;
 export const askAccess = async (thingId: string): Promise<AccessRequest> =>
   (await postJson<{ request: AccessRequest }>(`${thingOne(thingId)}/access-requests`, {})).request;
 export const getThingGrants = async (thingId: string): Promise<ThingGrant[]> => (await call<{ items: ThingGrant[] }>(`${thingOne(thingId)}/access`)).items;
@@ -767,3 +779,73 @@ const requestOne = (id: string): string => `/api/access-requests/${encodeURIComp
 export const getAccessRequest = async (id: string): Promise<AccessRequest> => (await call<{ request: AccessRequest }>(requestOne(id))).request;
 export const answerAccessRequest = async (id: string, answer: 'grant' | 'deny'): Promise<AccessRequest> =>
   (await postJson<{ request: AccessRequest }>(`${requestOne(id)}/${answer}`, {})).request;
+
+// База знаний (карточка 5.12; сервер 5.6 — #268, типы 5.10 — #272, сообщения чатов 5.11 — #274).
+export type FileSource = 'chat-upload' | 'base-upload' | 'agent' | 'connector';
+export interface BaseThing {
+  access: true;
+  id: string;
+  kind: string;
+  type: string;
+  subtype: string | null;
+  /** null — название личного сейчас не раскрыть или его нет. */
+  title: string | null;
+  author: Person;
+  createdAt: string;
+  categoryIds: string[];
+  visibility: CategoryVisibility;
+  file: { mime: string; sizeBytes: number; source: FileSource } | null;
+}
+export interface BaseFound extends BaseThing {
+  match: 'title' | 'text' | null;
+  snippet: string | null;
+}
+/** Закрытая вещь: видна только названием (Т11.23). */
+export interface BaseClosed {
+  access: false;
+  id: string;
+  kind: string;
+  type: string;
+  subtype: string | null;
+  title: string;
+}
+export interface BaseMessage {
+  access: true;
+  kind: 'message';
+  chatId: string;
+  messageId: string;
+  title: string | null;
+  role: 'person' | 'agent';
+  createdAt: string;
+  match: 'text';
+  snippet: string;
+}
+export type BaseItem = BaseFound | BaseClosed | BaseMessage;
+export interface BasePage {
+  items: BaseItem[];
+  next: string | null;
+  /** locked — хранилище личного заперто, по нему не искали; partial — просмотрено не всё. */
+  personal: 'ok' | 'locked' | 'partial';
+}
+export interface BaseCard extends BaseThing {
+  /** Чат рождения; null — его нет или смотрящему он закрыт. */
+  chatId: string | null;
+}
+/** Текст, извлечённый из файла: none — прочитать не вышло, truncated — отдано начало. */
+export interface BaseText {
+  state: 'ready' | 'pending' | 'none' | 'truncated';
+  text: string | null;
+}
+export interface Subtype {
+  code: string;
+  names: { en: string; uk: string };
+  builtin: boolean;
+}
+const BASE_API = '/api/base';
+const baseOne = (id: string): string => `${BASE_API}/${encodeURIComponent(id)}`;
+export const searchBase = (params: URLSearchParams): Promise<BasePage> => call(`${BASE_API}?${params.toString()}`);
+export const getBaseCard = (id: string): Promise<BaseCard> => call(baseOne(id));
+export const getBaseText = (id: string): Promise<BaseText> => call(`${baseOne(id)}/text`);
+/** Подтипы документов: коробочные и добавленные Мастером. */
+export const getSubtypes = async (): Promise<Subtype[]> =>
+  (await call<{ items: { code: string; subtypes: Subtype[] }[] }>('/api/types')).items.find((x) => x.code === 'document')?.subtypes ?? [];
