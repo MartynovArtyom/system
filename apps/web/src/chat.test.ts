@@ -1112,7 +1112,7 @@ describe('выбор и смена модели (3.19)', () => {
       await sw.click();
       await page.getByTestId('chat-model-connection').waitFor();
       expect(await source(page)).toBe('default');
-      expect(fake.requests.some((r) => r.method === 'PUT' || r.method === 'DELETE')).toBe(false);
+      expect(fake.requests.some((r) => r.path.endsWith('/model'))).toBe(false);
     } finally {
       await context.close();
     }

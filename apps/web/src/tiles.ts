@@ -13,7 +13,7 @@ export const TILE_TARGET: Record<TileId, string> = {
   cabinet: '/cabinet',
   knowledge: '/stub/knowledge',
   system: '/system',
-  desk: '/stub/desk',
+  desk: '/cabinet/desk',
   comp: '/cabinet/comp',
   shelf: '/cabinet/shelf',
   project: '/stub/projects',

@@ -335,7 +335,13 @@ export interface Chat {
   connectionMissing?: boolean;
   /** Чья модель действует сейчас (3.14, #227 7927789034): свой выбор чата, модель агента или умолчание. */
   modelSource?: ModelSource;
+  /** Непрочитанные сообщения агента и Системы, не больше 100 (4.1). Нет в ответах до 4.1. */
+  unread?: number;
+  /** Чат уведомлений (4.1); null — обычный чат. */
+  system?: SystemKind | null;
 }
+/** Признак вещи, которую ведёт сама Система (4.1, #245 7944319771 п. 1). */
+export type SystemKind = 'notifications';
 export type ModelSource = 'chat' | 'agent' | 'default';
 /** Выбор модели чата: подключение и модель только вместе (3.7). */
 export interface ChatModelChoice {
@@ -343,10 +349,15 @@ export interface ChatModelChoice {
   model: string;
 }
 export type MessageStatus = 'streaming' | 'done' | 'stopped' | 'error';
+/** Событие Системы: код и параметры, текст даёт экран (4.1, #245 7944319771 пп. 2, 5). */
+export interface SystemEvent {
+  code: string;
+  params: Record<string, unknown>;
+}
 export interface ChatMessage {
   id: string;
   seq: number;
-  role: 'person' | 'agent';
+  role: 'person' | 'agent' | 'system';
   status: MessageStatus;
   errorReason: string | null;
   parts: { type: string; text?: string }[];
@@ -358,6 +369,8 @@ export interface ChatMessage {
   memoryUsed?: { ref: string; title: string }[];
   /** Агенты, созданные в этом ответе по просьбе человека (3.14). */
   agentsCreated?: { id: string; name: string }[];
+  /** Событие вместо текста (4.1); null — обычное сообщение. */
+  event?: SystemEvent | null;
   createdAt: string;
 }
 export interface MessageUpdate {
@@ -371,7 +384,14 @@ export interface MessageUpdate {
 }
 export const CHATS_API = '/api/chats';
 const chatOne = (id: string): string => `${CHATS_API}/${encodeURIComponent(id)}`;
-export const getChats = (cursor?: string): Promise<{ chats: Chat[]; nextCursor: string | null; titlesLocked: boolean }> =>
+/** Чат уведомлений приходит рядом со списком, на первой странице (4.1, п. 7). */
+export interface ChatsPage {
+  chats: Chat[];
+  nextCursor: string | null;
+  titlesLocked: boolean;
+  notifications?: { chat: Chat } | null;
+}
+export const getChats = (cursor?: string): Promise<ChatsPage> =>
   call(`${CHATS_API}${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''}`);
 export const createChat = async (title?: string, choice?: ChatModelChoice): Promise<Chat> =>
   (await postJson<{ chat: Chat }>(CHATS_API, { ...(title ? { title } : {}), ...(choice ?? {}) })).chat;
@@ -404,13 +424,14 @@ export const sendMessage = (
   text: string,
 ): Promise<{
   person: { id: string; seq: number };
-  agent: { id: string; seq: number; status: MessageStatus; errorReason?: string | null; provider: string | null; model: string | null };
+  agent: { id: string; seq: number; status: MessageStatus; errorReason?: string | null; provider: string | null; model: string | null; event?: SystemEvent | null };
   /** Лимит достигнут (3.9): ответ 202, у агента limit-reached, здесь — лимит на сейчас; scope — чей (3.10). */
   limit?: ChatLimit;
 }> =>
   postJson(`${chatOne(id)}/messages`, { text });
-export const getMessageUpdates = (chatId: string, messageId: string, after: number, signal?: AbortSignal): Promise<MessageUpdate> =>
-  call<MessageUpdate>(`${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/updates?after=${after}`, signal ? { signal } : undefined);
+/** away — вкладка скрыта: человек в чат не смотрит, и готовый ответ станет уведомлением (4.1, п. 4). */
+export const getMessageUpdates = (chatId: string, messageId: string, after: number, away: boolean, signal?: AbortSignal): Promise<MessageUpdate> =>
+  call<MessageUpdate>(`${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/updates?after=${after}${away ? '&away=1' : ''}`, signal ? { signal } : undefined);
 export const stopChat = (id: string): Promise<{ stopped: boolean; messageId: string | null }> => postJson(`${chatOne(id)}/stop`, {});
 
 // Агенты (карточка 3.23, #238; сервер 3.14 — #227: договор 7927789034, решения 7927799579, 7928791536).
@@ -425,6 +446,8 @@ export interface Agent {
   /** Подключение модели удалено: model остался, connectionId стал null. */
   connectionMissing: boolean;
   hasPrompt: boolean;
+  /** Агент уведомлений (4.1): имя — код, правки нет; null — обычный агент. */
+  system?: SystemKind | null;
 }
 export interface AgentInput {
   name: string;
@@ -436,6 +459,9 @@ export const AGENTS_API = '/api/agents';
 const agentOne = (id: string): string => `${AGENTS_API}/${encodeURIComponent(id)}`;
 const jsonInit = (method: string, body: unknown): RequestInit => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 export const getAgents = async (): Promise<Agent[]> => (await call<{ agents: Agent[] }>(AGENTS_API)).agents;
+/** Чат агента уведомлений: приходит рядом со списком агентов (4.1, п. 7). */
+export const getNotificationsChatId = async (): Promise<string | null> =>
+  (await call<{ notifications?: { chatId: string } | null }>(AGENTS_API)).notifications?.chatId ?? null;
 export const getAgent = async (id: string): Promise<Agent & { prompt: string | null }> =>
   (await call<{ agent: Agent & { prompt: string | null } }>(agentOne(id))).agent;
 export const createAgent = async (input: AgentInput): Promise<Agent> =>
@@ -450,3 +476,40 @@ export const deleteAgentModel = async (id: string): Promise<Agent> =>
 /** Новый чат с этим агентом (POST /api/chats с agentId, 3.4). */
 export const createAgentChat = async (agentId: string): Promise<Chat> =>
   (await call<{ chat: Chat }>(CHATS_API, jsonInit('POST', { agentId }))).chat;
+
+// Уведомления и непрочитанное (карточка 4.2, #247; сервер 4.1 — #245: договор 7944319771, решение 7944334934).
+export type NotificationKind = 'answer' | 'system';
+export interface Notification {
+  id: string;
+  kind: NotificationKind;
+  code: string;
+  params: Record<string, unknown>;
+  /** titleHidden — хранилище личного заперто, название не прочесть. */
+  chat: { id: string; title: string | null; titleHidden: boolean; system: boolean };
+  messageId: string;
+  createdAt: string;
+  read: boolean;
+}
+/** Непрочитанные, каждый не больше 100. */
+export interface NotificationCounters {
+  answers: number;
+  system: number;
+}
+export interface NotificationsPage {
+  notifications: Notification[];
+  nextCursor: string | null;
+}
+const NOTIFICATIONS_API = '/api/notifications';
+export const getNotifications = (query: { kind: NotificationKind; unread: boolean; cursor?: string }): Promise<NotificationsPage> => {
+  const params = new URLSearchParams({ kind: query.kind });
+  if (query.unread) params.set('unread', '1');
+  if (query.cursor) params.set('cursor', query.cursor);
+  return call(`${NOTIFICATIONS_API}?${params.toString()}`);
+};
+export const getNotificationCounters = (): Promise<NotificationCounters> => call(`${NOTIFICATIONS_API}/counters`);
+/** Отметить прочитанным всё: и ответы, и системные. */
+export const readAllNotifications = async (): Promise<NotificationCounters> =>
+  (await postJson<{ counters: NotificationCounters }>(`${NOTIFICATIONS_API}/read-all`, {})).counters;
+/** Чат прочитан до этого сообщения: уведомления о нём и о более ранних гаснут везде. */
+export const putChatRead = async (chatId: string, messageId: string): Promise<NotificationCounters> =>
+  (await putJson<{ counters: NotificationCounters }>(`${chatOne(chatId)}/read`, { messageId })).counters;

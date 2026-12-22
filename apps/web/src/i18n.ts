@@ -65,7 +65,6 @@ const dict = {
   // Э20
   cabinetTitle: { en: 'My cabinet', uk: 'Мій кабінет' },
   zoneDesk: { en: 'Desk', uk: 'Стіл' },
-  zoneDeskEmpty: { en: 'No new reports', uk: 'Нових звітів немає' },
   zoneComp: { en: 'Computer', uk: 'Комп' },
   zoneShelf: { en: 'Shelf', uk: 'Полиця' },
   zoneSettings: { en: 'Settings', uk: 'Налаштування' },
@@ -1016,6 +1015,78 @@ const dict = {
   'llmPriceError_bad-request': { en: 'Check the field: a price in dollars, up to six digits after the point.', uk: 'Перевірте поле: ціна в доларах, до шести знаків після крапки.' },
   llmPriceError_forbidden: { en: 'Only the System right lets you change prices.', uk: 'Змінювати ціни можна лише з правом «Система».' },
   llmPriceError_failed: { en: 'The price was not saved. Try again.', uk: 'Ціну не збережено. Спробуйте ще раз.' },
+  // Карточка 4.2: центр уведомлений (Э22), чат уведомлений (Э70), стол (Э21); Т14.01–Т14.04, Т04.25
+  // Слова в {скобках} подставляет notification-text.ts.
+  notificationsAll: { en: 'All', uk: 'Усі' },
+  notificationsUnread: { en: 'Unread', uk: 'Непрочитані' },
+  notificationsFilter: { en: 'Show', uk: 'Показати' },
+  notificationsEmptyAll: { en: 'No notifications yet', uk: 'Сповіщень ще немає' },
+  notificationsEmptyUnread: { en: 'No new notifications', uk: 'Нових сповіщень немає' },
+  notificationsError: { en: 'Notifications could not be loaded.', uk: 'Не вдалося завантажити сповіщення.' },
+  notificationsActionError: { en: 'Not marked as read. Try again.', uk: 'Не позначено прочитаним. Спробуйте ще раз.' },
+  notificationsReadAll: { en: 'Mark all as read', uk: 'Позначити все прочитаним' },
+  notificationsMore: { en: 'Show more', uk: 'Показати ще' },
+  notificationsSystem: { en: 'System notifications', uk: 'Системні сповіщення' },
+  notificationsSystemNew: { en: 'System: {n} new', uk: 'Системні: {n} нових' },
+  notificationsChatEmpty: { en: 'No notifications yet. System messages will come here.', uk: 'Сповіщень ще немає. Сюди надходитимуть повідомлення Системи.' },
+  notificationTitleHidden: { en: 'The name is locked', uk: 'Назву закрито' },
+  chatSystem: { en: 'System', uk: 'Система' },
+  notificationNew: { en: 'new', uk: 'нове' },
+  notificationAnswerReady: { en: 'The answer is ready', uk: 'Відповідь готова' },
+  notificationAnswerFailed: { en: 'The answer ended with an error', uk: 'Відповідь завершилася помилкою' },
+  notificationAnswerOther: { en: 'New message', uk: 'Нове повідомлення' },
+  unreadLabel: { en: 'Unread', uk: 'Непрочитано' },
+  deskEmpty: { en: 'Nothing new', uk: 'Нового немає' },
+  deskNew: { en: 'New', uk: 'Нове' },
+  agentSystem: {
+    en: 'This is the notifications agent. The System runs it, so its name, instructions and model cannot be changed.',
+    uk: 'Це агент сповіщень. Його веде Система, тому назву, інструкції та модель змінити не можна.',
+  },
+  agentSystemOpen: { en: 'Open the notifications chat', uk: 'Відкрити чат сповіщень' },
+  eventLinkModels: { en: 'Open access to models', uk: 'Відкрити доступ до моделей' },
+  eventLinkJournal: { en: 'Open the journal', uk: 'Відкрити журнал' },
+  eventUnknown: { en: 'System notification ({code})', uk: 'Системне сповіщення ({code})' },
+  eventSomeone: { en: 'Someone', uk: 'Хтось' },
+  eventNotificationsOnly: {
+    en: 'This is the notifications chat. The agent does not answer here. Ask in one of your chats.',
+    uk: 'Це чат сповіщень. Агент тут не відповідає. Запитайте в одному зі своїх чатів.',
+  },
+  eventAccessGranted: { en: '{person} gave you access to the connection “{name}” ({provider}).', uk: '{person}: вам надано доступ до підключення «{name}» ({provider}).' },
+  eventAccessRevoked: { en: '{person} took back your access to the connection “{name}” ({provider}).', uk: '{person}: ваш доступ до підключення «{name}» ({provider}) знято.' },
+  eventAccessDeleted: {
+    en: '{person} deleted the connection “{name}” ({provider}). You no longer have access to it.',
+    uk: '{person}: підключення «{name}» ({provider}) видалено. Доступу до нього у вас більше немає.',
+  },
+  'eventKey_bad-key': {
+    en: '{person} got no answer through your connection “{name}” ({provider}): the provider does not accept the key.',
+    uk: '{person} не отримує відповіді через ваше підключення «{name}» ({provider}): постачальник не приймає ключ.',
+  },
+  'eventKey_no-funds': {
+    en: '{person} got no answer through your connection “{name}” ({provider}): the provider account has run out of money.',
+    uk: '{person} не отримує відповіді через ваше підключення «{name}» ({provider}): на рахунку постачальника скінчилися гроші.',
+  },
+  'eventKey_provider-unavailable': {
+    en: '{person} got no answer through your connection “{name}” ({provider}): the provider does not answer.',
+    uk: '{person} не отримує відповіді через ваше підключення «{name}» ({provider}): постачальник не відповідає.',
+  },
+  eventLimitPerson: {
+    en: '{person} has reached the limit you set on the connection “{name}” ({provider}): {amount} {period}. New period: {resets} (UTC days).',
+    uk: '{person}: вичерпано ліміт, який ви поставили на підключенні «{name}» ({provider}): {amount} {period}. Новий період: {resets} (доби за UTC).',
+  },
+  eventLimitConnection: {
+    en: 'Your connection “{name}” ({provider}) has reached its limit: {amount} {period}. {person} got no answer. New period: {resets} (UTC days).',
+    uk: 'Ваше підключення «{name}» ({provider}) вичерпало ліміт: {amount} {period}. {person} не отримує відповіді. Новий період: {resets} (доби за UTC).',
+  },
+  eventSignIn_password: { en: 'Too many sign-in attempts with a password.', uk: 'Забагато спроб входу з паролем.' },
+  eventSignIn_code: { en: 'Too many attempts to enter the sign-in code.', uk: 'Забагато спроб ввести код входу.' },
+  eventSignIn_address: { en: 'Too many sign-in attempts from one address.', uk: 'Забагато спроб входу з однієї адреси.' },
+  eventSignIn_recovery: { en: 'Too many attempts to use the recovery code.', uk: 'Забагато спроб скористатися запасним кодом.' },
+  eventSignInEmail: { en: 'Email entered: {email}.', uk: 'Введена пошта: {email}.' },
+  eventRecovery_revoked: { en: 'The recovery code was replaced. The old one no longer works.', uk: 'Запасний код замінено. Старий більше не діє.' },
+  eventRecovery_recovered: {
+    en: 'Someone signed in with the recovery code. The code was replaced, the old one no longer works.',
+    uk: 'Виконано вхід за запасним кодом. Код замінено, старий більше не діє.',
+  },
 } as const satisfies Record<string, Record<Lang, string>>;
 
 export type Key = keyof typeof dict;

@@ -310,3 +310,37 @@ button.danger { color: var(--danger); }
 .chat-model-source { overflow-wrap: anywhere; }
 .journal-place { display: block; padding: 0 12px 8px; overflow-wrap: anywhere; }
 .tag { display: inline-block; font-size: var(--fs-s, 0.85em); color: var(--text-muted); border: 1px solid var(--border); border-radius: var(--radius-m); padding: 0 6px; }
+
+/* Карточка 4.2: счётчики непрочитанного, центр уведомлений (Э22), стол (Э21), события Системы в чате (Э70). */
+.unread { display: inline-block; min-width: 20px; padding: 0 6px; border-radius: 999px; background: var(--accent); color: var(--surface); font-size: var(--fs-s); font-weight: 600; line-height: 20px; text-align: center; }
+.corridor .nav-notifications { border: 0; background: none; min-height: 0; padding: 0; color: var(--accent); text-align: left; text-decoration: underline; }
+.corridor .nav-notifications[aria-expanded='true'] { color: var(--text); font-weight: 600; text-decoration: none; }
+.nav-notifications .unread { margin-left: 6px; }
+.tile-link .unread { margin: 0 0 3px 8px; }
+.comp-chats { margin: 0; }
+p.comp-chats { margin-bottom: 12px; }
+.comp-chats .unread { margin-left: 6px; }
+/* Центр стоит рядом со страницей, а не поверх неё: работать можно, не закрывая его. На узком экране — поверх. */
+.notifications { flex: none; width: 320px; box-sizing: border-box; padding: 16px; border-right: 1px solid var(--border); background: var(--surface); position: sticky; top: 0; align-self: flex-start; height: 100vh; overflow-y: auto; }
+.notifications-head, .notifications-tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.notifications-head h2 { margin: 0; font-size: var(--fs-xl); }
+.notifications > .answer { margin: 12px 0; }
+.notifications .tabs { border: 0; margin: 0; }
+.notifications .list { margin: 12px 0; }
+.shell > .page { min-width: 0; }
+.answer { display: grid; gap: 2px; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); color: var(--text); text-decoration: none; overflow-wrap: anywhere; min-width: 0; }
+.answer.new { border-left: 3px solid var(--accent); }
+.answer.new .answer-chat { font-weight: 600; }
+.answer-new { color: var(--accent); }
+.desk-cards { list-style: none; margin: 0 0 16px; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 16px; }
+.desk-cards .answer { padding: 16px; height: 100%; box-sizing: border-box; align-content: start; }
+.chat-event { margin: 0 0 4px; }
+.chat-event-time { margin: 4px 0 0; }
+@media (max-width: 1000px) {
+  .notifications { position: fixed; align-self: stretch; left: 168px; top: 0; bottom: 0; height: auto; z-index: 15; box-shadow: 0 4px 16px rgb(0 0 0 / 10%); }
+}
+@media (max-width: 640px) {
+  .notifications { left: 0; width: 100%; border: 0; padding-bottom: 88px; }
+  .mobile-nav .nav-notifications { flex-wrap: wrap; }
+  .list a.answer, a.answer { display: grid; align-items: start; }
+}

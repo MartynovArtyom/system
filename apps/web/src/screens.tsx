@@ -5,6 +5,9 @@ import { signOut } from './auth/api';
 import { LOGIN_PATH } from './auth/screens';
 import { LANGS, isLang, type Key, type Lang } from './i18n';
 import { Link, Page } from './layout';
+import { DESK_PATH } from './desk';
+import { capped } from './notification-text';
+import { useNotifications } from './notifications-context';
 import { navigate, replace } from './router';
 import { LlmConnectionsTab, MODELS_PATH } from './llm-connections';
 import { add, addable, move, remove, restoreAt, TILE_TARGET, type Tile, type TileId } from './tiles';
@@ -34,6 +37,7 @@ const CABINET: Key = 'cabinetTitle';
 /** Э10 Главный экран: плитки в группах «Из коробки» и «Закреплено вами»; без лент (Т04.07), без шапки и подвала (Т04.15). */
 export function HomeScreen(): ReactNode {
   const { tr, tiles, saveOrder } = useApp();
+  const answers = useNotifications().counters?.answers ?? 0;
   const [undo, setUndo] = useState<{ id: TileId; index: number } | null>(null);
   const groups: { key: Key; group: Tile['group'] }[] = [
     { key: 'groupBuiltin', group: 'builtin' },
@@ -53,6 +57,12 @@ export function HomeScreen(): ReactNode {
                 <li key={x.id} className="tile">
                   <Link to={TILE_TARGET[x.id]} className="tile-link" testId={x.group === 'pinned' ? `tile-pinned-${x.id}` : `tile-${x.id}`}>
                     {tr(`tile_${x.id}`)}
+                    {/* Правило счётчиков: плитка кабинета считает непрочитанные ответы (#247 7944389002 п. 4). */}
+                    {x.id === 'cabinet' && answers > 0 && (
+                      <span className="unread" data-testid="tile-unread" data-count={answers}>
+                        {capped(answers)}
+                      </span>
+                    )}
                   </Link>
                   {x.removable && (
                     <button
@@ -204,12 +214,13 @@ export function TilesScreen(): ReactNode {
 /** Э20 Мой кабинет: четыре зоны — стол, комп, полка, настройки; входа в базу нет (Т04.28). */
 export function CabinetScreen(): ReactNode {
   const { tr } = useApp();
+  const answers = useNotifications().counters?.answers ?? 0;
   return (
     <Page testId="cabinet" title={tr('cabinetTitle')} back={{ fallback: '/home', crumbs: [{ label: CABINET }] }}>
       <div className="room">
-        <Link to="/stub/desk" className="zone zone-desk" testId="cabinet-desk">
+        <Link to={DESK_PATH} className="zone zone-desk" testId="cabinet-desk">
           <strong>{tr('zoneDesk')}</strong>
-          <span>{tr('zoneDeskEmpty')}</span>
+          <span>{answers > 0 ? `${tr('deskNew')}: ${capped(answers)}` : tr('deskEmpty')}</span>
         </Link>
         <Link to="/cabinet/comp" className="zone" testId="cabinet-comp">
           <strong>{tr('zoneComp')}</strong>
@@ -389,10 +400,8 @@ export function SystemScreen(): ReactNode {
 /** Честные заглушки разделов: только название и возврат (решение тимлида по карточке 1.5). */
 export const STUBS: Record<string, { title: Key; parent?: { label: Key; to: string } }> = {
   knowledge: { title: 'tile_knowledge' },
-  // Поиск (Э65) и «Уведомления» (Э22) — пункты нижней полосы на телефоне (Э99); сами экраны — в других этапах.
+  // Поиск (Э65) — пункт нижней полосы на телефоне (Э99); сам экран — в другом этапе.
   search: { title: 'search' },
-  notifications: { title: 'notifications' },
-  desk: { title: 'tile_desk', parent: { label: CABINET, to: '/cabinet' } },
   chats: { title: 'compChats', parent: { label: 'compTitle', to: '/cabinet/comp' } },
   projects: { title: 'compProjects', parent: { label: 'compTitle', to: '/cabinet/comp' } },
   processes: { title: 'compProcesses', parent: { label: 'compTitle', to: '/cabinet/comp' } },
