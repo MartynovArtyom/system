@@ -5,6 +5,7 @@ import { baseUrl, ensureInstalled } from '../stage1/support/install';
 import { masterPage, signInAsInvitedUser } from '../stage1/support/people';
 import { browserFetch } from '../stage1/support/browser-api';
 import { CATEGORIES_API, THINGS_API } from './support/paths';
+import { allowUpload, withInvitedCategories } from '../stage5/support/roles';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -141,6 +142,8 @@ async function people(browser: Browser, page: Page) {
   await ensureInstalled(browser);
   const master = await masterPage(browser);
   await signInAsInvitedUser(page, browser);
+  // Записи и файлы в базу грузит только роль с этим правом (Т11.17, карточка 5.1; решение #252, 7944417792).
+  await allowUpload(master.page, page);
   return { master, masterId: await myId(master.page), invitedId: await myId(page) };
 }
 
@@ -284,11 +287,14 @@ test('Т16.25: категорию создаёт только Мастер, у �
     const child = await createCategory(master.page, { name: uniqueTitle('подкатегория'), parentId: parent.id });
     expect(child.parentId, 'подкатегория без родителя').toBe(parent.id);
 
-    const all = await call(page, CATEGORIES_API);
-    expect(all.status, 'вошедший не получил список категорий').toBe(200);
-    const items = json<{ items: Category[] }>(all.text, `GET ${CATEGORIES_API}`).items;
-    expect(items.map((c) => c.id), 'в списке категорий нет созданных').toEqual(expect.arrayContaining([parent.id, child.id]));
-    expect(items.find((c) => c.id === child.id)?.parentId).toBe(parent.id);
+    // Человек видит категории, открытые его роли, вместе с подкатегориями (Т16.31, карточка 5.1).
+    await withInvitedCategories(master.page, page, [parent.id], async () => {
+      const all = await call(page, CATEGORIES_API);
+      expect(all.status, 'вошедший не получил список категорий').toBe(200);
+      const items = json<{ items: Category[] }>(all.text, `GET ${CATEGORIES_API}`).items;
+      expect(items.map((c) => c.id), 'в списке категорий нет созданных').toEqual(expect.arrayContaining([parent.id, child.id]));
+      expect(items.find((c) => c.id === child.id)?.parentId).toBe(parent.id);
+    });
 
     const thing = await createThing(master.page, { kind: 'file', title: uniqueTitle('вещь в двух категориях'), categoryIds: [parent.id, child.id] }, 'Мастер');
     expect([...thing.categoryIds].sort(), 'у вещи не обе категории').toEqual([parent.id, child.id].sort());
