@@ -326,6 +326,11 @@ interface Run {
   roundStart: number;
   /** Номер круга «модель → инструмент → модель», с 1. */
   round: number;
+  /**
+   * Расход последнего круга уже записан (круг инструмента закончился, а следующего запроса не было: стоп, лимит
+   * трат). Итог ответа тогда не пишет вторую строку за тот же круг (3.9; возврат робота, решение тимлида 7935940226).
+   */
+  spentRecorded: boolean;
   /** Агент чата: от его имени модель обращается к инструменту (журнал memory.read). */
   readonly agentId: string;
   lastWrite: number;
@@ -609,6 +614,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
    * записался — ответ цел, в лог только причина.
    */
   async function recordSpend(run: Run): Promise<void> {
+    if (run.spentRecorded) return;
     const usage = run.usage !== undefined && (run.usage.input !== null || run.usage.output !== null) ? run.usage : null;
     const reported = usage !== null && ((usage.input ?? 0) > 0 || (usage.output ?? 0) > 0);
     try {
@@ -653,6 +659,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   async function toolRound(run: Run, parts: readonly MessagePart[], usage: Usage | undefined): Promise<AsyncIterable<ModelEvent> | null> {
     const roundText = run.text.slice(run.roundStart);
     await recordExtra(run.owner, run.target, run.messageId, usage, run.inputChars, roundText.length);
+    // Расход этого круга записан; пока к поставщику не ушёл следующий запрос, итог ответа его не повторяет.
+    run.spentRecorded = true;
     const calls = parts.filter((p): p is Extract<MessagePart, { type: 'tool-call' }> => p.type === 'tool-call');
     const results: MessagePart[] = [];
     for (const [i, call] of calls.entries()) {
@@ -662,7 +670,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       else if (call.name !== GET_RECORD || !options.memory) text = 'unknown tool';
       else {
         try {
-          const record = await options.memory.readRecord({ actor: run.owner, agentId: run.agentId }, String(call.args['id'] ?? ''));
+          const record = await options.memory.readRecord({ actor: run.owner, agentId: run.agentId, chatId: run.chatId }, String(call.args['id'] ?? ''));
           if (record) {
             text = recordResult(record);
             isError = false;
@@ -695,6 +703,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       ...(!last && run.request.tools ? { tools: run.request.tools } : {}),
     };
     run.inputChars = charsOf(run.request);
+    run.spentRecorded = false;
     return run.call(run.request, run.abort.signal);
   }
 
@@ -976,6 +985,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         transcript: [],
         roundStart: 0,
         round: 1,
+        spentRecorded: false,
         agentId: chat.agentId,
         lastWrite: now(),
         flushTimer: undefined,

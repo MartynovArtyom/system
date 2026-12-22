@@ -65,6 +65,8 @@ export type MemoryResult<T> = { readonly ok: true; readonly value: T } | { reado
 export interface MemoryReader {
   readonly actor: JournalActor;
   readonly agentId: string;
+  /** Чат, из которого идёт вызов: личное отдаётся только в личный чат его владельца (Т05.26). Нет — как неличный. */
+  readonly chatId?: string;
 }
 
 export interface Memory {
@@ -72,7 +74,10 @@ export interface Memory {
   getSummary(actor: JournalActor, chatId: string): Promise<MemoryResult<ChatSummary | null>>;
   /** Записать пересказ, заменив прежний (Т07.09). Только владелец чата; uptoSeq не назад. */
   putSummary(actor: JournalActor, chatId: string, input: { uptoSeq: number; text: string; responder: Responder }): Promise<MemoryResult<ChatSummary>>;
-  /** Кандидаты в индекс памяти: вещи, которые человек открывает, и пересказы его других чатов. */
+  /**
+   * Кандидаты в индекс памяти: вещи, которые человек открывает, и пересказы его других чатов. exceptChatId — текущий
+   * чат: сам он не кандидат; если это не личный чат человека (или он не задан) — без личного (Т05.26).
+   */
   indexCandidates(actor: JournalActor, options?: { exceptChatId?: string }): Promise<IndexCandidate[]>;
   /** Полная запись для инструмента get_record; права на каждом вызове, запись в журнал memory.read. Нет — null. */
   readRecord(reader: MemoryReader, ref: string): Promise<MemoryRecord | null>;
@@ -184,6 +189,23 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     return chat.personal ? 'chat' : chat.plainTitle;
   }
 
+  /**
+   * Личное (пересказы личных чатов, вещи personal и личные по происхождению) выходит только в личный чат его
+   * владельца (Т05.26, решение тимлида #222 7935940226): неличный чат видят другие (Мастер), и что попало в его
+   * запрос, части ответа или «использовано», они прочтут. Здесь — личный ли чат человека, откуда идёт обращение.
+   */
+  async function personalHere(actor: JournalActor, chatId: string | undefined): Promise<boolean> {
+    if (chatId === undefined || !isUuid(chatId) || !isUuid(actor.id)) return false;
+    const r = await pool.query<{ personal: boolean }>('SELECT c."personal" FROM "chat" c WHERE c."id" = $1 AND c."ownerId" = $2', [chatId, actor.id]);
+    return r.rows[0]?.personal === true;
+  }
+
+  /** Вещь не личная — или личная, но своя и обращение из своего личного чата. */
+  const thingAllowed = (t: string, viewer: string, personal: boolean): string =>
+    personal
+      ? `((${t}."visibility" <> 'personal' AND NOT ${t}."personalOrigin") OR ${t}."authorId" = ${viewer})`
+      : `(${t}."visibility" <> 'personal' AND NOT ${t}."personalOrigin")`;
+
   async function journalRead(reader: MemoryReader, ref: string, objectId: string | null, found: boolean): Promise<void> {
     await journal.record({
       action: 'memory.read',
@@ -256,9 +278,10 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     async indexCandidates(actor, options = {}) {
       if (!isUuid(actor.id)) return [];
       const master = await isMaster(pool, actor.id);
+      const personal = await personalHere(actor, options.exceptChatId);
       const things = await pool.query<{ id: string; title: string; kind: string; type: string; subtype: string | null; createdAt: Date }>(
         `SELECT t."id", t."title", t."kind", t."type", t."subtype", t."createdAt" FROM "thing" t
-          WHERE t."kind" NOT IN ('chat', 'agent') AND ${opens('t', '$1', '$2')}
+          WHERE t."kind" NOT IN ('chat', 'agent') AND ${opens('t', '$1', '$2')} AND ${thingAllowed('t', '$1', personal)}
           ORDER BY t."createdAt" DESC, t."id" LIMIT $3`,
         [actor.id, master, MEMORY_LIMITS.thingCandidates],
       );
@@ -274,9 +297,9 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         `SELECT s."chatId", c."ownerId", c."personal", s."uptoSeq", s."sealed", s."text", s."connectionId", s."provider",
                 s."model", s."updatedAt", t."title" AS "plainTitle", c."titleSealed"
            FROM "chat_summary" s JOIN "chat" c ON c."id" = s."chatId" JOIN "thing" t ON t."id" = c."id"
-          WHERE c."ownerId" = $1 AND ($2::uuid IS NULL OR c."id" <> $2::uuid)
+          WHERE c."ownerId" = $1 AND ($2::uuid IS NULL OR c."id" <> $2::uuid) AND ($4::boolean OR NOT c."personal")
           ORDER BY coalesce(c."lastMessageAt", c."createdAt") DESC, c."id" LIMIT $3`,
-        [actor.id, except, MEMORY_LIMITS.chatCandidates],
+        [actor.id, except, MEMORY_LIMITS.chatCandidates, personal],
       );
       const plainRows = chats.rows.filter((r) => r.sealed === null);
       const sealedRows = chats.rows.filter((r) => r.sealed !== null);
@@ -316,11 +339,12 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         await journalRead(reader, shown, null, false);
         return null;
       }
+      const personal = await personalHere(reader.actor, reader.chatId);
       if (parsed.kind === 'thing') {
         const master = await isMaster(pool, reader.actor.id);
         const r = await pool.query<{ id: string; title: string; kind: string; type: string; subtype: string | null; createdAt: Date }>(
           `SELECT t."id", t."title", t."kind", t."type", t."subtype", t."createdAt" FROM "thing" t
-            WHERE t."id" = $1 AND t."kind" NOT IN ('chat', 'agent') AND ${opens('t', '$2', '$3')}`,
+            WHERE t."id" = $1 AND t."kind" NOT IN ('chat', 'agent') AND ${opens('t', '$2', '$3')} AND ${thingAllowed('t', '$2', personal)}`,
           [parsed.id, reader.actor.id, master],
         );
         const t = r.rows[0];
@@ -334,10 +358,11 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         ].join('\n');
         return { ref: `thing:${t.id}`, title: t.title, text: [...text].slice(0, MEMORY_LIMITS.recordMax).join('') };
       }
-      // Пересказ чата: только если человек открывает чат (Т05.26); личный при запертом хранилище — как «нет» (правка 3).
+      // Пересказ чата: только если человек открывает чат (Т05.26); личный — только в личный чат владельца, иначе как
+      // несуществующий; личный при запертом хранилище — как «нет» (правка 3).
       const chat = await openChat(pool, reader.actor, parsed.id);
       let record: MemoryRecord | null = null;
-      if (chat) {
+      if (chat && (!chat.personal || (personal && chat.ownerId === reader.actor.id))) {
         const row = await summaryRow(pool, chat.id);
         if (row) {
           try {

@@ -1358,7 +1358,8 @@ describe('память чата: индекс и инструмент get_record
     expect(all.last.status).toBe('done');
     expect(all.text).toBe('Смотрю. Бюджет — 42 000.');
     const agentId = must(store.chats.find((c) => c.id === chatId)).agentId;
-    expect(memory.reads).toEqual([{ reader: { actor: ALICE_ACTOR, agentId }, ref: T1 }]);
+    // Шов получает чат вызова: личное отдаётся только в личный чат владельца (Т05.26, проверяется в шве).
+    expect(memory.reads).toEqual([{ reader: { actor: ALICE_ACTOR, agentId, chatId }, ref: T1 }]);
     const second = must(models.requests[1]);
     expect(second.messages.slice(-2)).toEqual([
       { role: 'agent', parts: [{ type: 'text', text: 'Смотрю. ' }, callOf('c1', T1)] },
@@ -1416,6 +1417,12 @@ describe('память чата: индекс и инструмент get_record
     expect(all.last.status).toBe('error');
     expect(all.last.errorReason).toBe('limit-reached');
     expect(models.requests).toHaveLength(1);
+    // Учёт 3.9: за один ушедший запрос — ровно одна строка с расходом поставщика; второй (оценки за несостоявшийся
+    // круг) нет, сумма не удвоена.
+    await new Promise((r) => setTimeout(r, 100));
+    const rows = models.recorded.filter((e) => e.messageId === sent.agent.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ usage: { input: 20, output: 5 }, refusedBeforeStream: false });
   });
 });
 

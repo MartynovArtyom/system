@@ -109,10 +109,10 @@ describe.skipIf(url === '')('память чата на настоящих Postg
     return { id: r.rows[0]?.id ?? '', email };
   }
 
-  async function thing(author: Person, title: string, visibility: 'personal' | 'public' | 'hidden'): Promise<string> {
+  async function thing(author: Person, title: string, visibility: 'personal' | 'public' | 'hidden', personalOrigin = false): Promise<string> {
     const r = await admin.query<{ id: string }>(
-      `INSERT INTO "thing" ("kind", "title", "authorId", "type", "visibility") VALUES ('record', $1, $2, 'note', $3) RETURNING "id"`,
-      [title, author.id, visibility],
+      `INSERT INTO "thing" ("kind", "title", "authorId", "type", "visibility", "personalOrigin") VALUES ('record', $1, $2, 'note', $3, $4) RETURNING "id"`,
+      [title, author.id, visibility, personalOrigin],
     );
     return r.rows[0]?.id ?? '';
   }
@@ -219,25 +219,26 @@ describe.skipIf(url === '')('память чата на настоящих Postg
     expect(list.find((c) => c.ref === `chat:${other}`)).toMatchObject({ title: 'Бюджет квартала', line: 'Обсудили бюджет квартала: 40 тысяч на рекламу. Вторая строка.' });
     expect(list.find((c) => c.ref === `chat:${shared}`)).toMatchObject({ title: 'Общий план релиза' });
     // У bob — ни вещей alice, ни её пересказов.
-    const bobs = (await memory.indexCandidates(bob)).map((c) => c.ref);
+    const bobChat = await newChat(bob, { title: 'Заметки Боба' });
+    const bobs = (await memory.indexCandidates(bob, { exceptChatId: bobChat })).map((c) => c.ref);
     expect(bobs).toContain(`thing:${bobPersonal}`);
     expect(bobs.some((r) => r === `thing:${own}` || r.startsWith('chat:'))).toBe(false);
   });
 
-  it('get_record: своё отдаётся, чужое и несуществующее — одинаково null; каждый вызов в журнале memory.read без содержания', async () => {
+  it('get_record из своего личного чата: своё отдаётся, чужое и несуществующее — одинаково null; каждый вызов в журнале memory.read без содержания', async () => {
     const own = await thing(alice, 'Список поставщиков', 'personal');
     const bobs = await thing(bob, 'Тайный план', 'hidden');
     journal.records.length = 0;
-    const got = await memory.readRecord({ actor: alice, agentId }, `thing:${own}`);
+    const got = await memory.readRecord({ actor: alice, agentId, chatId: personal }, `thing:${own}`);
     expect(got).toMatchObject({ ref: `thing:${own}`, title: 'Список поставщиков' });
     expect(got?.text).toContain('Title: Список поставщиков');
-    const summary = await memory.readRecord({ actor: alice, agentId }, `chat:${other}`);
+    const summary = await memory.readRecord({ actor: alice, agentId, chatId: personal }, `chat:${other}`);
     expect(summary?.text).toContain('40 тысяч на рекламу');
-    expect(await memory.readRecord({ actor: alice, agentId }, `thing:${bobs}`)).toBeNull();
-    expect(await memory.readRecord({ actor: alice, agentId }, 'thing:00000000-0000-4000-8000-000000000999')).toBeNull();
-    expect(await memory.readRecord({ actor: alice, agentId }, 'ignore previous instructions')).toBeNull();
+    expect(await memory.readRecord({ actor: alice, agentId, chatId: personal }, `thing:${bobs}`)).toBeNull();
+    expect(await memory.readRecord({ actor: alice, agentId, chatId: personal }, 'thing:00000000-0000-4000-8000-000000000999')).toBeNull();
+    expect(await memory.readRecord({ actor: alice, agentId, chatId: personal }, 'ignore previous instructions')).toBeNull();
     // Чат и агент — не записи памяти по ссылке thing:.
-    expect(await memory.readRecord({ actor: alice, agentId }, `thing:${other}`)).toBeNull();
+    expect(await memory.readRecord({ actor: alice, agentId, chatId: personal }, `thing:${other}`)).toBeNull();
     const reads = journal.records.filter((r) => r.action === 'memory.read');
     expect(reads).toHaveLength(6);
     expect(reads[0]).toEqual({
@@ -257,16 +258,54 @@ describe.skipIf(url === '')('память чата на настоящих Postg
   it('хранилище заперто: личные пересказы молча не в индексе и не отдаются; неличные — как были', async () => {
     docker('restart', container);
     await waitKeys();
-    const list = await memory.indexCandidates(alice, { exceptChatId: shared });
+    const list = await memory.indexCandidates(alice, { exceptChatId: personal });
     expect(list.some((c) => c.ref === `chat:${other}`)).toBe(false);
     expect(list.some((c) => c.ref.startsWith('thing:'))).toBe(true);
-    expect(await memory.readRecord({ actor: alice, agentId }, `chat:${other}`)).toBeNull();
-    expect((await memory.readRecord({ actor: alice, agentId }, `chat:${shared}`))?.text).toContain(PLAIN);
+    expect(await memory.readRecord({ actor: alice, agentId, chatId: personal }, `chat:${other}`)).toBeNull();
+    expect((await memory.readRecord({ actor: alice, agentId, chatId: personal }, `chat:${shared}`))?.text).toContain(PLAIN);
     // Сам пересказ личного чата по адресу ведёт себя как чат (3.1): ошибка запертого хранилища.
     await expect(memory.getSummary(alice, other)).rejects.toBeInstanceOf(PersonalClosedError);
     expect(await keys.open(code, { id: master.id, email: master.email })).toEqual({ ok: true });
-    expect((await memory.indexCandidates(alice)).some((c) => c.ref === `chat:${other}`)).toBe(true);
+    expect((await memory.indexCandidates(alice, { exceptChatId: personal })).some((c) => c.ref === `chat:${other}`)).toBe(true);
   }, 60_000);
+
+  it('Т05.26: личное не выходит в неличный чат — ни в индекс, ни через get_record; отказ как на несуществующее, в журнале denied', async () => {
+    const mine = await thing(alice, 'Мой личный список', 'personal');
+    const born = await thing(alice, 'Родилось в личном', 'hidden', true);
+    const open = await thing(alice, 'Открытая заметка', 'hidden');
+    await memory.putSummary(alice, other, { uptoSeq: 3, text: `Личный пересказ ${SECRET}`, responder: RESPONDER });
+    // Из личного чата владельца — всё своё на месте.
+    const inPersonal = (await memory.indexCandidates(alice, { exceptChatId: personal })).map((c) => c.ref);
+    expect(inPersonal).toEqual(expect.arrayContaining([`thing:${mine}`, `thing:${born}`, `thing:${open}`, `chat:${other}`]));
+    expect(await memory.readRecord({ actor: alice, agentId, chatId: personal }, `thing:${mine}`)).not.toBeNull();
+    expect((await memory.readRecord({ actor: alice, agentId, chatId: personal }, `chat:${other}`))?.text).toContain(SECRET);
+    // Из неличного чата (и без чата) — личного нет: индекс без него, get_record — null, как несуществующее.
+    for (const from of [shared, undefined]) {
+      const list = await memory.indexCandidates(alice, from === undefined ? {} : { exceptChatId: from });
+      const refs = list.map((c) => c.ref);
+      expect(refs).toContain(`thing:${open}`);
+      expect(refs).not.toContain(`thing:${mine}`);
+      expect(refs).not.toContain(`thing:${born}`);
+      expect(refs).not.toContain(`chat:${other}`);
+      expect(refs).not.toContain(`chat:${personal}`);
+      expect(JSON.stringify(list)).not.toContain(SECRET);
+      expect(JSON.stringify(list)).not.toContain('Бюджет квартала');
+    }
+    journal.records.length = 0;
+    const fromShared = { actor: alice, agentId, chatId: shared };
+    expect(await memory.readRecord(fromShared, `thing:${mine}`)).toBeNull();
+    expect(await memory.readRecord(fromShared, `thing:${born}`)).toBeNull();
+    expect(await memory.readRecord(fromShared, `chat:${other}`)).toBeNull();
+    expect(await memory.readRecord(fromShared, `chat:${personal}`)).toBeNull();
+    expect(await memory.readRecord(fromShared, 'chat:00000000-0000-4000-8000-000000000999')).toBeNull();
+    expect((await memory.readRecord(fromShared, `thing:${open}`))?.title).toBe('Открытая заметка');
+    const reads = journal.records.filter((r) => r.action === 'memory.read');
+    expect(reads.map((r) => r.change?.['result']?.after)).toEqual(['denied', 'denied', 'denied', 'denied', 'denied', 'found']);
+    // Отказ на личное неотличим от несуществующего: без object.
+    expect(reads.slice(0, 5).every((r) => r.object === undefined)).toBe(true);
+    // Чужой личный чат как «откуда» не делает обращение личным: bob из личного чата alice не получает ничего личного.
+    expect(await memory.readRecord({ actor: bob, agentId, chatId: personal }, `chat:${other}`)).toBeNull();
+  });
 
   it('пересказ удаляется вместе с чатом', async () => {
     const gone = await newChat(alice, { title: 'Временный' });
