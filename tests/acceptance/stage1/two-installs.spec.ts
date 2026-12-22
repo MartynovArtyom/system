@@ -8,7 +8,7 @@ import type { Browser, BrowserContext, Request as PwRequest, Response as PwRespo
 import { expect, test } from '../../support/test';
 import { browserFetch, expectSessionCarried } from './support/browser-api';
 import { expectSignedIn, newPassword, runInstaller, submitLogin, type MasterState } from './support/install';
-import { HOME, INSTALL, LOGIN, SYSTEM_PEOPLE } from './support/paths';
+import { CABINET_COMP, HOME, INSTALL, LOGIN, SYSTEM_PEOPLE } from './support/paths';
 import {
   BACKUPS_API,
   BACKUPS_RUN_API,
@@ -25,7 +25,7 @@ import {
 import { startS3Stub } from '../stage2/support/s3stub';
 import { connectStub, createChatApi, json, messages, parse, sendAndWait, sendApi } from '../stage3/support/llm';
 import { FAST_MODEL, fastAnswer, startLlmStub } from '../stage3/support/llm-stub';
-import { chatMessagesApi, chatPage } from '../stage3/support/paths';
+import { AGENTS_API, agentPage, chatMessagesApi, chatPage } from '../stage3/support/paths';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -70,6 +70,8 @@ const H: Install = { name: `system-h-${suffix}`, port: 3108, base: 'http://127.0
 const I: Install = { name: `system-i-${suffix}`, port: 3109, base: 'http://127.0.0.1:3109', envDir: '' };
 // Десятая — только для теста чата при запертом хранилище (карточка 3.0): тест перезапускает её хранилище ключей.
 const J: Install = { name: `system-j-${suffix}`, port: 3111, base: 'http://127.0.0.1:3111', envDir: '' };
+// Одиннадцатая — только для теста экрана агента при запертом хранилище (карточка 3.23): тест перезапускает её хранилище ключей.
+const K: Install = { name: `system-k-${suffix}`, port: 3112, base: 'http://127.0.0.1:3112', envDir: '' };
 
 // Идентификатор записи: UUID или длинный шестнадцатеричный/числовой код. В пути — только сегмент целиком.
 const ID_IN_PATH = /\/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\d+)(?:\/|$)/i;
@@ -152,7 +154,7 @@ function bothInstalls(browser: Browser): Promise<void> {
 }
 
 test.afterAll(() => {
-  for (const inst of [A, B, C, D, E, F, G, H, I, J]) {
+  for (const inst of [A, B, C, D, E, F, G, H, I, J, K]) {
     try {
       down(inst);
     } catch (e) {
@@ -970,5 +972,50 @@ test('Т05.05, Т08.22: после перезапуска хранилища к�
   } finally {
     await ctx.close();
     await stub.close();
+  }
+});
+
+// Карточка 3.23 (#238), экран агентов: метки — комментарий 7938002822, решение тимлида 7938010821, объём #197 7938011101.
+// Тест (в) перечня: при запертом хранилище ключей список агентов в «Комп» виден (подсказку он не читает, договор 3.14,
+// #227 7927789034), а на странице агента вместо подсказки — agent-prompt-locked с data-state="closed", без текста подсказки
+// и без поля для неё; имя видно. На своей установке K, по образцу Т08.29 (установка H). Пометка «ждём падения» — «3.23».
+test('Т05.04: при запертом хранилище ключей список агентов в «Комп» виден, а на странице агента вместо подсказки «закрыто» — без текста подсказки и без поля', async ({ browser }) => {
+  test.setTimeout(400_000);
+  expect(SHA, 'EXPECTED_SHA должен быть полным хешем образа system:<хеш>').toMatch(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
+  up(K);
+  const master = await runInstaller(browser, K.base);
+  const ctx = await context(browser, K);
+  try {
+    const page = await ctx.newPage();
+    await submitLogin(page, master.email, master.password);
+    await expectSignedIn(page);
+    const created = await browserFetch(page, PERSONAL_KEY_API, { method: 'POST', ...json({}) });
+    expect(created.status, `код личного не создан (${created.text.slice(0, 200)})`).toBe(201);
+    const name = `Юрист ${randomBytes(4).toString('hex')}`;
+    const prompt = `Тайная подсказка ${randomBytes(4).toString('hex')}`;
+    const made = await browserFetch(page, AGENTS_API, { method: 'POST', ...json({ name, prompt }) });
+    expect(made.status, `агент не создан (${made.text.slice(0, 200)})`).toBe(201);
+    const agentId = parse<{ agent: { id: string } }>(made).agent.id;
+
+    compose(K, ['restart', 'keys']);
+    const state = async (): Promise<string> => parse<{ state?: string }>(await browserFetch(page, PERSONAL_KEY_API)).state ?? '';
+    await expect.poll(state, { message: 'после перезапуска хранилища ключей личное не закрылось за 60 с', timeout: 60_000, intervals: [500, 1_000] }).toBe('closed');
+
+    await page.goto(CABINET_COMP);
+    const row = page.locator(`[data-testid="comp-agent"][data-id="${agentId}"]`);
+    await expect(row, 'при запертом хранилище агента нет в списке «Комп»').toContainText(name, { timeout: 15_000 });
+    await expect(page.getByTestId('comp-agents-error'), 'при запертом хранилище список агентов с ошибкой').toHaveCount(0);
+
+    await page.goto(agentPage(agentId));
+    await expect(page.getByTestId('agent-page'), 'при запертом хранилище страница агента не открылась').toBeVisible({ timeout: 15_000 });
+    const locked = page.getByTestId('agent-prompt-locked');
+    await expect(locked, 'нет состояния «подсказка закрыта»').toBeVisible();
+    await expect(locked, 'причина не «хранилище заперто»').toHaveAttribute('data-state', 'closed');
+    await expect(page.getByTestId('agent-prompt'), 'при запертом хранилище есть поле подсказки').toHaveCount(0);
+    await expect(page.getByTestId('agent-prompt-save'), 'при запертом хранилище подсказку можно сохранить').toHaveCount(0);
+    expect(await page.locator('body').innerText(), 'при запертом хранилище на странице текст подсказки').not.toContain(prompt);
+    await expect(page.getByTestId('agent-name'), 'при запертом хранилище не видно имени агента').toHaveValue(name);
+  } finally {
+    await ctx.close();
   }
 });
