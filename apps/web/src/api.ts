@@ -91,6 +91,11 @@ export interface JournalEntry {
   object: { type: string; id: string | null } | null;
   /** Поля «было → стало»: имена и значения закрытых списков — кодами, введённое человеком — как есть. */
   change: Record<string, { before?: unknown; after?: unknown }>;
+  /**
+   * Место в переписке (3.16, договор #229 7928511351): null — у записи места нет; open — смотрящему открыт чат,
+   * messageId — сообщение (null — сам чат); { open: false } — место закрыто, ни чата, ни сообщения.
+   */
+  place?: { open: true; chatId: string; messageId: string | null } | { open: false } | null;
 }
 
 export interface JournalPage {
@@ -328,7 +333,10 @@ export interface Chat {
   model?: string | null;
   /** Выбранное подключение удалено: model остался, connectionId стал null. */
   connectionMissing?: boolean;
+  /** Чья модель действует сейчас (3.14, #227 7927789034): свой выбор чата, модель агента или умолчание. */
+  modelSource?: ModelSource;
 }
+export type ModelSource = 'chat' | 'agent' | 'default';
 /** Выбор модели чата: подключение и модель только вместе (3.7). */
 export interface ChatModelChoice {
   connectionId: string;
@@ -346,6 +354,10 @@ export interface ChatMessage {
   position: number;
   provider: string | null;
   model: string | null;
+  /** Записи памяти, которые модель достала для этого ответа (3.13). */
+  memoryUsed?: { ref: string; title: string }[];
+  /** Агенты, созданные в этом ответе по просьбе человека (3.14). */
+  agentsCreated?: { id: string; name: string }[];
   createdAt: string;
 }
 export interface MessageUpdate {
@@ -370,8 +382,23 @@ export const putChatModel = async (id: string, choice: ChatModelChoice): Promise
 export const deleteChatModel = async (id: string): Promise<Chat> =>
   (await call<{ chat: Chat }>(`${chatOne(id)}/model`, { method: 'DELETE' })).chat;
 export const getChat = async (id: string): Promise<Chat> => (await call<{ chat: Chat }>(chatOne(id))).chat;
-export const getMessages = (id: string, before?: number): Promise<{ messages: ChatMessage[]; nextBefore: number | null }> =>
-  call(`${chatOne(id)}/messages${before !== undefined ? `?before=${before}` : ''}`);
+/** Страница переписки: от новых к старым. before — старше; after — новее (3.16); around — окно вокруг сообщения (3.16). */
+export interface MessagesPage {
+  messages: ChatMessage[];
+  nextBefore: number | null;
+  /** Только у after и around: курсор следующей страницы новее; null — это последние. */
+  nextAfter?: number | null;
+  focus?: string;
+}
+export type MessagesCursor = { before: number } | { after: number } | { around: string };
+export const getMessages = (id: string, cursor?: number | MessagesCursor, limit?: number): Promise<MessagesPage> => {
+  const params = new URLSearchParams();
+  const c = typeof cursor === 'number' ? { before: cursor } : cursor;
+  if (c) for (const [k, v] of Object.entries(c)) params.set(k, String(v));
+  if (limit !== undefined) params.set('limit', String(limit));
+  const qs = params.toString();
+  return call(`${chatOne(id)}/messages${qs ? `?${qs}` : ''}`);
+};
 export const sendMessage = (
   id: string,
   text: string,
@@ -385,3 +412,41 @@ export const sendMessage = (
 export const getMessageUpdates = (chatId: string, messageId: string, after: number, signal?: AbortSignal): Promise<MessageUpdate> =>
   call<MessageUpdate>(`${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/updates?after=${after}`, signal ? { signal } : undefined);
 export const stopChat = (id: string): Promise<{ stopped: boolean; messageId: string | null }> => postJson(`${chatOne(id)}/stop`, {});
+
+// Агенты (карточка 3.23, #238; сервер 3.14 — #227: договор 7927789034, решения 7927799579, 7928791536).
+// Подсказка приходит только в GET /api/agents/:id; при запертом хранилище — 423 (personal-closed) или 409 (not-created).
+export interface Agent {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  /** Своя модель агента; оба null — отвечает умолчание. */
+  connectionId: string | null;
+  model: string | null;
+  /** Подключение модели удалено: model остался, connectionId стал null. */
+  connectionMissing: boolean;
+  hasPrompt: boolean;
+}
+export interface AgentInput {
+  name: string;
+  prompt?: string;
+  connectionId?: string;
+  model?: string;
+}
+export const AGENTS_API = '/api/agents';
+const agentOne = (id: string): string => `${AGENTS_API}/${encodeURIComponent(id)}`;
+const jsonInit = (method: string, body: unknown): RequestInit => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+export const getAgents = async (): Promise<Agent[]> => (await call<{ agents: Agent[] }>(AGENTS_API)).agents;
+export const getAgent = async (id: string): Promise<Agent & { prompt: string | null }> =>
+  (await call<{ agent: Agent & { prompt: string | null } }>(agentOne(id))).agent;
+export const createAgent = async (input: AgentInput): Promise<Agent> =>
+  (await call<{ agent: Agent }>(AGENTS_API, jsonInit('POST', input))).agent;
+/** Имя и/или подсказка; prompt null или пустая строка — снять подсказку. */
+export const patchAgent = async (id: string, patch: { name?: string; prompt?: string | null }): Promise<Agent> =>
+  (await call<{ agent: Agent }>(agentOne(id), jsonInit('PATCH', patch))).agent;
+export const putAgentModel = async (id: string, choice: ChatModelChoice): Promise<Agent> =>
+  (await putJson<{ agent: Agent }>(`${agentOne(id)}/model`, choice)).agent;
+export const deleteAgentModel = async (id: string): Promise<Agent> =>
+  (await call<{ agent: Agent }>(`${agentOne(id)}/model`, { method: 'DELETE' })).agent;
+/** Новый чат с этим агентом (POST /api/chats с agentId, 3.4). */
+export const createAgentChat = async (agentId: string): Promise<Chat> =>
+  (await call<{ chat: Chat }>(CHATS_API, jsonInit('POST', { agentId }))).chat;

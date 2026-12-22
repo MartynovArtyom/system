@@ -1,3 +1,4 @@
+import { AGENT_PREFIX, AgentScreen } from './agents';
 import { DATA_PATH, DataScreen } from './backups';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { getBrand, getMe, getTiles, NotSignedIn, postLoginLanguage, putLanguage, putTiles, type Brand, type Me } from './api';
@@ -81,6 +82,10 @@ function route(path: string, me: Me): ReactNode {
   // Э24 чат с агентом (карточка 3.5): свой чат по адресу; чужой и несуществующий — экран «не найдено».
   if (path.startsWith(CHAT_PREFIX) && path.length > CHAT_PREFIX.length && !path.slice(CHAT_PREFIX.length).includes('/')) {
     return <ChatScreen id={decodeURIComponent(path.slice(CHAT_PREFIX.length))} />;
+  }
+  // Страница агента (карточка 3.23): свой агент по адресу; чужой и несуществующий — «не найдено».
+  if (path.startsWith(AGENT_PREFIX) && path.length > AGENT_PREFIX.length && !path.slice(AGENT_PREFIX.length).includes('/')) {
+    return <AgentScreen id={decodeURIComponent(path.slice(AGENT_PREFIX.length))} />;
   }
   if (path.startsWith('/stub/')) return <StubScreen name={path.slice('/stub/'.length)} />;
   return null;

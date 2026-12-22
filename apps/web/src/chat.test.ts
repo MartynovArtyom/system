@@ -16,9 +16,10 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 import { ERROR_REASONS } from '../../server/src/chats';
-import { ApiError, type Chat, type ChatLimit, type ChatMessage, type LlmConnection, type LlmLimit, type MessageStatus } from './api';
+import { ApiError, type Agent, type Chat, type ChatLimit, type ChatMessage, type LlmConnection, type LlmLimit, type MessageStatus } from './api';
 import { canRaiseLimit, CHAT_ERRORS, chatReason, chatRequestError, createError } from './chat';
 import { CHOICE_ERRORS, choiceError, choiceText, PROVIDER_REASONS } from './chat-model';
+import { agentFail, agentFailText } from './agents';
 import { entry } from './i18n';
 
 describe('чат: причины', () => {
@@ -130,6 +131,9 @@ interface FakeMsg {
   answer: Answer | null;
   /** Модель записывается в ответ при создании (Т02.25) и после смены не меняется. */
   model: string | null;
+  /** Записи памяти и созданные агенты (3.13, 3.14) — только в истории, не в «что нового». */
+  memoryUsed?: { ref: string; title: string }[];
+  agentsCreated?: { id: string; name: string }[];
 }
 
 const pos = (text: string): number => text.length * 7 + 3;
@@ -139,7 +143,15 @@ class FakeChats {
   msgs = new Map<string, FakeMsg[]>();
   seq = 0;
   /** Следующий ответ агента: куски, шаг, ошибка в конце. */
-  next: { chunks: string[]; stepMs: number; error?: string } = { chunks: ['Ответ ', 'агента.'], stepMs: 50 };
+  next: {
+    chunks: string[];
+    stepMs: number;
+    error?: string;
+    memoryUsed?: { ref: string; title: string }[];
+    agentsCreated?: { id: string; name: string }[];
+  } = { chunks: ['Ответ ', 'агента.'], stepMs: 50 };
+  /** Агенты (3.23): чья модель отвечает — modelSource по модели агента чата. */
+  agents: FakeAgents | null = null;
   failSend: { status: number; error: string } | null = null;
   /** Лимит достигнут (3.9): отправка отвечает 202, у ответа limit-reached и лимит на сейчас. */
   limitSend: ChatLimit | null = null;
@@ -205,8 +217,17 @@ class FakeChats {
       position: pos(m.text),
       provider: m.role === 'agent' ? this.agentProvider : null,
       model: m.model,
+      memoryUsed: m.memoryUsed ?? [],
+      agentsCreated: m.agentsCreated ?? [],
       createdAt: '2026-12-21T08:00:00.000Z',
     };
+  }
+
+  /** Объект чата, как отдаёт сервер 3.14: modelSource — свой выбор, модель агента или умолчание. */
+  chatJson(c: Chat): Chat {
+    const agent = this.agents?.list.find((a) => a.id === c.agentId);
+    const modelSource = c.model !== null && c.model !== undefined ? 'chat' : agent?.model ? 'agent' : 'default';
+    return { ...c, modelSource };
   }
 
   async attach(context: BrowserContext): Promise<void> {
@@ -224,15 +245,16 @@ class FakeChats {
     const method = req.method();
     const body = req.postData() ? (req.postDataJSON() as Record<string, unknown>) : null;
     this.requests.push({ method, path: path + url.search, body });
-    if (path === '' && method === 'GET') return this.json(route, 200, { chats: this.chats, nextCursor: null, titlesLocked: false });
+    if (path === '' && method === 'GET') return this.json(route, 200, { chats: this.chats.map((c) => this.chatJson(c)), nextCursor: null, titlesLocked: false });
     if (path === '' && method === 'POST') {
       if (this.failCreate) return this.json(route, this.failCreate.status, { error: this.failCreate.error, field: this.failCreate.field });
       const c = this.addChat(typeof body?.['title'] === 'string' ? body['title'] : null);
+      if (typeof body?.['agentId'] === 'string') c.agentId = body['agentId'];
       if (typeof body?.['connectionId'] === 'string') {
         c.connectionId = body['connectionId'];
         c.model = String(body['model']);
       }
-      return this.json(route, 201, { chat: c });
+      return this.json(route, 201, { chat: this.chatJson(c) });
     }
     const mm = /^\/([^/]+)\/model$/.exec(path);
     if (mm) {
@@ -247,13 +269,13 @@ class FakeChats {
         c.model = null;
       }
       c.connectionMissing = false;
-      return this.json(route, 200, { chat: c });
+      return this.json(route, 200, { chat: this.chatJson(c) });
     }
     const m = /^\/([^/]+)(\/messages|\/stop)?(?:\/([^/]+)\/updates)?$/.exec(path);
     const chat = this.chats.find((c) => c.id === m?.[1]);
     if (!m || !chat) return this.json(route, 404, { error: 'not-found' });
     const list = this.msgs.get(chat.id) ?? [];
-    if (!m[2]) return this.json(route, 200, { chat: { ...chat, runningMessageId: list.find((x) => x.status === 'streaming')?.id ?? null } });
+    if (!m[2]) return this.json(route, 200, { chat: { ...this.chatJson(chat), runningMessageId: list.find((x) => x.status === 'streaming')?.id ?? null } });
     if (m[2] === '/stop') {
       const run = list.find((x) => x.status === 'streaming');
       if (run?.answer) {
@@ -306,6 +328,8 @@ class FakeChats {
         stoppedAt: null,
         error: this.next.error ?? null,
       });
+      if (this.next.memoryUsed) agent.memoryUsed = this.next.memoryUsed;
+      if (this.next.agentsCreated) agent.agentsCreated = this.next.agentsCreated;
       chat.lastMessageAt = new Date().toISOString();
       return this.json(route, 202, {
         person: { id: person.id, seq: person.seq },
@@ -313,11 +337,115 @@ class FakeChats {
       });
     }
     if (this.failMessages) return this.json(route, this.failMessages.status, { error: this.failMessages.error });
+    // Окно из журнала и страница новее (3.16, #229 7928511351 п. 4): от новых к старым, как остальные страницы.
+    const limit = Number(url.searchParams.get('limit') ?? '50');
+    const afterQ = url.searchParams.get('after');
+    const around = url.searchParams.get('around');
+    if (afterQ !== null) {
+      const newer = list.filter((x) => x.seq > Number(afterQ));
+      const page = newer.slice(0, limit);
+      const top = page.at(-1);
+      return this.json(route, 200, {
+        messages: [...page].reverse().map((x) => this.view(x)),
+        nextBefore: page[0] ? page[0].seq : null,
+        nextAfter: newer.length > limit && top ? top.seq : null,
+      });
+    }
+    if (around !== null) {
+      const at = list.findIndex((x) => x.id === around);
+      if (at < 0) return this.json(route, 404, { error: 'not-found' });
+      const half = Math.floor((limit - 1) / 2);
+      const newer = list.slice(at + 1, at + 1 + half);
+      const older = list.slice(Math.max(0, at + 1 - (limit - newer.length)), at + 1);
+      const window = [...older, ...newer];
+      const top = window.at(-1);
+      return this.json(route, 200, {
+        messages: [...window].reverse().map((x) => this.view(x)),
+        nextBefore: older.length > 0 && (older[0]?.seq ?? 0) > (list[0]?.seq ?? 0) ? (older[0]?.seq ?? null) : null,
+        nextAfter: at + 1 + half < list.length && top ? top.seq : null,
+        focus: around,
+      });
+    }
     const before = url.searchParams.get('before');
     const newest = [...list].reverse().filter((x) => before === null || x.seq < Number(before));
     const page = newest.slice(0, 50);
     const rest = newest.length > 50;
     return this.json(route, 200, { messages: page.map((x) => this.view(x)), nextBefore: rest ? (page.at(-1)?.seq ?? null) : null });
+  }
+}
+
+/** Агенты (сервер 3.14, #227 7927789034): список без подсказки, подсказка — только у одного агента; заперто — 423/409. */
+class FakeAgents {
+  list: Agent[] = [
+    { id: 'agent-1', name: 'Помощник', isDefault: true, connectionId: null, model: null, connectionMissing: false, hasPrompt: false },
+  ];
+  prompts = new Map<string, string>();
+  /** Хранилище личного: заперто (423) или код не создан (409) — подсказку не прочесть и не сменить. */
+  lock: 'closed' | 'absent' | null = null;
+  fail: Partial<Record<'list' | 'create' | 'patch' | 'model' | 'chat', { status: number; error: string; field?: string }>> = {};
+  requests: { method: string; path: string; body: unknown }[] = [];
+  seq = 0;
+
+  add(name: string, extra: Partial<Agent> = {}): Agent {
+    const a: Agent = { id: `a0000000-0000-4000-8000-${String(++this.seq).padStart(12, '0')}`, name, isDefault: false, connectionId: null, model: null, connectionMissing: false, hasPrompt: false, ...extra };
+    this.list.push(a);
+    return a;
+  }
+
+  async attach(context: BrowserContext): Promise<void> {
+    await context.route(/\/api\/agents(\/.*)?$/, async (route) => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname.slice('/api/agents'.length);
+      const method = req.method();
+      const body = req.postData() ? (req.postDataJSON() as Record<string, unknown>) : null;
+      this.requests.push({ method, path, body });
+      const json = (status: number, b: unknown) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(b) });
+      const locked = (): Promise<void> => (this.lock === 'closed' ? json(423, { error: 'personal-closed' }) : json(409, { error: 'not-created' }));
+      if (path === '') {
+        if (method === 'POST') {
+          const f = this.fail.create;
+          if (f) return json(f.status, { error: f.error, field: f.field });
+          const a = this.add(String(body?.['name']), {
+            hasPrompt: typeof body?.['prompt'] === 'string',
+            connectionId: typeof body?.['connectionId'] === 'string' ? body['connectionId'] : null,
+            model: typeof body?.['model'] === 'string' ? body['model'] : null,
+          });
+          if (typeof body?.['prompt'] === 'string') this.prompts.set(a.id, body['prompt']);
+          return json(201, { agent: a });
+        }
+        if (this.fail.list) return json(this.fail.list.status, { error: this.fail.list.error });
+        return json(200, { agents: this.list });
+      }
+      const m = /^\/([^/]+)(\/model)?$/.exec(path);
+      const a = this.list.find((x) => x.id === m?.[1]);
+      if (!m || !a) return json(404, { error: 'not-found' });
+      if (m[2]) {
+        if (this.fail.model) return json(this.fail.model.status, { error: this.fail.model.error, field: this.fail.model.field });
+        if (method === 'PUT') {
+          a.connectionId = String(body?.['connectionId']);
+          a.model = String(body?.['model']);
+        } else {
+          a.connectionId = null;
+          a.model = null;
+        }
+        a.connectionMissing = false;
+        return json(200, { agent: a });
+      }
+      if (method === 'GET') {
+        if (a.hasPrompt && this.lock) return locked();
+        return json(200, { agent: { ...a, prompt: this.prompts.get(a.id) ?? null } });
+      }
+      if (this.fail.patch) return json(this.fail.patch.status, { error: this.fail.patch.error, field: this.fail.patch.field });
+      if (body && 'prompt' in body && this.lock) return locked();
+      if (typeof body?.['name'] === 'string') a.name = body['name'];
+      if (body && 'prompt' in body) {
+        const p = body['prompt'];
+        if (typeof p === 'string' && p.trim() !== '') this.prompts.set(a.id, p);
+        else this.prompts.delete(a.id);
+        a.hasPrompt = this.prompts.has(a.id);
+      }
+      return json(200, { agent: a });
+    });
   }
 }
 
@@ -361,11 +489,14 @@ async function open(
   role: 'master' | 'employee' = 'master',
   viewport = { width: 1280, height: 900 },
   llm: FakeLlm = new FakeLlm(),
+  agents: FakeAgents = fake.agents ?? new FakeAgents(),
 ): Promise<{ context: BrowserContext; page: Page; errors: string[] }> {
   const context = await browser.newContext({ viewport });
   await context.addCookies([{ name: 'system-stub-user', value: `${role}:chat${Math.random().toString(36).slice(2, 8)}`, url: base }]);
+  fake.agents = agents;
   await fake.attach(context);
   await llm.attach(context);
+  await agents.attach(context);
   const page = await context.newPage();
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
@@ -1264,6 +1395,476 @@ describe('Э24 чат: чей лимит на выданном подключе�
       await page.getByTestId('chat-model-change').click();
       const option = page.getByTestId('chat-model-connection').locator('option[value="conn-shared"]');
       await expect.poll(() => option.textContent()).toBe(`Office key · ${entry('chatSharedFrom').en} owner@example.com`);
+    } finally {
+      await context.close();
+    }
+  });
+});
+
+// ——— Карточка 3.23 (#238; метки 7938002822, принято 7938010821): агенты, сообщение агента, чья модель, журнал → место ———
+
+describe('3.23: отказы агента без браузера', () => {
+  it('поле отказа: из ответа сервера; у причин модели — model / connectionId; у каждого — текст EN и UK', () => {
+    expect(agentFail(new ApiError(400, 'bad-request', undefined, undefined, undefined, 'name'))).toEqual({ code: 'bad-request', field: 'name' });
+    expect(agentFail(new ApiError(400, 'bad-request', undefined, undefined, undefined, 'prompt'))).toEqual({ code: 'bad-request', field: 'prompt' });
+    expect(agentFail(new ApiError(400, 'unknown-connection'))).toEqual({ code: 'unknown-connection', field: 'connectionId' });
+    expect(agentFail(new ApiError(400, 'unknown-model'))).toEqual({ code: 'unknown-model', field: 'model' });
+    expect(agentFail(new ApiError(400, 'no-price'))).toEqual({ code: 'no-price', field: 'model' });
+    expect(agentFail(new ApiError(429, 'too-many'))).toEqual({ code: 'too-many' });
+    expect(agentFail(new ApiError(404, 'not-found'))).toEqual({ code: 'not-found' });
+    expect(agentFail(new Error('network'))).toEqual({ code: 'failed' });
+    for (const code of CHOICE_ERRORS)
+      for (const field of [undefined, 'name', 'prompt']) {
+        const t = entry(agentFailText(field ? { code, field } : { code }));
+        expect(t.en.trim()).not.toBe('');
+        expect(t.uk.trim()).not.toBe('');
+      }
+    expect(agentFailText({ code: 'bad-request', field: 'name' })).toBe('agentError_name');
+    expect(agentFailText({ code: 'not-found' })).toBe('agentNotFound');
+  });
+});
+
+describe('Э23 комп и страница агента (3.23, Т05.04)', () => {
+  const agentRow = (page: Page, name: string) => page.getByTestId('comp-agent').filter({ hasText: name });
+
+  it('список агентов: основной с меткой и моделью; «Новый агент» — имя, подсказка, модель → страница агента', async () => {
+    const fake = new FakeChats();
+    const agents = new FakeAgents();
+    agents.add('Юрист', { connectionId: 'conn-b', model: 'm-b1' });
+    const { context, page, errors } = await open(fake, '/cabinet/comp', 'master', undefined, new FakeLlm(), agents);
+    try {
+      await expect.poll(() => page.getByTestId('comp-agent').count()).toBe(2);
+      expect(await page.getByTestId('comp-agent').first().getAttribute('data-default')).toBe('true');
+      expect(await agentRow(page, 'Юрист').innerText()).toContain('m-b1 · Second');
+      expect(await page.getByTestId('comp-agents-loading').count()).toBe(0);
+      await page.getByTestId('comp-new-agent').click();
+      await page.getByTestId('agent-create').waitFor();
+      await page.getByTestId('agent-create-name').fill('  Аналитик  ');
+      await page.getByTestId('agent-create-prompt').fill('Отвечай таблицей.');
+      expect(await page.getByTestId('agent-create-prompt-count').innerText()).toBe('17 / 20,000');
+      await page.getByTestId('agent-create-connection').selectOption('conn-b');
+      await expect.poll(() => page.getByTestId('agent-create-model').inputValue()).toBe('m-b2');
+      await page.getByTestId('agent-create-submit').click();
+      await page.getByTestId('agent-page').waitFor();
+      const made = agents.list.at(-1) as Agent;
+      expect(agents.requests.find((r) => r.method === 'POST')?.body).toEqual({ name: 'Аналитик', prompt: 'Отвечай таблицей.', connectionId: 'conn-b', model: 'm-b2' });
+      expect(new URL(page.url()).pathname).toBe(`/cabinet/comp/agents/${made.id}`);
+      expect(await page.getByTestId('agent-name').inputValue()).toBe('Аналитик');
+      expect(await page.getByTestId('agent-prompt').inputValue()).toBe('Отвечай таблицей.');
+      expect(await page.getByTestId('agent-model').getAttribute('data-source')).toBe('own');
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('«Новый агент»: пустое имя и модель без списка — на месте, без запроса; отказ сервера — у поля; Esc закрывает', async () => {
+    const fake = new FakeChats();
+    const agents = new FakeAgents();
+    const llm = new FakeLlm();
+    llm.delayMs = 400;
+    const { context, page } = await open(fake, '/cabinet/comp', 'master', undefined, llm, agents);
+    try {
+      await page.getByTestId('comp-new-agent').click();
+      await page.getByTestId('agent-create-name').fill('   ');
+      await page.getByTestId('agent-create-submit').click();
+      const err = page.getByTestId('agent-create-error');
+      await expect.poll(() => err.getAttribute('data-error')).toBe('bad-request');
+      expect(await err.getAttribute('data-field')).toBe('name');
+      expect(await err.innerText()).toBe(entry('agentError_name').en);
+      await page.getByTestId('agent-create-name').fill('Агент');
+      await page.getByTestId('agent-create-prompt').fill('x'.repeat(20_001));
+      await page.getByTestId('agent-create-submit').click();
+      await expect.poll(() => err.getAttribute('data-field')).toBe('prompt');
+      await page.getByTestId('agent-create-prompt').fill('');
+      await page.getByTestId('agent-create-connection').selectOption('conn-b');
+      await page.getByTestId('agent-create-submit').click();
+      await expect.poll(() => err.getAttribute('data-error')).toBe('pick-model');
+      expect(agents.requests.some((r) => r.method === 'POST')).toBe(false);
+      await expect.poll(() => page.getByTestId('agent-create-model').inputValue()).toBe('m-b2');
+      agents.fail.create = { status: 400, error: 'unknown-model', field: 'model' };
+      await page.getByTestId('agent-create-submit').click();
+      await expect.poll(() => err.getAttribute('data-error')).toBe('unknown-model');
+      expect(await err.getAttribute('data-field')).toBe('model');
+      agents.fail.create = { status: 429, error: 'too-many' };
+      await page.getByTestId('agent-create-submit').click();
+      await expect.poll(() => err.getAttribute('data-error')).toBe('too-many');
+      await page.keyboard.press('Escape');
+      await expect.poll(() => page.getByTestId('agent-create').count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('список не получен — понятная строка и «Ещё раз»', async () => {
+    const fake = new FakeChats();
+    const agents = new FakeAgents();
+    agents.fail.list = { status: 503, error: 'unavailable' };
+    const { context, page } = await open(fake, '/cabinet/comp', 'master', undefined, new FakeLlm(), agents);
+    try {
+      const err = page.getByTestId('comp-agents-error');
+      await expect.poll(() => err.getAttribute('data-error')).toBe('failed');
+      delete agents.fail.list;
+      await page.getByTestId('comp-agents-retry').click();
+      await expect.poll(() => page.getByTestId('comp-agent').count()).toBe(1);
+      expect(await err.count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('страница агента: имя и подсказка правятся, после перезагрузки на месте; «Прибрать подсказку»; длиннее 20 000 — на месте', async () => {
+    const fake = new FakeChats();
+    const agents = new FakeAgents();
+    const a = agents.add('Писатель');
+    const { context, page, errors } = await open(fake, `/cabinet/comp/agents/${a.id}`, 'master', undefined, new FakeLlm(), agents);
+    try {
+      await page.getByTestId('agent-page').waitFor();
+      expect(await page.getByTestId('agent-prompt').inputValue()).toBe('');
+      expect(await page.getByTestId('agent-prompt-clear').count()).toBe(0);
+      await page.getByTestId('agent-name').fill('Редактор');
+      await page.getByTestId('agent-name-save').click();
+      await expect.poll(() => page.getByTestId('agent-saved').getAttribute('data-what')).toBe('name');
+      await expect.poll(() => page.locator('h1').innerText()).toBe('Редактор');
+      await page.getByTestId('agent-prompt').fill('Пиши коротко.');
+      await page.getByTestId('agent-prompt-save').click();
+      await expect.poll(() => page.getByTestId('agent-saved').getAttribute('data-what')).toBe('prompt');
+      expect(agents.requests.filter((r) => r.method === 'PATCH').map((r) => r.body)).toEqual([{ name: 'Редактор' }, { prompt: 'Пиши коротко.' }]);
+      await page.reload();
+      await page.getByTestId('agent-page').waitFor();
+      expect(await page.getByTestId('agent-name').inputValue()).toBe('Редактор');
+      expect(await page.getByTestId('agent-prompt').inputValue()).toBe('Пиши коротко.');
+      await page.getByTestId('agent-prompt-clear').click();
+      await expect.poll(() => page.getByTestId('agent-prompt').inputValue()).toBe('');
+      expect(agents.prompts.has(a.id)).toBe(false);
+      await expect.poll(() => page.getByTestId('agent-prompt-clear').count()).toBe(0);
+      // 20 001 знак: отказ на месте, запроса нет; счётчик показывает перебор.
+      const patches = agents.requests.filter((r) => r.method === 'PATCH').length;
+      await page.getByTestId('agent-prompt').fill('я'.repeat(20_001));
+      expect(await page.getByTestId('agent-prompt-count').getAttribute('data-over')).toBe('true');
+      await page.getByTestId('agent-prompt-save').click();
+      await expect.poll(() => page.getByTestId('agent-error').getAttribute('data-field')).toBe('prompt');
+      expect(agents.requests.filter((r) => r.method === 'PATCH').length).toBe(patches);
+      // Пустое имя — на месте.
+      await page.getByTestId('agent-name').fill('');
+      await page.getByTestId('agent-name-save').click();
+      await expect.poll(() => page.getByTestId('agent-error').getAttribute('data-field')).toBe('name');
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('модель агента ставится с проверкой как у чата и снимается; отказ — у поля', async () => {
+    const fake = new FakeChats();
+    const agents = new FakeAgents();
+    const a = agents.add('Переводчик');
+    const { context, page } = await open(fake, `/cabinet/comp/agents/${a.id}`, 'master', undefined, new FakeLlm(), agents);
+    try {
+      const bar = page.getByTestId('agent-model');
+      await expect.poll(() => bar.getAttribute('data-source')).toBe('default');
+      await expect.poll(() => page.getByTestId('agent-model-current').innerText()).toBe(`${entry('chatModelDefault').en}: m-main · Main`);
+      expect(await page.getByTestId('agent-model-reset').count()).toBe(0);
+      await page.getByTestId('agent-model-change').click();
+      await page.getByTestId('agent-model-connection').selectOption('conn-b');
+      await expect.poll(() => page.getByTestId('agent-model-select').inputValue()).toBe('m-b2');
+      agents.fail.model = { status: 400, error: 'no-price', field: 'model' };
+      await page.getByTestId('agent-model-save').click();
+      await expect.poll(() => page.getByTestId('agent-model-error').getAttribute('data-error')).toBe('no-price');
+      delete agents.fail.model;
+      await page.getByTestId('agent-model-select').selectOption('m-b1');
+      await page.getByTestId('agent-model-save').click();
+      await expect.poll(() => bar.getAttribute('data-source')).toBe('own');
+      expect(await page.getByTestId('agent-model-current').innerText()).toBe(`m-b1 · Second — ${entry('agentModelOwn').en}`);
+      expect(agents.requests.findLast((r) => r.method === 'PUT')?.body).toEqual({ connectionId: 'conn-b', model: 'm-b1' });
+      await page.getByTestId('agent-model-reset').click();
+      await expect.poll(() => bar.getAttribute('data-source')).toBe('default');
+      expect(agents.requests.some((r) => r.method === 'DELETE' && r.path === `/${a.id}/model`)).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('хранилище заперто: подсказки нет на экране, имя и модель меняются; код не создан — своя строка; Мастеру — ссылка', async () => {
+    const fake = new FakeChats();
+    const agents = new FakeAgents();
+    const a = agents.add('Секретарь', { hasPrompt: true });
+    agents.prompts.set(a.id, 'ТАЙНАЯ ПОДСКАЗКА');
+    agents.lock = 'closed';
+    const { context, page } = await open(fake, `/cabinet/comp/agents/${a.id}`, 'master', undefined, new FakeLlm(), agents);
+    try {
+      const locked = page.getByTestId('agent-prompt-locked');
+      await expect.poll(() => locked.getAttribute('data-state')).toBe('closed');
+      expect(await page.getByTestId('agent-prompt').count()).toBe(0);
+      expect(await page.content()).not.toContain('ТАЙНАЯ ПОДСКАЗКА');
+      expect(await page.getByTestId('agent-prompt-locked-link').getAttribute('href')).toBe('/system/data');
+      await page.getByTestId('agent-name').fill('Секретарь 2');
+      await page.getByTestId('agent-name-save').click();
+      await expect.poll(() => page.getByTestId('agent-saved').getAttribute('data-what')).toBe('name');
+      agents.lock = 'absent';
+      await page.reload();
+      await expect.poll(() => page.getByTestId('agent-prompt-locked').getAttribute('data-state')).toBe('absent');
+    } finally {
+      await context.close();
+    }
+    // Сотруднику без права «Система» ссылки нет.
+    agents.lock = 'closed';
+    const emp = await open(new FakeChats(), `/cabinet/comp/agents/${a.id}`, 'employee', undefined, new FakeLlm(), agents);
+    try {
+      await emp.page.getByTestId('agent-prompt-locked').waitFor();
+      expect(await emp.page.getByTestId('agent-prompt-locked-link').count()).toBe(0);
+    } finally {
+      await emp.context.close();
+    }
+  });
+
+  it('чужой или несуществующий агент — «не найдено»', async () => {
+    const { context, page } = await open(new FakeChats(), '/cabinet/comp/agents/a0000000-0000-4000-8000-999999999999');
+    try {
+      await page.getByTestId('agent-not-found').waitFor();
+      expect(await page.getByTestId('agent-page').count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('чья модель в чате: умолчание → модель агента (с его именем) → своя чата → снова агента', async () => {
+    const fake = new FakeChats();
+    const agents = new FakeAgents();
+    const a = agents.add('Аналитик');
+    const { context, page, errors } = await open(fake, `/cabinet/comp/agents/${a.id}`, 'master', undefined, new FakeLlm(), agents);
+    try {
+      await page.getByTestId('agent-new-chat').click();
+      await page.getByTestId('chat-page').waitFor();
+      expect(fake.requests.find((r) => r.method === 'POST' && r.path === '')?.body).toEqual({ agentId: a.id });
+      const bar = page.getByTestId('chat-model');
+      await expect.poll(() => bar.getAttribute('data-model-source')).toBe('default');
+      expect(await page.getByTestId('chat-model-source').innerText()).toBe(entry('chatModelSourceDefault').en);
+      // Агенту поставили модель (на его странице) — в чате отвечает модель агента.
+      a.connectionId = 'conn-b';
+      a.model = 'm-b1';
+      await page.reload();
+      await expect.poll(() => bar.getAttribute('data-model-source')).toBe('agent');
+      await expect.poll(() => page.getByTestId('chat-model-source').innerText()).toBe(`${entry('chatModelSourceAgent').en}: Аналитик`);
+      expect(await page.getByTestId('chat-model-current').innerText()).toBe('m-b1 · Second');
+      expect(await bar.getAttribute('data-source')).toBe('default');
+      // Своя модель чата.
+      await page.getByTestId('chat-model-change').click();
+      await page.getByTestId('chat-model-connection').selectOption('conn-main');
+      await expect.poll(() => page.getByTestId('chat-model-select').inputValue()).toBe('m-main');
+      await page.getByTestId('chat-model-save').click();
+      await expect.poll(() => bar.getAttribute('data-model-source')).toBe('chat');
+      expect(await page.getByTestId('chat-model-source').innerText()).toBe(entry('chatModelSourceChat').en);
+      await page.getByTestId('chat-model-reset').click();
+      await expect.poll(() => bar.getAttribute('data-model-source')).toBe('agent');
+      // Ссылка из подписи ведёт на страницу агента.
+      await page.getByTestId('chat-model-source').getByRole('link').click();
+      await page.getByTestId('agent-page').waitFor();
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+});
+
+describe('Э24 сообщение агента: созданные агенты и использованные записи (3.23)', () => {
+  it('в истории: ссылка на созданного агента ведёт на его страницу; записи — названием; пустые списки — ничего', async () => {
+    const fake = new FakeChats();
+    const agents = new FakeAgents();
+    const made = agents.add('Юрист');
+    const chat = fake.addChat('С агентами');
+    fake.addMsg(chat.id, 'person', 'Сделай агента-юриста');
+    const reply = fake.addMsg(chat.id, 'agent', 'Готово.');
+    reply.agentsCreated = [{ id: made.id, name: 'Юрист' }];
+    reply.memoryUsed = [
+      { ref: 'memory://r1', title: 'Бюджет проекта Альфа' },
+      { ref: 'memory://r2', title: 'Договор <b>Бета</b>' },
+    ];
+    fake.addMsg(chat.id, 'person', 'Спасибо');
+    fake.addMsg(chat.id, 'agent', 'Пожалуйста.');
+    const { context, page, errors } = await open(fake, `/cabinet/comp/chats/${chat.id}`, 'master', undefined, new FakeLlm(), agents);
+    try {
+      await expect.poll(() => agentMsgs(page).count()).toBe(2);
+      const first = agentMsgs(page).first();
+      expect(await first.getByTestId('chat-message-agents-created').innerText()).toBe(`${entry('chatAgentsCreated').en} Юрист`);
+      const items = first.getByTestId('chat-message-memory-item');
+      expect(await items.count()).toBe(2);
+      expect(await items.nth(0).getAttribute('data-ref')).toBe('memory://r1');
+      // Название записи — текст, не разметка.
+      expect(await items.nth(1).innerText()).toBe('Договор <b>Бета</b>');
+      expect(await items.nth(1).locator('b').count()).toBe(0);
+      const last = agentMsgs(page).last();
+      expect(await last.getByTestId('chat-message-agents-created').count()).toBe(0);
+      expect(await last.getByTestId('chat-message-memory').count()).toBe(0);
+      await first.getByTestId('chat-message-agent-created').click();
+      await page.getByTestId('agent-page').waitFor();
+      expect(new URL(page.url()).pathname).toBe(`/cabinet/comp/agents/${made.id}`);
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('идущий ответ дописан — созданный агент и записи появляются без перезагрузки', async () => {
+    const fake = new FakeChats();
+    const agents = new FakeAgents();
+    const made = agents.add('Переводчик');
+    fake.next = { chunks: ['Создаю ', 'агента.'], stepMs: 60, agentsCreated: [{ id: made.id, name: 'Переводчик' }], memoryUsed: [{ ref: 'memory://x', title: 'Глоссарий' }] };
+    const chat = fake.addChat();
+    const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`, 'master', undefined, new FakeLlm(), agents);
+    try {
+      await page.getByTestId('chat-input').fill('Сделай переводчика');
+      await page.getByTestId('chat-send').click();
+      const reply = agentMsgs(page).last();
+      await expect.poll(() => reply.getAttribute('data-status')).toBe('done');
+      await expect.poll(() => reply.getByTestId('chat-message-agent-created').getAttribute('data-id')).toBe(made.id);
+      expect(await reply.getByTestId('chat-message-memory-item').innerText()).toBe('Глоссарий');
+      expect(fake.requests.some((r) => r.method === 'GET' && /after=/.test(r.path))).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
+});
+
+describe('Э24 окно из журнала: ?message= (3.23, Т13.05)', () => {
+  /** Чат со 120 сообщениями: человек и агент по очереди. */
+  const longChat = (fake: FakeChats): { chat: Chat; ids: string[] } => {
+    const chat = fake.addChat('Длинный');
+    const ids: string[] = [];
+    for (let i = 1; i <= 120; i++) ids.push(fake.addMsg(chat.id, i % 2 ? 'person' : 'agent', `Сообщение ${i}`).id);
+    return { chat, ids };
+  };
+  const shownIds = (page: Page) => page.getByTestId('chat-message').evaluateAll((els) => els.map((e) => e.getAttribute('data-id')));
+
+  it('сообщение подсвечено и видно; «Позже» и «Раньше» догружают всю переписку без повторов', async () => {
+    const fake = new FakeChats();
+    const { chat, ids } = longChat(fake);
+    const target = ids[59] as string;
+    const { context, page, errors } = await open(fake, `/cabinet/comp/chats/${chat.id}?message=${target}`);
+    try {
+      const focused = page.locator('[data-testid="chat-message"][data-focus="true"]');
+      await expect.poll(() => focused.getAttribute('data-id')).toBe(target);
+      expect(await focused.count()).toBe(1);
+      await expect.poll(() => focused.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        const h = (el.closest('[data-testid="chat-history"]') as HTMLElement).getBoundingClientRect();
+        return r.bottom > h.top && r.top < h.bottom;
+      })).toBe(true);
+      expect(fake.requests.some((r) => r.path.includes(`around=${target}`))).toBe(true);
+      // Пока конец не показан — нет «последнего ответа»: кнопки смены модели у ответов нет.
+      while ((await page.getByTestId('chat-history-newer').count()) > 0) {
+        await page.getByTestId('chat-history-newer').click();
+        await page.waitForTimeout(50);
+      }
+      while ((await page.getByTestId('chat-history-more').count()) > 0) {
+        await page.getByTestId('chat-history-more').click();
+        await page.waitForTimeout(50);
+      }
+      await expect.poll(async () => (await shownIds(page)).length).toBe(120);
+      expect(await shownIds(page)).toEqual(ids);
+      await page.getByTestId('chat-history-start').waitFor();
+      expect(await focused.getAttribute('data-id')).toBe(target);
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('сообщения нет (404) — чат открыт с конца и строка «не найдено»; чата нет — прежнее «не найдено»', async () => {
+    const fake = new FakeChats();
+    const { chat, ids } = longChat(fake);
+    const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}?message=m-404`);
+    try {
+      await page.getByTestId('chat-focus-missing').waitFor();
+      await expect.poll(async () => (await shownIds(page)).at(-1)).toBe(ids.at(-1));
+      expect(await page.locator('[data-focus="true"]').count()).toBe(0);
+      expect(await page.getByTestId('chat-history-newer').count()).toBe(0);
+      await page.goto(`${base}/cabinet/comp/chats/00000000-0000-4000-8000-999999999999?message=m-1`);
+      await page.getByTestId('chat-not-found').waitFor();
+      expect(await page.getByTestId('chat-focus-missing').count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('отправка из окна сначала догружает конец; адрес без ?message=; новое сообщение — последним', async () => {
+    const fake = new FakeChats();
+    const { chat, ids } = longChat(fake);
+    const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}?message=${ids[10]}`);
+    try {
+      await page.locator('[data-focus="true"]').waitFor();
+      expect(await page.getByTestId('chat-history-newer').count()).toBe(1);
+      await page.getByTestId('chat-input').fill('Новое');
+      await page.getByTestId('chat-send').click();
+      await expect.poll(() => personMsgs(page).last().getByTestId('chat-message-text').innerText()).toBe('Новое');
+      expect(new URL(page.url()).search).toBe('');
+      expect(await page.getByTestId('chat-history-newer').count()).toBe(0);
+      const shown = await shownIds(page);
+      expect(new Set(shown).size).toBe(shown.length);
+      expect(shown.indexOf(ids.at(-1) as string)).toBe(shown.length - 3);
+    } finally {
+      await context.close();
+    }
+  });
+});
+
+describe('Э87 журнал → место в переписке (3.23, Т13.05, Т13.06)', () => {
+  const entries = [
+    { id: 'e1', when: '2026-12-22T08:00:00.000Z', action: 'memory.read', who: 'master@example.com', via: null, object: null, change: {}, place: { open: true, chatId: 'c0000000-0000-4000-8000-000000000001', messageId: 'm-7' } },
+    { id: 'e2', when: '2026-12-22T08:01:00.000Z', action: 'chat.model-changed', who: 'anna@example.com', via: null, object: null, change: {}, place: { open: false } },
+    { id: 'e3', when: '2026-12-22T08:02:00.000Z', action: 'thing.created', who: 'master@example.com', via: null, object: null, change: {}, place: null },
+    { id: 'e4', when: '2026-12-22T08:03:00.000Z', action: 'chat.created', who: 'master@example.com', via: null, object: null, change: {}, place: { open: true, chatId: 'c0000000-0000-4000-8000-000000000002', messageId: null } },
+  ];
+
+  it('открытое место — ссылка к сообщению; закрытое — строка без ссылки и без адреса; без места — ничего', async () => {
+    const fake = new FakeChats();
+    const { context, page, errors } = await open(fake, '/home');
+    try {
+      await context.route(/\/api\/journal(\?.*)?$/, (route) =>
+        route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ entries, total: entries.length, page: 1, pageSize: 50 }) }),
+      );
+      await page.goto(`${base}/system/journal`);
+      await expect.poll(() => page.getByTestId('journal-entry').count()).toBe(4);
+      const row = (id: string) => page.locator(`[data-testid="journal-entry"][data-id="${id}"]`);
+      const link = row('e1').getByTestId('journal-entry-place');
+      expect(await link.getAttribute('href')).toBe('/cabinet/comp/chats/c0000000-0000-4000-8000-000000000001?message=m-7');
+      expect(await link.getAttribute('data-message')).toBe('m-7');
+      expect(await row('e2').getByTestId('journal-entry-place').count()).toBe(0);
+      expect(await row('e2').getByTestId('journal-entry-place-closed').innerText()).toBe(entry('journalPlaceClosed').en);
+      expect(await row('e2').innerHTML()).not.toMatch(/chats\/|data-chat/);
+      expect(await row('e3').getByTestId('journal-entry-place').count()).toBe(0);
+      expect(await row('e3').getByTestId('journal-entry-place-closed').count()).toBe(0);
+      expect(await row('e4').getByTestId('journal-entry-place').getAttribute('href')).toBe('/cabinet/comp/chats/c0000000-0000-4000-8000-000000000002');
+      await link.click();
+      await expect.poll(() => new URL(page.url()).pathname + new URL(page.url()).search).toBe('/cabinet/comp/chats/c0000000-0000-4000-8000-000000000001?message=m-7');
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+});
+
+describe('3.23 на телефоне 390 px, UK', () => {
+  it('страница агента, окно «Новый агент», окно из журнала — без боковой прокрутки', async () => {
+    const fake = new FakeChats();
+    const agents = new FakeAgents();
+    const a = agents.add('Дуже довга назва агента без пробілів_'.repeat(3));
+    const chat = fake.addChat();
+    const ids = Array.from({ length: 30 }, (_, i) => fake.addMsg(chat.id, i % 2 ? 'agent' : 'person', `Повідомлення ${i}`).id);
+    const { context, page } = await open(fake, `/cabinet/comp/agents/${a.id}`, 'master', { width: 390, height: 844 }, new FakeLlm(), agents);
+    try {
+      await page.evaluate(() => fetch('/api/me/language', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: '{"language":"uk"}' }));
+      await page.reload();
+      await page.getByTestId('agent-page').waitFor();
+      await expect.poll(() => page.getByTestId('agent-new-chat').innerText()).toBe(entry('agentNewChat').uk);
+      expect(await noHScroll(page)).toBe(true);
+      await page.goto(`${base}/cabinet/comp`);
+      await page.getByTestId('comp-new-agent').click();
+      await page.getByTestId('agent-create').waitFor();
+      expect(await noHScroll(page)).toBe(true);
+      await page.goto(`${base}/cabinet/comp/chats/${chat.id}?message=${ids[3]}`);
+      await page.locator('[data-focus="true"]').waitFor();
+      expect(await noHScroll(page)).toBe(true);
     } finally {
       await context.close();
     }
