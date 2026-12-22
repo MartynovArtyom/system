@@ -167,8 +167,8 @@ test('Т02.01: неверный ключ — проверка подключен
   stubA.revokeKeys(true);
   try {
     for (const [what, res] of [
-      ['проверка ключа', await browserFetch(page, llmCheckApi(conn.id), { method: 'POST', ...json({}) })],
-      ['список моделей', await browserFetch(page, llmModelsApi(conn.id))],
+      ['проверка ключа', await withProviderBudget(page, () => browserFetch(page, llmCheckApi(conn.id), { method: 'POST', ...json({}) }))],
+      ['список моделей', await withProviderBudget(page, () => browserFetch(page, llmModelsApi(conn.id)))],
     ] as const) {
       expect(res.status, `${what} с неверным ключом не 502 (${res.text.slice(0, 200)})`).toBe(502);
       expect(parse<{ error?: string }>(res).error, `${what}: причина не «ключ неверен»`).toBe('bad-key');
@@ -4481,7 +4481,7 @@ test('Т02.48: после ключа Система сама ставит сре
       expect((await sendAndWait(page, await createChatApi(page), text)).text, 'после ключа агент сразу не ответил').toBe(fastAnswer(text));
       expect(stub.completions().at(-1)?.model, 'ответила не средняя модель').toBe(middle);
 
-      const own = await browserFetch(page, llmDefaultModelApi(four.id), { method: 'PUT', ...json({ model: costly }) });
+      const own = await withProviderBudget(page, () => browserFetch(page, llmDefaultModelApi(four.id), { method: 'PUT', ...json({ model: costly }) }));
       expect(own.status, `человек не сменил модель (${own.text.slice(0, 200)})`).toBe(200);
       const again = await auto(four.id, 'после выбора человека');
       expect(again.connection.defaultModel, 'Система сменила выбор человека').toBe(costly);
@@ -4492,19 +4492,30 @@ test('Т02.48: после ключа Система сама ставит сре
   });
 });
 
-test('Т02.45, Т02.12: ключ не подошёл — видна причина, подключение не сохранено, в журнале нет записи о добавлении', async ({ browser, page }) => {
+test('Т02.48, Т02.12: ключ не подошёл — видна причина, списка и модели нет', async ({ browser, page }) => {
   await withOwnStub(page, browser, [`m-${rand()}`], async (stub) => {
-    const [bad, good] = [`негодный ${rand()}`, `годный ${rand()}`];
-    const res = await withProviderBudget(page, () => addByKey(page, { key: `${BAD_KEY_PREFIX}-${rand()}`, baseUrl: stub.baseUrl, name: bad, auto: true }));
-    expectRefusal(res, 502, 'bad-key', undefined, 'ключ не подошёл');
-    expect(res.text.includes(RAW_PROVIDER_TEXT), 'в ответе сырой текст поставщика').toBe(false);
+    // Сверх предела проверок (20 в минуту) ключ не проверен и подключение сохраняется: ждём окно и добавляем заново,
+    // под новым именем, чтобы запись той попытки не приняли за эту.
+    const addWithCheck = async (key: string): Promise<{ res: BrowserResponse; name: string }> => {
+      for (let i = 0; ; i += 1) {
+        const name = `проверка ${rand()}`;
+        const res = await addByKey(page, { key, baseUrl: stub.baseUrl, name, auto: true });
+        if (i === 2 || res.status !== 201 || parse<{ reason?: string }>(res).reason !== 'too-many') return { res, name };
+        test.info().setTimeout(test.info().timeout + 70_000);
+        await clearConnections(page);
+        await page.waitForTimeout(65_000);
+      }
+    };
+    const bad = await addWithCheck(`${BAD_KEY_PREFIX}-${rand()}`);
+    expectRefusal(bad.res, 502, 'bad-key', undefined, 'ключ не подошёл');
+    expect(bad.res.text.includes(RAW_PROVIDER_TEXT), 'в ответе сырой текст поставщика').toBe(false);
     expect(await listConnections(page), 'подключение с негодным ключом сохранено').toEqual([]);
 
-    const added = await withProviderBudget(page, () => addByKey(page, { key: stubKey(), baseUrl: stub.baseUrl, name: good, auto: true }));
-    expect(added.status, `годный ключ не принят (${added.text.slice(0, 200)})`).toBe(201);
+    const good = await addWithCheck(stubKey());
+    expect(good.res.status, `годный ключ не принят (${good.res.text.slice(0, 200)})`).toBe(201);
     const names = (await journalOf(page, 'llm-connection.created')).entries.map((e) => e.change?.['name']?.after);
-    expect(names, 'в журнале нет записи о добавлении с годным ключом').toContain(good);
-    expect(names, 'в журнале есть запись о добавлении с негодным ключом').not.toContain(bad);
+    expect(names, 'в журнале нет записи о добавлении с годным ключом').toContain(good.name);
+    expect(names, 'в журнале есть запись о добавлении с негодным ключом').not.toContain(bad.name);
   });
 });
 
