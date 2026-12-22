@@ -4329,3 +4329,199 @@ test('Т14.04, Т04.05: чат уведомлений файлов не прин
   expect(plain.status, 'текст без файла в чат уведомлений не проходит').toBeLessThan(300);
   await expect.poll(async () => (await readAllMessages(page, chatId)).some((m) => m.role === 'person' && textOf(m) === text), { message: 'текст без файла не сохранился' }).toBe(true);
 });
+
+// --- Любая модель по ключу: сервер (3.31) ---
+// Карточка 3.31 (#298): договор 7963403819, правило «средней» модели — 7964472419 (ТЗ rev 656). Строки ТЗ: Т02.45–Т02.48.
+// Поставщика в запросе нет: его Система узнаёт по адресу или виду ключа, не узнала — спрашивает и никуда не идёт.
+// Ключи поставщиков выдуманы и собираются на ходу; подключения с ними сразу удаляются, список моделей и ответ у них не
+// запрашиваются, чтобы ничего не ушло настоящему поставщику. Каждый тест берёт свою заглушку: у неё свои модели и цены.
+// Пометка «ждём падения» — «3.31».
+
+/** Добавить подключение, не называя поставщика (или с полями из body). */
+const addByKey = (page: Page, body: Record<string, unknown>) => browserFetch(page, LLM_CONNECTIONS_API, { method: 'POST', ...json(body) });
+/** Проверить ключ, получить список и поставить среднюю модель: то, что экран делает сразу после добавления. */
+const autoDefault = (page: Page, id: string) => withProviderBudget(page, () => browserFetch(page, llmDefaultModelApi(id), { method: 'PUT', ...json({ auto: true }) }));
+
+/** Вошедший Мастер без подключений и своя заглушка только с моделями ids. */
+async function withOwnStub(page: Page, browser: Browser, ids: string[], fn: (stub: LlmStub) => Promise<void>): Promise<void> {
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await signInAsMaster(page, browser);
+  await clearConnections(page);
+  const stub = await startLlmStub();
+  try {
+    for (const id of [FAST_MODEL, ALT_MODEL, SLOW_MODEL]) stub.dropModel(id);
+    for (const id of ids) stub.addModel(id);
+    await fn(stub);
+  } finally {
+    await clearConnections(page);
+    await stub.close();
+  }
+}
+
+/** Подключение по адресу заглушки и ключу; null — без ключа. */
+async function connectByKey(page: Page, stub: LlmStub, key: string | null = stubKey()): Promise<Connection> {
+  const res = await addByKey(page, { ...(key === null ? {} : { key }), baseUrl: stub.baseUrl });
+  expect(res.status, `подключение без названного поставщика не добавлено (${res.text.slice(0, 200)})`).toBe(201);
+  return connectionOf(res);
+}
+
+type AutoResult = { connection: Connection; models: { id: string }[] };
+
+test('Т02.46, Т02.45: незнакомый ключ без адреса — Система спрашивает, чей он, и ничего не сохраняет; с адресом тот же ключ подключается без выбора поставщика, и агент отвечает', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  const model = `m-${rand()}`;
+  await withOwnStub(page, browser, [model], async (stub) => {
+    const key = `sk-${rand()}${rand()}${rand()}`;
+    const asked = await addByKey(page, { key });
+    expect(asked.status, `незнакомый ключ: не 400 (${asked.text.slice(0, 200)})`).toBe(400);
+    const question = parse<{ error?: string; field?: string; providers?: { id?: string; name?: string }[] }>(asked);
+    expect(question, 'Система не спрашивает, чей ключ').toMatchObject({ error: 'provider-unknown', field: 'provider' });
+    expect((question.providers ?? []).map((p) => p.id), 'в вопросе нет известных поставщиков').toEqual(expect.arrayContaining(['anthropic', 'openai', 'google']));
+    for (const p of question.providers ?? []) expect(p.name, `у варианта ${p.id} нет названия`).toBeTruthy();
+    expect(asked.text.includes(key), 'ключ вернулся в ответе').toBe(false);
+    expectRefusal(await addByKey(page, { key, provider: 'other' }), 400, 'address-needed', 'baseUrl', '«другой» без адреса');
+    expect(await listConnections(page), 'до ответа человека подключение сохранено').toEqual([]);
+
+    const res = await addByKey(page, { key, baseUrl: stub.baseUrl });
+    expect(res.status, `с адресом незнакомый ключ не принят (${res.text.slice(0, 200)})`).toBe(201);
+    const conn = connectionOf(res);
+    expect(conn).toMatchObject({ provider: 'openai-compatible', keyLast4: key.slice(-4) });
+    expect(conn.name, 'подключению не дано имя').toBeTruthy();
+    expect(res.text.includes(key), 'ключ вернулся в ответе').toBe(false);
+    expect((await autoDefault(page, conn.id)).status, 'модели по ключу не пришли').toBe(200);
+    const text = marker('по ключу');
+    expect((await sendAndWait(page, await createChatApi(page), text)).text, 'агент не ответил').toBe(fastAnswer(text));
+    expect(stub.completions().at(-1), 'ответ дан не этим ключом').toMatchObject({ model, keyLast4: key.slice(-4) });
+
+    const journal = await browserFetch(page, `${JOURNAL_API}?pageSize=100`);
+    expect(journal.status, 'журнал не читается').toBe(200);
+    expect(journal.text.includes(key), 'ключ попал в журнал').toBe(false);
+  });
+});
+
+test('Т02.45: модель по своему адресу подключается без ключа — ключа нет ни в запросах, ни в подключении, агент отвечает; без ключа и адреса подключения нет', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withOwnStub(page, browser, [`m-${rand()}`], async (stub) => {
+    stub.acceptNoKey();
+    expectRefusal(await addByKey(page, {}), 400, 'bad-request', 'key', 'ни ключа, ни адреса');
+    expect(await listConnections(page)).toEqual([]);
+
+    const conn = await connectByKey(page, stub, null);
+    expect(conn.keyLast4, 'у подключения без ключа показан ключ').toBeNull();
+    expect((await autoDefault(page, conn.id)).status, 'модели без ключа не пришли').toBe(200);
+    const text = marker('без ключа');
+    expect((await sendAndWait(page, await createChatApi(page), text)).text, 'агент без ключа не ответил').toBe(fastAnswer(text));
+    expect(stub.calls.filter((c) => c.hasKeyHeader).length, 'в запросе есть заголовок с ключом').toBe(0);
+  });
+});
+
+test('Т02.46: поставщик узнан по виду ключа, а указанный адрес важнее вида ключа', async ({ browser, page }) => {
+  await withOwnStub(page, browser, [`m-${rand()}`], async (stub) => {
+    const tail = () => `${rand()}${rand()}${rand()}${rand()}`;
+    for (const [key, provider] of [
+      [['sk', 'ant', 'api03', tail()].join('-'), 'anthropic'],
+      [['sk', 'proj', tail()].join('-'), 'openai'],
+      [['sk', `${tail()}${['T3Blbk', 'FJ'].join('')}${tail()}`].join('-'), 'openai'],
+      [`${['AI', 'za'].join('')}${tail().slice(0, 35)}`, 'google'],
+      [['gsk', tail()].join('_'), 'openai-compatible'],
+    ] as const) {
+      const res = await addByKey(page, { key });
+      expect(res.status, `ключ вида ${key.slice(0, 7)}… не принят (${res.text.slice(0, 200)})`).toBe(201);
+      await clearConnections(page);
+      expect(connectionOf(res).provider, `по ключу вида ${key.slice(0, 7)}… узнан не тот поставщик`).toBe(provider);
+    }
+
+    const key = ['sk', 'ant', 'api03', tail()].join('-');
+    const conn = await connectByKey(page, stub, key);
+    expect(conn.provider, 'адрес указан, а поставщик взят по ключу').toBe('openai-compatible');
+    expect((await autoDefault(page, conn.id)).status, 'по указанному адресу модели не пришли').toBe(200);
+    expect(stub.calls.at(-1)?.keyLast4, 'ключ ушёл не по указанному адресу').toBe(key.slice(-4));
+  });
+});
+
+test('Т02.48: после ключа Система сама ставит среднюю по цене модель — из двух средних дешёвую, без цен первую в списке; агент отвечает ею сразу, а выбор человека Система не меняет', async ({ browser, page }) => {
+  test.setTimeout(200_000);
+  const [free, costly, cheap, middle, upper] = ['a-free', 'b-costly', 'c-cheap', 'd-middle', 'e-upper'].map((n) => `${n}-${rand()}`) as [string, string, string, string, string];
+  await withOwnStub(page, browser, [free, costly, cheap, middle], async (stub) => {
+    const conn = await connectByKey(page, stub);
+    const auto = async (id: string, what: string): Promise<AutoResult> => {
+      const res = await autoDefault(page, id);
+      expect(res.status, `${what}: модель сама не поставлена (${res.text.slice(0, 200)})`).toBe(200);
+      return parse<AutoResult>(res);
+    };
+    const none = await auto(conn.id, 'цен нет');
+    expect(none.models.map((m) => m.id).sort(), 'список моделей не тот, что у поставщика').toEqual([free, costly, cheap, middle].sort());
+    expect(none.connection.defaultModel, 'без цен стоит не первая модель из списка').toBe(free);
+
+    try {
+      for (const [model, price] of [[cheap, 1_000_000], [middle, 3_000_000], [costly, 9_000_000]] as const) {
+        const set = await putPrice(page, model, { input: price, output: price });
+        expect(set.status, `цена не записана (${set.text.slice(0, 200)})`).toBeLessThan(300);
+      }
+      const three = await connectByKey(page, stub);
+      expect((await auto(three.id, 'три цены')).connection.defaultModel, 'стоит не средняя по цене').toBe(middle);
+
+      stub.addModel(upper);
+      expect((await putPrice(page, upper, { input: 5_000_000, output: 5_000_000 })).status).toBeLessThan(300);
+      const four = await connectByKey(page, stub);
+      expect((await auto(four.id, 'четыре цены')).connection.defaultModel, 'из двух средних стоит не дешёвая').toBe(middle);
+
+      await setRole(page, four.id, 'main', 'последнее подключение');
+      const text = marker('средняя');
+      expect((await sendAndWait(page, await createChatApi(page), text)).text, 'после ключа агент сразу не ответил').toBe(fastAnswer(text));
+      expect(stub.completions().at(-1)?.model, 'ответила не средняя модель').toBe(middle);
+
+      const own = await browserFetch(page, llmDefaultModelApi(four.id), { method: 'PUT', ...json({ model: costly }) });
+      expect(own.status, `человек не сменил модель (${own.text.slice(0, 200)})`).toBe(200);
+      const again = await auto(four.id, 'после выбора человека');
+      expect(again.connection.defaultModel, 'Система сменила выбор человека').toBe(costly);
+      expect(again.models.map((m) => m.id), 'список пропал').toContain(middle);
+    } finally {
+      for (const model of [cheap, middle, costly, upper]) await deletePrice(page, model);
+    }
+  });
+});
+
+test('Т02.48, Т02.12: ключ не подошёл — видна причина, списка и модели нет', async ({ browser, page }) => {
+  await withOwnStub(page, browser, [`m-${rand()}`], async (stub) => {
+    const conn = await connectByKey(page, stub, `${BAD_KEY_PREFIX}-${rand()}`);
+    const res = await autoDefault(page, conn.id);
+    expectRefusal(res, 502, 'bad-key', undefined, 'ключ не подошёл');
+    expect(res.text.includes(RAW_PROVIDER_TEXT), 'в ответе сырой текст поставщика').toBe(false);
+    expect((await listConnections(page)).find((c) => c.id === conn.id)?.defaultModel ?? null, 'при неверном ключе поставлена модель').toBeNull();
+  });
+});
+
+test('Т02.47, Т02.12: имя модели можно вписать руками в чате и у агента — модель не из списка отвечает, неизвестная поставщику даёт причину; без отметки «вписано» имени не из списка нет', async ({ browser, page }) => {
+  test.setTimeout(200_000);
+  const [listed, hidden, wrong] = [`m-${rand()}`, `hidden-${rand()}`, `no-such-${rand()}`];
+  await withOwnStub(page, browser, [listed], async (stub) => {
+    stub.addModel(hidden, { unlisted: true });
+    const conn = await connectByKey(page, stub);
+    const first = await autoDefault(page, conn.id);
+    expect(first.status, `модели не пришли (${first.text.slice(0, 200)})`).toBe(200);
+    expect(parse<AutoResult>(first).models.map((m) => m.id)).toEqual([listed]);
+
+    const chatId = await createChatApi(page);
+    const choose = (model: string, extra: Record<string, unknown> = {}) =>
+      withProviderBudget(page, () => browserFetch(page, chatModelApi(chatId), { method: 'PUT', ...json({ connectionId: conn.id, model, ...extra }) }));
+    expectRefusal(await choose(hidden), 400, 'unknown-model', 'model', 'имя не из списка без отметки «вписано»');
+    const lists = stub.calls.filter((c) => c.path.endsWith('/models')).length;
+    const put = await choose(hidden, { manual: true });
+    expect(put.status, `вписанное имя не принято (${put.text.slice(0, 200)})`).toBe(200);
+    expect(stub.calls.filter((c) => c.path.endsWith('/models')).length, 'вписанное имя сверяли со списком поставщика').toBe(lists);
+    const text = marker('вписанная');
+    expect((await sendAndWait(page, chatId, text)).text, 'вписанная модель не ответила').toBe(fastAnswer(text));
+    expect(stub.completions().at(-1)?.model, 'ответила не вписанная модель').toBe(hidden);
+
+    expect((await choose(wrong, { manual: true })).status, 'имя, о котором знает только поставщик, не принято').toBe(200);
+    expect((await sendAndWait(page, chatId, marker('неизвестная'))).status, 'модели у поставщика нет, а ответ не с ошибкой').toBe('error');
+    expect(agentReplies(await readAllMessages(page, chatId)).at(-1)?.errorReason, 'причина не «модель недоступна»').toBe('model-unavailable');
+
+    const agent = await createAgentApi(page, { name: `Агент ${rand()}`, prompt: 'Отвечай кратко.', connectionId: conn.id, model: hidden, manual: true });
+    const asked = marker('агент');
+    expect((await sendAndWait(page, await chatWithAgent(page, agent.id), asked)).text, 'агент с вписанной моделью не ответил').toBe(fastAnswer(asked));
+    expect(stub.completions().at(-1)?.model, 'агент ответил не вписанной моделью').toBe(hidden);
+  });
+});
