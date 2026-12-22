@@ -14,6 +14,9 @@ import {
   type LlmPrice,
   type LlmPrices,
   type LlmProvider,
+  type LlmRole,
+  type LlmShare,
+  type LimitPeriod,
   type LimitStatus,
   type PersonalKeyState,
   type PersonalKeys,
@@ -55,12 +58,60 @@ interface Stored extends LlmConnection {
 }
 let rows: Stored[] = [];
 let seq = 0;
+/** Выдачи (3.10): почта человека в подмене — id@example.test; в установке — только те, кто в people. */
+interface StoredShare {
+  connectionId: string;
+  granteeId: string;
+  role: LlmRole | null;
+  limitAmount: number | null;
+  limitPeriod: LimitPeriod;
+}
+let shareRows: StoredShare[] = [];
+const people = new Set(['master', 'anna', 'boris', 'dina']);
+const emailOf = (id: string) => `${id}@example.test`;
+const toShare = (s: StoredShare): LlmShare => ({
+  person: { id: s.granteeId, email: emailOf(s.granteeId) },
+  role: s.role,
+  limitAmount: s.limitAmount,
+  limitPeriod: s.limitPeriod,
+  createdAt: new Date('2026-12-21T08:00:00Z'),
+});
+/** Как шов: выданное получателю — без кусков ключа и адреса, роль и лимит из выдачи, «от кого». */
+const asShared = (r: Stored, s: StoredShare): LlmConnection => ({
+  id: r.id,
+  provider: r.provider,
+  name: r.name,
+  baseUrl: null,
+  keyLast4: null,
+  defaultModel: r.defaultModel,
+  role: s.role,
+  limitAmount: s.limitAmount,
+  limitPeriod: s.limitPeriod,
+  shared: { from: { id: r.ownerId, email: emailOf(r.ownerId) } },
+  createdAt: new Date('2026-12-21T08:00:00Z'),
+});
+const sharedOf = (actorId: string, id: string): LlmConnection | null => {
+  const s = shareRows.find((x) => x.connectionId === id && x.granteeId === actorId);
+  const r = s && rows.find((x) => x.id === id);
+  return s && r ? asShared(r, s) : null;
+};
+const notOwn = (actorId: string, id: string) => ({ ok: false as const, error: sharedOf(actorId, id) ? ('forbidden' as const) : ('not-found' as const) });
+function limitOf(limit: { amount: unknown; period?: unknown } | null): { amount: number | null; period: LimitPeriod } | 'bad-amount' | 'bad-period' {
+  if (limit === null) return { amount: null, period: 'month' };
+  const amount = limit.amount;
+  if (typeof amount !== 'number' || !Number.isSafeInteger(amount) || amount < 1 || amount > 1e12) return 'bad-amount';
+  const period = limit.period ?? 'month';
+  if (period !== 'day' && period !== 'month') return 'bad-period';
+  return { amount, period };
+}
 const memory: LlmConnections = {
   async list(actor) {
-    return rows.filter((r) => r.ownerId === actor.id).reverse();
+    const own: LlmConnection[] = rows.filter((r) => r.ownerId === actor.id).reverse();
+    const shared = shareRows.filter((s) => s.granteeId === actor.id).map((s) => sharedOf(actor.id, s.connectionId) as LlmConnection);
+    return [...shared, ...own];
   },
   async get(actor, id) {
-    const r = rows.find((x) => x.id === id && x.ownerId === actor.id);
+    const r = rows.find((x) => x.id === id && x.ownerId === actor.id) ?? sharedOf(actor.id, id);
     return r ? { ok: true, value: r } : { ok: false, error: 'not-found' };
   },
   async create(actor, input) {
@@ -80,6 +131,7 @@ const memory: LlmConnections = {
       role: rows.some((x) => x.ownerId === actor.id) ? null : 'main',
       limitAmount: null,
       limitPeriod: 'month',
+      shared: null,
       createdAt: new Date('2026-12-21T07:00:00Z'),
       key: input.key,
     };
@@ -88,7 +140,8 @@ const memory: LlmConnections = {
   },
   async remove(actor, id) {
     const gone = rows.find((x) => x.id === id && x.ownerId === actor.id);
-    if (!gone) return { ok: false, error: 'not-found' };
+    if (!gone) return notOwn(actor.id, id);
+    shareRows = shareRows.filter((s) => s.connectionId !== id);
     rows = rows.filter((x) => x !== gone);
     if (gone.role === 'main') {
       const mine = rows.filter((x) => x.ownerId === actor.id);
@@ -118,7 +171,7 @@ const memory: LlmConnections = {
   },
   async setDefaultModel(actor, id, model) {
     const r = rows.find((x) => x.id === id && x.ownerId === actor.id);
-    if (!r) return { ok: false, error: 'not-found' };
+    if (!r) return notOwn(actor.id, id);
     if (model !== null && (typeof model !== 'string' || model === '')) return { ok: false, error: 'bad-model' };
     if (model !== null && r.limitAmount !== null && !priceTable.has(`${r.provider}/${model}`)) return { ok: false, error: 'no-price' };
     const next = { ...r, defaultModel: model };
@@ -126,7 +179,7 @@ const memory: LlmConnections = {
     return { ok: true, value: next };
   },
   async secret(actor, id) {
-    const r = rows.find((x) => x.id === id && x.ownerId === actor.id);
+    const r = rows.find((x) => x.id === id && (x.ownerId === actor.id || sharedOf(actor.id, id) !== null));
     if (!r) return { ok: false, error: 'not-found' };
     guard();
     return { ok: true, value: { provider: r.provider, key: r.key, baseUrl: r.baseUrl } };
@@ -134,7 +187,7 @@ const memory: LlmConnections = {
   // Лимит (3.9) — те же правила, что в шве: целое 1..10¹² µUSD, day|month, модель по умолчанию с ценой.
   async setLimit(actor, id, limit) {
     const r = rows.find((x) => x.id === id && x.ownerId === actor.id);
-    if (!r) return { ok: false, error: 'not-found' };
+    if (!r) return notOwn(actor.id, id);
     if (limit === null) {
       const next = { ...r, limitAmount: null };
       rows = rows.map((x) => (x === r ? next : x));
@@ -151,6 +204,12 @@ const memory: LlmConnections = {
   },
   async limits(actor, at) {
     const out = new Map<string, LimitStatus>();
+    for (const s of shareRows) {
+      if (s.granteeId !== actor.id || s.limitAmount === null) continue;
+      const { start, end } = periodOf(at, s.limitPeriod, 'UTC');
+      const spent = spends.filter((x) => x.connectionId === s.connectionId && x.spenderId === actor.id && x.at >= start && x.at < end).reduce((n, x) => n + x.amount, 0);
+      out.set(s.connectionId, { amount: s.limitAmount, period: s.limitPeriod, currency: 'USD', spent, periodStart: start, resetsAt: end, reached: spent >= s.limitAmount });
+    }
     for (const r of rows) {
       if (r.ownerId !== actor.id || r.limitAmount === null) continue;
       const { start, end } = periodOf(at, r.limitPeriod, 'UTC');
@@ -165,10 +224,70 @@ const memory: LlmConnections = {
   async recordSpend() {
     throw new Error('не нужно адресам подключений');
   },
+  // Выдача (3.10) — те же правила, что в шве; настоящие — packages/db/src/llm-shares.integration.test.ts.
+  async shares(actor, id, at) {
+    const r = rows.find((x) => x.id === id && x.ownerId === actor.id);
+    if (!r) return notOwn(actor.id, id);
+    const { start, end } = periodOf(at, r.limitPeriod, 'UTC');
+    const spentBy = (who: string) =>
+      spends.filter((x) => x.connectionId === r.id && (x.spenderId ?? r.ownerId) === who && x.at >= start && x.at < end).reduce((n, x) => n + x.amount, 0);
+    return {
+      ok: true,
+      value: {
+        period: { period: r.limitPeriod, start, end },
+        own: { spent: spentBy(r.ownerId) },
+        shares: shareRows
+          .filter((s) => s.connectionId === r.id)
+          .map((s) => {
+            let limit: LimitStatus | null = null;
+            if (s.limitAmount !== null) {
+              const p = periodOf(at, s.limitPeriod, 'UTC');
+              const spent = spends.filter((x) => x.connectionId === r.id && x.spenderId === s.granteeId && x.at >= p.start && x.at < p.end).reduce((n, x) => n + x.amount, 0);
+              limit = { amount: s.limitAmount, period: s.limitPeriod, currency: 'USD', spent, periodStart: p.start, resetsAt: p.end, reached: spent >= s.limitAmount };
+            }
+            return { share: toShare(s), limit, spent: spentBy(s.granteeId) };
+          }),
+      },
+    };
+  },
+  async grant(actor, id, email) {
+    if (typeof email !== 'string' || !email.includes('@')) return { ok: false, error: 'bad-email' };
+    const r = rows.find((x) => x.id === id && x.ownerId === actor.id);
+    if (!r) return notOwn(actor.id, id);
+    const who = [...people].find((p) => emailOf(p) === email.trim().toLowerCase());
+    if (!who) return { ok: false, error: 'unknown-person' };
+    if (who === actor.id) return { ok: false, error: 'bad-email' };
+    const was = shareRows.find((s) => s.connectionId === id && s.granteeId === who);
+    if (was) return { ok: true, value: { share: toShare(was), created: false } };
+    const hasMain = rows.some((x) => x.ownerId === who && x.role === 'main') || shareRows.some((s) => s.granteeId === who && s.role === 'main');
+    const s: StoredShare = { connectionId: id, granteeId: who, role: hasMain ? null : 'main', limitAmount: null, limitPeriod: 'month' };
+    shareRows.push(s);
+    return { ok: true, value: { share: toShare(s), created: true } };
+  },
+  async revoke(actor, id, personId) {
+    const r = rows.find((x) => x.id === id && x.ownerId === actor.id);
+    if (!r) return notOwn(actor.id, id);
+    const s = shareRows.find((x) => x.connectionId === id && x.granteeId === personId);
+    if (!s) return { ok: false, error: 'not-found' };
+    shareRows = shareRows.filter((x) => x !== s);
+    return { ok: true, value: undefined };
+  },
+  async setPersonLimit(actor, id, personId, limit) {
+    const clean = limitOf(limit);
+    if (typeof clean === 'string') return { ok: false, error: clean };
+    const r = rows.find((x) => x.id === id && x.ownerId === actor.id);
+    if (!r) return notOwn(actor.id, id);
+    const s = shareRows.find((x) => x.connectionId === id && x.granteeId === personId);
+    if (!s) return { ok: false, error: 'not-found' };
+    if (clean.amount !== null && r.defaultModel !== null && !priceTable.has(`${r.provider}/${r.defaultModel}`)) return { ok: false, error: 'no-price' };
+    s.limitAmount = clean.amount;
+    if (clean.amount !== null) s.limitPeriod = clean.period;
+    return { ok: true, value: toShare(s) };
+  },
 };
 
 /** Расход по подключениям (пишет тест) и таблица цен в памяти (только Мастер правит, как в шве). */
-let spends: { connectionId: string; amount: number; at: Date }[] = [];
+let spends: { connectionId: string; amount: number; at: Date; spenderId?: string }[] = [];
 const priceTable = new Map<string, LlmPrice>();
 const prices: LlmPrices = {
   async canEdit(actor) {
@@ -284,6 +403,7 @@ afterAll(async () => {
 beforeEach(() => {
   keyState = 'open';
   rows = [];
+  shareRows = [];
   providerSeen.length = 0;
   publicSeen.length = 0;
   providerReply = ANTHROPIC_MODELS;
@@ -380,6 +500,8 @@ describe('подключения: добавить, список, удалить
         role: 'main',
         // Лимита трат нет (3.9).
         limit: null,
+        // Своё, не выданное (3.10).
+        shared: null,
         createdAt: '2026-12-21T07:00:00.000Z',
       },
     });
@@ -861,5 +983,145 @@ describe('таблица цен /api/llm-prices (3.9, договор #214 791998
     const r = await call('master', 'POST', PRICES, {});
     expect(r.status).toBe(405);
     expect(providerSeen).toHaveLength(0);
+  });
+});
+
+describe('выдача своего подключения другому (карточка 3.10, договор #220 7926529460)', () => {
+  const shareOk = async (owner: string, email: string) => {
+    const id = await addOk(owner);
+    const r = await call(owner, 'POST', `${API}/${id}/shares`, { email });
+    expect(r.status).toBe(201);
+    return id;
+  };
+
+  it('выдать по почте: 201, второй раз — 200 та же выдача; нет такого — 404 unknown-person; себе и не почта — 400 email', async () => {
+    const id = await addOk('employee:anna');
+    const r = await call('employee:anna', 'POST', `${API}/${id}/shares`, { email: ' Boris@Example.test ' });
+    expect(r.status).toBe(201);
+    expect(await r.json()).toEqual({
+      share: { person: { id: 'boris', email: 'boris@example.test' }, role: 'main', limit: null, createdAt: '2026-12-21T08:00:00.000Z' },
+    });
+    const again = await call('employee:anna', 'POST', `${API}/${id}/shares`, { email: 'boris@example.test' });
+    expect([again.status, ((await again.json()) as { share: { person: { id: string } } }).share.person.id]).toEqual([200, 'boris']);
+    const unknown = await call('employee:anna', 'POST', `${API}/${id}/shares`, { email: 'nobody@example.test' });
+    expect([unknown.status, await unknown.json()]).toEqual([404, { error: 'unknown-person' }]);
+    for (const email of ['anna@example.test', 42, '', 'без-собаки']) {
+      const bad = await call('employee:anna', 'POST', `${API}/${id}/shares`, { email });
+      expect([bad.status, await bad.json()], String(email)).toEqual([400, { error: 'bad-request', field: 'email' }]);
+    }
+    expect((await call('employee:anna', 'PUT', `${API}/${id}/shares`, {})).status).toBe(405);
+  });
+
+  it('получатель видит выданное с пометкой «от кого», без кусков ключа и адреса; ключа нет ни в одном ответе', async () => {
+    const id = await shareOk('employee:anna', 'boris@example.test');
+    const list = await call('employee:boris', 'GET', API);
+    const text = await list.text();
+    expect(text).not.toContain(KEY);
+    expect(text).not.toContain(KEY.slice(-4));
+    expect(JSON.parse(text)).toMatchObject({
+      connections: [{ id, keyLast4: null, baseUrl: null, role: 'main', limit: null, shared: { from: { id: 'anna', email: 'anna@example.test' } } }],
+    });
+    // Список моделей — можно (выбор модели в чате, 3.7); ключ уходит поставщику только в заголовке.
+    const models = await call('employee:boris', 'GET', `${API}/${id}/models`);
+    expect(models.status).toBe(200);
+    expect(await models.text()).not.toContain(KEY);
+    // У владельца своё — с последними знаками и без пометки.
+    expect(await (await call('employee:anna', 'GET', API)).json()).toMatchObject({ connections: [{ id, keyLast4: 'x8Qw', shared: null }] });
+  });
+
+  it('получатель не меняет чужое: удалить, модель, лимит, проверка, выдачи — 403 до чтения тела; посторонний — 404', async () => {
+    const id = await shareOk('employee:anna', 'boris@example.test');
+    const routes: [string, string][] = [
+      ['DELETE', `${API}/${id}`],
+      ['PUT', `${API}/${id}/default-model`],
+      ['PUT', `${API}/${id}/limit`],
+      ['DELETE', `${API}/${id}/limit`],
+      ['POST', `${API}/${id}/check`],
+      ['GET', `${API}/${id}/shares`],
+      ['POST', `${API}/${id}/shares`],
+      ['DELETE', `${API}/${id}/shares/boris`],
+      ['PUT', `${API}/${id}/shares/boris/limit`],
+      ['DELETE', `${API}/${id}/shares/boris/limit`],
+    ];
+    for (const [method, path] of routes) {
+      // Сломанное тело: право проверяется раньше, ответ — 403, не 400.
+      const r = await fetch(base + path, {
+        method,
+        headers: { ...cookie('employee:boris'), origin: base, 'Content-Type': 'application/json' },
+        ...(method === 'GET' || method === 'DELETE' ? {} : { body: '{не json' }),
+      });
+      expect([r.status, await r.json()], `${method} ${path}`).toEqual([403, { error: 'forbidden' }]);
+    }
+    for (const [method, path] of routes) {
+      const r = await call('employee:dina', method, path, method === 'GET' || method === 'DELETE' ? undefined : { email: 'x@example.test', amount: 1, model: 'm' });
+      expect(r.status, `${method} ${path}`).toBe(404);
+    }
+    expect((await call('employee:anna', 'GET', API)).status).toBe(200);
+    expect(rows).toHaveLength(1);
+  });
+
+  it('забрать право: 204, второй раз — 404; получатель больше не видит подключение', async () => {
+    const id = await shareOk('employee:anna', 'boris@example.test');
+    expect((await call('employee:anna', 'DELETE', `${API}/${id}/shares/boris`)).status).toBe(204);
+    expect((await call('employee:anna', 'DELETE', `${API}/${id}/shares/boris`)).status).toBe(404);
+    expect(await (await call('employee:boris', 'GET', API)).json()).toMatchObject({ connections: [] });
+    expect((await call('employee:boris', 'GET', `${API}/${id}/models`)).status).toBe(404);
+  });
+
+  it('лимит человеку: поставить, поменять период, снять; неверная сумма и неделя — 400; нет выдачи — 404; модель без цены — 409', async () => {
+    const id = await shareOk('employee:anna', 'boris@example.test');
+    const put = await call('employee:anna', 'PUT', `${API}/${id}/shares/boris/limit`, { amount: 5_000_000, period: 'day' });
+    expect(put.status).toBe(200);
+    expect(await put.json()).toMatchObject({ share: { person: { id: 'boris' }, limit: { amount: 5_000_000, period: 'day', currency: 'USD', spent: 0, reached: false } } });
+    // Получатель видит свой лимит в своём списке.
+    expect(await (await call('employee:boris', 'GET', API)).json()).toMatchObject({ connections: [{ id, limit: { amount: 5_000_000, period: 'day' } }] });
+    for (const [body, field] of [
+      [{ amount: 0 }, 'amount'],
+      [{ amount: 1.5 }, 'amount'],
+      [{ amount: '5' }, 'amount'],
+      [{ amount: 5, period: 'week' }, 'period'],
+    ] as const) {
+      const r = await call('employee:anna', 'PUT', `${API}/${id}/shares/boris/limit`, body);
+      expect([r.status, await r.json()], JSON.stringify(body)).toEqual([400, { error: 'bad-request', field }]);
+    }
+    expect((await call('employee:anna', 'PUT', `${API}/${id}/shares/dina/limit`, { amount: 5 })).status).toBe(404);
+    const off = await call('employee:anna', 'DELETE', `${API}/${id}/shares/boris/limit`);
+    expect([off.status, ((await off.json()) as { share: { limit: unknown } }).share.limit]).toEqual([200, null]);
+    rows = rows.map((r) => (r.id === id ? { ...r, defaultModel: 'claude-no-price' } : r));
+    const noPrice = await call('employee:anna', 'PUT', `${API}/${id}/shares/boris/limit`, { amount: 5 });
+    expect([noPrice.status, await noPrice.json()]).toEqual([409, { error: 'no-price', field: 'defaultModel' }]);
+  });
+
+  it('расход по каждому за текущий период: владелец и каждый получатель отдельно (Т02.15)', async () => {
+    const id = await shareOk('employee:anna', 'boris@example.test');
+    expect((await call('employee:anna', 'POST', `${API}/${id}/shares`, { email: 'dina@example.test' })).status).toBe(201);
+    const now = new Date();
+    spends = [
+      { connectionId: id, amount: 7, at: now },
+      { connectionId: id, amount: 3, at: now, spenderId: 'anna' },
+      { connectionId: id, amount: 11, at: now, spenderId: 'boris' },
+      { connectionId: id, amount: 100, at: new Date(now.getTime() - 400 * 86_400_000), spenderId: 'boris' },
+    ];
+    const r = await call('employee:anna', 'GET', `${API}/${id}/shares`);
+    expect(r.status).toBe(200);
+    const body = (await r.json()) as { period: { period: string; start: string; end: string }; own: { spent: number }; shares: { person: { id: string }; spent: number }[] };
+    expect(body.period.period).toBe('month');
+    expect(typeof body.period.start).toBe('string');
+    expect(body.own).toEqual({ spent: 10 });
+    expect(body.shares.map((s) => [s.person.id, s.spent])).toEqual([
+      ['boris', 11],
+      ['dina', 0],
+    ]);
+  });
+
+  it('предел выдач по почте: 30 в час на владельца, дальше 429 с Retry-After; другого владельца не трогает', async () => {
+    // Свой владелец: предел в памяти сервера общий на весь файл.
+    const id = await addOk('employee:rate1');
+    for (let i = 0; i < 30; i++) expect((await call('employee:rate1', 'POST', `${API}/${id}/shares`, { email: 'nobody@example.test' })).status).toBe(404);
+    const over = await call('employee:rate1', 'POST', `${API}/${id}/shares`, { email: 'boris@example.test' });
+    expect([over.status, await over.json()]).toEqual([429, { error: 'too-many' }]);
+    expect(Number(over.headers.get('retry-after'))).toBeGreaterThan(0);
+    const other = await addOk('employee:rate2');
+    expect((await call('employee:rate2', 'POST', `${API}/${other}/shares`, { email: 'boris@example.test' })).status).toBe(201);
   });
 });

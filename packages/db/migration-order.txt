@@ -18,3 +18,4 @@
 1797230000000_llm_connection_roles
 1797240000000_chat_model_choice
 1797250000000_llm_spend
+1797260000000_llm_shares

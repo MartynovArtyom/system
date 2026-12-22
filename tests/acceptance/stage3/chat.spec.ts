@@ -1529,7 +1529,8 @@ test('Т02.34, Т02.37, Т02.38: лимит достигнут — ответ о
   const stopped = await sendWithinLimit(page, chatId, marker('после лимита'));
   expect(stopped.status, `отправка при достигнутом лимите не принята (${stopped.text.slice(0, 200)})`).toBe(202);
   const sentBody = parse<Sent & { limit?: Limit }>(stopped);
-  expect(sentBody.limit, 'ответ отправки не несёт лимит: сумму, израсходованное, период').toEqual({
+  // Известные поля сравниваются точно; лишние поля не мешают: с 3.10 ответ несёт ещё scope (#220, 7926529460; #197, 7930949273).
+  expect(sentBody.limit, 'ответ отправки не несёт лимит: сумму, израсходованное, период').toMatchObject({
     amount: 1,
     period: 'month',
     currency: 'USD',

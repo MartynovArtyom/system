@@ -8,6 +8,7 @@ import type { Agent, Chat, LlmConnection, LlmConnections, SpendGate, SpendInput 
 import { createModelGateway, type ModelEvent, type ModelGateway } from './chats.js';
 import { createLlmService } from './llm-connections.js';
 import { RateLimiter } from './rate-limit.js';
+import type { ModelRequest as ModelAdapterRequest } from '@system/models';
 
 interface StubLog {
   model: string;
@@ -102,12 +103,12 @@ let stub: ReturnType<typeof providerStub>;
 let stubBase = '';
 
 function connection(id: string, defaultModel: string | null, createdAt: number, role: LlmConnection['role'] = null): LlmConnection {
-  return { id, provider: 'openai-compatible', name: id, baseUrl: stubBase, keyLast4: '0000', defaultModel, role, limitAmount: null, limitPeriod: 'month', createdAt: new Date(createdAt) };
+  return { id, provider: 'openai-compatible', name: id, baseUrl: stubBase, keyLast4: '0000', defaultModel, role, limitAmount: null, limitPeriod: 'month', shared: null, createdAt: new Date(createdAt) };
 }
 
 /** Лимит и цена (3.9) — подмена шва: по подключению; записи расхода — как их передал слой моделей. */
 const spend: { gate: (id: string, model: string) => SpendGate; recorded: SpendInput[] } = {
-  gate: () => ({ limit: null, priced: true }),
+  gate: () => ({ limit: null, priced: true, scope: 'connection' as const, hidden: false }),
   recorded: [],
 };
 
@@ -154,7 +155,7 @@ const agent = (over: Partial<Agent> = {}): Agent => ({ id: 'agent-1', ownerId: A
 async function collect(g: ModelGateway, target: { connectionId: string; provider: 'openai-compatible'; model: string }, signal = new AbortController().signal): Promise<ModelEvent[]> {
   const call = await g.open(ACTOR, target);
   const out: ModelEvent[] = [];
-  for await (const ev of call({ system: 'Подсказка Системы', messages: [{ role: 'person', parts: [{ type: 'text', text: 'Привет' }] }] }, signal)) out.push(ev);
+  for await (const ev of call({ system: 'Подсказка Системы', messages: [{ role: 'person', parts: [{ type: 'text', text: 'Привет' }] }], cache: false }, signal)) out.push(ev);
   return out;
 }
 
@@ -252,14 +253,14 @@ describe('проверка выбора модели (3.7) через насто
   it('подключение с лимитом и модель без цены — no-price, без обращения к поставщику (3.9); без лимита цена не нужна', async () => {
     const LIMIT = { amount: 5, period: 'month' as const, currency: 'USD' as const, spent: 0, periodStart: new Date(0), resetsAt: new Date(0), reached: false };
     try {
-      spend.gate = (id) => (id === 'c1' ? { limit: LIMIT, priced: false } : { limit: null, priced: false });
+      spend.gate = (id) => (id === 'c1' ? { limit: LIMIT, priced: false, scope: 'connection' as const, hidden: false } : { limit: null, priced: false, scope: 'connection' as const, hidden: false });
       const before = modelLists.count;
       const g = gateway([connection('c1', null, 1), connection('c2', null, 2)]);
       expect(await g.check(ACTOR, 'c1', 'stub-fast')).toBe('no-price');
       expect(modelLists.count).toBe(before);
       expect(await g.check(ACTOR, 'c2', 'stub-fast')).toBe('ok');
     } finally {
-      spend.gate = () => ({ limit: null, priced: true });
+      spend.gate = () => ({ limit: null, priced: true, scope: 'connection' as const, hidden: false });
     }
   });
 });
@@ -267,7 +268,7 @@ describe('проверка выбора модели (3.7) через насто
 describe('лимит и учёт расхода через слой моделей (3.9, договор #214 7919982824)', () => {
   it('spend — состояние лимита и цена шва; удалённое подключение — 409 no-connection', async () => {
     const g = gateway([connection('c1', 'stub-fast', 1)]);
-    expect(await g.spend(ACTOR, { connectionId: 'c1', provider: 'openai-compatible', model: 'stub-fast' }, new Date())).toEqual({ limit: null, priced: true });
+    expect(await g.spend(ACTOR, { connectionId: 'c1', provider: 'openai-compatible', model: 'stub-fast' }, new Date())).toEqual({ limit: null, priced: true, scope: 'connection' as const, hidden: false });
     await expect(g.spend(ACTOR, { connectionId: 'gone', provider: 'openai-compatible', model: 'stub-fast' }, new Date())).rejects.toMatchObject({
       status: 409,
       body: { error: 'no-connection' },
@@ -295,6 +296,43 @@ describe('лимит и учёт расхода через слой моделе
   });
 });
 
+describe('выданное подключение через слой моделей (3.10, договор #220 7926529460)', () => {
+  // Шов отдаёт выданное в списке человека; ключ расшифрован ключом владельца (шов), сюда приходит как у своего.
+  const shared = (): LlmConnection => ({ ...connection('s1', 'stub-fast', 5, 'main'), keyLast4: null, shared: { from: { id: 'owner', email: 'owner@example.invalid' } } });
+
+  it('выбор чата выданным подключением, основное выданное — умолчание; проверка выбора идёт к поставщику', async () => {
+    const g = gateway([shared()]);
+    expect(await g.pick(ACTOR, chat({ connectionId: 's1', model: 'stub-fast' }), undefined)).toEqual({
+      ok: true,
+      target: { connectionId: 's1', provider: 'openai-compatible', model: 'stub-fast' },
+    });
+    expect(await g.pick(ACTOR, chat(), undefined)).toMatchObject({ ok: true, target: { connectionId: 's1', model: 'stub-fast' } });
+    expect(await g.check(ACTOR, 's1', 'stub-fast')).toBe('ok');
+  });
+
+  it('забрали право — выбор чата с этим подключением: no-connection, к умолчанию Система сама не уходит', async () => {
+    const g = gateway([connection('c1', 'stub-fast', 1, 'main')]);
+    expect(await g.pick(ACTOR, chat({ connectionId: 's1', model: 'stub-fast' }), undefined)).toEqual({ ok: false, error: 'no-connection' });
+    expect(await g.check(ACTOR, 's1', 'stub-fast')).toBe('unknown-connection');
+  });
+
+  it('spend отдаёт, чей лимит (scope) и скрыты ли суммы, как шов', async () => {
+    const LIMIT = { amount: 5, period: 'day' as const, currency: 'USD' as const, spent: 5, periodStart: new Date(0), resetsAt: new Date(0), reached: true };
+    try {
+      spend.gate = () => ({ limit: LIMIT, priced: true, scope: 'connection' as const, hidden: true });
+      const g = gateway([shared()]);
+      expect(await g.spend(ACTOR, { connectionId: 's1', provider: 'openai-compatible', model: 'stub-fast' }, new Date())).toEqual({
+        limit: LIMIT,
+        priced: true,
+        scope: 'connection',
+        hidden: true,
+      });
+    } finally {
+      spend.gate = () => ({ limit: null, priced: true, scope: 'connection' as const, hidden: false });
+    }
+  });
+});
+
 describe('поток через настоящий адаптер 3.2', () => {
   it('куски текста, итог done с частями и расходом; подсказка — сообщение system, инструментов нет', async () => {
     const events = await collect(gateway([connection('c1', 'stub-fast', 1)]), { connectionId: 'c1', provider: 'openai-compatible', model: 'stub-fast' });
@@ -313,7 +351,7 @@ describe('поток через настоящий адаптер 3.2', () => {
     const g = gateway([connection('c1', 'stub-slow', 1)]);
     const call = await g.open(ACTOR, { connectionId: 'c1', provider: 'openai-compatible', model: 'stub-slow' });
     const events: ModelEvent[] = [];
-    for await (const ev of call({ system: 's', messages: [{ role: 'person', parts: [{ type: 'text', text: 'Долго' }] }] }, abort.signal)) {
+    for await (const ev of call({ system: 's', messages: [{ role: 'person', parts: [{ type: 'text', text: 'Долго' }] }], cache: false }, abort.signal)) {
       events.push(ev);
       if (events.length === 3) abort.abort();
     }
@@ -380,5 +418,30 @@ describe('к другому поставщику Система сама не у
     const events = await collect(g, { connectionId: 'second', provider: 'openai-compatible', model: 'stub-fast' });
     expect(events.at(-1)).toMatchObject({ type: 'done' });
     expect(stub.hits).toEqual(['sk-stub-good-second']);
+  });
+});
+
+describe('метка кэша (3.12): сервер чата передаёт cache адаптеру как есть', () => {
+  it('cache: true доходит до адаптера, cache: false — поля нет', async () => {
+    const seen: ModelAdapterRequest[] = [];
+    const adapter = {
+      provider: 'anthropic',
+      check: async () => undefined,
+      listModels: async () => [],
+      async *stream(r: ModelAdapterRequest) {
+        seen.push(r);
+        yield { type: 'done' as const, parts: [], usage: { inputUnits: 1, outputUnits: 1, extra: null }, finish: 'end' as const };
+      },
+    };
+    const llm = { adapterFor: async () => adapter, defaultFor: async () => { throw new Error('not used'); } } as unknown as Parameters<typeof createModelGateway>[1];
+    const g = createModelGateway({ list: async () => [] } as unknown as Parameters<typeof createModelGateway>[0], llm);
+    const target = { connectionId: 'c1', provider: 'anthropic' as const, model: 'claude-test' };
+    for (const cache of [true, false]) {
+      const call = await g.open(ACTOR, target);
+      for await (const ev of call({ system: 's', messages: [{ role: 'person', parts: [{ type: 'text', text: 'Привет' }] }], cache }, new AbortController().signal)) void ev;
+    }
+    expect(seen[0]?.cache).toBe(true);
+    expect(seen[0]?.messages[0]).toEqual({ role: 'system', parts: [{ type: 'text', text: 's' }] });
+    expect(seen[1] && 'cache' in seen[1]).toBe(false);
   });
 });
