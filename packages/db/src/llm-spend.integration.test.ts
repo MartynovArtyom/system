@@ -168,6 +168,31 @@ describe.skipIf(url === '')('учёт расхода, цены и лимит н�
     expect((await llm.limits(ANNA, at)).get(id)).toMatchObject({ spent: 1021, reached: false });
   });
 
+  it('OpenAI: запись в кеш идёт по своей цене, ниже и выше порога, и считается в лимит (3.29)', async () => {
+    const id = await connection(ANNA, 'openai', 'gpt-6.2-sol');
+    // gpt-6.2-sol: вход 2 000 000, из кеша 100 000, запись 2 500 000, выход 10 000 000; выше 272 000 — 4 000 000, 200 000, 5 000 000, 15 000 000.
+    await llm.setLimit(ANNA, id, { amount: 15_000, period: 'day' });
+    const at = new Date('2026-12-22T12:00:00.000Z');
+    const usage = { input: 10_000, output: 100, extra: { prompt_tokens_details: { cached_tokens: 4000, cache_write_tokens: 5000 } } };
+    // 1000×2 + 4000×0,1 + 5000×2,5 + 100×10 = 2000 + 400 + 12 500 + 1000 = 15 900. Без учёта записи было бы 13 400 — ниже лимита.
+    expect(await spend(id, 'openai', 'gpt-6.2-sol', { usage, at })).toEqual({ ok: true, value: { amount: 15_900, estimated: false } });
+    const row = await admin.query('SELECT "inputUnits", "cachedUnits", "cacheWriteUnits", "outputUnits", "price" FROM "llm_spend" WHERE "connectionId" = $1', [id]);
+    expect(row.rows).toEqual([
+      { inputUnits: '1000', cachedUnits: '4000', cacheWriteUnits: '5000', outputUnits: '100', price: { input: 2_000_000, output: 10_000_000, cachedInput: 100_000, cacheWrite: 2_500_000, tier: false } },
+    ]);
+    expect(await llm.spendStatus(ANNA, id, 'gpt-6.2-sol', at)).toMatchObject({ ok: true, value: { limit: { amount: 15_000, spent: 15_900, reached: true } } });
+    // Порог сравнивается со входом целиком (272 001 = 1 + 72 000 + 200 000): 4 + 14 400 + 1 000 000 + 1500.
+    const long = { input: 272_001, output: 100, extra: { prompt_tokens_details: { cached_tokens: 72_000, cache_write_tokens: 200_000 } } };
+    expect(await spend(id, 'openai', 'gpt-6.2-sol', { usage: long, at })).toEqual({ ok: true, value: { amount: 1_015_904, estimated: false } });
+  });
+
+  it('OpenAI: цены записи в таблице нет — запись идёт по цене входа (3.29)', async () => {
+    const id = await connection(ANNA, 'openai');
+    // gpt-5.4-mini: вход 750 000, выход 4 500 000; запись у моделей до GPT-5.6 бесплатна. (1000×750 000 + 100×4 500 000)/1e6 = 1200.
+    const usage = { input: 1000, output: 100, extra: { prompt_tokens_details: { cached_tokens: 0, cache_write_tokens: 900 } } };
+    expect(await spend(id, 'openai', 'gpt-5.4-mini', { usage })).toEqual({ ok: true, value: { amount: 1200, estimated: false } });
+  });
+
   it('без расхода от поставщика — оценка по знакам / 3, estimated; отказ до потока — 0; Anthropic с входом без выхода — оценивается выход', async () => {
     const id = await connection(ANNA, 'anthropic');
     // claude-sonnet-5-5: вход 2 000 000, выход 10 000 000. 30 знаков → 10, 9 знаков → 3: (20 000 000 + 30 000 000)/1e6 = 50.

@@ -96,7 +96,8 @@ const obj = (v: JsonValue | undefined): { readonly [key: string]: JsonValue } =>
 
 /**
  * Единицы ответа по видам цены (договор, п. 2). Anthropic: вход без кеша, чтение и запись кеша — отдельными полями.
- * OpenAI и «совместимый»: кеш входит в prompt_tokens. Google: кеш входит в promptTokenCount, размышления
+ * OpenAI и «совместимый»: чтение и запись кеша входят в prompt_tokens; вход = из кеша + запись + обычный
+ * (3.29, #262), поэтому запись не больше остатка после чтения и ни одна единица не считается дважды. Google: кеш входит в promptTokenCount, размышления
  * (thoughtsTokenCount) в candidatesTokenCount не входят, а оплачиваются как выход.
  */
 export function unitsOf(provider: LlmProvider, usage: ProviderUsage): SpendUnits {
@@ -110,8 +111,10 @@ export function unitsOf(provider: LlmProvider, usage: ProviderUsage): SpendUnits
     const cached = Math.min(input, num(extra['cachedContentTokenCount']));
     return { input: input - cached, cached, cacheWrite: 0, output: output + num(extra['thoughtsTokenCount']) };
   }
-  const cached = Math.min(input, num(obj(extra['prompt_tokens_details'])['cached_tokens']));
-  return { input: input - cached, cached, cacheWrite: 0, output };
+  const details = obj(extra['prompt_tokens_details']);
+  const cached = Math.min(input, num(details['cached_tokens']));
+  const cacheWrite = Math.min(input - cached, num(details['cache_write_tokens']));
+  return { input: input - cached - cacheWrite, cached, cacheWrite, output };
 }
 
 /** Оценка единиц, когда поставщик расхода не вернул (договор, п. 3): знаки / 3 с округлением вверх. */
