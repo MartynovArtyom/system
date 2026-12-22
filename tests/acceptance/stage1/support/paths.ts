@@ -18,6 +18,8 @@ export const HOME_TILES = '/home/tiles';
 export const CABINET = '/cabinet';
 /** Комп в кабинете (заглушка с входами в общие чаты, проекты, создание процессов). */
 export const CABINET_COMP = '/cabinet/comp';
+/** Э21 Стол в кабинете: непрочитанные ответы агентов (карточка 4.2, #247, 7944376979). */
+export const CABINET_DESK = '/cabinet/desk';
 /** Полка в кабинете (пустой список сохранённых скиллов). */
 export const CABINET_SHELF = '/cabinet/shelf';
 /** Э95 Настройки кабинета. */

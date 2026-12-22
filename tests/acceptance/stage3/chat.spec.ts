@@ -5,7 +5,7 @@ import { baseUrl, ensureInstalled, readState, withMasterCredentials, writeState,
 import { signInAsInvitedUser } from '../stage1/support/people';
 import { allowUpload } from '../stage5/support/roles';
 import { fileApi, uploadFile, uploadOk, type Uploaded } from '../stage5/support/files';
-import { CABINET_COMP, SYSTEM_SERVICES } from '../stage1/support/paths';
+import { CABINET_COMP, CABINET_DESK, HOME, SYSTEM_SERVICES } from '../stage1/support/paths';
 import { signInAsMaster } from '../stage1/support/session';
 import {
   addConnection,
@@ -3888,6 +3888,311 @@ test('Т14.06: уведомления безопасности — слишко�
     for (const secret of [password, ...codes]) expect(text.includes(secret), 'в уведомлениях пароль или запасной код').toBe(false);
     expect((await noticesOf(other, '?kind=system&limit=100')).filter((n) => n.code?.startsWith('security.')), 'уведомление безопасности пришло не Мастеру').toEqual([]);
   });
+});
+
+// --- Экран: центр уведомлений, стол, чат уведомлений и отметки в «Комп» (4.2) ---
+// Метки — #247, комментарий 7944376979; решение тимлида 7944389002; объём — #246, 7944389441. Тесты (а)–(и) перечня и
+// отметка tile-unread. Счётчик экран перечитывает при переходе и раз в 15 с — отсюда ожидания COUNT_WAIT. Система могла
+// прислать Мастеру событие безопасности из соседнего файла, поэтому его число на кнопке сверяется со счётчиками сервера.
+// Групп «Ждёт вашего действия» и упоминаний в фильтре на этапе 4 нет (решение, пп. 1 и 2), у закреплённого отметки нет (п. 4).
+
+const LEAVE_STUB = 'stub-leave';
+const LEAVE_STEPS = 40; // около 10 с: человек уходит в начале ответа, больше чем за 5 с до его конца
+const COUNT_WAIT = { timeout: 25_000 };
+
+const compChat = (page: Page, id: string) => page.locator(`[data-testid="comp-chat"][data-id="${id}"]`);
+const noticeRow = (page: Page, messageId: string) => page.locator(`[data-testid="notification"][data-message="${messageId}"]`);
+const deskCard = (page: Page, messageId: string) => page.locator(`[data-testid="desk-card"][data-message="${messageId}"]`);
+
+/** Число на кнопке «Уведомления» — сумма счётчиков сервера; при нуле числа нет. */
+async function expectBadge(page: Page, what: string): Promise<void> {
+  await expect
+    .poll(
+      async () => {
+        const { answers, system } = await countersOf(page);
+        const shown = await page.getByTestId('nav-notifications').getAttribute('data-count');
+        const texts = await page.getByTestId('nav-notifications').getByTestId('notifications-count').allInnerTexts();
+        const total = answers + system;
+        return shown === String(total) && texts.join('|').trim() === (total === 0 ? '' : total > 99 ? '99+' : String(total));
+      },
+      { message: `${what}: число на кнопке «Уведомления» не равно счётчикам сервера`, ...COUNT_WAIT },
+    )
+    .toBe(true);
+}
+
+async function openCenter(page: Page): Promise<Locator> {
+  await page.getByTestId('nav-notifications').click();
+  const panel = page.getByTestId('notifications-panel');
+  await expect(panel, 'центр уведомлений не открылся').toBeVisible();
+  return panel;
+}
+
+/** Открыт чат chatId, а сообщение messageId подсвечено (переход из уведомления). */
+async function expectOpenedAt(page: Page, chatId: string, messageId: string, from: string): Promise<void> {
+  await expect(page.getByTestId('chat-page'), `${from}: открылся не тот чат`).toHaveAttribute('data-chat-id', chatId, { timeout: 15_000 });
+  await expect(messageById(page, messageId), `${from}: сообщение с ответом не подсвечено`).toHaveAttribute('data-focus', 'true', { timeout: 15_000 });
+}
+
+test('Т14.01: ответ закончился, пока человек на другом экране, — у этого чата в «Комп» отметка непрочитанного, у других нет; открыл чат — отметка погасла', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(LEAVE_STUB, { steps: LEAVE_STEPS });
+  await masterWithStub(page, browser, stubA, LEAVE_STUB);
+  const quiet = await createChatApi(page);
+  const chatId = await createChatApi(page);
+  await page.goto(chatPage(chatId));
+  await sendUi(page, marker('ухожу'));
+  await expect(messages(page, 'agent').last().getByTestId('chat-message-text'), 'ответ не начался').toContainText('слово 1', { timeout: 10_000 });
+  await page.goto(CABINET_COMP);
+  await expect(compChat(page, chatId).getByTestId('comp-chat-unread'), 'у чата с готовым ответом нет отметки непрочитанного').toHaveText('1', { timeout: 40_000 });
+  await expect(compChat(page, chatId)).toHaveAttribute('data-unread', '1');
+  await expect(compChat(page, quiet), 'второго чата нет в списке').toHaveCount(1);
+  await expect(compChat(page, quiet).getByTestId('comp-chat-unread'), 'отметка непрочитанного у чата без нового').toHaveCount(0);
+
+  await compChat(page, chatId).click();
+  await expect(messages(page, 'agent').last(), 'ответа нет в чате').toHaveAttribute('data-status', 'done', { timeout: 15_000 });
+  await expect.poll(() => unreadOf(page, chatId), { message: 'открытый чат остался непрочитанным' }).toBe(0);
+  await page.goto(CABINET_COMP);
+  await expect(compChat(page, chatId), 'чата нет в списке').toHaveAttribute('data-unread', '0', { timeout: 15_000 });
+  await expect(compChat(page, chatId).getByTestId('comp-chat-unread'), 'отметка осталась после открытия чата').toHaveCount(0);
+});
+
+test('Т14.02, Т14.01: новый ответ — строка в центре уведомлений и число на кнопке; клик открывает чат на этом сообщении, и ответ гаснет на столе, в «Комп», в счётчике и во второй вкладке', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(BRIEF_STUB, { steps: BRIEF_STEPS });
+  await masterWithStub(page, browser, stubA, BRIEF_STUB);
+  await readAllNotices(page);
+  const second = await page.context().newPage();
+  await second.goto(HOME);
+  await expect(second.getByTestId('nav-notifications'), 'в коридоре нет кнопки «Уведомления»').toBeVisible({ timeout: 15_000 });
+  const chatId = await createChatApi(page);
+  const messageId = await askAndLeave(page, chatId, marker('в центр'));
+
+  await page.goto(HOME);
+  await expectBadge(page, 'новый ответ');
+  await expectBadge(second, 'новый ответ во второй вкладке');
+  const panel = await openCenter(page);
+  await expect(panel, 'центр уведомлений — не диалог').toHaveAttribute('role', 'dialog');
+  const row = noticeRow(page, messageId);
+  await expect(row, 'в центре уведомлений нет строки о новом ответе').toBeVisible({ timeout: 10_000 });
+  await expect(row).toHaveAttribute('data-code', 'answer.ready');
+  await expect(row, 'новая строка показана прочитанной').toHaveAttribute('data-read', 'false');
+  await row.click();
+  await expectOpenedAt(page, chatId, messageId, 'из центра');
+  await expect(panel, 'центр остался открыт после перехода').toHaveCount(0);
+
+  await expectBadge(page, 'ответ открыт');
+  await expectBadge(second, 'ответ открыт в первой вкладке');
+  expect((await countersOf(page)).answers, 'открытый ответ остался в счётчике').toBe(0);
+  await page.goto(CABINET_COMP);
+  await expect(compChat(page, chatId).getByTestId('comp-chat-unread'), 'в «Комп» отметка открытого ответа').toHaveCount(0);
+  await page.goto(CABINET_DESK);
+  await expect(page.getByTestId('desk-empty'), 'открытый ответ остался на столе').toBeVisible({ timeout: 15_000 });
+});
+
+test('Т04.25, Т14.03: новый ответ виден на столе кабинета и числом на плитке «Мой кабинет»; клик открывает чат на сообщении, второй копии на столе не остаётся', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  stubA.addModel(BRIEF_STUB, { steps: BRIEF_STEPS });
+  await masterWithStub(page, browser, stubA, BRIEF_STUB);
+  await readAllNotices(page);
+  const chatId = await createChatApi(page);
+  const messageId = await askAndLeave(page, chatId, marker('на стол'));
+  await page.goto(HOME);
+  await expect(page.getByTestId('tile-cabinet').getByTestId('tile-unread'), 'на плитке «Мой кабинет» нет числа новых ответов').toHaveText('1', COUNT_WAIT);
+
+  await page.getByTestId('tile-cabinet').click();
+  await page.getByTestId('cabinet-desk').click();
+  await expect(page.getByTestId('screen-desk'), 'стол не открылся').toBeVisible({ timeout: 15_000 });
+  expect(pathOf(page), 'стол не по своему адресу').toBe(CABINET_DESK);
+  const card = deskCard(page, messageId);
+  await expect(card, 'нового ответа нет на столе').toBeVisible({ timeout: 10_000 });
+  await expect(page.getByTestId('desk-card'), 'на столе не один новый ответ').toHaveCount(1);
+  expect(await card.innerText(), 'на столе лежит копия ответа').not.toContain('слово 1');
+  await card.click();
+  await expectOpenedAt(page, chatId, messageId, 'со стола');
+  await expect.poll(async () => (await countersOf(page)).answers, { message: 'открытый со стола ответ не прочитан' }).toBe(0);
+
+  await page.goto(CABINET_DESK);
+  await expect(page.getByTestId('desk-empty'), 'после открытия стол не пуст').toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('desk-card')).toHaveCount(0);
+  await page.goto(HOME);
+  await expect(page.getByTestId('tile-cabinet')).toBeVisible();
+  await expect(page.getByTestId('tile-unread'), 'на плитке осталась отметка').toHaveCount(0, COUNT_WAIT);
+});
+
+test('Т14.04, Т14.06: чат уведомлений стоит в «Комп» отдельной строкой; выдали доступ к ключу — событие в нём и строкой «Системные» в центре, но не среди ответов и не на столе', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { conn } = await masterWithKey(page, browser);
+  await asGrantee(browser, async (other, email) => {
+    await readAllNotices(other);
+    const home = await noticeHome(other);
+    await shareWith(page, conn.id, email);
+
+    await other.goto(CABINET_COMP);
+    const line = other.getByTestId('comp-notifications');
+    await expect(line, 'в «Комп» нет строки чата уведомлений').toHaveAttribute('data-id', home.chatId, { timeout: 15_000 });
+    await expect(line, 'у чата уведомлений нет непрочитанного').toHaveAttribute('data-unread', '1', COUNT_WAIT);
+    await expect(compChat(other, home.chatId), 'чат уведомлений стоит среди рабочих чатов').toHaveCount(0);
+    await expect(agentRow(other, home.agentId), 'агент уведомлений стоит среди рабочих агентов').toHaveCount(0);
+
+    const panel = await openCenter(other);
+    const system = panel.getByTestId('notifications-system');
+    await expect(system, 'в центре нет числа системных уведомлений').toHaveAttribute('data-count', '1', COUNT_WAIT);
+    await expect(panel.getByTestId('notification').and(other.locator('[data-code^="llm-"]')), 'системное событие стоит среди ответов').toHaveCount(0);
+    await system.click();
+    await expect(other.getByTestId('chat-page'), '«Системные» ведут не в чат уведомлений').toHaveAttribute('data-chat-id', home.chatId, { timeout: 15_000 });
+    await expect(other.getByTestId('chat-page')).toHaveAttribute('data-system', 'notifications');
+    const event = other.locator('[data-testid="chat-event"][data-code="llm-access.granted"]').last();
+    await expect(event, 'в чате уведомлений нет события о доступе').toContainText(conn.name ?? '');
+    await expect.poll(async () => (await countersOf(other)).system, { message: 'открытое системное уведомление не погасло' }).toBe(0);
+    await other.getByTestId('chat-message').filter({ has: other.locator('[data-code="llm-access.granted"]') }).last().getByTestId('chat-event-link').click();
+    await expect.poll(() => pathOf(other), { message: 'ссылка события ведёт не к подключениям' }).toBe(SETTINGS_MODELS);
+    await other.goto(CABINET_DESK);
+    await expect(other.getByTestId('screen-desk')).toBeVisible({ timeout: 15_000 });
+    await expect(other.locator('[data-testid="desk-card"][data-code^="llm-"]'), 'системное уведомление лежит на столе').toHaveCount(0);
+  });
+});
+
+/** Поставить человеку язык на время fn и вернуть прежний. */
+async function inLanguage(page: Page, language: string, fn: () => Promise<void>): Promise<void> {
+  const was = parse<{ language?: string }>(await browserFetch(page, '/api/me')).language ?? 'en';
+  const put = async (l: string) => expect((await browserFetch(page, '/api/me/language', { method: 'PUT', ...json({ language: l }) })).status, `язык ${l} не записан`).toBe(200);
+  await put(language);
+  try {
+    await fn();
+  } finally {
+    await put(was);
+  }
+}
+
+test('Т14.04: в чате уведомлений событие написано на языке человека, на своё сообщение — пояснение, что здесь не отвечают; модели и настроек у агента уведомлений нет', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { conn } = await masterWithKey(page, browser);
+  await asGrantee(browser, async (other, email) => {
+    const home = await noticeHome(other);
+    await shareWith(page, conn.id, email);
+    const texts: string[] = [];
+    for (const language of ['en', 'uk']) {
+      await inLanguage(other, language, async () => {
+        await other.goto(chatPage(home.chatId));
+        await expect.poll(() => other.evaluate(() => document.documentElement.lang), { message: `страница не на языке ${language}` }).toBe(language);
+        const event = other.locator('[data-testid="chat-event"][data-code="llm-access.granted"]').last();
+        await expect(event, `${language}: события нет в чате`).toBeVisible({ timeout: 15_000 });
+        texts.push((await event.innerText()).trim());
+      });
+    }
+    expect(texts[0], 'событие одинаково по-английски и по-украински').not.toBe(texts[1]);
+    expect(texts[1], 'украинский текст события не кириллицей').toMatch(/[а-яіїєґ]{3,}/i);
+    expect(texts.join('\n'), 'в тексте события виден код').not.toContain('llm-access.granted');
+
+    await expect(other.getByTestId('chat-page'), 'у чата уведомлений нет признака').toHaveAttribute('data-system', 'notifications');
+    await expect(other.getByTestId('chat-model'), 'в чате уведомлений выбор модели').toHaveCount(0);
+    const text = marker('кто здесь');
+    await sendUi(other, text);
+    await expect(messages(other, 'person').last().getByTestId('chat-message-text'), 'своего сообщения нет в чате уведомлений').toHaveText(text);
+    await expect(other.locator('[data-testid="chat-event"][data-code="chat.notifications-only"]').last(), 'нет пояснения, что здесь не отвечают').toBeVisible({ timeout: 10_000 });
+
+    await other.goto(agentPage(home.agentId));
+    await expect(other.getByTestId('agent-system'), 'на странице агента уведомлений нет пояснения').toBeVisible({ timeout: 15_000 });
+    for (const field of ['agent-name', 'agent-prompt']) await expect(other.getByTestId(field), `у агента уведомлений поле ${field}`).toHaveCount(0);
+  });
+});
+
+test('Т14.02: ответ, законченный на глазах, в уведомления не попадает; закончился при скрытой вкладке — попадает и гаснет, когда вкладка снова видна', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(LEAVE_STUB, { steps: LEAVE_STEPS });
+  await masterWithStub(page, browser, stubA, LEAVE_STUB);
+  await readAllNotices(page);
+  // До этой метки кнопки нет — тест с пометкой падает здесь, а не на долгих ожиданиях ниже.
+  await page.goto(HOME);
+  await expect(page.getByTestId('nav-notifications'), 'в коридоре нет кнопки «Уведомления»').toBeVisible({ timeout: 15_000 });
+  const chatId = await createChatApi(page);
+  await page.goto(chatPage(chatId));
+  await sendUi(page, marker('смотрю на экран'));
+  await expect(messages(page, 'agent').last(), 'ответ не завершён').toHaveAttribute('data-status', 'done', { timeout: 25_000 });
+  expect(await countersOf(page), 'ответ, законченный на глазах, стал уведомлением').toMatchObject({ answers: 0 });
+
+  // Вкладку прячем признаком страницы: окно браузера в тестах скрыть нечем.
+  const setHidden = (hidden: boolean) =>
+    page.evaluate((h) => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (h ? 'hidden' : 'visible') });
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => h });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, hidden);
+  await sendUi(page, marker('вкладку скрыл'));
+  await expect(messages(page, 'agent').last().getByTestId('chat-message-text'), 'ответ не начался').toContainText('слово 1', { timeout: 10_000 });
+  await setHidden(true);
+  await expect.poll(async () => (await countersOf(page)).answers, { message: 'ответ при скрытой вкладке не стал уведомлением', timeout: 25_000 }).toBe(1);
+  await setHidden(false);
+  await expect.poll(async () => (await countersOf(page)).answers, { message: 'вкладка снова видна, а ответ остался непрочитанным', timeout: 15_000 }).toBe(0);
+});
+
+test('Т14.02: в центре уведомлений фильтр «Непрочитанные» и «Отметить всё прочитанным» — после неё непрочитанных нет ни в центре, ни на кнопке, а в общем списке строки остались', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  stubA.addModel(BRIEF_STUB, { steps: BRIEF_STEPS });
+  await masterWithStub(page, browser, stubA, BRIEF_STUB);
+  await readAllNotices(page);
+  const old = await askAndLeave(page, await createChatApi(page), marker('прочитанный'));
+  await expect.poll(async () => (await noticesOf(page, '?kind=answer&unread=1')).length).toBe(1);
+  await readAllNotices(page);
+  const fresh = await askAndLeave(page, await createChatApi(page), marker('непрочитанный'));
+  await expect.poll(async () => (await countersOf(page)).answers).toBe(1);
+
+  await page.goto(HOME);
+  const panel = await openCenter(page);
+  await expect(noticeRow(page, old), 'прочитанной строки нет в общем списке').toHaveAttribute('data-read', 'true', { timeout: 10_000 });
+  await expect(noticeRow(page, fresh)).toHaveAttribute('data-read', 'false');
+  const unreadFilter = panel.getByTestId('notifications-filter-unread');
+  await unreadFilter.click();
+  await expect(unreadFilter, 'фильтр не нажат').toHaveAttribute('aria-pressed', 'true');
+  await expect(noticeRow(page, old), 'в непрочитанных прочитанная строка').toHaveCount(0);
+  await expect(noticeRow(page, fresh), 'в непрочитанных нет новой строки').toHaveCount(1);
+
+  await panel.getByTestId('notifications-read-all').click();
+  await expect(panel.getByTestId('notifications-empty'), 'после «Отметить всё» непрочитанные не пусты').toBeVisible({ timeout: 10_000 });
+  await expectBadge(page, 'после «Отметить всё»');
+  expect((await countersOf(page)).answers, '«Отметить всё» не дошло до сервера').toBe(0);
+  await panel.getByTestId('notifications-filter-all').click();
+  for (const id of [old, fresh]) await expect(noticeRow(page, id), 'строка пропала из общего списка').toHaveAttribute('data-read', 'true', { timeout: 10_000 });
+  await page.keyboard.press('Escape');
+  await expect(panel, 'Esc не закрыл центр').toHaveCount(0);
+});
+
+test('Т14.02, Т04.25: на телефоне 390 px по-украински центр уведомлений, стол, чат уведомлений и «Комп» с отметкой — без боковой прокрутки', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(BRIEF_STUB, { steps: BRIEF_STEPS });
+  const { conn } = await masterWithKey(page, browser, BRIEF_STUB);
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  try {
+    const phone = await ctx.newPage();
+    const { email } = await signInAsInvitedUser(phone, browser);
+    await shareWith(page, conn.id, email);
+    const home = await noticeHome(phone);
+    const chatId = await createChatApi(phone);
+    const messageId = await askAndLeave(phone, chatId, marker('дуже довга назва відповіді для вузького екрана'));
+    await inLanguage(phone, 'uk', async () => {
+      const uk = async (where: string) => {
+        await expect.poll(() => phone.evaluate(() => document.documentElement.lang), { message: `${where}: страница не по-украински` }).toBe('uk');
+        await expectNoSideScroll(phone, where);
+      };
+      await phone.goto(CABINET_COMP);
+      await expect(compChat(phone, chatId).getByTestId('comp-chat-unread'), 'в «Комп» нет отметки').toBeVisible(COUNT_WAIT);
+      await uk('«Комп» с отметкой');
+      await phone.getByTestId('mobile-nav-notifications').click();
+      await expect(phone.getByTestId('notifications-panel'), 'на телефоне центр уведомлений не открылся').toBeVisible();
+      await expect(noticeRow(phone, messageId), 'на телефоне нет строки о новом ответе').toBeVisible({ timeout: 10_000 });
+      await uk('центр уведомлений');
+      await phone.getByTestId('notifications-close').click();
+      await expect(phone.getByTestId('notifications-panel'), 'центр уведомлений не закрылся').toHaveCount(0);
+      await phone.goto(CABINET_DESK);
+      await expect(deskCard(phone, messageId), 'на телефоне стол без нового ответа').toBeVisible({ timeout: 15_000 });
+      await uk('стол');
+      await phone.goto(chatPage(home.chatId));
+      await expect(phone.getByTestId('chat-event').last(), 'на телефоне чат уведомлений пуст').toBeVisible({ timeout: 15_000 });
+      await uk('чат уведомлений');
+    });
+  } finally {
+    await ctx.close();
+  }
 });
 
 // ---------------------------------------------------------------------------------------------------------------

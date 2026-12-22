@@ -55,7 +55,8 @@ test('Т04.06: клик по каждой плитке главного экра
   await signInAsMaster(page, browser);
   await page.goto(HOME);
   await expectHome(page);
-  const tiles = page.locator('[data-testid^="tile-"]:not([data-testid^="tile-menu"]):not([data-testid^="tile-remove"])');
+  // tile-unread — отметка непрочитанного на плитке «Мой кабинет» (4.2, #247), а не плитка.
+  const tiles = page.locator('[data-testid^="tile-"]:not([data-testid^="tile-menu"]):not([data-testid^="tile-remove"]):not([data-testid="tile-unread"])');
   const ids = [...new Set(await tiles.evaluateAll((els) => els.map((e) => e.getAttribute('data-testid') ?? '')))];
   expect(ids, 'на главном экране нет плиток').not.toHaveLength(0);
   expect(ids).toEqual(expect.arrayContaining(['tile-cabinet', 'tile-knowledge', 'tile-system']));
