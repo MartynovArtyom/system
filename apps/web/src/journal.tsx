@@ -1,8 +1,8 @@
 // Э87 Журнал (карточка 2.2; Т13.03, Т13.04, Т13.07): лента, поиск, фильтры «кто», «что», «когда», запись справа.
 // Только просмотр: на экране нет действий правки, удаления и отката. «Объяснение» и ссылки в транскрипт — этап 3.
 // Договор data-testid с приёмочными тестами: #74, комментарии 7680251131 и 7680255927.
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { getJournal, type JournalEntry, type JournalFilters } from './api';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { getJournal, getSubtypes, type JournalEntry, type JournalFilters, type Subtype } from './api';
 import { useApp } from './app-context';
 import { isKey, type Key } from './i18n';
 import { CHAT_PREFIX } from './chat';
@@ -326,11 +326,16 @@ export function label(tr: Tr, kind: 'action' | 'field' | 'value' | 'object' | 'v
 
 const actionLabel = (tr: Tr, action: string): string => label(tr, 'action', action);
 
+/** Подтип документа в записи — код; человеку показывается его нынешнее название (5.13). */
+type SubtypeNames = ReadonlyMap<string, string>;
+const NO_NAMES: SubtypeNames = new Map();
+const named = (name: string, value: unknown, subtypes: SubtypeNames): unknown => (name === 'subtype' && typeof value === 'string' ? (subtypes.get(value) ?? value) : value);
+
 /** Объект записи: вид переводится; у настройки переводится и её код, у остальных id показывается как есть. */
-export function objectLabel(tr: Tr, object: { type: string; id: string | null }): string {
+export function objectLabel(tr: Tr, object: { type: string; id: string | null }, subtypes: SubtypeNames = NO_NAMES): string {
   const kind = label(tr, 'object', object.type);
   if (object.id === null || object.id === '') return kind;
-  return `${kind}: ${object.type === 'setting' ? label(tr, 'setting', object.id) : object.id}`;
+  return `${kind}: ${object.type === 'setting' ? label(tr, 'setting', object.id) : object.type === 'subtype' ? (subtypes.get(object.id) ?? object.id) : object.id}`;
 }
 
 /** Значение «было → стало»: код закрытого списка переводится, введённое человеком — как есть. */
@@ -388,7 +393,7 @@ function Place({ place }: { place: JournalEntry['place'] }): ReactNode {
   );
 }
 
-function Detail(props: { entry: JournalEntry }): ReactNode {
+function Detail(props: { entry: JournalEntry; subtypes: SubtypeNames }): ReactNode {
   const { tr, lang } = useApp();
   const e = props.entry;
   const fields = Object.entries(e.change);
@@ -411,7 +416,7 @@ function Detail(props: { entry: JournalEntry }): ReactNode {
         {e.object && (
           <>
             <dt>{tr('journalObject')}</dt>
-            <dd>{objectLabel(tr, e.object)}</dd>
+            <dd>{objectLabel(tr, e.object, props.subtypes)}</dd>
           </>
         )}
         <dt>{tr('journalChange')}</dt>
@@ -422,7 +427,7 @@ function Detail(props: { entry: JournalEntry }): ReactNode {
             <ul className="journal-fields">
               {fields.map(([name, c]) => (
                 <li key={name}>
-                  {label(tr, 'field', name)}: {showValue(tr, c.before)} → {showValue(tr, c.after)}
+                  {label(tr, 'field', name)}: {showValue(tr, named(name, c.before, props.subtypes))} → {showValue(tr, named(name, c.after, props.subtypes))}
                 </li>
               ))}
             </ul>
@@ -442,6 +447,8 @@ export function JournalScreen(): ReactNode {
   const [page, setPage] = useState(1);
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [selected, setSelected] = useState<string | null>(null);
+  const [types, setTypes] = useState<Subtype[]>([]);
+  const subtypes = useMemo(() => new Map(types.map((s) => [s.code, s.names[lang]])), [types, lang]);
   // Ответ на устаревший запрос (фильтр сменился, пока шёл прошлый) не показывается.
   const seq = useRef(0);
 
@@ -479,6 +486,16 @@ export function JournalScreen(): ReactNode {
   const dirty = JSON.stringify(toFilters(inputs)) !== JSON.stringify(applied);
   const filtered = Object.keys(applied).length > 0 || Object.values(inputs).some((v) => v !== '');
   const current = entries.find((e) => e.id === selected);
+  // Названия подтипов нужны только записи о подтипе: до неё не спрашиваются. Не прочитались — в записи останется код.
+  const asksNames = current !== undefined && (current.object?.type === 'subtype' || 'subtype' in current.change);
+  useEffect(() => {
+    if (!asksNames) return;
+    let on = true;
+    getSubtypes().then((list) => on && setTypes(list), () => undefined);
+    return () => {
+      on = false;
+    };
+  }, [asksNames]);
 
   return (
     <Page
@@ -573,7 +590,7 @@ export function JournalScreen(): ReactNode {
             </button>
           )}
         </section>
-        {current ? <Detail entry={current} /> : <p className="journal-pick hint">{tr('journalPick')}</p>}
+        {current ? <Detail entry={current} subtypes={subtypes} /> : <p className="journal-pick hint">{tr('journalPick')}</p>}
       </div>
     </Page>
   );
