@@ -162,13 +162,14 @@ export async function masterPage(browser: Browser): Promise<{ context: BrowserCo
   return { context, page };
 }
 
-/** Э02: открывает ссылку в новом контексте, задаёт пароль и входит. Контекст закрывает вызывающий. */
+/** Э02: открывает ссылку в новом контексте, задаёт пароль и входит. Контекст закрывает вызывающий. Адрес Системы — из
+ *  самой ссылки: в тестах со своей установкой (two-installs) общего BASE_URL нет. */
 export async function acceptInvitation(
   browser: Browser,
   link: string,
   onInvitePage?: (page: Page) => Promise<void>,
 ): Promise<{ context: BrowserContext; page: Page; password: string }> {
-  const context = await browser.newContext({ baseURL: baseUrl() });
+  const context = await browser.newContext({ baseURL: new URL(link).origin });
   const page = await context.newPage();
   await page.goto(link);
   await expect(page.getByTestId('invite-password'), 'по ссылке приглашения нет поля пароля (Э02)').toBeVisible();
