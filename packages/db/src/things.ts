@@ -496,8 +496,8 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
             if (!sharer) {
               if (removed.length > 0) return { ok: false, error: 'forbidden' };
               const opened = before.visibility === 'personal' ? new Set<string>() : tree.rolesOpening(was);
-              const opens = nextVisibility === 'personal' ? new Set<string>() : tree.rolesOpening(now);
-              if (isLooser(before.visibility, nextVisibility) || [...opens].some((r) => !opened.has(r))) {
+              const opensNow = nextVisibility === 'personal' ? new Set<string>() : tree.rolesOpening(now);
+              if (isLooser(before.visibility, nextVisibility) || [...opensNow].some((r) => !opened.has(r))) {
                 return { ok: false, error: 'widens-access' };
               }
             }

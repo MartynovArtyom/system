@@ -363,7 +363,7 @@ export async function openTranscripts(q: pg.Pool | pg.PoolClient, viewerId: stri
   if (!isUuid(viewerId) || ids.length === 0) return new Set();
   const r = await q.query<{ id: string }>(
     `SELECT c."id" FROM "chat" c JOIN "thing" t ON t."id" = c."id"
-     WHERE c."id" = ANY($1::uuid[]) AND (c."ownerId" = $2 OR (NOT c."personal" AND NOT t."personalOrigin" AND NOT t."system"
+     WHERE c."id" = ANY($1::uuid[]) AND (c."ownerId" = $2 OR (NOT c."personal" AND NOT t."personalOrigin" AND NOT t."system" AND t."deletedAt" IS NULL
        AND EXISTS (SELECT 1 FROM "thing_access" a WHERE a."thingId" = t."id" AND a."userId" = $2)))`,
     [ids, viewerId],
   );
