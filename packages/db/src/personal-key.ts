@@ -38,6 +38,13 @@ export class KeysUnavailableError extends Error {
   }
 }
 
+/** Хранилище не приняло запрос из-за размера: порции (KEYS_PORTION) этого не допускают, значит, это ошибка в Системе. */
+export class KeysRequestTooLargeError extends Error {
+  constructor(status: number) {
+    super(`хранилище ключей: запрос слишком велик (ответ ${status})`);
+  }
+}
+
 export type CreateResult = { readonly ok: true; readonly code: string } | { readonly ok: false; readonly error: 'exists' | 'foreign' };
 export type OpenResult = { readonly ok: true } | { readonly ok: false; readonly error: 'wrong-code' | 'not-created' | 'foreign' };
 
@@ -117,6 +124,64 @@ const INIT_TIMEOUT_MS = 60_000;
 /** Срок снятия и загрузки снимка, мс: снимок — весь raft хранилища. */
 const SNAPSHOT_TIMEOUT_MS = 120_000;
 
+/**
+ * Порции запросов к хранилищу (карточка 2.26, #275). Пределы — выбор исполнителя с запасом, по замеру на образе и
+ * памяти из docker-compose.yml. В одном запросе хранилище принимает не больше 499 штук. Штука больше порции (сообщение
+ * до 4 МБ) идёт одна.
+ */
+export const KEYS_PORTION = {
+  /** Штук в одном запросе. */
+  items: 200,
+  /** Байтов шифротекста в одном запросе. */
+  bytes: 2 * 1024 * 1024,
+  /** Байтов во всех запросах с содержимым, которые идут сразу, на весь сервер. */
+  inFlight: 6 * 1024 * 1024,
+  /** Порций одного вызова сразу: длинный набор не занимает всю очередь. */
+  parallel: 2,
+} as const;
+
+/** Разложить по порциям, сохранив порядок: [начало, конец) в sizes. */
+export function keysPortions(sizes: readonly number[]): { from: number; to: number; bytes: number }[] {
+  const out: { from: number; to: number; bytes: number }[] = [];
+  let from = 0;
+  let bytes = 0;
+  for (const [i, size] of sizes.entries()) {
+    if (i > from && (i - from >= KEYS_PORTION.items || bytes + size > KEYS_PORTION.bytes)) {
+      out.push({ from, to: i, bytes });
+      from = i;
+      bytes = 0;
+    }
+    bytes += size;
+  }
+  if (sizes.length > from) out.push({ from, to: sizes.length, bytes });
+  return out;
+}
+
+/** Очередь по весу: сразу идёт не больше limit; что больше limit само по себе — идёт одно. По порядку прихода. */
+export function weightGate(limit: number): <T>(weight: number, work: () => Promise<T>) => Promise<T> {
+  let used = 0;
+  const waiting: { weight: number; go: () => void }[] = [];
+  const next = (): void => {
+    for (let head = waiting[0]; head !== undefined && (used === 0 || used + head.weight <= limit); head = waiting[0]) {
+      waiting.shift();
+      used += head.weight;
+      head.go();
+    }
+  };
+  return async (weight, work) => {
+    await new Promise<void>((go) => {
+      waiting.push({ weight, go });
+      next();
+    });
+    try {
+      return await work();
+    } finally {
+      used -= weight;
+      next();
+    }
+  };
+}
+
 /** Код — ключ хранилища в base64: 32 байта. Больше этого не принимаем вовсе. */
 const MAX_CODE = 200;
 
@@ -136,6 +201,7 @@ export function createPersonalKeys(pool: pg.Pool, journal: Journal, options: Per
   const doFetch = options.fetch ?? fetch;
   const reconnectMs = options.reconnectMs ?? 10_000;
   let token: string | null = null;
+  const inFlight = weightGate(KEYS_PORTION.inFlight);
 
   /** Запрос к хранилищу. Ошибка сети — KeysUnavailableError без подробностей запроса. */
   async function bao(method: string, path: string, body?: unknown, auth?: string, limitMs = timeoutMs): Promise<BaoResponse> {
@@ -164,6 +230,13 @@ export function createPersonalKeys(pool: pg.Pool, journal: Journal, options: Per
   function fail(what: string, r: BaoResponse): never {
     // Только код ответа: тела хранилища (там могут быть данные запроса) наружу не идут.
     throw new KeysUnavailableError(`${what}: ответ ${r.status}`);
+  }
+
+  /** Хранилище отказало из-за размера запроса: это ошибка Системы, а не «хранилище недоступно». */
+  function refuseSize(r: BaoResponse): void {
+    const errors = r.body?.['errors'];
+    const text = Array.isArray(errors) ? errors.join(' ') : '';
+    if (r.status === 413 || (r.status === 400 && /too large|high complexity/i.test(text))) throw new KeysRequestTooLargeError(r.status);
   }
 
   function data(r: BaoResponse): Record<string, unknown> {
@@ -366,7 +439,9 @@ export function createPersonalKeys(pool: pg.Pool, journal: Journal, options: Per
     async encryptPersonal(personId, bytes) {
       const name = keyName(personId);
       await requireOpen();
-      const r = await withToken('POST', `${MOUNT}/encrypt/${name}`, { plaintext: Buffer.from(bytes).toString('base64') });
+      const plaintext = Buffer.from(bytes).toString('base64');
+      const r = await inFlight(plaintext.length, () => withToken('POST', `${MOUNT}/encrypt/${name}`, { plaintext }));
+      refuseSize(r);
       const ct = data(r)['ciphertext'];
       if (r.status !== 200 || typeof ct !== 'string') fail('шифрование', r);
       return new Uint8Array(Buffer.from(ct, 'utf8'));
@@ -375,7 +450,8 @@ export function createPersonalKeys(pool: pg.Pool, journal: Journal, options: Per
     async decryptPersonal(personId, bytes) {
       const name = keyName(personId);
       await requireOpen();
-      const r = await withToken('POST', `${MOUNT}/decrypt/${name}`, { ciphertext: Buffer.from(bytes).toString('utf8') });
+      const r = await inFlight(bytes.length, () => withToken('POST', `${MOUNT}/decrypt/${name}`, { ciphertext: Buffer.from(bytes).toString('utf8') }));
+      refuseSize(r);
       const pt = data(r)['plaintext'];
       if (r.status !== 200 || typeof pt !== 'string') fail('расшифровка', r);
       return new Uint8Array(Buffer.from(pt, 'base64'));
@@ -385,17 +461,36 @@ export function createPersonalKeys(pool: pg.Pool, journal: Journal, options: Per
       if (items.length === 0) return [];
       const name = keyName(personId);
       await requireOpen();
-      const r = await withToken('POST', `${MOUNT}/decrypt/${name}`, {
-        batch_input: items.map((bytes) => ({ ciphertext: Buffer.from(bytes).toString('utf8') })),
-      });
-      const results = data(r)['batch_results'];
-      if (r.status !== 200 || !Array.isArray(results) || results.length !== items.length) fail('расшифровка', r);
-      return results.map((item: unknown) => {
-        const pt = (item as { plaintext?: unknown; error?: unknown } | null)?.plaintext;
-        const err = (item as { error?: unknown } | null)?.error;
-        if (typeof pt !== 'string' || (typeof err === 'string' && err !== '')) fail('расшифровка', r);
-        return new Uint8Array(Buffer.from(pt, 'base64'));
-      });
+      const portions = keysPortions(items.map((x) => x.length));
+      const out: Uint8Array[] = new Array<Uint8Array>(items.length);
+      let next = 0;
+      let failed = false;
+      const work = async (): Promise<void> => {
+        for (let p = portions[next++]; p !== undefined && !failed; p = portions[next++]) {
+          const { from, to, bytes } = p;
+          try {
+            const r = await inFlight(bytes, () =>
+              withToken('POST', `${MOUNT}/decrypt/${name}`, {
+                batch_input: items.slice(from, to).map((x) => ({ ciphertext: Buffer.from(x).toString('utf8') })),
+              }),
+            );
+            refuseSize(r);
+            const results = data(r)['batch_results'];
+            if (r.status !== 200 || !Array.isArray(results) || results.length !== to - from) fail('расшифровка', r);
+            for (const [i, item] of (results as unknown[]).entries()) {
+              const pt = (item as { plaintext?: unknown } | null)?.plaintext;
+              const err = (item as { error?: unknown } | null)?.error;
+              if (typeof pt !== 'string' || (typeof err === 'string' && err !== '')) fail('расшифровка', r);
+              out[from + i] = new Uint8Array(Buffer.from(pt, 'base64'));
+            }
+          } catch (err) {
+            failed = true;
+            throw err;
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: KEYS_PORTION.parallel }, work));
+      return out;
     },
 
     async deletePersonalKey(personId) {
