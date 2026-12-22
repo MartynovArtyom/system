@@ -554,6 +554,9 @@ function intParam(params: URLSearchParams, name: string, min: number, max: numbe
   return n;
 }
 
+/** Писать в чат и получать ответы может только его владелец; одно правило для отправки и признака canSend. */
+const mayWrite = (actor: ChatActor, chat: Chat): boolean => chat.ownerId === actor.id;
+
 const iso = (d: Date | null): string | null => (d === null ? null : d.toISOString());
 
 const agentJson = (a: Agent) => ({
@@ -666,10 +669,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   async function chatView(actor: ChatActor): Promise<(c: Chat) => ReturnType<typeof chatJson>> {
     const agents = await store().listAgents(actor);
     const tools = options.models ? await options.models.tools(actor) : () => null;
-    return (c) => chatJson(c, agents, tools);
+    return (c) => chatJson(actor, c, agents, tools);
   }
 
-  const chatJson = (c: Chat, agents: readonly Agent[], tools: (chat: Chat, agent: Agent | undefined) => boolean | null) => ({
+  const chatJson = (actor: ChatActor, c: Chat, agents: readonly Agent[], tools: (chat: Chat, agent: Agent | undefined) => boolean | null) => ({
     id: c.id,
     agentId: c.agentId,
     title: c.title,
@@ -687,6 +690,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     // Непрочитанное (4.1): 100 — «100 и больше». system — чат агента уведомлений.
     unread: c.unread,
     system: c.system,
+    // Вправе ли человек писать сюда (5.5): тем же правилом, что отправка. Чужой чат, открытый по доступу, — только чтение.
+    canSend: mayWrite(actor, c),
   });
 
   /** Сообщение для истории: у идущего ответа — свежий текст из памяти, а не из базы. */
@@ -1279,7 +1284,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const s = store();
     const chat = ok(await s.getChat(actor, chatId));
     // Чат открывает не только владелец (вещь с доступом), но писать и получать ответы — только владелец (карточка, п. 7).
-    if (chat.ownerId !== actor.id) throw new HttpError(404, NOT_FOUND);
+    if (!mayWrite(actor, chat)) throw new HttpError(404, NOT_FOUND);
     if (chat.system !== null) {
       // Чат уведомлений (4.1): модель не отвечает, готовый ответ — кодом. Файлов он не принимает (5.2): иначе файл молча терялся бы.
       if (fileIds.length > 0) throw new HttpError(409, FILES_NOT_HERE);
@@ -1701,6 +1706,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       if ([before, after, around].filter((x) => x !== undefined).length > 1) badRequest('cursor');
       // Чтение переписки — по одному правилу с местом записи журнала (3.16): чужое и несуществующее — 404.
       if (!(await store().transcriptOpen(actor, [chatId])).has(chatId)) throw new HttpError(404, NOT_FOUND);
+      const canSend = mayWrite(actor, ok(await store().getChat(actor, chatId)));
       const page = ok(
         await store().readMessages(actor, chatId, {
           limit,
@@ -1711,6 +1717,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       );
       sendJson(res, 200, {
         messages: page.messages.map(messageJson),
+        canSend,
         nextBefore: page.nextBefore,
         ...(page.nextAfter !== undefined ? { nextAfter: page.nextAfter } : {}),
         ...(page.focus !== undefined ? { focus: page.focus } : {}),

@@ -626,6 +626,31 @@ describe('Т11.04, Т08.22: чужой чат отвечает как несущ
     expect(models.requests).toHaveLength(1);
   });
 
+  it('canSend — тем же правилом, что отправка (5.5): в карточке, списке и ленте; чужой чат, открытый шовом, — false, отправка 404', async () => {
+    const chatId = await newChat(ALICE);
+    const seen = async (who: string): Promise<unknown[]> => {
+      const card = await get(who, `/api/chats/${chatId}`);
+      const page = await get(who, `/api/chats/${chatId}/messages`);
+      const list = (await (await get(who, '/api/chats')).json()) as { chats: { canSend: unknown }[] };
+      return [
+        card.status === 200 ? ((await card.json()) as { chat: { canSend: unknown } }).chat.canSend : card.status,
+        page.status === 200 ? ((await page.json()) as { canSend: unknown }).canSend : page.status,
+        list.chats.map((c) => c.canSend),
+      ];
+    };
+    expect(await seen(ALICE)).toEqual([true, true, [true]]);
+    expect(await seen(BOB)).toEqual([404, 404, []]);
+    // Шов открыл переписку другому человеку: читать можно, писать — нет.
+    const real = { get: store.getChat.bind(store), open: store.transcriptOpen.bind(store), read: store.readMessages.bind(store) };
+    const chat = store.chats.find((c) => c.id === chatId);
+    store.getChat = async (actor, id) => (id === chatId && chat ? { ok: true, value: chat } : real.get(actor, id));
+    store.transcriptOpen = async () => new Set([chatId]);
+    store.readMessages = async (_actor, id, o) => real.read({ id: 'alice', email: 'alice' }, id, o);
+    expect((await seen(BOB))[1]).toBe(false);
+    expect((await post(BOB, `/api/chats/${chatId}/messages`, { text: 'чужое' })).status).toBe(404);
+    expect(models.requests).toHaveLength(0);
+  });
+
   it('чужой идущий ответ: «что нового» и «стоп» чужим не отвечают и ответ не останавливают', async () => {
     models.delayMs = 40;
     models.chunks = Array.from({ length: 10 }, (_, i) => `w${i} `);
@@ -1067,7 +1092,7 @@ describe('3.16: переход к месту в переписке (Т13.05)', (
     expect(after.messages.map((m) => m.seq)).toEqual([6, 5]);
     expect(after.nextAfter).toBeNull();
     // Обычная страница без курсоров отвечает как прежде — без новых полей.
-    expect(Object.keys(await page('?limit=2')).sort()).toEqual(['messages', 'nextBefore']);
+    expect(Object.keys(await page('?limit=2')).sort()).toEqual(['canSend', 'messages', 'nextBefore']);
     for (const q of [`?around=${ids[1]}&before=3`, '?after=2&before=3', '?after=-1', '?after=x']) {
       expect((await get(ALICE, `/api/chats/${chatId}/messages${q}`)).status, q).toBe(400);
     }
