@@ -5,7 +5,9 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNod
 import { getJournal, type JournalEntry, type JournalFilters } from './api';
 import { useApp } from './app-context';
 import { isKey, type Key } from './i18n';
+import { CHAT_PREFIX } from './chat';
 import { Page } from './layout';
+import { navigate } from './router';
 
 /** Виды действий этапа 2 — значения фильтра «что» (как JOURNAL_ACTIONS в @system/db). */
 export const JOURNAL_ACTIONS = [
@@ -261,6 +263,39 @@ function When(props: { iso: string; testId: string; lang: string }): ReactNode {
 }
 
 /** Запись справа: что изменилось, кто, когда. Только текст — ни кнопок, ни полей. */
+/**
+ * Место в переписке (3.16, Т13.05, Т13.06; экран — 3.23, #238): открыто — ссылка к чату и сообщению;
+ * закрыто — одна строка без ссылки и без адреса; места нет — ничего.
+ */
+function Place({ place }: { place: JournalEntry['place'] }): ReactNode {
+  const { tr } = useApp();
+  if (!place) return null;
+  if (!place.open) {
+    return (
+      <p className="hint journal-place" data-testid="journal-entry-place-closed">
+        {tr('journalPlaceClosed')}
+      </p>
+    );
+  }
+  const to = `${CHAT_PREFIX}${encodeURIComponent(place.chatId)}${place.messageId ? `?message=${encodeURIComponent(place.messageId)}` : ''}`;
+  return (
+    <a
+      className="journal-place"
+      href={to}
+      data-testid="journal-entry-place"
+      data-chat={place.chatId}
+      data-message={place.messageId ?? undefined}
+      onClick={(ev) => {
+        if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+        ev.preventDefault();
+        navigate(to);
+      }}
+    >
+      {tr(place.messageId ? 'journalPlaceOpen' : 'journalPlaceChat')}
+    </a>
+  );
+}
+
 function Detail(props: { entry: JournalEntry }): ReactNode {
   const { tr, lang } = useApp();
   const e = props.entry;
@@ -436,6 +471,7 @@ export function JournalScreen(): ReactNode {
                   </span>
                   <When iso={e.when} testId="journal-entry-when" lang={lang} />
                 </button>
+                <Place place={e.place} />
               </li>
             ))}
           </ul>

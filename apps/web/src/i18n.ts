@@ -819,6 +819,57 @@ const dict = {
   chatLimitCommon: { en: 'The shared limit of this connection is used up.', uk: 'Спільний ліміт цього підключення вичерпано.' },
   chatSharedFrom: { en: 'from', uk: 'від' },
 
+  // Агенты, чья модель, использованные записи, переход из журнала (карточка 3.23, #238 7938002822)
+  agentsTitle: { en: 'My agents', uk: 'Мої агенти' },
+  agentsNew: { en: 'New agent', uk: 'Новий агент' },
+  agentsEmpty: { en: 'No agents yet.', uk: 'Агентів поки немає.' },
+  agentsError: { en: 'Could not load the agents. Try again.', uk: 'Не вдалося завантажити агентів. Спробуйте ще раз.' },
+  agentDefaultTag: { en: 'main', uk: 'основний' },
+  agentCrumb: { en: 'Agent', uk: 'Агент' },
+  agentCreateTitle: { en: 'New agent', uk: 'Новий агент' },
+  agentCreateSubmit: { en: 'Create', uk: 'Створити' },
+  agentName: { en: 'Name', uk: 'Назва' },
+  agentPrompt: { en: 'Instructions', uk: 'Інструкції' },
+  agentPromptHint: {
+    en: 'Optional. The agent follows these instructions in every chat with it. Up to 20,000 characters.',
+    uk: "Необов'язково. Агент дотримується цих інструкцій у кожному чаті з ним. До 20 000 знаків.",
+  },
+  agentPromptClear: { en: 'Remove instructions', uk: 'Прибрати інструкції' },
+  agentPromptClosed: {
+    en: 'The instructions are personal data, and the personal data store is locked now. The name and the model can still be changed.',
+    uk: "Інструкції — особисті дані, а сховище особистого зараз замкнене. Назву й модель змінити можна.",
+  },
+  agentPromptAbsent: {
+    en: 'The instructions are personal data, and the code for personal data is not created yet. The name and the model can still be changed.',
+    uk: "Інструкції — особисті дані, а код особистого ще не створено. Назву й модель змінити можна.",
+  },
+  agentPromptOpenLink: { en: 'Open the store in System → Data', uk: 'Відкрити сховище в Система → Дані' },
+  agentSave: { en: 'Save', uk: 'Зберегти' },
+  agentSaved: { en: 'Saved.', uk: 'Збережено.' },
+  agentNewChat: { en: 'New chat with this agent', uk: 'Новий чат із цим агентом' },
+  agentNotFound: { en: 'This agent is not found.', uk: 'Цього агента не знайдено.' },
+  agentError_name: { en: 'Enter a name (up to 200 characters).', uk: 'Введіть назву (до 200 знаків).' },
+  agentError_prompt: { en: 'The instructions are longer than 20,000 characters.', uk: 'Інструкції довші за 20 000 знаків.' },
+  agentModelOwn: { en: 'chosen for this agent', uk: 'обрано для цього агента' },
+  agentModelMissingShort: { en: 'connection removed', uk: 'підключення видалено' },
+  agentModelMissing: {
+    en: 'The connection of this model was removed. Choose another model or return to the default.',
+    uk: 'Підключення цієї моделі видалено. Оберіть іншу модель або поверніться до типової.',
+  },
+  chatModelSourceChat: { en: 'chosen for this chat', uk: 'обрано для цього чату' },
+  chatModelSourceAgent: { en: 'agent model', uk: 'модель агента' },
+  chatModelSourceDefault: { en: 'default', uk: 'типова' },
+  chatAgentsCreated: { en: 'Agent created:', uk: 'Створено агента:' },
+  chatMemoryUsed: { en: 'Records used:', uk: 'Використано записи:' },
+  chatHistoryNewer: { en: 'Later messages', uk: 'Пізніші повідомлення' },
+  chatFocusMissing: {
+    en: 'The message from the journal is not found. The chat is shown from the latest messages.',
+    uk: 'Повідомлення з журналу не знайдено. Чат показано з останніх повідомлень.',
+  },
+  journalPlaceOpen: { en: 'To the place in the chat', uk: 'До місця в листуванні' },
+  journalPlaceChat: { en: 'To the chat', uk: 'До чату' },
+  journalPlaceClosed: { en: 'The place in the chat is closed to you', uk: 'Місце в листуванні для вас закрите' },
+
   // Лимит трат подключения (карточка 3.20, #217)
   'llmError_no-price': {
     en: 'This model has no price, and the connection has a spending limit. The Master adds the price in System → Services → Model prices.',
