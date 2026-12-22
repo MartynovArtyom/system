@@ -37,6 +37,11 @@ export class ApiError extends Error {
 }
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
+  return (await (await checked(path, init)).json()) as T;
+}
+
+/** Запрос с проверкой ответа: 401 — NotSignedIn, иначе не-2xx — ApiError с полями отказа. */
+async function checked(path: string, init?: RequestInit): Promise<Response> {
   const res = await fetch(path, { credentials: 'same-origin', ...init });
   if (res.status === 401) throw new NotSignedIn();
   if (!res.ok) {
@@ -44,7 +49,7 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
     const text = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
     throw new ApiError(res.status, body.error ?? 'error', text(body.reason), text(body.reasonCode), text(body.detail), text(body.field));
   }
-  return (await res.json()) as T;
+  return res;
 }
 
 const putJson = <T>(path: string, body: unknown): Promise<T> =>
@@ -200,13 +205,15 @@ export interface LlmConnection {
   provider: LlmProvider;
   name: string;
   baseUrl: string | null;
-  /** Ключ наружу не отдаётся — только последние четыре знака. */
-  keyLast4: string;
+  /** Ключ наружу не отдаётся — только последние четыре знака; у выданного другим (3.10) — null. */
+  keyLast4: string | null;
   defaultModel: string | null;
   /** Нет в ответах до 3.6 — тогда «без роли». */
   role?: LlmRole;
   /** Лимит трат (3.9, #214 7919982824 п. 4): null — нет лимита; нет поля в ответах до 3.9. Суммы — целые µUSD. */
   limit?: LlmLimit | null;
+  /** Своё — null; выданное другим человеком — от кого (3.10, #220 7926529460 п. 3). У выданного limit — лимит этому человеку. */
+  shared?: { from: { id: string; email: string } } | null;
   createdAt: string;
 }
 export type LimitPeriod = 'day' | 'month';
@@ -219,6 +226,10 @@ export interface LlmLimit {
   resetsAt: string;
   reached: boolean;
 }
+/** Чей лимит в отказе чата (3.10, #220 п. 5): person — лимит человеку на выданном, connection — общий лимит подключения. */
+export type LimitScope = 'person' | 'connection';
+/** Лимит в отказе чата: у получателя общий лимит владельца приходит без сумм (amount и spent — null). */
+export type ChatLimit = Omit<LlmLimit, 'amount' | 'spent'> & { amount: number | null; spent: number | null; scope?: LimitScope };
 export interface LlmModel {
   id: string;
   name: string;
@@ -243,6 +254,36 @@ export const putLlmLimit = (id: string, amount: number, period: LimitPeriod): Pr
   putJson(`${llmOne(id)}/limit`, { amount, period });
 export const deleteLlmLimit = (id: string): Promise<{ store: LlmStoreState; connections: LlmConnection[] }> =>
   call(`${llmOne(id)}/limit`, { method: 'DELETE' });
+/** Выдача своего подключения другому человеку (3.10, договор #220 7926529460): только владелец. */
+export interface LlmShare {
+  person: { id: string; email: string };
+  role: LlmRole;
+  /** Лимит этому человеку: null — нет. */
+  limit: LlmLimit | null;
+  /** Расход человека за текущий период подключения (µUSD); в ответе на выдачу и лимит может не быть. */
+  spent?: number;
+  createdAt: string;
+}
+export interface LlmShares {
+  period: { period: LimitPeriod; start: string; end: string };
+  own: { spent: number };
+  shares: LlmShare[];
+}
+const shareOne = (id: string, personId: string): string => `${llmOne(id)}/shares/${encodeURIComponent(personId)}`;
+export const getLlmShares = (id: string): Promise<LlmShares> => call<LlmShares>(`${llmOne(id)}/shares`);
+/** Выдать по почте: 201 — выдано сейчас, 200 — уже было выдано. */
+export const postLlmShare = async (id: string, email: string): Promise<{ share: LlmShare; created: boolean }> => {
+  const res = await checked(`${llmOne(id)}/shares`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email }) });
+  const body = (await res.json()) as { share: LlmShare };
+  return { share: body.share, created: res.status === 201 };
+};
+export const deleteLlmShare = async (id: string, personId: string): Promise<void> => {
+  await checked(shareOne(id, personId), { method: 'DELETE' });
+};
+export const putShareLimit = async (id: string, personId: string, amount: number, period: LimitPeriod): Promise<LlmShare> =>
+  (await putJson<{ share: LlmShare }>(`${shareOne(id, personId)}/limit`, { amount, period })).share;
+export const deleteShareLimit = async (id: string, personId: string): Promise<LlmShare> =>
+  (await call<{ share: LlmShare }>(`${shareOne(id, personId)}/limit`, { method: 'DELETE' })).share;
 /** Таблица цен моделей (3.9, Т02.40): читает каждый вошедший, правит право «Система». Цены — целые µUSD за миллион. */
 export interface LlmPrice {
   provider: LlmProvider;
@@ -337,8 +378,8 @@ export const sendMessage = (
 ): Promise<{
   person: { id: string; seq: number };
   agent: { id: string; seq: number; status: MessageStatus; errorReason?: string | null; provider: string | null; model: string | null };
-  /** Лимит достигнут (3.9): ответ 202, у агента limit-reached, здесь — лимит на сейчас. */
-  limit?: LlmLimit;
+  /** Лимит достигнут (3.9): ответ 202, у агента limit-reached, здесь — лимит на сейчас; scope — чей (3.10). */
+  limit?: ChatLimit;
 }> =>
   postJson(`${chatOne(id)}/messages`, { text });
 export const getMessageUpdates = (chatId: string, messageId: string, after: number, signal?: AbortSignal): Promise<MessageUpdate> =>
