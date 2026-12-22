@@ -20,6 +20,12 @@ const ENTRY: JournalEntry = {
   change: { session: { before: 'none', after: 'open' } },
   place: null,
 };
+// Место в переписке (3.16, Т13.05, Т13.06): открытое — с id, закрытое — без единого id.
+const CHAT = '33333333-3333-4333-8333-333333333333';
+const MSG = '44444444-4444-4444-8444-444444444444';
+const OPEN: JournalEntry = { ...ENTRY, id: '55555555-5555-4555-8555-555555555555', action: 'memory.read', place: { open: true, chatId: CHAT, messageId: MSG } };
+const CLOSED: JournalEntry = { ...ENTRY, id: '66666666-6666-4666-8666-666666666666', action: 'memory.read', place: { open: false } };
+const ALL = [ENTRY, OPEN, CLOSED];
 
 /** Подставной журнал: право — как в ядре, только у Мастера (id «master»); запоминает фильтры. */
 const seen: JournalQuery[] = [];
@@ -27,11 +33,11 @@ const reader: JournalReader = {
   async list(viewer: JournalViewer, query: JournalQuery = {}) {
     if (viewer.id !== 'master') throw Object.assign(new Error('нет права'), { code: 'JOURNAL_FORBIDDEN' });
     seen.push(query);
-    return { entries: [ENTRY], total: 1, page: 1, pageSize: 50 };
+    return { entries: ALL, total: ALL.length, page: 1, pageSize: 50 };
   },
   async get(viewer: JournalViewer, id: string) {
     if (viewer.id !== 'master') throw Object.assign(new Error('нет права'), { code: 'JOURNAL_FORBIDDEN' });
-    return id === ID ? ENTRY : null;
+    return ALL.find((e) => e.id === id) ?? null;
   },
 };
 
@@ -61,6 +67,16 @@ describe('сервер журнала', () => {
     expect((await get('/api/journal/22222222-2222-4222-8222-222222222222')).status).toBe(404);
     expect((await get('/api/journal/%E0%A4%A')).status).toBe(404);
     expect((await get(`/api/journal/${ID}/x`)).status).toBe(404);
+  });
+
+  it('место записи доходит как есть: null, открытое с id, закрытое без id (3.16, Т13.05, Т13.06)', async () => {
+    const list = (await (await get('/api/journal')).json()) as { entries: JournalEntry[] };
+    expect(list.entries.map((e) => e.place)).toEqual([null, { open: true, chatId: CHAT, messageId: MSG }, { open: false }]);
+    expect(((await (await get(`/api/journal/${OPEN.id}`)).json()) as JournalEntry).place).toEqual({ open: true, chatId: CHAT, messageId: MSG });
+    const closed = await (await get(`/api/journal/${CLOSED.id}`)).text();
+    expect((JSON.parse(closed) as JournalEntry).place).toEqual({ open: false });
+    expect(closed).not.toContain(CHAT);
+    expect(closed).not.toContain(MSG);
   });
 
   it('человек без права — 403, без входа — 401 (Т13.03, Т11.03)', async () => {
