@@ -5,7 +5,8 @@
 // по адресу моста docker.
 //
 // Договор:
-// - ключ, начинающийся с BAD_KEY_PREFIX, — 401 invalid_api_key; любой другой ключ принимается;
+// - ключ, начинающийся с BAD_KEY_PREFIX, — 401 invalid_api_key; любой другой ключ принимается; без ключа — тоже 401,
+//   пока тест не вызвал acceptNoKey() (3.31: модель по своему адресу, которой ключ не нужен);
 // - GET /v1/models — модели FAST_MODEL, ALT_MODEL и SLOW_MODEL;
 // - POST /v1/chat/completions, stream: true:
 //     FAST_MODEL и ALT_MODEL — сразу, несколькими кусками: «Ответ заглушки: <текст последнего сообщения человека>»
@@ -64,6 +65,8 @@ export type StubCall = {
   stream?: boolean;
   messages: StubMessage[];
   keyLast4: string;
+  /** В запросе был заголовок с ключом, хотя бы пустым (3.31). */
+  hasKeyHeader: boolean;
   /** Тело запроса как пришло (3.12: по нему видно, нет ли меток кэша). */
   raw: string;
   /** Описания инструментов из запроса (поле tools), если есть. */
@@ -88,8 +91,11 @@ export type LlmStub = {
   /** Вернуть все убранные модели. */
   restoreModels(): void;
   /** Добавить модель в список поставщика (3.12: имена вида claude-… и gpt-… для семейств); отвечает как FAST_MODEL,
-   *  а со steps — как SLOW_MODEL: steps кусков раз в SLOW_STEP_MS (4.1: ответ, от которого успевают отойти). */
-  addModel(id: string, options?: { steps?: number }): void;
+   *  а со steps — как SLOW_MODEL: steps кусков раз в SLOW_STEP_MS (4.1: ответ, от которого успевают отойти);
+   *  unlisted — отвечает, но в списке моделей её нет (3.31: имя, вписанное руками). */
+  addModel(id: string, options?: { steps?: number; unlisted?: boolean }): void;
+  /** Отвечать и без ключа. */
+  acceptNoKey(): void;
   /** Следующий запрос ответа, в котором есть tools, получит вызов инструмента name с аргументами args (3.13).
    *  Круг с результатом инструмента (последнее сообщение — role 'tool') заглушка отвечает fastAnswer(текст результата). */
   queueToolCall(name: string, args: Record<string, unknown>): void;
@@ -157,6 +163,8 @@ export async function startLlmStub(): Promise<LlmStub> {
   let failAfterMs = 0;
   const dropped = new Set<string>();
   const extra = new Set<string>();
+  const unlisted = new Set<string>();
+  let noKeyOk = false;
   const stepsOf = new Map<string, number>([[SLOW_MODEL, SLOW_STEPS]]);
   const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
   const known = (m: string) => (m === FAST_MODEL || m === ALT_MODEL || m === SLOW_MODEL || extra.has(m)) && !dropped.has(m);
@@ -180,6 +188,7 @@ export async function startLlmStub(): Promise<LlmStub> {
       ...(body.stream !== undefined ? { stream: body.stream } : {}),
       messages: Array.isArray(body.messages) ? body.messages : [],
       keyLast4: key.slice(-4),
+      hasKeyHeader: ['authorization', 'x-api-key', 'api-key', 'x-goog-api-key'].some((h) => req.headers[h] !== undefined),
       raw,
       ...(Array.isArray(body.tools) ? { tools: body.tools } : {}),
       aborted: false,
@@ -187,7 +196,7 @@ export async function startLlmStub(): Promise<LlmStub> {
     };
     calls.push(call);
 
-    if (!key || key.startsWith(BAD_KEY_PREFIX)) {
+    if ((!key && !noKeyOk) || key.startsWith(BAD_KEY_PREFIX)) {
       sendFailure(res, 'invalid-key');
       return;
     }
@@ -201,7 +210,7 @@ export async function startLlmStub(): Promise<LlmStub> {
       const created = Math.floor(Date.now() / 1000);
       sendJson(res, 200, {
         object: 'list',
-        data: [FAST_MODEL, ALT_MODEL, SLOW_MODEL, ...extra].filter(known).map((id) => ({ id, object: 'model', created, owned_by: 'stub' })),
+        data: [FAST_MODEL, ALT_MODEL, SLOW_MODEL, ...extra].filter((id) => known(id) && !unlisted.has(id)).map((id) => ({ id, object: 'model', created, owned_by: 'stub' })),
       });
       return;
     }
@@ -324,7 +333,11 @@ export async function startLlmStub(): Promise<LlmStub> {
     },
     addModel: (id, options) => {
       extra.add(id);
+      if (options?.unlisted) unlisted.add(id);
       if (options?.steps !== undefined) stepsOf.set(id, options.steps);
+    },
+    acceptNoKey: () => {
+      noKeyOk = true;
     },
     queueToolCall: (name, args) => {
       toolCalls.push({ name, args });
