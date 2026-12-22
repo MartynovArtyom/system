@@ -39,7 +39,7 @@ import { AgentsBlock, agentPath } from "./agents";
 import { useApp } from "./app-context";
 import type { Key } from "./i18n";
 import { Link, Page } from "./layout";
-import { MODELS_PATH } from "./llm-connections";
+import { MODELS_PATH } from "./models-path";
 import { ChatLimitLine, dateTime } from "./llm-limits";
 import { Markdown } from "./markdown";
 import {

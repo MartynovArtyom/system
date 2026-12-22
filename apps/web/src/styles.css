@@ -235,6 +235,10 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .chat-message-actions .chat-switch { margin-top: 0; }
 .notice { border-left: 3px solid var(--accent); padding: 8px 12px; margin: 0 0 16px; background: var(--surface); }
 .notice p { margin: 0 0 8px; }
+.llm-step { max-width: 640px; padding: 24px; margin: 0 0 24px; background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius-m); }
+.llm-step h2 { margin: 0 0 8px; font-size: var(--fs-xxl); color: var(--text); }
+.llm-step p { margin: 0 0 16px; font-size: var(--fs-l); }
+a.button.primary { display: inline-flex; align-items: center; min-height: 40px; padding: 0 16px; border: 1px solid var(--accent); border-radius: var(--radius-m); background: var(--accent); color: var(--surface); text-decoration: none; }
 .dialog-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 30%); display: flex; align-items: center; justify-content: center; z-index: 40; padding: 16px; }
 .dialog { background: var(--surface); border-radius: var(--radius-l); padding: 16px 20px; max-width: 440px; width: 100%; box-sizing: border-box; }
 .dialog strong { overflow-wrap: anywhere; }

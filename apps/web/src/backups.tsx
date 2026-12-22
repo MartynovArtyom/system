@@ -19,7 +19,9 @@ import {
 import { useApp } from './app-context';
 import { isKey, type Key } from './i18n';
 import { Link, Page } from './layout';
+import { FROM_MODELS } from './models-path';
 import { PersonalKeyBlock } from './personal-key';
+import { useSearch } from './router';
 
 export const DATA_PATH = '/system/data';
 
@@ -182,6 +184,8 @@ function LastBackup(props: { last: BackupInfo | null }): ReactNode {
 
 export function DataScreen(): ReactNode {
   const { tr } = useApp();
+  // Пришли за кодом с «Моделей» (3.30): он первый на странице, а не под копиями.
+  const fromModels = useSearch().includes(FROM_MODELS);
   const [data, setData] = useState<Backups | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [form, setForm] = useState<TargetForm | null>(null);
@@ -287,6 +291,7 @@ export function DataScreen(): ReactNode {
 
   return (
     <Page testId="system-data-page" title={tr('dataTitle')} back={{ fallback: '/system', crumbs: [{ label: 'systemTitle', to: '/system' }, { label: 'dataTitle' }] }}>
+      {fromModels && <PersonalKeyBlock />}
       <section className="block backups">
         <h2>{tr('backupsTitle')}</h2>
         {loadFailed && (
@@ -397,7 +402,7 @@ export function DataScreen(): ReactNode {
           </>
         )}
       </section>
-      <PersonalKeyBlock />
+      {!fromModels && <PersonalKeyBlock />}
       <Link to="/system" testId="system-data-back">
         {tr('backToSystem')}
       </Link>

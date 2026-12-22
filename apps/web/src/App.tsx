@@ -10,7 +10,7 @@ import { isLang, t, type Lang } from './i18n';
 import { CHAT_PREFIX, ChatScreen, CompScreen } from './chat';
 import { DESK_PATH, DeskScreen } from './desk';
 import { JournalScreen } from './journal';
-import { MODELS_PATH } from './llm-connections';
+import { MODELS_PATH } from './models-path';
 import { PRICES_PATH } from './llm-limits';
 import { NotificationsProvider } from './notifications-context';
 import { INVITE_PREFIX, InviteScreen, PEOPLE_PATH, PeopleScreen } from './people/screens';

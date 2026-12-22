@@ -5,6 +5,9 @@ import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from
 import { ApiError, createPersonalKey, getPersonalKey, openPersonalKey, type PersonalKeyState } from './api';
 import { useApp } from './app-context';
 import type { Key } from './i18n';
+import { Link } from './link';
+import { FROM_MODELS, MODELS_PATH } from './models-path';
+import { useSearch } from './router';
 
 const STATE_TEXT: Record<PersonalKeyState, Key | null> = {
   absent: null,
@@ -22,6 +25,7 @@ export function openError(err: unknown): Key {
 
 export function PersonalKeyBlock(): ReactNode {
   const { tr } = useApp();
+  const fromModels = useSearch().includes(FROM_MODELS);
   const [state, setState] = useState<PersonalKeyState | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   // Показанный один раз код. После «Готово» — null: на экране и в состоянии страницы его больше нет.
@@ -160,6 +164,12 @@ export function PersonalKeyBlock(): ReactNode {
             {tr('done')}
           </button>
         </div>
+      )}
+      {/* Код на экране один раз: вернуться зовём, только когда человек отметил, что сохранил его. */}
+      {fromModels && state === 'open' && shown === null && (
+        <Link to={MODELS_PATH} className="button primary" testId="personal-key-to-models">
+          {tr('personalKeyToModels')}
+        </Link>
       )}
       {error && (
         <p role="alert" className="save-error" data-testid="personal-key-error">

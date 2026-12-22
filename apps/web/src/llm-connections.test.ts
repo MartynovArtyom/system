@@ -549,7 +549,7 @@ describe('Э95 «Модели»: подключения к моделям', () =
     }
   });
 
-  it('хранилище: «код не создан» — Мастеру ссылка на «Система → Данные», сотруднику нет; «заперто»; форма недоступна сразу', async () => {
+  it('хранилище: «код не создан» — Мастеру ссылка на «Система → Данные», сотруднику нет; «заперто»; формы нет, пока ключи сохранять некуда (3.30)', async () => {
     for (const role of ['master', 'employee'] as const) {
       const fake = new FakeLlm();
       fake.store = 'absent';
@@ -557,11 +557,18 @@ describe('Э95 «Модели»: подключения к моделям', () =
       try {
         await page.getByTestId('llm-store-absent').waitFor();
         expect(await page.getByTestId('llm-store-absent-link').count()).toBe(role === 'master' ? 1 : 0);
-        expect(await page.getByTestId('llm-add-save').isDisabled()).toBe(true);
-        expect(await page.getByTestId('llm-add-key').isDisabled()).toBe(true);
+        // Неработающей формы нет вовсе, и звать «добавьте ниже» некуда (3.30).
+        expect(await page.getByTestId('llm-add').count()).toBe(0);
+        expect(await page.getByTestId('llm-empty').count()).toBe(0);
         if (role === 'master') {
-          expect(await page.getByTestId('llm-store-absent-link').getAttribute('href')).toBe('/system/data');
+          expect(await page.getByTestId('llm-store-absent-link').getAttribute('href')).toBe('/system/data?from=models');
         }
+        // Код создали, человек вернулся на вкладку: форма на месте без обновления страницы.
+        fake.store = 'open';
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await page.getByTestId('llm-add-provider').waitFor();
+        expect(await page.getByTestId('llm-add-provider').isEnabled()).toBe(true);
+        expect(await page.getByTestId('llm-store-absent').count()).toBe(0);
       } finally {
         await context.close();
       }
@@ -573,15 +580,36 @@ describe('Э95 «Модели»: подключения к моделям', () =
     try {
       await page.getByTestId('llm-store-closed').waitFor();
       expect(await page.getByTestId('llm-store-absent').count()).toBe(0);
-      expect(await page.getByTestId('llm-add-save').isDisabled()).toBe(true);
+      expect(await page.getByTestId('llm-store-closed-link').count()).toBe(0);
+      expect(await page.getByTestId('llm-add').count()).toBe(0);
       // Список виден и при запертом хранилище.
       expect(await page.getByTestId('llm-connection').count()).toBe(1);
+      // Код ввёл Мастер у себя: форма возвращается сама.
+      fake.store = 'open';
+      await page.getByTestId('llm-add-save').waitFor({ timeout: 4_500 });
+      expect(await page.getByTestId('llm-store-closed').count()).toBe(0);
     } finally {
       await context.close();
     }
   });
 
-  it('хранилище заперли, пока вкладка открыта: 423 на проверке — причина у строки и «заперто» над формой', async () => {
+  it('заперто у Мастера — кнопка «Ввести код»; хранилище не отвечает — форма и кнопка не показаны (3.30)', async () => {
+    const fake = new FakeLlm();
+    fake.store = 'closed';
+    const { context, page } = await open(fake, 'master');
+    try {
+      expect(await page.getByTestId('llm-store-closed-link').getAttribute('href')).toBe('/system/data?from=models');
+      fake.store = 'unavailable';
+      await page.reload();
+      await page.getByTestId('llm-store-unavailable').waitFor();
+      expect(await page.getByTestId('llm-add').count()).toBe(0);
+      expect(await page.getByTestId('llm-store-unavailable').locator('a').count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('хранилище заперли, пока вкладка открыта: 423 на проверке — причина у строки и «заперто» вместо формы', async () => {
     const fake = new FakeLlm();
     fake.list = [connection()];
     const { context, page } = await open(fake, 'employee');
@@ -592,7 +620,7 @@ describe('Э95 «Модели»: подключения к моделям', () =
       await page.getByTestId('llm-connection-check').click();
       await page.getByTestId('llm-store-closed').waitFor();
       expect(await page.getByTestId('llm-connection-status').getAttribute('data-error')).toBe('personal-closed');
-      expect(await page.getByTestId('llm-add-save').isDisabled()).toBe(true);
+      expect(await page.getByTestId('llm-add').count()).toBe(0);
     } finally {
       await context.close();
     }
