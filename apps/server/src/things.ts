@@ -1,15 +1,14 @@
-// Адреса вещей и категорий (карточка 2.1; Т16.24, Т16.25, Т16.31, Т16.34, Т16.38, Т16.39, Т11.03, Т11.20, Т11.23).
+// Адреса вещей (карточка 2.1; категории — в categories.ts; Т16.24, Т16.25, Т16.31, Т16.34, Т16.38, Т16.39, Т11.03, Т11.20, Т11.23).
 // Договор адресов — в карточке #125 (и уточнение тимлида 7699443350). Право решает ядро (@system/db, Things):
 // здесь только вход, разбор запроса и перевод ответа шва в HTTP.
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { Auth, Category, Thing, ThingError, ThingListItem, Things } from '@system/db';
+import type { Auth, Thing, ThingError, ThingListItem, Things } from '@system/db';
 import { HttpError, readJson, requestHeaders, seamThrown, sendJson } from './http.js';
 
 export const THINGS_API = '/api/things';
-export const CATEGORIES_API = '/api/categories';
 
 export function isThingsPath(path: string): boolean {
-  return path === THINGS_API || path.startsWith(`${THINGS_API}/`) || path === CATEGORIES_API;
+  return path === THINGS_API || path.startsWith(`${THINGS_API}/`);
 }
 
 export interface ThingRoutesOptions {
@@ -33,10 +32,10 @@ const STATUS: Record<ThingError, number> = {
   'bad-visibility': 400,
   'bad-category': 400,
   'bad-person': 400,
-  'bad-name': 400,
-  'bad-parent': 400,
   'not-found': 404,
   forbidden: 403,
+  'upload-forbidden': 403,
+  'widens-access': 403,
 };
 
 function fail(error: ThingError): never {
@@ -66,8 +65,6 @@ export const listItemJson = (i: ThingListItem) =>
     ? { ...thingJson(i), access: true }
     : { id: i.id, kind: i.kind, title: i.title, type: i.type, subtype: i.subtype, access: false };
 
-const categoryJson = (c: Category) => ({ id: c.id, name: c.name, parentId: c.parentId });
-
 /** Только известные поля тела; прочие (в том числе «личное по происхождению») не передаются в ядро. */
 function pick<K extends string>(body: Record<string, unknown>, keys: readonly K[]): Partial<Record<K, unknown>> {
   const out: Partial<Record<K, unknown>> = {};
@@ -91,21 +88,6 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
   }
 
   return async (req, res, path, method) => {
-    if (path === CATEGORIES_API) {
-      allow(method, ['GET', 'POST']);
-      if (method === 'GET') {
-        await signedIn(req);
-        sendJson(res, 200, { items: (await store().listCategories()).map(categoryJson) });
-        return true;
-      }
-      const actor = await signedIn(req);
-      const body = await readJson(req);
-      const r = await store().createCategory(actor, pick(body, ['name', 'parentId'] as const) as { name: unknown; parentId?: unknown });
-      if (!r.ok) fail(r.error);
-      sendJson(res, 201, categoryJson(r.value));
-      return true;
-    }
-
     if (path === THINGS_API) {
       allow(method, ['GET', 'POST']);
       if (method === 'GET') {

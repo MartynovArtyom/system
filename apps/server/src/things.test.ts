@@ -1,11 +1,11 @@
-// Адреса вещей и категорий (карточка 2.1): вход, методы, разбор тела, перевод ответа шва в HTTP.
+// Адреса вещей (карточка 2.1): вход, методы, разбор тела, перевод ответа шва в HTTP.
 // Само правило «кто открывает» проверяется на настоящей базе в packages/db (things.integration.test.ts).
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Auth, Category, People, Thing, ThingListItem, ThingResult, Things } from '@system/db';
+import type { Auth, People, Thing, ThingListItem, ThingResult, Things } from '@system/db';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
 import { createRoutes } from './routes.js';
@@ -16,7 +16,6 @@ const USER_ID = '00000000-0000-4000-8000-000000000002';
 const THING_ID = '00000000-0000-4000-8000-0000000000aa';
 const TITLE_ONLY_ID = '00000000-0000-4000-8000-0000000000bb';
 const CAT_ID = '00000000-0000-4000-8000-0000000000cc';
-const MASTER = { cookie: 'who=master' };
 const USER = { cookie: 'who=user' };
 
 const unusedPeople = new Proxy({} as People, {
@@ -48,6 +47,8 @@ const THING: Thing = {
   categoryIds: [CAT_ID],
   createdAt: new Date(0),
 };
+
+const unused = () => Promise.reject(new Error('категории в этом тесте не используются'));
 
 function fakeThings() {
   const calls: { op: string; actor: string; args: unknown[] }[] = [];
@@ -94,17 +95,20 @@ function fakeThings() {
       return r.ok ? { ok: true, value: undefined } : r;
     },
     canOpen: async () => false,
-    listCategories: async (): Promise<Category[]> => [{ id: CAT_ID, name: 'Продажи', parentId: null }],
-    async createCategory(actor, input) {
-      log('createCategory', actor, input);
-      if (actor.id !== MASTER_ID) return { ok: false, error: 'forbidden' };
-      return { ok: true, value: { id: CAT_ID, name: String(input.name), parentId: null } };
-    },
+    uploadRule: async () => ({ allowed: false, categoryIds: [] }),
+    // Категории — свои адреса и свой тест (access-routes.test.ts).
+    listCategories: unused,
+    createCategory: unused,
+    changeCategory: unused,
+    deleteCategory: unused,
+    categoryPeople: unused,
+    grantCategory: unused,
+    revokeCategory: unused,
   };
   return { things, calls };
 }
 
-describe('адреса вещей и категорий', () => {
+describe('адреса вещей', () => {
   let server: Server;
   let base: string;
   let webRoot: string;
@@ -141,8 +145,6 @@ describe('адреса вещей и категорий', () => {
       ['PATCH', `/api/things/${THING_ID}`, { title: 'x' }],
       ['PUT', `/api/things/${THING_ID}/access/${USER_ID}`],
       ['DELETE', `/api/things/${THING_ID}/access/${USER_ID}`],
-      ['GET', '/api/categories'],
-      ['POST', '/api/categories', { name: 'x' }],
       ['GET', `/api/things/${THING_ID}/other`],
     ];
     for (const [method, path, body] of paths) {
@@ -158,7 +160,6 @@ describe('адреса вещей и категорий', () => {
       ['PUT', `/api/things/${THING_ID}`, 'GET, PATCH'],
       ['DELETE', `/api/things/${THING_ID}`, 'GET, PATCH'],
       ['GET', `/api/things/${THING_ID}/access/${USER_ID}`, 'PUT, DELETE'],
-      ['PATCH', '/api/categories', 'GET, POST'],
     ];
     for (const [method, path, allow] of cases) {
       const res = await call(method, path, undefined, USER);
@@ -226,6 +227,15 @@ describe('адреса вещей и категорий', () => {
     expect((await call('PATCH', `/api/things/${TITLE_ONLY_ID}`, { title: 'x' }, USER)).status).toBe(403);
   });
 
+  it('отказы 5.1: роль не грузит этот вид, категория расширяет круг видящих — 403 со своим кодом', async () => {
+    fake.things.create = async () => ({ ok: false, error: 'upload-forbidden' });
+    fake.things.update = async () => ({ ok: false, error: 'widens-access' });
+    const create = await call('POST', '/api/things', { kind: 'file', title: 'x' }, USER);
+    expect([create.status, await create.json()]).toEqual([403, { error: 'upload-forbidden' }]);
+    const update = await call('PATCH', `/api/things/${THING_ID}`, { categoryIds: [CAT_ID] }, USER);
+    expect([update.status, await update.json()]).toEqual([403, { error: 'widens-access' }]);
+  });
+
   it('поделиться и забрать: 204; права как у изменения', async () => {
     const put = await call('PUT', `/api/things/${THING_ID}/access/${MASTER_ID}`, undefined, USER);
     expect(put.status).toBe(204);
@@ -237,16 +247,5 @@ describe('адреса вещей и категорий', () => {
     ]);
     expect((await call('PUT', `/api/things/${TITLE_ONLY_ID}/access/${MASTER_ID}`, undefined, USER)).status).toBe(403);
     expect((await call('PUT', `/api/things/00000000-0000-4000-8000-0000000000ff/access/${MASTER_ID}`, undefined, USER)).status).toBe(404);
-  });
-
-  it('категории: список любому вошедшему; создать — Мастер 201, остальные 403', async () => {
-    const list = await call('GET', '/api/categories', undefined, USER);
-    expect(list.status).toBe(200);
-    expect(await list.json()).toEqual({ items: [{ id: CAT_ID, name: 'Продажи', parentId: null }] });
-    const denied = await call('POST', '/api/categories', { name: 'Кадры' }, USER);
-    expect(denied.status).toBe(403);
-    const created = await call('POST', '/api/categories', { name: 'Кадры' }, MASTER);
-    expect(created.status).toBe(201);
-    expect(await created.json()).toEqual({ id: CAT_ID, name: 'Кадры', parentId: null });
   });
 });

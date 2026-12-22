@@ -37,4 +37,13 @@ describe('плитки', () => {
     const saved = await saveTiles(memoryTileStore(), master, ['shelf']);
     expect(saved.find((x) => x.id === 'shelf')).toEqual({ id: 'shelf', group: 'pinned', removable: true });
   });
+
+  it('Т11.16–Т11.18: плитка «Система» есть и у роли с правом задавать доступ; право сняли — плитки нет', async () => {
+    const grant = { grantAccess: true };
+    const store = memoryTileStore();
+    expect((await tilesFor(store, employee, grant)).map((x) => x.id)).toEqual(['cabinet', 'knowledge', 'system']);
+    // Из коробки: не убирается, как у Мастера; снятое право действует сразу, сохранённый порядок его не держит.
+    expect((await saveTiles(store, employee, ['system', 'desk'], grant)).map((x) => x.id)).toEqual(['system', 'desk', 'cabinet', 'knowledge']);
+    expect((await tilesFor(store, employee, { grantAccess: false })).map((x) => x.id)).toEqual(['desk', 'cabinet', 'knowledge']);
+  });
 });

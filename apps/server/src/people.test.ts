@@ -63,7 +63,7 @@ function fakePeople() {
   let mail: MailSettingsForSend | null = null;
   const saved: MailSettingsInput[] = [];
   const people: People = {
-    list: async () => [{ id: MASTER_ID, email: 'master@example.com', isMaster: true, createdAt: new Date(0) }],
+    list: async () => [{ id: MASTER_ID, email: 'master@example.com', isMaster: true, createdAt: new Date(0), role: { id: '00000000-0000-4000-8000-0000000000a1', builtin: 'master', name: 'Master' } }],
     pendingInvitations: async () => [
       { id: 'i1', email: 'guest@example.net', createdAt: new Date(0), expiresAt: new Date(7 * 86_400_000) },
     ],
@@ -153,7 +153,7 @@ describe('адреса людей, приглашений и почты', () => 
     const ok = await fetch(`${base}/api/people`, { headers: MASTER });
     expect(ok.status).toBe(200);
     expect(await ok.json()).toEqual({
-      people: [{ id: MASTER_ID, email: 'master@example.com', isMaster: true }],
+      people: [{ id: MASTER_ID, email: 'master@example.com', isMaster: true, role: { id: '00000000-0000-4000-8000-0000000000a1', builtin: 'master', name: 'Master' } }],
       invitations: [{ id: 'i1', email: 'guest@example.net', expiresAt: new Date(7 * 86_400_000).toISOString() }],
     });
   });
