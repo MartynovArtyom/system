@@ -338,12 +338,12 @@ class FakeModels implements ModelGateway {
     if (this.pickError) return { ok: false, error: this.pickError };
     return { ok: true, target: { connectionId: 'conn-1', provider: 'openai-compatible', model: 'stub-fast' } };
   }
-  async check(actor: ChatActor, connectionId: string, model: string): Promise<ChoiceCheck> {
+  async check(actor: ChatActor, connectionId: string, model: string, manual = false): Promise<ChoiceCheck> {
     this.checks.push({ actor: actor.id, connectionId, model });
     if (this.checkThrows) throw this.checkThrows;
     if (!(connectionId === 'conn-bob' ? actor.id === 'bob' : actor.id === 'alice') || !this.lists.has(connectionId)) return 'unknown-connection';
     if (this.limit && !this.priced) return 'no-price';
-    return this.lists.get(connectionId)?.includes(model) ? 'ok' : 'unknown-model';
+    return manual || this.lists.get(connectionId)?.includes(model) ? 'ok' : 'unknown-model';
   }
   /** Подключения, к которым открыт ответ (карточка 3.8: к другому поставщику Система сама не уходит). */
   opened: string[] = [];
@@ -1006,6 +1006,21 @@ describe('3.7: своя модель у чата (Т02.08, Т02.09, Т02.23, Т0
       expect(await x.json()).toEqual(answer);
     }
     expect(store.chats.length).toBe(before);
+  });
+
+  it('имя модели руками (3.31, Т02.47): manual у чата и агента, при создании и смене; не да-нет или негодное имя — 400', async () => {
+    const own = { connectionId: 'conn-a', model: 'typed/model:1', manual: true };
+    const made = await post(ALICE, '/api/chats', own);
+    expect([made.status, (await chatOf(made)).model]).toEqual([201, 'typed/model:1']);
+    const chatId = await newChat();
+    expect((await put(ALICE, `/api/chats/${chatId}/model`, own)).status).toBe(200);
+    const agent = await post(ALICE, '/api/agents', { name: 'Свой', ...own });
+    expect(agent.status).toBe(201);
+    const agentId = ((await agent.json()) as { agent: { id: string } }).agent.id;
+    expect((await put(ALICE, `/api/agents/${agentId}/model`, own)).status).toBe(200);
+    expect(await (await put(ALICE, `/api/chats/${chatId}/model`, { ...own, manual: false })).json()).toEqual({ error: 'unknown-model', field: 'model' });
+    expect(await (await put(ALICE, `/api/chats/${chatId}/model`, { ...own, manual: 'yes' })).json()).toEqual({ error: 'bad-request', field: 'manual' });
+    expect(await (await put(ALICE, `/api/chats/${chatId}/model`, { ...own, model: 'две части' })).json()).toEqual({ error: 'bad-request', field: 'model' });
   });
 
   it('смена и возврат к умолчанию; повтор без ошибки и без второй записи; чужой чат — 404 без обращения к поставщику', async () => {

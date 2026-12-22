@@ -46,6 +46,12 @@ const NO_FUNDS: ReadonlySet<string> = new Set([
   'organization_usage_limit_exceeded',
 ]);
 
+/**
+ * «Такой модели нет» у совместимых поставщиков приходит кодом 400 и узнаётся только по словам: DeepSeek — «Model Not
+ * Exist», OpenRouter — «… is not a valid model ID», Mistral — «Invalid model: …» (3.31, Т02.47). Наружу текст не идёт.
+ */
+const NO_MODEL = /\b(?:invalid|unknown) model\b|\bnot a valid model\b|\bmodel\s+(?:\S{1,220}\s+)?(?:is |was )?(?:not|does not|doesn't) (?:exist|found)\b/i;
+
 /** Разбор отказа OpenAI: код ошибки из тела, затем HTTP-код. Текст поставщика не читается. */
 export function openaiReason(err: unknown): ModelErrorReason {
   if (isModelError(err)) return err.reason;
@@ -56,6 +62,7 @@ export function openaiReason(err: unknown): ModelErrorReason {
   if ((code !== undefined && NO_FUNDS.has(code)) || err.type === 'insufficient_quota') return 'no-funds';
   if (code === 'invalid_api_key' || code === 'account_deactivated') return 'bad-key';
   if (code === 'model_not_found') return 'model-unavailable';
+  if (err.status === 400 && NO_MODEL.test(err.message)) return 'model-unavailable';
   if (code === 'rate_limit_exceeded' || code === 'slow_down') return 'rate-limited';
   // 403 у OpenAI — страна или регион не поддерживаются: ключ исправен (решение #206 7914475632).
   if (err.status === 403) return 'other';
@@ -112,13 +119,44 @@ function finishOf(reason: ChatCompletionChunk.Choice['finish_reason'] | null): F
   return 'other';
 }
 
+/**
+ * Mistral отдаёт ошибку без обёртки error, и SDK теряет её текст: 400 такого вида заворачиваем сами
+ * (https://docs.mistral.ai/resources/error-glossary.md).
+ */
+function wrapFlatError(base: typeof fetch): typeof fetch {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const res = await base(input, init);
+    if (res.status !== 400) return res;
+    const raw = await res.text();
+    let body = raw;
+    try {
+      const v = JSON.parse(raw) as { error?: unknown; message?: unknown } | null;
+      if (v !== null && typeof v === 'object' && v.error === undefined && typeof v.message === 'string') body = JSON.stringify({ error: v });
+    } catch {
+      // не JSON — как есть
+    }
+    return new Response(body, { status: 400, headers: { 'content-type': 'application/json' } });
+  }) as typeof fetch;
+}
+
+/** Поставщики, которым предел ответа нужен старым именем; Mistral к тому же отвергает незнакомые поля запроса. */
+function dialectOf(baseUrl: string | undefined): { readonly oldLimit: boolean; readonly usageOption: boolean } {
+  const host = baseUrl === undefined ? '' : new URL(baseUrl).hostname;
+  return { oldLimit: host === 'api.mistral.ai' || host === 'api.deepseek.com', usageOption: host !== 'api.mistral.ai' };
+}
+
 /** Адаптер OpenAI; с baseUrl — «совместимый с OpenAI» поставщик (адрес проверяет вызывающий). */
 export function createOpenAIAdapter(
   key: string,
   options: AdapterOptions & { readonly baseUrl?: string; readonly provider?: 'openai' | 'openai-compatible' } = {},
 ): ModelAdapter {
+  const compatible = options.provider === 'openai-compatible';
+  const dialect = dialectOf(options.baseUrl);
+  const doFetch = compatible ? wrapFlatError(options.fetch ?? fetch) : options.fetch;
   const client = new OpenAI({
-    apiKey: key,
+    // Без ключа (3.31): SDK требует непустую строку, а сам заголовок снимается ниже — она никуда не уходит.
+    apiKey: key === '' ? 'none' : key,
+    ...(key === '' ? { defaultHeaders: { Authorization: null } } : {}),
     adminAPIKey: null,
     organization: null,
     project: null,
@@ -129,7 +167,7 @@ export function createOpenAIAdapter(
     logLevel: 'off',
     // Переадресацию не выполняем: ключ уходит только по адресу подключения.
     fetchOptions: { redirect: 'error' },
-    ...(options.fetch ? { fetch: options.fetch } : {}),
+    ...(doFetch ? { fetch: doFetch } : {}),
   });
   const streamTimeout = options.streamTimeoutMs ?? 600_000;
 
@@ -152,7 +190,7 @@ export function createOpenAIAdapter(
     },
 
     async listModels() {
-      return (await models()).filter((m) => !NOT_CHAT.test(m.id)).sort((a, b) => a.id.localeCompare(b.id));
+      return (await models()).filter((m) => !NOT_CHAT.test(m.id));
     },
 
     async *stream(request: ModelRequest): AsyncGenerator<StreamEvent> {
@@ -190,10 +228,10 @@ export function createOpenAIAdapter(
           {
             model: request.model,
             messages: toOpenAIMessages(request.messages),
-            max_completion_tokens: request.maxOutputUnits ?? DEFAULT_MAX_OUTPUT,
+            [dialect.oldLimit ? 'max_tokens' : 'max_completion_tokens']: request.maxOutputUnits ?? DEFAULT_MAX_OUTPUT,
             ...(tools && tools.length > 0 ? { tools } : {}),
             stream: true,
-            stream_options: { include_usage: true },
+            ...(dialect.usageOption ? { stream_options: { include_usage: true } } : {}),
           },
           { timeout: streamTimeout, ...(request.signal ? { signal: request.signal } : {}) },
         );

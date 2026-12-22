@@ -48,7 +48,7 @@ export interface LlmConnection {
   readonly provider: LlmProvider;
   readonly name: string;
   readonly baseUrl: string | null;
-  /** Последние 4 знака ключа; у выданного (3.10) — null: получатель не видит ни ключа, ни его кусков. */
+  /** Последние 4 знака ключа; null у своего — подключение без ключа (3.31); у выданного (3.10) — null: получатель не видит ни ключа, ни его кусков. */
   readonly keyLast4: string | null;
   readonly defaultModel: string | null;
   /** Роль у этого человека: у выданного — роль у получателя (3.10). */
@@ -117,6 +117,7 @@ export interface SpendGate {
 /** Расшифрованное подключение для адаптера модели: живёт только в памяти вызова. */
 export interface LlmConnectionSecret {
   readonly provider: LlmProvider;
+  /** Пустая строка — подключение без ключа (3.31). */
   readonly key: string;
   readonly baseUrl: string | null;
 }
@@ -141,13 +142,19 @@ export type LlmResult<T> = { readonly ok: true; readonly value: T } | { readonly
 export interface NewLlmConnection {
   readonly provider: unknown;
   readonly name: unknown;
-  readonly key: unknown;
+  /** null или нет — подключение без ключа (3.31, Т02.45): только «совместимый» с адресом. */
+  readonly key?: unknown;
   readonly baseUrl?: unknown;
   /**
    * Адрес «совместимого» — в частной сети (решает сервер по адресу). Такой заводит только Мастер. Без поля для
    * «совместимого» считается частным: по умолчанию строже.
    */
   readonly privateNetwork?: boolean;
+  /**
+   * Проверка ключа у поставщика до записи (3.31): зовётся, когда поля, право на адрес и хранилище уже проверены.
+   * Бросила — ничего не сохранено и в журнале записи нет.
+   */
+  readonly verify?: () => Promise<void>;
 }
 
 export interface LlmConnections {
@@ -173,8 +180,11 @@ export interface LlmConnections {
   setRole(actor: JournalActor, id: string, role: unknown): Promise<LlmResult<LlmConnection[]>>;
   /** Основное подключение человека (Т02.21): с него и его моделью отвечает новый чат без своего выбора. Нет — null. */
   main(actor: JournalActor): Promise<LlmConnection | null>;
-  /** Модель по умолчанию (null — снять); поставщику не звонит; запись в журнал до фиксации. */
-  setDefaultModel(actor: JournalActor, id: string, model: unknown): Promise<LlmResult<LlmConnection>>;
+  /**
+   * Модель по умолчанию (null — снять); поставщику не звонит; запись в журнал до фиксации. ifEmpty — только если ещё
+   * не выбрана: модель, которую ставит Система (3.31), выбор человека не перезаписывает.
+   */
+  setDefaultModel(actor: JournalActor, id: string, model: unknown, options?: { readonly ifEmpty?: boolean }): Promise<LlmResult<LlmConnection>>;
   /**
    * Лимит трат (3.9): { amount µUSD, period } или null — снять. Модель по умолчанию без цены — no-price. Запись
    * limit-changed до фиксации; тот же лимит — без записи.
@@ -245,7 +255,7 @@ const toConnection = (r: Row): LlmConnection => {
     name: r.name,
     // Получатель не видит ни кусков ключа, ни адреса «совместимого» (адрес может быть во внутренней сети владельца).
     baseUrl: shared ? null : r.baseUrl,
-    keyLast4: shared ? null : r.keyLast4,
+    keyLast4: shared || r.keyLast4 === '' ? null : r.keyLast4,
     defaultModel: r.defaultModel,
     role: r.role,
     limitAmount: r.limitAmount === null ? null : Number(r.limitAmount),
@@ -525,8 +535,9 @@ export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKe
       const provider = input.provider;
       const name = cleanConnectionName(input.name);
       if (name === null) return { ok: false, error: 'bad-name' };
-      if (!isProviderKey(input.key)) return { ok: false, error: 'bad-key' };
-      const key = input.key;
+      const keyless = (input.key === undefined || input.key === null) && provider === 'openai-compatible';
+      if (!keyless && !isProviderKey(input.key)) return { ok: false, error: 'bad-key' };
+      const key = keyless ? '' : (input.key as string);
       let baseUrl: string | null = null;
       if (provider === 'openai-compatible') {
         baseUrl = cleanBaseUrl(input.baseUrl);
@@ -540,8 +551,10 @@ export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKe
         return { ok: false, error: 'forbidden' };
       }
       // Шифруем до транзакции: запрос к хранилищу не держит соединение с базой.
-      const sealed = await keys().encryptPersonal(actor.id, new TextEncoder().encode(key));
+      // Без ключа (3.31) шифровать нечего: в базе пустой шифротекст и пустые последние знаки.
+      const sealed = keyless ? new Uint8Array() : await keys().encryptPersonal(actor.id, new TextEncoder().encode(key));
       const last4 = key.slice(-4);
+      if (input.verify) await input.verify();
       return inTransaction(async (client): Promise<LlmResult<LlmConnection>> => {
         await lockRoles(client, actor.id);
         // Нет основной (ни своей, ни выданной) — новое становится основной само (Т02.30; выданные — 3.10).
@@ -599,13 +612,13 @@ export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKe
       });
     },
 
-    async setDefaultModel(actor, id, model) {
+    async setDefaultModel(actor, id, model, options) {
       const next = cleanModelId(model);
       if (next === undefined) return { ok: false, error: 'bad-model' };
       return inTransaction(async (client): Promise<LlmResult<LlmConnection>> => {
         const row = await own(client, actor, id, true);
         if (row === null) return notOwn(client, actor, id);
-        if (row.defaultModel === next) return { ok: true, value: toConnection(row) };
+        if (row.defaultModel === next || (options?.ifEmpty === true && row.defaultModel !== null)) return { ok: true, value: toConnection(row) };
         // С лимитом — общим (3.9, договор #214, п. 4) или человеку (3.10, п. 5) — модель без цены не ставится.
         const personLimits =
           ((await client.query('SELECT 1 FROM "llm_share" WHERE "connectionId" = $1 AND "limitAmount" IS NOT NULL LIMIT 1', [row.id])).rowCount ?? 0) > 0;
@@ -790,6 +803,7 @@ export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKe
       const r = await pool.query<{ keySealed: Buffer }>('SELECT "keySealed" FROM "llm_connection" WHERE "id" = $1', [row.id]);
       const sealed = r.rows[0];
       if (!sealed) return notFound;
+      if (sealed.keySealed.length === 0) return { ok: true, value: { provider: row.provider, key: '', baseUrl: row.baseUrl } };
       // Ключом личного владельца (п. 6): в сети ли владелец — не важно; заперто хранилище — PersonalClosedError.
       const plain = await keys().decryptPersonal(row.ownerId, new Uint8Array(sealed.keySealed));
       return { ok: true, value: { provider: row.provider, key: new TextDecoder().decode(plain), baseUrl: row.baseUrl } };

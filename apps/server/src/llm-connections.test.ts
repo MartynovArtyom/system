@@ -116,9 +116,11 @@ const memory: LlmConnections = {
   },
   async create(actor, input) {
     if (typeof input.name !== 'string' || input.name.trim() === '') return { ok: false, error: 'bad-name' };
-    if (typeof input.key !== 'string' || input.key.length < 8 || /\s/.test(input.key)) return { ok: false, error: 'bad-key' };
+    const key = input.key ?? (input.provider === 'openai-compatible' ? '' : null);
+    if (key !== '' && (typeof key !== 'string' || key.length < 8 || /\s/.test(key))) return { ok: false, error: 'bad-key' };
     if (input.provider === 'openai-compatible' && input.privateNetwork !== false && actor.id !== 'master') return { ok: false, error: 'forbidden' };
     guard();
+    if (input.verify) await input.verify();
     seq += 1;
     const row: Stored = {
       id: `00000000-0000-4000-8000-${String(seq).padStart(12, '0')}`,
@@ -126,14 +128,14 @@ const memory: LlmConnections = {
       provider: input.provider as LlmProvider,
       name: input.name.trim(),
       baseUrl: typeof input.baseUrl === 'string' ? input.baseUrl : null,
-      keyLast4: input.key.slice(-4),
+      keyLast4: key === '' ? null : key.slice(-4),
       defaultModel: null,
       role: rows.some((x) => x.ownerId === actor.id) ? null : 'main',
       limitAmount: null,
       limitPeriod: 'month',
       shared: null,
       createdAt: new Date('2026-12-21T07:00:00Z'),
-      key: input.key,
+      key,
     };
     rows.push(row);
     return { ok: true, value: row };
@@ -169,11 +171,12 @@ const memory: LlmConnections = {
   async main(actor) {
     return rows.find((x) => x.ownerId === actor.id && x.role === 'main') ?? null;
   },
-  async setDefaultModel(actor, id, model) {
+  async setDefaultModel(actor, id, model, options) {
     const r = rows.find((x) => x.id === id && x.ownerId === actor.id);
     if (!r) return notOwn(actor.id, id);
     if (model !== null && (typeof model !== 'string' || model === '')) return { ok: false, error: 'bad-model' };
     if (model !== null && r.limitAmount !== null && !priceTable.has(`${r.provider}/${model}`)) return { ok: false, error: 'no-price' };
+    if (options?.ifEmpty && r.defaultModel !== null) return { ok: true, value: r };
     const next = { ...r, defaultModel: model };
     rows = rows.map((x) => (x === r ? next : x));
     return { ok: true, value: next };
@@ -336,9 +339,12 @@ const providerFetch = (async (input: string | URL | Request, init?: RequestInit)
 }) as typeof fetch;
 /** fetch «совместимого» вне частной сети (в Системе — с проверкой адреса соединения): свой, чтобы видеть, что выбран он. */
 const publicSeen: string[] = [];
-const publicFetch = (async (input: string | URL | Request) => {
+const publicHeaders: Headers[] = [];
+let publicModels: Record<string, unknown>[] = [];
+const publicFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+  publicHeaders.push(new Headers(init?.headers));
   publicSeen.push(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
-  return new Response(JSON.stringify({ object: 'list', data: [{ id: 'own-model', object: 'model', created: 0, owned_by: 'me' }] }), {
+  return new Response(JSON.stringify({ object: 'list', data: publicModels }), {
     status: 200,
     headers: { 'content-type': 'application/json' },
   });
@@ -406,6 +412,8 @@ beforeEach(() => {
   shareRows = [];
   providerSeen.length = 0;
   publicSeen.length = 0;
+  publicHeaders.length = 0;
+  publicModels = [{ id: 'own-model', object: 'model', created: 0, owned_by: 'me' }];
   providerReply = ANTHROPIC_MODELS;
   spends = [];
   priceTable.clear();
@@ -538,7 +546,6 @@ describe('подключения: добавить, список, удалить
 
   it('поля: 400 bad-request с полем', async () => {
     const cases: [Record<string, unknown>, string][] = [
-      [{ name: 'x', key: KEY }, 'provider'],
       [{ provider: 'yandex', name: 'x', key: KEY }, 'provider'],
       [{ provider: 'anthropic', name: ' ', key: KEY }, 'name'],
       [{ provider: 'anthropic', name: 'x', key: 'short' }, 'key'],
@@ -550,6 +557,185 @@ describe('подключения: добавить, список, удалить
   });
 });
 
+describe('поставщик по ключу и адресу (карточка 3.31, Т02.45, Т02.46)', () => {
+  type Conn = { id: string; provider: string; name: string; baseUrl: string | null; keyLast4: string | null; defaultModel: string | null };
+  const connect = async (body: Record<string, unknown>, who = 'employee:anna'): Promise<Conn> => {
+    const r = await add(who, body);
+    expect(r.status, JSON.stringify(body)).toBe(201);
+    return ((await r.json()) as { connection: Conn }).connection;
+  };
+
+  it('вид ключа → поставщик и адрес; имя ставит Система; никуда не звоним', async () => {
+    // Метка OpenAI собирается на ходу: выдуманный ключ с ней целиком GitHub принимает за настоящий.
+    const marked = `sk-notreal${['T3Blbk', 'FJ'].join('')}notreal4`;
+    const cases: [string, string, string | null, string][] = [
+      ['sk-ant-api03-not-real-0001', 'anthropic', null, 'Anthropic'],
+      ['sk-proj-not-real-0002', 'openai', null, 'OpenAI'],
+      ['sk-svcacct-not-real-0003', 'openai', null, 'OpenAI 2'],
+      [marked, 'openai', null, 'OpenAI 3'],
+      ['AIzaNotReal0005', 'google', null, 'Google Gemini'],
+      ['AQ.NotReal0006', 'google', null, 'Google Gemini 2'],
+      ['sk-or-v1-not-real-0007', 'openai-compatible', 'https://openrouter.ai/api/v1', 'OpenRouter'],
+      ['gsk_NotReal0008', 'openai-compatible', 'https://api.groq.com/openai/v1', 'Groq'],
+    ];
+    for (const [key, provider, baseUrl, name] of cases) {
+      expect(await connect({ key }), key).toMatchObject({ provider, baseUrl, name, keyLast4: key.slice(-4), defaultModel: null });
+    }
+    expect([providerSeen.length, publicSeen.length]).toEqual([0, 0]);
+  });
+
+  it('вид не узнан — вопрос «чей ключ»: ничего не сохранено, не отправлено, ключа в ответе нет', async () => {
+    for (const key of [KEY, 'sk-0123456789abcdef0123456789abcdef']) {
+      const r = await add('employee:anna', { key });
+      const text = await r.text();
+      expect(r.status).toBe(400);
+      expect(text).not.toContain(key);
+      const body = JSON.parse(text) as { error: string; field: string; providers: { id: string; name: string }[] };
+      expect([body.error, body.field]).toEqual(['provider-unknown', 'provider']);
+      expect(body.providers.map((p) => p.id)).toEqual(['anthropic', 'openai', 'google', 'openrouter', 'groq', 'deepseek', 'mistral']);
+    }
+    expect(rows).toHaveLength(0);
+    expect([providerSeen.length, publicSeen.length]).toEqual([0, 0]);
+  });
+
+  it('ответ человека: названный поставщик; «другой» — с адресом, без адреса address-needed', async () => {
+    expect(await connect({ key: KEY, provider: 'deepseek' })).toMatchObject({ provider: 'openai-compatible', baseUrl: 'https://api.deepseek.com', name: 'DeepSeek' });
+    expect(await connect({ key: KEY, provider: 'mistral' })).toMatchObject({ baseUrl: 'https://api.mistral.ai/v1', name: 'Mistral' });
+    expect(await connect({ key: KEY, provider: 'openai' })).toMatchObject({ provider: 'openai', baseUrl: null });
+    const none = await add('employee:anna', { key: KEY, provider: 'other' });
+    expect([none.status, await none.json()]).toEqual([400, { error: 'address-needed', field: 'baseUrl' }]);
+    expect(await connect({ key: KEY, provider: 'other', baseUrl: 'https://api.example.com/v1' })).toMatchObject({ provider: 'openai-compatible', name: 'api.example.com' });
+  });
+
+  it('адрес важнее вида ключа: ключ уходит только туда', async () => {
+    const c = await connect({ key: 'sk-ant-api03-not-real-0001', baseUrl: 'https://api.example.com/v1' });
+    expect(c).toMatchObject({ provider: 'openai-compatible', baseUrl: 'https://api.example.com/v1' });
+    await call('employee:anna', 'GET', `${API}/${c.id}/models`);
+    expect(publicSeen).toEqual(['https://api.example.com/v1/models']);
+    expect(providerSeen).toHaveLength(0);
+    // Свой формат — только у точного имени хоста поставщика.
+    expect(await connect({ key: KEY, baseUrl: 'https://api.anthropic.com/' })).toMatchObject({ provider: 'anthropic', baseUrl: null });
+    const like = await add('employee:anna', { key: KEY, baseUrl: 'https://api.anthropic.com.example.com' });
+    expect(await like.json()).toEqual({ error: 'address-unresolved', field: 'baseUrl' });
+    const inner = await add('employee:anna', { key: KEY, baseUrl: 'https://inner.example.com/v1' });
+    expect(await inner.json()).toEqual({ error: 'address-refused', field: 'baseUrl' });
+    const own = await add('employee:anna', { key: KEY, baseUrl: 'http://10.0.0.5:8080/v1' });
+    expect(own.status).toBe(403);
+  });
+
+  it('без ключа: хватает адреса, заголовка с ключом нет; ни ключа, ни адреса или свой формат без ключа — 400 key', async () => {
+    const c = await connect({ baseUrl: 'https://api.example.com/v1', key: ' ' });
+    expect(c.keyLast4).toBeNull();
+    await call('employee:anna', 'GET', `${API}/${c.id}/models`);
+    expect(publicHeaders[0]?.has('authorization')).toBe(false);
+    for (const body of [{}, { provider: 'anthropic' }, { provider: 'groq' }, { baseUrl: 'https://api.openai.com/v1' }, { key: 'short' }]) {
+      const r = await add('employee:anna', body);
+      expect([r.status, await r.json()], JSON.stringify(body)).toEqual([400, { error: 'bad-request', field: 'key' }]);
+    }
+  });
+});
+
+describe('средняя модель сразу после ключа (карточка 3.31, слова владельца 22.12)', () => {
+  // Свои люди: предел обращений к поставщику — на человека, общий на весь файл.
+  const auto = (id: string, who = 'employee:vera', body: Record<string, unknown> = { auto: true }): Promise<Response> => call(who, 'PUT', `${API}/${id}/default-model`, body);
+  const claude = (...ids: string[]) => json(200, { data: ids.map((id) => ({ type: 'model', id, display_name: id, created_at: '2026-09-01T00:00:00Z' })), has_more: false, first_id: ids[0], last_id: ids.at(-1) });
+  const price = (model: string, input: number, output: number): Promise<unknown> => prices.put({ id: 'master', email: '' }, { provider: 'anthropic', model, input, output });
+  type Body = { connection: { defaultModel: string | null }; models: { id: string; name: string }[] };
+
+  it('один запрос: ключ проверен, список отдан, стоит средняя по цене и новая в своём уровне', async () => {
+    for (const [m, i, o] of [['c-small-4', 1, 5], ['c-mid-4-5', 3, 15], ['c-mid-4-10', 3, 15], ['c-big-5', 5, 25], ['c-top-5', 10, 50]] as const) await price(m, i, o);
+    providerReply = claude('c-top-5', 'c-big-5', 'c-mid-4-10', 'c-mid-4-5', 'c-small-4', 'c-unpriced');
+    const id = await addOk('employee:vera');
+    const r = await auto(id);
+    const body = (await r.json()) as Body;
+    expect([r.status, body.connection.defaultModel]).toEqual([200, 'c-mid-4-10']);
+    expect(body.models).toHaveLength(6);
+    expect(providerSeen).toHaveLength(1);
+  });
+
+  it('выбранную человеком не трогает, список отдаёт', async () => {
+    const id = await addOk('employee:vera');
+    await auto(id, 'employee:vera', { model: 'my-own' });
+    const body = (await (await auto(id)).json()) as Body;
+    expect([body.connection.defaultModel, body.models.map((m) => m.id)]).toEqual(['my-own', ['claude-test-a']]);
+  });
+
+  it('из двух средних — дешёвая; цен нет — первая в списке поставщика, на экран список по именам; пустой список — null', async () => {
+    for (const [m, i] of [['a', 40], ['b', 30], ['c', 20], ['d', 10]] as const) await price(m, i, i);
+    providerReply = claude('a', 'b', 'c', 'd');
+    expect(((await (await auto(await addOk('employee:vera'))).json()) as Body).connection.defaultModel).toBe('c');
+    const body = { key: KEY, baseUrl: 'https://api.example.com/v1' };
+    const own = async (): Promise<string> => ((await (await add('employee:vera', body)).json()) as { connection: { id: string } }).connection.id;
+    publicModels = ['m-2', 'm-3', 'm-1'].map((id) => ({ id, object: 'model' }));
+    const first = (await (await auto(await own())).json()) as Body;
+    expect([first.connection.defaultModel, first.models.map((m) => m.id)]).toEqual(['m-2', ['m-1', 'm-2', 'm-3']]);
+    publicModels = [];
+    const empty = await auto(await own());
+    expect([empty.status, await empty.json()]).toMatchObject([200, { connection: { defaultModel: null }, models: [] }]);
+  });
+
+  it('с лимитом — только модель с ценой в таблице', async () => {
+    const id = await addOk('employee:vera');
+    expect((await call('employee:vera', 'PUT', `${API}/${id}/limit`, { amount: 1000 })).status).toBe(200);
+    providerReply = claude('a', 'b', 'c');
+    expect(((await (await auto(id)).json()) as Body).connection.defaultModel).toBeNull();
+    await price('c', 1, 2);
+    expect(((await (await auto(id)).json()) as Body).connection.defaultModel).toBe('c');
+  });
+
+  it('добавить с auto: проверка до записи; годен — подключение, список и средняя одним ответом и одним запросом', async () => {
+    const r = await add('employee:vera', { key: 'sk-ant-api03-not-real-0001', auto: true });
+    expect([r.status, await r.json()]).toMatchObject([201, { connection: { provider: 'anthropic', defaultModel: 'claude-test-a' }, models: [{ id: 'claude-test-a', name: 'Claude Test A' }] }]);
+    expect(providerSeen.map((x) => x.headers.get('x-api-key'))).toEqual(['sk-ant-api03-not-real-0001']);
+  });
+
+  it('добавить с auto: неверный ключ — 502, ничего не сохранено; другой отказ и предел — сохранено с причиной', async () => {
+    const body = { key: 'sk-ant-api03-not-real-0001', auto: true };
+    providerReply = ANTHROPIC_401;
+    const bad = await add('employee:vera', body);
+    expect([bad.status, await bad.json()]).toEqual([502, { error: 'bad-key' }]);
+    expect(rows).toHaveLength(0);
+    providerReply = json(500, {});
+    const down = await add('employee:vera', body);
+    expect([down.status, await down.json()]).toMatchObject([201, { connection: { defaultModel: null }, models: null, reason: 'provider-unavailable' }]);
+    const wrong = await add('employee:vera', { ...body, auto: 'yes' });
+    expect([wrong.status, await wrong.json()]).toEqual([400, { error: 'bad-request', field: 'auto' }]);
+    let last = down;
+    for (let i = 0; i < 25 && !last.headers.has('retry-after'); i += 1) last = await add('employee:flood', body);
+    expect([last.status, await last.json()]).toMatchObject([201, { models: null, reason: 'too-many' }]);
+  });
+
+  it('добавить с auto: чужая частная сеть и запертое хранилище — отказ раньше запроса к поставщику', async () => {
+    const own = await add('employee:vera', { key: KEY, baseUrl: 'http://10.0.0.5:8080/v1', auto: true });
+    expect(own.status).toBe(403);
+    keyState = 'locked' as PersonalKeyState;
+    expect((await add('employee:vera', { key: 'sk-ant-api03-not-real-0001', auto: true })).status).toBe(423);
+    expect([providerSeen.length, publicSeen.length, rows.length]).toEqual([0, 0, 0]);
+  });
+
+  it('удачная проверка ключа ставит среднюю, если её ещё нет; выбор человека не трогает', async () => {
+    const id = await addOk('employee:vera');
+    const check = async () => (await call('employee:vera', 'POST', `${API}/${id}/check`, {})).json() as Promise<unknown>;
+    expect(await check()).toMatchObject({ ok: true, connection: { defaultModel: 'claude-test-a' } });
+    await auto(id, 'employee:vera', { model: 'my-own' });
+    expect(await check()).toEqual({ ok: true });
+    expect(rows[0]?.defaultModel).toBe('my-own');
+  });
+
+  it('ключ неверный — 502 с причиной, умолчания нет, подключение осталось; чужое — 404; auto не true или с model — 400', async () => {
+    const id = await addOk('employee:vera');
+    providerReply = ANTHROPIC_401;
+    const bad = await auto(id);
+    expect([bad.status, await bad.json()]).toEqual([502, { error: 'bad-key' }]);
+    expect(rows[0]?.defaultModel).toBeNull();
+    expect((await auto(id, 'employee:boris')).status).toBe(404);
+    for (const body of [{ auto: false }, { auto: true, model: 'x' }]) {
+      const r = await auto(id, 'employee:vera', body);
+      expect([r.status, await r.json()]).toEqual([400, { error: 'bad-request', field: 'auto' }]);
+    }
+  });
+});
+
 describe('поставщики: google и «совместимый» (карточка 3.6)', () => {
   it('google — 201 для любого человека; проверка ключа идёт к Google с ключом в x-goog-api-key', async () => {
     const r = await add('employee:anna', { provider: 'google', name: 'Gemini', key: KEY });
@@ -557,7 +743,7 @@ describe('поставщики: google и «совместимый» (карто
     const id = ((await r.json()) as { connection: { id: string } }).connection.id;
     providerReply = json(200, { models: [{ name: 'models/gemini-test', displayName: 'Gemini Test', supportedGenerationMethods: ['generateContent'] }] });
     const c = await call('employee:anna', 'POST', `${API}/${id}/check`, {});
-    expect([c.status, await c.json()]).toEqual([200, { ok: true }]);
+    expect([c.status, await c.json()]).toMatchObject([200, { ok: true, connection: { defaultModel: 'gemini-test' } }]);
     expect(providerSeen[0]?.url.startsWith('https://generativelanguage.googleapis.com/v1beta/models')).toBe(true);
     expect(providerSeen[0]?.headers.get('x-goog-api-key')).toBe(KEY);
   });
@@ -717,7 +903,7 @@ describe('проверка ключа и список моделей', () => {
   it('проверка: 200 ok; ключ уходит поставщику только в заголовке', async () => {
     const id = await addOk('employee:anna');
     const r = await call('employee:anna', 'POST', `${API}/${id}/check`, {});
-    expect([r.status, await r.json()]).toEqual([200, { ok: true }]);
+    expect([r.status, await r.json()]).toMatchObject([200, { ok: true, connection: { id, defaultModel: 'claude-test-a' } }]);
     expect(providerSeen).toHaveLength(1);
     expect(providerSeen[0]?.url.startsWith('https://api.anthropic.com/v1/models')).toBe(true);
     expect(providerSeen[0]?.headers.get('x-api-key')).toBe(KEY);

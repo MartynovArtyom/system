@@ -6,6 +6,8 @@
 // шифруется ключом личного владельца. Здесь — HTTP, проверка адреса «совместимого», предел обращений к поставщикам
 // и перевод отказов в ответы. Ключ не уходит ни в ответ, ни в лог, ни в текст ошибки.
 // Карточка 3.9 (Т02.32–Т02.38, Т02.40; договор #214 7919982824): лимит трат на подключение и таблица цен /api/llm-prices.
+// Карточка 3.31 (Т02.45–Т02.47; договор #298 7963403819): поставщик по ключу или адресу (llm-detect.ts), подключение без
+// ключа, средняя модель по умолчанию сразу после ключа.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   KEYS_UNAVAILABLE,
@@ -15,19 +17,22 @@ import {
   type LlmConnection,
   type LlmConnectionError,
   type LlmConnections,
+  type LlmConnectionSecret,
   type LlmShare,
   type LimitStatus,
   type LlmPrice,
   type LlmPriceError,
   type LlmPrices,
   type PersonalKeys,
+  isProviderKey,
   PRICE_UNIT,
   SPEND_CURRENCY,
 } from '@system/db';
-import { createAdapter, isModelError, isSupportedProvider, ModelError, type AdapterOptions, type ModelAdapter } from '@system/models';
+import { createAdapter, isModelError, ModelError, type AdapterOptions, type ModelAdapter, type ModelInfo } from '@system/models';
 import type { WhoAmI } from './auth.js';
 import { isPrivateLiteral } from './backup-store.js';
 import { HttpError, readJson } from './http.js';
+import { detectDestination, freeName, KNOWN_PROVIDERS, middleModel } from './llm-detect.js';
 import { checkPublicUrl, createGuardedFetch, type Resolve } from './model-address.js';
 import { RateLimiter, RULES } from './rate-limit.js';
 
@@ -134,6 +139,16 @@ function fail(error: LlmConnectionError): never {
   throw new HttpError(400, { error: 'bad-request', field: FIELD[error] ?? 'body' });
 }
 
+/** Список моделей для экрана: по id. */
+const modelsJson = (models: readonly ModelInfo[]) => [...models].sort((a, b) => a.id.localeCompare(b.id)).map((x) => ({ id: x.id, name: x.name }));
+
+/** Поле формы: пустое или не пришло — null; не строка — 400 с полем. */
+function filled(v: unknown, field: string): string | null {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== 'string') throw new HttpError(400, { error: 'bad-request', field });
+  return v.trim() === '' ? null : v;
+}
+
 /** Адрес «совместимого» читается как URL http(s); иначе null. */
 function parseUrl(raw: unknown): URL | null {
   if (typeof raw !== 'string') return null;
@@ -187,6 +202,8 @@ export interface LlmService {
    * и живёт только в памяти адаптера. Нет подключения или оно чужое — HttpError 404; хранилище — ошибки шва 2.4.
    */
   adapterFor(actor: JournalActor, connectionId: string): Promise<ModelAdapter>;
+  /** Адаптер по ещё не сохранённому подключению: проверка ключа до записи (3.31). Те же правила адреса. */
+  adapterOf(secret: LlmConnectionSecret): ModelAdapter;
   /**
    * Что отвечает новому чату без своего выбора (Т02.21, Т02.30; для 3.4 и 3.7): основное подключение человека и его
    * модель по умолчанию. Нет подключений — ModelError no-connection; у основной не выбрана модель — no-model.
@@ -209,7 +226,9 @@ export function createLlmService(llm: LlmConnections | undefined, adapterOptions
     if (!llm) throw new HttpError(503, { error: 'keys-unavailable' });
     const s = await llm.secret(actor, connectionId);
     if (!s.ok) fail(s.error);
-    const { provider, key, baseUrl } = s.value;
+    return adapterOf(s.value);
+  }
+  function adapterOf({ provider, key, baseUrl }: LlmConnectionSecret): ModelAdapter {
     if (provider === 'openai-compatible' && baseUrl !== null && !compatibleUrlAllowed(baseUrl)) {
       // Вне частной сети — только https и только через fetch с проверкой адреса соединения (#194 7908541601, п. 2).
       if (parseUrl(baseUrl)?.protocol !== 'https:') throw new ModelError('address-refused');
@@ -220,6 +239,7 @@ export function createLlmService(llm: LlmConnections | undefined, adapterOptions
   }
   return {
     adapterFor,
+    adapterOf,
     async defaultFor(actor) {
       if (!llm) throw new HttpError(503, { error: 'keys-unavailable' });
       const main = await llm.main(actor);
@@ -292,6 +312,54 @@ export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): 
     }
   }
 
+  /**
+   * Поставить среднюю модель (слова владельца 22.12, 19:20Z) после удачной проверки ключа. Уже выбранную человеком не
+   * трогает. Модель без цены не проходит лимит (3.9) — тогда только из моделей с ценой в таблице.
+   */
+  async function setMiddle(actor: JournalActor, id: string, models: readonly ModelInfo[]) {
+    if (!llm) throw new HttpError(503, { error: 'keys-unavailable' });
+    const now = await llm.get(actor, id);
+    if (!now.ok) fail(now.error);
+    let connection = now.value;
+    if (connection.defaultModel === null) {
+      const table = ((await options.prices?.list()) ?? []).filter((p) => p.provider === connection.provider);
+      for (const pricedOnly of [false, true]) {
+        const model = middleModel(models, table, pricedOnly);
+        if (model === null) break;
+        const set = await llm.setDefaultModel(actor, id, model, { ifEmpty: true });
+        if (set.ok) connection = set.value;
+        else if (set.error !== 'no-price') fail(set.error);
+        if (set.ok) break;
+      }
+    }
+    return (await withLimits(actor, [connection]))[0];
+  }
+
+  /**
+   * Подключить с проверкой (3.31): ключ проверяется списком моделей до записи. Неверный ключ — 502, ничего не сохранено;
+   * другой отказ или исчерпанный предел обращений — подключение остаётся с причиной, имя модели впишет человек.
+   */
+  async function connect(actor: JournalActor, secret: LlmConnectionSecret, create: (verify: () => Promise<void>) => ReturnType<LlmConnections['create']>) {
+    let models: readonly ModelInfo[] | null = null;
+    let reason: string | null = null;
+    const created = await create(async () => {
+      if (!providerLimit.take(actor.id)) {
+        reason = 'too-many';
+        return;
+      }
+      try {
+        models = await service.adapterOf(secret).listModels();
+      } catch (err) {
+        if (!isModelError(err)) throw err;
+        if (err.reason === 'bad-key') throw new HttpError(502, { error: err.reason });
+        reason = err.reason;
+      }
+    });
+    if (!created.ok) fail(created.error);
+    if (models === null) return { connection: connectionJson(created.value), models, reason };
+    return { connection: await setMiddle(actor, created.value.id, models), models: modelsJson(models) };
+  }
+
   return async (req, res, path, method) => {
     const head = method === 'HEAD';
     const user = await whoAmI(req);
@@ -329,12 +397,21 @@ export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): 
         }
         if (method !== 'POST') throw new HttpError(405, { error: 'method' }, { Allow: 'GET, HEAD, POST' });
         const body = await readJson(req);
-        const prov = body['provider'];
-        if (typeof prov !== 'string' || prov === '') throw new HttpError(400, { error: 'bad-request', field: 'provider' });
-        if (!isSupportedProvider(prov)) throw new HttpError(400, { error: 'bad-request', field: 'provider' });
+        const key = filled(body['key'], 'key');
+        const address = filled(body['baseUrl'], 'baseUrl');
+        const found = detectDestination({ provider: body['provider'], baseUrl: address, key });
+        if (!found.ok && (found.error === 'bad-provider' || found.error === 'bad-url')) fail(found.error);
+        // Ключ не того вида или его нет — раньше вопроса «чей он».
+        if (key === null ? address === null || (found.ok && found.value.provider !== 'openai-compatible') : !isProviderKey(key)) fail('bad-key');
+        if (!found.ok) {
+          // Ничего не сохранено и никуда не отправлено: экран спрашивает, чей ключ, или адрес.
+          if (found.error === 'address-needed') throw new HttpError(400, { error: 'address-needed', field: 'baseUrl' });
+          throw new HttpError(400, { error: 'provider-unknown', field: 'provider', providers: KNOWN_PROVIDERS });
+        }
+        const { provider: prov, baseUrl, known, label } = found.value;
         let privateNetwork = false;
-        if (prov === 'openai-compatible') {
-          const url = parseUrl(body['baseUrl']);
+        if (prov === 'openai-compatible' && !known) {
+          const url = parseUrl(baseUrl);
           if (url === null) throw new HttpError(400, { error: 'bad-request', field: 'baseUrl' });
           privateNetwork = compatibleUrlAllowed(url.href);
           if (!privateNetwork) {
@@ -343,7 +420,14 @@ export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): 
             if (problem !== null) throw new HttpError(400, { error: problem, field: 'baseUrl' });
           }
         }
-        const created = await llm.create(actor, { provider: prov, name: body['name'], key: body['key'], baseUrl: body['baseUrl'], privateNetwork });
+        const name = body['name'] ?? freeName(label, (await llm.list(actor)).map((c) => c.name));
+        const input = { provider: prov, name, key, ...(baseUrl === null ? {} : { baseUrl }), privateNetwork };
+        if (body['auto'] !== undefined) {
+          if (body['auto'] !== true) throw new HttpError(400, { error: 'bad-request', field: 'auto' });
+          const made = await connect(actor, { provider: prov, key: key ?? '', baseUrl }, (verify) => llm.create(actor, { ...input, verify }));
+          return send(res, 201, made, false, 'reason' in made && made.reason === 'too-many' ? { 'Retry-After': String(providerLimit.retryAfterSeconds(actor.id)) } : {});
+        }
+        const created = await llm.create(actor, input);
         if (!created.ok) fail(created.error);
         return send(res, 201, { connection: connectionJson(created.value) });
       }
@@ -361,18 +445,28 @@ export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): 
         const seen = await llm.get(actor, m[1] as string);
         if (seen.ok && seen.value.shared) fail('forbidden');
         await readJson(req);
+        if (seen.ok && seen.value.defaultModel === null) {
+          // Модели по умолчанию ещё нет (первая проверка не удалась) — удачная проверка ставит среднюю (3.31, Т02.48).
+          const models = await provider(actor, m[1] as string, (a) => a.listModels());
+          return send(res, 200, { ok: true, connection: await setMiddle(actor, m[1] as string, models) });
+        }
         await provider(actor, m[1] as string, (a) => a.check());
         return send(res, 200, { ok: true });
       }
       if ((m = MODELS_RE.exec(path))) {
         if (method !== 'GET' && !head) throw new HttpError(405, { error: 'method' }, { Allow: 'GET, HEAD' });
         const models = await provider(actor, m[1] as string, (a) => a.listModels());
-        return send(res, 200, { models: models.map((x) => ({ id: x.id, name: x.name })) }, head);
+        return send(res, 200, { models: modelsJson(models) }, head);
       }
       if ((m = DEFAULT_RE.exec(path))) {
         if (method !== 'PUT') throw new HttpError(405, { error: 'method' }, { Allow: 'PUT' });
         await ownerOnly(actor, m[1] as string);
         const body = await readJson(req);
+        if (body['auto'] !== undefined) {
+          if (body['auto'] !== true || body['model'] !== undefined) throw new HttpError(400, { error: 'bad-request', field: 'auto' });
+          const models = await provider(actor, m[1] as string, (a) => a.listModels());
+          return send(res, 200, { connection: await setMiddle(actor, m[1] as string, models), models: modelsJson(models) });
+        }
         if (!Object.prototype.hasOwnProperty.call(body, 'model')) throw new HttpError(400, { error: 'bad-request', field: 'model' });
         const updated = await llm.setDefaultModel(actor, m[1] as string, body['model']);
         if (!updated.ok) fail(updated.error);

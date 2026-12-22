@@ -231,6 +231,22 @@ describe('проверка выбора модели (3.7) через насто
     expect(await g.check(ACTOR, 'c1', 'no-such-model')).toBe('unknown-model');
   });
 
+  it('имя вписано руками (3.31) — ok без обращения к поставщику; чужое подключение и лимит без цены — отказ как всегда', async () => {
+    const before = modelLists.count;
+    const g = gateway([connection('c1', null, 1)]);
+    expect(await g.check(ACTOR, 'c1', 'no-such-model', true)).toBe('ok');
+    expect(await g.check(ACTOR, 'foreign', 'no-such-model', true)).toBe('unknown-connection');
+    const saved = spend.gate;
+    try {
+      const at = new Date(0);
+      spend.gate = () => ({ limit: { amount: 5, period: 'month', currency: 'USD', spent: 0, periodStart: at, resetsAt: at, reached: false }, priced: false, scope: 'connection', hidden: false });
+      expect(await g.check(ACTOR, 'c1', 'no-such-model', true)).toBe('no-price');
+    } finally {
+      spend.gate = saved;
+    }
+    expect(modelLists.count).toBe(before);
+  });
+
   it('чужое или несуществующее подключение — unknown-connection, без обращения к поставщику', async () => {
     const before = modelLists.count;
     expect(await gateway([connection('c1', null, 1)]).check(ACTOR, 'foreign', 'stub-fast')).toBe('unknown-connection');
