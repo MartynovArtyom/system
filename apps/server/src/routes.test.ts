@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Auth, CreateMasterResult, People, SignedInUser } from '@system/db';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHandler } from './app.js';
 import { MAX_KEYS, RateLimiter, RULES } from './rate-limit.js';
 import { createRoutes } from './routes.js';
@@ -445,5 +445,35 @@ describe('RateLimiter', () => {
     expect(limiter.size).toBeLessThanOrEqual(MAX_KEYS);
     // Свежий ключ по-прежнему учитывается.
     expect(limiter.take(`k${MAX_KEYS * 3 - 1}`)).toBe(false);
+  });
+
+  it('полный учёт: новая запись стоит один шаг обхода, сколько бы записей ни было', () => {
+    const limiter = new RateLimiter({ max: 1, windowMs: 60_000 }, () => 0);
+    for (let i = 0; i < MAX_KEYS; i++) limiter.take(`k${i}`);
+    const steps = vi.spyOn(Object.getPrototypeOf(new Map().keys()) as Iterator<unknown>, 'next');
+    let counted: number;
+    try {
+      for (let i = 0; i < 100; i++) limiter.take(`new${i}`);
+      counted = steps.mock.calls.length;
+    } finally {
+      steps.mockRestore();
+    }
+    expect(counted).toBe(100);
+    expect(limiter.size).toBe(MAX_KEYS);
+  });
+
+  it('полный учёт: уходит самая старая запись, остальные помнят свои попытки', () => {
+    let now = 0;
+    const limiter = new RateLimiter({ max: 1, windowMs: 1000 }, () => now);
+    for (let i = 0; i < MAX_KEYS; i++) limiter.take(`k${i}`);
+    limiter.take('new');
+    expect([limiter.take('k1'), limiter.take(`k${MAX_KEYS - 1}`), limiter.take('new')]).toEqual([false, false, false]);
+    // k0 забыт, его новая попытка вытесняет следующего по старшинству — k1.
+    expect([limiter.take('k0'), limiter.take('k2'), limiter.take('k1')]).toEqual([true, false, true]);
+    // Окно истекло у всех: k5 начинает заново и становится самым новым, вытеснять ради него некого.
+    now = 1000;
+    expect([limiter.take('k5'), limiter.take('k5')]).toEqual([true, false]);
+    for (let i = 0; i < MAX_KEYS - 1; i++) limiter.take(`later${i}`);
+    expect(limiter.take('k5')).toBe(false);
   });
 });
