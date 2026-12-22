@@ -54,6 +54,23 @@ describe('единицы ответа по поставщикам (п. 2)', () =
     expect(unitsOf('openai-compatible', { input: 5, output: 1, extra: { prompt_tokens_details: { cached_tokens: 9 } } })).toEqual({ input: 0, cached: 5, cacheWrite: 0, output: 1 });
   });
 
+  it('OpenAI и «совместимый»: запись в кеш отдельно, сумма частей равна входу (3.29)', () => {
+    const units = (input: number, details: Record<string, number | string | null>) => unitsOf('openai', { input, output: 7, extra: { prompt_tokens_details: details } });
+    // Пример из руководства OpenAI: 12000 − 4000 − 7000 = 1000 обычных.
+    expect(units(12_000, { cached_tokens: 4000, cache_write_tokens: 7000 })).toEqual({ input: 1000, cached: 4000, cacheWrite: 7000, output: 7 });
+    expect(unitsOf('openai-compatible', { input: 12_000, output: 7, extra: { prompt_tokens_details: { cached_tokens: 4000, cache_write_tokens: 7000 } } })).toEqual({
+      input: 1000,
+      cached: 4000,
+      cacheWrite: 7000,
+      output: 7,
+    });
+    expect(units(2000, { cache_write_tokens: 1500 })).toEqual({ input: 500, cached: 0, cacheWrite: 1500, output: 7 });
+    // Части пересеклись (такой ответ Chat Completions показан на форуме OpenAI): запись — только остаток после чтения.
+    expect(units(4583, { cached_tokens: 3945, cache_write_tokens: 4580 })).toEqual({ input: 0, cached: 3945, cacheWrite: 638, output: 7 });
+    expect(units(100, { cached_tokens: 0, cache_write_tokens: 900 })).toEqual({ input: 0, cached: 0, cacheWrite: 100, output: 7 });
+    for (const bad of ['5', null, -5]) expect(units(100, { cached_tokens: 10, cache_write_tokens: bad })).toEqual({ input: 90, cached: 10, cacheWrite: 0, output: 7 });
+  });
+
   it('Google: кеш вычитается из входа, размышления прибавляются к выходу', () => {
     expect(unitsOf('google', { input: 1000, output: 50, extra: { cachedContentTokenCount: 600, thoughtsTokenCount: 150 } })).toEqual({
       input: 400,

@@ -1,0 +1,106 @@
+{
+  "source": "OpenAI, Chat Completions, usage.prompt_tokens_details.cache_write_tokens: https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions"
+  },
+  "response": {
+    "status": 200,
+    "sse": [
+      [
+        "",
+        {
+          "id": "chatcmpl-test",
+          "object": "chat.completion.chunk",
+          "created": 1760000000,
+          "model": "gpt-test-a",
+          "system_fingerprint": "fp_test",
+          "choices": [
+            {
+              "index": 0,
+              "delta": {
+                "role": "assistant",
+                "content": "",
+                "refusal": null
+              },
+              "logprobs": null,
+              "finish_reason": null
+            }
+          ],
+          "usage": null
+        }
+      ],
+      [
+        "",
+        {
+          "id": "chatcmpl-test",
+          "object": "chat.completion.chunk",
+          "created": 1760000000,
+          "model": "gpt-test-a",
+          "system_fingerprint": "fp_test",
+          "choices": [
+            {
+              "index": 0,
+              "delta": {
+                "content": "Привет"
+              },
+              "logprobs": null,
+              "finish_reason": null
+            }
+          ],
+          "usage": null
+        }
+      ],
+      [
+        "",
+        {
+          "id": "chatcmpl-test",
+          "object": "chat.completion.chunk",
+          "created": 1760000000,
+          "model": "gpt-test-a",
+          "system_fingerprint": "fp_test",
+          "choices": [
+            {
+              "index": 0,
+              "delta": {},
+              "logprobs": null,
+              "finish_reason": "stop"
+            }
+          ],
+          "usage": null
+        }
+      ],
+      [
+        "",
+        {
+          "id": "chatcmpl-test",
+          "object": "chat.completion.chunk",
+          "created": 1760000000,
+          "model": "gpt-test-a",
+          "system_fingerprint": "fp_test",
+          "choices": [],
+          "usage": {
+            "prompt_tokens": 12000,
+            "completion_tokens": 9,
+            "total_tokens": 12009,
+            "prompt_tokens_details": {
+              "cached_tokens": 4000,
+              "cache_write_tokens": 7000,
+              "audio_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0,
+              "audio_tokens": 0,
+              "accepted_prediction_tokens": 0,
+              "rejected_prediction_tokens": 0
+            }
+          }
+        }
+      ],
+      [
+        "",
+        "[DONE]"
+      ]
+    ]
+  }
+}
