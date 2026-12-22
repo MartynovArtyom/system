@@ -5,8 +5,10 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { useApp } from './app-context';
 import { getLoginSettings, revokeRecoveryCode, saveProvider, setTotpEnabled, type LoginSettings, type Provider } from './auth/api';
+import { useConnections } from './chat-model';
 import type { Key } from './i18n';
-import { Page } from './layout';
+import { Link, Page } from './layout';
+import { MODELS_PATH } from './models-path';
 import { PRICES_PATH, PricesTab } from './llm-limits';
 import { MailServiceBlock } from './people/screens';
 import { replace } from './router';
@@ -292,6 +294,21 @@ export function ServicesScreen({ tab = 'services' }: { tab?: ServicesTab }): Rea
   );
 }
 
+/** Модели (З12, Т01.05): подключения человек ведёт у себя в настройках, здесь — их число и вход туда. */
+function ModelsBlock(): ReactNode {
+  const { tr } = useApp();
+  const { conns } = useConnections();
+  const own = conns?.filter((c) => !c.shared).length;
+  return (
+    <section className="block service">
+      <Link to={MODELS_PATH} className="service-head" testId="services-llm" data={{ 'data-count': own }}>
+        <strong>{tr('servicesLlm')}</strong>
+        {conns !== null && <span className="hint">{conns.length === 0 ? tr('servicesLlmNone') : `${tr('servicesLlmOwn')}: ${own}`}</span>}
+      </Link>
+    </section>
+  );
+}
+
 function ServicesContent(): ReactNode {
   const { tr } = useApp();
   const [load, setSettings] = useLoginSettings();
@@ -309,6 +326,7 @@ function ServicesContent(): ReactNode {
       </section>
       {/* Почтовый сервис (карточка 1.4): самостоятельный блок рядом со службами входа. */}
       <MailServiceBlock />
+      <ModelsBlock />
     </>
   );
 }

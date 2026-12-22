@@ -706,7 +706,7 @@ export function PricesTab(): ReactNode {
  * 3.21 (#224 7926599136 п. 3): scope person — «Ваш лимит на этом подключении: …»; общий лимит владельца у получателя
  * приходит без сумм — «Общий лимит подключения исчерпан. Новый период — …».
  */
-export function ChatLimitLine({ limit, history }: { limit: ChatLimit; history: boolean }): ReactNode {
+export function ChatLimitLine({ limit }: { limit: ChatLimit }): ReactNode {
   const { tr, lang } = useApp();
   const scope: LimitScope = limit.scope ?? 'connection';
   const resets = (
@@ -714,17 +714,17 @@ export function ChatLimitLine({ limit, history }: { limit: ChatLimit; history: b
       {tr('llmLimitResets')} {dateTime(limit.resetsAt, lang)} <span>{tr('llmLimitUtc')}</span>
     </>
   );
-  if (limit.amount === null || limit.spent === null) {
-    return (
-      <p className="hint chat-limit" data-testid="chat-message-limit" data-scope={scope} data-history={history ? 'true' : undefined}>
-        {tr('chatLimitCommon')} {resets}
-      </p>
-    );
-  }
   return (
-    <p className="hint chat-limit" data-testid="chat-message-limit" data-scope={scope} data-history={history ? 'true' : undefined}>
-      {tr(scope === 'person' ? 'chatLimitPerson' : 'chatLimitOf')} {usd(limit.amount)} {tr(periodKey(limit.period))} {tr('chatLimitUsed')}{' '}
-      {tr(history ? 'chatLimitSpentNow' : 'chatLimitSpent')} {usd(limit.spent)}. {resets}
+    <p className="hint chat-limit" data-testid="chat-message-limit" data-scope={scope} data-at="then">
+      {limit.amount === null || limit.spent === null ? (
+        tr('chatLimitCommon')
+      ) : (
+        <>
+          {tr(scope === 'person' ? 'chatLimitPerson' : 'chatLimitOf')} {usd(limit.amount)} {tr(periodKey(limit.period))}{' '}
+          {tr('chatLimitUsed')} {usd(limit.spent)}.
+        </>
+      )}{' '}
+      {resets}
     </p>
   );
 }
