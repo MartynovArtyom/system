@@ -348,6 +348,9 @@ describe.skipIf(url === '')('вход на настоящем PostgreSQL', () =>
       expect(actions()).toEqual([
         'install.completed',
         'auth.sign-in-failed',
+        // Агент уведомлений и его чат — с первого входа (4.1); при втором входе они уже есть.
+        'thing.created',
+        'thing.created',
         'auth.sign-in',
         'auth.sign-out',
         'auth.recovered',

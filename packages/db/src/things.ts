@@ -136,12 +136,13 @@ function cleanIds(v: unknown): string[] | null {
  *   — personal (поставил человек): автор, тот, с кем поделились, Мастер; роль по категории не действует (Т16.24);
  *   — hidden и public: автор, тот, с кем поделились, тот, чьей роли открыта хотя бы одна категория вещи или
  *     любой её предок по дереву (Т16.31), Мастер ($master = true).
+ *   — системная (агент уведомлений и его чат, 4.1): только сам человек; ни Мастер, ни роли.
  * Участник проекта — с проектами (этап 9); поле projectId пока всегда пусто.
  */
 export function opens(t: string, viewer: string, master: string): string {
   return `(
     ${t}."authorId" = ${viewer}
-    OR (NOT ${t}."personalOrigin" AND (
+    OR (NOT ${t}."personalOrigin" AND NOT ${t}."system" AND (
       EXISTS (SELECT 1 FROM "thing_access" a WHERE a."thingId" = ${t}."id" AND a."userId" = ${viewer})
       OR ${master}
       OR (${t}."visibility" <> 'personal' AND EXISTS (
@@ -218,13 +219,13 @@ export function createThings(pool: pg.Pool, journal: Journal): Things {
     return r.rows[0]?.masterUserId === personId;
   }
 
-  /** Вещь, как её видит человек: open — открывает целиком; null — не видит вовсе (или нет такой). */
+  /** Вещь, как её видит человек (системные, 4.1, здесь не отдаются никому): open — открывает целиком; null — не видит вовсе (или нет такой). */
   async function lookup(q: pg.Pool | pg.PoolClient, personId: string, id: string, lock = false): Promise<ThingRow | null> {
     if (!isUuid(id) || !isUuid(personId)) return null;
     const master = await isMaster(q, personId);
     const r = await q.query<ThingRow>(
       `SELECT ${THING_COLUMNS}, ${opens('t', '$2', '$3')} AS "open" FROM "thing" t
-       WHERE t."id" = $1 AND (${opens('t', '$2', '$3')} OR ${titleVisible('t')})${lock ? ' FOR UPDATE OF t' : ''}`,
+       WHERE t."id" = $1 AND NOT t."system" AND (${opens('t', '$2', '$3')} OR ${titleVisible('t')})${lock ? ' FOR UPDATE OF t' : ''}`,
       [id, personId, master],
     );
     return r.rows[0] ?? null;
@@ -314,7 +315,7 @@ export function createThings(pool: pg.Pool, journal: Journal): Things {
       const q = (query ?? '').trim();
       const r = await pool.query<ThingRow>(
         `SELECT ${THING_COLUMNS}, ${opens('t', '$1', '$2')} AS "open" FROM "thing" t
-         WHERE (${opens('t', '$1', '$2')} OR ${titleVisible('t')}) AND ($3 = '' OR t."title" ILIKE $4)
+         WHERE NOT t."system" AND (${opens('t', '$1', '$2')} OR ${titleVisible('t')}) AND ($3 = '' OR t."title" ILIKE $4)
          ORDER BY t."createdAt" DESC, t."id" LIMIT ${MAX_LIST}`,
         [actor.id, master, q, likePattern(q)],
       );

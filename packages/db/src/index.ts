@@ -12,7 +12,23 @@ import { createAppearance, type AppearanceRepository } from './appearance.js';
 import { createThings, type Things } from './things.js';
 import { createChats, openTranscripts, type Chats } from './chats.js';
 import { createMemory, type Memory } from './memory.js';
+import { createNotifications, type Notifications } from './notifications.js';
 import { createPersonalKeys, type PersonalKeys, type PersonalKeysOptions } from './personal-key.js';
+export {
+  KEY_TROUBLES,
+  NOTIFICATION_KINDS,
+  NOTIFICATIONS_ONLY,
+  UNREAD_MAX,
+  type KeyTrouble,
+  type MessageEvent,
+  type Notification,
+  type NotificationCounters,
+  type NotificationKind,
+  type NotificationResult,
+  type Notifications,
+  type NotificationsHome,
+  type SignInLimitKind,
+} from './notifications.js';
 export {
   LLM_PROVIDERS,
   LLM_ROLES,
@@ -366,6 +382,8 @@ export interface Database {
   openChats(journal: Journal, keys?: PersonalKeys): Chats;
   /** Память чата (3.13): пересказы, кандидаты индекса, записи для инструмента. */
   openMemory(journal: Journal, keys?: PersonalKeys): Memory;
+  /** Уведомления и непрочитанное (карточка 4.1); keys — только названия личных чатов в списке. */
+  openNotifications(journal: Journal, keys?: PersonalKeys): Notifications;
   /**
    * Подключения к моделям (карточка 3.2): свои у каждого человека; ключ поставщика шифруется ключом личного владельца
    * через хранилище keys (undefined — хранилище не настроено, шифрование отвечает KeysUnavailableError).
@@ -534,6 +552,9 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
     },
     openMemory(journal, keys) {
       return createMemory(pool, journal, keys);
+    },
+    openNotifications(journal, keys) {
+      return createNotifications(pool, journal, keys);
     },
 
     async close() {

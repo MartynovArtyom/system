@@ -11,6 +11,7 @@
 // расшифровывается ключом личного владельца; расход пишется на владельца с пометкой, кто потратил.
 import type pg from 'pg';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
+import { notifySystem } from './notifications.js';
 import { KeysUnavailableError, type PersonalKeys } from './personal-key.js';
 import {
   appliedPrice,
@@ -334,6 +335,9 @@ export function cleanBaseUrl(v: unknown): string | null {
   return url.href.replace(/\/+$/, '');
 }
 
+/** Данные события о доступе к ключу для получателя (4.1): что за подключение и от кого, без ключа и адреса. */
+const accessParams = (from: JournalActor, row: Row) => ({ name: row.name, provider: row.provider, from: { id: from.id, email: from.email } });
+
 export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKeys: PersonalKeys | undefined): LlmConnections {
   /** Хранилище ключей; не настроено (нет SYSTEM_KEYS_ADDR) — как не отвечает. */
   const keys = (): PersonalKeys => {
@@ -571,6 +575,10 @@ export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKe
           `SELECT "granteeId" FROM "llm_share" WHERE "connectionId" = $1 AND "role" = 'main' ORDER BY "granteeId"`,
           [row.id],
         );
+        const grantees = await client.query<{ id: string; email: string }>(
+          `SELECT u."id", u."email" FROM "llm_share" s JOIN "user" u ON u."id" = s."granteeId" WHERE s."connectionId" = $1 ORDER BY u."id"`,
+          [row.id],
+        );
         await client.query('DELETE FROM "llm_connection" WHERE "id" = $1', [row.id]);
         await journal.record({
           action: 'llm-connection.deleted',
@@ -582,6 +590,10 @@ export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKe
         for (const h of heirs.rows) {
           await lockRoles(client, h.granteeId);
           await promoteNext(client, actor, h.granteeId, 'main-deleted');
+        }
+        // Получатели остались без доступа (Т14.06, 4.1).
+        for (const g of grantees.rows) {
+          await notifySystem(client, journal, g, 'llm-access.revoked', { ...accessParams(actor, row), cause: 'connection-deleted' });
         }
         return { ok: true, value: undefined };
       });
@@ -831,6 +843,7 @@ export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKe
           object: { type: 'llm-connection', id: row.id },
           change: { provider: { after: row.provider }, name: { after: row.name }, grantee: { after: grantee.email }, role: { after: role } },
         });
+        await notifySystem(client, journal, grantee, 'llm-access.granted', { connectionId: row.id, ...accessParams(actor, row) });
         const share = await shareOf(client, row.id, grantee.id);
         if (share === null) throw new Error('выдача: база не вернула строку');
         return { ok: true, value: { share: toShare(share), created: true } };
@@ -856,6 +869,7 @@ export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKe
           change: { provider: { after: row.provider }, name: { after: row.name }, grantee: { before: share.email } },
         });
         if (share.role === 'main') await promoteNext(client, actor, personId, 'share-revoked');
+        await notifySystem(client, journal, { id: personId, email: share.email }, 'llm-access.revoked', { ...accessParams(actor, row), cause: 'revoked' });
         return { ok: true, value: undefined };
       });
     },

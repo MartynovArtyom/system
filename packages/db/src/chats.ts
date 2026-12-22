@@ -9,6 +9,8 @@
 import type pg from 'pg';
 import { isUuid, type JsonValue, type Journal, type JournalActor, type FieldChange } from './journal.js';
 import { KeysUnavailableError, type PersonalKeys } from './personal-key.js';
+import { decodeCursor, encodeCursor } from './cursor.js';
+import { advanceRead, NOTIFICATIONS_SYSTEM, UNREAD_SQL, type MessageEvent } from './notifications.js';
 import { opens } from './things.js';
 
 /** Версия формата содержимого сообщения. Новая часть или поле — новая версия миграцией в два шага (решение этапа 3). */
@@ -93,6 +95,8 @@ export interface Agent {
   readonly isDefault: boolean;
   /** Есть ли у агента подсказка (3.14); сам текст — agentPrompt, он зашифрован ключом личного владельца. */
   readonly hasPrompt: boolean;
+  /** Системный агент (4.1): уведомления; не меняется и в обычных чатах не участвует. */
+  readonly system: 'notifications' | null;
   readonly createdAt: Date;
 }
 
@@ -137,6 +141,10 @@ export interface Chat {
   readonly model: string | null;
   readonly createdAt: Date;
   readonly lastMessageAt: Date | null;
+  /** Чат агента уведомлений (4.1). */
+  readonly system: 'notifications' | null;
+  /** Непрочитанное владельца чата, не больше UNREAD_MAX (4.1). */
+  readonly unread: number;
 }
 
 export interface ChatMessage {
@@ -151,6 +159,8 @@ export interface ChatMessage {
   readonly usage: Usage;
   readonly formatVersion: number;
   readonly parts: MessagePart[];
+  /** Событие (4.1): код и данные вместо текста; у обычных сообщений — null. */
+  readonly event: MessageEvent | null;
   readonly createdAt: Date;
   readonly updatedAt: Date;
 }
@@ -176,6 +186,7 @@ export interface MessagePatch {
 
 /**
  * not-found — нет такого или человек не видит (ответ одинаковый: кто не видит, не узнаёт, что есть);
+ * system-agent — агент или чат уведомлений (4.1): не меняется, новых чатов с ним нет;
  * forbidden — видит, но писать не может; finished — сообщение уже не «идёт», правка не принимается.
  */
 export type ChatError =
@@ -196,7 +207,8 @@ export type ChatError =
   | 'too-large'
   | 'bad-model'
   | 'bad-prompt'
-  | 'unknown-connection';
+  | 'unknown-connection'
+  | 'system-agent';
 
 /** Выбор модели чата на входе шва (проверяется здесь же). */
 export interface ModelChoiceInput {
@@ -230,7 +242,7 @@ export interface Chats {
    * подключение модели — только своё (unknown-connection). Журнал thing.created; через чат — с via агента и source.
    */
   createAgent(actor: JournalActor, input: NewAgent): Promise<ChatResult<Agent>>;
-  /** Свои агенты человека. */
+  /** Свои агенты человека; агент уведомлений (4.1) сюда не входит. */
   listAgents(actor: JournalActor): Promise<Agent[]>;
   /** Свой агент; чужой и несуществующий — not-found одинаково. */
   getAgent(actor: JournalActor, agentId: string): Promise<ChatResult<Agent>>;
@@ -258,7 +270,7 @@ export interface Chats {
    * Пишется в журнал (chat.model-changed); тот же выбор повторно — без записи.
    */
   setChatModel(actor: JournalActor, chatId: string, choice: ModelChoiceInput | null): Promise<ChatResult<Chat>>;
-  /** Чаты, которые человек открывает, от последнего сообщения к первому. Название личного — если хранилище открыто. */
+  /** Чаты, которые человек открывает (без чата уведомлений, 4.1), от последнего сообщения к первому. Название личного — если хранилище открыто. */
   listChats(actor: JournalActor, options?: { readonly cursor?: string; readonly limit?: number }): Promise<ChatResult<ChatPage>>;
   getChat(actor: JournalActor, chatId: string): Promise<ChatResult<Chat>>;
   /** Добавить сообщение (пишет владелец чата). */
@@ -269,7 +281,7 @@ export interface Chats {
   getMessage(actor: JournalActor, chatId: string, messageId: string): Promise<ChatResult<ChatMessage>>;
   /**
    * Служебное, без человека, для старта сервера: все сообщения «идёт» → «ошибка» с причиной interrupted; возвращает
-   * их число. Содержимое не читает и не расшифровывает (работает при запертом хранилище), в журнал не пишет.
+   * их число. Каждый такой ответ — уведомление answer.failed владельцу чата (4.1). Содержимое не читает и не расшифровывает (работает при запертом хранилище), в журнал не пишет.
    */
   interruptStreaming(): Promise<number>;
   /**
@@ -422,11 +434,12 @@ interface AgentRow {
   model: string | null;
   isDefault: boolean;
   hasPrompt: boolean;
+  system: 'notifications' | null;
   createdAt: Date;
 }
 
 const AGENT_COLUMNS = `a."id", a."ownerId", t."title" AS "name", a."connectionId", a."model", a."isDefault",
-  (a."promptSealed" IS NOT NULL) AS "hasPrompt", a."createdAt"`;
+  (a."promptSealed" IS NOT NULL) AS "hasPrompt", a."system", a."createdAt"`;
 const toAgent = (r: AgentRow): Agent => ({ ...r });
 
 interface ChatRow {
@@ -440,10 +453,14 @@ interface ChatRow {
   model: string | null;
   createdAt: Date;
   lastMessageAt: Date | null;
+  system: boolean;
+  unread: number;
 }
 
 const CHAT_COLUMNS = `c."id", c."ownerId", c."agentId", c."personal", t."title" AS "plainTitle", c."titleSealed",
-  c."connectionId", c."model", c."createdAt", c."lastMessageAt"`;
+  c."connectionId", c."model", c."createdAt", c."lastMessageAt", t."system", ${UNREAD_SQL} AS "unread"`;
+
+const systemOf = (r: ChatRow): 'notifications' | null => (r.system ? NOTIFICATIONS_SYSTEM : null);
 
 interface MessageRow {
   id: string;
@@ -462,12 +479,13 @@ interface MessageRow {
   formatVersion: number;
   sealed: Buffer | null;
   parts: unknown;
+  event: MessageEvent | null;
   createdAt: Date;
   updatedAt: Date;
 }
 
 const MESSAGE_COLUMNS = `m."id", m."chatId", m."seq", m."role", m."authorId", m."status", m."errorReason", m."connectionId",
-  m."provider", m."model", m."inputUnits", m."outputUnits", m."usageExtra", m."formatVersion", m."sealed", m."parts",
+  m."provider", m."model", m."inputUnits", m."outputUnits", m."usageExtra", m."formatVersion", m."sealed", m."parts", m."event",
   m."createdAt", m."updatedAt"`;
 
 function toMessage(r: MessageRow, parts: MessagePart[]): ChatMessage {
@@ -487,31 +505,10 @@ function toMessage(r: MessageRow, parts: MessagePart[]): ChatMessage {
     },
     formatVersion: r.formatVersion,
     parts,
+    event: r.event,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   };
-}
-
-/**
- * Курсор списка чатов: время последнего сообщения (или создания) и id — непрозрачная строка. Время — строкой из базы
- * с микросекундами (UTC, SORT_AT_TEXT), без JS Date: Date режет до миллисекунд, и чат между усечённым и настоящим
- * временем последней строки страницы пропал бы (возврат робота, решение #183, 7906756651).
- */
-const CURSOR_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
-
-function encodeCursor(at: string, id: string): string {
-  return Buffer.from(JSON.stringify([at, id]), 'utf8').toString('base64url');
-}
-
-function decodeCursor(cursor: string): { at: string; id: string } | null {
-  try {
-    const v: unknown = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
-    if (!Array.isArray(v) || v.length !== 2 || typeof v[0] !== 'string' || typeof v[1] !== 'string' || !isUuid(v[1])) return null;
-    if (!CURSOR_AT.test(v[0]) || Number.isNaN(new Date(v[0]).getTime())) return null;
-    return { at: v[0], id: v[1] };
-  } catch {
-    return null;
-  }
 }
 
 /** Время сортировки списка чатов строкой с микросекундами в UTC — для курсора. */
@@ -602,6 +599,8 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       model: r.model,
       createdAt: r.createdAt,
       lastMessageAt: r.lastMessageAt,
+      system: systemOf(r),
+      unread: r.unread,
     };
   }
 
@@ -802,11 +801,14 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       if (name === null) return { ok: false, error: 'bad-name' };
       const prompt = patch.prompt === undefined ? undefined : promptOf(patch.prompt);
       if (patch.prompt !== undefined && prompt === undefined) return { ok: false, error: 'bad-prompt' };
-      if (!(await ownAgent(pool, actor, agentId))) return { ok: false, error: 'not-found' };
+      const known = await ownAgent(pool, actor, agentId);
+      if (!known) return { ok: false, error: 'not-found' };
+      if (known.system !== null) return { ok: false, error: 'system-agent' };
       const promptSealed = prompt === undefined || prompt === null ? null : await seal(actor.id, prompt);
       return inTransaction(async (client): Promise<ChatResult<Agent>> => {
         const row = await ownAgent(client, actor, agentId, true);
         if (!row) return { ok: false, error: 'not-found' };
+        if (row.system !== null) return { ok: false, error: 'system-agent' };
         const change: Record<string, FieldChange> = {};
         if (name !== undefined && name !== row.name) {
           await client.query('UPDATE "thing" SET "title" = $2 WHERE "id" = $1', [row.id, name]);
@@ -833,6 +835,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       return inTransaction(async (client): Promise<ChatResult<Agent>> => {
         const row = await ownAgent(client, actor, agentId, true);
         if (!row) return { ok: false, error: 'not-found' };
+        if (row.system !== null) return { ok: false, error: 'system-agent' };
         const provider = choice === null ? null : await ownProvider(client, actor.id, choice.connectionId);
         if (choice !== null && provider === null) return { ok: false, error: 'unknown-connection' };
         const next = { connectionId: choice?.connectionId ?? null, model: choice?.model ?? null };
@@ -857,7 +860,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       if (!isUuid(actor.id)) return [];
       const r = await pool.query<AgentRow>(
         `SELECT ${AGENT_COLUMNS} FROM "agent" a JOIN "thing" t ON t."id" = a."id"
-         WHERE a."ownerId" = $1 ORDER BY a."isDefault" DESC, a."createdAt", a."id"`,
+         WHERE a."ownerId" = $1 AND a."system" IS NULL ORDER BY a."isDefault" DESC, a."createdAt", a."id"`,
         [actor.id],
       );
       return r.rows.map(toAgent);
@@ -888,8 +891,9 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       const titleSealed = personal && title !== null ? await seal(actor.id, title) : null;
       return inTransaction(async (client): Promise<ChatResult<Chat>> => {
         // Агент — только свой (агент действует с правами человека, Т11.04).
-        const a = await client.query('SELECT 1 FROM "agent" WHERE "id" = $1 AND "ownerId" = $2', [agentId, actor.id]);
-        if (a.rowCount !== 1) return { ok: false, error: 'bad-agent' };
+        const a = await client.query<{ system: string | null }>('SELECT "system" FROM "agent" WHERE "id" = $1 AND "ownerId" = $2', [agentId, actor.id]);
+        if (!a.rows[0]) return { ok: false, error: 'bad-agent' };
+        if (a.rows[0].system !== null) return { ok: false, error: 'system-agent' };
         const provider = choice === null ? null : await ownProvider(client, actor.id, choice.connectionId);
         if (choice !== null && provider === null) return { ok: false, error: 'unknown-connection' };
         const t = await client.query<{ id: string }>(
@@ -929,6 +933,8 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
             model: r.model,
             createdAt: r.createdAt,
             lastMessageAt: r.lastMessageAt,
+            system: systemOf(r),
+            unread: r.unread,
           },
         };
       });
@@ -943,7 +949,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       const r = await pool.query<ChatRow & { sortAt: string }>(
         `SELECT ${CHAT_COLUMNS}, ${SORT_AT_TEXT} AS "sortAt"
          FROM "chat" c JOIN "thing" t ON t."id" = c."id"
-         WHERE ${opens('t', '$1', '$2')}
+         WHERE ${opens('t', '$1', '$2')} AND NOT t."system"
            AND ($3::timestamptz IS NULL OR (${SORT_AT}, c."id") < ($3::timestamptz, $4::uuid))
          ORDER BY ${SORT_AT} DESC, c."id" DESC
          LIMIT $5`,
@@ -961,6 +967,8 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         model: row.model,
         createdAt: row.createdAt,
         lastMessageAt: row.lastMessageAt,
+        system: systemOf(row),
+        unread: row.unread,
       }));
       // Названия личных чатов — одним запросом к хранилищу на владельца; заперто или недоступно — список без них.
       const owners = new Map<string, number[]>();
@@ -1001,6 +1009,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       const before = await lookupChat(pool, actor, chatId);
       if (!before) return { ok: false, error: 'not-found' };
       if (before.ownerId !== actor.id) return { ok: false, error: 'forbidden' };
+      if (before.system) return { ok: false, error: 'system-agent' };
       const shown = await chatOf(before);
       return inTransaction(async (client): Promise<ChatResult<Chat>> => {
         const row = await lookupChat(client, actor, chatId, true);
@@ -1069,6 +1078,8 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         await client.query('UPDATE "chat" SET "lastMessageAt" = now() WHERE "id" = $1', [chatId]);
         const row = r.rows[0];
         if (!row) throw new Error('чат: база не вернула сообщение');
+        // Своё сообщение — человек в чате: всё до него прочитано (4.1).
+        if (checked.role === 'person') await advanceRead(client, chatId, actor.id, Number(row.seq));
         return { ok: true, value: { id: row.id, seq: Number(row.seq) } };
       });
     },
@@ -1167,10 +1178,18 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     },
 
     async interruptStreaming() {
-      const r = await pool.query(
-        `UPDATE "chat_message" SET "status" = 'error', "errorReason" = 'interrupted', "updatedAt" = now() WHERE "status" = 'streaming'`,
+      const r = await pool.query<{ n: number }>(
+        `WITH broken AS (
+           UPDATE "chat_message" SET "status" = 'error', "errorReason" = 'interrupted', "updatedAt" = now()
+           WHERE "status" = 'streaming' RETURNING "id", "chatId", "role"
+         ), told AS (
+           INSERT INTO "notification" ("recipientId", "kind", "code", "chatId", "messageId")
+           SELECT c."ownerId", 'answer', 'answer.failed', b."chatId", b."id" FROM broken b JOIN "chat" c ON c."id" = b."chatId"
+           WHERE b."role" = 'agent' ON CONFLICT ("messageId") DO NOTHING
+         )
+         SELECT count(*)::int AS "n" FROM broken`,
       );
-      return r.rowCount ?? 0;
+      return r.rows[0]?.n ?? 0;
     },
 
     async transcriptOpen(actor, chatIds) {

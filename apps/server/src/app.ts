@@ -30,6 +30,7 @@ import { DEFAULT_BACKUP_DIR } from './backup-store.js';
 import { defineBackupJob, handleBackups, isBackupsPath, scheduleBackups, type BackupDeps } from './backups.js';
 import { refuseForeignOrigin, setSecurityHeaders } from './security.js';
 import { createChatRoutes, createModelGateway, interruptLeftovers, isChatsPath, type ChatRoutes } from './chats.js';
+import { createNotificationRoutes, isNotificationsPath, signInLimitReporter, type NotificationRoutes } from './notifications.js';
 import { HttpError } from './http.js';
 import { RateLimiter, RULES } from './rate-limit.js';
 
@@ -88,6 +89,8 @@ export interface HandlerOptions {
   installed?: () => Promise<boolean>;
   /** Чат с агентом (карточка 3.4); без него /api/agents и /api/chats отвечают 503. */
   chats?: ChatRoutes;
+  /** Уведомления (карточка 4.1); без них /api/notifications отвечает 503. */
+  notifications?: NotificationRoutes;
 }
 
 /** Отказ поставщика модели: его подробности в лог не идут. */
@@ -284,6 +287,7 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
   const personalKeyRoute = createPersonalKeyRoutes({ keys: options.personalKeys, whoAmI: ctx.whoAmI });
   // Без шва чата и слоя моделей адреса чата отвечают 503 (после проверки входа).
   const chatRoute = options.chats ?? createChatRoutes({ whoAmI: ctx.whoAmI });
+  const notificationRoute = options.notifications ?? createNotificationRoutes({ whoAmI: ctx.whoAmI });
   const llmRoute = createLlmConnectionRoutes({
     llm: options.llmConnections,
     ...(options.llmPrices ? { prices: options.llmPrices } : {}),
@@ -366,6 +370,24 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
         }
         console.error(err instanceof Error ? err.message : 'чат: ошибка');
         if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+        else res.end();
+      });
+      return;
+    }
+
+    // Уведомления: список, счётчики, «прочитано» (карточка 4.1).
+    if (isNotificationsPath(path)) {
+      notificationRoute(req, res, path, method).catch((err: unknown) => {
+        if (err instanceof HttpError) {
+          if (!res.headersSent) {
+            res.writeHead(err.status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...err.headers });
+            res.end(JSON.stringify(err.body));
+          } else res.end();
+          return;
+        }
+        const journalDown = (err as { code?: unknown } | null)?.code === 'JOURNAL_UNAVAILABLE';
+        console.error('уведомления: ошибка обработки запроса');
+        if (!res.headersSent) sendJson(res, journalDown ? 503 : 500, { error: journalDown ? 'journal-unavailable' : 'internal' }, false);
         else res.end();
       });
       return;
@@ -542,8 +564,9 @@ export async function startServer(
   const auth = await db.openAuth(journal);
   const webRoot = options.webRoot ?? resolveWebRoot(env);
   const appearanceStore = dbAppearanceStore(db.openAppearance(journal));
+  const events = db.openNotifications(journal);
   // Экраны входа сразу на языке встречи (Т04.22).
-  const routes = createRoutes({ auth, people: db.openPeople(journal), things: db.openThings(journal), webRoot, pageLanguage: async () => (await appearanceStore.get()).language });
+  const routes = createRoutes({ auth, people: db.openPeople(journal), things: db.openThings(journal), webRoot, onSignInLimit: signInLimitReporter(events), pageLanguage: async () => (await appearanceStore.get()).language });
   // Очередь заданий (карточка 2.3): схема уже стоит (migrate), задания берутся с момента старта.
   const jobs = db.openJobs(journal);
   defineSelftest(jobs);
@@ -582,12 +605,17 @@ export async function startServer(
   await interruptLeftovers(chatStore);
   // Один предел обращений к поставщику на человека для адресов подключений и выбора модели чата (3.2, 3.7).
   const providerLimit = new RateLimiter(RULES.modelProvider);
+  // Уведомления и непрочитанное (карточка 4.1): один предел на человека для списка и отметки чата.
+  const notifications = db.openNotifications(journal, personalKeys);
+  const notificationsLimit = new RateLimiter(RULES.notifications);
   const chats = createChatRoutes({
     whoAmI: whoAmIFromSession(auth),
     store: chatStore,
     models: createModelGateway(llmConnections, createLlmService(llmConnections), { providerLimit }),
     // Память чата (3.13): пересказ, индекс, get_record — права и журнал в шве.
     memory: db.openMemory(journal, personalKeys),
+    notifications,
+    notificationsLimit,
   });
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
@@ -605,6 +633,7 @@ export async function startServer(
       llmPrices,
       providerLimit,
       chats,
+      notifications: createNotificationRoutes({ whoAmI: whoAmIFromSession(auth), notifications, limit: notificationsLimit }),
       installed: () => auth.hasMaster(),
     }),
   );

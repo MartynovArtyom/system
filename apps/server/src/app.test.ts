@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { Auth, Chats, Database, Journal, Memory, People, Things } from '@system/db';
+import type { Auth, Chats, Database, Journal, Memory, Notifications, People, Things } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler, migrateWithRetry, resolveVersion, startServer } from './app.js';
 
@@ -127,6 +127,8 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
       }) as unknown as Chats,
     // Память чата (3.13): открывается при старте, в этом тесте не вызывается.
     openMemory: () => ({}) as unknown as Memory,
+    // Уведомления (4.1): открываются при старте, в этом тесте не вызываются.
+    openNotifications: () => ({}) as unknown as Notifications,
     async close() {},
   };
   return db;

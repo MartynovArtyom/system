@@ -21,3 +21,4 @@
 1797260000000_llm_shares
 1797270000000_chat_memory
 1797280000000_agent_prompt
+1797290000000_notifications

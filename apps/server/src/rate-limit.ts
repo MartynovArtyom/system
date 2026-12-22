@@ -41,6 +41,8 @@ export const RULES = {
   llmShare: { max: 30, windowMs: 60 * 60_000 },
   /** Новые агенты: 10 в час на человека — инструментом create_agent в чате и адресом POST /api/agents (карточка 3.14). */
   agentCreate: { max: 10, windowMs: 60 * 60_000 },
+  /** Уведомления и отметка «прочитано»: 600 в минуту на человека (карточка 4.1, предел исполнителя). */
+  notifications: { max: 600, windowMs: 60_000 },
 } as const satisfies Record<string, RateRule>;
 
 /** Предел числа ключей в учёте одного ограничителя. */

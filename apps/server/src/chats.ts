@@ -5,6 +5,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   JOURNAL_UNAVAILABLE,
+  KEY_TROUBLES,
   KEYS_UNAVAILABLE,
   MAX_AGENT_PROMPT,
   PERSONAL_ABSENT,
@@ -16,11 +17,13 @@ import {
   type ChatResult,
   type Chats,
   type JournalActor,
+  type KeyTrouble,
   type LlmConnections,
   type Memory,
   type MessagePart,
   type MessageStatus,
   type ModelProvider,
+  type Notifications,
   type ProviderUsage,
   type SpendGate,
   type Usage,
@@ -45,6 +48,7 @@ import {
   type HistoryItem,
 } from './memory.js';
 import { agentsCreatedOf, CREATE_AGENT, CREATE_AGENT_TOOL, ONE_PER_ANSWER, runCreateAgent, toolsText } from './agents.js';
+import { takeNotificationsLimit } from './notifications.js';
 import { buildRequest, buildSummaryRequest, modelFamily, type PromptSlots } from './prompt.js';
 import { RateLimiter, RULES, type RateRule } from './rate-limit.js';
 
@@ -298,6 +302,11 @@ export const CHAT_LIMITS = {
 export const POLL_WAIT_MS = 20_000;
 /** Как часто идущий ответ пишется в базу (решение 7904637004, п. 4). */
 export const FLUSH_MS = 2_000;
+/**
+ * Человек «смотрит в чат», если его запрос «что нового» открыт сейчас или закончился не раньше этого срока назад
+ * (карточка 4.1, предел исполнителя): между двумя запросами экрана всегда есть зазор.
+ */
+export const WATCH_GRACE_MS = 5_000;
 /** Сколько закончившийся ответ ещё держится в памяти для запросов «что нового». */
 export const KEEP_FINISHED_MS = 60_000;
 
@@ -310,6 +319,12 @@ interface Run {
   readonly target: ModelTarget;
   readonly abort: AbortController;
   readonly waiters: Set<() => void>;
+  /** Сколько запросов «что нового» от видимого экрана ждут сейчас (4.1). */
+  watching: number;
+  /** Когда экран человека последний раз был здесь; 0 — ушёл (4.1). */
+  seenAt: number;
+  /** Закончился на глазах у человека (4.1); решается в settle. */
+  watched: boolean;
   text: string;
   /** Итоговые части от поставщика (done/stopped); без них — текст. */
   finalParts: readonly MessagePart[] | undefined;
@@ -387,6 +402,10 @@ export interface ChatRoutesOptions {
   readonly models?: ModelGateway | undefined;
   /** Память чата (3.13): индекс, get_record, пересказ. Нет — запрос без памяти, как в 3.12. */
   readonly memory?: Memory | undefined;
+  /** Уведомления и непрочитанное (4.1). Нет — чат работает без них. */
+  readonly notifications?: Notifications | undefined;
+  /** Предел «прочитать чат», общий с адресами уведомлений. */
+  readonly notificationsLimit?: RateLimiter;
   readonly now?: () => number;
   /** Подмена времён ожидания — только модульные тесты. */
   readonly pollWaitMs?: number;
@@ -405,6 +424,7 @@ const MESSAGES_RE = new RegExp(`^${CHATS_API}/${ID}/messages$`);
 const UPDATES_RE = new RegExp(`^${CHATS_API}/${ID}/messages/${ID}/updates$`);
 const STOP_RE = new RegExp(`^${CHATS_API}/${ID}/stop$`);
 const MODEL_RE = new RegExp(`^${CHATS_API}/${ID}/model$`);
+const READ_RE = new RegExp(`^${CHATS_API}/${ID}/read$`);
 const AGENT_RE = new RegExp(`^${AGENTS_API}/${ID}$`);
 const AGENT_MODEL_RE = new RegExp(`^${AGENTS_API}/${ID}/model$`);
 
@@ -424,6 +444,7 @@ const FIELD: Partial<Record<ChatError, string>> = {
 /** Отказ шва → HTTP. Чужое (forbidden, чужой агент) отвечает как несуществующее (Т11.04). */
 function storeFail(error: ChatError): never {
   if (error === 'not-found' || error === 'forbidden' || error === 'bad-agent') throw new HttpError(404, NOT_FOUND);
+  if (error === 'system-agent') throw new HttpError(409, { error: 'system-agent' });
   if (error === 'unknown-connection') throw new HttpError(400, { error: 'unknown-connection', field: 'connectionId' });
   throw new HttpError(400, { error: 'bad-request', field: FIELD[error] ?? 'body' });
 }
@@ -474,6 +495,7 @@ const agentJson = (a: Agent) => ({
   model: a.model,
   connectionMissing: a.model !== null && a.connectionId === null,
   hasPrompt: a.hasPrompt,
+  system: a.system,
 });
 
 /** Чья модель действует в чате сейчас (3.14): свой выбор чата, модель агента или умолчание; без обращения к поставщику. */
@@ -516,6 +538,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   // Новые агенты (3.14): 10 в час на человека — и инструментом в чате, и адресом.
   const agentCreateLimit = new RateLimiter(RULES.agentCreate, now);
   const updatesLimit = new RateLimiter(CHAT_LIMITS.updates, now);
+  const readLimit = options.notificationsLimit ?? new RateLimiter(RULES.notifications, now);
 
   /** Идущие ответы по id сообщения агента; закончившиеся держатся KEEP_FINISHED_MS. */
   const runs = new Map<string, Run>();
@@ -566,6 +589,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     createdAt: c.createdAt.toISOString(),
     lastMessageAt: iso(c.lastMessageAt),
     runningMessageId: runningIdOf(c.id),
+    // Непрочитанное (4.1): 100 — «100 и больше». system — чат агента уведомлений.
+    unread: c.unread,
+    system: c.system,
   });
 
   /** Сообщение для истории: у идущего ответа — свежий текст из памяти, а не из базы. */
@@ -586,8 +612,48 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       memoryUsed: memoryUsedOf(parts),
       // Агенты, созданные в этом ответе по просьбе человека (3.14): экран показывает ссылку.
       agentsCreated: agentsCreatedOf(parts),
+      // Событие (4.1): код и данные, фразу собирает экран.
+      event: m.event,
       createdAt: m.createdAt.toISOString(),
     };
+  }
+
+  // ---- Уведомления (4.1) ----
+
+  /** Запись уведомления после действия: не прошла — ответ человеку тот же, в лог только код события. */
+  async function tell(what: string, write: (n: Notifications) => Promise<unknown>): Promise<void> {
+    if (!options.notifications) return;
+    try {
+      await write(options.notifications);
+    } catch (err) {
+      console.error(`уведомления: ${what} не записано (${String(codeOf(err) ?? 'ошибка')})`);
+    }
+  }
+
+  /** Агент и чат уведомлений человека; не создались — список чатов и агентов всё равно отдаётся. */
+  async function notificationsHome(actor: ChatActor): Promise<{ agentId: string; chatId: string } | null> {
+    let home: { agentId: string; chatId: string } | null = null;
+    await tell('создание агента', async (n) => {
+      home = await n.ensure(actor);
+    });
+    return home;
+  }
+
+  const tellLimit = (actor: ChatActor, target: ModelTarget, gate: SpendGate): Promise<void> => {
+    const { limit, scope } = gate;
+    if (limit === null || !limit.reached) return Promise.resolve();
+    return tell('llm-limit.reached', (n) => n.limitReached(actor, target.connectionId, scope, limit));
+  };
+
+  /** Ответ закончился: непрочитанный — уведомление, на глазах — прочитан; сбой выданного ключа — его владельцу. */
+  async function tellFinished(run: Run, watched: boolean): Promise<void> {
+    if (run.status === 'done' || run.status === 'error') {
+      await tell('answer', (n) => n.answerFinished(run.owner, run.chatId, run.messageId, watched));
+    }
+    const reason = run.errorReason;
+    if (reason !== null && (KEY_TROUBLES as readonly string[]).includes(reason)) {
+      await tell('llm-key.unavailable', (n) => n.keyTrouble(run.owner, run.target.connectionId, reason as KeyTrouble));
+    }
   }
 
   // ---- Запись идущего ответа в базу: не чаще раза в flushMs и один раз в конце ----
@@ -623,6 +689,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (run.status !== 'streaming') return;
     run.status = status;
     run.errorReason = reason;
+    run.watched = run.watching > 0 || now() - run.seenAt <= WATCH_GRACE_MS;
     if (busyChats.get(run.chatId) === run.messageId) busyChats.delete(run.chatId);
     inc(runningOf, run.owner.id, -1);
     notify(run);
@@ -645,6 +712,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       ...(run.errorReason !== null ? { errorReason: run.errorReason } : {}),
       ...(run.usage !== undefined ? { usage: run.usage } : {}),
     });
+    await tellFinished(run, run.watched);
     await recordSpend(run);
     setTimeout(() => {
       if (runs.get(run.messageId) === run) runs.delete(run.messageId);
@@ -689,10 +757,11 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     }
   }
 
+  const gateOpen = (gate: SpendGate): boolean => gate.limit === null || (gate.priced && !gate.limit.reached);
+
   /** Лимит трат и цена перед запросом к модели (3.9): можно ли идти к поставщику. */
   async function spendAllows(actor: ChatActor, target: ModelTarget): Promise<boolean> {
-    const gate = await models().spend(actor, target, new Date(now()));
-    return gate.limit === null || (gate.priced && !gate.limit.reached);
+    return gateOpen(await models().spend(actor, target, new Date(now())));
   }
 
   /**
@@ -754,8 +823,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     run.roundStart = run.text.length;
     run.usage = undefined;
     if (run.status !== 'streaming') return null;
-    if (!(await spendAllows(run.owner, run.target))) {
+    const gate = await models().spend(run.owner, run.target, new Date(now()));
+    if (!gateOpen(gate)) {
       settle(run, 'error', 'limit-reached');
+      await tellLimit(run.owner, run.target, gate);
       return null;
     }
     if (run.status !== 'streaming') return null;
@@ -996,6 +1067,15 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const chat = ok(await s.getChat(actor, chatId));
     // Чат открывает не только владелец (вещь с доступом), но писать и получать ответы — только владелец (карточка, п. 7).
     if (chat.ownerId !== actor.id) throw new HttpError(404, NOT_FOUND);
+    if (chat.system !== null) {
+      // Чат уведомлений (4.1): модель не отвечает, готовый ответ — кодом.
+      if (!options.notifications) throw new HttpError(503, { error: 'unavailable' });
+      const said = await options.notifications.explain(actor, chat.id, text);
+      if (!said.ok) throw new HttpError(404, NOT_FOUND);
+      const { person, agent, event } = said.value;
+      sendJson(res, 202, { person, agent: { ...agent, status: 'done', errorReason: null, provider: null, model: null, event } });
+      return;
+    }
     // Проверка занятости и резерв — без await между ними: две отправки подряд не пройдут обе.
     if (busyChats.has(chat.id)) throw new HttpError(409, { error: 'busy' });
     if ((runningOf.get(actor.id) ?? 0) >= CHAT_LIMITS.runningPerPerson) {
@@ -1020,6 +1100,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         // начался новый период.
         const person = ok(await s.appendMessage(actor, chat.id, { role: 'person', status: 'done', parts: [{ type: 'text', text }] }));
         const agentMsg = ok(await s.appendMessage(actor, chat.id, { role: 'agent', status: 'error', errorReason: 'limit-reached', parts: [], responder }));
+        // Человек получает отказ сразу в ответе — он прочитан; владельцу выданного ключа — событие (4.1).
+        await tell('answer', (n) => n.answerFinished(actor, chat.id, agentMsg.id, true));
+        await tellLimit(actor, picked.target, gate);
         sendJson(res, 202, {
           person: { id: person.id, seq: person.seq },
           agent: { id: agentMsg.id, seq: agentMsg.seq, status: 'error', errorReason: 'limit-reached', provider: responder.provider, model: responder.model },
@@ -1049,6 +1132,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         target: picked.target,
         abort: new AbortController(),
         waiters: new Set(),
+        watching: 0,
+        // Отправил — значит, здесь: короткий ответ успевает закончиться до первого запроса «что нового».
+        seenAt: now(),
+        watched: false,
         text: '',
         finalParts: undefined,
         status: 'streaming',
@@ -1123,6 +1210,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
     const after = intParam(params, 'after', 0, Number.MAX_SAFE_INTEGER) ?? 0;
 
+    // away=1 — вкладка скрыта (4.1): ждёт текст, но в чат человек не смотрит.
+    const away = params.get('away') === '1';
+
     const run = runs.get(messageId);
     if (!run || run.owner.id !== actor.id || run.chatId !== chatId) {
       // Не в памяти (или чужое — тогда шов ответит not-found так же, как на несуществующее).
@@ -1133,6 +1223,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       return;
     }
     const view = () => updateJson({ text: run.text, status: run.status, errorReason: run.errorReason, provider: run.target.provider, model: run.target.model }, after);
+    if (!away) run.seenAt = now();
+    else if (run.watching === 0) run.seenAt = 0;
     if (run.text.length !== after || run.status !== 'streaming') {
       sendJson(res, 200, view());
       return;
@@ -1141,10 +1233,17 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': '1' });
     }
     inc(waitingOf, actor.id, 1);
+    if (!away) run.watching += 1;
     await new Promise<void>((resolve) => {
       const done = (): void => {
         clearTimeout(timer);
         run.waiters.delete(done);
+        if (!away) {
+          run.watching -= 1;
+          // Соединение закрыл экран — человек ушёл; дождался ответа — был здесь только что.
+          if (!res.destroyed) run.seenAt = now();
+          else if (run.watching === 0) run.seenAt = 0;
+        }
         res.off('close', done);
         resolve();
       };
@@ -1208,7 +1307,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const def = await s.defaultAgent(actor);
       const all = await s.listAgents(actor);
       const agents = all.some((a) => a.id === def.id) ? all : [def, ...all];
-      sendJson(res, 200, { agents: agents.map(agentJson) });
+      const home = await notificationsHome(actor);
+      // Агент уведомлений — рядом со списком, не в нём (4.1, договор #245, п. 7).
+      const own = home === null ? null : ok(await s.getAgent(actor, home.agentId));
+      sendJson(res, 200, { agents: agents.map(agentJson), notifications: home && own ? { agent: agentJson(own), chatId: home.chatId } : null });
       return;
     }
 
@@ -1268,7 +1370,15 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         // Только свои чаты: чужие, открытые как вещь, здесь не показываются (карточка, п. 7).
         const mine = page.chats.filter((c) => c.ownerId === actor.id);
         const agents = await store().listAgents(actor);
-        sendJson(res, 200, { chats: mine.map((c) => chatJson(c, agents)), nextCursor: page.nextCursor, titlesLocked: mine.some((c) => c.titleHidden) });
+        // Чат уведомлений — рядом с первой страницей, не среди рабочих чатов (4.1, договор #245, п. 7).
+        const home = cursor === undefined ? await notificationsHome(actor) : null;
+        const special = home === null ? null : ok(await store().getChat(actor, home.chatId));
+        sendJson(res, 200, {
+          chats: mine.map((c) => chatJson(c, agents)),
+          nextCursor: page.nextCursor,
+          titlesLocked: mine.some((c) => c.titleHidden),
+          ...(cursor === undefined ? { notifications: special ? { chat: chatJson(special, agents) } : null } : {}),
+        });
         return;
       }
       const body = await readJson(req);
@@ -1320,6 +1430,20 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       await checkChoice(actor, choice);
       const changed = ok(await store().setChatModel(actor, chatId, choice));
       sendJson(res, 200, { chat: chatJson(changed, await store().listAgents(actor)) });
+      return;
+    }
+
+    const rd = READ_RE.exec(path);
+    if (rd) {
+      allow(method, ['PUT']);
+      const actor = await signedIn(req);
+      if (!options.notifications) throw new HttpError(503, { error: 'unavailable' });
+      takeNotificationsLimit(readLimit, actor.id);
+      const messageId = (await readJson(req))['messageId'] ?? undefined;
+      if (messageId !== undefined && (typeof messageId !== 'string' || !/^[0-9A-Za-z-]{1,64}$/.test(messageId))) badRequest('messageId');
+      const r = await options.notifications.readChat(actor, rd[1] ?? '', messageId);
+      if (!r.ok) throw new HttpError(404, NOT_FOUND);
+      sendJson(res, 200, { unread: r.value, counters: await options.notifications.counters(actor) });
       return;
     }
 
