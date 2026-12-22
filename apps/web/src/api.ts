@@ -47,6 +47,8 @@ export class ApiError extends Error {
     readonly field?: string,
     /** Сколько людей или вещей держат отказ (role-in-use, has-things; карточка 5.1). */
     readonly count?: number,
+    /** Тело отказа целиком: закрытая вещь и запрос доступа приходят в нём (карточка 5.7). */
+    readonly body?: unknown,
     /** Чей ключ: варианты для вопроса человеку (400 provider-unknown, 3.31). */
     readonly providers?: readonly KnownProvider[],
   ) {
@@ -65,7 +67,7 @@ async function checked(path: string, init?: RequestInit): Promise<Response> {
   if (!res.ok) {
     const body = (await res.json().catch(() => ({}))) as { error?: string; reason?: unknown; reasonCode?: unknown; detail?: unknown; field?: unknown; providers?: unknown; count?: unknown };
     const text = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
-    throw new ApiError(res.status, body.error ?? 'error', text(body.reason), text(body.reasonCode), text(body.detail), text(body.field), typeof body.count === 'number' ? body.count : undefined, knownProviders(body.providers));
+    throw new ApiError(res.status, body.error ?? 'error', text(body.reason), text(body.reasonCode), text(body.detail), text(body.field), typeof body.count === 'number' ? body.count : undefined, body, knownProviders(body.providers));
   }
   return res;
 }
@@ -374,6 +376,8 @@ export interface Chat {
   unread?: number;
   /** Чат уведомлений (4.1); null — обычный чат. */
   system?: SystemKind | null;
+  /** Вправе ли смотрящий писать сюда (5.5, #253 7950520653). Нет в ответах до 5.5 — считается, что вправе. */
+  canSend?: boolean;
 }
 /** Признак вещи, которую ведёт сама Система (4.1, #245 7944319771 п. 1). */
 export type SystemKind = 'notifications';
@@ -398,8 +402,7 @@ export interface ChatMessage {
   role: 'person' | 'agent' | 'system';
   status: MessageStatus;
   errorReason: string | null;
-  /** У файла вместо текста — fileId и имя (5.2). */
-  parts: { type: string; text?: string; fileId?: string; name?: string }[];
+  parts: ({ type: string; text?: string } | FilePart)[];
   /** Непрозрачная позиция для «что нового»: браузер только возвращает её серверу. */
   position: number;
   provider: string | null;
@@ -416,6 +419,8 @@ export interface ChatMessage {
   limit?: ChatLimit | null;
   /** Файлы, содержимого которых модель не получила и прочитать не может (5.17). */
   filesUnread?: FileUnread[];
+  /** Файлы, которые поставщик не принял: ответ дан без них (5.4). */
+  filesNotSent?: string[];
   createdAt: string;
 }
 /** reason — код из договора #326 7983768417; незнакомый показывается без объяснения. */
@@ -423,6 +428,18 @@ export interface FileUnread {
   fileId: string;
   reason: string;
 }
+/** Файл в сообщении (5.2). state (5.8) — для смотрящего; null — файл ему не открыт или удалён. */
+export interface FilePart {
+  type: 'file';
+  fileId: string;
+  name: string;
+  mime: string;
+  sizeBytes: number;
+  state?: FileState | null;
+  text?: never;
+}
+/** Проверка наружу не названа: «обрабатывается» и «не загрузился» (5.8, Т17.24). */
+export type FileState = 'processing' | 'ready' | 'failed';
 export interface MessageUpdate {
   position: number;
   text: string;
@@ -435,6 +452,7 @@ export interface MessageUpdate {
   limit?: ChatLimit | null;
   /** Файлы, содержимого которых модель не получила и прочитать не может (5.17). */
   filesUnread?: FileUnread[];
+  filesNotSent?: string[];
 }
 export const CHATS_API = '/api/chats';
 const chatOne = (id: string): string => `${CHATS_API}/${encodeURIComponent(id)}`;
@@ -476,13 +494,14 @@ export const getMessages = (id: string, cursor?: number | MessagesCursor, limit?
 export const sendMessage = (
   id: string,
   text: string,
+  files: readonly string[] = [],
 ): Promise<{
   person: { id: string; seq: number };
   agent: { id: string; seq: number; status: MessageStatus; errorReason?: string | null; provider: string | null; model: string | null; event?: SystemEvent | null };
   /** Лимит достигнут (3.9): ответ 202, у агента limit-reached, здесь — лимит на сейчас; scope — чей (3.10). */
   limit?: ChatLimit;
 }> =>
-  postJson(`${chatOne(id)}/messages`, { text });
+  postJson(`${chatOne(id)}/messages`, { text, ...(files.length > 0 ? { files } : {}) });
 /** away — вкладка скрыта: человек в чат не смотрит, и готовый ответ станет уведомлением (4.1, п. 4). */
 export const getMessageUpdates = (chatId: string, messageId: string, after: number, away: boolean, signal?: AbortSignal): Promise<MessageUpdate> =>
   call<MessageUpdate>(`${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/updates?after=${after}${away ? '&away=1' : ''}`, signal ? { signal } : undefined);
@@ -649,3 +668,102 @@ export const getCategoryPeople = async (id: string): Promise<CategoryPerson[]> =
 export const putCategoryPerson = (id: string, personId: string, rights: { assign: boolean; createSub: boolean }): Promise<void> =>
   sendEmpty('PUT', `${CATEGORIES}/${id}/people/${personId}`, rights);
 export const deleteCategoryPerson = (id: string, personId: string): Promise<void> => sendEmpty('DELETE', `${CATEGORIES}/${id}/people/${personId}`);
+
+// Файлы (карточка 5.7; сервер 5.2 — #250 7944301976, 7944321067; состояние — 5.8, #265).
+/** Пределы сервера (FILE_LIMITS шва): экран говорит о них до загрузки. */
+export const FILE_MAX_BYTES = 50 * 1024 * 1024;
+export const FILES_PER_MESSAGE = 10;
+export interface UploadedFile {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  mime: string;
+  state: FileState;
+  createdAt: string;
+}
+export interface FileCard extends UploadedFile {
+  authorId: string;
+  chatId: string | null;
+}
+const FILES_API = '/api/files';
+const fileOne = (id: string): string => `${FILES_API}/${encodeURIComponent(id)}`;
+export const getFile = (id: string): Promise<FileCard> => call(fileOne(id));
+export const deleteFile = (id: string): Promise<void> => sendEmpty('DELETE', fileOne(id));
+export const fileContentPath = (id: string, view = false): string => `${fileOne(id)}/content${view ? '?view=1' : ''}`;
+/** Загрузка с ходом: fetch хода отправки не сообщает, поэтому XMLHttpRequest. onProgress — от 0 до 1. */
+export const uploadFile = (chatId: string, file: File, onProgress: (part: number) => void, signal: AbortSignal): Promise<UploadedFile> =>
+  new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${chatOne(chatId)}/files?name=${encodeURIComponent(file.name)}`);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.responseType = 'json';
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && e.total > 0) onProgress(e.loaded / e.total);
+    };
+    xhr.onload = () => {
+      const body = xhr.response as (UploadedFile & { error?: unknown }) | null;
+      if (xhr.status === 201 && body) resolve(body);
+      else if (xhr.status === 401) reject(new NotSignedIn());
+      else reject(new ApiError(xhr.status, typeof body?.error === 'string' ? body.error : 'error'));
+    };
+    xhr.onerror = () => reject(new Error('network'));
+    xhr.onabort = () => reject(new DOMException('aborted', 'AbortError'));
+    signal.addEventListener('abort', () => xhr.abort());
+    xhr.send(file);
+  });
+
+// Вещь и доступ к ней (карточка 5.7; сервер 2.1 и 5.5 — #253 7945444432, 7945596812).
+export interface Person {
+  id: string;
+  email: string;
+}
+export interface ThingRef {
+  id: string;
+  kind: string;
+  title: string;
+}
+export interface Thing extends ThingRef {
+  authorId: string;
+  createdAt: string;
+}
+export interface AccessRequest {
+  id: string;
+  thing: ThingRef;
+  requester: Person;
+  state: 'open' | 'granted' | 'denied';
+  createdAt: string;
+  decidedAt: string | null;
+  decidedBy: Person | null;
+}
+/** Вещь, которую человек видит названием, но не открывает, и его открытый запрос. */
+export interface ClosedThing {
+  thing: ThingRef;
+  request: AccessRequest | null;
+}
+export interface ThingGrant {
+  person: Person;
+  grantedAt: string;
+  grantedBy: Person | null;
+  byRequest: boolean;
+}
+const thingOne = (id: string): string => `/api/things/${encodeURIComponent(id)}`;
+/** Вещь; closed: null — скрыта или её нет, отличить нельзя. Прочие отказы — исключением. */
+export async function openThing(id: string): Promise<{ thing: Thing } | { closed: ClosedThing | null }> {
+  try {
+    return { thing: await call<Thing>(thingOne(id)) };
+  } catch (err) {
+    if (!(err instanceof ApiError) || (err.status !== 403 && err.status !== 404)) throw err;
+    const body = err.body as { thing?: ThingRef; request?: AccessRequest | null } | undefined;
+    return { closed: err.status === 403 && body?.thing ? { thing: body.thing, request: body.request ?? null } : null };
+  }
+}
+/** Автор вещи с почтой: в /api/things только id (5.6, #271 7950521032). */
+export const getThingAuthor = async (id: string): Promise<Person> => (await call<{ author: Person }>(`/api/base/${encodeURIComponent(id)}`)).author;
+export const askAccess = async (thingId: string): Promise<AccessRequest> =>
+  (await postJson<{ request: AccessRequest }>(`${thingOne(thingId)}/access-requests`, {})).request;
+export const getThingGrants = async (thingId: string): Promise<ThingGrant[]> => (await call<{ items: ThingGrant[] }>(`${thingOne(thingId)}/access`)).items;
+export const revokeAccess = (thingId: string, personId: string): Promise<void> => sendEmpty('DELETE', `${thingOne(thingId)}/access/${encodeURIComponent(personId)}`);
+const requestOne = (id: string): string => `/api/access-requests/${encodeURIComponent(id)}`;
+export const getAccessRequest = async (id: string): Promise<AccessRequest> => (await call<{ request: AccessRequest }>(requestOne(id))).request;
+export const answerAccessRequest = async (id: string, answer: 'grant' | 'deny'): Promise<AccessRequest> =>
+  (await postJson<{ request: AccessRequest }>(`${requestOne(id)}/${answer}`, {})).request;

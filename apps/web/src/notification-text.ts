@@ -16,6 +16,7 @@ export function fill(lang: Lang, key: Key, values: Record<string, string>): stri
 }
 
 const text = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null);
+const thingTitle = (v: unknown): string | null => (typeof v === 'object' && v !== null ? text((v as { title?: unknown }).title) : null);
 const email = (v: unknown): string | null => (typeof v === 'object' && v !== null ? text((v as { email?: unknown }).email) : null);
 
 /** Строка уведомления об ответе агента (центр уведомлений и стол). */
@@ -43,7 +44,8 @@ export function eventText(event: SystemEvent, lang: Lang): string {
     code: event.code,
     name: text(p['name']) ?? '—',
     provider: provider ? t(lang, provider) : (text(p['provider']) ?? '—'),
-    person: email(p['from']) ?? email(p['person']) ?? t(lang, 'eventSomeone'),
+    thing: thingTitle(p['thing']) ?? '—',
+    person: email(p['from']) ?? email(p['person']) ?? email(p['by']) ?? t(lang, 'eventSomeone'),
     amount: typeof p['amount'] === 'number' ? usd(p['amount']) : '—',
     period: p['period'] === 'day' ? t(lang, 'llmLimitPerDay') : p['period'] === 'month' ? t(lang, 'llmLimitPerMonth') : '',
     resets: when(p['resetsAt'], lang),
@@ -82,6 +84,12 @@ function eventKey({ code, params: p }: SystemEvent): Key | null {
       return p['personal'] === true ? 'eventBlockedPersonal' : text(p['name']) ? 'eventBlocked' : 'eventBlockedNoName';
     case 'security.check-unavailable':
       return known('eventCheck_', p['reason']) ?? 'eventCheckOther';
+    case 'access.requested':
+      return 'eventAccessRequested';
+    case 'access.granted':
+      return 'eventThingGranted';
+    case 'access.denied':
+      return 'eventThingDenied';
     default:
       return null;
   }
