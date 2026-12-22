@@ -180,6 +180,13 @@ async function clickByKey(page: Page, key: string): Promise<void> {
 
 async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicked: number }> {
   const context = await browser.newContext();
+  // Агенты (3.23): сервер чата здесь не поднят — список и страница основного агента подменены, правки отвечают тем же агентом.
+  await context.route(/\/api\/agents(\/.*)?$/, (route) => {
+    const agent = { id: 'a0000000-0000-4000-8000-000000000001', name: 'Assistant', isDefault: true, connectionId: null, model: null, connectionMissing: false, hasPrompt: false };
+    const path = new URL(route.request().url()).pathname;
+    const body = path === '/api/agents' && route.request().method() === 'GET' ? { agents: [agent] } : { agent: { ...agent, prompt: null } };
+    return route.fulfill({ status: path === '/api/agents' && route.request().method() === 'POST' ? 201 : 200, contentType: 'application/json', body: JSON.stringify(body) });
+  });
   const page = await context.newPage();
   page.setDefaultTimeout(5_000);
   const errors: string[] = [];

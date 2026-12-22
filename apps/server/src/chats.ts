@@ -6,6 +6,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   JOURNAL_UNAVAILABLE,
   KEYS_UNAVAILABLE,
+  MAX_AGENT_PROMPT,
   PERSONAL_ABSENT,
   PERSONAL_CLOSED,
   type Agent,
@@ -43,6 +44,7 @@ import {
   windowStart,
   type HistoryItem,
 } from './memory.js';
+import { agentsCreatedOf, CREATE_AGENT, CREATE_AGENT_TOOL, ONE_PER_ANSWER, runCreateAgent, toolsText } from './agents.js';
 import { buildRequest, buildSummaryRequest, modelFamily, type PromptSlots } from './prompt.js';
 import { RateLimiter, RULES, type RateRule } from './rate-limit.js';
 
@@ -50,7 +52,7 @@ export const AGENTS_API = '/api/agents';
 export const CHATS_API = '/api/chats';
 
 export function isChatsPath(path: string): boolean {
-  return path === AGENTS_API || path === CHATS_API || path.startsWith(`${CHATS_API}/`);
+  return path === AGENTS_API || path.startsWith(`${AGENTS_API}/`) || path === CHATS_API || path.startsWith(`${CHATS_API}/`);
 }
 
 // ---- Шов 3.1 (Chats из @system/db) и слой моделей 3.2 ----
@@ -333,6 +335,10 @@ interface Run {
   spentRecorded: boolean;
   /** Агент чата: от его имени модель обращается к инструменту (журнал memory.read). */
   readonly agentId: string;
+  /** Подсказка агента чата (3.14): прочитана до сохранения сообщений; null — нет. */
+  readonly agentPrompt: string | null;
+  /** Сколько агентов создано в этом ответе (3.14: не больше одного). */
+  agentsMade: number;
   lastWrite: number;
   flushTimer: ReturnType<typeof setTimeout> | undefined;
   writing: Promise<void>;
@@ -399,6 +405,8 @@ const MESSAGES_RE = new RegExp(`^${CHATS_API}/${ID}/messages$`);
 const UPDATES_RE = new RegExp(`^${CHATS_API}/${ID}/messages/${ID}/updates$`);
 const STOP_RE = new RegExp(`^${CHATS_API}/${ID}/stop$`);
 const MODEL_RE = new RegExp(`^${CHATS_API}/${ID}/model$`);
+const AGENT_RE = new RegExp(`^${AGENTS_API}/${ID}$`);
+const AGENT_MODEL_RE = new RegExp(`^${AGENTS_API}/${ID}/model$`);
 
 const NOT_FOUND = { error: 'not-found' } as const;
 
@@ -409,6 +417,8 @@ const FIELD: Partial<Record<ChatError, string>> = {
   'bad-parts': 'text',
   'too-large': 'text',
   'bad-model': 'model',
+  'bad-name': 'name',
+  'bad-prompt': 'prompt',
 };
 
 /** Отказ шва → HTTP. Чужое (forbidden, чужой агент) отвечает как несуществующее (Т11.04). */
@@ -455,7 +465,35 @@ function intParam(params: URLSearchParams, name: string, min: number, max: numbe
 
 const iso = (d: Date | null): string | null => (d === null ? null : d.toISOString());
 
-const agentJson = (a: Agent) => ({ id: a.id, name: a.name, isDefault: a.isDefault, connectionId: a.connectionId, model: a.model });
+const agentJson = (a: Agent) => ({
+  id: a.id,
+  name: a.name,
+  isDefault: a.isDefault,
+  // Модель агента (3.14); null — умолчание. connectionMissing — подключение модели удалено.
+  connectionId: a.connectionId,
+  model: a.model,
+  connectionMissing: a.model !== null && a.connectionId === null,
+  hasPrompt: a.hasPrompt,
+});
+
+/** Чья модель действует в чате сейчас (3.14): свой выбор чата, модель агента или умолчание; без обращения к поставщику. */
+export function modelSourceOf(chat: Chat, agent: Agent | undefined): 'chat' | 'agent' | 'default' {
+  if (chat.model !== null) return 'chat';
+  if (agent !== undefined && agent.model !== null) return 'agent';
+  return 'default';
+}
+
+/** Тело адресов агента: подсказка до 20 000 знаков (в UTF-8 до 4 байт на знак) и прочие поля. */
+const AGENT_BODY_MAX = 100_000;
+
+/** Поле prompt в теле: нет — undefined; null или пустое — снять (null); не строка или длиннее предела — 400. */
+function promptField(body: Record<string, unknown>): string | null | undefined {
+  const v = body['prompt'];
+  if (v === undefined) return undefined;
+  if (v === null) return null;
+  if (typeof v !== 'string' || v.length > MAX_AGENT_PROMPT) badRequest('prompt');
+  return v.trim() === '' ? null : v;
+}
 
 /** Выбор модели в теле: оба поля или ни одного (null — ни одного); одно без другого или не строка — 400 с полем. */
 function choiceOf(body: Record<string, unknown>, required: boolean): { connectionId: string; model: string } | null {
@@ -475,6 +513,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   const pollWaitMs = options.pollWaitMs ?? POLL_WAIT_MS;
   const flushMs = options.flushMs ?? FLUSH_MS;
   const sendLimit = new RateLimiter(CHAT_LIMITS.send, now);
+  // Новые агенты (3.14): 10 в час на человека — и инструментом в чате, и адресом.
+  const agentCreateLimit = new RateLimiter(RULES.agentCreate, now);
   const updatesLimit = new RateLimiter(CHAT_LIMITS.updates, now);
 
   /** Идущие ответы по id сообщения агента; закончившиеся держатся KEEP_FINISHED_MS. */
@@ -513,7 +553,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     return id !== undefined && runs.has(id) ? id : null;
   };
 
-  const chatJson = (c: Chat) => ({
+  const chatJson = (c: Chat, agents: readonly Agent[]) => ({
     id: c.id,
     agentId: c.agentId,
     title: c.title,
@@ -522,6 +562,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     connectionId: c.connectionId,
     model: c.model,
     connectionMissing: c.model !== null && c.connectionId === null,
+    modelSource: modelSourceOf(c, agents.find((a) => a.id === c.agentId)),
     createdAt: c.createdAt.toISOString(),
     lastMessageAt: iso(c.lastMessageAt),
     runningMessageId: runningIdOf(c.id),
@@ -543,6 +584,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       model: m.responder.model,
       // Записи памяти, которые модель достала инструментом для этого ответа (3.13; экран — отдельной карточкой).
       memoryUsed: memoryUsedOf(parts),
+      // Агенты, созданные в этом ответе по просьбе человека (3.14): экран показывает ссылку.
+      agentsCreated: agentsCreatedOf(parts),
       createdAt: m.createdAt.toISOString(),
     };
   }
@@ -667,10 +710,34 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       let text = RECORD_NOT_FOUND;
       let isError = true;
       if (i >= MAX_CALLS_PER_ROUND) text = 'too many tool calls in one turn';
-      else if (call.name !== GET_RECORD || !options.memory) text = 'unknown tool';
+      else if (call.name === CREATE_AGENT && run.request.tools?.some((t) => t.name === CREATE_AGENT)) {
+        if (run.agentsMade >= 1) text = ONE_PER_ANSWER;
+        else {
+          try {
+            const r = await runCreateAgent(
+              {
+                store: store(),
+                actor: run.owner,
+                agentId: run.agentId,
+                place: { chatId: run.chatId, messageId: run.messageId },
+                takeLimit: () => agentCreateLimit.take(run.owner.id),
+              },
+              call.args,
+            );
+            text = r.text;
+            isError = r.isError;
+            if (!r.isError) run.agentsMade += 1;
+          } catch (err) {
+            console.error(`чат: инструмент ${CREATE_AGENT} не выполнен (${String(codeOf(err) ?? 'ошибка')})`);
+            text = 'cannot create the agent now';
+          }
+        }
+      } else if (call.name !== GET_RECORD || !options.memory) text = 'unknown tool';
       else {
         try {
-          const record = await options.memory.readRecord({ actor: run.owner, agentId: run.agentId, chatId: run.chatId }, String(call.args['id'] ?? ''));
+          const record = await options.memory.readRecord(
+            { actor: run.owner, agentId: run.agentId, chatId: run.chatId, messageId: run.messageId },
+            String(call.args['id'] ?? ''));
           if (record) {
             text = recordResult(record);
             isError = false;
@@ -891,7 +958,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       history = summary === null || tooMuch ? input.history.filter((m) => m.seq >= start) : after;
       if (summary !== null) slots.historySummary = summary.text;
     }
-    if (memory && modelFamily(run.target.provider, run.target.model) !== 'generic') {
+    const generic = modelFamily(run.target.provider, run.target.model) === 'generic';
+    if (memory && !generic) {
       const entries = selectIndex(input.text, await memory.indexCandidates(run.owner, { exceptChatId: input.chat.id }));
       const index = renderIndex(entries);
       if (index !== '') {
@@ -899,6 +967,12 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         tools = [GET_RECORD_TOOL];
       }
     }
+    // Инструмент создания агента (3.14, Т05.04) — всем семействам, кроме generic (как 3.13). Место tools описывает
+    // данные модели инструменты: тогда harness не говорит «инструментов нет».
+    if (!generic) tools = [...(tools ?? []), CREATE_AGENT_TOOL];
+    if (tools) slots.tools = toolsText(tools.map((t) => t.name));
+    // Подсказка агента — место agent сборщика, как данные человека (экранирование 3.12).
+    if (run.agentPrompt !== null) slots.agent = run.agentPrompt;
     const built = buildRequest({
       target: { provider: run.target.provider, model: run.target.model },
       history: history.map((m) => ({ role: m.role, parts: partsOf(m.text) })),
@@ -954,7 +1028,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         });
         return;
       }
-      // Ключ расшифровывается до сохранения: при запертом хранилище ничего не пишется (423).
+      // Подсказка агента и ключ расшифровываются до сохранения: при запертом хранилище ничего не пишется (423).
+      const agentPrompt = agent?.hasPrompt ? ok(await s.agentPrompt(actor, agent.id)) : null;
       const call = await models().open(actor, picked.target);
       const page = ok(await s.readMessages(actor, chat.id, { limit: CHAT_LIMITS.historyMax }));
       const person = ok(await s.appendMessage(actor, chat.id, { role: 'person', status: 'done', parts: [{ type: 'text', text }] }));
@@ -987,6 +1062,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         round: 1,
         spentRecorded: false,
         agentId: chat.agentId,
+        agentPrompt,
+        agentsMade: 0,
         lastWrite: now(),
         flushTimer: undefined,
         writing: Promise.resolve(),
@@ -1111,13 +1188,71 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
 
   async function route(req: IncomingMessage, res: ServerResponse, path: string, method: string): Promise<void> {
     if (path === AGENTS_API) {
-      allow(method, ['GET']);
+      allow(method, ['GET', 'POST']);
       const actor = await signedIn(req);
       const s = store();
+      if (method === 'POST') {
+        const body = await readJson(req, AGENT_BODY_MAX);
+        const name = body['name'];
+        if (typeof name !== 'string' || name.trim() === '' || name.length > 200) badRequest('name');
+        const prompt = promptField(body);
+        const choice = choiceOf(body, false);
+        if (choice !== null) await checkChoice(actor, choice);
+        if (!agentCreateLimit.take(actor.id)) {
+          throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': String(agentCreateLimit.retryAfterSeconds(actor.id)) });
+        }
+        const agent = ok(await s.createAgent(actor, { name, ...(prompt !== undefined ? { prompt } : {}), ...(choice ?? {}) }));
+        sendJson(res, 201, { agent: agentJson(agent) });
+        return;
+      }
       const def = await s.defaultAgent(actor);
       const all = await s.listAgents(actor);
       const agents = all.some((a) => a.id === def.id) ? all : [def, ...all];
       sendJson(res, 200, { agents: agents.map(agentJson) });
+      return;
+    }
+
+    const ag = AGENT_RE.exec(path);
+    if (ag) {
+      allow(method, ['GET', 'PATCH']);
+      const actor = await signedIn(req);
+      const s = store();
+      const agentId = ag[1] ?? '';
+      if (method === 'GET') {
+        const agent = ok(await s.getAgent(actor, agentId));
+        // Текст подсказки — только здесь, не в списке; при запертом хранилище — 423.
+        const prompt = agent.hasPrompt ? ok(await s.agentPrompt(actor, agentId)) : null;
+        sendJson(res, 200, { agent: { ...agentJson(agent), prompt } });
+        return;
+      }
+      const body = await readJson(req, AGENT_BODY_MAX);
+      const patch: { name?: string; prompt?: string | null } = {};
+      if (body['name'] !== undefined) {
+        const name = body['name'];
+        if (typeof name !== 'string' || name.trim() === '' || name.length > 200) badRequest('name');
+        patch.name = name;
+      }
+      const prompt = promptField(body);
+      if (prompt !== undefined) patch.prompt = prompt;
+      sendJson(res, 200, { agent: agentJson(ok(await s.updateAgent(actor, agentId, patch))) });
+      return;
+    }
+
+    const agm = AGENT_MODEL_RE.exec(path);
+    if (agm) {
+      allow(method, ['PUT', 'DELETE']);
+      const actor = await signedIn(req);
+      const s = store();
+      const agentId = agm[1] ?? '';
+      if (method === 'DELETE') {
+        sendJson(res, 200, { agent: agentJson(ok(await s.setAgentModel(actor, agentId, null))) });
+        return;
+      }
+      const choice = choiceOf(await readJson(req), true) as { connectionId: string; model: string };
+      // Чужой агент — 404 до обращения к поставщику.
+      ok(await s.getAgent(actor, agentId));
+      await checkChoice(actor, choice);
+      sendJson(res, 200, { agent: agentJson(ok(await s.setAgentModel(actor, agentId, choice))) });
       return;
     }
 
@@ -1132,7 +1267,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         const page = ok(await store().listChats(actor, { limit, ...(cursor !== undefined ? { cursor } : {}) }));
         // Только свои чаты: чужие, открытые как вещь, здесь не показываются (карточка, п. 7).
         const mine = page.chats.filter((c) => c.ownerId === actor.id);
-        sendJson(res, 200, { chats: mine.map(chatJson), nextCursor: page.nextCursor, titlesLocked: mine.some((c) => c.titleHidden) });
+        const agents = await store().listAgents(actor);
+        sendJson(res, 200, { chats: mine.map((c) => chatJson(c, agents)), nextCursor: page.nextCursor, titlesLocked: mine.some((c) => c.titleHidden) });
         return;
       }
       const body = await readJson(req);
@@ -1153,7 +1289,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         input.model = choice.model;
       }
       const chat = ok(await store().createChat(actor, input));
-      sendJson(res, 201, { chat: chatJson(chat) });
+      sendJson(res, 201, { chat: chatJson(chat, await store().listAgents(actor)) });
       return;
     }
 
@@ -1161,7 +1297,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (one) {
       allow(method, ['GET']);
       const actor = await signedIn(req);
-      sendJson(res, 200, { chat: chatJson(await ownChat(actor, one[1] ?? '')) });
+      const chat = await ownChat(actor, one[1] ?? '');
+      sendJson(res, 200, { chat: chatJson(chat, await store().listAgents(actor)) });
       return;
     }
 
@@ -1173,14 +1310,16 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       if (method === 'DELETE') {
         // Вернуть к умолчанию; повтор — без ошибки и без записи в журнал.
         await ownChat(actor, chatId);
-        sendJson(res, 200, { chat: chatJson(ok(await store().setChatModel(actor, chatId, null))) });
+        const reset = ok(await store().setChatModel(actor, chatId, null));
+        sendJson(res, 200, { chat: chatJson(reset, await store().listAgents(actor)) });
         return;
       }
       const choice = choiceOf(await readJson(req), true) as { connectionId: string; model: string };
       // Чужой чат — 404 до обращения к поставщику. Идущий ответ не мешает: новая модель — со следующего ответа.
       await ownChat(actor, chatId);
       await checkChoice(actor, choice);
-      sendJson(res, 200, { chat: chatJson(ok(await store().setChatModel(actor, chatId, choice))) });
+      const changed = ok(await store().setChatModel(actor, chatId, choice));
+      sendJson(res, 200, { chat: chatJson(changed, await store().listAgents(actor)) });
       return;
     }
 
@@ -1193,9 +1332,26 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
       const limit = intParam(params, 'limit', 1, 200) ?? 50;
       const before = intParam(params, 'before', 1, Number.MAX_SAFE_INTEGER);
-      await ownChat(actor, chatId);
-      const page = ok(await store().readMessages(actor, chatId, { limit, ...(before !== undefined ? { before } : {}) }));
-      sendJson(res, 200, { messages: page.messages.map(messageJson), nextBefore: page.nextBefore });
+      // Переход из журнала (3.16, договор #229, п. 4): around — окно вокруг сообщения, after — страница новее.
+      const after = intParam(params, 'after', 0, Number.MAX_SAFE_INTEGER);
+      const around = params.get('around') ?? undefined;
+      if ([before, after, around].filter((x) => x !== undefined).length > 1) badRequest('cursor');
+      // Чтение переписки — по одному правилу с местом записи журнала (3.16): чужое и несуществующее — 404.
+      if (!(await store().transcriptOpen(actor, [chatId])).has(chatId)) throw new HttpError(404, NOT_FOUND);
+      const page = ok(
+        await store().readMessages(actor, chatId, {
+          limit,
+          ...(before !== undefined ? { before } : {}),
+          ...(after !== undefined ? { after } : {}),
+          ...(around !== undefined ? { around } : {}),
+        }),
+      );
+      sendJson(res, 200, {
+        messages: page.messages.map(messageJson),
+        nextBefore: page.nextBefore,
+        ...(page.nextAfter !== undefined ? { nextAfter: page.nextAfter } : {}),
+        ...(page.focus !== undefined ? { focus: page.focus } : {}),
+      });
       return;
     }
 

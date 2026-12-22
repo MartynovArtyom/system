@@ -267,6 +267,109 @@ describe.skipIf(url === '')('журнал на настоящем PostgreSQL', (
     }
   });
 
+  describe('место записи в переписке (3.16, договор #229 7928511351; Т13.05, Т13.06)', () => {
+    const MASTER = () => ({ id: masterId, email: 'master@example.com' });
+    let alice = { id: '', email: 'alice-place@example.com' };
+    async function person(email: string): Promise<{ id: string; email: string }> {
+      const main = new pg.Client({ connectionString: mainUrl() });
+      await main.connect();
+      try {
+        const r = await main.query<{ id: string }>('INSERT INTO "user" ("name", "email", "emailVerified") VALUES ($1, $1, true) RETURNING "id"', [email]);
+        return { id: must(r.rows[0], 'человек').id, email };
+      } finally {
+        await main.end();
+      }
+    }
+    const created = async (chatId: string) =>
+      must((await journal.list({ id: masterId }, { action: 'thing.created', pageSize: 200 })).entries.find((e) => e.object?.id === chatId), 'запись чата');
+
+    beforeAll(async () => {
+      alice = await person(alice.email);
+    });
+
+    it('свой чат: место открыто с id; чужой обычный и чужой личный — запись видна, место закрыто без id (Т13.06)', async () => {
+      const chats = db.openChats(journal);
+      const own = await chats.createChat(MASTER(), { personal: false, title: 'Свой' });
+      const open = await chats.createChat(alice, { personal: false, title: 'Чужой' });
+      const personal = await chats.createChat(alice);
+      if (!own.ok || !open.ok || !personal.ok) throw new Error('чаты не созданы');
+      expect((await created(own.value.id)).place).toEqual({ open: true, chatId: own.value.id, messageId: null });
+      for (const c of [open.value, personal.value]) {
+        const e = await created(c.id);
+        // Запись целиком: кто, что, когда; место — без идентификаторов.
+        expect(e.who).toBe(alice.email);
+        expect(e.place).toEqual({ open: false });
+        expect(JSON.stringify(e.place)).not.toContain(c.id);
+        expect((await journal.get({ id: masterId }, e.id))?.place).toEqual({ open: false });
+      }
+      // Переписку чужого личного Мастер не читает: правило то же, что у адреса сообщений.
+      expect(await chats.readMessages(MASTER(), personal.value.id)).toEqual({ ok: false, error: 'not-found' });
+      expect([...(await chats.transcriptOpen(MASTER(), [own.value.id, open.value.id, personal.value.id]))]).toEqual([own.value.id]);
+      // Записи без места — place null.
+      expect((await journal.list({ id: masterId }, { action: 'install.completed' })).entries[0]?.place).toBeNull();
+    });
+
+    it('место — только uuid; сообщение без чата хранилище не принимает; записи по-прежнему не правятся', async () => {
+      const chatId = '11111111-1111-4111-8111-111111111111';
+      const a = await journal.record({ action: 'auth.sign-in', person: { id: null, label: 'x@example.com' }, place: { chatId: 'не-uuid', messageId: chatId } });
+      const b = await journal.record({ action: 'auth.sign-in', person: { id: null, label: 'x@example.com' }, place: { chatId, messageId: 'плохо' } });
+      expect((await journal.get({ id: masterId }, a.id))?.place).toBeNull();
+      // Чата с таким id нет у Мастера: место закрыто.
+      expect((await journal.get({ id: masterId }, b.id))?.place).toEqual({ open: false });
+      const app = await appClient();
+      try {
+        await expect(app.query(`INSERT INTO journal_entry (action, person_label, place_message_id) VALUES ('auth.sign-in', 'x', $1)`, [chatId])).rejects.toThrow(
+          /journal_entry_place_message_with_chat/,
+        );
+        await expectRefused(app, `UPDATE journal_entry SET place_chat_id = NULL WHERE id = '${b.id}'`, 'UPDATE места');
+      } finally {
+        await app.end();
+      }
+    });
+
+    it('смена модели чата несёт место; без правила доступа (журнал без него) места закрыты', async () => {
+      const r = await journal.record({ action: 'chat.model-changed', person: { id: masterId, label: 'master@example.com' }, place: { chatId: '22222222-2222-4222-8222-222222222222' } });
+      const pool = new pg.Pool({ connectionString: mainUrl() });
+      try {
+        const bare = await openJournalStore({ connectionString: mainUrl() }, pool, async () => true, { database: JOURNAL_DB, appRole: APP_ROLE }, quiet);
+        expect((await bare.get({ id: masterId }, r.id))?.place).toEqual({ open: false });
+        await bare.close();
+      } finally {
+        await pool.end();
+      }
+    });
+
+    it('переход к сообщению: окно вокруг (around), страница новее (after); чужое сообщение — not-found', async () => {
+      const chats = db.openChats(journal);
+      const c = await chats.createChat(MASTER(), { personal: false, title: 'Длинный' });
+      if (!c.ok) throw new Error(c.error);
+      const ids: string[] = [];
+      for (let i = 1; i <= 10; i += 1) {
+        const m = await chats.appendMessage(MASTER(), c.value.id, { role: 'person', parts: [{ type: 'text', text: `m${i}` }] });
+        if (!m.ok) throw new Error(m.error);
+        ids.push(m.value.id);
+      }
+      const seqs = (p: { messages: { seq: number }[] }) => p.messages.map((m) => m.seq);
+      const around = await chats.readMessages(MASTER(), c.value.id, { around: ids[4] as string, limit: 5 });
+      if (!around.ok) throw new Error(around.error);
+      expect(seqs(around.value)).toEqual([7, 6, 5, 4, 3]);
+      expect(around.value).toMatchObject({ focus: ids[4], nextBefore: 3, nextAfter: 7 });
+      const after = await chats.readMessages(MASTER(), c.value.id, { after: 7, limit: 2 });
+      if (!after.ok) throw new Error(after.error);
+      expect(seqs(after.value)).toEqual([9, 8]);
+      expect(after.value).toMatchObject({ nextAfter: 9, nextBefore: 8 });
+      const last = await chats.readMessages(MASTER(), c.value.id, { after: 9, limit: 5 });
+      expect(last.ok && [seqs(last.value), last.value.nextAfter]).toEqual([[10], null]);
+      const top = await chats.readMessages(MASTER(), c.value.id, { around: ids[9] as string, limit: 4 });
+      expect(top.ok && [seqs(top.value), top.value.nextAfter, top.value.nextBefore]).toEqual([[10, 9, 8, 7], null, 7]);
+      const other = await chats.createChat(MASTER(), { personal: false, title: 'Другой' });
+      if (!other.ok) throw new Error(other.error);
+      expect(await chats.readMessages(MASTER(), other.value.id, { around: ids[0] as string })).toEqual({ ok: false, error: 'not-found' });
+      expect(await chats.readMessages(alice, c.value.id, { around: ids[0] as string })).toEqual({ ok: false, error: 'not-found' });
+      expect(await chats.readMessages(MASTER(), c.value.id, { around: ids[0] as string, before: 3 })).toEqual({ ok: false, error: 'bad-cursor' });
+    });
+  });
+
   it('база журнала недоступна — запись бросает, действие не проходит', async () => {
     const broken = await db.openJournal({ database: JOURNAL_DB, appRole: APP_ROLE });
     await broken.close();

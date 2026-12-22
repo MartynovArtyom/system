@@ -37,6 +37,11 @@ export class ApiError extends Error {
 }
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
+  return (await (await checked(path, init)).json()) as T;
+}
+
+/** Запрос с проверкой ответа: 401 — NotSignedIn, иначе не-2xx — ApiError с полями отказа. */
+async function checked(path: string, init?: RequestInit): Promise<Response> {
   const res = await fetch(path, { credentials: 'same-origin', ...init });
   if (res.status === 401) throw new NotSignedIn();
   if (!res.ok) {
@@ -44,7 +49,7 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
     const text = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
     throw new ApiError(res.status, body.error ?? 'error', text(body.reason), text(body.reasonCode), text(body.detail), text(body.field));
   }
-  return (await res.json()) as T;
+  return res;
 }
 
 const putJson = <T>(path: string, body: unknown): Promise<T> =>
@@ -86,6 +91,11 @@ export interface JournalEntry {
   object: { type: string; id: string | null } | null;
   /** Поля «было → стало»: имена и значения закрытых списков — кодами, введённое человеком — как есть. */
   change: Record<string, { before?: unknown; after?: unknown }>;
+  /**
+   * Место в переписке (3.16, договор #229 7928511351): null — у записи места нет; open — смотрящему открыт чат,
+   * messageId — сообщение (null — сам чат); { open: false } — место закрыто, ни чата, ни сообщения.
+   */
+  place?: { open: true; chatId: string; messageId: string | null } | { open: false } | null;
 }
 
 export interface JournalPage {
@@ -200,13 +210,15 @@ export interface LlmConnection {
   provider: LlmProvider;
   name: string;
   baseUrl: string | null;
-  /** Ключ наружу не отдаётся — только последние четыре знака. */
-  keyLast4: string;
+  /** Ключ наружу не отдаётся — только последние четыре знака; у выданного другим (3.10) — null. */
+  keyLast4: string | null;
   defaultModel: string | null;
   /** Нет в ответах до 3.6 — тогда «без роли». */
   role?: LlmRole;
   /** Лимит трат (3.9, #214 7919982824 п. 4): null — нет лимита; нет поля в ответах до 3.9. Суммы — целые µUSD. */
   limit?: LlmLimit | null;
+  /** Своё — null; выданное другим человеком — от кого (3.10, #220 7926529460 п. 3). У выданного limit — лимит этому человеку. */
+  shared?: { from: { id: string; email: string } } | null;
   createdAt: string;
 }
 export type LimitPeriod = 'day' | 'month';
@@ -219,6 +231,10 @@ export interface LlmLimit {
   resetsAt: string;
   reached: boolean;
 }
+/** Чей лимит в отказе чата (3.10, #220 п. 5): person — лимит человеку на выданном, connection — общий лимит подключения. */
+export type LimitScope = 'person' | 'connection';
+/** Лимит в отказе чата: у получателя общий лимит владельца приходит без сумм (amount и spent — null). */
+export type ChatLimit = Omit<LlmLimit, 'amount' | 'spent'> & { amount: number | null; spent: number | null; scope?: LimitScope };
 export interface LlmModel {
   id: string;
   name: string;
@@ -243,6 +259,36 @@ export const putLlmLimit = (id: string, amount: number, period: LimitPeriod): Pr
   putJson(`${llmOne(id)}/limit`, { amount, period });
 export const deleteLlmLimit = (id: string): Promise<{ store: LlmStoreState; connections: LlmConnection[] }> =>
   call(`${llmOne(id)}/limit`, { method: 'DELETE' });
+/** Выдача своего подключения другому человеку (3.10, договор #220 7926529460): только владелец. */
+export interface LlmShare {
+  person: { id: string; email: string };
+  role: LlmRole;
+  /** Лимит этому человеку: null — нет. */
+  limit: LlmLimit | null;
+  /** Расход человека за текущий период подключения (µUSD); в ответе на выдачу и лимит может не быть. */
+  spent?: number;
+  createdAt: string;
+}
+export interface LlmShares {
+  period: { period: LimitPeriod; start: string; end: string };
+  own: { spent: number };
+  shares: LlmShare[];
+}
+const shareOne = (id: string, personId: string): string => `${llmOne(id)}/shares/${encodeURIComponent(personId)}`;
+export const getLlmShares = (id: string): Promise<LlmShares> => call<LlmShares>(`${llmOne(id)}/shares`);
+/** Выдать по почте: 201 — выдано сейчас, 200 — уже было выдано. */
+export const postLlmShare = async (id: string, email: string): Promise<{ share: LlmShare; created: boolean }> => {
+  const res = await checked(`${llmOne(id)}/shares`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email }) });
+  const body = (await res.json()) as { share: LlmShare };
+  return { share: body.share, created: res.status === 201 };
+};
+export const deleteLlmShare = async (id: string, personId: string): Promise<void> => {
+  await checked(shareOne(id, personId), { method: 'DELETE' });
+};
+export const putShareLimit = async (id: string, personId: string, amount: number, period: LimitPeriod): Promise<LlmShare> =>
+  (await putJson<{ share: LlmShare }>(`${shareOne(id, personId)}/limit`, { amount, period })).share;
+export const deleteShareLimit = async (id: string, personId: string): Promise<LlmShare> =>
+  (await call<{ share: LlmShare }>(`${shareOne(id, personId)}/limit`, { method: 'DELETE' })).share;
 /** Таблица цен моделей (3.9, Т02.40): читает каждый вошедший, правит право «Система». Цены — целые µUSD за миллион. */
 export interface LlmPrice {
   provider: LlmProvider;
@@ -287,7 +333,10 @@ export interface Chat {
   model?: string | null;
   /** Выбранное подключение удалено: model остался, connectionId стал null. */
   connectionMissing?: boolean;
+  /** Чья модель действует сейчас (3.14, #227 7927789034): свой выбор чата, модель агента или умолчание. */
+  modelSource?: ModelSource;
 }
+export type ModelSource = 'chat' | 'agent' | 'default';
 /** Выбор модели чата: подключение и модель только вместе (3.7). */
 export interface ChatModelChoice {
   connectionId: string;
@@ -305,6 +354,10 @@ export interface ChatMessage {
   position: number;
   provider: string | null;
   model: string | null;
+  /** Записи памяти, которые модель достала для этого ответа (3.13). */
+  memoryUsed?: { ref: string; title: string }[];
+  /** Агенты, созданные в этом ответе по просьбе человека (3.14). */
+  agentsCreated?: { id: string; name: string }[];
   createdAt: string;
 }
 export interface MessageUpdate {
@@ -329,18 +382,71 @@ export const putChatModel = async (id: string, choice: ChatModelChoice): Promise
 export const deleteChatModel = async (id: string): Promise<Chat> =>
   (await call<{ chat: Chat }>(`${chatOne(id)}/model`, { method: 'DELETE' })).chat;
 export const getChat = async (id: string): Promise<Chat> => (await call<{ chat: Chat }>(chatOne(id))).chat;
-export const getMessages = (id: string, before?: number): Promise<{ messages: ChatMessage[]; nextBefore: number | null }> =>
-  call(`${chatOne(id)}/messages${before !== undefined ? `?before=${before}` : ''}`);
+/** Страница переписки: от новых к старым. before — старше; after — новее (3.16); around — окно вокруг сообщения (3.16). */
+export interface MessagesPage {
+  messages: ChatMessage[];
+  nextBefore: number | null;
+  /** Только у after и around: курсор следующей страницы новее; null — это последние. */
+  nextAfter?: number | null;
+  focus?: string;
+}
+export type MessagesCursor = { before: number } | { after: number } | { around: string };
+export const getMessages = (id: string, cursor?: number | MessagesCursor, limit?: number): Promise<MessagesPage> => {
+  const params = new URLSearchParams();
+  const c = typeof cursor === 'number' ? { before: cursor } : cursor;
+  if (c) for (const [k, v] of Object.entries(c)) params.set(k, String(v));
+  if (limit !== undefined) params.set('limit', String(limit));
+  const qs = params.toString();
+  return call(`${chatOne(id)}/messages${qs ? `?${qs}` : ''}`);
+};
 export const sendMessage = (
   id: string,
   text: string,
 ): Promise<{
   person: { id: string; seq: number };
   agent: { id: string; seq: number; status: MessageStatus; errorReason?: string | null; provider: string | null; model: string | null };
-  /** Лимит достигнут (3.9): ответ 202, у агента limit-reached, здесь — лимит на сейчас. */
-  limit?: LlmLimit;
+  /** Лимит достигнут (3.9): ответ 202, у агента limit-reached, здесь — лимит на сейчас; scope — чей (3.10). */
+  limit?: ChatLimit;
 }> =>
   postJson(`${chatOne(id)}/messages`, { text });
 export const getMessageUpdates = (chatId: string, messageId: string, after: number, signal?: AbortSignal): Promise<MessageUpdate> =>
   call<MessageUpdate>(`${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/updates?after=${after}`, signal ? { signal } : undefined);
 export const stopChat = (id: string): Promise<{ stopped: boolean; messageId: string | null }> => postJson(`${chatOne(id)}/stop`, {});
+
+// Агенты (карточка 3.23, #238; сервер 3.14 — #227: договор 7927789034, решения 7927799579, 7928791536).
+// Подсказка приходит только в GET /api/agents/:id; при запертом хранилище — 423 (personal-closed) или 409 (not-created).
+export interface Agent {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  /** Своя модель агента; оба null — отвечает умолчание. */
+  connectionId: string | null;
+  model: string | null;
+  /** Подключение модели удалено: model остался, connectionId стал null. */
+  connectionMissing: boolean;
+  hasPrompt: boolean;
+}
+export interface AgentInput {
+  name: string;
+  prompt?: string;
+  connectionId?: string;
+  model?: string;
+}
+export const AGENTS_API = '/api/agents';
+const agentOne = (id: string): string => `${AGENTS_API}/${encodeURIComponent(id)}`;
+const jsonInit = (method: string, body: unknown): RequestInit => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+export const getAgents = async (): Promise<Agent[]> => (await call<{ agents: Agent[] }>(AGENTS_API)).agents;
+export const getAgent = async (id: string): Promise<Agent & { prompt: string | null }> =>
+  (await call<{ agent: Agent & { prompt: string | null } }>(agentOne(id))).agent;
+export const createAgent = async (input: AgentInput): Promise<Agent> =>
+  (await call<{ agent: Agent }>(AGENTS_API, jsonInit('POST', input))).agent;
+/** Имя и/или подсказка; prompt null или пустая строка — снять подсказку. */
+export const patchAgent = async (id: string, patch: { name?: string; prompt?: string | null }): Promise<Agent> =>
+  (await call<{ agent: Agent }>(agentOne(id), jsonInit('PATCH', patch))).agent;
+export const putAgentModel = async (id: string, choice: ChatModelChoice): Promise<Agent> =>
+  (await putJson<{ agent: Agent }>(`${agentOne(id)}/model`, choice)).agent;
+export const deleteAgentModel = async (id: string): Promise<Agent> =>
+  (await call<{ agent: Agent }>(`${agentOne(id)}/model`, { method: 'DELETE' })).agent;
+/** Новый чат с этим агентом (POST /api/chats с agentId, 3.4). */
+export const createAgentChat = async (agentId: string): Promise<Chat> =>
+  (await call<{ chat: Chat }>(CHATS_API, jsonInit('POST', { agentId }))).chat;

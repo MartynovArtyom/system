@@ -10,7 +10,7 @@ import { isUuid, openJournalStore, type Journal, type JournalOptions } from './j
 import { createPeople, type People } from './people.js';
 import { createAppearance, type AppearanceRepository } from './appearance.js';
 import { createThings, type Things } from './things.js';
-import { createChats, type Chats } from './chats.js';
+import { createChats, openTranscripts, type Chats } from './chats.js';
 import { createMemory, type Memory } from './memory.js';
 import { createPersonalKeys, type PersonalKeys, type PersonalKeysOptions } from './personal-key.js';
 export {
@@ -102,6 +102,8 @@ export {
   type JournalAction,
   type JournalActor,
   type JournalEntry,
+  type JournalPlace,
+  type PlaceAccess,
   type JournalOptions,
   type JournalPage,
   type JournalQuery,
@@ -182,6 +184,7 @@ export {
 } from './things.js';
 export {
   DEFAULT_AGENT_NAME,
+  MAX_AGENT_PROMPT,
   MAX_PAGE as MAX_CHAT_PAGE,
   MESSAGE_ERROR_REASONS,
   MESSAGE_FORMAT_VERSION,
@@ -191,6 +194,8 @@ export {
   SEALED_CHAT_TITLE,
   parseParts,
   type Agent,
+  type AgentPatch,
+  type NewAgent,
   type Chat,
   type ChatError,
   type ChatMessage,
@@ -208,6 +213,7 @@ export {
   type NewMessage,
   type Responder,
   type Usage,
+  openTranscripts,
 } from './chats.js';
 export {
   MEMORY_FORMAT_VERSION,
@@ -483,7 +489,8 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
     },
 
     openJournal(journalOptions = {}) {
-      return openJournalStore(config, pool, isMasterViewer, journalOptions, log);
+      // Место записи открывается по правилу чтения переписки (3.16, договор #229).
+      return openJournalStore(config, pool, isMasterViewer, journalOptions, log, (viewer, chatIds) => openTranscripts(pool, viewer.id, chatIds));
     },
 
     openAuth(journal) {

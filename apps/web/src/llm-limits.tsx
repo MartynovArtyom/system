@@ -12,7 +12,9 @@ import {
   NotSignedIn,
   putLlmLimit,
   putLlmPrice,
+  type ChatLimit,
   type LimitPeriod,
+  type LimitScope,
   type LlmConnection,
   type LlmLimit,
   type LlmPrice,
@@ -89,18 +91,60 @@ export function limitError(err: unknown): LimitError {
 
 const periodKey = (p: LimitPeriod): Key => (p === 'day' ? 'llmLimitPerDay' : 'llmLimitPerMonth');
 
-/** Строка лимита: «Лимита нет» или «Потрачено $X из $Y за месяц. Новый период — …». */
-export function LimitLine({ limit }: { limit: LlmLimit | null | undefined }): ReactNode {
+/** Метки одного места с лимитом: подключение (3.20) или человек на выданном (3.21, #224 7926599136 п. 1). */
+export interface LimitIds {
+  line: string;
+  edit: string;
+  clear: string;
+  form: string;
+  amount: string;
+  period: string;
+  hint: string;
+  error: string;
+  save: string;
+  cancel: string;
+}
+export const CONNECTION_LIMIT_IDS: LimitIds = {
+  line: 'llm-connection-limit',
+  edit: 'llm-connection-limit-edit',
+  clear: 'llm-connection-limit-clear',
+  form: 'llm-limit-form',
+  amount: 'llm-limit-amount',
+  period: 'llm-limit-period',
+  hint: 'llm-limit-hint',
+  error: 'llm-limit-error',
+  save: 'llm-limit-save',
+  cancel: 'llm-limit-cancel',
+};
+export const SHARE_LIMIT_IDS: LimitIds = {
+  line: 'llm-share-limit',
+  edit: 'llm-share-limit-edit',
+  clear: 'llm-share-limit-clear',
+  form: 'llm-share-limit-form',
+  amount: 'llm-share-limit-amount',
+  period: 'llm-share-limit-period',
+  hint: 'llm-share-limit-hint',
+  error: 'llm-share-limit-error',
+  save: 'llm-share-limit-save',
+  cancel: 'llm-share-limit-cancel',
+};
+
+/**
+ * Строка лимита: «Лимита нет» или «Потрачено $X из $Y за месяц. Новый период — …». scope (3.21): connection — лимит
+ * своего подключения, person — лимит человеку на выданном («Ваш лимит: …» у получателя); у строки выдачи — без scope.
+ */
+export function LimitLine({ limit, testId = 'llm-connection-limit', scope }: { limit: LlmLimit | null | undefined; testId?: string; scope?: LimitScope }): ReactNode {
   const { tr, lang } = useApp();
   if (!limit) {
     return (
-      <p className="hint llm-limit" data-testid="llm-connection-limit" data-state="none">
+      <p className="hint llm-limit" data-testid={testId} data-state="none" data-scope={scope}>
         {tr('llmLimitNone')}
       </p>
     );
   }
   return (
-    <p className={`llm-limit${limit.reached ? ' reached' : ''}`} data-testid="llm-connection-limit" data-state={limit.reached ? 'reached' : 'set'}>
+    <p className={`llm-limit${limit.reached ? ' reached' : ''}`} data-testid={testId} data-state={limit.reached ? 'reached' : 'set'} data-scope={scope}>
+      {scope === 'person' && <span>{tr('llmLimitYours')} </span>}
       {limit.reached && <strong>{tr('llmLimitReached')} </strong>}
       {tr('llmLimitSpent')} {usd(limit.spent)} {tr('llmLimitOf')} {usd(limit.amount)} {tr(periodKey(limit.period))}. {tr('llmLimitResets')}{' '}
       {dateTime(limit.resetsAt, lang)} <span className="hint">{tr('llmLimitUtc')}</span>
@@ -179,13 +223,48 @@ type ListResult = { store: LlmStoreState; connections: LlmConnection[] };
 
 /** Действия лимита строки: поставить или изменить (форма на месте), снять. Список — из ответа сервера целиком. */
 export function LimitControls({ c, onList }: { c: LlmConnection; onList: (r: ListResult) => void }): ReactNode {
+  // Выданное другим (3.21): свой лимит человека — только чтение и только если поставлен; меняет владелец.
+  if (c.shared) {
+    return c.limit ? (
+      <div className="llm-limit-block">
+        <LimitLine limit={c.limit} scope="person" />
+      </div>
+    ) : null;
+  }
+  return (
+    <LimitEditor
+      c={c}
+      limit={c.limit ?? null}
+      ids={CONNECTION_LIMIT_IDS}
+      scope="connection"
+      onSave={async (micro, period) => onList(await putLlmLimit(c.id, micro, period))}
+      onClear={async () => onList(await deleteLlmLimit(c.id))}
+    />
+  );
+}
+
+/** Лимит с формой на месте: общий для подключения (3.20) и для человека на выданном (3.21). */
+export function LimitEditor({
+  c,
+  limit,
+  ids,
+  scope,
+  onSave,
+  onClear,
+}: {
+  c: LlmConnection;
+  limit: LlmLimit | null;
+  ids: LimitIds;
+  scope?: LimitScope;
+  onSave: (micro: number, period: LimitPeriod) => Promise<void>;
+  onClear: () => Promise<void>;
+}): ReactNode {
   const { tr } = useApp();
   const [open, setOpen] = useState(false);
   const [amount, setAmount] = useState('');
   const [period, setPeriod] = useState<LimitPeriod>('month');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ error: LimitError; field?: string } | null>(null);
-  const limit = c.limit ?? null;
 
   const start = (): void => {
     setAmount(limit ? dollarsText(limit.amount) : '');
@@ -204,7 +283,7 @@ export function LimitControls({ c, onList }: { c: LlmConnection; onList: (r: Lis
     setBusy(true);
     setError(null);
     try {
-      onList(await putLlmLimit(c.id, micro, period));
+      await onSave(micro, period);
       setOpen(false);
     } catch (err) {
       if (signedOut(err)) return;
@@ -218,7 +297,7 @@ export function LimitControls({ c, onList }: { c: LlmConnection; onList: (r: Lis
     setBusy(true);
     setError(null);
     try {
-      onList(await deleteLlmLimit(c.id));
+      await onClear();
       setOpen(false);
     } catch (err) {
       if (signedOut(err)) return;
@@ -229,38 +308,38 @@ export function LimitControls({ c, onList }: { c: LlmConnection; onList: (r: Lis
   };
 
   const errorLine = error && (
-    <div role="alert" className="save-error" data-testid="llm-limit-error" data-error={error.error} data-field={error.field}>
+    <div role="alert" className="save-error" data-testid={ids.error} data-error={error.error} data-field={error.field}>
       <p>{tr(`llmLimitError_${error.error}`)}</p>
     </div>
   );
 
   return (
     <div className="llm-limit-block">
-      <LimitLine limit={limit} />
+      <LimitLine limit={limit} testId={ids.line} {...(scope ? { scope } : {})} />
       {open ? (
-        <form className="form llm-limit-form" data-testid="llm-limit-form" noValidate onSubmit={(e) => void save(e)}>
+        <form className="form llm-limit-form" data-testid={ids.form} noValidate onSubmit={(e) => void save(e)}>
           <label className="field">
             {tr('llmLimitAmount')}
-            <input data-testid="llm-limit-amount" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />
+            <input data-testid={ids.amount} inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />
           </label>
           <label className="field">
             {tr('llmLimitPeriod')}
-            <select data-testid="llm-limit-period" value={period} onChange={(e) => setPeriod(e.target.value === 'day' ? 'day' : 'month')}>
+            <select data-testid={ids.period} value={period} onChange={(e) => setPeriod(e.target.value === 'day' ? 'day' : 'month')}>
               <option value="month">{tr('llmLimitMonth')}</option>
               <option value="day">{tr('llmLimitDay')}</option>
             </select>
           </label>
-          <p className="hint" data-testid="llm-limit-hint">
+          <p className="hint" data-testid={ids.hint}>
             {tr('llmLimitHint')}
           </p>
           {/* Отказ «нет цены» раскрывает справку: Мастеру ссылка на правку цен сразу видна (#217 7923476060 п. 1). */}
           <LimitPrices c={c} reveal={error?.error === 'no-price'} />
           {errorLine}
           <div className="actions">
-            <button type="submit" data-testid="llm-limit-save" disabled={busy}>
+            <button type="submit" data-testid={ids.save} disabled={busy}>
               {tr('llmLimitSave')}
             </button>
-            <button type="button" data-testid="llm-limit-cancel" disabled={busy} onClick={() => setOpen(false)}>
+            <button type="button" data-testid={ids.cancel} disabled={busy} onClick={() => setOpen(false)}>
               {tr('llmLimitCancel')}
             </button>
           </div>
@@ -269,11 +348,11 @@ export function LimitControls({ c, onList }: { c: LlmConnection; onList: (r: Lis
         <>
           {errorLine}
           <div className="actions">
-            <button type="button" data-testid="llm-connection-limit-edit" disabled={busy} onClick={start}>
+            <button type="button" data-testid={ids.edit} disabled={busy} onClick={start}>
               {tr(limit ? 'llmLimitChange' : 'llmLimitSet')}
             </button>
             {limit && (
-              <button type="button" data-testid="llm-connection-limit-clear" disabled={busy} onClick={() => void clear()}>
+              <button type="button" data-testid={ids.clear} disabled={busy} onClick={() => void clear()}>
                 {tr('llmLimitClear')}
               </button>
             )}
@@ -622,13 +701,30 @@ export function PricesTab(): ReactNode {
 
 // ---- Чат: лимит исчерпан ----
 
-/** «Лимит $5.00 за месяц исчерпан: потрачено $5.12. Новый период — …»; в истории — «сейчас потрачено» (7923488898). */
-export function ChatLimitLine({ limit, history }: { limit: LlmLimit; history: boolean }): ReactNode {
+/**
+ * «Лимит $5.00 за месяц исчерпан: потрачено $5.12. Новый период — …»; в истории — «сейчас потрачено» (7923488898).
+ * 3.21 (#224 7926599136 п. 3): scope person — «Ваш лимит на этом подключении: …»; общий лимит владельца у получателя
+ * приходит без сумм — «Общий лимит подключения исчерпан. Новый период — …».
+ */
+export function ChatLimitLine({ limit, history }: { limit: ChatLimit; history: boolean }): ReactNode {
   const { tr, lang } = useApp();
+  const scope: LimitScope = limit.scope ?? 'connection';
+  const resets = (
+    <>
+      {tr('llmLimitResets')} {dateTime(limit.resetsAt, lang)} <span>{tr('llmLimitUtc')}</span>
+    </>
+  );
+  if (limit.amount === null || limit.spent === null) {
+    return (
+      <p className="hint chat-limit" data-testid="chat-message-limit" data-scope={scope} data-history={history ? 'true' : undefined}>
+        {tr('chatLimitCommon')} {resets}
+      </p>
+    );
+  }
   return (
-    <p className="hint chat-limit" data-testid="chat-message-limit" data-history={history ? 'true' : undefined}>
-      {tr('chatLimitOf')} {usd(limit.amount)} {tr(periodKey(limit.period))} {tr('chatLimitUsed')} {tr(history ? 'chatLimitSpentNow' : 'chatLimitSpent')}{' '}
-      {usd(limit.spent)}. {tr('llmLimitResets')} {dateTime(limit.resetsAt, lang)} <span>{tr('llmLimitUtc')}</span>
+    <p className="hint chat-limit" data-testid="chat-message-limit" data-scope={scope} data-history={history ? 'true' : undefined}>
+      {tr(scope === 'person' ? 'chatLimitPerson' : 'chatLimitOf')} {usd(limit.amount)} {tr(periodKey(limit.period))} {tr('chatLimitUsed')}{' '}
+      {tr(history ? 'chatLimitSpentNow' : 'chatLimitSpent')} {usd(limit.spent)}. {resets}
     </p>
   );
 }
