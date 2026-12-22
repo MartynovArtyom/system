@@ -127,6 +127,10 @@ describe.skipIf(url === '')('вещи и «кто открывает» на на
     author = await person('author@example.com');
     colleague = await person('colleague@example.com');
     stranger = await person('stranger@example.com');
+    // Автор грузит в базу и присваивает любую видимую категорию (права ролей — 5.1); вещей эта роль сама не открывает.
+    await admin.query(`WITH r AS (
+      INSERT INTO "role" ("name", "canAssignCategories", "canGrantAccess", "uploadKinds") VALUES ('автор', true, true, '{file,record}') RETURNING "id"
+    ) INSERT INTO "person_role" ("userId", "roleId") SELECT $1, "id" FROM r`, [author.id]);
     journal.records.length = 0;
     return async () => {
       await db.close();
@@ -319,7 +323,7 @@ describe.skipIf(url === '')('вещи и «кто открывает» на на
     const sales = await category('Продажи');
     const sub = await things.createCategory(master, { name: 'Договоры', parentId: sales });
     expect(sub).toMatchObject({ ok: true, value: { name: 'Договоры', parentId: sales } });
-    expect(await things.listCategories()).toHaveLength(2);
+    expect(await things.listCategories(master)).toHaveLength(2);
     expect(journal.records.filter((e) => e.action === 'category.created').map((e) => e.change)).toEqual([
       { name: { after: 'Продажи' }, parent: { after: null } },
       { name: { after: 'Договоры' }, parent: { after: 'Продажи' } },

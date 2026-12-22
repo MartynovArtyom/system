@@ -14,6 +14,8 @@ export interface Person {
   readonly email: string;
   readonly isMaster: boolean;
   readonly createdAt: Date;
+  /** Роль человека (5.1); null — не назначена, прав по роли нет. */
+  readonly role: { readonly id: string; readonly builtin: 'master' | 'user' | null; readonly name: string } | null;
 }
 
 export interface PendingInvitation {
@@ -142,12 +144,29 @@ export function createPeople(pool: pg.Pool, journal: Journal): People {
 
   return {
     async list() {
-      const r = await pool.query<{ id: string; email: string; createdAt: Date; isMaster: boolean }>(
-        `SELECT u."id", u."email", u."createdAt", (i."masterUserId" IS NOT NULL) AS "isMaster"
+      const r = await pool.query<{
+        id: string;
+        email: string;
+        createdAt: Date;
+        isMaster: boolean;
+        roleId: string | null;
+        roleBuiltin: 'master' | 'user' | null;
+        roleName: string | null;
+      }>(
+        `SELECT u."id", u."email", u."createdAt", (i."masterUserId" IS NOT NULL) AS "isMaster",
+                r."id" AS "roleId", r."builtin" AS "roleBuiltin", r."name" AS "roleName"
          FROM "user" AS u LEFT JOIN "installation" AS i ON i."masterUserId" = u."id"
+         LEFT JOIN "person_role" AS p ON p."userId" = u."id"
+         LEFT JOIN "role" AS r ON CASE WHEN i."masterUserId" IS NOT NULL THEN r."builtin" = 'master' ELSE r."id" = p."roleId" END
          ORDER BY u."createdAt", u."email"`,
       );
-      return r.rows.map((row) => ({ id: row.id, email: row.email, isMaster: row.isMaster, createdAt: row.createdAt }));
+      return r.rows.map((row) => ({
+        id: row.id,
+        email: row.email,
+        isMaster: row.isMaster,
+        createdAt: row.createdAt,
+        role: row.roleId === null || row.roleName === null ? null : { id: row.roleId, builtin: row.roleBuiltin, name: row.roleName },
+      }));
     },
 
     async pendingInvitations() {
@@ -246,6 +265,8 @@ export function createPeople(pool: pg.Pool, journal: Journal): People {
           'INSERT INTO "account" ("accountId", "providerId", "userId", "password", "updatedAt") VALUES ($1, $2, $3, $4, now())',
           [userId, 'credential', userId, passwordHash],
         );
+        // Приглашённый входит пользователем без особых прав (Т11.26); роль потом меняет Мастер.
+        await client.query(`INSERT INTO "person_role" ("userId", "roleId") SELECT $1, "id" FROM "role" WHERE "builtin" = 'user'`, [userId]);
         await client.query('UPDATE "invitation" SET "usedAt" = now(), "userId" = $2 WHERE "id" = $1', [inv.id, userId]);
         // Кто — сам приглашённый (его адрес из приглашения); пароль не пишется.
         await journal.record({

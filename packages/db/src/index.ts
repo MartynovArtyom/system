@@ -10,6 +10,7 @@ import { isUuid, openJournalStore, type Journal, type JournalOptions } from './j
 import { createPeople, type People } from './people.js';
 import { createAppearance, type AppearanceRepository } from './appearance.js';
 import { createThings, type Things } from './things.js';
+import { createRoles, type Roles } from './roles.js';
 import { createChats, openTranscripts, type Chats } from './chats.js';
 import { createMemory, type Memory } from './memory.js';
 import { createNotifications, type Notifications } from './notifications.js';
@@ -179,7 +180,6 @@ export {
 export { appearanceChange, type AppearanceRepository, type StoredAppearance } from './appearance.js';
 export {
   DEFAULT_VISIBILITY,
-  MAX_CATEGORY_NAME,
   MAX_LIST,
   MAX_TITLE,
   THING_KINDS,
@@ -187,7 +187,6 @@ export {
   isThingKind,
   isVisibility,
   typeOfKind,
-  type Category,
   type NewThing,
   type SystemMarks,
   type Thing,
@@ -200,6 +199,18 @@ export {
   type ThingVisibility,
   type Things,
 } from './things.js';
+export { UPLOAD_KINDS, isUploadKind, type CategoryVisibility, type Rights, type UploadKind } from './access.js';
+export {
+  MAX_CATEGORY_NAME,
+  type Categories,
+  type Category,
+  type CategoryError,
+  type CategoryPatch,
+  type CategoryPerson,
+  type CategoryResult,
+  type NewCategory,
+} from './categories.js';
+export { MAX_ROLE_NAME, type BuiltinRole, type PersonRights, type Role, type RoleError, type RoleResult, type RoleRights, type Roles } from './roles.js';
 export {
   DEFAULT_AGENT_NAME,
   MAX_AGENT_PROMPT,
@@ -383,6 +394,8 @@ export interface Database {
    * keys — имена своих личных файлов (5.2): без него они показываются кодом вида.
    */
   openThings(journal: Journal, keys?: PersonalKeys): Things;
+  /** Роли и доступ ролей (карточка 5.1): право внутри, действия пишутся в журнал. */
+  openRoles(journal: Journal): Roles;
   /**
    * Очередь заданий (карточка 2.3): pg-boss за швом; схема — из migrate(). Постановка, сбой и завершение — в журнал.
    * Список заданий — только Мастеру (проверка внутри).
@@ -552,6 +565,10 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
     openThings(journal, keys) {
       return createThings(pool, journal, keys);
+    },
+
+    openRoles(journal) {
+      return createRoles(pool, journal);
     },
 
     openJobs(journal, jobOptions = {}) {

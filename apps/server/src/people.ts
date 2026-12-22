@@ -66,7 +66,7 @@ export function createPeopleRoutes(options: PeopleRoutesOptions): PeopleRoute {
       await master(req);
       const [list, invitations] = await Promise.all([people.list(), people.pendingInvitations()]);
       sendJson(res, 200, {
-        people: list.map((p) => ({ id: p.id, email: p.email, isMaster: p.isMaster })),
+        people: list.map((p) => ({ id: p.id, email: p.email, isMaster: p.isMaster, role: p.role })),
         invitations: invitations.map((i) => ({ id: i.id, email: i.email, expiresAt: i.expiresAt.toISOString() })),
       });
       return true;

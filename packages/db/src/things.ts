@@ -2,6 +2,17 @@
 // По правилу шва SQL живёт здесь, в packages/db. Каждая операция над вещью принимает действующее лицо, и право
 // проверяется здесь, в ядре (Т11.03): «открывает ли человек вещь» решает одно место — условие opens ниже.
 import type pg from 'pg';
+import {
+  isLooser,
+  isUploadKind,
+  loadAccess,
+  loadTree,
+  lockAccess,
+  strictest,
+  type Access,
+  type CategoryTree,
+} from './access.js';
+import { createCategories, type Categories } from './categories.js';
 import { isUuid as isUuidText, likePattern, type FieldChange, type Journal, type JournalActor } from './journal.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
 
@@ -15,7 +26,6 @@ export type ThingVisibility = (typeof THING_VISIBILITIES)[number];
 export const DEFAULT_VISIBILITY: ThingVisibility = 'hidden';
 
 export const MAX_TITLE = 300;
-export const MAX_CATEGORY_NAME = 200;
 /** Сколько вещей отдаёт один список (поиск по названию). */
 export const MAX_LIST = 200;
 /** Сколько своих личных файлов (новые первыми) просматривает поиск по имени: имя расшифровывается (карточка 5.2). */
@@ -29,6 +39,7 @@ export interface Thing {
   readonly type: string;
   readonly subtype: string | null;
   readonly visibility: ThingVisibility;
+  /** Категории вещи, видимые смотрящему (Т16.31). */
   readonly categoryIds: string[];
   readonly createdAt: Date;
 }
@@ -44,12 +55,6 @@ export interface ThingTitle {
 
 /** Элемент списка: открытая вещь целиком или только название. */
 export type ThingListItem = ({ readonly access: true } & Thing) | ({ readonly access: false } & ThingTitle);
-
-export interface Category {
-  readonly id: string;
-  readonly name: string;
-  readonly parentId: string | null;
-}
 
 export interface NewThing {
   readonly kind: unknown;
@@ -72,7 +77,9 @@ export interface SystemMarks {
 
 /**
  * Ошибки. 'not-found' — нет такой вещи ИЛИ человек её не видит: ответ одинаковый (кто не видит, не узнаёт,
- * что вещь есть). 'forbidden' — видит, но менять не может. Остальные — неверный запрос.
+ * что вещь есть). 'forbidden' — видит, но менять не может. 'upload-forbidden' — роль не грузит в базу этот вид (Т11.17).
+ * 'widens-access' — категория расширила бы круг видящих, а делиться вещью человек не вправе (Т16.32). Остальные — неверный
+ * запрос.
  */
 export type ThingError =
   | 'bad-kind'
@@ -80,21 +87,28 @@ export type ThingError =
   | 'bad-visibility'
   | 'bad-category'
   | 'bad-person'
-  | 'bad-name'
-  | 'bad-parent'
   | 'not-found'
-  | 'forbidden';
+  | 'forbidden'
+  | 'upload-forbidden'
+  | 'widens-access';
 
 export type ThingResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: ThingError };
 
-export interface Things {
-  /** Создать вещь; автор — действующее лицо. Тип ставит Система по виду (Т16.34). Пишется в журнал (thing.created). */
+export interface Things extends Categories {
+  /**
+   * Создать вещь; автор — действующее лицо. Тип ставит Система по виду (Т16.34). Файл и запись — это загрузка в базу: нужно
+   * право роли, и Система ставит категории, заданные роли для загруженного (Т11.17, Т11.18). Рождённое в личном месте
+   * загрузкой не считается. Пишется в журнал (thing.created).
+   */
   create(actor: JournalActor, input: NewThing, marks?: SystemMarks): Promise<ThingResult<Thing>>;
   /** Вещь, если человек её открывает; видит только названием — forbidden; не видит или нет такой — not-found. */
   get(actor: JournalActor, id: string): Promise<ThingResult<Thing>>;
   /** Видимые человеку вещи (открытые целиком, public без доступа — названием); query — часть названия без учёта регистра. */
   list(actor: JournalActor, query?: string): Promise<ThingListItem[]>;
-  /** Изменить название, видимость, категории. Не видит — not-found; видит, но не автор и не Мастер — forbidden. */
+  /**
+   * Изменить название, видимость, категории. Не видит — not-found. Название и видимость — автор и Мастер. Категории —
+   * ещё и тот, кто вещь открывает и вправе их присваивать (Т16.32); список — из видимых ему, прочие остаются.
+   */
   update(actor: JournalActor, id: string, patch: ThingPatch): Promise<ThingResult<Thing>>;
   /** Поделиться вещью с человеком; права как у update. Пишется в журнал (thing.access-granted), если доступа не было. */
   share(actor: JournalActor, id: string, personId: string): Promise<ThingResult<void>>;
@@ -102,10 +116,11 @@ export interface Things {
   unshare(actor: JournalActor, id: string, personId: string): Promise<ThingResult<void>>;
   /** Правило «кто открывает» для одной вещи (то же условие, что у get, list и изменений). */
   canOpen(personId: string, thingId: string): Promise<boolean>;
-  /** Все категории (видит любой вошедший). */
-  listCategories(): Promise<Category[]>;
-  /** Создать категорию: только Мастер (проверка здесь). Пишется в журнал (category.created). */
-  createCategory(actor: JournalActor, input: { readonly name: unknown; readonly parentId?: unknown }): Promise<ThingResult<Category>>;
+  /**
+   * Для других путей загрузки (5.2 и далее): можно ли человеку грузить этот вид в базу и какие категории Система ставит
+   * на загруженное.
+   */
+  uploadRule(personId: string, kind: ThingKind): Promise<{ readonly allowed: boolean; readonly categoryIds: string[] }>;
 }
 
 const isUuid = (v: unknown): v is string => typeof v === 'string' && isUuidText(v);
@@ -186,6 +201,7 @@ interface ThingRow {
   type: string;
   subtype: string | null;
   visibility: ThingVisibility;
+  personalOrigin: boolean;
   createdAt: Date;
   categoryIds: string[] | null;
   open: boolean;
@@ -193,11 +209,11 @@ interface ThingRow {
   nameSealed: Buffer | null;
 }
 
-const THING_COLUMNS = `t."id", t."kind", t."title", t."authorId", t."type", t."subtype", t."visibility", t."createdAt",
+const THING_COLUMNS = `t."id", t."kind", t."title", t."authorId", t."type", t."subtype", t."visibility", t."personalOrigin", t."createdAt",
   ARRAY(SELECT tc."categoryId"::text FROM "thing_category" tc WHERE tc."thingId" = t."id" ORDER BY tc."categoryId") AS "categoryIds",
   (SELECT f."nameSealed" FROM "file" f WHERE f."id" = t."id") AS "nameSealed"`;
 
-const toThing = (r: ThingRow): Thing => ({
+const toThing = (r: ThingRow, tree: CategoryTree): Thing => ({
   id: r.id,
   kind: r.kind,
   title: r.title,
@@ -205,7 +221,7 @@ const toThing = (r: ThingRow): Thing => ({
   type: r.type,
   subtype: r.subtype,
   visibility: r.visibility,
-  categoryIds: r.categoryIds ?? [],
+  categoryIds: (r.categoryIds ?? []).filter((id) => tree.visible(id)),
   createdAt: r.createdAt,
 });
 
@@ -244,17 +260,29 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     return r.rows[0] ?? null;
   }
 
-  /** Все ли категории существуют. */
-  async function categoriesExist(q: pg.PoolClient, ids: string[]): Promise<boolean> {
-    if (ids.length === 0) return true;
-    const r = await q.query<{ n: string }>('SELECT count(*) AS n FROM "category" WHERE "id" = ANY($1::uuid[])', [ids]);
-    return Number(r.rows[0]?.n) === ids.length;
+  /** Права человека и категории его глазами. */
+  async function eyes(q: pg.Pool | pg.PoolClient, personId: string): Promise<{ access: Access; tree: CategoryTree }> {
+    const access = await loadAccess(q, personId);
+    return { access, tree: await loadTree(q, access) };
   }
 
-  async function categoryNames(q: pg.PoolClient, ids: string[]): Promise<string[]> {
-    if (ids.length === 0) return [];
-    const r = await q.query<{ name: string }>('SELECT "name" FROM "category" WHERE "id" = ANY($1::uuid[]) ORDER BY "name", "id"', [ids]);
-    return r.rows.map((x) => x.name);
+  const journalNames = (tree: CategoryTree, ids: readonly string[]): string[] => ids.map((id) => tree.journalName(id)).sort();
+
+  /**
+   * Можно ли присвоить эти категории: нет такой или не видна — bad-category; видна, но права нет — forbidden. Личную
+   * категорию (саму или под личной) ставят только на свою вещь: иначе своим «Личным» можно закрыть чужую вещь от коллег.
+   */
+  function assignable(tree: CategoryTree, ids: readonly string[], ownThing: boolean): ThingError | null {
+    if (!ids.every((id) => tree.visible(id))) return 'bad-category';
+    if (!ids.every((id) => tree.canAssign(id))) return 'forbidden';
+    if (!ownThing && ids.some((id) => tree.effectiveVisibility(id) === 'personal')) return 'forbidden';
+    return null;
+  }
+
+  async function uploadCategories(q: pg.Pool | pg.PoolClient, access: Access): Promise<string[]> {
+    if (access.roleId === null) return [];
+    const r = await q.query<{ id: string }>('SELECT "categoryId" AS "id" FROM "role_upload_category" WHERE "roleId" = $1 ORDER BY 1', [access.roleId]);
+    return r.rows.map((x) => x.id);
   }
 
   async function setCategories(q: pg.PoolClient, thingId: string, ids: string[]): Promise<void> {
@@ -296,29 +324,43 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     return rows.map((r) => (names.has(r.id) ? { ...r, title: names.get(r.id) as string, nameSealed: null } : r));
   }
 
-  const thingOf = async (viewerId: string, row: ThingRow): Promise<Thing> => toThing((await withNames(viewerId, [row]))[0] as ThingRow);
+  const thingOf = async (viewerId: string, row: ThingRow, tree: CategoryTree): Promise<Thing> =>
+    toThing((await withNames(viewerId, [row]))[0] as ThingRow, tree);
 
   return {
+    ...createCategories(pool, journal),
+
     async create(actor, input, marks = {}) {
       if (!isThingKind(input.kind)) return { ok: false, error: 'bad-kind' };
       const title = cleanText(input.title, MAX_TITLE);
       if (title === null) return { ok: false, error: 'bad-title' };
-      const visibility = input.visibility === undefined ? DEFAULT_VISIBILITY : input.visibility;
-      if (!isVisibility(visibility)) return { ok: false, error: 'bad-visibility' };
+      const named = input.visibility;
+      if (named !== undefined && !isVisibility(named)) return { ok: false, error: 'bad-visibility' };
       const categoryIds = input.categoryIds === undefined ? [] : cleanIds(input.categoryIds);
       if (categoryIds === null) return { ok: false, error: 'bad-category' };
       const kind = input.kind;
       const { type, subtype } = typeOfKind(kind);
       return inTransaction(async (client): Promise<ThingResult<Thing>> => {
-        if (!(await categoriesExist(client, categoryIds))) return { ok: false, error: 'bad-category' };
+        await lockAccess(client, 'use');
+        const { access, tree } = await eyes(client, actor.id);
+        const personalOrigin = marks.personalOrigin === true;
+        const upload = isUploadKind(kind) && !personalOrigin;
+        if (upload && !access.upload.includes(kind)) return { ok: false, error: 'upload-forbidden' };
+        const refused = assignable(tree, categoryIds, true);
+        if (refused !== null) return { ok: false, error: refused };
+        // Кому видно загруженное, задаёт роль (Т11.18): её категории Система ставит сама, права присваивать для них не нужно.
+        const all = [...new Set([...categoryIds, ...(upload ? await uploadCategories(client, access) : [])])];
+        // Видимость — названная человеком, иначе полученная от категорий (Т16.40, Т16.41), иначе по умолчанию.
+        const fromCategories = personalOrigin ? null : strictest(all.map((id) => tree.effectiveVisibility(id)));
+        const visibility = named ?? fromCategories ?? DEFAULT_VISIBILITY;
         const r = await client.query<{ id: string }>(
           `INSERT INTO "thing" ("kind", "title", "authorId", "type", "subtype", "visibility", "personalOrigin")
            VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING "id"`,
-          [kind, title, actor.id, type, subtype, visibility, marks.personalOrigin === true],
+          [kind, title, actor.id, type, subtype, visibility, personalOrigin],
         );
         const id = r.rows[0]?.id;
         if (id === undefined) throw new Error('вещь: база не вернула id');
-        await setCategories(client, id, categoryIds);
+        await setCategories(client, id, all);
         await journal.record({
           action: 'thing.created',
           person: person(actor),
@@ -327,11 +369,11 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
             kind: { after: kind },
             title: { after: title },
             visibility: { after: visibility },
-            categories: { after: await categoryNames(client, categoryIds) },
+            categories: { after: journalNames(tree, all) },
           },
         });
         const row = await client.query<ThingRow>(`SELECT ${THING_COLUMNS} FROM "thing" t WHERE t."id" = $1`, [id]);
-        return { ok: true, value: toThing(row.rows[0] as ThingRow) };
+        return { ok: true, value: toThing(row.rows[0] as ThingRow, tree) };
       });
     },
 
@@ -339,18 +381,18 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       const row = await lookup(pool, actor.id, id);
       if (row === null) return { ok: false, error: 'not-found' };
       if (!row.open) return { ok: false, error: 'forbidden' };
-      return { ok: true, value: await thingOf(actor.id, row) };
+      return { ok: true, value: await thingOf(actor.id, row, (await eyes(pool, actor.id)).tree) };
     },
 
     async list(actor, query) {
       if (!isUuid(actor.id)) return [];
-      const master = await isMaster(pool, actor.id);
+      const { access, tree } = await eyes(pool, actor.id);
       const q = (query ?? '').trim();
       const r = await pool.query<ThingRow>(
         `SELECT ${THING_COLUMNS}, ${opens('t', '$1', '$2')} AS "open" FROM "thing" t
          WHERE NOT t."system" AND (${opens('t', '$1', '$2')} OR ${titleVisible('t')}) AND ($3 = '' OR t."title" ILIKE $4)
          ORDER BY t."createdAt" DESC, t."id" LIMIT ${MAX_LIST}`,
-        [actor.id, master, q, likePattern(q)],
+        [actor.id, access.master, q, likePattern(q)],
       );
       let rows = q === '' ? await withNames(actor.id, r.rows) : r.rows.filter((x) => x.nameSealed === null);
       if (q !== '') {
@@ -360,7 +402,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
            WHERE ${opens('t', '$1', '$2')} AND t."authorId" = $1
              AND EXISTS (SELECT 1 FROM "file" f WHERE f."id" = t."id" AND f."nameSealed" IS NOT NULL)
            ORDER BY t."createdAt" DESC, t."id" LIMIT ${MAX_SEALED_SEARCH}`,
-          [actor.id, master],
+          [actor.id, access.master],
         );
         const needle = q.toLowerCase();
         // Код вида вместо имени совпадением не считается: берутся только раскрытые имена.
@@ -371,7 +413,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       }
       return rows.map((row): ThingListItem =>
         row.open
-          ? { access: true, ...toThing(row) }
+          ? { access: true, ...toThing(row, tree) }
           : { access: false, id: row.id, kind: row.kind, title: row.title, type: row.type, subtype: row.subtype },
       );
     },
@@ -393,11 +435,48 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         }
       }
       return inTransaction(async (client): Promise<ThingResult<Thing>> => {
-        const found = await editable(client, actor, id);
-        if (!found.ok) return found;
-        const before = found.value;
-        if (categoryIds !== undefined && !(await categoriesExist(client, categoryIds))) return { ok: false, error: 'bad-category' };
+        await lockAccess(client, 'use');
+        const before = await lookup(client, actor.id, id, true);
+        if (before === null) return { ok: false, error: 'not-found' };
+        if (!before.open) return { ok: false, error: 'forbidden' };
+        const { access, tree } = await eyes(client, actor.id);
+        const owner = before.authorId === actor.id || access.master;
+        if (!owner && (title !== undefined || visibility !== undefined || categoryIds === undefined)) return { ok: false, error: 'forbidden' };
         const change: Record<string, FieldChange> = {};
+        let nextVisibility = visibility ?? before.visibility;
+
+        const was = before.categoryIds ?? [];
+        let now = was;
+        if (categoryIds !== undefined) {
+          if (!categoryIds.every((c) => tree.visible(c))) return { ok: false, error: 'bad-category' };
+          // Невидимые человеку категории он не снимает: они остаются.
+          now = [...new Set([...was.filter((c) => !tree.visible(c)), ...categoryIds])].sort();
+          const added = now.filter((c) => !was.includes(c));
+          const removed = was.filter((c) => !now.includes(c));
+          const refused = assignable(tree, added, before.authorId === actor.id);
+          if (refused !== null) return { ok: false, error: refused };
+          // Видимость вещь получает в момент попадания в категорию; снятие категории её не меняет (Т16.41).
+          if (visibility === undefined && !before.personalOrigin && added.some((c) => tree.effectiveVisibility(c) !== null)) {
+            nextVisibility = strictest(now.map((c) => tree.effectiveVisibility(c))) ?? before.visibility;
+          }
+          if (!owner) {
+            // Вправе делиться вещью и роль с правом присваивать, которой открыта одна из её категорий (Т16.32).
+            const sharer =
+              access.assignCategories && access.roleId !== null && before.visibility !== 'personal' && tree.rolesOpening(was).has(access.roleId);
+            if (!sharer) {
+              if (removed.length > 0) return { ok: false, error: 'forbidden' };
+              const opened = before.visibility === 'personal' ? new Set<string>() : tree.rolesOpening(was);
+              const opens = nextVisibility === 'personal' ? new Set<string>() : tree.rolesOpening(now);
+              if (isLooser(before.visibility, nextVisibility) || [...opens].some((r) => !opened.has(r))) {
+                return { ok: false, error: 'widens-access' };
+              }
+            }
+          }
+          if (added.length > 0 || removed.length > 0) {
+            await setCategories(client, before.id, now);
+            change['categories'] = { before: journalNames(tree, was), after: journalNames(tree, now) };
+          }
+        }
         if (nameSealed !== null) {
           // Имя личного файла — ни в базе открытым текстом, ни в журнале: только отметка, что оно сменилось.
           await client.query('UPDATE "file" SET "nameSealed" = $2 WHERE "id" = $1', [before.id, nameSealed]);
@@ -406,24 +485,15 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
           await client.query('UPDATE "thing" SET "title" = $2 WHERE "id" = $1', [before.id, title]);
           change['title'] = { before: before.title, after: title };
         }
-        if (visibility !== undefined && visibility !== before.visibility) {
-          await client.query('UPDATE "thing" SET "visibility" = $2 WHERE "id" = $1', [before.id, visibility]);
-          change['visibility'] = { before: before.visibility, after: visibility };
-        }
-        if (categoryIds !== undefined) {
-          const was = [...(before.categoryIds ?? [])].sort();
-          const now = [...categoryIds].sort();
-          if (was.join() !== now.join()) {
-            const namesBefore = await categoryNames(client, was);
-            await setCategories(client, before.id, now);
-            change['categories'] = { before: namesBefore, after: await categoryNames(client, now) };
-          }
+        if (nextVisibility !== before.visibility) {
+          await client.query('UPDATE "thing" SET "visibility" = $2 WHERE "id" = $1', [before.id, nextVisibility]);
+          change['visibility'] = { before: before.visibility, after: nextVisibility };
         }
         if (Object.keys(change).length > 0) {
           await journal.record({ action: 'thing.changed', person: person(actor), object: { type: 'thing', id: before.id }, change });
         }
         const row = await client.query<ThingRow>(`SELECT ${THING_COLUMNS} FROM "thing" t WHERE t."id" = $1`, [before.id]);
-        return { ok: true, value: await thingOf(actor.id, row.rows[0] as ThingRow) };
+        return { ok: true, value: await thingOf(actor.id, row.rows[0] as ThingRow, tree) };
       });
     },
 
@@ -478,37 +548,11 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       return (await lookup(pool, personId, thingId))?.open === true;
     },
 
-    async listCategories() {
-      const r = await pool.query<Category>('SELECT "id", "name", "parentId" FROM "category" ORDER BY "name", "id"');
-      return r.rows.map((c) => ({ id: c.id, name: c.name, parentId: c.parentId }));
-    },
-
-    async createCategory(actor, input) {
-      const name = cleanText(input.name, MAX_CATEGORY_NAME);
-      if (!isUuid(actor.id) || !(await isMaster(pool, actor.id))) return { ok: false, error: 'forbidden' };
-      if (name === null) return { ok: false, error: 'bad-name' };
-      const parentId = input.parentId === undefined || input.parentId === null ? null : input.parentId;
-      if (parentId !== null && !isUuid(parentId)) return { ok: false, error: 'bad-parent' };
-      return inTransaction(async (client): Promise<ThingResult<Category>> => {
-        let parentName: string | null = null;
-        if (parentId !== null) {
-          const p = await client.query<{ name: string }>('SELECT "name" FROM "category" WHERE "id" = $1', [parentId]);
-          if (p.rows[0] === undefined) return { ok: false, error: 'bad-parent' };
-          parentName = p.rows[0].name;
-        }
-        const r = await client.query<Category>(
-          'INSERT INTO "category" ("name", "parentId") VALUES ($1, $2) RETURNING "id", "name", "parentId"',
-          [name, parentId],
-        );
-        const c = r.rows[0] as Category;
-        await journal.record({
-          action: 'category.created',
-          person: person(actor),
-          object: { type: 'category', id: c.id },
-          change: { name: { after: name }, parent: { after: parentName } },
-        });
-        return { ok: true, value: { id: c.id, name: c.name, parentId: c.parentId } };
-      });
+    async uploadRule(personId, kind) {
+      if (!isUuid(personId)) return { allowed: false, categoryIds: [] };
+      const access = await loadAccess(pool, personId);
+      if (!isUploadKind(kind) || !access.upload.includes(kind)) return { allowed: false, categoryIds: [] };
+      return { allowed: true, categoryIds: await uploadCategories(pool, access) };
     },
   };
 }

@@ -14,7 +14,7 @@ import {
   type UserLanguageStore,
 } from './appearance.js';
 // Клиент базы и SQL живут в @system/db (шов, карточка 1.1); здесь — функции и типы, которые он отдаёт.
-import { journalOptionsFromEnv, type Database, type JobQueue, type LlmConnections, type LlmPrices, type PersonalKeys } from '@system/db';
+import { journalOptionsFromEnv, type Database, type JobQueue, type LlmConnections, type LlmPrices, type PersonalKeys, type PersonRights } from '@system/db';
 import { canOpenSystem, nobody, whoAmIFromSession, type WhoAmI } from './auth.js';
 import { createRoutes, type Routes } from './routes.js';
 import { DEFAULT_BRAND, sendManifest, sendServiceWorker } from './pwa.js';
@@ -89,6 +89,8 @@ export interface HandlerOptions {
   providerLimit?: RateLimiter;
   /** Прошла ли установка (есть Мастер). Без неё установка считается прошедшей. */
   installed?: () => Promise<boolean>;
+  /** Права человека по роли (карточка 5.1) для /api/me: что показывать; решает всё равно ядро. */
+  rightsOf?: (personId: string) => Promise<PersonRights>;
   /** Чат с агентом (карточка 3.4); без него /api/agents и /api/chats отвечают 503. */
   chats?: ChatRoutes;
   /** Уведомления (карточка 4.1); без них /api/notifications отвечает 503. */
@@ -106,6 +108,7 @@ interface Ctx {
   tiles: TileStore;
   appearance: AppearanceStore;
   languages: UserLanguageStore;
+  rightsOf: ((personId: string) => Promise<PersonRights>) | undefined;
 }
 
 const MAX_BODY = 16 * 1024;
@@ -218,11 +221,13 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, path: string
       if (!read) return methodNotAllowed(res, 'GET, HEAD');
       const language = await languageFor(ctx.languages, ctx.appearance, user.id);
       const system = canOpenSystem(user);
+      // Роль — рядом с правами (5.3): роль с правом задавать доступ не меняет его самой себе, экран запирает её столбец.
+      const { roleId, ...rights } = (await ctx.rightsOf?.(user.id)) ?? {};
       return sendJson(
         res,
         200,
         // Версию работающей сборки видит только тот, кому открыт раздел «Система» (Т01.18, карточка 1.11).
-        { user: { id: user.id, role: user.role }, canOpenSystem: system, ...(system ? { version: ctx.version } : {}), language },
+        { user: { id: user.id, role: user.role }, canOpenSystem: system, ...(system ? { version: ctx.version } : {}), language, ...(ctx.rightsOf ? { roleId, rights } : {}) },
         head,
       );
     }
@@ -243,13 +248,13 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, path: string
       return sendJson(res, 200, { language: await ctx.languages.setIfAbsent(user.id, body['language']) }, false);
     }
     case '/api/tiles': {
-      if (read) return sendJson(res, 200, { tiles: await tilesFor(ctx.tiles, user) }, head);
+      if (read) return sendJson(res, 200, { tiles: await tilesFor(ctx.tiles, user, await ctx.rightsOf?.(user.id)) }, head);
       if (method !== 'PUT') return methodNotAllowed(res, 'GET, HEAD, PUT');
       const body = await jsonBody(req, res);
       if (!body) return;
       const order = body['order'];
       if (!Array.isArray(order)) return sendJson(res, 400, { error: 'order-required' }, false);
-      return sendJson(res, 200, { tiles: await saveTiles(ctx.tiles, user, order) }, false);
+      return sendJson(res, 200, { tiles: await saveTiles(ctx.tiles, user, order, await ctx.rightsOf?.(user.id)) }, false);
     }
     case '/api/appearance': {
       // Э89: язык встречи и оформление задаёт Мастер (Т04.22); у остальных — отказ.
@@ -285,6 +290,7 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     tiles: options.tileStore ?? memoryTileStore(),
     appearance: options.appearanceStore ?? memoryAppearanceStore(),
     languages: options.userLanguageStore ?? memoryUserLanguageStore(),
+    rightsOf: options.rightsOf,
   };
   const webDir = options.webDir;
   const installed = options.installed ?? (async () => true);
@@ -572,12 +578,13 @@ export async function startServer(
   const webRoot = options.webRoot ?? resolveWebRoot(env);
   const appearanceStore = dbAppearanceStore(db.openAppearance(journal));
   const events = db.openNotifications(journal);
+  const roles = db.openRoles(journal);
   // Ключ личного (карточка 2.4): хранилище — сервис keys по адресу из SYSTEM_KEYS_ADDR. /health от него не зависит
   // (#133 п. 6): запертое или недоступное хранилище версию негодной не делает.
   const keysAddress = env['SYSTEM_KEYS_ADDR']?.trim() ?? '';
   const personalKeys = keysAddress !== '' ? db.openPersonalKeys(journal, { address: keysAddress }) : undefined;
   // Экраны входа сразу на языке встречи (Т04.22).
-  const routes = createRoutes({ auth, people: db.openPeople(journal), things: db.openThings(journal, personalKeys), webRoot, onSignInLimit: signInLimitReporter(events), pageLanguage: async () => (await appearanceStore.get()).language });
+  const routes = createRoutes({ auth, people: db.openPeople(journal), things: db.openThings(journal, personalKeys), roles, webRoot, onSignInLimit: signInLimitReporter(events), pageLanguage: async () => (await appearanceStore.get()).language });
   // Очередь заданий (карточка 2.3): схема уже стоит (migrate), задания берутся с момента старта.
   const jobs = db.openJobs(journal);
   defineSelftest(jobs);
@@ -650,6 +657,7 @@ export async function startServer(
       notifications: createNotificationRoutes({ whoAmI: whoAmIFromSession(auth), notifications, limit: notificationsLimit }),
       files: createFileRoutes({ whoAmI: whoAmIFromSession(auth), files: fileSeam, store: fileStore }),
       installed: () => auth.hasMaster(),
+      rightsOf: (personId) => roles.rightsOf(personId),
     }),
   );
   server.listen(port, env['HOST']);

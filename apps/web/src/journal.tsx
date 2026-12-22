@@ -39,6 +39,15 @@ export const JOURNAL_ACTIONS = [
   'thing.access-granted',
   'thing.access-revoked',
   'category.created',
+  'category.changed',
+  'category.deleted',
+  'category.right-granted',
+  'category.right-revoked',
+  'role.created',
+  'role.changed',
+  'role.deleted',
+  'role.assigned',
+  'role.access-changed',
   'job.queued',
   'job.failed',
   'job.completed',
@@ -137,6 +146,14 @@ export const JOURNAL_FIELDS = [
   'sizeBytes',
   'backup-files',
   'files-reason',
+  // Роли и категории (5.1): права и виды загрузки — «включено / выключено».
+  'create-categories',
+  'assign-categories',
+  'grant-access',
+  'upload-file',
+  'upload-record',
+  'upload-categories',
+  'things-left',
 ] as const;
 export const JOURNAL_VALUES = [
   'none',
@@ -193,8 +210,10 @@ export const JOURNAL_VALUES = [
   'found',
   'denied',
   'missing',
+  'role-master',
+  'role-user',
 ] as const;
-export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection', 'llm-price'] as const;
+export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection', 'llm-price', 'role'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */
 export const JOURNAL_SETTINGS = ['mail', 'login', 'login-google', 'login-microsoft', 'appearance', 'backup-target'] as const;
 export const JOURNAL_VIA = ['agent', 'process', 'system'] as const;

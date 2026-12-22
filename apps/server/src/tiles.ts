@@ -31,23 +31,31 @@ export function isTileId(value: unknown): value is TileId {
   return typeof value === 'string' && (BUILTIN.has(value) || PINNABLE.has(value));
 }
 
-/** Плитки из коробки, которые видит этот человек. */
-export function builtinFor(user: CurrentUser): BuiltinTile[] {
-  return BUILTIN_TILES.filter((id) => id !== 'system' || canOpenSystem(user));
+/** Права роли, от которых зависят плитки (карточка 5.1). */
+export interface TileRights {
+  readonly grantAccess: boolean;
+}
+
+/**
+ * Плитки из коробки, которые видит этот человек. «Система» — у Мастера и у роли с правом задавать доступ: доступ задают
+ * там (Т11.16–Т11.18). Остального в разделе плитка не открывает: его адреса по-прежнему спрашивают canOpenSystem.
+ */
+export function builtinFor(user: CurrentUser, rights?: TileRights): BuiltinTile[] {
+  return BUILTIN_TILES.filter((id) => id !== 'system' || canOpenSystem(user) || rights?.grantAccess === true);
 }
 
 /** Свежая установка, новый человек (Т04.08): «Мой кабинет», «База знаний» и «Система» по праву. */
-export function defaultOrder(user: CurrentUser): TileId[] {
-  return [...builtinFor(user)];
+export function defaultOrder(user: CurrentUser, rights?: TileRights): TileId[] {
+  return [...builtinFor(user, rights)];
 }
 
 /**
  * Приводит присланный порядок к допустимому: убирает неизвестное и повторы, плитки из коробки
  * не убираются (недостающие встают в конец списка), «Система» без права убирается.
  */
-export function normalizeOrder(user: CurrentUser, order: readonly unknown[]): TileId[] {
+export function normalizeOrder(user: CurrentUser, order: readonly unknown[], rights?: TileRights): TileId[] {
   const seen = new Set<string>();
-  const allowedBuiltin = new Set<string>(builtinFor(user));
+  const allowedBuiltin = new Set<string>(builtinFor(user, rights));
   const out: TileId[] = [];
   for (const id of order) {
     if (!isTileId(id) || seen.has(id)) continue;
@@ -55,7 +63,7 @@ export function normalizeOrder(user: CurrentUser, order: readonly unknown[]): Ti
     seen.add(id);
     out.push(id);
   }
-  for (const id of builtinFor(user)) if (!seen.has(id)) out.push(id);
+  for (const id of builtinFor(user, rights)) if (!seen.has(id)) out.push(id);
   return out;
 }
 
@@ -89,13 +97,13 @@ export function dbTileStore(db: Pick<Database, 'tiles'>): TileStore {
   };
 }
 
-export async function tilesFor(store: TileStore, user: CurrentUser): Promise<Tile[]> {
+export async function tilesFor(store: TileStore, user: CurrentUser, rights?: TileRights): Promise<Tile[]> {
   const saved = await store.get(user.id);
-  return toTiles(saved === undefined ? defaultOrder(user) : normalizeOrder(user, saved));
+  return toTiles(saved === undefined ? defaultOrder(user, rights) : normalizeOrder(user, saved, rights));
 }
 
-export async function saveTiles(store: TileStore, user: CurrentUser, order: readonly unknown[]): Promise<Tile[]> {
-  const normalized = normalizeOrder(user, order);
+export async function saveTiles(store: TileStore, user: CurrentUser, order: readonly unknown[], rights?: TileRights): Promise<Tile[]> {
+  const normalized = normalizeOrder(user, order, rights);
   await store.set(user.id, normalized);
   return toTiles(normalized);
 }

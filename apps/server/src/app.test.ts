@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { Auth, Chats, Database, Files, Journal, Memory, Notifications, People, Things } from '@system/db';
+import type { Auth, Chats, Database, Files, Journal, Memory, Notifications, People, Roles, Things } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler, migrateWithRetry, resolveVersion, startServer } from './app.js';
 
@@ -9,6 +9,9 @@ const SHA = '0123456789abcdef0123456789abcdef01234567';
 /** Люди этим тестам не нужны: любой вызов — ошибка. */
 const unusedPeople = new Proxy({} as People, {
   get: () => () => Promise.reject(new Error('люди в этом тесте не используются')),
+});
+const unusedRoles = new Proxy({} as Roles, {
+  get: () => () => Promise.reject(new Error('роли в этом тесте не используются')),
 });
 const unusedThings = new Proxy({} as Things, {
   get: () => () => Promise.reject(new Error('вещи в этом тесте не используются')),
@@ -72,6 +75,7 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     },
     openPeople: () => unusedPeople,
     openThings: () => unusedThings,
+    openRoles: () => unusedRoles,
     openPersonalKeys: () => {
       throw new Error("ключ личного в этом тесте не нужен");
     },

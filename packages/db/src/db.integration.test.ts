@@ -74,6 +74,15 @@ describe.skipIf(url === '')('шов к базе на настоящем PostgreS
           expect((await admin.query('SELECT 1 FROM "llm_price" WHERE "provider" = \'openai-compatible\'')).rowCount).toBe(0);
           continue;
         }
+        // Две роли коробки приходят с миграцией (карточка 5.1, Т11.26); прав, категорий и людей у них нет.
+        if (table === 'role') {
+          const roles = await admin.query('SELECT "builtin", "canCreateCategories" OR "canAssignCategories" OR "canGrantAccess" AS "rights", "uploadKinds" FROM "role" ORDER BY 1');
+          expect(roles.rows).toEqual([
+            { builtin: 'master', rights: false, uploadKinds: [] },
+            { builtin: 'user', rights: false, uploadKinds: [] },
+          ]);
+          continue;
+        }
         const rows = await admin.query(`SELECT 1 FROM "${table}"`);
         expect(rows.rowCount, table).toBe(0);
       }
