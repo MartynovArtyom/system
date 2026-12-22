@@ -2,10 +2,15 @@
 # из самого PR, поэтому здесь нет ни одного секрета и права только на чтение. PR, который меняет
 # .github/, робот сливает только при четырёх зелёных проверках из файлов main, включая independent-review,
 # которая ищет именно ослабление охраны (карточка 2.7, #158).
-# Проверка «ci» — одна job: так она одна в списке обязательных и минуты не дробятся.
+# Карточка 2.24 (#266): проверка идёт параллельными частями, каждая на своей машине со своей установкой Системы.
+# Робот слияния и сторож смотрят на одну задачу с именем «ci» — итоговую: она зелёная, только если зелёные все
+# части и каждый приёмочный тест из полного списка попал ровно в одну из них (.github/scripts/ci-gate.mjs).
+# Новая часть добавляется в needs у «ci» и в PARTS в ci-gate.mjs; без этого падают тесты робота.
+# Фильтры частей дополняют друг друга («X» и «всё, кроме X») или делят полный список (--shard), поэтому новый
+# файл тестов сам попадает в acceptance, а новый модульный — в checks.
 # Карточка 0.8 (#114): PR, который меняет только тексты .md из docs/decisions/ или docs/reports/ (ни путь, ни имя
 # файла не встречаются в коде и тестах — .github/scripts/ci-scope.mjs), идёт коротким путём: поиск ключей, без сборки.
-# Проверка «ci» при этом есть и зелёная только по итогу этих шагов.
+# Части при этом пропущены, а «ci» есть и зелёная только по итогу scope.
 name: ci
 
 on:
@@ -20,18 +25,45 @@ concurrency:
   group: ci-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
+env:
+  # Проверяем ровно голову PR (не служебный merge-коммит): эту же правку сливает merge.yml,
+  # и только если ветка не отстаёт от main.
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+  BASE_SHA: ${{ github.event.pull_request.base.sha }}
+
 jobs:
-  ci:
-    name: ci
+  scope:
+    name: scope
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     permissions:
       contents: read
-    env:
-      # Проверяем ровно голову PR (не служебный merge-коммит): эту же правку сливает merge.yml,
-      # и только если ветка не отстаёт от main.
-      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    outputs:
+      full: ${{ steps.scope.outputs.full }}
+    steps:
+      - name: Код PR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Что меняет PR
+        id: scope
+        run: node .github/scripts/ci-scope.mjs "$BASE_SHA" "$HEAD_SHA"
+      - name: Поиск ключей в коде и в истории ветки
+        run: node .github/scripts/check-secrets.mjs "$BASE_SHA" "$HEAD_SHA"
+
+  # Всё, чему не нужна поднятая Система. Обход экранов (crawl.test.ts) — самый долгий модульный файл — в crawl-*.
+  checks:
+    name: checks
+    needs: scope
+    if: ${{ needs.scope.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      all: ${{ steps.list.outputs.all }}
     # Настоящий PostgreSQL для интеграционных тестов шва к базе (карточка 1.1, п. 6): тот же образ по digest,
     # что сервис db в docker-compose.yml. Только на этой одноразовой машине и только на 127.0.0.1; пароля нет
     # (trust), чтобы в репозитории не было ни одного пароля, даже тестового.
@@ -54,125 +86,291 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Что меняет PR
-        id: scope
-        run: node .github/scripts/ci-scope.mjs "$BASE_SHA" "$HEAD_SHA"
-
-      # Первым делом — сборка образа по Dockerfile как есть, SYSTEM_VERSION = полный хеш головы PR.
-      - name: Сборка образа по Dockerfile как есть
-        id: image
-        if: ${{ steps.scope.outputs.full == 'true' }}
-        run: docker build --build-arg SYSTEM_VERSION="$HEAD_SHA" -t "system:$HEAD_SHA" .
-
-      - name: pnpm
-        if: ${{ !cancelled() && steps.scope.outputs.full == 'true' }}
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - name: Node по .nvmrc
-        if: ${{ !cancelled() && steps.scope.outputs.full == 'true' }}
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: .nvmrc
-          cache: pnpm
-
-      - name: Установка зависимостей
-        id: install
-        if: ${{ !cancelled() && steps.scope.outputs.full == 'true' }}
-        run: pnpm install --frozen-lockfile
-
+      - name: Подготовка
+        id: prep
+        uses: ./.github/actions/system
       - name: Lint
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prep.outcome == 'success' }}
         run: pnpm lint
       - name: Проверка типов
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prep.outcome == 'success' }}
         run: pnpm typecheck
       - name: Модульные тесты
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prep.outcome == 'success' }}
         env:
           # Без этой переменной при CI=true интеграционные тесты базы падают, а не пропускаются.
           TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres
         run: |
-          pnpm test
+          pnpm test --exclude apps/web/src/crawl.test.ts
           pnpm -r --if-present test
       - name: Модульные тесты робота
-        if: ${{ !cancelled() && steps.scope.outputs.full == 'true' }}
+        if: ${{ !cancelled() }}
         run: node --test ".github/scripts/*.test.mjs"
       - name: Проверка лицензий
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prep.outcome == 'success' }}
         run: pnpm check:licenses
-      - name: Поиск ключей в коде и в истории ветки
-        if: ${{ !cancelled() }}
-        run: node .github/scripts/check-secrets.mjs "$BASE_SHA" "$HEAD_SHA"
       - name: Аудит зависимостей
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prep.outcome == 'success' }}
         run: pnpm audit
-
-      # Как /etc/system/db.env на сервере (его создаёт ops/server/setup.sh): одна строка POSTGRES_PASSWORD,
-      # случайный пароль на один запуск, права 600, в журнал не печатается. Читают оба сервиса compose.
-      - name: Файл пароля базы для compose
-        id: dbenv
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
-        run: |
-          umask 077
-          printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" > "$RUNNER_TEMP/db.env"
-          sudo install -d -m 755 /etc/system
-          sudo install -m 600 -o "$(id -u)" -g "$(id -g)" "$RUNNER_TEMP/db.env" /etc/system/db.env
-          rm -f "$RUNNER_TEMP/db.env"
-      - name: Подъём Системы через docker compose из PR
-        id: up
-        if: ${{ !cancelled() && steps.image.outcome == 'success' && steps.dbenv.outcome == 'success' }}
+      # Полный список приёмочных тестов без фильтров: с ним итоговая задача сверяет, что выполнено по частям.
+      - name: Полный список приёмочных тестов
+        id: list
         env:
-          SYSTEM_VERSION: ${{ github.event.pull_request.head.sha }}
-        # --no-build: compose берёт образ system:<хеш>, собранный выше, а не собирает свой.
-        run: docker compose up -d --no-build --wait --wait-timeout 60
-      # Кэш браузера Playwright (карточка 0.8): скачивание пропускается, если версия та же; системные
-      # пакеты ставит install --with-deps как раньше. Ключ — версия @playwright/test из pnpm-lock.yaml.
-      # actions/cache v6.1.0 (MIT, GitHub), закреплён по полному SHA.
-      - name: Версия Playwright
-        id: pwver
-        if: ${{ !cancelled() && steps.up.outcome == 'success' && steps.install.outcome == 'success' }}
-        run: echo "version=$(node -p "require('./node_modules/@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
-      - name: Кэш браузера Playwright
-        if: ${{ !cancelled() && steps.pwver.outcome == 'success' }}
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/list.json
+        run: |
+          pnpm exec playwright test --list --reporter=json
+          node .github/scripts/ci-tests.mjs list "$RUNNER_TEMP/list.json"
+
+  # Обход экранов двумя частями: самый долгий проход и всё остальное в файле (отрицание того же фильтра).
+  crawl-1:
+    name: crawl-1
+    needs: scope
+    if: ${{ needs.scope.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Код PR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ steps.pwver.outputs.version }}
-      - name: Браузер для приёмочных тестов
-        id: browser
-        if: ${{ !cancelled() && steps.up.outcome == 'success' && steps.install.outcome == 'success' }}
-        run: pnpm exec playwright install --with-deps chromium
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Подготовка
+        uses: ./.github/actions/system
+      # Сервер берёт пакеты собранными; в checks их собирает проверка типов.
+      - name: Сборка пакетов
+        run: pnpm --filter "./packages/*" build
+      - name: Обход экранов
+        run: pnpm exec vitest run apps/web/src/crawl.test.ts -t 'плитки full'
+
+  crawl-2:
+    name: crawl-2
+    needs: scope
+    if: ${{ needs.scope.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Код PR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Подготовка
+        uses: ./.github/actions/system
+      # Сервер берёт пакеты собранными; в checks их собирает проверка типов.
+      - name: Сборка пакетов
+        run: pnpm --filter "./packages/*" build
+      - name: Обход экранов
+        run: pnpm exec vitest run apps/web/src/crawl.test.ts -t '^(?!.*плитки full)'
+
+  # Приёмка этапа 3 — один длинный файл: делится по тестам на две установки. Исполнитель один, поэтому внутри части
+  # тесты идут по порядку файла и не мешают друг другу на общей установке.
+  chat-1:
+    name: chat-1
+    needs: scope
+    if: ${{ needs.scope.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      ran: ${{ steps.tests.outputs.ran }}
+      skipped: ${{ steps.tests.outputs.skipped }}
+    env:
+      SYSTEM_VERSION: ${{ github.event.pull_request.head.sha }}
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_URL: http://127.0.0.1:3000
+    steps:
+      - name: Код PR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Подготовка, Система из образа PR
+        uses: ./.github/actions/system
+        with:
+          up: 'true'
       - name: Приёмочные тесты
-        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/report.json
+        run: pnpm exec playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=1/2 --reporter=list,json
+      - name: Что выполнено
+        id: tests
+        run: node .github/scripts/ci-tests.mjs ran "$RUNNER_TEMP/report.json"
+      - name: Журнал Системы при сбое
+        if: ${{ failure() }}
+        run: docker compose logs --no-color --tail 200
+
+  chat-2:
+    name: chat-2
+    needs: scope
+    if: ${{ needs.scope.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      ran: ${{ steps.tests.outputs.ran }}
+      skipped: ${{ steps.tests.outputs.skipped }}
+    env:
+      SYSTEM_VERSION: ${{ github.event.pull_request.head.sha }}
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_URL: http://127.0.0.1:3000
+    steps:
+      - name: Код PR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Подготовка, Система из образа PR
+        uses: ./.github/actions/system
+        with:
+          up: 'true'
+      - name: Приёмочные тесты
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/report.json
+        run: pnpm exec playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=2/2 --reporter=list,json
+      - name: Что выполнено
+        id: tests
+        run: node .github/scripts/ci-tests.mjs ran "$RUNNER_TEMP/report.json"
+      - name: Журнал Системы при сбое
+        if: ${{ failure() }}
+        run: docker compose logs --no-color --tail 200
+
+  # Все приёмочные, кроме этапа 3: отрицание фильтра chat-*, поэтому новые этапы попадают сюда сами.
+  acceptance:
+    name: acceptance
+    needs: scope
+    if: ${{ needs.scope.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      ran: ${{ steps.tests.outputs.ran }}
+      skipped: ${{ steps.tests.outputs.skipped }}
+    env:
+      SYSTEM_VERSION: ${{ github.event.pull_request.head.sha }}
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_URL: http://127.0.0.1:3000
+    steps:
+      - name: Код PR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Подготовка, Система из образа PR
+        uses: ./.github/actions/system
+        with:
+          up: 'true'
+      - name: Приёмочные тесты
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/report.json
+        run: pnpm exec playwright test 'tests/acceptance/(?!stage3/)' --reporter=list,json
+      - name: Что выполнено
+        id: tests
+        run: node .github/scripts/ci-tests.mjs ran "$RUNNER_TEMP/report.json"
+      - name: Журнал Системы при сбое
+        if: ${{ failure() }}
+        run: docker compose logs --no-color --tail 200
+
+  # Тесты, которым нужна своя свежая установка: включаются переменными, в остальных частях пропущены.
+  installs:
+    name: installs
+    needs: scope
+    if: ${{ needs.scope.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      ran: ${{ steps.tests.outputs.ran }}
+      skipped: ${{ steps.tests.outputs.skipped }}
+    env:
+      SYSTEM_VERSION: ${{ github.event.pull_request.head.sha }}
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Код PR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Подготовка, Система из образа PR
+        id: up
+        uses: ./.github/actions/system
+        with:
+          up: 'true'
+      # Карточка 1.8: переключатель «код из приложения» общий на всю установку, поэтому тест Т03.10 идёт одним
+      # исполнителем на свежей установке (порт 3000; до него здесь её никто не трогал): тест сам проходит
+      # установщик Э04, включает и в конце выключает переключатель.
+      - name: Приёмочный тест кода из приложения
+        if: ${{ !cancelled() && steps.up.outcome == 'success' }}
         env:
           BASE_URL: http://127.0.0.1:3000
-          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
-        run: pnpm test:acceptance
+          TOTP_SWITCH: '1'
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/totp.json
+        run: pnpm exec playwright test tests/acceptance/stage1/totp.spec.ts tests/acceptance/stage2/journal-totp.spec.ts --workers=1 --reporter=list,json
       # Карточка 1.9: тест сам поднимает из того же образа system:<хеш> две установки как отдельные
       # проекты compose (свои -p, порты 3101/3102, свои файлы пароля) и гасит их вместе с томами.
       # Основную установку (проект по умолчанию, порт 3000) не трогает.
       - name: Приёмочный тест двух установок
-        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.up.outcome == 'success' }}
         env:
           TWO_INSTALLS: '1'
-          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
-        run: pnpm exec playwright test tests/acceptance/stage1/two-installs.spec.ts
-      # Карточка 1.8: переключатель «код из приложения» общий на всю установку, поэтому тест Т03.10 идёт отдельно,
-      # одним исполнителем, на свежей установке: основная установка пересоздаётся с пустой базой (down -v),
-      # тест сам проходит установщик Э04, включает и в конце выключает переключатель.
-      - name: Приёмочный тест кода из приложения
-        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
-        env:
-          SYSTEM_VERSION: ${{ github.event.pull_request.head.sha }}
-          BASE_URL: http://127.0.0.1:3000
-          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
-          TOTP_SWITCH: '1'
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/two.json
+        run: pnpm exec playwright test tests/acceptance/stage1/two-installs.spec.ts --reporter=list,json
+      # Карточка 2.20 (#176), часть 2: обновление с данными. Образ прежней версии собирается из основания PR
+      # (BASE_SHA — правка main, на которую идёт PR) по его же Dockerfile, в отдельной рабочей копии; код PR в эту
+      # сборку не попадает. Тест сам поднимает отдельную установку (свой проект compose, порт 3110, свой файл пароля)
+      # из образа прежней версии, наполняет её данными, переводит на образ PR на тех же томах и сносит с томами.
+      # Основную установку (порт 3000) не трогает.
+      - name: Сборка образа прежней версии (основание PR)
+        id: baseimage
+        if: ${{ !cancelled() && steps.up.outcome == 'success' }}
         run: |
-          docker compose down -v
-          docker compose up -d --no-build --wait --wait-timeout 60
-          pnpm exec playwright test tests/acceptance/stage1/totp.spec.ts tests/acceptance/stage2/journal-totp.spec.ts --workers=1
-      - name: Журнал Системы при сбое
-        if: ${{ failure() && steps.up.outcome != 'skipped' }}
+          base_dir="$RUNNER_TEMP/base-$BASE_SHA"
+          git worktree add --detach "$base_dir" "$BASE_SHA"
+          docker build --build-arg SYSTEM_VERSION="$BASE_SHA" -t "system:$BASE_SHA" "$base_dir"
+          git worktree remove --force "$base_dir"
+      - name: Приёмочный тест обновления с данными
+        if: ${{ !cancelled() && steps.baseimage.outcome == 'success' }}
         env:
-          SYSTEM_VERSION: ${{ github.event.pull_request.head.sha }}
+          UPGRADE: '1'
+          UPGRADE_FROM_SHA: ${{ github.event.pull_request.base.sha }}
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/upgrade.json
+        run: pnpm exec playwright test tests/acceptance/stage2/upgrade.spec.ts --workers=1 --reporter=list,json
+      - name: Что выполнено
+        id: tests
+        run: node .github/scripts/ci-tests.mjs ran "$RUNNER_TEMP/totp.json" "$RUNNER_TEMP/two.json" "$RUNNER_TEMP/upgrade.json"
+      - name: Журнал Системы при сбое
+        if: ${{ failure() }}
         run: docker compose logs --no-color --tail 200
+
+  # Итог. always(): задача идёт и после сбоя, отмены или пропуска частей и сама решает, зелёная ли проверка.
+  ci:
+    name: ci
+    needs: [scope, checks, crawl-1, crawl-2, chat-1, chat-2, acceptance, installs]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Код PR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Все части прошли, ни один приёмочный тест не потерян
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: node .github/scripts/ci-gate.mjs

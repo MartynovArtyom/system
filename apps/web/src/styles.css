@@ -290,3 +290,23 @@ button.danger { color: var(--danger); }
   .chat-message.person { max-width: 100%; }
 }
 .chat-create { border: 1px solid var(--border); box-shadow: 0 4px 16px rgb(0 0 0 / 10%); max-width: none; }
+
+/* Агенты, сообщение из журнала, место записи (карточка 3.23) */
+.comp-agents { display: grid; gap: 8px; min-width: 0; }
+.comp-agents-list a { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.comp-agent-name { overflow-wrap: anywhere; }
+.comp-agent-model { flex-basis: 100%; overflow-wrap: anywhere; }
+.comp-agents > *, .agent-page > *, .agent-block > * { min-width: 0; }
+.chat-create select, .agent-page select { max-width: 100%; }
+.agent-page { display: grid; gap: 20px; max-width: 720px; min-width: 0; }
+.agent-block { display: grid; gap: 8px; min-width: 0; }
+.agent-block h2 { margin: 0; font-size: var(--fs-l); }
+.agent-block textarea { width: 100%; box-sizing: border-box; resize: vertical; }
+.prompt-count { justify-self: end; }
+.prompt-count.over { color: var(--danger); }
+.chat-message.focus { outline: 2px solid var(--accent); outline-offset: 2px; }
+.chat-agents-created a { overflow-wrap: anywhere; }
+.chat-memory-item { font-weight: 600; overflow-wrap: anywhere; }
+.chat-model-source { overflow-wrap: anywhere; }
+.journal-place { display: block; padding: 0 12px 8px; overflow-wrap: anywhere; }
+.tag { display: inline-block; font-size: var(--fs-s, 0.85em); color: var(--text-muted); border: 1px solid var(--border); border-radius: var(--radius-m); padding: 0 6px; }

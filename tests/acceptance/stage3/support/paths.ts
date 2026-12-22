@@ -55,3 +55,14 @@ export const agentModelApi = (id: string): string => `${agentApi(id)}/model`;
 
 /** Страница агента в «Комп» (экран 3.23, #238, метки 7938002822; решение тимлида 7938010821). */
 export const agentPage = (id: string): string => `/cabinet/comp/agents/${id}`;
+
+/** Уведомления своего человека (4.1, #245, договор 7944319771): список (GET ?kind=&unread=1&limit=&cursor=). */
+export const NOTIFICATIONS_API = '/api/notifications';
+/** Непрочитанные: GET → { answers, system }. */
+export const NOTIFICATION_COUNTERS_API = `${NOTIFICATIONS_API}/counters`;
+/** Отметить всё прочитанным: POST { kind? } → { counters }. */
+export const NOTIFICATIONS_READ_ALL_API = `${NOTIFICATIONS_API}/read-all`;
+/** Отметить одно (и более ранние в том же чате): POST → { counters }. */
+export const notificationReadApi = (id: string): string => `${NOTIFICATIONS_API}/${id}/read`;
+/** Чат прочитан до сообщения или до последнего: PUT { messageId? } → { unread, counters } (4.1). */
+export const chatReadApi = (id: string): string => `${CHATS_API}/${id}/read`;

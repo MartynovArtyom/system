@@ -70,9 +70,9 @@ describe.skipIf(url === '')('учёт расхода, цены и лимит н�
   it('таблица приходит с коробкой: три поставщика, у «совместимого» цен нет; порог — вместе с ценами выше порога', async () => {
     const all = await prices.list();
     const by = (p: string) => all.filter((x) => x.provider === p).map((x) => x.model);
-    expect(by('anthropic')).toEqual(expect.arrayContaining(['claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-haiku-4-5-20251001']));
+    expect(by('anthropic')).toEqual(expect.arrayContaining(['claude-fable-5-2', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-haiku-4-5-20251001']));
     expect(by('openai').length).toBeGreaterThan(0);
-    expect(by('google')).toEqual(expect.arrayContaining(['gemini-4-argon', 'gemini-3.1-pro-preview', 'gemini-2.5-pro']));
+    expect(by('google')).toEqual(expect.arrayContaining(['gemini-4-carbon', 'gemini-4-argon', 'gemini-3.1-pro-preview', 'gemini-2.5-pro']));
     expect(by('openai-compatible')).toEqual([]);
     for (const p of all) {
       expect(Number.isSafeInteger(p.input) && Number.isSafeInteger(p.output)).toBe(true);
@@ -191,10 +191,10 @@ describe.skipIf(url === '')('учёт расхода, цены и лимит н�
 
   it('длинный запрос выше порога — весь ответ по ценам порога', async () => {
     const id = await connection(ANNA, 'google');
-    // gemini-2.5-pro: порог 200 000; выше — вход 2 500 000, выход 15 000 000 (Paid tier Standard).
-    const p = await prices.get('google', 'gemini-2.5-pro');
+    // gemini-3.1-pro-preview: порог 200 000; выше — вход 4 000 000, выход 18 000 000 (Paid tier Standard).
+    const p = await prices.get('google', 'gemini-3.1-pro-preview');
     expect(p?.tierThreshold).toBe(200_000);
-    const r = await spend(id, 'google', 'gemini-2.5-pro', { usage: { input: 200_001, output: 1000, extra: null } });
+    const r = await spend(id, 'google', 'gemini-3.1-pro-preview', { usage: { input: 200_001, output: 1000, extra: null } });
     const expected = Math.ceil((200_001 * (p?.tierInput ?? 0) + 1000 * (p?.tierOutput ?? 0)) / 1e6);
     expect(r).toEqual({ ok: true, value: { amount: expected, estimated: false } });
   });

@@ -1,0 +1,63 @@
+# Подготовка части проверки ci.yml (карточка 2.24, #266): зависимости, а для приёмочных ещё образ по Dockerfile
+# как есть, поднятая из него Система и браузер. Каждая часть делает это на своей машине из одной и той же правки.
+# Берётся из того же PR, что и ci.yml; секретов и прав на запись у ci нет.
+name: Подготовка части проверки
+description: Зависимости; при up=true — образ, Система через docker compose и браузер
+inputs:
+  up:
+    description: 'true — собрать образ, поднять Систему и поставить браузер'
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    # SYSTEM_VERSION = полный хеш головы PR.
+    - name: Сборка образа по Dockerfile как есть
+      if: ${{ inputs.up == 'true' }}
+      shell: bash
+      run: docker build --build-arg SYSTEM_VERSION="$HEAD_SHA" -t "system:$HEAD_SHA" .
+    - name: pnpm
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+    - name: Node по .nvmrc
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version-file: .nvmrc
+        cache: pnpm
+    - name: Установка зависимостей
+      shell: bash
+      run: pnpm install --frozen-lockfile
+    # Как /etc/system/db.env на сервере (его создаёт ops/server/setup.sh): одна строка POSTGRES_PASSWORD,
+    # случайный пароль на один запуск, права 600, в журнал не печатается. Читают оба сервиса compose.
+    - name: Файл пароля базы для compose
+      if: ${{ inputs.up == 'true' }}
+      shell: bash
+      run: |
+        umask 077
+        printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" > "$RUNNER_TEMP/db.env"
+        sudo install -d -m 755 /etc/system
+        sudo install -m 600 -o "$(id -u)" -g "$(id -g)" "$RUNNER_TEMP/db.env" /etc/system/db.env
+        rm -f "$RUNNER_TEMP/db.env"
+    # --no-build: compose берёт образ system:<хеш>, собранный выше, а не собирает свой.
+    - name: Подъём Системы через docker compose из PR
+      if: ${{ inputs.up == 'true' }}
+      shell: bash
+      env:
+        SYSTEM_VERSION: ${{ github.event.pull_request.head.sha }}
+      run: docker compose up -d --no-build --wait --wait-timeout 60
+    # Кэш браузера Playwright (карточка 0.8): скачивание пропускается, если версия та же; системные
+    # пакеты ставит install --with-deps как раньше. Ключ — версия @playwright/test из pnpm-lock.yaml.
+    # actions/cache v6.1.0 (MIT, GitHub), закреплён по полному SHA.
+    - name: Версия Playwright
+      id: pwver
+      if: ${{ inputs.up == 'true' }}
+      shell: bash
+      run: echo "version=$(node -p "require('./node_modules/@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+    - name: Кэш браузера Playwright
+      if: ${{ inputs.up == 'true' }}
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/ms-playwright
+        key: playwright-${{ runner.os }}-${{ steps.pwver.outputs.version }}
+    - name: Браузер для приёмочных тестов
+      if: ${{ inputs.up == 'true' }}
+      shell: bash
+      run: pnpm exec playwright install --with-deps chromium
