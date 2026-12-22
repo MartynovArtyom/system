@@ -553,14 +553,49 @@ export class KeysRestoreFailedError extends Error {
 /** Сколько раз пробовать открыть временным ключом, дождаться ведущего и загрузить снимок, пока ключ в памяти. */
 export const KEYS_RESTORE_ATTEMPTS = 3;
 
+/** Снимок принят, но чем кончилось, не узнать: повтор открыл бы временным ключом, возможно, уже поднятое хранилище. */
+class LoadUnknownError extends KeysRestoreFailedError {
+  constructor(detail: string) {
+    super('load', `после загрузки: ${detail}`);
+  }
+}
+
+/**
+ * Дождаться конца принятой загрузки (#264): true — снимок применён, хранилище заперто прежним кодом личного; false —
+ * заперлось из-за сбоя, внутри прежнее (его открывает временный ключ). Не заперлось за срок — LoadUnknownError.
+ */
+async function snapshotApplied(options: KeysRestoreOptions & { readonly sealTimeoutMs?: number }, tempKey: string, secrets: readonly string[]): Promise<boolean> {
+  const until = Date.now() + (options.sealTimeoutMs ?? INIT_TIMEOUT_MS);
+  let seen: string;
+  for (;;) {
+    try {
+      const s = await rawBao(options, 'GET', 'sys/seal-status');
+      if (s.status === 200 && s.body?.['initialized'] === true && s.body['sealed'] === true) {
+        const opened = await rawBao(options, 'PUT', 'sys/unseal', { json: { key: tempKey } });
+        if (opened.status === 400) return true;
+        if (opened.status === 200 && opened.body?.['sealed'] === false) return false;
+        seen = baoFailure(opened, secrets);
+      } else seen = s.status === 200 ? 'хранилище не заперлось' : baoFailure(s, secrets);
+    } catch (err) {
+      seen = err instanceof Error ? err.message : String(err);
+    }
+    if (Date.now() >= until) throw new LoadUnknownError(seen);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
+
 /**
  * Поднять хранилище ключей из снимка копии (карточка 2.13, п. 6). Только в пустое: создаётся временным ключом,
  * снимок загружается штатным принудительным восстановлением raft. Временный ключ и корневой доступ живут только
  * в памяти этого вызова: после загрузки хранилище заперто прежним кодом личного, временный доступ недействителен.
  * Сбой после создания — до KEYS_RESTORE_ATTEMPTS попыток открыть, дождаться и загрузить, затем KeysRestoreFailedError.
+ *
+ * Хранилище отвечает «принято» на загрузку раньше, чем её применит, и какое-то время после ответа ещё «открыто»
+ * (карточка 2.23, #264): это не сбой, ждём «заперто». Заперто оно и тогда, когда применить снимок не вышло, —
+ * различает временный ключ: к поднятому снимку он не подходит.
  */
 export async function restoreKeysSnapshot(
-  options: KeysRestoreOptions & { readonly activeTimeoutMs?: number; readonly retryDelayMs?: number },
+  options: KeysRestoreOptions & { readonly activeTimeoutMs?: number; readonly retryDelayMs?: number; readonly sealTimeoutMs?: number },
   bytes: Uint8Array,
 ): Promise<void> {
   if (await keysInitialized(options)) throw new KeysNotEmptyError();
@@ -604,14 +639,11 @@ export async function restoreKeysSnapshot(
       step = 'load';
       const load = await rawBao(options, 'POST', `${SNAPSHOT_PATH}-force`, { bytes }, root, SNAPSHOT_TIMEOUT_MS);
       if (load.status !== 204 && load.status !== 200) throw new KeysRestoreFailedError('load', baoFailure(load, secrets));
-      // После загрузки хранилище заперто ключом из снимка, то есть прежним кодом личного.
-      const after = await rawBao(options, 'GET', 'sys/seal-status');
-      if (after.status !== 200 || after.body?.['initialized'] !== true || after.body['sealed'] !== true) {
-        throw new KeysRestoreFailedError('load', `после загрузки: ${baoFailure(after, secrets)}`);
-      }
-      return;
+      if (await snapshotApplied(options, tempKey, secrets)) return;
+      throw new KeysRestoreFailedError('load', 'хранилище не применило снимок');
     } catch (err) {
       last = err instanceof KeysRestoreFailedError ? err : new KeysRestoreFailedError(step, err instanceof Error ? err.message : String(err));
+      if (err instanceof LoadUnknownError) throw last;
       if (attempt < KEYS_RESTORE_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, options.retryDelayMs ?? 1000));
     }
   }
