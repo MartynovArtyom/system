@@ -53,6 +53,7 @@ import {
   LLM_CONNECTIONS_API,
   agentApi,
   agentModelApi,
+  agentPage,
   SETTINGS_MODELS,
   chatMessagesApi,
   chatModelApi,
@@ -71,6 +72,7 @@ import {
   llmSharesApi,
 } from './support/paths';
 import { JOURNAL_API, THINGS_API } from '../stage2/support/paths';
+import { openJournal } from '../stage2/support/journal';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -3059,5 +3061,365 @@ test('Т13.06: запись из чужого личного чата Масте
     const missing = await browserFetch(page, missingUrl);
     expect(foreign.status, `${what} чужого личного чата: не 404 (${foreign.text.slice(0, 200)})`).toBe(404);
     expect(foreign.text, `${what}: ответ Мастеру на чужой личный чат отличается от несуществующего`).toBe(missing.text);
+  }
+});
+
+// --- Экран: агенты в «Комп», созданный агент и записи в сообщении, переход из журнала к месту (3.23) ---
+// Метки и вид состояний — #238, комментарий 7938002822; решение тимлида 7938010821 (принято целиком: адрес перехода
+// /cabinet/comp/chats/:id?message=:messageId, страница агента /cabinet/comp/agents/:id). Объём — #197, 7938011101.
+// Тесты (а)–(ж) перечня; (в) «хранилище заперто» — в two-installs.spec.ts на своей установке K (как Т08.29).
+// Пределы: агентов 10 в час на человека (общие с create_agent, 3.14) — здесь Мастер создаёт 5, вместе с тестами 3.14 — 9;
+// отказ по модели до предела не доходит (проверка выбора идёт раньше, 3.14). Отправок — 30 в минуту (sendWithinLimit).
+
+const agentRow = (page: Page, id: string) => page.locator(`[data-testid="comp-agent"][data-id="${id}"]`);
+const messageById = (page: Page, id: string) => page.locator(`[data-testid="chat-message"][data-id="${id}"]`);
+const pathOf = (page: Page) => new URL(page.url()).pathname;
+
+/** Адреса сервера, на которые экран ушёл с методом method и путём path (точное совпадение пути). */
+function watchRequests(page: Page, method: string, path: string): () => number {
+  let n = 0;
+  page.on('request', (r) => {
+    if (r.method() === method && new URL(r.url()).pathname === path) n += 1;
+  });
+  return () => n;
+}
+
+/** Открыть страницу агента и дождаться её корня. */
+async function openAgentPage(page: Page, id: string): Promise<void> {
+  await page.goto(agentPage(id));
+  await expect(page.getByTestId('agent-page'), 'страница агента не открылась').toBeVisible({ timeout: 15_000 });
+}
+
+/** Строка записи журнала на экране (Э87) по её id: фильтр «что» по виду, если такой пункт есть; до 30 с. */
+async function journalRow(page: Page, entry: JournalEntry, what: string): Promise<Locator> {
+  const row = page.locator(`[data-testid="journal-entry"][data-id="${entry.id}"]`);
+  await expect
+    .poll(
+      async () => {
+        await openJournal(page);
+        const filter = page.getByTestId('journal-filter-what');
+        if ((await filter.locator(`option[value="${entry.action}"]`).count()) > 0) await filter.selectOption(entry.action ?? '');
+        await page.waitForTimeout(500);
+        return row.count();
+      },
+      { message: `на экране журнала нет строки записи: ${what}`, timeout: 30_000, intervals: [1_000, 2_000] },
+    )
+    .toBe(1);
+  return row;
+}
+
+/** Нет горизонтальной прокрутки на ширине экрана. */
+async function expectNoSideScroll(page: Page, where: string): Promise<void> {
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  expect(overflow, `${where}: страница шире экрана, есть боковая прокрутка`).toBeLessThanOrEqual(1);
+}
+
+test('Т05.04: в «Комп» человек создаёт агента с именем, подсказкой и моделью — он в списке, открыта его страница; пустое имя сказано у поля без запроса, пропавшая модель — unknown-model у поля модели', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { b } = await masterWithTwo(page, browser);
+  const name = `Секретарь ${rand()}`;
+  const prompt = `Пиши коротко, метка ${rand()}.`;
+  const posts = watchRequests(page, 'POST', AGENTS_API);
+
+  await page.goto(CABINET_COMP);
+  await expect(page.getByTestId('comp-agents'), 'в «Комп» нет блока агентов').toBeVisible({ timeout: 15_000 });
+  await page.getByTestId('comp-new-agent').click();
+  const dialog = page.getByTestId('agent-create');
+  await expect(dialog, 'окно создания агента не открылось').toBeVisible();
+
+  // Пустое имя — ошибка у поля имени, запроса нет.
+  await page.getByTestId('agent-create-prompt').fill(prompt);
+  await page.getByTestId('agent-create-submit').click();
+  const error = page.getByTestId('agent-create-error');
+  await expect(error, 'пустое имя не сказано').toBeVisible();
+  await expect(error, 'пустое имя: причина не bad-request').toHaveAttribute('data-error', 'bad-request');
+  await expect(error, 'пустое имя: ошибка не у поля имени').toHaveAttribute('data-field', 'name');
+  expect(posts(), 'при пустом имени экран отправил запрос').toBe(0);
+
+  // Модель пропала у поставщика между выбором и «Создать» — отказ сервера у поля модели, агента нет.
+  await page.getByTestId('agent-create-name').fill(name);
+  await pickOption(page.getByTestId('agent-create-connection'), `заглушка ${stubB.port}`, 'выбор подключения агента');
+  await pickOption(page.getByTestId('agent-create-model'), ALT_MODEL, 'выбор модели агента');
+  stubB.dropModel(ALT_MODEL);
+  try {
+    await page.getByTestId('agent-create-submit').click();
+    await expect(error, 'пропавшая модель: причина не unknown-model').toHaveAttribute('data-error', 'unknown-model', { timeout: 15_000 });
+    await expect(error, 'пропавшая модель: ошибка не у поля модели').toHaveAttribute('data-field', 'model');
+  } finally {
+    stubB.restoreModels();
+  }
+  expect((await agentsOf(page)).some((x) => x.name === name), 'агент создан, хотя модель отказана').toBe(false);
+
+  // Модель снова есть — «Создать» открывает страницу нового агента.
+  await page.getByTestId('agent-create-submit').click();
+  await expect(page.getByTestId('agent-page'), 'после «Создать» не открылась страница агента').toBeVisible({ timeout: 15_000 });
+  const id = pathOf(page).split('/').at(-1) ?? '';
+  expect(pathOf(page), 'страница агента не по адресу /cabinet/comp/agents/:id').toBe(agentPage(id));
+  const made = await getAgent(page, id);
+  expect({ name: made.name, prompt: made.prompt, connectionId: made.connectionId, model: made.model }, 'созданный с экрана агент не тот').toEqual({
+    name,
+    prompt,
+    connectionId: b,
+    model: ALT_MODEL,
+  });
+  await page.goto(CABINET_COMP);
+  await expect(agentRow(page, id), 'нового агента нет в списке «Комп»').toContainText(name, { timeout: 15_000 });
+});
+
+test('Т05.04: на странице агента человек переименовывает его, ставит и снимает подсказку, ставит модель и возвращает умолчание; 20 001 знак — ошибка без запроса; подсказки нет ни в списке, ни в журнале', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  await masterWithTwo(page, browser);
+  const agent = await createAgentApi(page, { name: `Аналитик ${rand()}` });
+  const prompt = `Считай аккуратно, тайная фраза ${rand()}.`;
+  const patches = watchRequests(page, 'PATCH', agentApi(agent.id));
+  await openAgentPage(page, agent.id);
+  const saved = page.getByTestId('agent-saved');
+
+  // Имя.
+  const renamed = `Аналитик 2 ${rand()}`;
+  await expect(page.getByTestId('agent-name'), 'поле имени не показывает имя агента').toHaveValue(agent.name ?? '');
+  await page.getByTestId('agent-name').fill(renamed);
+  await page.getByTestId('agent-name-save').click();
+  await expect(saved, 'после смены имени нет «Сохранено»').toBeVisible();
+  await expect(saved, '«Сохранено» не role=status').toHaveAttribute('role', 'status');
+  await expect.poll(async () => (await getAgent(page, agent.id)).name, { message: 'новое имя не дошло до сервера' }).toBe(renamed);
+
+  // Подсказка: счётчик, сохранение, на месте после перезагрузки.
+  await page.getByTestId('agent-prompt').fill(prompt);
+  await expect(page.getByTestId('agent-prompt-count'), 'счётчик подсказки не показывает число знаков').toContainText(String(prompt.length));
+  await page.getByTestId('agent-prompt-save').click();
+  await expect(saved, 'после подсказки нет «Сохранено»').toBeVisible();
+  await page.reload();
+  await expect(page.getByTestId('agent-prompt'), 'после перезагрузки подсказки нет на месте').toHaveValue(prompt, { timeout: 15_000 });
+  await page.goto(CABINET_COMP);
+  await expect(agentRow(page, agent.id), 'агента нет в списке «Комп»').toContainText(renamed, { timeout: 15_000 });
+  expect(await page.getByTestId('comp-agents').innerText(), 'в списке агентов виден текст подсказки').not.toContain(prompt);
+  for (const action of [THING_CREATED, AGENT_CHANGED]) {
+    expect((await journalOf(page, action)).text.includes(prompt), `в журнале ${action} текст подсказки`).toBe(false);
+  }
+
+  // Больше 20 000 знаков — местная ошибка у поля подсказки, запроса нет, на сервере прежняя подсказка.
+  await openAgentPage(page, agent.id);
+  const before = patches();
+  await page.getByTestId('agent-prompt').fill('я'.repeat(20_001));
+  await page.getByTestId('agent-prompt-save').click();
+  const error = page.getByTestId('agent-error');
+  await expect(error, '20 001 знак: нет ошибки').toBeVisible();
+  await expect(error, '20 001 знак: ошибка не у поля подсказки').toHaveAttribute('data-field', 'prompt');
+  expect(patches(), '20 001 знак: экран отправил запрос').toBe(before);
+  expect((await getAgent(page, agent.id)).prompt, '20 001 знак: подсказка на сервере сменилась').toBe(prompt);
+
+  // «Снять подсказку» — поле пустое, на сервере подсказки нет.
+  await page.reload();
+  await page.getByTestId('agent-prompt-clear').click();
+  await expect(saved, 'после «Снять подсказку» нет «Сохранено»').toBeVisible();
+  await expect(page.getByTestId('agent-prompt'), 'после «Снять подсказку» поле не пустое').toHaveValue('');
+  await expect.poll(async () => (await getAgent(page, agent.id)).hasPrompt, { message: 'снятая подсказка осталась на сервере' }).toBe(false);
+
+  // Модель: выбор, затем «Вернуть к умолчанию».
+  const line = page.getByTestId('agent-model');
+  await expect(line, 'у агента без модели строка не «по умолчанию»').toHaveAttribute('data-source', 'default');
+  await page.getByTestId('agent-model-change').click();
+  await pickOption(page.getByTestId('agent-model-connection'), `заглушка ${stubB.port}`, 'выбор подключения агента');
+  await pickOption(page.getByTestId('agent-model-select'), ALT_MODEL, 'выбор модели агента');
+  await page.getByTestId('agent-model-save').click();
+  await expect(line, 'после выбора строка модели не «своя»').toHaveAttribute('data-source', 'own', { timeout: 15_000 });
+  await expect(page.getByTestId('agent-model-current'), 'строка модели не называет выбранную').toContainText(modelRe(ALT_MODEL));
+  expect((await getAgent(page, agent.id)).model, 'модель агента не дошла до сервера').toBe(ALT_MODEL);
+  await page.getByTestId('agent-model-reset').click();
+  await expect(line, 'после «Вернуть к умолчанию» строка не «по умолчанию»').toHaveAttribute('data-source', 'default', { timeout: 15_000 });
+  const back = await getAgent(page, agent.id);
+  expect({ connectionId: back.connectionId, model: back.model }, 'возврат к умолчанию не дошёл до сервера').toEqual({ connectionId: null, model: null });
+});
+
+test('Т05.04: в чате видно, чья модель действует — новый чат с агентом без модели «по умолчанию», модель агента — «агента», выбор чата — «чата», снят — снова «агента»', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { a } = await masterWithTwo(page, browser);
+  const agent = await createAgentApi(page, { name: `Переводчик ${rand()}` });
+  await openAgentPage(page, agent.id);
+  await page.getByTestId('agent-new-chat').click();
+  const chat = page.getByTestId('chat-page');
+  await expect(chat, '«Новый чат с этим агентом» не открыл чат').toBeVisible({ timeout: 15_000 });
+  const chatId = (await chat.getAttribute('data-chat-id')) ?? '';
+  const line = page.getByTestId('chat-model');
+  const source = async (expected: string, what: string) => {
+    await expect(line, `${what}: на экране не ${expected}`).toHaveAttribute('data-model-source', expected, { timeout: 15_000 });
+    await expect(page.getByTestId('chat-model-source'), `${what}: нет подписи, чья модель`).not.toHaveText('');
+    expect(await modelSourceOf(page, chatId), `${what}: на сервере modelSource не ${expected}`).toBe(expected);
+  };
+  await source('default', 'новый чат агента без модели');
+  const plainLabel = (await page.getByTestId('chat-model-source').innerText()).trim();
+
+  expect((await putAgentModel(page, agent.id, a, SLOW_MODEL)).status, 'модель агента не поставлена').toBe(200);
+  await page.reload();
+  await source('agent', 'у агента своя модель');
+  expect((await page.getByTestId('chat-model-source').innerText()).trim(), 'подпись «модель агента» та же, что «по умолчанию»').not.toBe(plainLabel);
+  await expect(page.getByTestId('chat-model-current'), 'строка модели не называет модель агента').toContainText(modelRe(SLOW_MODEL));
+
+  await page.getByTestId('chat-model-change').click();
+  await pickOption(page.getByTestId('chat-model-connection'), `заглушка ${stubB.port}`, 'выбор подключения в чате');
+  await pickOption(page.getByTestId('chat-model-select'), ALT_MODEL, 'выбор модели в чате');
+  await page.getByTestId('chat-model-save').click();
+  await source('chat', 'выбор чата');
+  await page.getByTestId('chat-model-reset').click();
+  await source('agent', 'выбор чата снят');
+});
+
+test('Т05.04, Т07.03: в сообщении агента видно созданного агента — ссылка ведёт на его страницу — и использованные записи с названием', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  stubA.addModel(GPT_STUB);
+  const { a } = await masterWithTwo(page, browser);
+  const m = rand();
+  const source = await createAgentApi(page, { name: `Кадровик ${m}`, prompt: `Отвечай как кадровик ${m}.`, connectionId: a, model: GPT_STUB });
+  const chatId = await chatWithAgent(page, source.id);
+
+  const name = `Кадровик 2 ${m}`;
+  stubA.queueToolCall(CREATE_AGENT, { name });
+  expect((await sendAndWait(page, chatId, `Сделай агента «${name}»`)).status, 'ответ с create_agent не завершён').toBe('done');
+  const fresh = (await agentsOf(page)).find((x) => x.name === name);
+  expect(fresh, 'create_agent не создал агента').toBeTruthy();
+
+  // Индекс и get_record модель получает, только когда слова сообщения есть в названии записи (3.13).
+  const word = `zebra${rand()}`;
+  const title = `Табель ${word}`;
+  const ref = `thing:${await createThingApi(page, title)}`;
+  stubA.queueToolCall('get_record', { id: ref });
+  expect((await sendAndWait(page, chatId, `Что известно про ${word}?`)).status, 'ответ с get_record не завершён').toBe('done');
+
+  await page.goto(chatPage(chatId));
+  const replies = messages(page, 'agent');
+  await expect(replies, 'на экране не два ответа агента').toHaveCount(2, { timeout: 15_000 });
+  const [made, used] = [replies.nth(0), replies.nth(1)];
+  const link = made.getByTestId('chat-message-agents-created').locator(`[data-testid="chat-message-agent-created"][data-id="${fresh!.id}"]`);
+  await expect(link, 'у ответа с create_agent нет ссылки на созданного агента').toBeVisible();
+  await expect(link, 'ссылка не называет созданного агента').toContainText(name);
+  await expect(made.getByTestId('chat-message-memory'), 'у ответа без чтения записей есть строка записей').toHaveCount(0);
+  const item = used.getByTestId('chat-message-memory').locator(`[data-testid="chat-message-memory-item"][data-ref="${ref}"]`);
+  await expect(item, 'у ответа с get_record нет записи в строке «Использованы записи»').toBeVisible();
+  await expect(item, 'в строке записей нет названия записи').toContainText(title);
+  await expect(used.getByTestId('chat-message-agents-created'), 'у ответа без создания агента есть блок «Создан агент»').toHaveCount(0);
+
+  await link.click();
+  await expect(page.getByTestId('agent-page'), 'ссылка не открыла страницу агента').toBeVisible({ timeout: 15_000 });
+  expect(pathOf(page), 'ссылка ведёт не на страницу созданного агента').toBe(agentPage(fresh!.id));
+  await expect(page.getByTestId('agent-name'), 'открыта страница не того агента').toHaveValue(name);
+});
+
+test('Т13.05, Т13.06: из своей записи журнала ссылка ведёт к месту — сообщение подсвечено, «Раньше» и «Позже» догружают всю переписку без повторов; на записи из чужого личного чата Мастер видит «место закрыто» без ссылки и id; у записи без места ничего', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterWithKey(page, browser, GPT_STUB);
+  const seenRead = await seenOf(page, MEMORY_READ);
+
+  // Свой чат: 26 кругов (52 сообщения — больше страницы истории в 50), в 13-м модель читает запись.
+  const word = `zebra${rand()}`;
+  const ref = `thing:${await createThingApi(page, `Протокол ${word}`)}`;
+  const chatId = await createChatApi(page);
+  let target = '';
+  for (let i = 1; i <= 26; i++) {
+    if (i === 13) stubA.queueToolCall('get_record', { id: ref });
+    const id = await sendForId(page, chatId, i === 13 ? `Что известно про ${word}?` : marker(`круг ${i}`));
+    if (i === 13) target = id;
+  }
+  const all = (await readAllMessages(page, chatId)).map((x) => x.id);
+  const read = await oneNewEntryWhere(page, MEMORY_READ, seenRead, (e) => valueOf(e.change?.ref) === ref, 'чтение записи в своём чате');
+
+  const row = await journalRow(page, read, 'чтение записи в своём чате');
+  const link = row.getByTestId('journal-entry-place');
+  await expect(link, 'у записи из своего чата нет ссылки «К месту в переписке»').toBeVisible();
+  await expect(link, 'ссылка не на тот чат').toHaveAttribute('data-chat', chatId);
+  await expect(link, 'ссылка не на то сообщение').toHaveAttribute('data-message', target);
+  await expect(row.getByTestId('journal-entry-place-closed'), 'у открытого места есть «место закрыто»').toHaveCount(0);
+  await link.click();
+  await expect(page.getByTestId('chat-page'), 'ссылка не открыла чат').toHaveAttribute('data-chat-id', chatId, { timeout: 15_000 });
+  expect(pathOf(page), 'переход не на экран чата').toBe(chatPage(chatId));
+  expect(new URL(page.url()).searchParams.get('message'), 'в адресе нет ?message= с сообщением').toBe(target);
+  await expect(messageById(page, target), 'нужное сообщение не подсвечено').toHaveAttribute('data-focus', 'true', { timeout: 15_000 });
+  await expect(page.locator('[data-testid="chat-message"][data-focus="true"]'), 'подсвечено не одно сообщение').toHaveCount(1);
+
+  // «Раньше» до начала, «Позже» до конца; на экране вся переписка, без повторов.
+  const start = page.getByTestId('chat-history-start');
+  for (let i = 0; i < 20 && (await start.count()) === 0; i++) {
+    await page.getByTestId('chat-history-more').click();
+    await page.waitForTimeout(300);
+  }
+  await expect(start, '«Раньше» не догружает до начала чата').toBeVisible();
+  const newer = page.getByTestId('chat-history-newer');
+  for (let i = 0; i < 20 && (await newer.count()) > 0; i++) {
+    await newer.click();
+    await page.waitForTimeout(300);
+  }
+  const shown = await page.getByTestId('chat-message').evaluateAll((els) => els.map((e) => e.getAttribute('data-id') ?? ''));
+  expect(shown.length, 'на экране повторы сообщений').toBe(new Set(shown).size);
+  expect([...shown].sort(), 'после «Раньше» и «Позже» на экране не вся переписка').toEqual([...all].sort());
+
+  // Запись из чужого личного чата: «место закрыто», без ссылки и без id чата и сообщения в строке.
+  const seenForeign = await seenOf(page, MEMORY_READ);
+  const foreign = await asGrantee(browser, async (other, email) => {
+    await shareWith(page, conn.id, email);
+    const w = `zebra${rand()}`;
+    const fref = `thing:${await createThingApi(other, `Своя заметка ${w}`)}`;
+    const fchat = await createChatApi(other);
+    stubA.queueToolCall('get_record', { id: fref });
+    const fmsg = await sendForId(other, fchat, `Что известно про ${w}?`);
+    return { ref: fref, chatId: fchat, messageId: fmsg };
+  });
+  const closedEntry = await oneNewEntryWhere(page, MEMORY_READ, seenForeign, (e) => valueOf(e.change?.ref) === foreign.ref, 'чтение записи в чужом чате');
+  const closedRow = await journalRow(page, closedEntry, 'чтение записи в чужом чате');
+  await expect(closedRow.getByTestId('journal-entry-place-closed'), 'у записи из чужого чата нет «Место в переписке закрыто»').toBeVisible();
+  await expect(closedRow.getByTestId('journal-entry-place'), 'у записи из чужого чата есть ссылка к месту').toHaveCount(0);
+  const html = await closedRow.evaluate((el) => el.outerHTML);
+  expect(html.includes(foreign.chatId), 'в разметке строки id чужого чата').toBe(false);
+  expect(html.includes(foreign.messageId), 'в разметке строки id сообщения чужого чата').toBe(false);
+
+  // Запись без места (вход) — ни ссылки, ни «место закрыто».
+  const signIn = (await journalOf(page, 'auth.sign-in')).entries[0];
+  expect(signIn, 'в журнале нет записи входа').toBeTruthy();
+  const plainRow = await journalRow(page, signIn!, 'вход');
+  await expect(plainRow.getByTestId('journal-entry-place'), 'у записи без места есть ссылка к месту').toHaveCount(0);
+  await expect(plainRow.getByTestId('journal-entry-place-closed'), 'у записи без места есть «место закрыто»').toHaveCount(0);
+});
+
+test('Т05.04, Т13.05: на телефоне 390 px по-украински страница агента, окно создания агента и чат с подсвеченным сообщением без боковой прокрутки', async ({ browser }) => {
+  test.setTimeout(90_000);
+  await ensureInstalled(browser);
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  try {
+    const other = await ctx.newPage();
+    await signInAsInvitedUser(other, browser);
+    const me = parse<{ language?: string }>(await browserFetch(other, '/api/me'));
+    const was = me.language ?? 'en';
+    const setLanguage = async (language: string) => {
+      const res = await browserFetch(other, '/api/me/language', { method: 'PUT', ...json({ language }) });
+      expect(res.status, `язык ${language} не записан (${res.text.slice(0, 200)})`).toBe(200);
+    };
+    await setLanguage('uk');
+    try {
+      const uk = async (where: string) => {
+        await expect.poll(() => other.evaluate(() => document.documentElement.lang), { message: `${where}: страница не по-украински` }).toBe('uk');
+        await expectNoSideScroll(other, where);
+      };
+      await other.goto(CABINET_COMP);
+      const own = other.locator('[data-testid="comp-agent"][data-default="true"]');
+      await expect(own, 'в списке «Комп» нет агента по умолчанию').toHaveCount(1, { timeout: 15_000 });
+      await other.getByTestId('comp-new-agent').click();
+      await expect(other.getByTestId('agent-create'), 'окно создания агента не открылось').toBeVisible();
+      await uk('окно создания агента');
+
+      await openAgentPage(other, (await own.getAttribute('data-id')) ?? '');
+      await uk('страница агента');
+
+      const chatId = await createChatApi(other);
+      const sent = await sendWithinLimit(other, chatId, marker('с телефона'));
+      expect(sent.status, `сообщение не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
+      const personMsg = parse<Sent>(sent).person.id;
+      await other.goto(`${chatPage(chatId)}?message=${personMsg}`);
+      await expect(messageById(other, personMsg), 'сообщение из адреса не подсвечено').toHaveAttribute('data-focus', 'true', { timeout: 15_000 });
+      await uk('чат с подсвеченным сообщением');
+    } finally {
+      await setLanguage(was);
+    }
+  } finally {
+    await ctx.close();
   }
 });

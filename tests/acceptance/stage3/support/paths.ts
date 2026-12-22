@@ -52,3 +52,6 @@ export const AGENTS_API = '/api/agents';
 export const agentApi = (id: string): string => `${AGENTS_API}/${id}`;
 /** Модель агента: PUT { connectionId, model } → 200 { agent }, DELETE — возврат к умолчанию (3.14). */
 export const agentModelApi = (id: string): string => `${agentApi(id)}/model`;
+
+/** Страница агента в «Комп» (экран 3.23, #238, метки 7938002822; решение тимлида 7938010821). */
+export const agentPage = (id: string): string => `/cabinet/comp/agents/${id}`;
