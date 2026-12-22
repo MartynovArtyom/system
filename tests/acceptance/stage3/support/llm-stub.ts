@@ -11,6 +11,7 @@
 //     FAST_MODEL и ALT_MODEL — сразу, несколькими кусками: «Ответ заглушки: <текст последнего сообщения человека>»
 //       (вторая быстрая модель нужна, чтобы у двух подключений были разные модели по умолчанию, Т02.31);
 //     SLOW_MODEL — кусок «слово N » раз в SLOW_STEP_MS, до SLOW_STEPS кусков (успеть нажать «стоп»);
+//     модель из addModel(id, { steps }) — как SLOW_MODEL, но steps кусков: ответ известной длины (4.1, #246);
 //   stream: false — тот же текст одним ответом;
 // - каждый запрос записывается: путь, модель, сообщения, последние 4 знака ключа, оборвал ли клиент поток.
 //
@@ -19,6 +20,7 @@
 // что сырой текст поставщика никуда не попадает.
 // - ключ ERR_KEY_PREFIX + <вид из STUB_FAILURES> + '-…' — этот отказ на любой запрос (список моделей, проверка ключа, ответ);
 // - failCompletions(вид) — этот отказ на каждый следующий запрос ответа, пока не снят failCompletions(null);
+//   с { afterMs } отказ приходит не сразу, а через столько миллисекунд (4.1: человек успевает уйти);
 //   вид 'no-finish' — поток с текстом, который обрывается без finish_reason и без [DONE];
 // - dropModel(id) — модели нет ни в списке, ни в ответе (404 model_not_found), пока не вернули restoreModels().
 
@@ -80,13 +82,14 @@ export type LlmStub = {
   /** Запросы ответа (chat/completions). */
   completions(): StubCall[];
   /** Отказ на каждый следующий запрос ответа; null — снять. */
-  failCompletions(kind: StubFailure | null): void;
+  failCompletions(kind: StubFailure | null, options?: { afterMs?: number }): void;
   /** Убрать модель у поставщика: её нет в списке, запрос к ней — 404 model_not_found. */
   dropModel(id: string): void;
   /** Вернуть все убранные модели. */
   restoreModels(): void;
-  /** Добавить модель в список поставщика (3.12: имена вида claude-… и gpt-… для семейств); отвечает как FAST_MODEL. */
-  addModel(id: string): void;
+  /** Добавить модель в список поставщика (3.12: имена вида claude-… и gpt-… для семейств); отвечает как FAST_MODEL,
+   *  а со steps — как SLOW_MODEL: steps кусков раз в SLOW_STEP_MS (4.1: ответ, от которого успевают отойти). */
+  addModel(id: string, options?: { steps?: number }): void;
   /** Следующий запрос ответа, в котором есть tools, получит вызов инструмента name с аргументами args (3.13).
    *  Круг с результатом инструмента (последнее сообщение — role 'tool') заглушка отвечает fastAnswer(текст результата). */
   queueToolCall(name: string, args: Record<string, unknown>): void;
@@ -151,8 +154,10 @@ export async function startLlmStub(): Promise<LlmStub> {
   const calls: StubCall[] = [];
   let seq = 0;
   let failing: StubFailure | null = null;
+  let failAfterMs = 0;
   const dropped = new Set<string>();
   const extra = new Set<string>();
+  const stepsOf = new Map<string, number>([[SLOW_MODEL, SLOW_STEPS]]);
   const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
   const known = (m: string) => (m === FAST_MODEL || m === ALT_MODEL || m === SLOW_MODEL || extra.has(m)) && !dropped.has(m);
 
@@ -203,7 +208,9 @@ export async function startLlmStub(): Promise<LlmStub> {
     if (req.method === 'POST' && path === '/v1/chat/completions') {
       const model = body.model ?? '';
       if (failing && failing !== 'no-finish') {
-        sendFailure(res, failing);
+        const kind = failing;
+        if (failAfterMs) await new Promise((resolve) => setTimeout(resolve, failAfterMs));
+        sendFailure(res, kind);
         return;
       }
       if (!known(model)) {
@@ -243,13 +250,14 @@ export async function startLlmStub(): Promise<LlmStub> {
       const system = call.messages.find((m) => m.role === 'system');
       const summary = messageText(system?.content).startsWith(SUMMARY_SYSTEM_PREFIX);
       const cut = failing === 'no-finish';
+      const slowSteps = stepsOf.get(model);
       const pieces = cut
         ? NO_FINISH_TEXT.match(/.{1,8}/gsu) ?? ['']
         : summary
           ? messageText(lastUser?.content).slice(0, SUMMARY_CHARS).match(/.{1,8}/gsu) ?? ['']
-          : model !== SLOW_MODEL
+          : slowSteps === undefined
           ? fastAnswer(messageText(lastUser?.content)).match(/.{1,8}/gsu) ?? ['']
-          : Array.from({ length: SLOW_STEPS }, (_, i) => `слово ${i + 1} `);
+          : Array.from({ length: slowSteps }, (_, i) => `слово ${i + 1} `);
       const usage = { prompt_tokens: 10, completion_tokens: pieces.length, total_tokens: 10 + pieces.length };
       if (!body.stream) {
         call.finished = true;
@@ -273,7 +281,7 @@ export async function startLlmStub(): Promise<LlmStub> {
       for (const piece of pieces) {
         if (call.aborted || res.destroyed) return;
         res.write(chunk({ content: piece }, null));
-        if (model === SLOW_MODEL) await sleep(SLOW_STEP_MS);
+        if (slowSteps !== undefined) await sleep(SLOW_STEP_MS);
       }
       if (call.aborted || res.destroyed) return;
       if (cut) {
@@ -304,8 +312,9 @@ export async function startLlmStub(): Promise<LlmStub> {
     port,
     calls,
     completions: () => calls.filter((c) => c.path.replace(/\/+$/, '') === '/v1/chat/completions'),
-    failCompletions: (kind) => {
+    failCompletions: (kind, options) => {
       failing = kind;
+      failAfterMs = options?.afterMs ?? 0;
     },
     dropModel: (id) => {
       dropped.add(id);
@@ -313,8 +322,9 @@ export async function startLlmStub(): Promise<LlmStub> {
     restoreModels: () => {
       dropped.clear();
     },
-    addModel: (id) => {
+    addModel: (id, options) => {
       extra.add(id);
+      if (options?.steps !== undefined) stepsOf.set(id, options.steps);
     },
     queueToolCall: (name, args) => {
       toolCalls.push({ name, args });
