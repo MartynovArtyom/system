@@ -4,7 +4,7 @@
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, join, normalize, sep } from 'node:path';
-import { AUTH_BASE_PATH, INSTALL_PENDING_TTL_MS, LOGIN_PROVIDERS, SOCIAL_CALLBACK, SOCIAL_ERROR_CALLBACK, type Auth, type LoginProvider, type People, type Things } from '@system/db';
+import { AUTH_BASE_PATH, INSTALL_PENDING_TTL_MS, LOGIN_PROVIDERS, SOCIAL_CALLBACK, SOCIAL_ERROR_CALLBACK, type Auth, type LoginProvider, type People, type SignInLimitKind, type Things } from '@system/db';
 import {
   clientIp,
   HttpError,
@@ -74,6 +74,8 @@ export interface RoutesOptions {
   readonly now?: () => number;
   /** Язык экранов входа — язык встречи установки (Т04.22, карточка 1.6). Без него страница отдаётся как собрана. */
   readonly pageLanguage?: () => Promise<string>;
+  /** Сработал предел попыток входа (карточка 4.1): какой и для какой введённой почты. */
+  readonly onSignInLimit?: (kind: SignInLimitKind, email: string | null) => void;
 }
 
 /** Обработчик маршрутов: true — запрос обработан (или обрабатывается), false — не наш адрес. */
@@ -127,8 +129,10 @@ export function createRoutes(options: RoutesOptions): Routes {
 
   const thingRoute = createThingRoutes({ auth, ...(options.things ? { things: options.things } : {}) });
 
-  function limit(limiter: RateLimiter, key: string): void {
+  function limit(limiter: RateLimiter, key: string, kind: SignInLimitKind, email: string | null = null): void {
     if (!limiter.take(key)) {
+      // Слишком много попыток входа — событие Мастеру (Т14.06, 4.1).
+      options.onSignInLimit?.(kind, email);
       throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': String(limiter.retryAfterSeconds(key)) });
     }
   }
@@ -215,8 +219,8 @@ export function createRoutes(options: RoutesOptions): Routes {
     if (path === '/api/recover/check') {
       if (method !== 'POST') throw new HttpError(405, { error: 'method' }, { Allow: 'POST' });
       const body = await readJson(req);
-      limit(recoverIpLimit, clientIp(req));
-      limit(recoverGlobalLimit, 'all');
+      limit(recoverIpLimit, clientIp(req), 'recovery');
+      limit(recoverGlobalLimit, 'all', 'recovery');
       const result = await auth.redeemRecoveryCode(str(body['code']));
       if (!result.ok) throw new HttpError(400, { error: 'bad-code' });
       sendJson(res, 200, { newCode: result.newCode, resetToken: result.resetToken });
@@ -226,7 +230,7 @@ export function createRoutes(options: RoutesOptions): Routes {
     if (path === '/api/recover/password') {
       if (method !== 'POST') throw new HttpError(405, { error: 'method' }, { Allow: 'POST' });
       const body = await readJson(req);
-      limit(recoverIpLimit, clientIp(req));
+      limit(recoverIpLimit, clientIp(req), 'recovery');
       const result = await auth.setPasswordWithResetToken(str(body['resetToken']), str(body['password']), requestHeaders(req));
       if (result === 'bad-password') throw new HttpError(400, { error: 'bad-password' });
       if (result === null) throw new HttpError(400, { error: 'bad-token' });
@@ -250,8 +254,8 @@ export function createRoutes(options: RoutesOptions): Routes {
       const body = await readJson(req);
       const user = await auth.currentUser(requestHeaders(req));
       if (user === null) throw new HttpError(401, { error: 'unauthorized' });
-      limit(signInIpLimit, clientIp(req));
-      limit(signInLimit, `${clientIp(req)}\n${user.email.trim().toLowerCase().slice(0, 320)}`);
+      limit(signInIpLimit, clientIp(req), 'address');
+      limit(signInLimit, `${clientIp(req)}\n${user.email.trim().toLowerCase().slice(0, 320)}`, 'password', user.email);
       const result = await auth.changeOwnPassword(user.id, str(body['currentPassword']), str(body['newPassword']));
       if (result !== 'ok') throw new HttpError(400, { error: result });
       sendJson(res, 200, { ok: true });
@@ -300,13 +304,14 @@ export function createRoutes(options: RoutesOptions): Routes {
       const signInEmail = method === 'POST' && path === `${AUTH_BASE_PATH}/sign-in/email`;
       const signInCode =
         method === 'POST' && (path === `${AUTH_BASE_PATH}/sign-in/social` || path === `${AUTH_BASE_PATH}/login-code/verify`);
-      if (signInEmail || signInCode) limit(signInIpLimit, clientIp(req));
+      if (signInEmail || signInCode) limit(signInIpLimit, clientIp(req), 'address');
       // Код из приложения и поставщик — 20 в минуту с адреса (карточка 1.8).
-      if (signInCode) limit(signInCodeLimit, clientIp(req));
+      if (signInCode) limit(signInCodeLimit, clientIp(req), 'code');
       if (signInEmail) {
         // Пароль — 20 в минуту на пару «адрес + почта»; тело читается один раз и уходит в Better Auth как есть.
         const raw = await readBody(req);
-        limit(signInLimit, `${clientIp(req)}\n${emailOf(raw)}`);
+        const email = emailOf(raw);
+        limit(signInLimit, `${clientIp(req)}\n${email}`, 'password', email === '' ? null : email);
         await sendResponse(res, await auth.handle(await toRequest(req, method, raw)));
         return;
       }

@@ -26,6 +26,7 @@ import {
   type MessageStatus,
   type ModelChoiceInput,
   type NewMessage,
+  type Notifications,
   type Responder,
   type SpendGate,
   type ChatSummary,
@@ -42,6 +43,7 @@ import {
   createChatRoutes,
   interruptLeftovers,
   textOf,
+  WATCH_GRACE_MS,
   type ChatActor,
   type ChatRoutes,
   type ChoiceCheck,
@@ -72,6 +74,8 @@ class FakeStore implements Chats {
   messages: ChatMessage[] = [];
   updates: { id: string; patch: MessagePatch; at: number }[] = [];
   interrupted = 0;
+  /** Ответы, записанные сразу прочитанными (4.1). */
+  seen: string[] = [];
   private n = 0;
   private id(p: string): string {
     return `${p}-${++this.n}`;
@@ -85,7 +89,7 @@ class FakeStore implements Chats {
   async defaultAgent(actor: ChatActor): Promise<Agent> {
     let a = this.agents.find((x) => x.ownerId === actor.id && x.isDefault);
     if (!a) {
-      a = { id: this.id('agent'), ownerId: actor.id, name: 'agent', isDefault: true, connectionId: null, model: null, hasPrompt: false, createdAt: new Date() };
+      a = { id: this.id('agent'), ownerId: actor.id, name: 'agent', isDefault: true, connectionId: null, model: null, hasPrompt: false, system: null, createdAt: new Date() };
       this.agents.push(a);
     }
     return a;
@@ -109,6 +113,7 @@ class FakeStore implements Chats {
       connectionId: typeof input.connectionId === 'string' ? input.connectionId : null,
       model: typeof input.model === 'string' ? input.model : null,
       hasPrompt: prompt !== null,
+      system: null,
       createdAt: new Date(),
     };
     this.agents.push(a);
@@ -180,6 +185,8 @@ class FakeStore implements Chats {
       model: typeof input.model === 'string' ? input.model : null,
       createdAt: new Date(),
       lastMessageAt: null,
+      system: null,
+      unread: 0,
     };
     this.chats.push(c);
     return okv(c);
@@ -225,10 +232,12 @@ class FakeStore implements Chats {
       usage: { input: null, output: null, extra: null },
       formatVersion: 1,
       parts: m.parts as MessagePart[],
+      event: null,
       createdAt: new Date(),
       updatedAt: new Date(),
     };
     this.messages.push(msg);
+    if (m.seen === true) this.seen.push(msg.id);
     return okv({ id: msg.id, seq });
   }
   async updateMessage(actor: ChatActor, messageId: string, patch: MessagePatch): Promise<ChatResult<ChatMessage>> {
@@ -1876,5 +1885,218 @@ describe('агенты 3.14: подсказка и модель агента, cr
     const req = must(models.requests[0]);
     expect(req.tools).toBeUndefined();
     expect(req.system).toContain('no tools');
+  });
+});
+
+describe('уведомления и непрочитанное (4.1, договор #245 7944319771, решение 7944334934)', () => {
+  /** Что сервер сообщил шву уведомлений: имя вызова и доводы без человека. */
+  let told: unknown[][];
+  let broken: boolean;
+  let clock: number;
+
+  function fakeNotifications(): Notifications {
+    const say = (name: string) => async (actor: JournalActor, ...rest: unknown[]) => {
+      if (broken) throw new Error('база недоступна');
+      told.push([name, actor.id, ...rest]);
+    };
+    return {
+      ensure: async (actor: JournalActor) => {
+        if (broken) throw new Error('база недоступна');
+        const chatId = `home-${actor.id}`;
+        if (!store.chats.some((c) => c.id === chatId)) {
+          const base = { ownerId: actor.id, connectionId: null, model: null, system: 'notifications' as const, createdAt: new Date() };
+          homes.set(`bot-${actor.id}`, { ...base, id: `bot-${actor.id}`, name: 'notifications', isDefault: false, hasPrompt: false });
+          // В начало: список подмены отдаёт с конца, и чат уведомлений не занимает место рабочего на странице.
+          store.chats.unshift({ ...base, id: chatId, agentId: `bot-${actor.id}`, personal: false, title: 'notifications', titleHidden: false, lastMessageAt: null, unread: 2 });
+        }
+        return { agentId: `bot-${actor.id}`, chatId };
+      },
+      counters: async () => ({ answers: 3, system: 1 }),
+      readChat: async (actor: JournalActor, chatId: string, messageId?: string) => {
+        if (!store.chats.some((c) => c.id === chatId && c.ownerId === actor.id)) return { ok: false as const, error: 'not-found' as const };
+        told.push(['readChat', actor.id, chatId, messageId]);
+        return { ok: true as const, value: 0 };
+      },
+      explain: async (actor: JournalActor, chatId: string, text: string) => {
+        told.push(['explain', actor.id, chatId, text]);
+        return { ok: true as const, value: { person: { id: 'p', seq: 1 }, agent: { id: 'a', seq: 2 }, event: { code: 'chat.notifications-only', params: {} } } };
+      },
+      answerFinished: say('answer'),
+      keyTrouble: say('key'),
+      limitReached: say('limit'),
+    } as unknown as Notifications;
+  }
+  const homes = new Map<string, Agent>();
+  /** «Прочитано» в той же записи, что и конец ответа. */
+  const seenOf = (id: string) => store.updates.find((u) => u.id === id && u.patch.status !== undefined)?.patch.seen;
+
+  beforeEach(async () => {
+    told = [];
+    broken = false;
+    clock = Date.parse('2026-12-22T10:00:00Z');
+    homes.clear();
+    const getAgent = store.getAgent.bind(store);
+    store.getAgent = async (actor, id) => (homes.has(id) ? okv(homes.get(id) as Agent) : getAgent(actor, id));
+    const list = store.listChats.bind(store);
+    store.listChats = async (actor, options) => {
+      const r = await list(actor, options);
+      return r.ok ? okv({ ...r.value, chats: r.value.chats.filter((c) => c.system === null) }) : r;
+    };
+    await new Promise<void>((r) => server.close(() => r()));
+    chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, notifications: fakeNotifications(), pollWaitMs: POLL_MS, flushMs: FLUSH_MS, now: () => clock });
+    server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+
+  const put = (path: string, body: unknown, who = ALICE) =>
+    fetch(base + path, { method: 'PUT', body: JSON.stringify(body), headers: { ...cookie(who), origin: base, 'Content-Type': 'application/json' } });
+
+  it('ответ без человека — не на глазах; только что отправил — на глазах; граница 5 с', async () => {
+    models.delayMs = 60;
+    for (const [passed, watched] of [
+      [0, true],
+      [WATCH_GRACE_MS, true],
+      [WATCH_GRACE_MS + 1, false],
+    ] as const) {
+      told = [];
+      const chatId = await newChat();
+      const sent = await send(chatId);
+      clock += passed;
+      await chats.idle();
+      expect(seenOf(sent.agent.id)).toBe(watched);
+      expect(told).toEqual(watched ? [] : [['answer', 'alice', chatId, sent.agent.id]]);
+    }
+  });
+
+  it('открытый запрос updates — смотрит, сколько бы ни прошло; away=1 — ждёт текст, но не смотрит', async () => {
+    models.delayMs = 60;
+    for (const [query, watched] of [
+      ['', true],
+      ['&away=1', false],
+    ] as const) {
+      told = [];
+      const chatId = await newChat();
+      const sent = await send(chatId);
+      // Ждёт с самого начала и до последнего куска: после каждого куска запрос повторяется.
+      let after = 0;
+      for (;;) {
+        const wait = get(ALICE, `/api/chats/${chatId}/messages/${sent.agent.id}/updates?after=${after}${query}`);
+        const u = (await (await wait).json()) as Update;
+        after = u.position;
+        if (u.status !== 'streaming') break;
+      }
+      await chats.idle();
+      expect(seenOf(sent.agent.id)).toBe(watched);
+      expect(told).toEqual(watched ? [] : [['answer', 'alice', chatId, sent.agent.id]]);
+    }
+  });
+
+  it('закрыл вкладку во время ожидания — ушёл сразу', async () => {
+    models.delayMs = 150;
+    const chatId = await newChat();
+    const sent = await send(chatId);
+    const gone = new AbortController();
+    const wait = fetch(`${base}/api/chats/${chatId}/messages/${sent.agent.id}/updates?after=0`, { headers: cookie(ALICE), signal: gone.signal }).catch(() => null);
+    await sleep(50);
+    gone.abort();
+    await wait;
+    await chats.idle();
+    expect(seenOf(sent.agent.id)).toBe(false);
+    expect(told).toEqual([['answer', 'alice', chatId, sent.agent.id]]);
+  });
+
+  it('«стоп» уведомления не даёт; сбой ключа — событие владельцу и при ответе на глазах; прочие причины — ничего', async () => {
+    models.delayMs = 60;
+    const chatId = await newChat();
+    await send(chatId);
+    await post(ALICE, `/api/chats/${chatId}/stop`);
+    await chats.idle();
+    expect(told).toEqual([]);
+    models.delayMs = 0;
+    for (const reason of ['bad-key', 'no-funds', 'provider-unavailable', 'rate-limited', 'model-unavailable', 'other'] as const) {
+      told = [];
+      models.end = { type: 'error', reason };
+      const sent = await send(chatId);
+      await chats.idle();
+      const key = ['bad-key', 'no-funds', 'provider-unavailable'].includes(reason) ? [['key', 'alice', 'conn-1', reason]] : [];
+      expect(seenOf(sent.agent.id)).toBe(true);
+      expect(told).toEqual(key);
+    }
+  });
+
+  it('отказ из-за лимита: ответ прочитан, владельцу — чей лимит и состояние', async () => {
+    models.limit = { amount: 1, period: 'day' };
+    models.scope = 'person';
+    const chatId = await newChat();
+    await send(chatId);
+    await chats.idle();
+    told = [];
+    const r = (await (await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Ещё' })).json()) as Sent;
+    expect(store.seen).toContain(r.agent.id);
+    expect(told).toEqual([
+      ['limit', 'alice', 'conn-1', 'person', expect.objectContaining({ amount: 1, period: 'day', reached: true })],
+    ]);
+  });
+
+  it('уведомления не записались — отправка и список чатов работают', async () => {
+    broken = true;
+    const chatId = await newChat();
+    const sent = await send(chatId);
+    expect((await readAll(chatId, sent.agent.id)).last.status).toBe('done');
+    await chats.idle();
+    const list = await get(ALICE, '/api/chats');
+    expect(list.status).toBe(200);
+    expect(await list.json()).toMatchObject({ chats: [{ id: chatId }], notifications: null });
+  });
+
+  it('агент и чат уведомлений — рядом с массивами; вторая страница чатов — без них', async () => {
+    const first = await newChat();
+    await newChat();
+    const agents = (await (await get(ALICE, '/api/agents')).json()) as { agents: { system: unknown }[]; notifications: unknown };
+    expect(agents.agents.map((a) => a.system)).toEqual([null]);
+    expect(agents.notifications).toMatchObject({ agent: { id: 'bot-alice', name: 'notifications', system: 'notifications' }, chatId: 'home-alice' });
+    const page = (await (await get(ALICE, '/api/chats?limit=1')).json()) as { chats: { id: string; unread: number; system: unknown }[]; nextCursor: string; notifications: unknown };
+    expect(page.chats[0]).toMatchObject({ unread: 0, system: null });
+    expect(page.notifications).toMatchObject({ chat: { id: 'home-alice', unread: 2, system: 'notifications', personal: false } });
+    const next = (await (await get(ALICE, `/api/chats?limit=1&cursor=${page.nextCursor}`)).json()) as object;
+    expect(next).toMatchObject({ chats: [{ id: first }] });
+    expect(next).not.toHaveProperty('notifications');
+  });
+
+  it('сообщение в чат уведомлений: 202 с готовым ответом кодом, модель не вызвана', async () => {
+    await get(ALICE, '/api/chats');
+    models.pickError = 'no-connection';
+    const r = await post(ALICE, '/api/chats/home-alice/messages', { text: 'Что это значит?' });
+    expect(r.status).toBe(202);
+    expect(await r.json()).toEqual({
+      person: { id: 'p', seq: 1 },
+      agent: { id: 'a', seq: 2, status: 'done', errorReason: null, provider: null, model: null, event: { code: 'chat.notifications-only', params: {} } },
+    });
+    expect(told).toEqual([['explain', 'alice', 'home-alice', 'Что это значит?']]);
+    expect(models.requests).toEqual([]);
+    expect((await post(BOB, '/api/chats/home-alice/messages', { text: 'x' })).status).toBe(404);
+  });
+
+  it('отказ шва system-agent — 409', async () => {
+    store.updateAgent = async () => fail('system-agent');
+    const r = await fetch(`${base}/api/agents/bot-alice`, { method: 'PATCH', body: '{"name":"x"}', headers: { ...cookie(ALICE), origin: base, 'Content-Type': 'application/json' } });
+    expect([r.status, await r.json()]).toEqual([409, { error: 'system-agent' }]);
+  });
+
+  it('PUT /read: отметка и счётчики; чужой чат — 404; неверный messageId — 400; без входа — 401', async () => {
+    const chatId = await newChat();
+    const all = await put(`/api/chats/${chatId}/read`, {});
+    expect([all.status, await all.json()]).toEqual([200, { unread: 0, counters: { answers: 3, system: 1 } }]);
+    expect((await put(`/api/chats/${chatId}/read`, { messageId: 'msg-1' })).status).toBe(200);
+    expect(told).toEqual([
+      ['readChat', 'alice', chatId, undefined],
+      ['readChat', 'alice', chatId, 'msg-1'],
+    ]);
+    expect((await put(`/api/chats/${chatId}/read`, {}, BOB)).status).toBe(404);
+    const bad = await put(`/api/chats/${chatId}/read`, { messageId: 5 });
+    expect([bad.status, await bad.json()]).toEqual([400, { error: 'bad-request', field: 'messageId' }]);
+    expect((await put(`/api/chats/${chatId}/read`, {}, 'nobody!')).status).toBe(401);
+    expect((await get(ALICE, `/api/chats/${chatId}/read`)).status).toBe(405);
   });
 });

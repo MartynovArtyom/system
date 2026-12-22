@@ -128,9 +128,14 @@ describe('маршруты входа', () => {
     await rm(webRoot, { recursive: true, force: true });
   });
 
+  /** Сработавшие пределы попыток входа (4.1): вид и введённая почта. */
+  let limited: [string, string | null][] = [];
   beforeEach(async () => {
     fake = fakeAuth();
-    server = createServer(createHandler(SHA, async () => true, createRoutes({ auth: fake.auth, people: unusedPeople, webRoot })));
+    limited = [];
+    server = createServer(
+      createHandler(SHA, async () => true, createRoutes({ auth: fake.auth, people: unusedPeople, webRoot, onSignInLimit: (kind, email) => limited.push([kind, email]) })),
+    );
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     return () => new Promise<void>((resolve) => server.close(() => resolve()));
@@ -263,6 +268,26 @@ describe('маршруты входа', () => {
     expect((await post('/api/auth/sign-in/email', { email: 'new@example.com', password })).status).toBe(429);
     expect((await post('/api/auth/login-code/verify', { code: '000000' })).status).toBe(429);
     expect((await post('/api/auth/sign-in/email', { email: 'new@example.com', password }, { 'cf-connecting-ip': '203.0.113.7' })).status).toBe(200);
+  });
+
+  it('сработавший предел попыток — событие с видом и введённой почтой; до предела событий нет (4.1)', async () => {
+    const at = (ip: string) => ({ 'cf-connecting-ip': ip });
+    const password = 'p'.repeat(16);
+    for (let i = 0; i < RULES.signIn.max; i++) await post('/api/auth/sign-in/email', { email: 'm@example.com', password }, at('203.0.113.1'));
+    for (let i = 0; i < RULES.signInCode.max; i++) await post('/api/auth/login-code/verify', { code: '000000' }, at('203.0.113.2'));
+    for (let i = 0; i < RULES.recoverPerIp.max; i++) await post('/api/recover/check', { code: 'BAD' }, at('203.0.113.3'));
+    for (let i = 0; i < RULES.signInPerIp.max; i++) await post('/api/auth/sign-in/email', { email: `u${i}@example.com`, password }, at('203.0.113.4'));
+    expect(limited).toEqual([]);
+    await post('/api/auth/sign-in/email', { email: 'm@example.com', password }, at('203.0.113.1'));
+    await post('/api/auth/login-code/verify', { code: '000000' }, at('203.0.113.2'));
+    await post('/api/recover/check', { code: 'BAD' }, at('203.0.113.3'));
+    await post('/api/auth/sign-in/email', { email: 'new@example.com', password }, at('203.0.113.4'));
+    expect(limited).toEqual([
+      ['password', 'm@example.com'],
+      ['code', null],
+      ['recovery', null],
+      ['address', null],
+    ]);
   });
 
   it('чужие адреса /api/* маршруты входа пропускают дальше', async () => {

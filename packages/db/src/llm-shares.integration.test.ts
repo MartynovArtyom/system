@@ -6,6 +6,7 @@
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { openDatabase, type Chats, type Database, type LlmConnections } from './index.js';
+import type { JournalRecord } from './journal.js';
 import { memoryJournal } from './memory-journal.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
@@ -53,6 +54,8 @@ describe.skipIf(url === '')('выдача своего подключения д
     const r = await llm.grant(owner, id, to.email);
     if (!r.ok) throw new Error(r.error);
   }
+  /** Записи журнала без создания агента уведомлений получателя (4.1: via system) — оно проверяется в своём тесте. */
+  const recorded = (): JournalRecord[] => journal.records.filter((r) => r.via?.kind !== 'system');
   const roles = async (who: Person): Promise<Record<string, string | null>> => Object.fromEntries((await llm.list(who)).map((c) => [c.id, c.role]));
   const spend = (who: Person, id: string, over: Partial<Parameters<LlmConnections['recordSpend']>[1]> = {}) =>
     llm.recordSpend(who, {
@@ -116,7 +119,7 @@ describe.skipIf(url === '')('выдача своего подключения д
     const id = await connection(anna, { provider: 'openai-compatible', defaultModel: 'own-model' });
     const r = await llm.grant(anna, id, `  ${boris.email.toUpperCase()} `);
     expect(r).toMatchObject({ ok: true, value: { created: true, share: { person: { id: boris.id, email: boris.email }, role: 'main', limitAmount: null } } });
-    expect(journal.records).toEqual([
+    expect(recorded()).toEqual([
       {
         action: 'llm-connection.shared',
         person: { id: anna.id, label: anna.email },
@@ -151,7 +154,7 @@ describe.skipIf(url === '')('выдача своего подключения д
     expect(await llm.grant(boris, id, vera.email)).toEqual({ ok: false, error: 'forbidden' });
     expect(await llm.grant(vera, id, boris.email)).toEqual({ ok: false, error: 'not-found' });
     expect(await llm.grant(MASTER, id, vera.email)).toEqual({ ok: false, error: 'not-found' });
-    expect(journal.records.map((r) => r.action)).toEqual(['llm-connection.shared']);
+    expect(recorded().map((r) => r.action)).toEqual(['llm-connection.shared']);
   });
 
   it('получатель не меняет и не удаляет чужое — forbidden; посторонний — not-found; ничего не записано', async () => {
@@ -271,6 +274,10 @@ describe.skipIf(url === '')('выдача своего подключения д
     const boris = await user('boris');
     const id = await connection(anna);
     await granted(anna, id, boris);
+    // Вещи человека держат его строку (3.1); агент и чат уведомлений (4.1) — тоже его вещи.
+    await admin.query('DELETE FROM "chat" WHERE "ownerId" = $1', [boris.id]);
+    await admin.query('DELETE FROM "agent" WHERE "ownerId" = $1', [boris.id]);
+    await admin.query('DELETE FROM "thing" WHERE "authorId" = $1', [boris.id]);
     await admin.query('DELETE FROM "user" WHERE "id" = $1', [boris.id]);
     expect(await llm.shares(anna, id, new Date())).toMatchObject({ ok: true, value: { shares: [] } });
   });

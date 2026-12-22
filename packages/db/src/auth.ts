@@ -7,6 +7,7 @@ import { betterAuth } from 'better-auth';
 import { APIError } from 'better-auth/api';
 import { hashPassword, verifyPassword } from 'better-auth/crypto';
 import type { FieldChange, Journal, JournalActor } from './journal.js';
+import { ensureNotifications, notifySystem } from './notifications.js';
 import { loginCodePlugin, totpEnabled, type OnBadLoginCode } from './login-code.js';
 
 /** Пароль: не короче 12 знаков, без правил состава (ASVS 5.0, уровень 2; решение тимлида в 1.3). */
@@ -309,6 +310,12 @@ export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth>
    */
   const recordSignIn: BeforeSessionCreate = async ({ userId }, path) => {
     if ((path === '/sign-in/email' || path === '/callback/:id') && (await totpEnabled(pool))) return;
+    // Агент уведомлений есть с первого входа (Т14.04). Не создался — вход идёт: его создаст первое обращение.
+    try {
+      await ensureNotifications(pool, journal, { id: userId, email: await emailOf(userId) });
+    } catch {
+      console.error('уведомления: агент при входе не создан');
+    }
     await journal.record({
       action: 'auth.sign-in',
       person: { id: userId, label: await emailOf(userId) },
@@ -519,6 +526,7 @@ export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth>
           object: { type: 'user', id },
           change: { access: { before: 'lost', after: 'recovering' }, backup: { before: 'valid', after: 'replaced' } },
         });
+        await notifySystem(client, journal, { id, email: await emailOf(id, client) }, 'security.recovery-code', { cause: 'recovered' });
         return id;
       });
       if (userId === undefined) return { ok: false };
@@ -644,6 +652,7 @@ export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth>
           object: { type: 'user', id },
           change: { backup: { before: 'valid', after: 'replaced' } },
         });
+        await notifySystem(client, journal, { id, email: await emailOf(id, client) }, 'security.recovery-code', { cause: 'revoked' });
         return id;
       });
       return masterId === undefined ? null : code;
