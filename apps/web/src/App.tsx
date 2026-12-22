@@ -1,4 +1,5 @@
 import { AGENT_PREFIX, AgentScreen } from './agents';
+import { AccessScreen, ACCESS_PATH, CATEGORIES_PATH } from './base-access';
 import { DATA_PATH, DataScreen } from './backups';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { getBrand, getMe, getTiles, NotSignedIn, postLoginLanguage, putLanguage, putTiles, type Brand, type Me } from './api';
@@ -15,6 +16,7 @@ import { PRICES_PATH } from './llm-limits';
 import { NotificationsProvider } from './notifications-context';
 import { INVITE_PREFIX, InviteScreen, PEOPLE_PATH, PeopleScreen } from './people/screens';
 import { replace, usePath } from './router';
+import { ROLE_PREFIX, ROLES_PATH, RolesScreen } from './roles';
 import {
   AppearanceScreen,
   CabinetScreen,
@@ -42,6 +44,8 @@ function initialLang(): Lang {
   return isLang(fromPage) ? fromPage : FALLBACK_LANG;
 }
 
+const setsAccess = (me: Me): boolean => me.canOpenSystem || me.rights?.grantAccess === true;
+
 function route(path: string, me: Me): ReactNode {
   switch (path) {
     case '/home':
@@ -63,7 +67,15 @@ function route(path: string, me: Me): ReactNode {
       return <SettingsScreen tab="models" />;
     case '/system':
       // У роли без права раздела нет (Т04.11): адрес ведёт на главный экран.
-      return me.canOpenSystem ? <SystemScreen /> : null;
+      return setsAccess(me) ? <SystemScreen /> : null;
+    case ROLES_PATH:
+      // Э82 (карточка 5.3): роли создаёт и меняет только Мастер.
+      return me.canOpenSystem ? <RolesScreen /> : null;
+    case ACCESS_PATH:
+      // Э83 (карточка 5.3): Мастер и роль с правом задавать доступ (Т11.16–Т11.18).
+      return setsAccess(me) ? <AccessScreen /> : null;
+    case CATEGORIES_PATH:
+      return setsAccess(me) ? <AccessScreen tab="categories" /> : null;
     case PEOPLE_PATH:
       return me.canOpenSystem ? <PeopleScreen /> : null;
     case '/system/security':
@@ -83,6 +95,7 @@ function route(path: string, me: Me): ReactNode {
       // Э87: право на журнал на этапе 2 — у Мастера (проверка — в ядре, здесь только экран).
       return me.canOpenSystem ? <JournalScreen /> : null;
   }
+  if (path.startsWith(ROLE_PREFIX) && path.length > ROLE_PREFIX.length && me.canOpenSystem) return <RolesScreen id={path.slice(ROLE_PREFIX.length)} />;
   // Э24 чат с агентом (карточка 3.5): свой чат по адресу; чужой и несуществующий — экран «не найдено».
   if (path.startsWith(CHAT_PREFIX) && path.length > CHAT_PREFIX.length && !path.slice(CHAT_PREFIX.length).includes('/')) {
     return <ChatScreen id={decodeURIComponent(path.slice(CHAT_PREFIX.length))} />;

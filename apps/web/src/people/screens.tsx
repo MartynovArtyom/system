@@ -3,6 +3,10 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { useApp } from '../app-context';
 import { AFTER_SIGN_IN, Card, LOGIN_PATH } from '../auth/screens';
+import { accessFail, roleName, type AccessFail } from '../access-model';
+import { getRoles, putPersonRole, type Role } from '../api';
+import { AccessError } from '../roles';
+import { signedOut } from '../notifications-context';
 import { t, type Key, type Lang } from '../i18n';
 import { Page } from '../layout';
 import { navigate } from '../router';
@@ -27,6 +31,18 @@ export function PeopleScreen(): ReactNode {
     });
   }, []);
   useEffect(load, [load]);
+  // Роли для выбора (карточка 5.3; Т11.25): без них остаётся имя роли без выбора.
+  const [roles, setRoles] = useState<Role[]>([]);
+  const [rolesFail, setRolesFail] = useState<AccessFail | null>(null);
+  useEffect(() => {
+    let alive = true;
+    getRoles()
+      .then((list) => alive && setRoles(list.filter((r) => r.builtin !== 'master')))
+      .catch((err: unknown) => alive && !signedOut(err) && setRolesFail(accessFail(err)));
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   return (
     <Page testId="system-people" title={tr('peopleTitle')} back={{ fallback: '/system', crumbs: [SYSTEM_CRUMB, { label: 'peopleTitle' }] }}>
@@ -38,12 +54,19 @@ export function PeopleScreen(): ReactNode {
             {tr('loadError')}
           </p>
         )}
+        <AccessError fail={rolesFail} testId="people-roles-error" />
         {list && (
           <ul className="list" data-testid="people-list">
             {list.people.map((p) => (
-              <li key={p.id} data-testid="people-person">
-                {p.email}
-                {p.isMaster && <span className="hint"> · {tr('peopleMaster')}</span>}
+              <li key={p.id} className="people-person" data-testid="people-person">
+                <span className="access-name">{p.email}</span>
+                {p.isMaster ? (
+                  <span className="hint" data-testid="people-role" data-role={p.role?.id}>
+                    {tr('peopleMaster')}
+                  </span>
+                ) : (
+                  <PersonRole person={p} roles={roles} />
+                )}
               </li>
             ))}
           </ul>
@@ -65,6 +88,63 @@ export function PeopleScreen(): ReactNode {
         </section>
       )}
     </Page>
+  );
+}
+
+/** Роль человека: меняется на месте, действует со следующего его запроса. */
+function PersonRole({ person, roles }: { person: PeopleList['people'][number]; roles: Role[] }): ReactNode {
+  const { tr, lang } = useApp();
+  const [roleId, setRoleId] = useState(person.role?.id ?? '');
+  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [fail, setFail] = useState<AccessFail | null>(null);
+
+  async function change(next: string): Promise<void> {
+    const was = roleId;
+    setRoleId(next);
+    setBusy(true);
+    setSaved(false);
+    setFail(null);
+    try {
+      await putPersonRole(person.id, next);
+      setSaved(true);
+    } catch (err) {
+      setRoleId(was);
+      if (!signedOut(err)) setFail(accessFail(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (roles.length === 0) return person.role ? <span className="hint">{roleName(person.role, lang)}</span> : null;
+  return (
+    <>
+      <select
+        data-testid="people-role"
+        data-role={roleId}
+        aria-label={`${tr('peopleRole')}: ${person.email}`}
+        value={roleId}
+        disabled={busy}
+        onChange={(e) => void change(e.target.value)}
+      >
+        {!roles.some((r) => r.id === roleId) && (
+          <option value={roleId} disabled>
+            {tr('peopleRoleNone')}
+          </option>
+        )}
+        {roles.map((r) => (
+          <option key={r.id} value={r.id}>
+            {roleName(r, lang)}
+          </option>
+        ))}
+      </select>
+      {saved && (
+        <span role="status" data-testid="people-role-saved">
+          {tr('saved')}
+        </span>
+      )}
+      <AccessError fail={fail} testId="people-role-error" />
+    </>
   );
 }
 

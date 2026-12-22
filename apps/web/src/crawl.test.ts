@@ -16,7 +16,7 @@ import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
-const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/desk', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/cabinet/settings/models', '/system', '/system/appearance'];
+const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/desk', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/cabinet/settings/models', '/system', '/system/appearance', '/system/roles', '/system/access', '/system/access/categories'];
 const CLICKABLE = 'a[href], button, [role="menuitem"]';
 
 /** Журнал с одной записью (карточка 2.2): у экрана Э87 есть что открыть. Право проверяют тесты сервера и ядра. */
@@ -220,6 +220,24 @@ async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicke
       : path === '/api/notifications'
         ? { notifications: [answer], nextCursor: null }
         : { counters: { answers: 0, system: 0 } };
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+  });
+  // Роли и категории (5.3): роли коробки и одна своя, категория с подкатегорией; правки сервер принимает, списки те же.
+  await context.route(/\/api\/(system\/roles|categories)(\/.*)?(\?.*)?$/, (route) => {
+    const path = new URL(route.request().url()).pathname;
+    const method = route.request().method();
+    if (method === 'DELETE') return route.fulfill({ status: 204 });
+    const rights = { createCategories: false, assignCategories: false, grantAccess: false, securityNotices: false };
+    const role = { id: 'e0000000-0000-4000-8000-000000000003', builtin: null, name: 'Sales', people: 0, rights, upload: ['file'], categoryIds: [], uploadCategoryIds: [] };
+    const roles = [
+      { ...role, id: 'e0000000-0000-4000-8000-000000000001', builtin: 'master', people: 1 },
+      { ...role, id: 'e0000000-0000-4000-8000-000000000002', builtin: 'user' },
+      role,
+    ];
+    const category = { id: 'f0000000-0000-4000-8000-000000000001', name: 'Reports', parentId: null as string | null, visibility: null, own: true, canAssign: true, canCreateSub: true, canEdit: true };
+    const categories = [category, { ...category, id: 'f0000000-0000-4000-8000-000000000002', name: 'Weekly', parentId: category.id }];
+    const list = path.endsWith('/people') ? [] : path.startsWith('/api/categories') ? categories : roles;
+    const body = method === 'GET' ? { items: list } : path.startsWith('/api/categories') ? category : role;
     return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
   });
   const page = await context.newPage();

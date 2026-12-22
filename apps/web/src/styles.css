@@ -369,3 +369,51 @@ a.service-head { color: var(--text); text-decoration: none; box-sizing: border-b
   /* Не поместилось всё (низкий экран, открытый выбор модели): поле остаётся над полосой, остальное прокручивается под ним. */
   .page .chat > .chat-compose { position: sticky; bottom: var(--bottom-bar); background: var(--bg); padding-bottom: 8px; }
 }
+
+/* Карточка 5.3: роли (Э82), доступ к базе (Э83), роль у человека (Э81). */
+.check { display: flex; gap: 8px; align-items: flex-start; min-width: 0; }
+.check input { flex: none; width: 18px; height: 18px; margin: 1px 0 0; }
+.check .hint { display: block; }
+.access-name { overflow-wrap: anywhere; min-width: 0; }
+.access-form { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: end; min-width: 0; }
+.access-form h2, .access-form .hint, .access-form .save-error { flex-basis: 100%; margin: 0; }
+.access-form .field { flex: 1 1 200px; margin-bottom: 0; min-width: 0; }
+.access-form input, .access-form select, .access-role-pick select, .people-person select, .category .field select { font: inherit; width: 100%; box-sizing: border-box; min-height: 36px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); color: var(--text); }
+.access-checks { border: 0; padding: 0; margin: 12px 0; min-width: 0; display: grid; gap: 8px; }
+.access-checks legend { padding: 0; margin-bottom: 8px; color: var(--text-muted); font-size: var(--fs-s); }
+.roles-side { display: grid; gap: 16px; min-width: 0; }
+.roles-side li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
+.role-page > h2:first-child { margin-top: 0; font-size: var(--fs-xl); color: var(--text); overflow-wrap: anywhere; }
+.role-page [data-testid='role-access-summary'] { overflow-wrap: anywhere; }
+.role-delete { flex-wrap: wrap; overflow-wrap: anywhere; }
+.access-role-pick { display: none; }
+.access-matrix { border-collapse: collapse; }
+.access-matrix th, .access-matrix td { text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid var(--border); font-weight: 400; min-width: 120px; overflow-wrap: anywhere; }
+.access-matrix thead th { font-weight: 600; }
+.access-matrix tbody th { min-width: 200px; }
+.access-matrix th .access-name { display: block; }
+.access-matrix .marked { background: var(--surface); box-shadow: inset 2px 0 0 var(--accent), inset -2px 0 0 var(--accent); }
+.access-uploads { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; align-items: start; }
+.access-upload { background: var(--surface); }
+.access-upload.marked { border-color: var(--accent); }
+.access-upload h3, .category h3 { margin: 0 0 8px; font-size: var(--fs-l); overflow-wrap: anywhere; }
+.access-upload p { margin: 8px 0 0; overflow-wrap: anywhere; }
+.access-kinds { display: flex; flex-wrap: wrap; gap: 8px 24px; }
+.category { background: var(--surface); display: grid; gap: 12px; }
+.category > * { min-width: 0; margin-top: 0; }
+.category .hint { overflow-wrap: anywhere; }
+.people-person { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.people-person select { width: auto; max-width: 100%; }
+.people-person .save-error { flex-basis: 100%; margin: 0; }
+@media (max-width: 640px) {
+  .roles.one .roles-side { display: none; }
+  .roles:not(.one) .comp-main { display: none; }
+  .access-role-pick { display: flex; }
+  .access-matrix { width: 100%; }
+  .access-matrix th, .access-matrix td { min-width: 0; padding: 8px 4px; }
+  .access-matrix tbody th { min-width: 0; width: 60%; }
+  .access-matrix thead [data-role]:not(.current), .access-matrix td:not(.current) { display: none; }
+  .access-upload:not(.current) { display: none; }
+  .check { min-height: 44px; align-items: center; }
+  .access-form input:not([type='checkbox']), .access-form select, .access-role-pick select, .people-person select, .category .field select { min-height: 44px; }
+}

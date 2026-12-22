@@ -1309,10 +1309,10 @@ function MessageView({
   /** Имена файлов показанной переписки: сервер называет непрочитанные файлы по id. */
   fileNames: ReadonlyMap<string, string>;
 }): ReactNode {
-  const { tr, lang } = useApp();
+  const { tr, lang, me } = useApp();
   const agent = m.role === "agent";
   const system = m.role === "system";
-  const link = m.event ? eventLink(m.event.code) : null;
+  const link = m.event ? eventLink(m.event.code, me.canOpenSystem) : null;
   const reason = m.status === "error" ? chatReason(m.error) : null;
   // Другая модель поможет и при её отказе, и когда нынешняя не читает приложенный файл (5.17).
   const canSwitch =
