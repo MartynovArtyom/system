@@ -45,6 +45,7 @@ export const JOURNAL_ACTIONS = [
   'llm-price.deleted',
   'thing.created',
   'chat.model-changed',
+  'agent.changed',
   'thing.changed',
   'thing.access-granted',
   'thing.access-revoked',
@@ -58,6 +59,7 @@ export const JOURNAL_ACTIONS = [
   'personal-key.foreign',
   'backup.completed',
   'backup.failed',
+  'memory.read',
 ] as const;
 export type JournalAction = (typeof JOURNAL_ACTIONS)[number];
 
@@ -89,7 +91,18 @@ export interface JournalRecord {
    * Секреты сюда не попадают (см. sanitizeChange).
    */
   readonly change?: Readonly<Record<string, FieldChange>>;
+  /**
+   * Где в переписке родилось действие (3.16, Т13.05): чат и, если известно, сообщение. Не uuid — места нет.
+   * Наружу отдаётся только тому, кто открывает переписку этого чата (PlaceAccess).
+   */
+  readonly place?: { readonly chatId: string; readonly messageId?: string | null };
 }
+
+/** Место записи для смотрящего (3.16): открыто — с id; закрыто — без id (Т13.06); места нет — null. */
+export type JournalPlace = { readonly open: true; readonly chatId: string; readonly messageId: string | null } | { readonly open: false };
+
+/** Каким чатам из списка смотрящий открывает переписку (правило чтения сообщений чата). */
+export type PlaceAccess = (viewer: JournalViewer, chatIds: readonly string[]) => Promise<ReadonlySet<string>>;
 
 /** Кто действует: человек, вошедший в Систему (для записей «кто», Т13.01). */
 export interface JournalActor {
@@ -109,6 +122,8 @@ export interface JournalEntry {
   readonly object: { readonly type: string; readonly id: string | null } | null;
   /** Что изменилось: поля «было → стало» (коды и введённые значения; фразу собирает экран). */
   readonly change: Readonly<Record<string, FieldChange>>;
+  /** Место в переписке (3.16): чтение журнала отдаёт его всегда (null — места нет); необязательно в типе для подмен. */
+  readonly place?: JournalPlace | null;
 }
 
 export interface JournalQuery {
@@ -241,11 +256,14 @@ interface Row {
   object_type: string | null;
   object_id: string | null;
   change: Record<string, FieldChange>;
+  place_chat_id: string | null;
+  place_message_id: string | null;
 }
 
-const COLUMNS = 'id, at, action, person_id, person_label, actor_kind, actor_id, actor_label, object_type, object_id, change';
+const COLUMNS =
+  'id, at, action, person_id, person_label, actor_kind, actor_id, actor_label, object_type, object_id, change, place_chat_id, place_message_id';
 
-function toEntry(r: Row): JournalEntry {
+function toEntry(r: Row, opened: ReadonlySet<string>): JournalEntry {
   return {
     id: r.id,
     when: r.at.toISOString(),
@@ -255,6 +273,12 @@ function toEntry(r: Row): JournalEntry {
     via: r.actor_kind === 'person' ? null : { kind: r.actor_kind, id: r.actor_id, label: r.actor_label },
     object: r.object_type === null ? null : { type: r.object_type, id: r.object_id },
     change: r.change,
+    place:
+      r.place_chat_id === null
+        ? null
+        : opened.has(r.place_chat_id)
+          ? { open: true, chatId: r.place_chat_id, messageId: r.place_message_id }
+          : { open: false },
   };
 }
 
@@ -262,9 +286,16 @@ function toEntry(r: Row): JournalEntry {
 export type JournalAccess = (viewer: JournalViewer) => Promise<boolean>;
 
 /** Журнал поверх пула учётной записи приложения в базе журнала. */
-export function createJournal(pool: pg.Pool, canRead: JournalAccess): Journal {
+export function createJournal(pool: pg.Pool, canRead: JournalAccess, placeAccess?: PlaceAccess): Journal {
   async function check(viewer: JournalViewer): Promise<void> {
     if (!(await canRead(viewer))) throw new JournalForbiddenError();
+  }
+
+  /** Записи для смотрящего: места открыты только в чатах, переписку которых он читает; без правила — все закрыты. */
+  async function entries(viewer: JournalViewer, rows: readonly Row[]): Promise<JournalEntry[]> {
+    const ids = [...new Set(rows.map((r) => r.place_chat_id).filter((x): x is string => x !== null))];
+    const opened = ids.length > 0 && placeAccess ? await placeAccess(viewer, ids) : new Set<string>();
+    return rows.map((r) => toEntry(r, opened));
   }
 
   return {
@@ -273,10 +304,14 @@ export function createJournal(pool: pg.Pool, canRead: JournalAccess): Journal {
       const label = clip(entry.person.label, MAX_LABEL);
       if (label === '') throw new Error('журнал: у записи нет человека (Т13.01)');
       const personId = entry.person.id !== null && isUuid(entry.person.id) ? entry.person.id : null;
+      // Место — только uuid; сообщение без чата не бывает.
+      const placeChat = entry.place && isUuid(entry.place.chatId) ? entry.place.chatId : null;
+      const placeMessage = placeChat !== null && typeof entry.place?.messageId === 'string' && isUuid(entry.place.messageId) ? entry.place.messageId : null;
       try {
         const r = await pool.query<{ id: string }>(
-          `INSERT INTO journal_entry (action, person_id, person_label, actor_kind, actor_id, actor_label, object_type, object_id, change)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+          `INSERT INTO journal_entry (action, person_id, person_label, actor_kind, actor_id, actor_label, object_type, object_id, change,
+             place_chat_id, place_message_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
           [
             entry.action,
             personId,
@@ -287,6 +322,8 @@ export function createJournal(pool: pg.Pool, canRead: JournalAccess): Journal {
             entry.object ? clip(entry.object.type, 100) : null,
             entry.object ? clip(entry.object.id, MAX_LABEL) : null,
             JSON.stringify(sanitizeChange(entry.change)),
+            placeChat,
+            placeMessage,
           ],
         );
         const id = r.rows[0]?.id;
@@ -318,7 +355,7 @@ export function createJournal(pool: pg.Pool, canRead: JournalAccess): Journal {
          LIMIT $6 OFFSET $7`,
         [search, who, action, from, to, pageSize, (page - 1) * pageSize],
       );
-      return { entries: r.rows.map(toEntry), total: Number(r.rows[0]?.total ?? 0), page, pageSize };
+      return { entries: await entries(viewer, r.rows), total: Number(r.rows[0]?.total ?? 0), page, pageSize };
     },
 
     async get(viewer, id) {
@@ -326,7 +363,7 @@ export function createJournal(pool: pg.Pool, canRead: JournalAccess): Journal {
       if (!isUuid(id)) return null;
       const r = await pool.query<Row>(`SELECT ${COLUMNS} FROM journal_entry WHERE id = $1`, [id]);
       const row = r.rows[0];
-      return row ? toEntry(row) : null;
+      return row ? ((await entries(viewer, [row]))[0] ?? null) : null;
     },
 
     async isReady() {
@@ -449,6 +486,7 @@ export async function openJournalStore(
   canRead: JournalAccess,
   options: JournalOptions = {},
   log: (message: string) => void = (m) => console.log(m),
+  placeAccess?: PlaceAccess,
 ): Promise<Journal> {
   const database = options.database ?? JOURNAL_DATABASE;
   if (!IDENT.test(database)) throw new Error(`журнал: плохое имя базы ${JSON.stringify(database)}`);
@@ -545,5 +583,5 @@ export async function openJournalStore(
     await pool.end().catch(() => undefined);
     throw startError(`учётная запись ${appRole} не читает журнал`, err);
   }
-  return createJournal(pool, canRead);
+  return createJournal(pool, canRead, placeAccess);
 }

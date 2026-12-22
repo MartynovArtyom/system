@@ -19,3 +19,5 @@
 1797240000000_chat_model_choice
 1797250000000_llm_spend
 1797260000000_llm_shares
+1797270000000_chat_memory
+1797280000000_agent_prompt

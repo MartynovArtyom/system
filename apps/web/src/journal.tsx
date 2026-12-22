@@ -32,6 +32,7 @@ export const JOURNAL_ACTIONS = [
   'llm-price.deleted',
   'thing.created',
   'chat.model-changed',
+  'agent.changed',
   'thing.changed',
   'thing.access-granted',
   'thing.access-revoked',
@@ -45,6 +46,7 @@ export const JOURNAL_ACTIONS = [
   'personal-key.foreign',
   'backup.completed',
   'backup.failed',
+  'memory.read',
 ] as const;
 
 /**
@@ -119,6 +121,12 @@ export const JOURNAL_FIELDS = [
   'tierOutput',
   'tierCachedInput',
   'tierCacheWrite',
+  // Обращение модели к инструменту «достать запись» (3.13): ссылка на запись (как есть) и итог.
+  'ref',
+  'result',
+  // Агент (3.14): подсказка — только отметка «есть / нет» (текст личный), источник переноса — id агента.
+  'prompt',
+  'source',
 ] as const;
 export const JOURNAL_VALUES = [
   'none',
@@ -172,6 +180,8 @@ export const JOURNAL_VALUES = [
   'share-revoked',
   'day',
   'month',
+  'found',
+  'denied',
 ] as const;
 export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection', 'llm-price'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */

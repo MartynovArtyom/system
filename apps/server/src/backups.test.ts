@@ -661,6 +661,18 @@ describe('команда restore: порядок «проверки базы →
     }
   });
 
+  it('сбой ключей — команда выводит текст ошибки хранилища целиком (карточка 2.25)', async () => {
+    const detail = 'ответ 400: cannot unseal: invalid key; *** hidden; a fairly long reason text for the operator';
+    const s = steps({ restoreKeys: async () => Promise.reject(new KeysRestoreFailedError('open', detail)) });
+    const q = quiet();
+    try {
+      expect(await restoreMain(['--from', await pairFiles()], env, s)).toBe(EXIT.keysFailed);
+      expect(q.text()).toContain(`ключи не подняты: хранилище ключей не поднято (шаг open): ${detail}; база не тронута`);
+    } finally {
+      q.restore();
+    }
+  });
+
   it('отказ по базе (не пустая, работает сервер) — до подъёма ключей: хранилище не тронуто', async () => {
     for (const [reason, code] of [
       ['not-empty', EXIT.notEmpty],
