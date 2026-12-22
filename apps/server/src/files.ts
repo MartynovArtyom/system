@@ -2,13 +2,15 @@
 // Т16.09–Т16.12, Т04.05; договор #250 7944301976, решение 7944321067, уточнения 7944461665).
 // Право, запись и журнал — шов files.ts (@system/db), байты — FileStore; здесь HTTP, порядок записи и пределы.
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { FILE_LIMITS, type FileAccess, type FileError, type FilePart, type Files, type JobQueue, type JournalActor, type StoredFile } from '@system/db';
+import { setTimeout as pause } from 'node:timers/promises';
+import { FILE_LIMITS, type FileError, type FilePart, type Files, type JobQueue, type JournalActor, type FileState, type StoredFile } from '@system/db';
 import type { WhoAmI } from './auth.js';
-import { openBytes, sealBytes, sealedSize } from './file-cipher.js';
-import type { FileStore } from './file-store.js';
+import { sealBytes, sealedSize } from './file-cipher.js';
+import { plainBytes, type FileStore } from './file-store.js';
 import { TEXTUAL, VIEWABLE, typeDetector } from './file-type.js';
 import { HttpError, seamThrown, sendJson } from './http.js';
 import { RateLimiter, RULES } from './rate-limit.js';
+import type { Quarantine } from './upload-quarantine.js';
 
 export const FILES_API = '/api/files';
 
@@ -31,24 +33,22 @@ export const UPLOAD_LIMITS = {
   modelFileChars: 100_000,
   /** Знаков всех файлов в одном запросе к модели. */
   modelTotalChars: 200_000,
+  /** Столько ответ агента ждёт проверку приложенного файла; дальше файл уходит ссылкой (5.8, решение #265 7947538156, п. 3). */
+  checkWaitMs: 15_000,
 } as const;
 
 /** Задание уборки: файлы без записи и недописанные старше суток. */
 export const CLEANUP_JOB = 'files.cleanup';
 export const CLEANUP_AT_UTC = '04:30';
 const DAY_MS = 24 * 60 * 60_000;
-const STUCK_MS = 60 * 60_000;
-
-/** Проверка файла до того, как он станет виден другим. Карточка 5.8 подставит сюда свою. */
-export type FileCheck = (id: string) => Promise<'ready' | 'quarantined'>;
-const NO_CHECK: FileCheck = async () => 'ready';
 
 export interface FileRoutesOptions {
   readonly whoAmI: WhoAmI;
   /** Без шва и хранилища адреса отвечают 503. */
   readonly files?: Files | undefined;
   readonly store?: FileStore | undefined;
-  readonly check?: FileCheck;
+  /** Файл принят — проверить (5.8). */
+  readonly onUploaded?: (() => void) | undefined;
 }
 
 export type FileRoutes = (req: IncomingMessage, res: ServerResponse, path: string, method: string) => Promise<void>;
@@ -68,7 +68,12 @@ function allow(method: string, allowed: readonly string[]): void {
   if (!allowed.includes(method)) throw new HttpError(405, { error: 'method' }, { Allow: allowed.join(', ') });
 }
 
-const uploadedJson = (f: StoredFile) => ({ id: f.id, name: f.name, sizeBytes: f.sizeBytes, mime: f.mime, state: f.state, createdAt: f.createdAt.toISOString() });
+export type OutwardState = 'processing' | 'ready' | 'failed';
+/**
+ * Состояние наружу (5.8): загрузивший видит «обрабатывается» и «не загрузился» — о проверке ответ не говорит (Т17.24).
+ */
+const OUTWARD: Record<FileState, OutwardState> = { checking: 'processing', ready: 'ready', quarantined: 'failed' };
+const uploadedJson = (f: StoredFile) => ({ id: f.id, name: f.name, sizeBytes: f.sizeBytes, mime: f.mime, state: OUTWARD[f.state], createdAt: f.createdAt.toISOString() });
 const fileJson = (f: StoredFile) => ({ ...uploadedJson(f), authorId: f.authorId, source: f.source, chatId: f.chatId });
 
 /** Имя для Content-Disposition: ASCII-замена и точное имя по RFC 5987. */
@@ -78,13 +83,6 @@ export function disposition(kind: 'attachment' | 'inline', raw: string): string 
   const plain = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\%]/g, '_');
   const exact = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
   return `${kind}; filename="${plain}"; filename*=UTF-8''${exact}`;
-}
-
-/** Байты файла открытым текстом; файла нет или размер не тот — null. */
-async function plainBytes(store: FileStore, access: FileAccess): Promise<AsyncIterable<Uint8Array> | null> {
-  const { file, key } = access;
-  if ((await store.size(file.id)) !== (key === null ? file.sizeBytes : sealedSize(file.sizeBytes))) return null;
-  return key === null ? store.read(file.id) : openBytes(store.read(file.id), key, file.id);
 }
 
 /**
@@ -106,7 +104,6 @@ function refuseEarly(req: IncomingMessage): void {
 }
 
 export function createFileRoutes(options: FileRoutesOptions): FileRoutes {
-  const check = options.check ?? NO_CHECK;
   const limit = new RateLimiter(RULES.fileUpload);
   const uploading = new Map<string, number>();
 
@@ -170,9 +167,9 @@ export function createFileRoutes(options: FileRoutesOptions): FileRoutes {
         await store.remove(ticket.id).catch(() => undefined);
         throw err;
       }
-      const state = await check(file.id);
-      await files.settle(file.id, state);
-      sendJson(res, 201, uploadedJson({ ...file, state }));
+      // Файл уже на месте, но видит его только автор: другим и модели он откроется после проверки (Т17.14).
+      options.onUploaded?.();
+      sendJson(res, 201, uploadedJson(file));
     } finally {
       const n = (uploading.get(actor.id) ?? 1) - 1;
       if (n <= 0) uploading.delete(actor.id);
@@ -185,7 +182,7 @@ export function createFileRoutes(options: FileRoutesOptions): FileRoutes {
     const got = await files.access(actor, id);
     if (!got.ok) fail(got.error);
     const { file } = got.value;
-    const bytes = await plainBytes(store, got.value);
+    const bytes = await plainBytes(store, file, got.value.key);
     if (bytes === null) throw new HttpError(503, { error: 'file-missing' });
     const it = bytes[Symbol.asyncIterator]();
     // Первый кусок — до заголовков: испорченный личный файл отвечает ошибкой, а не пустым «200».
@@ -289,19 +286,24 @@ export interface ModelFile {
 
 /** Что нужно от файлов серверу чата. */
 export interface ChatFiles {
-  /** Части сообщения для этих файлов, в том же порядке; хоть один не из этого чата, закрыт или не готов — null. */
+  /** Части сообщения для этих файлов, в том же порядке; хоть один не из этого чата, закрыт или пойман — null.
+   * Свой файл, который ещё проверяется, приложить можно. */
   attach(actor: JournalActor, chatId: string, ids: readonly string[]): Promise<FilePart[] | null>;
   /**
    * Содержимое малых текстовых файлов чата для запроса к модели. parts — от самых новых: они первыми занимают общий
    * предел. Права проверяются здесь, на каждый запрос: удалённый или закрытый файл содержимым не уходит.
    */
   texts(actor: JournalActor, chatId: string, parts: readonly FilePart[]): Promise<Map<string, string>>;
+  /** Состояния файлов ленты для этого человека (5.8); не открыт ему или удалён — id нет. */
+  states(actor: JournalActor, ids: readonly string[]): Promise<Map<string, OutwardState>>;
+  /** Подождать, пока файлы проверятся, но не дольше срока; остановка ответа — раньше. */
+  checked(parts: readonly FilePart[], signal: AbortSignal): Promise<void>;
 }
 
-export function createChatFiles(files: Files, store: FileStore): ChatFiles {
+export function createChatFiles(files: Files, store: FileStore, waitMs: number = UPLOAD_LIMITS.checkWaitMs): ChatFiles {
   return {
     async attach(actor, chatId, ids) {
-      const found = await files.ofChat(actor, chatId, ids);
+      const found = await files.ofChat(actor, chatId, ids, true);
       const out: FilePart[] = [];
       for (const id of ids) {
         const f = found.get(id.toLowerCase())?.file;
@@ -324,7 +326,7 @@ export function createChatFiles(files: Files, store: FileStore): ChatFiles {
         // Та же граница для остатка общего предела — чтобы не читать файл зря.
         if (left <= 0 || access.file.sizeBytes > left * 3) continue;
         try {
-          const bytes = await plainBytes(store, access);
+          const bytes = await plainBytes(store, access.file, access.key);
           if (bytes === null) continue;
           const chunks: Uint8Array[] = [];
           for await (const c of bytes) chunks.push(c);
@@ -339,17 +341,30 @@ export function createChatFiles(files: Files, store: FileStore): ChatFiles {
       }
       return out;
     },
+
+    async states(actor, ids) {
+      return new Map([...(await files.statesFor(actor, ids))].map(([id, s]) => [id, OUTWARD[s]]));
+    },
+
+    async checked(parts, signal) {
+      const until = Date.now() + waitMs;
+      const ids = parts.map((p) => p.fileId);
+      while (!signal.aborted && ids.length > 0) {
+        if (![...(await files.statesOf(ids)).values()].includes('checking') || Date.now() >= until) return;
+        await pause(250, undefined, { signal }).catch(() => undefined);
+      }
+    },
   };
 }
 
 // ---- Уборка ----
 
 /**
- * Ночная уборка: файлы без записи в базе старше суток (загрузка оборвалась между диском и базой), недописанные и
- * файлы, застрявшие в проверке после перезапуска. Удалённые человеком файлы запись имеют и не трогаются (этап 10).
+ * Ночная уборка: файлы без записи в базе старше суток (загрузка оборвалась между диском и базой) и недописанные;
+ * байты пойманных, которые не успели переехать в карантин (5.8), переезжают. Удалённые человеком файлы запись имеют и не трогаются (этап 10).
  */
-export async function cleanupFiles(files: Files, store: FileStore, check: FileCheck = NO_CHECK, signal?: AbortSignal): Promise<{ orphans: number; unfinished: number }> {
-  for (const id of await files.stuck(STUCK_MS)) await files.settle(id, await check(id));
+export async function cleanupFiles(files: Files, store: FileStore, quarantine?: Quarantine, signal?: AbortSignal): Promise<{ orphans: number; unfinished: number }> {
+  if (quarantine) for (const id of await files.quarantinedIds()) await quarantine.take(id);
   // Список диска — раньше списка базы: файл, записанный между ними, в базе уже найдётся.
   const old = (await store.list()).filter((b) => Date.now() - b.changedAt > DAY_MS);
   const known = new Set(old.length > 0 ? await files.allIds() : []);
@@ -363,12 +378,12 @@ export async function cleanupFiles(files: Files, store: FileStore, check: FileCh
   return { orphans, unfinished: await store.dropUnfinished(DAY_MS) };
 }
 
-export function defineFileCleanup(queue: JobQueue, files: Files, store: FileStore): void {
+export function defineFileCleanup(queue: JobQueue, files: Files, store: FileStore, quarantine?: Quarantine): void {
   queue.define({
     name: CLEANUP_JOB,
     retryLimit: 1,
     handler: async (run) => {
-      const r = await cleanupFiles(files, store, NO_CHECK, run.signal);
+      const r = await cleanupFiles(files, store, quarantine, run.signal);
       if (r.orphans + r.unfinished > 0) console.log(`файлы: убрано без записи ${r.orphans}, недописанных ${r.unfinished}`);
     },
   });

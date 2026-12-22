@@ -272,6 +272,7 @@ export {
   FILE_LIMITS,
   FILE_SOURCES,
   FILE_STATES,
+  FILE_THREATS,
   SEALED_FILE_NAME,
   cleanFileName,
   type FileAccess,
@@ -279,8 +280,11 @@ export {
   type FileResult,
   type FileSource,
   type FileState,
+  type FileThreat,
+  type FileToCheck,
   type Files,
   type StoredFile,
+  type UncheckedFile,
   type UploadTicket,
 } from './files.js';
 export {

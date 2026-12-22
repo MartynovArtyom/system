@@ -75,6 +75,7 @@ export const JOURNAL_ACTIONS = [
   'file.uploaded',
   'file.downloaded',
   'file.deleted',
+  'file.blocked',
 ] as const;
 export type JournalAction = (typeof JOURNAL_ACTIONS)[number];
 

@@ -135,7 +135,7 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     // Уведомления (4.1): открываются при старте, в этом тесте не вызываются.
     openNotifications: () => ({}) as unknown as Notifications,
     // Файлы (5.2): то же.
-    openFiles: () => ({}) as unknown as Files,
+    openFiles: () => ({ unchecked: async () => [] }) as unknown as Files,
     fileIds: async () => [],
     async close() {},
   };

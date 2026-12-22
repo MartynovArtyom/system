@@ -64,6 +64,7 @@ export const JOURNAL_ACTIONS = [
   'file.uploaded',
   'file.downloaded',
   'file.deleted',
+  'file.blocked',
 ] as const;
 
 /**
@@ -155,10 +156,14 @@ export const JOURNAL_FIELDS = [
   'create-categories',
   'assign-categories',
   'grant-access',
+  'security-notices',
   'upload-file',
   'upload-record',
   'upload-categories',
   'things-left',
+  // Файл не прошёл проверку (5.8): вид угрозы и название сигнатуры.
+  'threat',
+  'threat-name',
 ] as const;
 export const JOURNAL_VALUES = [
   'none',
@@ -217,6 +222,9 @@ export const JOURNAL_VALUES = [
   'missing',
   'role-master',
   'role-user',
+  'program',
+  'macro',
+  'virus',
 ] as const;
 export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection', 'llm-price', 'role'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */

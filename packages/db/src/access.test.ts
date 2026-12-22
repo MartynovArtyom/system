@@ -7,6 +7,7 @@ const access = (over: Partial<Access> = {}): Access => ({
   personId: me,
   master: false,
   roleId: 'hr',
+  securityNotices: false,
   createCategories: false,
   assignCategories: false,
   grantAccess: false,

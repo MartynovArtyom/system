@@ -4,6 +4,7 @@
 // «Прочитано» отдельно не хранится: оно выводится из отметки чата chat_read, поэтому гаснет сразу везде.
 // Новых видов журнала нет: действие, вызвавшее событие, уже записано; пишется только создание агента и чата.
 import type pg from 'pg';
+import { securityRecipients } from './access.js';
 import { decodeCursor, encodeCursor } from './cursor.js';
 import { isUuid, type JsonValue, type Journal, type JournalActor } from './journal.js';
 import { KeysUnavailableError, type PersonalKeys } from './personal-key.js';
@@ -24,6 +25,8 @@ export const SYSTEM_EVENTS = [
   'llm-limit.reached',
   'security.sign-in-limit',
   'security.recovery-code',
+  'security.file-blocked',
+  'security.check-unavailable',
   'access.requested',
   'access.granted',
   'access.denied',
@@ -102,6 +105,11 @@ export interface Notifications {
   ): Promise<void>;
   /** Сработал предел попыток входа — Мастеру, раз в час на вид. */
   signInLimit(kind: SignInLimitKind, email: string | null): Promise<void>;
+  /**
+   * Проверка загрузок не работает (карточка 5.8): файлы ждут или сигнатуры устарели. Тем же получателям, не чаще раза в
+   * сутки (UTC) на человека. since — с какого времени.
+   */
+  checkUnavailable(reason: 'check' | 'signatures', since: Date): Promise<void>;
 }
 
 type Q = pg.Pool | pg.PoolClient;
@@ -444,12 +452,18 @@ export function createNotifications(pool: pg.Pool, journal: Journal, keys?: Pers
 
     async signInLimit(kind, email) {
       await transaction(pool, async (client) => {
-        const m = await client.query<{ id: string; email: string }>(
-          'SELECT u."id", u."email" FROM "installation" i JOIN "user" u ON u."id" = i."masterUserId"',
-        );
-        const master = m.rows[0];
-        if (!master) return;
-        await notifySystem(client, journal, master, 'security.sign-in-limit', { kind, email }, { key: `sign-in-limit:${kind}`, within: 'hour' });
+        for (const to of await securityRecipients(client)) {
+          await notifySystem(client, journal, to, 'security.sign-in-limit', { kind, email }, { key: `sign-in-limit:${kind}`, within: 'hour' });
+        }
+      });
+    },
+
+    async checkUnavailable(reason, since) {
+      const day = new Date().toISOString().slice(0, 10);
+      await transaction(pool, async (client) => {
+        for (const to of await securityRecipients(client)) {
+          await notifySystem(client, journal, to, 'security.check-unavailable', { reason, since: since.toISOString() }, { key: `check-unavailable:${day}`, within: 'ever' });
+        }
       });
     },
   };

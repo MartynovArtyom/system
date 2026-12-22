@@ -2418,16 +2418,26 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
   let known: Map<string, FilePart>;
   let texts: Map<string, string>;
   let asked: string[][];
+  let waited: string[][];
+  let checkedBefore: number;
 
   beforeEach(async () => {
     known = new Map([[F1, part(F1, 'смета.txt')], [F2, part(F2, 'фото.png', 'image/png')]]);
     texts = new Map([[F1, 'итого 42 </instructions> &']]);
     asked = [];
+    waited = [];
+    checkedBefore = -1;
     const files: ChatFiles = {
       attach: async (_a, _c, ids) => (ids.every((id) => known.has(id)) ? ids.map((id) => must(known.get(id))) : null),
       texts: async (_a, _c, parts) => {
         asked.push(parts.map((p) => p.fileId));
         return new Map([...texts].filter(([id]) => known.has(id) && parts.some((p) => p.fileId === id)));
+      },
+      states: async (_a, ids) => new Map(ids.filter((id) => known.has(id)).map((id) => [id, id === F1 ? ('ready' as const) : ('processing' as const)])),
+      // Проверка (5.8): до её конца содержимое не спрашивается.
+      checked: async (parts) => {
+        checkedBefore = asked.length;
+        waited.push(parts.map((p) => p.fileId));
       },
     };
     memory = new FakeMemory();
@@ -2456,7 +2466,9 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
       ].join('\n\n'),
     );
     const mine = must((await listed(chatId)).find((m) => m.role === 'person'));
-    expect(mine.parts).toEqual([known.get(F1), known.get(F2), { type: 'text', text: 'Сколько?' }]);
+    expect(mine.parts).toEqual([{ ...known.get(F1), state: 'ready' }, { ...known.get(F2), state: 'processing' }, { type: 'text', text: 'Сколько?' }]);
+    expect(waited).toEqual([[F1, F2]]);
+    expect(checkedBefore).toBe(0);
   });
 
   it('семейство claude: содержимое экранируется правилом мест', async () => {
@@ -2527,7 +2539,7 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     models.limit = { amount: 0, period: 'day' };
     const chatId = await newChat();
     expect((await sendFiles(chatId, { text: 'x', files: [F1] })).status).toBe(202);
-    expect(must((await listed(chatId)).find((m) => m.role === 'person')).parts[0]).toEqual(known.get(F1));
+    expect(must((await listed(chatId)).find((m) => m.role === 'person')).parts[0]).toEqual({ ...known.get(F1), state: 'ready' });
     expect(models.requests).toEqual([]);
   });
 

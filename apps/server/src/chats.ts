@@ -31,7 +31,7 @@ import {
 } from '@system/db';
 import { isModelError, type FinishReason, type ModelMessage, type ToolSpec, type Usage as ModelUsage } from '@system/models';
 import type { WhoAmI } from './auth.js';
-import type { ChatFiles } from './files.js';
+import type { ChatFiles, OutwardState } from './files.js';
 import { HttpError, readJson, seamThrown, sendJson } from './http.js';
 import { limitJson, type LlmService } from './llm-connections.js';
 import {
@@ -702,12 +702,12 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   });
 
   /** Сообщение для истории: у идущего ответа — свежий текст из памяти, а не из базы. */
-  function messageJson(m: ChatMessage, own: boolean) {
+  function messageJson(m: ChatMessage, states: ReadonlyMap<string, OutwardState>, own: boolean) {
     const run = runs.get(m.id);
     const all = run ? (run.finalParts ?? liveParts(run)) : m.parts;
-    // Читающий по доступу видит сказанное. Работа инструментов и рассуждения могут нести память и вещи владельца,
-    // которые ему не выданы (Т11.32: доступ — к одной вещи), поэтому дальше сервера они не идут.
-    const parts = own ? all : all.filter((p) => p.type === 'text');
+    // Читающий по доступу видит сказанное и файлы, открытые ему самому. Работа инструментов и рассуждения могут нести
+    // память и вещи владельца, которые ему не выданы (Т11.32: доступ — к одной вещи), поэтому дальше сервера не идут.
+    const parts = own ? all : all.filter((p) => p.type === 'text' || (p.type === 'file' && states.has(p.fileId)));
     return {
       id: m.id,
       seq: m.seq,
@@ -718,7 +718,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       cut: run ? run.cut : (m.outcome?.cut ?? null),
       // Лимит трат на момент отказа (3.24, Т02.38): снимок, а не нынешние числа. Деньги владельца читающему не показываем.
       limit: !own ? null : run ? run.limit : (m.outcome?.limit ?? null),
-      parts,
+      // У файла — состояние для смотрящего (5.8); null — файл ему не открыт или удалён.
+      parts: parts.map((p) => (p.type === 'file' ? { ...p, state: states.get(p.fileId) ?? null } : p)),
       position: run ? run.text.length : textOf(parts).length,
       provider: m.responder.provider,
       model: m.responder.model,
@@ -1235,6 +1236,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     input: { chat: Chat; text: string; files: readonly FilePart[]; page: readonly ChatMessage[]; more: boolean },
   ): Promise<ModelRequest> {
     const memory = options.memory;
+    // Только что приложенный файл ещё проверяется (5.8): ответ ждёт его, но недолго — потом файл идёт ссылкой.
+    if (input.files.length > 0) await options.files?.checked(input.files, run.abort.signal);
     const slots: { -readonly [K in keyof PromptSlots]: PromptSlots[K] } = {};
     const escape = escaperOf(run.target);
     const expanded = await historyItems(run.owner, input.chat.id, input.page, escape, input.files);
@@ -1742,8 +1745,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
           ...(around !== undefined ? { around } : {}),
         }),
       );
+      const attachedIds = page.messages.flatMap((m) => filesOf(m.parts).map((p) => p.fileId));
+      const states = attachedIds.length === 0 ? new Map<string, OutwardState>() : ((await options.files?.states(actor, attachedIds)) ?? new Map<string, OutwardState>());
       sendJson(res, 200, {
-        messages: page.messages.map((m) => messageJson(m, canSend)),
+        messages: page.messages.map((m) => messageJson(m, states, canSend)),
         canSend,
         nextBefore: page.nextBefore,
         ...(page.nextAfter !== undefined ? { nextAfter: page.nextAfter } : {}),

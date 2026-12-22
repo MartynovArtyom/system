@@ -38,6 +38,8 @@ export interface Access extends Rights {
   readonly personId: string;
   readonly master: boolean;
   readonly roleId: string | null;
+  /** Получает уведомления безопасности (5.8; Т14.06). Не в Rights: рядовому человеку о них не сообщается (Т17.08). */
+  readonly securityNotices: boolean;
 }
 
 /** Права читаются из базы при каждом обращении: смена роли действует со следующего запроса. */
@@ -48,16 +50,18 @@ export async function loadAccess(q: Queryable, personId: string): Promise<Access
     create: boolean | null;
     assign: boolean | null;
     grant: boolean | null;
+    security: boolean | null;
     upload: UploadKind[] | null;
   }>(
     `SELECT EXISTS (SELECT 1 FROM "installation" WHERE "masterUserId" = $1) AS "master", r."id" AS "roleId",
-            r."canCreateCategories" AS "create", r."canAssignCategories" AS "assign", r."canGrantAccess" AS "grant", r."uploadKinds" AS "upload"
+            r."canCreateCategories" AS "create", r."canAssignCategories" AS "assign", r."canGrantAccess" AS "grant", r."securityNotices" AS "security",
+            r."uploadKinds" AS "upload"
      FROM (SELECT 1) one LEFT JOIN "person_role" p ON p."userId" = $1 LEFT JOIN "role" r ON r."id" = p."roleId"`,
     [personId],
   );
   const row = r.rows[0];
   if (row?.master === true) {
-    return { personId, master: true, roleId: null, createCategories: true, assignCategories: true, grantAccess: true, upload: UPLOAD_KINDS };
+    return { personId, master: true, roleId: null, createCategories: true, assignCategories: true, grantAccess: true, securityNotices: true, upload: UPLOAD_KINDS };
   }
   return {
     personId,
@@ -66,8 +70,20 @@ export async function loadAccess(q: Queryable, personId: string): Promise<Access
     createCategories: row?.create === true,
     assignCategories: row?.assign === true,
     grantAccess: row?.grant === true,
+    securityNotices: row?.security === true,
     upload: row?.upload ?? [],
   };
+}
+
+/** Кому приходят уведомления безопасности (Т14.06, Т17.24): Мастер и люди, у чьей роли есть эта опция. По порядку id. */
+export async function securityRecipients(q: Queryable): Promise<{ readonly id: string; readonly email: string }[]> {
+  const r = await q.query<{ id: string; email: string }>(
+    `SELECT u."id", u."email" FROM "user" u
+      WHERE EXISTS (SELECT 1 FROM "installation" i WHERE i."masterUserId" = u."id")
+         OR EXISTS (SELECT 1 FROM "person_role" p JOIN "role" r ON r."id" = p."roleId" WHERE p."userId" = u."id" AND r."securityNotices")
+      ORDER BY u."id"`,
+  );
+  return r.rows;
 }
 
 const LOCK_KEY = 1_797_320_001;
