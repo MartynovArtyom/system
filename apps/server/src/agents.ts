@@ -3,6 +3,7 @@
 // человека чата и только с его агентами. Текст результата — данные для модели и основа поля agentsCreated.
 import type { Agent, Chats, JournalActor, MessagePart } from '@system/db';
 import { READ_FILE, SEARCH_FILE } from './file-tools.js';
+import { TASK } from './task.js';
 
 export const CREATE_AGENT = 'create_agent';
 
@@ -46,6 +47,11 @@ export function toolsText(names: readonly string[]): string {
     );
   }
   if (names.includes(READ_FILE)) lines.push('read_file: read a part of an attached text file by its id, when its content is not included in the request.');
+  if (names.includes(TASK)) {
+    lines.push(
+      "task: keep the record of a task the person gave you. The person's last message may be followed by the tasks of this chat: they are kept by the System, always complete, and they tell you where the work stopped. Continue from the current item. Tools that create, change or send something work only while a task is in status working.",
+    );
+  }
   if (names.includes(SEARCH_FILE)) lines.push('search_file: find an exact phrase in an attached text file by its id.');
   return lines.join('\n');
 }

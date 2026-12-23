@@ -1,0 +1,448 @@
+// Правила узла задачи (карточка 6.43; Т07.23, Т07.24, Т07.26–Т07.28; решения #315 7980895738 и 7980951000). Чистые
+// функции: без базы и часов. Порядок полей и переходы статусов проверяет Система, а не модель (Т07.28): набор изменений
+// применяется по порядку и целиком или не применяется вовсе.
+
+export const TASK_STATUSES = ['filling', 'asked', 'awaiting-ok', 'working', 'done'] as const;
+export type TaskStatus = (typeof TASK_STATUSES)[number];
+
+/** Пределы исполнения (решение 7980895738, п. 6; не строки ТЗ). На слова человека предела нет. */
+export const TASK_LIMITS = {
+  /** Знаков в поле, которое пишет модель. */
+  field: 2_000,
+  /** Пунктов плана у задачи, со всеми вложенными. */
+  items: 30,
+  /** Уровней пунктов под задачей. */
+  depth: 3,
+  /** Изменений в одном вызове, материалов и пересланных кусков у задачи. */
+  changes: 50,
+  materials: 50,
+  forwarded: 50,
+} as const;
+
+/** Признак готовности, когда человек его не назвал (Т07.23). */
+export const DEFAULT_DONE_WHEN = 'handed over in the stated form';
+
+/** Пересланное внутри сообщения человека: место в тексте, а не копия (решение 7980895738, п. 4 и 6). */
+export interface TaskForwarded {
+  readonly messageId: string;
+  readonly start: number;
+  readonly length: number;
+}
+
+export interface TaskMaterial {
+  readonly fileId: string;
+  /** Объём, который надо прочитать, словами. */
+  readonly scope: string;
+  /** Номер ответа, в котором записано, как writtenIn у полей. */
+  readonly writtenIn: number;
+}
+
+export interface TaskGiven {
+  /** Сообщения со словами человека; текст подставляет Система. */
+  readonly messages: readonly string[];
+  readonly forwarded: readonly TaskForwarded[];
+  readonly materials: readonly TaskMaterial[];
+}
+
+/** Поля, которые пишет модель. */
+export type TaskField = 'aim' | 'deliverable' | 'doneWhen' | 'result' | 'decision';
+
+/** Общее у задачи и пункта. У пункта «дано» и «зачем» — от родителя (Т07.26). */
+interface NodeFields {
+  status: TaskStatus;
+  deliverable: string | null;
+  doneWhen: string | null;
+  /** Где лежит отданное. */
+  result: string | null;
+  /** Решение модели там, где Система без понимания смысла не проверит (Т07.28). */
+  decision: string | null;
+  /** У заполненного поля — номер (seq) ответа агента, в котором оно записано. По нему решают, на что поле могло опереться, — тем же правилом, что у самих ответов (Т07.31, Т05.33). */
+  writtenIn: Partial<Record<TaskField, number>>;
+  items: TaskItem[];
+}
+
+export type TaskItem = NodeFields;
+
+export interface TaskDoc extends NodeFields {
+  given: { messages: string[]; forwarded: TaskForwarded[]; materials: TaskMaterial[] };
+  aim: string | null;
+  /** Ответ агента, в котором задача последний раз встала в «ждёт «ок»»: работа по плану — только после ответа человека (Т07.25). */
+  awaitingIn: string | null;
+}
+
+export type TaskRefusal =
+  | 'bad-change'
+  | 'unknown-node'
+  | 'too-long'
+  | 'order'
+  | 'no-gap'
+  | 'gap'
+  | 'bad-transition'
+  | 'wait-for-person'
+  | 'parent-not-working'
+  | 'items-open'
+  | 'one-item-plan'
+  | 'too-many-items'
+  | 'too-deep'
+  | 'unknown-file'
+  | 'forwarded-not-found'
+  | 'too-many';
+
+/** Отказ всему набору: какое изменение (с 0), что не так и где. */
+export class TaskRefused extends Error {
+  readonly at: number;
+  readonly code: TaskRefusal;
+  readonly detail: string;
+  constructor(at: number, code: TaskRefusal, detail = '') {
+    super(`изменение ${at}: ${code}${detail === '' ? '' : ` (${detail})`}`);
+    this.name = 'TaskRefused';
+    this.at = at;
+    this.code = code;
+    this.detail = detail;
+  }
+}
+
+/** Что известно Системе о вызове: из него модель ничего не придумывает. */
+export interface TaskContext {
+  /** Ответ агента, в котором идёт вызов. */
+  readonly answerId: string;
+  /** Сообщение человека, на которое агент отвечает, и его текст. */
+  readonly message: { readonly id: string; readonly text: string };
+  /** Файлы этого чата, которые человек открывает. */
+  readonly fileIds: ReadonlySet<string>;
+  /** Номер этого ответа в чате. */
+  readonly answerSeq: number;
+}
+
+const TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> = {
+  filling: ['asked', 'awaiting-ok'],
+  asked: ['filling'],
+  'awaiting-ok': ['working', 'filling'],
+  working: ['done', 'filling'],
+  done: ['filling'],
+};
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** Все узлы под этим, без него. */
+function* below(node: NodeFields): Generator<TaskItem> {
+  for (const item of node.items) {
+    yield item;
+    yield* below(item);
+  }
+}
+
+const depthOf = (node: NodeFields): number => (node.items.length === 0 ? 0 : 1 + Math.max(...node.items.map(depthOf)));
+
+/** Номер задачи и путь к пункту: T3, T3.2, T3.2.1. */
+export function parseTaskRef(v: unknown): { number: number; path: number[] } | null {
+  if (typeof v !== 'string') return null;
+  const m = /^T([1-9]\d{0,8})((?:\.[1-9]\d{0,2})*)$/i.exec(v.trim());
+  if (!m) return null;
+  return { number: Number(m[1]), path: (m[2] as string).split('.').slice(1).map(Number) };
+}
+
+/** Номера уже существующих задач, которые называет набор; не разобрать — пропуск, откажет само применение. */
+export function namedTasks(changes: unknown): number[] {
+  if (!Array.isArray(changes)) return [];
+  const refs = changes.flatMap((c) => {
+    const ref = isObject(c) ? parseTaskRef(c['node']) : null;
+    return ref ? [ref.number] : [];
+  });
+  return [...new Set(refs)];
+}
+
+/** Можно ли агенту создавать, менять и отправлять (Т07.28): задача «в работе», а при плане — и пункт, до которого дошли. */
+export function mayAct(docs: Iterable<TaskDoc>): boolean {
+  const busy = (n: NodeFields): boolean => n.status === 'working' && (n.items.length === 0 || n.items.some(busy));
+  for (const d of docs) if (busy(d)) return true;
+  return false;
+}
+
+/** Текущий пункт (Т07.22): путь к первому незаконченному; плана нет или всё готово — пусто. */
+export function currentPath(doc: TaskDoc): number[] {
+  const path: number[] = [];
+  let node: NodeFields = doc;
+  for (;;) {
+    const working = node.items.findIndex((i) => i.status === 'working');
+    const i = working >= 0 ? working : node.items.findIndex((x) => x.status !== 'done');
+    if (i < 0) return path;
+    path.push(i + 1);
+    node = node.items[i] as TaskItem;
+  }
+}
+
+/**
+ * Применить изменения по порядку. tasks — задачи чата по номеру (не меняются), nextNumber — номер новой. Возвращает только
+ * задетые. Отказ любому изменению — TaskRefused, и ничего не применено.
+ */
+export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber: number, raw: unknown, ctx: TaskContext): Map<number, TaskDoc> {
+  if (!Array.isArray(raw) || raw.length === 0) throw new TaskRefused(0, 'bad-change', 'changes');
+  if (raw.length > TASK_LIMITS.changes) throw new TaskRefused(TASK_LIMITS.changes, 'too-many', 'changes');
+  const work = new Map<number, TaskDoc>();
+  let opened: number | null = null;
+
+  for (const [at, change] of raw.entries()) {
+    const refuse = (code: TaskRefusal, detail = ''): never => {
+      throw new TaskRefused(at, code, detail);
+    };
+    if (!isObject(change)) return refuse('bad-change');
+    const only = (keys: readonly string[]): void => {
+      for (const k of Object.keys(change)) if (k !== 'op' && !keys.includes(k)) refuse('bad-change', k);
+    };
+    const text = (v: unknown, field: string): string => {
+      if (typeof v !== 'string') return refuse('bad-change', field);
+      const clean = [...v.replace(/\r\n?/g, '\n')].filter((c) => c === '\n' || c === '\t' || (c >= ' ' && c !== '\u007f')).join('').trim();
+      if (clean === '') return refuse('bad-change', field);
+      return clean.length > TASK_LIMITS.field ? refuse('too-long', field) : clean;
+    };
+
+    /** Узел по ссылке модели; new — задача, открытая в этом же вызове. */
+    const find = (v: unknown): { doc: TaskDoc; chain: NodeFields[] } => {
+      const ref = v === 'new' && opened !== null ? { number: opened, path: [] } : parseTaskRef(v);
+      const kept = ref === null ? undefined : (work.get(ref.number) ?? tasks.get(ref.number));
+      if (ref === null || kept === undefined) return refuse('unknown-node', typeof v === 'string' ? v.slice(0, 40) : '');
+      const doc = work.get(ref.number) ?? structuredClone(kept);
+      work.set(ref.number, doc);
+      const chain: NodeFields[] = [doc];
+      for (const n of ref.path) {
+        const next = (chain[chain.length - 1] as NodeFields).items[n - 1];
+        if (next === undefined) return refuse('unknown-node', String(v).slice(0, 40));
+        chain.push(next);
+      }
+      return { doc, chain };
+    };
+
+    /** Узел снова заполняется; законченное выше него тоже: готово только то, где готовы все пункты (Т07.26, Т07.27). */
+    const reopen = (chain: readonly NodeFields[]): void => {
+      const node = chain[chain.length - 1] as NodeFields;
+      node.status = 'filling';
+      for (const up of chain.slice(0, -1)) if (up.status === 'done') up.status = 'filling';
+    };
+
+    /** Пересланное и материалы дописываются; слова — только из сообщения, на которое агент отвечает. */
+    const addGiven = (doc: TaskDoc): void => {
+      if (change['forwarded'] !== undefined) {
+        if (!Array.isArray(change['forwarded'])) return refuse('bad-change', 'forwarded');
+        if (!doc.given.messages.includes(ctx.message.id)) return refuse('bad-change', 'forwarded');
+        for (const f of change['forwarded'] as unknown[]) {
+          if (!isObject(f) || typeof f['start'] !== 'string' || typeof f['end'] !== 'string' || f['start'] === '' || f['end'] === '') return refuse('bad-change', 'forwarded');
+          const start = ctx.message.text.indexOf(f['start']);
+          // Начало должно найтись ровно один раз: иначе чужим назвали бы не тот кусок слов человека.
+          const again = start < 0 ? -1 : ctx.message.text.indexOf(f['start'], start + 1);
+          const end = start < 0 ? -1 : ctx.message.text.indexOf(f['end'], start);
+          if (start < 0 || again >= 0 || end < 0) return refuse('forwarded-not-found');
+          const span = { messageId: ctx.message.id, start, length: Math.max(end + f['end'].length, start + f['start'].length) - start };
+          if (doc.given.forwarded.some((x) => x.messageId === span.messageId && x.start < span.start + span.length && span.start < x.start + x.length)) return refuse('bad-change', 'forwarded');
+          doc.given.forwarded.push(span);
+        }
+        if (doc.given.forwarded.length > TASK_LIMITS.forwarded) refuse('too-many', 'forwarded');
+      }
+      if (change['materials'] !== undefined) {
+        if (!Array.isArray(change['materials'])) return refuse('bad-change', 'materials');
+        for (const m of change['materials'] as unknown[]) {
+          if (!isObject(m) || typeof m['file'] !== 'string') return refuse('bad-change', 'materials');
+          const fileId = m['file'].toLowerCase();
+          if (!ctx.fileIds.has(fileId)) return refuse('unknown-file', m['file'].slice(0, 40));
+          const next = { fileId, scope: text(m['scope'], 'scope'), writtenIn: ctx.answerSeq };
+          const i = doc.given.materials.findIndex((x) => x.fileId === fileId);
+          if (i >= 0) doc.given.materials[i] = next;
+          else doc.given.materials.push(next);
+        }
+        if (doc.given.materials.length > TASK_LIMITS.materials) refuse('too-many', 'materials');
+      }
+    };
+
+    /** Записать поле модели вместе с номером ответа; то же значение номер не меняет. */
+    const put = (node: NodeFields, field: TaskField, value: string | null): boolean => {
+      const target = node as NodeFields & { aim?: string | null };
+      if ((target[field] ?? null) === value) return false;
+      target[field] = value;
+      const { [field]: _was, ...rest } = node.writtenIn;
+      void _was;
+      node.writtenIn = value === null ? rest : { ...rest, [field]: ctx.answerSeq };
+      return true;
+    };
+
+    /** Поля сверху вниз (Т07.24): нижнее не заполнить, пока выше пробел; null открывает пробел и стирает всё ниже него. */
+    const fill = (chain: readonly NodeFields[], isTask: boolean): void => {
+      const node = chain[chain.length - 1] as NodeFields;
+      const doc = chain[0] as TaskDoc;
+      let changed = false;
+      const clearFrom = (from: 'aim' | 'deliverable' | 'doneWhen'): void => {
+        if (from === 'aim') put(doc, 'aim', null);
+        if (from !== 'doneWhen') put(node, 'deliverable', null);
+        put(node, 'doneWhen', null);
+        if (from !== 'doneWhen') node.items = [];
+      };
+      if (change['aim'] !== undefined) {
+        // «Зачем» у пункта — от задачи (Т07.26).
+        if (!isTask) return refuse('bad-change', 'aim');
+        const next = change['aim'] === null ? null : text(change['aim'], 'aim');
+        if (next !== doc.aim) changed = true;
+        if (next === null) clearFrom('aim');
+        else put(doc, 'aim', next);
+      }
+      if (change['deliverable'] !== undefined) {
+        if (change['deliverable'] === null) {
+          // Пункт без «что отдать» — не пункт: его убирают из плана.
+          if (!isTask) return refuse('bad-change', 'deliverable');
+          if (node.deliverable !== null) changed = true;
+          clearFrom('deliverable');
+        } else {
+          if (doc.aim === null) return refuse('order', 'aim');
+          if (put(node, 'deliverable', text(change['deliverable'], 'deliverable'))) changed = true;
+        }
+      }
+      if (change['done_when'] !== undefined) {
+        if (change['done_when'] === null) {
+          if (node.doneWhen !== null) changed = true;
+          clearFrom('doneWhen');
+        } else {
+          if (doc.aim === null) return refuse('order', 'aim');
+          if (node.deliverable === null) return refuse('order', 'deliverable');
+          if (put(node, 'doneWhen', text(change['done_when'], 'done_when'))) changed = true;
+        }
+      }
+      if (change['result'] !== undefined) put(node, 'result', change['result'] === null ? null : text(change['result'], 'result'));
+      if (change['decision'] !== undefined) put(node, 'decision', change['decision'] === null ? null : text(change['decision'], 'decision'));
+      if (changed) {
+        for (const item of below(node)) item.status = 'filling';
+        if (node.status !== 'filling') reopen(chain);
+      }
+    };
+
+    switch (change['op']) {
+      case 'open': {
+        only(['aim', 'deliverable', 'done_when', 'forwarded', 'materials', 'decision']);
+        if (opened !== null) return refuse('bad-change', 'open');
+        const doc: TaskDoc = {
+          status: 'filling',
+          given: { messages: [ctx.message.id], forwarded: [], materials: [] },
+          aim: null,
+          deliverable: null,
+          doneWhen: null,
+          result: null,
+          decision: null,
+          awaitingIn: null,
+          writtenIn: {},
+          items: [],
+        };
+        opened = nextNumber;
+        work.set(nextNumber, doc);
+        addGiven(doc);
+        fill([doc], true);
+        break;
+      }
+      case 'fill': {
+        only(['node', 'aim', 'deliverable', 'done_when', 'result', 'decision', 'add_message', 'forwarded', 'materials']);
+        const { doc, chain } = find(change['node']);
+        const isTask = chain.length === 1;
+        if (!isTask && ['add_message', 'forwarded', 'materials'].some((k) => change[k] !== undefined)) return refuse('bad-change', 'given');
+        if (change['add_message'] !== undefined && typeof change['add_message'] !== 'boolean') return refuse('bad-change', 'add_message');
+        if (change['add_message'] === true && !doc.given.messages.includes(ctx.message.id)) doc.given.messages.push(ctx.message.id);
+        addGiven(doc);
+        fill(chain, isTask);
+        break;
+      }
+      case 'plan': {
+        only(['node', 'items']);
+        const { doc, chain } = find(change['node']);
+        const node = chain[chain.length - 1] as NodeFields;
+        if (doc.aim === null) return refuse('order', 'aim');
+        if (node.deliverable === null) return refuse('order', 'deliverable');
+        const before = JSON.stringify(node.items);
+        const base = String(change['node'] === 'new' ? `T${opened ?? 0}` : change['node']).trim().toUpperCase();
+        const known = new Map<string, TaskItem>();
+        const index = (items: readonly TaskItem[], prefix: string): void =>
+          items.forEach((item, i) => {
+            known.set(`${prefix}.${i + 1}`, item);
+            index(item.items, `${prefix}.${i + 1}`);
+          });
+        index(node.items, base);
+        let count = 0;
+        const build = (v: unknown): TaskItem[] => {
+          if (!Array.isArray(v)) return refuse('bad-change', 'items');
+          // План нужен, только если шагов больше одного (Т07.23).
+          if (v.length === 1) return refuse('one-item-plan');
+          return (v as unknown[]).map((x) => {
+            count += 1;
+            if (count > TASK_LIMITS.items) return refuse('too-many-items');
+            if (!isObject(x) || Object.keys(x).some((k) => !['keep', 'deliverable', 'items'].includes(k))) return refuse('bad-change', 'items');
+            let item: TaskItem = { status: 'filling', deliverable: null, doneWhen: null, result: null, decision: null, writtenIn: {}, items: [] };
+            if (x['keep'] !== undefined) {
+              const ref = String(x['keep']).trim().toUpperCase();
+              const kept = known.get(ref);
+              // Второй раз тот же пункт не оставить: было бы две копии одной работы.
+              if (kept === undefined) return refuse('unknown-node', ref.slice(0, 40));
+              known.delete(ref);
+              item = kept;
+            } else if (x['deliverable'] === undefined) return refuse('bad-change', 'deliverable');
+            if (x['deliverable'] !== undefined) {
+              const next = text(x['deliverable'], 'deliverable');
+              if (next !== item.deliverable && item.deliverable !== null) {
+                item.status = 'filling';
+                for (const b of below(item)) b.status = 'filling';
+              }
+              put(item, 'deliverable', next);
+            }
+            if (x['items'] !== undefined) {
+              const was = JSON.stringify(item.items);
+              item.items = build(x['items']);
+              if (JSON.stringify(item.items) !== was) item.status = 'filling';
+            }
+            return item;
+          });
+        };
+        node.items = build(change['items']);
+        if ([...below(doc)].length > TASK_LIMITS.items) return refuse('too-many-items');
+        if (depthOf(doc) > TASK_LIMITS.depth) return refuse('too-deep');
+        if (JSON.stringify(node.items) !== before) reopen(chain);
+        break;
+      }
+      case 'status': {
+        only(['node', 'status', 'result', 'decision']);
+        const { doc, chain } = find(change['node']);
+        const node = chain[chain.length - 1] as NodeFields;
+        const to = change['status'];
+        if (typeof to !== 'string' || !(TASK_STATUSES as readonly string[]).includes(to)) return refuse('bad-change', 'status');
+        const next = to as TaskStatus;
+        // Система могла закрыть узел сама по последнему пункту: повторное «готово» — не ошибка.
+        if (next === 'done' && node.status === 'done') {
+          fill(chain, chain.length === 1);
+          break;
+        }
+        if (!TRANSITIONS[node.status].includes(next)) return refuse('bad-transition', `${node.status} -> ${next}`);
+        const isTask = chain.length === 1;
+        const gap = doc.aim === null ? 'aim' : node.deliverable === null ? 'deliverable' : null;
+        // Вопрос — только по пробелу; без пробелов вопросов нет (Т07.24). У пункта пробелов не бывает.
+        if (next === 'asked' && gap === null) return refuse('no-gap');
+        if (next === 'awaiting-ok') {
+          if (gap !== null) return refuse('gap', gap);
+          node.doneWhen ??= DEFAULT_DONE_WHEN;
+          if (isTask) doc.awaitingIn = ctx.answerId;
+        }
+        if (next === 'working') {
+          // Задача с планом ждёт человека (Т07.25); в один шаг — проходит без остановки, в том же ответе (Т07.26).
+          if (isTask && node.items.length > 0 && doc.awaitingIn === ctx.answerId) return refuse('wait-for-person');
+          if (!isTask && (chain[chain.length - 2] as NodeFields).status !== 'working') return refuse('parent-not-working');
+        }
+        if (next === 'done' && node.items.some((i) => i.status !== 'done')) return refuse('items-open');
+        fill(chain, isTask);
+        if (next === 'filling') reopen(chain);
+        else node.status = next;
+        // Готовы все пункты — готово и то, что над ними (Т07.27).
+        if (next === 'done') {
+          for (const up of chain.slice(0, -1).reverse()) {
+            if (up.status !== 'working' || up.items.some((i) => i.status !== 'done')) break;
+            up.status = 'done';
+          }
+        }
+        break;
+      }
+      default:
+        return refuse('bad-change', 'op');
+    }
+  }
+  return work;
+}
