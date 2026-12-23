@@ -43,8 +43,7 @@ runs:
       env:
         SYSTEM_VERSION: ${{ github.event.pull_request.head.sha }}
       run: docker compose up -d --no-build --wait --wait-timeout 60
-    # Кэш браузера Playwright (карточка 0.8): скачивание пропускается, если версия та же; системные
-    # пакеты ставит install --with-deps как раньше. Ключ — версия @playwright/test из pnpm-lock.yaml.
+    # Кэш браузера Playwright (карточка 0.8): скачивание пропускается, если версия та же. Ключ — версия @playwright/test из pnpm-lock.yaml.
     # actions/cache v6.1.0 (MIT, GitHub), закреплён по полному SHA.
     - name: Версия Playwright
       id: pwver
@@ -57,7 +56,23 @@ runs:
       with:
         path: ~/.cache/ms-playwright
         key: playwright-${{ runner.os }}-${{ steps.pwver.outputs.version }}
+    # Библиотеки браузера на машине GitHub уже стоят, поэтому apt не вызывается: из-за медленного зеркала прогон
+    # терял до 15 минут (карточка 0.12, #334). Браузер запускается на пробу тем же способом, что и в тестах; не
+    # запустился — недостающее ставит apt, не дольше 3 минут, и проба повторяется. Вторая неудача — задание красное,
+    # Playwright называет недостающую библиотеку. Предел ставится от root, иначе он не остановил бы сам apt.
     - name: Браузер для приёмочных тестов
       if: ${{ inputs.up == 'true' }}
       shell: bash
-      run: pnpm exec playwright install --with-deps chromium
+      run: |
+        pnpm exec playwright install chromium
+        probe() {
+          timeout -k 5 60 node -e "
+            require('@playwright/test').chromium.launch()
+              .then(async (b) => { await (await b.newPage()).setContent('<p>ok</p>'); console.log('браузер запускается:', b.version()); await b.close(); })
+              .catch((e) => { console.error(e.message); process.exit(1); });"
+        }
+        if ! probe; then
+          echo '::warning::Браузер не запустился без системных пакетов, ставлю их через apt (карточка 0.12)'
+          sudo env "PATH=$PATH" timeout -k 10 180 node_modules/.bin/playwright install-deps chromium || echo '::warning::apt не справился за 3 минуты или ответил ошибкой'
+          probe
+        fi
