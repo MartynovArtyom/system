@@ -22,7 +22,13 @@ export const roleAccessApi = (id: string): string => `${roleApi(id)}/access`;
 export const PEOPLE_API = '/api/people';
 export const personRoleApi = (personId: string): string => `${PEOPLE_API}/${personId}/role`;
 
-export type RoleRights = { createCategories: boolean; assignCategories: boolean; grantAccess: boolean };
+/** Экраны ролей и категорий (карточка 5.3, #270, метки 7948810665). */
+export const SYSTEM_ROLES = '/system/roles';
+export const rolePage = (id: string): string => `${SYSTEM_ROLES}/${id}`;
+export const SYSTEM_ACCESS = '/system/access';
+export const SYSTEM_ACCESS_CATEGORIES = `${SYSTEM_ACCESS}/categories`;
+
+export type RoleRights = { createCategories: boolean; assignCategories: boolean; grantAccess: boolean; securityNotices?: boolean };
 export type Role = {
   id: string;
   builtin: 'master' | 'user' | null;
