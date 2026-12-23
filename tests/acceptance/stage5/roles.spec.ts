@@ -1281,3 +1281,192 @@ test('Т11.37: право создавать скиллы включено у р
     expect(edited.status, `прежний свой скилл не правится (${edited.text.slice(0, 200)})`).toBe(200);
   });
 });
+
+// --- Версии скилла, сервер (карточка 6.3) ---
+// Договор — #291, 7960530275 (раздел 6 — перечень тестов); решения — 7962669771 и 7963369114 (прошлые версии: автору и Мастеру — все,
+// остальным — со дня, когда скилл им открыли). Экран — своя карточка; гонка правки с откатом, сбой журнала и обновление со старой
+// версии — тесты разработчика. Пометка «6.3».
+
+type VersionItem = { number: number; title: string; author: { id: string } | null; changed: string[] | null; restoredFrom: number | null };
+type Version = VersionItem & { text: string; diff: Array<{ line: number; removed: string[]; added: string[] }> | null };
+type VersionedSkill = Skill & { updated?: boolean; seenRevision?: number | null };
+
+const versionsApi = (id: string) => `${skillApi(id)}/versions`;
+
+async function versionsOf(page: Page, id: string): Promise<VersionItem[]> {
+  const res = await browserFetch(page, `${versionsApi(id)}?limit=50`);
+  expect(res.status, `версии не читаются (${res.text.slice(0, 200)})`).toBe(200);
+  return parse<{ items: VersionItem[] }>(res).items;
+}
+
+async function versionOf(page: Page, id: string, number: number): Promise<Version> {
+  const res = await browserFetch(page, `${versionsApi(id)}/${number}`);
+  expect(res.status, `версия ${number} не открывается (${res.text.slice(0, 200)})`).toBe(200);
+  return parse<Version>(res);
+}
+
+const numbersOf = async (page: Page, id: string) => (await versionsOf(page, id)).map((v) => v.number);
+const restoreSkill = (page: Page, id: string, number: number, revision: number) => send(page, `${versionsApi(id)}/${number}/restore`, 'POST', { revision });
+
+/** Правка скилла от его нынешнего номера; вернуть скилл после неё. */
+async function editSkill(page: Page, id: string, patch: Record<string, unknown>): Promise<Skill> {
+  const res = await send(page, skillApi(id), 'PATCH', { revision: (await skillOf(page, id)).revision, ...patch });
+  expect(res.status, `скилл не исправлен (${res.text.slice(0, 200)})`).toBe(200);
+  return parse<Skill>(res);
+}
+
+/** Человек открыл скилл: отметку ставит экран запросом, чтение её не ставит. */
+async function markSeen(page: Page, id: string): Promise<void> {
+  const { revision } = await skillOf(page, id);
+  expect((await send(page, `${skillApi(id)}/seen`, 'PUT', { revision })).status, 'отметка «видел» не поставлена').toBe(204);
+}
+
+/** Скилл Мастера, который открыт человеку по имени. */
+async function sharedSkill(cast: Cast, body: Record<string, unknown> = {}): Promise<Skill> {
+  const category = await newCategory(cast.master, 'Версии');
+  const skill = await newSkill(cast.master, { categoryIds: [category.id], ...body });
+  await shareWith(cast.master, skill, cast.personId);
+  return skill;
+}
+
+const updatesAbout = async (page: Page, id: string) => (await eventsOf(page)).filter((e) => e.code === 'skill.updated' && (e.params?.thing as { id?: string } | undefined)?.id === id);
+
+test('Т10.20, Т10.42, Т09.72: каждая правка скилла — версия; откат одним запросом возвращает прежний текст новой версией, имя остаётся нынешним, история цела; откат от прежнего номера — 409, скилл прежний', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { person, personId } = cast;
+    const { categories: [category] } = await authorWith(cast, ['Версии']);
+    const [oldText, newText] = [`прежний ${rand()}`, `новый ${rand()}`];
+    const name = `Переименован ${rand()}`;
+    const first = await newSkill(person, { text: oldText, categoryIds: [category!.id] });
+    const second = await editSkill(person, first.id, { text: newText });
+    const third = await editSkill(person, first.id, { title: name });
+
+    expectError(await restoreSkill(person, first.id, first.revision, second.revision), 409, 'changed', 'откат от прежнего номера');
+    expect(await skillOf(person, first.id), 'отказ изменил скилл').toMatchObject({ text: newText, title: name, revision: third.revision });
+    const back = await restoreSkill(person, first.id, first.revision, third.revision);
+    expect(back.status, `откат не принят (${back.text.slice(0, 200)})`).toBe(200);
+    const now = await skillOf(person, first.id);
+    expect(now, 'после отката не прежний текст с нынешним именем').toMatchObject({ text: oldText, title: name });
+
+    const versions = await versionsOf(person, first.id);
+    expect(versions.map((v) => v.number), 'история не из четырёх версий, новые первыми').toEqual([now.revision, third.revision, second.revision, first.revision]);
+    expect(versions.map((v) => v.restoredFrom), 'откат в истории не назван').toEqual([first.revision, null, null, null]);
+    expect(versions.slice(0, 3).map((v) => v.changed), 'что изменено, названо неверно').toEqual([['text'], ['title'], ['text']]);
+    expect(versions.map((v) => v.author?.id), 'в истории не тот, кто правил').toEqual([personId, personId, personId, personId]);
+    expect(await versionOf(person, first.id, second.revision), 'прошлая версия изменилась').toMatchObject({ text: newText, title: first.title });
+    expectError(await restoreSkill(person, first.id, first.revision, now.revision), 409, 'same', 'откат на такой же текст');
+  });
+});
+
+test('Т10.20: откатывает тот, кто правит скилл; тому, кому он открыт на чтение, — отказ, постороннему — как о несуществующем', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person, peer } = cast;
+    const skill = await sharedSkill(cast, { text: 'первый' });
+    const now = await editSkill(master, skill.id, { text: 'второй' });
+    // Нынешнюю версию человек видит, прошлую — нет: отказ не должен зависеть от того, какую он назвал.
+    for (const n of [now.revision, skill.revision]) expect([403, 404], `читатель откатил скилл к версии ${n}`).toContain((await restoreSkill(person, skill.id, n, now.revision)).status);
+    expect((await restoreSkill(person, skill.id, now.revision, now.revision)).status, 'читателю отказано не «нет права»').toBe(403);
+    for (const res of [await restoreSkill(peer, skill.id, skill.revision, now.revision), await browserFetch(peer, versionsApi(skill.id)), await browserFetch(peer, `${versionsApi(skill.id)}/${now.revision}`)]) {
+      expect(res.status, 'постороннему ответили не 404').toBe(404);
+    }
+    expect(await skillOf(master, skill.id), 'отказ изменил скилл').toMatchObject({ text: 'второй', revision: now.revision });
+    expect((await numbersOf(master, skill.id)).length, 'после отказов появилась версия').toBe(2);
+  });
+});
+
+test('Т10.39, Т10.41: все прошлые версии видят автор и Мастер, остальные — с той, что была нынешней, когда скилл им открыли; стёртого раньше не видно ни версией, ни сравнением; доступ забрали и вернули — отсчёт новый', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person, personId } = cast;
+    const category = await newCategory(master, 'Версии');
+    const secret = `стёртое ${rand()}`;
+    const first = await newSkill(master, { text: `общее\n${secret}`, categoryIds: [category.id] });
+    const second = await editSkill(master, first.id, { text: 'общее\nвидно' });
+    await shareWith(master, first, personId);
+    expect(await numbersOf(person, first.id), 'сразу после открытия видна не только нынешняя версия').toEqual([second.revision]);
+    const third = await editSkill(master, first.id, { text: 'общее\nвидно\nи ещё' });
+
+    expect(await numbersOf(person, first.id), 'видны не версии со дня открытия').toEqual([third.revision, second.revision]);
+    expect(await versionOf(person, first.id, second.revision), 'первая видимая версия сравнивается со скрытой').toMatchObject({ text: 'общее\nвидно', changed: null, diff: null });
+    expect((await versionOf(person, first.id, third.revision)).diff?.flatMap((d) => d.added), 'в сравнении видимых версий нет добавленной строки').toEqual(['и ещё']);
+    expect((await browserFetch(person, `${versionsApi(first.id)}/${first.revision}`)).status, 'версия до открытия отдана').toBe(404);
+    for (const path of [versionsApi(first.id), `${versionsApi(first.id)}/${second.revision}`]) expect((await browserFetch(person, path)).text.includes(secret), `${path}: видно стёртое до открытия`).toBe(false);
+    expect(await numbersOf(master, first.id), 'автор видит не все версии').toEqual([third.revision, second.revision, first.revision]);
+    expect((await versionOf(master, first.id, second.revision)).diff?.flatMap((d) => d.removed), 'автору не видно, что убрано').toEqual([secret]);
+
+    expect((await browserFetch(master, `${accessApi(first.id)}/${personId}`, { method: 'DELETE' })).status, 'доступ не забран').toBe(204);
+    expect((await browserFetch(person, versionsApi(first.id))).status, 'без доступа версии открыты').toBe(404);
+    const fourth = await editSkill(master, first.id, { text: 'пока закрыто' });
+    await shareWith(master, first, personId);
+    expect(await numbersOf(person, first.id), 'после возврата доступа видны версии, правленные без него').toEqual([fourth.revision]);
+  });
+});
+
+test('Т10.19, Т10.31: человек открывал скилл, автор его поправил — у человека пометка «обновлён» и видно, кто и что изменил; посмотрел — пометки нет; кто скилл не открывал и кто правил сам — без пометки', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person } = cast;
+    const masterId = await idOf(master);
+    const skill = await sharedSkill(cast, { text: 'строка\nбыло' });
+    const mark = async (who: Page) => {
+      const listed = (await skillsOf(who)).find((s) => s.id === skill.id) as VersionedSkill | undefined;
+      const card = (await skillOf(who, skill.id)) as VersionedSkill;
+      expect(listed?.updated, 'пометка в списке и в скилле разная').toBe(card.updated);
+      return card.updated;
+    };
+    await editSkill(master, skill.id, { text: 'строка\nпока не открывал' });
+    expect(await mark(person), 'скилл, который человек не открывал, помечен «обновлён»').toBe(false);
+
+    await markSeen(person, skill.id);
+    const { revision: seen } = await skillOf(person, skill.id);
+    const edited = await editSkill(master, skill.id, { text: 'строка\nстало' });
+    expect(await mark(person), 'после чужой правки пометки нет').toBe(true);
+    expect(await mark(person), 'чтение сняло пометку').toBe(true);
+    expect(await mark(master), 'своя правка помечена «обновлён»').toBe(false);
+    expect(((await skillOf(person, skill.id)) as VersionedSkill).seenRevision, 'не сказано, что человек видел').toBe(seen);
+    const fresh = (await versionsOf(person, skill.id)).filter((v) => v.number > seen);
+    expect(fresh, 'в изменениях не та правка').toMatchObject([{ number: edited.revision, author: { id: masterId }, changed: ['text'] }]);
+    expect((await versionOf(person, skill.id, edited.revision)).diff, 'не видно, что поменялось').toEqual([{ line: 2, removed: ['пока не открывал'], added: ['стало'] }]);
+
+    await markSeen(person, skill.id);
+    expect(await mark(person), 'посмотрел, а пометка осталась').toBe(false);
+  });
+});
+
+test('Т14.06, Т10.43: об обновлении скилла уведомление приходит тому, кто его открывал, — одно на несколько правок за час; правившему, не открывавшему и тому, у кого доступ забрали, — нет', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person, peer } = cast;
+    const peerId = await idOf(peer);
+    const skill = await sharedSkill(cast);
+    const unread = await sharedSkill(cast);
+    await shareWith(master, skill, peerId);
+    for (const who of [person, peer, master]) await markSeen(who, skill.id);
+    expect((await browserFetch(master, `${accessApi(skill.id)}/${peerId}`, { method: 'DELETE' })).status, 'доступ не забран').toBe(204);
+    await editSkill(master, unread.id, { text: 'правка неоткрытого' });
+    await editSkill(master, skill.id, { text: 'правка раз' });
+    await editSkill(master, skill.id, { text: 'правка два' });
+
+    await expect.poll(async () => (await updatesAbout(person, skill.id)).length, { message: 'уведомления об обновлении нет', timeout: 15_000 }).toBeGreaterThan(0);
+    const got = await updatesAbout(person, skill.id);
+    expect(got.length, 'на две правки подряд не одно уведомление').toBe(1);
+    expect(got[0]!.params, 'в уведомлении не скилл и не тот, кто правил').toMatchObject({ thing: { id: skill.id, kind: 'skill', title: skill.title }, by: { id: await idOf(master) } });
+    expect((await updatesAbout(person, unread.id)).length, 'уведомление о скилле, который человек не открывал').toBe(0);
+    expect((await updatesAbout(peer, skill.id)).length, 'уведомление тому, у кого доступ забрали').toBe(0);
+    expect((await updatesAbout(master, skill.id)).length, 'уведомление о своей правке').toBe(0);
+  });
+});
+
+test('Т10.20: правка и откат скилла стоят в журнале с номером версии, у отката — откуда восстановлено; текста скилла в журнале нет', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person } = cast;
+    const { categories: [category] } = await authorWith(cast, ['Журнал версий']);
+    const [one, two] = [`первый ${rand()}`, `второй ${rand()}`];
+    const skill = await newSkill(person, { text: one, categoryIds: [category!.id] });
+    const edited = await editSkill(person, skill.id, { text: two });
+    expect((await restoreSkill(person, skill.id, skill.revision, edited.revision)).status, 'откат не принят').toBe(200);
+    const restored = await skillOf(person, skill.id);
+
+    const entries = (await journalAbout(master, 'thing.changed', skill.id)) as Array<{ change?: Record<string, { after?: unknown }> }>;
+    const steps = entries.map((e) => [e.change?.version?.after, e.change?.['restored-from']?.after ?? null]).sort((a, b) => Number(a[0]) - Number(b[0]));
+    expect(steps, 'в журнале не правка и откат с номерами версий').toEqual([[edited.revision, null], [restored.revision, skill.revision]]);
+    for (const text of [one, two]) expect(JSON.stringify(entries).includes(text), 'в журнале текст скилла').toBe(false);
+  });
+});
