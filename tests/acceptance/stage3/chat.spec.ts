@@ -7033,3 +7033,21 @@ test('Т16.24, Т16.38: чужое личное сообщение не нахо
   expect(sent.status, `сообщение в чат уведомлений не принято (${sent.text.slice(0, 200)})`).toBeLessThan(300);
   expect((await findInBase(page, { q: note })).items, 'сообщение из чата уведомлений находится в поиске').toEqual([]);
 });
+
+// Экран «База знаний» (5.12, #279, 7952103763 п. 5 (б)); остальное — в stage5/base.spec.ts. Пометка «5.12».
+test('Т04.03, Т05.25: сообщение своего чата находится на экране «База знаний» с отрывком и открывает чат на этом сообщении', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  await masterWithStub(page, browser, stubA, FAST_MODEL);
+  const chatId = await createChatApi(page);
+  const word = `zq${rand()}`;
+  const said = await sendForId(page, chatId, `Поставщик ${word} привезёт плитку`);
+  await page.goto('/home/knowledge');
+  await expect(page.getByTestId('screen-knowledge'), 'нет экрана «База знаний»').toBeVisible({ timeout: 15_000 });
+  await page.getByTestId('base-search').fill(word);
+  await page.getByTestId('base-search-submit').click();
+  const found = page.locator(`[data-testid="base-item"][data-kind="message"][data-message-id="${said}"]`);
+  await expect(found, 'найденное сообщение не из того чата').toHaveAttribute('data-chat-id', chatId, { timeout: 15_000 });
+  await expect(found.getByTestId('base-item-snippet'), 'в отрывке нет найденного слова').toContainText(word);
+  await found.getByTestId('base-item-link').click();
+  await expect(messageById(page, said), 'чат открыт не на найденном сообщении').toHaveAttribute('data-focus', 'true', { timeout: 15_000 });
+});
