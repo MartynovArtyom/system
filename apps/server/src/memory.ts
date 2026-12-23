@@ -2,11 +2,19 @@
 // 7926566815). Чистые правила без базы и сети: отбор записей в индекс памяти, текст индекса, инструмент get_record,
 // окно истории и порог сжатия. Данные и права — шов памяти @system/db (openMemory).
 import type { IndexCandidate, MemoryRecord } from '@system/db';
+import type { PlacedFile } from './attachments.js';
 
 // ---- Индекс памяти (Т07.11, Т07.02, Т07.04) ----
 
 /** Потолок индекса: записей и знаков текста индекса (договор, п. 3). */
-export const INDEX_LIMITS = { entries: 12, chars: 2_000 } as const;
+export const INDEX_LIMITS = {
+  entries: 12,
+  chars: 2_000,
+  /** Столько последних чатов в индексе всегда, и без общих слов (3.25, #257): иначе «о чём мы говорили вчера?» не найдёт ничего. */
+  recentChats: 3,
+  /** Знаков в строке пересказа, где нашлось слово. */
+  line: 120,
+} as const;
 
 /** Первая строка индекса. */
 const INDEX_HEAD = 'Records you can fetch with the get_record tool by their id (the first field of a line):';
@@ -52,37 +60,98 @@ function indexLine(c: IndexCandidate): string {
   return `- ${c.ref} — ${title}${line !== '' && line !== title ? ` — ${line}` : ''}`;
 }
 
+/** Другая форма слова (3.25): общее начало не короче FORM_STEM знаков, после него у обоих не больше FORM_TAIL. */
+const FORM_STEM = 5;
+const FORM_TAIL = 3;
+
+/** Больше стольких общих слов не считаем: порядок в индексе это уже не меняет, а длинный вопрос не держит сервер. */
+const MAX_HITS = 50;
+
 /**
- * Отбор в индекс без поиска по смыслу (договор, п. 3; Т07.04 «при сомнении не класть»): запись берётся, только если
- * у её названия или строки есть общее значимое слово с последним сообщением человека. Сначала — больше общих слов,
- * при равенстве — новее. Потолок — INDEX_LIMITS. С поиском по смыслу совпадение слов сменится порогом близости.
+ * Начала слова, по которым узнаётся его другая форма: от целого слова до слова без FORM_TAIL последних знаков, но не
+ * короче FORM_STEM. У двух форм одного слова есть общее начало из этого списка. Слова с цифрами (номера, даты) и
+ * короткие — только целиком.
  */
-export function selectIndex(message: string, candidates: readonly IndexCandidate[]): IndexCandidate[] {
-  const asked = significantWords(message);
-  if (asked.size === 0) return [];
-  const scored = candidates
-    .map((c) => {
-      const words = significantWords(`${c.title} ${c.line}`);
-      let hits = 0;
-      for (const w of words) if (asked.has(w)) hits += 1;
-      return { c, hits };
-    })
-    .filter((x) => x.hits > 0)
-    .sort((a, b) => b.hits - a.hits || (a.c.at < b.c.at ? 1 : a.c.at > b.c.at ? -1 : a.c.ref.localeCompare(b.c.ref)));
-  const out: IndexCandidate[] = [];
-  let chars = INDEX_HEAD.length;
-  const seen = new Set<string>();
-  for (const { c } of scored) {
-    if (out.length >= INDEX_LIMITS.entries || seen.has(c.ref)) continue;
-    const len = indexLine(c).length + 1;
-    if (chars + len > INDEX_LIMITS.chars) continue;
-    seen.add(c.ref);
-    chars += len;
-    out.push(c);
-  }
+function stems(word: string): string[] {
+  if (word.length < FORM_STEM || /\p{N}/u.test(word)) return [word];
+  const out: string[] = [];
+  for (let n = Math.max(FORM_STEM, word.length - FORM_TAIL); n <= word.length; n += 1) out.push(word.slice(0, n));
   return out;
 }
 
+/** Поиск слов вопроса в тексте, пусть и в другой форме: возвращает найденные слова вопроса. */
+export function wordFinder(asked: ReadonlySet<string>): (text: string) => Set<string> {
+  const byStem = new Map<string, string[]>();
+  for (const w of asked) {
+    for (const stem of stems(w)) {
+      const list = byStem.get(stem);
+      if (list) list.push(w);
+      else byStem.set(stem, [w]);
+    }
+  }
+  return (text) => {
+    const found = new Set<string>();
+    if (byStem.size === 0) return found;
+    for (const w of significantWords(text)) {
+      for (const stem of stems(w)) {
+        for (const q of byStem.get(stem) ?? []) {
+          found.add(q);
+          if (found.size >= MAX_HITS) return found;
+        }
+      }
+    }
+    return found;
+  };
+}
+
+/** Строка пересказа, где нашлось больше всего слов вопроса (при равенстве — первая); длинная режется вокруг слова. */
+function foundLine(text: string, find: (text: string) => Set<string>): string | null {
+  let best: { line: string; hits: number } | null = null;
+  for (const line of text.split('\n')) {
+    const hits = find(line).size;
+    if (hits > (best?.hits ?? 0)) best = { line: line.trim(), hits };
+  }
+  if (best === null) return null;
+  const words = best.line.split(/\s+/);
+  const at = Math.max(0, words.findIndex((w) => find(w).size > 0));
+  // Немного слов до найденного, остальное — после: строка без начала фразы читается хуже.
+  let from = at;
+  while (from > 0 && words.slice(from - 1, at + 1).join(' ').length <= INDEX_LIMITS.line / 3) from -= 1;
+  const cut = [...`${from > 0 ? '…' : ''}${words.slice(from).join(' ')}`];
+  return cut.length > INDEX_LIMITS.line ? `${cut.slice(0, INDEX_LIMITS.line - 1).join('')}…` : cut.join('');
+}
+
+/**
+ * Отбор в индекс без поиска по смыслу (договор 3.13, п. 3; Т07.04 «при сомнении не класть»): запись берётся, если у её
+ * названия, строки или всего пересказа есть общее значимое слово с последним сообщением человека, пусть и в другой
+ * форме (3.25). Исключение из «при сомнении не класть» — последние чаты: INDEX_LIMITS.recentChats из них в индексе
+ * всегда (решение тимлида по 3.25). Сначала — больше общих слов, при равенстве — новее. Потолок — INDEX_LIMITS. С
+ * поиском по смыслу совпадение слов сменится порогом близости.
+ */
+export function selectIndex(message: string, candidates: readonly IndexCandidate[]): IndexCandidate[] {
+  const find = wordFinder(significantWords(message));
+  const newer = (a: IndexCandidate, b: IndexCandidate): number => (a.at < b.at ? 1 : a.at > b.at ? -1 : a.ref.localeCompare(b.ref));
+  const unique = [...new Map(candidates.map((c) => [c.ref, c])).values()];
+  const recent = new Set(unique.filter((c) => c.ref.startsWith('chat:')).sort(newer).slice(0, INDEX_LIMITS.recentChats).map((c) => c.ref));
+  const scored = unique
+    .map((c) => {
+      const hits = find(`${c.title} ${c.text ?? c.line}`).size;
+      const line = hits > 0 && c.text !== undefined ? foundLine(c.text, find) : null;
+      return { c: line !== null ? { ...c, line } : c, hits, sure: recent.has(c.ref) };
+    })
+    .filter((x) => x.hits > 0 || x.sure)
+    .sort((a, b) => b.hits - a.hits || newer(a.c, b.c));
+  // Место последних чатов занято заранее: совпавшие записи их не вытесняют.
+  const taken = new Set<IndexCandidate>();
+  let chars = INDEX_HEAD.length;
+  for (const { c } of [...scored.filter((x) => x.sure), ...scored.filter((x) => !x.sure)]) {
+    const len = indexLine(c).length + 1;
+    if (taken.size >= INDEX_LIMITS.entries || chars + len > INDEX_LIMITS.chars) continue;
+    taken.add(c);
+    chars += len;
+  }
+  return scored.filter((x) => taken.has(x.c)).map((x) => x.c);
+}
 
 /** Текст индекса в конце сообщения человека (3.12 экранирует его по семейству). Пусто — индекса нет. */
 export function renderIndex(entries: readonly IndexCandidate[]): string {
@@ -152,7 +221,12 @@ export interface HistoryItem {
   readonly seq: number;
   readonly role: 'person' | 'agent';
   readonly text: string;
+  /** Картинки и PDF сообщения (5.4) и сколько знаков они стоят по оценке. */
+  readonly files?: readonly PlacedFile[];
+  readonly filesChars?: number;
 }
+
+const sizeOf = (m: HistoryItem): number => m.text.length + (m.filesChars ?? 0);
 
 /**
  * Окно истории: от новых к старым набираются сообщения до windowChars, но не меньше windowMin и не больше windowMax. Возвращает seq первого
@@ -163,7 +237,7 @@ export function windowStart(history: readonly HistoryItem[]): number {
   let count = 0;
   let start = history.length;
   for (let i = history.length - 1; i >= 0; i -= 1) {
-    const len = (history[i] as HistoryItem).text.length;
+    const len = sizeOf(history[i] as HistoryItem);
     if (count >= COMPRESS.windowMax || (count >= COMPRESS.windowMin && chars + len > COMPRESS.windowChars)) break;
     chars += len;
     count += 1;
@@ -172,7 +246,7 @@ export function windowStart(history: readonly HistoryItem[]): number {
   return start < history.length ? (history[start] as HistoryItem).seq : Number.MAX_SAFE_INTEGER;
 }
 
-const charsIn = (items: readonly HistoryItem[]): number => items.reduce((n, m) => n + m.text.length, 0);
+const charsIn = (items: readonly HistoryItem[]): number => items.reduce((n, m) => n + sizeOf(m), 0);
 
 /** Нужно ли сжатие: знаков или сообщений истории больше порога (more — за страницей есть ещё сообщения). */
 export function overThreshold(history: readonly HistoryItem[], more: boolean): boolean {
@@ -194,9 +268,12 @@ export function refreshUpto(after: readonly HistoryItem[]): number | null {
   return after.length > COMPRESS.thresholdMessages || charsIn(passed) >= COMPRESS.refreshChars ? start - 1 : null;
 }
 
-/** История после пересказа целиком, пока она не больше inputChars; иначе — только окно. */
+/**
+ * История после пересказа целиком, пока её текст не больше inputChars; иначе — только окно. Вложения здесь не считаются: у
+ * них свой предел на запрос, а один PDF иначе сдвигал бы начало истории каждым вопросом (3.24, З10).
+ */
 export function historyAfter(after: readonly HistoryItem[]): readonly HistoryItem[] {
-  if (charsIn(after) <= COMPRESS.inputChars) return after;
+  if (after.reduce((n, m) => n + m.text.length, 0) <= COMPRESS.inputChars) return after;
   const start = windowStart(after);
   return after.filter((m) => m.seq >= start);
 }
@@ -206,4 +283,28 @@ export function clipSummary(text: string): string {
   const t = text.trim();
   const chars = [...t];
   return chars.length > COMPRESS.summaryChars ? chars.slice(0, COMPRESS.summaryChars).join('') : t;
+}
+
+// ---- Пересказ прежних чатов (3.25, #257) ----
+
+/** Человек создал чат — его прежние чаты пересказываются: в новом чате из них находится и середина разговора. */
+export const PREVIOUS_CHATS = {
+  /** Пересказывается чат, где после пересказа накопилось столько сообщений. */
+  minMessages: 4,
+  /** Запросов к модели за один новый чат. */
+  perRun: 5,
+  /** Сколько чатов просмотреть, чтобы набрать perRun: часть пропускается (нет подключения, личное заперто, идёт ответ). */
+  look: 50,
+  /** Знаков сообщений одного чата в запросе; остальное — при следующем новом чате. */
+  inputChars: 60_000,
+} as const;
+
+/**
+ * С какого сообщения идёт история рядом с пересказом. Пересказ прежнего чата доходит до его последнего сообщения:
+ * продолжили такой чат — последние сообщения всё равно идут слово в слово, пока после пересказа не наберётся своё окно.
+ * Начало окна при этом не сдвигается от вопроса к вопросу (кэш, 3.24). history — последняя страница чата.
+ */
+export function historyFrom(history: readonly HistoryItem[], uptoSeq: number): number {
+  if (windowStart(history) > uptoSeq) return uptoSeq + 1;
+  return Math.min(uptoSeq + 1, windowStart(history.filter((m) => m.seq <= uptoSeq)));
 }

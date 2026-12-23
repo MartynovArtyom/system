@@ -7,6 +7,7 @@ import {
   COMPRESS,
   INDEX_LIMITS,
   historyAfter,
+  historyFrom,
   overThreshold,
   refreshUpto,
   recordResult,
@@ -15,6 +16,7 @@ import {
   significantWords,
   usedRecord,
   windowStart,
+  wordFinder,
   type HistoryItem,
 } from './memory.js';
 
@@ -52,10 +54,10 @@ const LABELLED: { name: string; message: string; candidates: IndexCandidate[]; e
     expected: [],
   },
   {
-    name: 'другая форма слова — при сомнении не класть',
+    name: 'другая форма слова совпадает (3.25), похожее начало — нет',
     message: 'Напомни про бюджета проекта',
-    candidates: [cand(1, 'Бюджет')],
-    expected: [],
+    candidates: [cand(1, 'Бюджет'), cand(2, 'Проектирование')],
+    expected: [1],
   },
   {
     name: 'больше совпавших слов — выше; при равенстве новее первой',
@@ -102,6 +104,57 @@ describe('отбор в индекс памяти (Т07.04)', () => {
   });
 });
 
+describe('прежние чаты в индексе (3.25; Т07.01, Т07.02)', () => {
+  const chat = (n: number, title: string, line = '', text?: string): IndexCandidate => ({
+    ref: `chat:${String(n).padStart(8, '0')}-1111-4111-8111-111111111111`,
+    title,
+    line,
+    ...(text !== undefined ? { text } : {}),
+    at: `2026-12-${String(n).padStart(2, '0')}T00:00:00.000Z`,
+  });
+
+  it('одно слово в разных формах — украинские, английские, русские; номера и короткие слова — только целиком', () => {
+    const sameWord = (a: string, b: string) => {
+      const both = [wordFinder(new Set([a]))(b).size, wordFinder(new Set([b]))(a).size];
+      expect(both[0]).toBe(both[1]);
+      return both[0] === 1;
+    };
+    const same = [
+      ['постачальник', 'постачальника'], ['договір', 'договору'], ['рахунок', 'рахунку'], ['зустріч', 'зустрічі'], ['команда', 'командою'], ['проєкт', 'проєктів'],
+      ['supplier', 'suppliers'], ['company', 'companies'], ['invoice', 'invoiced'], ['meeting', 'meetings'],
+      ['поставщик', 'поставщике'], ['бюджет', 'бюджета'],
+    ];
+    for (const [a, b] of same) expect([a, b, sameWord(a ?? '', b ?? '')]).toEqual([a, b, true]);
+    const other = [['проект', 'проектирование'], ['deploy', 'deployment'], ['ціна', 'ціни'], ['10000001', '10000002'], ['supply', 'support'], ['компанія', 'команда']];
+    for (const [a, b] of other) expect([a, b, sameWord(a ?? '', b ?? '')]).toEqual([a, b, false]);
+  });
+
+  it('слово из середины пересказа, другой формой: в индексе строка, где оно нашлось, а не начало', () => {
+    const text = ['Планували ремонт офісу.', ...Array.from({ length: 20 }, (_, i) => `- пункт номер ${i}`), `- ${'довгий вступ '.repeat(20)}постачальник меблів — Nordwind, оплата після доставки`].join('\n');
+    const [got] = selectIndex('Хто у нас був постачальником?', [chat(1, 'Ремонт', 'Планували ремонт офісу.', text), chat(2, 'a'), chat(3, 'b'), chat(4, 'c')]);
+    expect(got?.ref).toBe(chat(1, '').ref);
+    expect(got?.line).toMatch(/^….*постачальник меблів — Nordwind/);
+    expect([...(got?.line ?? '')].length).toBeLessThanOrEqual(INDEX_LIMITS.line);
+  });
+
+  it(`${INDEX_LIMITS.recentChats} последних чата в индексе всегда, совпавшие записи их не вытесняют`, () => {
+    const chats = [chat(1, 'Первый'), chat(2, 'Второй'), chat(3, 'Третий'), chat(4, 'Четвёртый')];
+    expect(selectIndex('О чём мы говорили?', chats).map((c) => c.title)).toEqual(['Четвёртый', 'Третий', 'Второй']);
+    const many = Array.from({ length: 40 }, (_, i) => cand(i + 1, 'Бюджет'));
+    const picked = selectIndex('бюджет', [...many, ...chats]);
+    expect(picked).toHaveLength(INDEX_LIMITS.entries);
+    expect(picked.slice(-3).map((c) => c.title)).toEqual(['Четвёртый', 'Третий', 'Второй']);
+  });
+
+  it('длинный вопрос и сотня полных пересказов отбираются быстро', () => {
+    const words = (n: number, from: number) => Array.from({ length: n }, (_, i) => `слово${String.fromCharCode(1072 + ((i + from) % 32), 1072 + (((i + from) >> 5) % 32))}`).join(' ');
+    const list = Array.from({ length: 100 }, (_, i) => chat(1 + (i % 28), `Чат ${i}`, '', words(900, i)));
+    const at = performance.now();
+    selectIndex(words(12_000, 7), list.map((c, i) => ({ ...c, ref: `chat:${String(i).padStart(8, '0')}-1111-4111-8111-111111111111` as const })));
+    expect(performance.now() - at).toBeLessThan(2_000);
+  });
+});
+
 describe('строки индекса', () => {
   it('ссылка, название, описание в одну строку; без текста записи', () => {
     const text = renderIndex([cand(1, 'Смета\nпроекта', 'строка\tописания')]);
@@ -141,6 +194,14 @@ describe('окно истории и порог сжатия (Т05.06)', () => {
     expect(refreshUpto(items(200, 100))).toBeNull();
     expect(refreshUpto(items(201, 100))).toBe(201 - COMPRESS.windowMax);
     expect(refreshUpto([])).toBeNull();
+  });
+
+  it('пересказ дошёл до конца чата (3.25): окно перед ним остаётся и не сдвигается, пока после него не наберётся своё', () => {
+    expect(historyFrom(items(30, 3_000), 10)).toBe(11);
+    expect(historyFrom(items(30, 3_000), 30)).toBe(18);
+    expect(historyFrom(items(34, 3_000), 30)).toBe(18);
+    expect(historyFrom(items(43, 3_000), 30)).toBe(31);
+    expect(historyFrom([], 5)).toBe(6);
   });
 
   it('после пересказа — всё до inputChars, больше — только окно (3.24)', () => {

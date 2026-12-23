@@ -2,13 +2,14 @@
 // OpenBao: пересказ (шифр личного, замена, права), кандидаты индекса, запись для инструмента get_record, журнал
 // memory.read, запертое хранилище (правка 3 к договору #222). OpenBao — тем же образом и настройкой, что в
 // docker-compose.yml (как в chats.integration.test.ts). Нет docker — тест падает, а не пропускается.
+import { answerSources, personalFileFrom } from './answer-sources.js';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { openDatabase, parseMemoryRef, PersonalClosedError, type Chats, type Database, type Memory, type PersonalKeys } from './index.js';
+import { MEMORY_LIMITS, openDatabase, parseMemoryRef, PersonalClosedError, type Chats, type Database, type Memory, type PersonalKeys } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
@@ -319,6 +320,230 @@ describe.skipIf(url === '')('память чата на настоящих Postg
     expect(reads.slice(0, 5).every((r) => r.object === undefined)).toBe(true);
     // Чужой личный чат как «откуда» не делает обращение личным: bob из личного чата alice не получает ничего личного.
     expect(await memory.readRecord({ actor: bob, agentId, chatId: personal }, `chat:${other}`)).toBeNull();
+  });
+
+  it('чат без пересказа (3.25): в индексе название и начало первого сообщения, get_record — последние сообщения; права те же', async () => {
+    const say = async (chatId: string, role: 'person' | 'agent', text: string, status: 'done' | 'streaming' | 'stopped' = 'done') => {
+      const r = await chats.appendMessage(alice, chatId, { role, status, parts: [{ type: 'text', text }], ...(role === 'agent' ? { responder: RESPONDER } : {}) });
+      if (!r.ok) throw new Error(r.error);
+      return r.value;
+    };
+    const priv = await newChat(alice, { title: 'Закупівлі' });
+    const open = await newChat(alice, { title: 'План закупок', personal: false });
+    const empty = await newChat(alice, { title: 'Порожній' });
+    const first = `Постачальник меблів — Nordwind ${SECRET}`;
+    for (const id of [priv, open]) {
+      await say(id, 'person', id === priv ? first : `Поставщик — ${PLAIN}`);
+      await say(id, 'agent', 'Записал.');
+      await say(id, 'person', 'Оплата после доставки.');
+      await say(id, 'agent', 'Обрывок', 'stopped');
+    }
+
+    const list = await memory.indexCandidates(alice, { exceptChatId: personal });
+    expect(list.find((c) => c.ref === `chat:${priv}`)).toMatchObject({ title: 'Закупівлі', line: first.slice(0, 119) + (first.length > 120 ? '…' : first.slice(119)) });
+    expect(list.find((c) => c.ref === `chat:${priv}`)?.text).toBeUndefined();
+    expect(list.find((c) => c.ref === `chat:${open}`)?.line).toContain('Поставщик — plain-');
+    expect(list.some((c) => c.ref === `chat:${empty}`)).toBe(false);
+    // Из неличного чата личного нет; у чужого — ничего.
+    const fromShared = await memory.indexCandidates(alice, { exceptChatId: shared });
+    expect(fromShared.some((c) => c.ref === `chat:${priv}`)).toBe(false);
+    expect(fromShared.some((c) => c.ref === `chat:${open}`)).toBe(true);
+    expect((await memory.indexCandidates(bob)).some((c) => c.ref.startsWith('chat:'))).toBe(false);
+
+    const here = { actor: alice, agentId, chatId: personal };
+    expect((await memory.readRecord(here, `chat:${priv}`))?.text).toBe(
+      `Title: Закупівлі\nKind: chat\nLast messages:\nPerson: ${first}\nAgent: Записал.\nPerson: Оплата после доставки.\nAgent: Обрывок`,
+    );
+    expect(await memory.readRecord({ ...here, chatId: shared }, `chat:${priv}`)).toBeNull();
+    expect(await memory.readRecord({ actor: bob, agentId }, `chat:${open}`)).toBeNull();
+    expect(await memory.readRecord(here, `chat:${empty}`)).toBeNull();
+
+    // Длинный чат — конец разговора в пределах записи; порядок и страницы не путаются.
+    for (let i = 0; i < 45; i += 1) await say(open, i % 2 === 0 ? 'person' : 'agent', `сообщение ${i} ${'x'.repeat(900)}`);
+    const long = (await memory.readRecord(here, `chat:${open}`))?.text ?? '';
+    expect([...long].length).toBeLessThanOrEqual(MEMORY_LIMITS.recordMax);
+    expect([...long].length).toBeGreaterThan(MEMORY_LIMITS.recordMax - 100);
+    const seen = [...long.matchAll(/сообщение (\d+) /g)].map((m) => Number(m[1]));
+    expect(seen.at(-1)).toBe(44);
+    expect(seen).toEqual([...seen].sort((a, b) => a - b));
+    expect(long).not.toContain(PLAIN);
+  });
+
+  it('чаты на пересказ (3.25): только свои, от minMessages новых сообщений, последние первыми, без чата уведомлений', async () => {
+    const who = await person('dora@example.invalid');
+    const say = async (chatId: string, n: number, status: 'done' | 'stopped' = 'done') => {
+      for (let i = 0; i < n; i += 1) {
+        const role = i % 2 === 0 ? 'person' : 'agent';
+        const r = await chats.appendMessage(who, chatId, { role, status: role === 'person' ? 'done' : status, parts: [{ type: 'text', text: `т${i}` }], ...(role === 'agent' ? { responder: RESPONDER } : {}) });
+        if (!r.ok) throw new Error(r.error);
+      }
+    };
+    const older = await newChat(who, { title: 'Старый' });
+    const newer = await newChat(who, { title: 'Новый' });
+    const few = await newChat(who, { title: 'Короткий' });
+    const broken = await newChat(who, { title: 'Оборванный' });
+    await say(older, 4);
+    await say(newer, 4);
+    await say(few, 3);
+    await say(broken, 4, 'stopped');
+    const due = (o: { exceptChatId?: string; limit?: number } = {}) => memory.chatsToSummarize(who, { minMessages: 4, limit: 50, ...o });
+    expect(await due()).toEqual([newer, older]);
+    expect(await due({ limit: 1 })).toEqual([newer]);
+    expect(await due({ exceptChatId: newer })).toEqual([older]);
+    expect(await memory.chatsToSummarize(bob, { minMessages: 1, limit: 50 })).toEqual([]);
+    expect(await memory.putSummary(who, newer, { uptoSeq: 2, text: 'Часть', responder: RESPONDER })).toMatchObject({ ok: true });
+    expect(await due()).toEqual([older]);
+    await say(newer, 2);
+    expect(await due()).toEqual([newer, older]);
+    // Чат уведомлений — не разговор: ни на пересказ, ни в индекс, ни записью.
+    await admin.query('ALTER TABLE "thing" DISABLE TRIGGER USER');
+    await admin.query('UPDATE "thing" SET "system" = true WHERE "id" = $1', [older]);
+    await admin.query('ALTER TABLE "thing" ENABLE TRIGGER USER');
+    expect(await due()).toEqual([newer]);
+    const mine = await newChat(who, { title: 'Откуда' });
+    expect((await memory.indexCandidates(who, { exceptChatId: mine })).map((c) => c.ref)).not.toContain(`chat:${older}`);
+    expect(await memory.readRecord({ actor: who, agentId, chatId: mine }, `chat:${older}`)).toBeNull();
+  });
+
+  describe('опора ответов (5.16, #317; Т05.33, Т07.31)', () => {
+    async function file(author: Person, chatId: string | null, personalOrigin = true): Promise<string> {
+      const r = await admin.query<{ id: string }>(
+        `WITH t AS (INSERT INTO "thing" ("kind", "title", "authorId", "type", "visibility", "personalOrigin") VALUES ('file', 'f', $1, 'file', 'personal', $3) RETURNING "id")
+         INSERT INTO "file" ("id", "chatId", "source", "sizeBytes", "mime", "state", "sealedKey", "nameSealed", "formatVersion")
+         SELECT "id", $2, 'chat-upload', 1, 'text/plain', 'ready', $4, $4, 1 FROM t RETURNING "id"`,
+        [author.id, chatId, personalOrigin, personalOrigin ? Buffer.from('x') : null],
+      );
+      return r.rows[0]?.id ?? '';
+    }
+    /** Сообщение человека и ответ агента; номер и ссылка ответа. */
+    async function answered(who: Person, chatId: string): Promise<{ id: string; seq: number }> {
+      await chats.appendMessage(who, chatId, { role: 'person', status: 'done', parts: [{ type: 'text', text: 'вопрос' }] });
+      const a = await chats.appendMessage(who, chatId, { role: 'agent', status: 'done', parts: [{ type: 'text', text: 'ответ' }], responder: RESPONDER });
+      if (!a.ok) throw new Error(a.error);
+      return { id: a.value.id, seq: a.value.seq };
+    }
+    const sources = async (chatId: string): Promise<string[]> => (await answerSources(pool, chatId)).map((s) => `${s.kind}:${s.id} ${s.via} ${s.fromSeq}`).sort();
+    const from = (chatId: string): Promise<number | null> => personalFileFrom(pool, chatId);
+    let pool: pg.Pool;
+    beforeAll(() => {
+      pool = new pg.Pool({ connectionString: ownUrl(), max: 2 });
+    });
+    afterAll(() => pool.end());
+
+    it('файл чата и прочитанное — с номера ответа, до которого дошли; повтор номер не меняет; строка индекса отличается от содержимого', async () => {
+      const chat = await newChat(alice, {});
+      const one = await answered(alice, chat);
+      expect(await memory.noteSources(alice, chat, one.id, 'line', [])).toBe(true);
+      expect([await sources(chat), await from(chat)]).toEqual([[], null]);
+      const own = await file(alice, chat);
+      const read = await file(alice, null, false);
+      const two = await answered(alice, chat);
+      await memory.noteSources(alice, chat, two.id, 'line', [`thing:${read}`]);
+      await memory.noteSources(alice, chat, two.id, 'read', [`file:${read.toUpperCase()}`]);
+      const three = await answered(alice, chat);
+      await memory.noteSources(alice, chat, three.id, 'read', [`file:${read}`]);
+      expect(await sources(chat)).toEqual([`file:${own} read ${two.seq}`, `file:${read} line ${two.seq}`, `file:${read} read ${two.seq}`].sort());
+      expect(await from(chat)).toBe(two.seq);
+    });
+
+    it('личный ли файл, решается при показе: назвали рабочим — не закрывает, запись файла пропала — закрывает', async () => {
+      const chat = await newChat(alice, {});
+      const own = await file(alice, chat);
+      const a = await answered(alice, chat);
+      await memory.noteSources(alice, chat, a.id, 'line', []);
+      await admin.query('UPDATE "thing" SET "personalOrigin" = false WHERE "id" = $1', [own]);
+      expect(await from(chat)).toBeNull();
+      await admin.query('DELETE FROM "thing" WHERE "id" = $1', [own]);
+      expect(await from(chat)).toBe(a.seq);
+    });
+
+    it('из другого чата переходят все его источники, и дальше по цепочке; строкой индекса — как строка; вещь не файл — не источник', async () => {
+      const [a, b, c] = [await newChat(alice, {}), await newChat(alice, {}), await newChat(alice, {})];
+      const f = await file(alice, a);
+      const note = await thing(alice, 'заметка', 'personal');
+      await memory.noteSources(alice, a, (await answered(alice, a)).id, 'line', []);
+      const inB = await answered(alice, b);
+      await memory.noteSources(alice, b, inB.id, 'read', [`chat:${a}`, `thing:${note}`, `chat:${b}`, 'мусор']);
+      expect(await sources(b)).toEqual([`chat:${a} read ${inB.seq}`, `file:${f} read ${inB.seq}`].sort());
+      const inC = await answered(alice, c);
+      await memory.noteSources(alice, c, inC.id, 'line', [`chat:${b}`]);
+      expect(await sources(c)).toEqual([`chat:${a} line ${inC.seq}`, `chat:${b} line ${inC.seq}`, `file:${f} line ${inC.seq}`].sort());
+      // Чат удалён — прочитанное из него осталось.
+      await admin.query('DELETE FROM "chat" WHERE "id" = $1', [b]);
+      expect(await sources(c)).toHaveLength(3);
+    });
+
+    it('ответы без записи: им приписаны личные файлы владельца, что уже были; ответы раньше первого файла открыты; следующая запись это закрепляет', async () => {
+      const eve = await person('eve@example.invalid');
+      const [chat, plain] = [await newChat(eve, {}), await newChat(eve, { title: 'Общий', personal: false })];
+      await answered(eve, plain);
+      const early = await answered(eve, chat);
+      const f = await file(eve, null);
+      await file(bob, null);
+      await answered(eve, plain);
+      const late = await answered(eve, chat);
+      const expected = [`file:${f} read ${late.seq}`, `unknown:${chat} read ${early.seq}`].sort();
+      expect([await sources(chat), await from(chat)]).toEqual([expected, late.seq]);
+      // Неличному чату личное не отдаётся: приписывать нечего.
+      expect(await sources(plain)).toEqual([]);
+      const next = await answered(eve, chat);
+      await memory.noteSources(eve, chat, next.id, 'line', []);
+      expect(await sources(chat)).toEqual(expected);
+      // Прежняя версия после отката ответила без записи — снова с запасом; в другой чат переходит и это.
+      const f2 = await file(eve, null);
+      const gap = await answered(eve, chat);
+      expect(await sources(chat)).toEqual([...expected, `file:${f2} read ${gap.seq}`].sort());
+      const to = await newChat(eve, {});
+      const a = await answered(eve, to);
+      await memory.noteSources(eve, to, a.id, 'read', [`chat:${chat}`]);
+      expect(await sources(to)).toEqual([`chat:${chat} read ${a.seq}`, `file:${f} read ${a.seq}`, `file:${f2} read ${a.seq}`, `unknown:${chat} read ${a.seq}`].sort());
+    });
+
+    it('подсказка агента: написала модель — на агента и в его чаты переходит всё, что было у неё в чате; копия — вместе с опорой образца; написал человек — только сам агент', async () => {
+      const src = await newChat(alice, {});
+      const f = await file(alice, src);
+      const a = await answered(alice, src);
+      await memory.noteSources(alice, src, a.id, 'line', []);
+      const make = async (input: Partial<Parameters<Chats['createAgent']>[1]>): Promise<string> => {
+        const r = await chats.createAgent(alice, { name: 'Агент', prompt: 'подсказка', ...input });
+        if (!r.ok) throw new Error(r.error);
+        return r.value.id;
+      };
+      const used = async (agent: string): Promise<{ all: string[]; seq: number }> => {
+        const chat = await chats.createChat(alice, { agentId: agent });
+        if (!chat.ok) throw new Error(chat.error);
+        const m = await answered(alice, chat.value.id);
+        await memory.noteSources(alice, chat.value.id, m.id, 'line', []);
+        return { all: await sources(chat.value.id), seq: m.seq };
+      };
+      const made = await make({ viaAgentId: agentId, viaPlace: { chatId: src, messageId: a.id } });
+      const one = await used(made);
+      expect(one.all).toEqual([`agent:${made} read ${one.seq}`, `chat:${src} read ${one.seq}`, `file:${f} read ${one.seq}`].sort());
+      const clean = await newChat(alice, {});
+      const m = await answered(alice, clean);
+      const copy = await used(await make({ viaAgentId: agentId, sourceAgentId: made, viaPlace: { chatId: clean, messageId: m.id } }));
+      expect(copy.all).toContain(`file:${f} read ${copy.seq}`);
+      const human = await make({});
+      const own = await used(human);
+      expect(own.all).toEqual([`agent:${human} read ${own.seq}`]);
+      expect((await used(await make({ prompt: null, viaPlace: { chatId: src, messageId: a.id } }))).all).toEqual([]);
+      // Создан прежней версией: кто писал подсказку, неизвестно — с запасом.
+      await admin.query('UPDATE "agent" SET "sourcesKnown" = false WHERE "id" = $1', [human]);
+      const old = await used(human);
+      expect(old.all).toContain(`file:${f} read ${old.seq}`);
+      expect(old.all).toContain(`unknown:${human} read ${old.seq}`);
+    });
+
+    it('чужой чат, сообщение человека и чужое сообщение — отказ, ничего не записано; две записи навстречу друг другу не виснут', async () => {
+      const [a, b] = [await newChat(alice, {}), await newChat(alice, {})];
+      const [inA, inB] = [await answered(alice, a), await answered(alice, b)];
+      expect(await memory.noteSources(bob, a, inA.id, 'read', [`chat:${b}`])).toBe(false);
+      expect(await memory.noteSources(alice, a, inB.id, 'read', [`chat:${b}`])).toBe(false);
+      expect(await memory.noteSources(alice, 'не-uuid', inB.id, 'read', [])).toBe(false);
+      expect((await admin.query('SELECT 1 FROM "chat_source" WHERE "chatId" = $1', [a])).rowCount).toBe(0);
+      const both = await Promise.all(Array.from({ length: 10 }, (_, i) => (i % 2 ? memory.noteSources(alice, a, inA.id, 'read', [`chat:${b}`]) : memory.noteSources(alice, b, inB.id, 'read', [`chat:${a}`]))));
+      expect(both.every(Boolean)).toBe(true);
+    });
   });
 
   it('пересказ удаляется вместе с чатом', async () => {

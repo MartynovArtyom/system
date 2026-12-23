@@ -4,6 +4,7 @@
 // Пересказ личного чата — шифротекст ключом владельца; при запертом хранилище он молча не попадает ни в индекс,
 // ни в ответ инструмента (правка 3), ответ в чате идёт.
 import type pg from 'pg';
+import { noteSources, type SourceVia } from './answer-sources.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
 import type { ModelProvider, Responder } from './chats.js';
@@ -19,8 +20,12 @@ export const MEMORY_LIMITS = {
   recordMax: 20_000,
   /** Вещей-кандидатов в индекс за один запрос (новые первыми). */
   thingCandidates: 500,
-  /** Пересказов своих чатов-кандидатов за один запрос (по последнему сообщению). */
+  /** Своих чатов-кандидатов за один запрос, с пересказом и без (по последнему сообщению). */
   chatCandidates: 100,
+  /** Шифротекст первого сообщения личного чата без пересказа, байт: больше — в индекс идёт только название. */
+  firstSealedMax: 32 * 1024,
+  /** Сообщений за одно чтение, когда запись — последние сообщения чата без пересказа (3.25). */
+  recordPage: 20,
   /** Знаков в строке-описании кандидата. */
   lineMax: 120,
 } as const;
@@ -48,7 +53,9 @@ export interface IndexCandidate {
   readonly title: string;
   /** Одна строка описания (до MEMORY_LIMITS.lineMax знаков). */
   readonly line: string;
-  /** Когда запись появилась или обновилась (для равенства в правиле отбора: новее первой). */
+  /** Весь пересказ чата (3.25): слова ищутся по нему, в индекс идёт только строка, где они нашлись. */
+  readonly text?: string;
+  /** Когда запись появилась, у чата — последнее сообщение (для равенства в правиле отбора: новее первой). */
   readonly at: string;
 }
 
@@ -77,12 +84,33 @@ export interface Memory {
   /** Записать пересказ, заменив прежний (Т07.09). Только владелец чата; uptoSeq не назад. */
   putSummary(actor: JournalActor, chatId: string, input: { uptoSeq: number; text: string; responder: Responder }): Promise<MemoryResult<ChatSummary>>;
   /**
-   * Кандидаты в индекс памяти: вещи, которые человек открывает, и пересказы его других чатов. exceptChatId — текущий
-   * чат: сам он не кандидат; если это не личный чат человека (или он не задан) — без личного (Т05.26).
+   * Кандидаты в индекс памяти: вещи, которые человек открывает, и его другие чаты — с пересказом или без него
+   * (название и начало первого сообщения человека, 3.25). exceptChatId — текущий чат: сам он не кандидат; если это не личный чат человека (или он не задан) — без личного (Т05.26).
    */
   indexCandidates(actor: JournalActor, options?: { exceptChatId?: string }): Promise<IndexCandidate[]>;
+  /**
+   * Свои чаты, где после пересказа накопилось не меньше minMessages сообщений человека и законченных ответов (3.25),
+   * последние первыми; без чата уведомлений. Содержимое не читается, хранилище ключей не нужно.
+   */
+  chatsToSummarize(actor: JournalActor, options: { exceptChatId?: string; minMessages: number; limit: number }): Promise<string[]>;
   /** Полная запись для инструмента get_record; права на каждом вызове, запись в журнал memory.read. Нет — null. */
   readRecord(reader: MemoryReader, ref: string): Promise<MemoryRecord | null>;
+  /**
+   * Файл для инструментов чтения (5.4, Т16.12): права и журнал memory.read — как у readRecord, ref записи — file:<id>. Нет,
+   * чужой, удалён, не прошёл проверку, личный не в личном чате автора, хранилище заперто — null. Байты читает сервер.
+   */
+  openFile(reader: MemoryReader, id: string): Promise<ReadableFile | null>;
+  /**
+   * Записать, что модель получает для ответа messageId (5.16, Т05.33): файлы чата — всегда, refs — записи памяти и файлы.
+   * До отправки запроса: нет true — содержимое модели не отдаётся.
+   */
+  noteSources(actor: JournalActor, chatId: string, messageId: string, via: SourceVia, refs: readonly string[]): Promise<boolean>;
+}
+
+/** Что нужно серверу, чтобы прочитать байты файла; key — у личного. */
+export interface ReadableFile {
+  readonly file: { readonly id: string; readonly mime: string; readonly sizeBytes: number };
+  readonly key: Buffer | null;
 }
 
 interface SummaryRow {
@@ -110,6 +138,13 @@ function cleanSummary(v: unknown): string | null {
   const t = v.replace(/\r\n?/g, '\n').trim();
   if (t === '' || [...t].length > MEMORY_LIMITS.summaryMax) return null;
   return t;
+}
+
+/** Текст сообщения (parts формата 3.1): только текстовые части. */
+function messageText(content: unknown): string {
+  const parts = (content as { parts?: unknown } | null)?.parts;
+  if (!Array.isArray(parts)) return '';
+  return (parts as { type?: unknown; text?: unknown }[]).map((p) => (p?.type === 'text' && typeof p.text === 'string' ? p.text : '')).join('');
 }
 
 export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKeys): Memory {
@@ -157,7 +192,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     const r = await q.query<{ id: string; ownerId: string; personal: boolean; plainTitle: string; titleSealed: Buffer | null }>(
       `SELECT c."id", c."ownerId", c."personal", t."title" AS "plainTitle", c."titleSealed"
          FROM "chat" c JOIN "thing" t ON t."id" = c."id"
-        WHERE c."id" = $1 AND ${opens('t', '$2', '$3')}${lock ? ' FOR UPDATE OF c' : ''}`,
+        WHERE c."id" = $1 AND NOT t."system" AND ${opens('t', '$2', '$3')}${lock ? ' FOR UPDATE OF c' : ''}`,
       [chatId, actor.id, master],
     );
     return r.rows[0] ?? null;
@@ -195,6 +230,38 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       if (typeof v === 'string' && v.trim() !== '') return v;
     }
     return chat.personal ? 'chat' : chat.plainTitle;
+  }
+
+  /**
+   * Запись чата без пересказа (3.25): его последние сообщения, от старых к новым, до max знаков. Самое старое из
+   * вошедших режется с начала. Идущий ответ не берётся. Сообщений с текстом нет — пустая строка.
+   */
+  async function lastMessages(chat: { id: string; ownerId: string }, max: number): Promise<string> {
+    const lines: string[] = [];
+    let left = max;
+    let before: string | null = null;
+    while (left > 0) {
+      const page: pg.QueryResult<{ seq: string; role: string; sealed: Buffer | null; parts: unknown }> = await pool.query(
+        `SELECT m."seq", m."role", m."sealed", m."parts" FROM "chat_message" m
+          WHERE m."chatId" = $1 AND m."role" IN ('person', 'agent') AND m."status" <> 'streaming' AND ($2::bigint IS NULL OR m."seq" < $2::bigint)
+          ORDER BY m."seq" DESC LIMIT $3`,
+        [chat.id, before, MEMORY_LIMITS.recordPage],
+      );
+      const opened = await unsealMany(chat.ownerId, page.rows.flatMap((r) => (r.sealed !== null ? [r.sealed] : [])));
+      let i = 0;
+      for (const r of page.rows) {
+        const text = messageText(r.sealed !== null ? opened[i++] : r.parts).trim();
+        if (text === '' || left <= 0) continue;
+        const head = `${r.role === 'person' ? 'Person' : 'Agent'}: `;
+        const chars = [...text];
+        const room = left - head.length - 1;
+        left = room - chars.length;
+        if (room > 1) lines.push(head + (chars.length > room ? `…${chars.slice(chars.length - room + 1).join('')}` : text));
+      }
+      before = page.rows[page.rows.length - 1]?.seq ?? null;
+      if (page.rows.length < MEMORY_LIMITS.recordPage) break;
+    }
+    return lines.reverse().join('\n');
   }
 
   /**
@@ -303,45 +370,100 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         line: oneLine([r.kind, r.type, r.subtype].filter((x): x is string => typeof x === 'string' && x !== '').join(' / '), MEMORY_LIMITS.lineMax),
         at: r.createdAt.toISOString(),
       }));
-      // Пересказы своих других чатов: только владелец (индекс строится для человека чата).
+      // Свои другие чаты: только владелец (индекс строится для человека чата). Без пересказа — начало первого сообщения
+      // человека (3.25); чат уведомлений и чат без сообщений не кандидаты.
       const except = options.exceptChatId !== undefined && isUuid(options.exceptChatId) ? options.exceptChatId : null;
-      const chats = await pool.query<SummaryRow & { plainTitle: string; titleSealed: Buffer | null }>(
-        `SELECT s."chatId", c."ownerId", c."personal", s."uptoSeq", s."sealed", s."text", s."connectionId", s."provider",
-                s."model", s."updatedAt", t."title" AS "plainTitle", c."titleSealed"
-           FROM "chat_summary" s JOIN "chat" c ON c."id" = s."chatId" JOIN "thing" t ON t."id" = c."id"
+      const chats = await pool.query<{
+        chatId: string;
+        personal: boolean;
+        plainTitle: string;
+        titleSealed: Buffer | null;
+        at: Date;
+        summarySealed: Buffer | null;
+        summaryText: string | null;
+        firstSealed: Buffer | null;
+        firstText: string | null;
+      }>(
+        `SELECT c."id" AS "chatId", c."personal", t."title" AS "plainTitle", c."titleSealed",
+                coalesce(c."lastMessageAt", c."createdAt") AS "at", s."sealed" AS "summarySealed", s."text" AS "summaryText",
+                CASE WHEN octet_length(f."sealed") <= $5 THEN f."sealed" END AS "firstSealed",
+                left(jsonb_path_query_first(f."parts", '$.parts[*] ? (@.type == "text").text') #>> '{}', 1000) AS "firstText"
+           FROM "chat" c JOIN "thing" t ON t."id" = c."id"
+           LEFT JOIN "chat_summary" s ON s."chatId" = c."id"
+           LEFT JOIN LATERAL (
+             SELECT m."sealed", m."parts" FROM "chat_message" m
+              WHERE s."chatId" IS NULL AND m."chatId" = c."id" AND m."role" = 'person' ORDER BY m."seq" LIMIT 1
+           ) f ON true
           WHERE c."ownerId" = $1 AND ($2::uuid IS NULL OR c."id" <> $2::uuid) AND ($4::boolean OR NOT c."personal")
+            AND NOT t."system" AND (s."chatId" IS NOT NULL OR f."sealed" IS NOT NULL OR f."parts" IS NOT NULL)
           ORDER BY coalesce(c."lastMessageAt", c."createdAt") DESC, c."id" LIMIT $3`,
-        [actor.id, except, MEMORY_LIMITS.chatCandidates, personal],
+        [actor.id, except, MEMORY_LIMITS.chatCandidates, personal, MEMORY_LIMITS.firstSealedMax],
       );
-      const plainRows = chats.rows.filter((r) => r.sealed === null);
-      const sealedRows = chats.rows.filter((r) => r.sealed !== null);
-      for (const r of plainRows) {
-        const text = cleanSummary(r.text);
-        if (text === null) continue;
-        out.push({ ref: `chat:${r.chatId}`, title: oneLine(r.plainTitle, 300), line: oneLine(text, MEMORY_LIMITS.lineMax), at: r.updatedAt.toISOString() });
-      }
-      if (sealedRows.length > 0) {
-        // Личные: одной пачкой и пересказы, и названия. Хранилище заперто — личные пропускаются молча (правка 3).
+      const add = (r: { chatId: string; at: Date }, title: string, summary: string | null, first: string): void => {
+        const line = oneLine(summary ?? first, MEMORY_LIMITS.lineMax);
+        out.push({ ref: `chat:${r.chatId}`, title: oneLine(title, 300), line, ...(summary !== null ? { text: summary } : {}), at: r.at.toISOString() });
+      };
+      for (const r of chats.rows) if (!r.personal) add(r, r.plainTitle, cleanSummary(r.summaryText), r.firstText ?? '');
+      const own = chats.rows.filter((r) => r.personal);
+      if (own.length > 0) {
+        // Личные: одной пачкой пересказы, начала и названия. Хранилище заперто — личные пропускаются молча (правка 3).
         try {
-          const items = sealedRows.flatMap((r) => [r.sealed as Buffer, ...(r.titleSealed !== null ? [r.titleSealed] : [])]);
-          const opened = await unsealMany(actor.id, items);
+          const opened = await unsealMany(actor.id, own.flatMap((r) => [r.titleSealed, r.summarySealed, r.firstSealed].filter((b): b is Buffer => b !== null)));
           let i = 0;
-          for (const r of sealedRows) {
-            const text = cleanSummary((opened[i++] as { text?: unknown } | null)?.text);
+          for (const r of own) {
             const title = r.titleSealed !== null ? opened[i++] : null;
-            if (text === null) continue;
-            out.push({
-              ref: `chat:${r.chatId}`,
-              title: oneLine(typeof title === 'string' && title.trim() !== '' ? title : 'chat', 300),
-              line: oneLine(text, MEMORY_LIMITS.lineMax),
-              at: r.updatedAt.toISOString(),
-            });
+            const summary = r.summarySealed !== null ? cleanSummary((opened[i++] as { text?: unknown } | null)?.text) : null;
+            const first = r.firstSealed !== null ? messageText(opened[i++]) : '';
+            add(r, typeof title === 'string' && title.trim() !== '' ? title : 'chat', summary, first);
           }
         } catch (err) {
           if (!vaultShut(err)) throw err;
         }
       }
       return out;
+    },
+
+    async openFile(reader, id) {
+      const ref = `file:${id}`;
+      let found: ReadableFile | null = null;
+      if (isUuid(id) && isUuid(reader.actor.id)) {
+        const personal = await personalHere(reader.actor, reader.chatId);
+        const r = await pool.query<{ id: string; mime: string; sizeBytes: string; sealedKey: Buffer | null }>(
+          `SELECT f."id", f."mime", f."sizeBytes", f."sealedKey" FROM "file" f JOIN "thing" t ON t."id" = f."id"
+            WHERE f."id" = $1 AND f."state" = 'ready' AND ${opens('t', '$2', '$3')} AND ${thingAllowed('t', '$2', personal)}`,
+          [id, reader.actor.id, await isMaster(pool, reader.actor.id)],
+        );
+        const row = r.rows[0];
+        if (row) {
+          try {
+            const key = row.sealedKey === null ? null : Buffer.from(await vault().decryptPersonal(reader.actor.id, new Uint8Array(row.sealedKey)));
+            found = { file: { id: row.id, mime: row.mime, sizeBytes: Number(row.sizeBytes) }, key };
+          } catch (err) {
+            if (!vaultShut(err)) throw err;
+          }
+        }
+      }
+      // Журнал — до байтов: не записалось — содержимое не отдаётся.
+      await journalRead(reader, ref, found?.file.id ?? null, found !== null);
+      return found;
+    },
+
+    noteSources: (actor, chatId, messageId, via, refs) => noteSources(pool, actor, chatId, messageId, via, refs),
+
+    async chatsToSummarize(actor, options) {
+      if (!isUuid(actor.id)) return [];
+      const except = options.exceptChatId !== undefined && isUuid(options.exceptChatId) ? options.exceptChatId : null;
+      const r = await pool.query<{ id: string }>(
+        `SELECT c."id" FROM "chat" c JOIN "thing" t ON t."id" = c."id" LEFT JOIN "chat_summary" s ON s."chatId" = c."id"
+          WHERE c."ownerId" = $1 AND ($2::uuid IS NULL OR c."id" <> $2::uuid) AND NOT t."system"
+            AND (SELECT count(*) FROM (
+                  SELECT 1 FROM "chat_message" m
+                   WHERE m."chatId" = c."id" AND m."seq" > coalesce(s."uptoSeq", 0) AND (m."role" = 'person' OR (m."role" = 'agent' AND m."status" = 'done'))
+                   LIMIT $3) n) >= $3
+          ORDER BY coalesce(c."lastMessageAt", c."createdAt") DESC, c."id" LIMIT $4`,
+        [actor.id, except, options.minMessages, options.limit],
+      );
+      return r.rows.map((x) => x.id);
     },
 
     async readRecord(reader, ref) {
@@ -375,20 +497,20 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         ].join('\n');
         return { ref: `thing:${t.id}`, title: t.title, text: [...text].slice(0, MEMORY_LIMITS.recordMax).join('') };
       }
-      // Пересказ чата: только если человек открывает чат (Т05.26); личный — только в личный чат владельца, иначе как
+      // Пересказ чата, без пересказа — его последние сообщения (3.25): только если человек открывает чат (Т05.26); личный — только в личный чат владельца, иначе как
       // несуществующий; личный при запертом хранилище — как «нет» (правка 3).
       const chat = await openChat(pool, reader.actor, parsed.id);
       let record: MemoryRecord | null = null;
       if (chat && (!chat.personal || (personal && chat.ownerId === reader.actor.id))) {
-        const row = await summaryRow(pool, chat.id);
-        if (row) {
-          try {
-            const text = await summaryText(row);
-            const title = await chatTitle(chat);
-            if (text !== null) record = { ref: `chat:${chat.id}`, title, text: [...`Title: ${title}\nKind: chat summary\nSummary:\n${text}`].slice(0, MEMORY_LIMITS.recordMax).join('') };
-          } catch (err) {
-            if (!vaultShut(err)) throw err;
-          }
+        try {
+          const row = await summaryRow(pool, chat.id);
+          const summary = row ? await summaryText(row) : null;
+          const title = await chatTitle(chat);
+          const head = `Title: ${title}\n${summary !== null ? 'Kind: chat summary\nSummary:' : 'Kind: chat\nLast messages:'}\n`;
+          const text = summary ?? (row ? '' : await lastMessages(chat, MEMORY_LIMITS.recordMax - [...head].length));
+          if (text !== '') record = { ref: `chat:${chat.id}`, title, text: [...(head + text)].slice(0, MEMORY_LIMITS.recordMax).join('') };
+        } catch (err) {
+          if (!vaultShut(err)) throw err;
         }
       }
       await journalRead(reader, shown, record ? parsed.id : null, record !== null);

@@ -336,6 +336,53 @@ describe.skipIf(url === '')('файлы на настоящих PostgreSQL и Op
     expect([...got.values()].every((x) => x.key?.length === 32)).toBe(true);
   });
 
+  it('инструменты чтения (5.4): право человека, личный — только из своего личного чата, журнал memory.read без имени', async () => {
+    const open = await upload(alice, shared, `${SECRET}.txt`);
+    const own = await upload(alice, personal);
+    const waiting = await upload(alice, shared, 'x.txt', 1, false);
+    const gone = await upload(alice, shared);
+    await files.remove(alice, gone.id);
+    const agentId = '00000000-0000-4000-8000-0000000000aa';
+    const messageId = '00000000-0000-4000-8000-0000000000bb';
+    const read = async (who: Person, chatId: string, id: string) => memory.openFile({ actor: who, agentId, chatId, messageId }, id);
+    journal.records.length = 0;
+    expect(await read(alice, shared, open.id)).toEqual({ file: { id: open.id, mime: 'text/plain', sizeBytes: 12 }, key: null });
+    expect(journal.records).toEqual([
+      expect.objectContaining({
+        action: 'memory.read',
+        via: { kind: 'agent', id: agentId },
+        place: { chatId: shared, messageId },
+        object: { type: 'thing', id: open.id },
+        change: { ref: { after: `file:${open.id}` }, result: { after: 'found' } },
+      }),
+    ]);
+    expect(JSON.stringify(journal.records)).not.toContain(SECRET);
+    // Личный: в личном чате автора — с ключом; из неличного, другому и Мастеру — нет.
+    expect((await read(alice, personal, own.id))?.key).toHaveLength(32);
+    const masters = await newChat(master, true);
+    const denied: [Person, string, string][] = [
+      [alice, shared, own.id],
+      [bob, personal, own.id],
+      [master, masters, own.id],
+      [bob, shared, open.id],
+      [alice, shared, waiting.id],
+      [alice, shared, gone.id],
+      [alice, shared, shared],
+      [alice, shared, '00000000-0000-4000-8000-000000000999'],
+      [alice, shared, "мусор' --"],
+    ];
+    for (const [who, chatId, id] of denied) {
+      journal.records.length = 0;
+      expect(await read(who, chatId, id)).toBeNull();
+      expect(journal.records).toHaveLength(1);
+      expect(journal.records[0]).not.toHaveProperty('object');
+      expect(journal.records[0]?.change).toMatchObject({ result: { after: 'denied' } });
+    }
+    expect(await read(master, shared, open.id)).not.toBeNull();
+    journal.down = true;
+    await expect(read(alice, shared, open.id)).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+  });
+
   it('удаление: автор или Мастер; пропадает из списков, памяти и ответа, место занимает', async () => {
     const f = await upload(alice, shared, 'удалить.txt', 1000);
     const before = await files.usedBytes();

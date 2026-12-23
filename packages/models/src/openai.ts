@@ -5,9 +5,11 @@
 import OpenAI, { APIConnectionError, APIError, APIUserAbortError } from 'openai';
 import type {
   ChatCompletionChunk,
+  ChatCompletionContentPart,
   ChatCompletionMessageParam,
   ChatCompletionTool,
 } from 'openai/resources/chat/completions';
+import { base64, isImageMime } from './attachments.js';
 import { isModelError, ModelError, parseArgs, reasonByStatus, type ModelErrorReason } from './errors.js';
 import type {
   AdapterOptions,
@@ -80,6 +82,19 @@ function text(parts: readonly Part[]): string {
     .join('');
 }
 
+/** Сообщение человека с файлами (5.4): части по порядку, картинка — image_url, PDF — file, байты — data URL. */
+function userContent(parts: readonly Part[]): ChatCompletionContentPart[] {
+  const out: ChatCompletionContentPart[] = [];
+  for (const p of parts) {
+    if (p.type === 'text' && p.text !== '') out.push({ type: 'text', text: p.text });
+    else if (p.type === 'file') {
+      const url = `data:${p.mime};base64,${base64(p.data)}`;
+      out.push(isImageMime(p.mime) ? { type: 'image_url', image_url: { url } } : { type: 'file', file: { filename: p.name, file_data: url } });
+    }
+  }
+  return out;
+}
+
 /**
  * История Системы → сообщения Chat Completions: указания — system, человек — user, модель — assistant с вызовами
  * инструментов, каждый результат инструмента — отдельное сообщение tool. Рассуждения в этом API не передаются.
@@ -105,6 +120,10 @@ export function toOpenAIMessages(messages: readonly ModelMessage[]): ChatComplet
       if (p.type === 'tool-result') {
         out.push({ role: 'tool', tool_call_id: p.callId, content: (p.isError ? 'error: ' : '') + p.parts.map((x) => x.text).join('') });
       }
+    }
+    if (m.parts.some((p) => p.type === 'file')) {
+      out.push({ role: 'user', content: userContent(m.parts) });
+      continue;
     }
     const t = text(m.parts);
     if (t !== '') out.push({ role: 'user', content: t });

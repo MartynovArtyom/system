@@ -296,10 +296,12 @@ export {
   type Memory,
   type MemoryError,
   type MemoryReader,
+  type ReadableFile,
   type MemoryRecord,
   type MemoryRef,
   type MemoryResult,
 } from './memory.js';
+export type { AnswerSource, SourceVia } from './answer-sources.js';
 export {
   createPersonalKeys,
   PersonalClosedError,

@@ -630,6 +630,7 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
   });
 
   it('итог ответа (3.24): cut пишется вместе с окончанием и читается; у прочих сообщений — null', async () => {
+    const FILE_ID = '00000000-0000-4000-8000-0000000000f1';
     const LIMIT = { scope: 'connection', amount: 5_000_000, period: 'month', spent: 5_000_100, resetsAt: '2027-01-01T00:00:00.000Z' };
     const chat = await chats.createChat(alice);
     if (!chat.ok) throw new Error(chat.error);
@@ -646,6 +647,9 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
       { status: 'done', outcome: { cut: 'other' } },
       { status: 'done', outcome: { text: 'x' } },
       { status: 'done', outcome: 'length' },
+      { status: 'done', outcome: { filesNotSent: [] } },
+      { status: 'done', outcome: { filesNotSent: ['не id'] } },
+      { outcome: { filesNotSent: [FILE_ID] } },
       // Снимок лимита — только у отказа limit-reached и только целиком.
       { status: 'done', outcome: { limit: LIMIT } },
       { status: 'error', errorReason: 'other', outcome: { limit: LIMIT } },
@@ -669,6 +673,14 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
     const refused = await chats.appendMessage(alice, chat.value.id, { role: 'agent', status: 'error', errorReason: 'limit-reached', parts: [], outcome: { limit: LIMIT } });
     if (!refused.ok) throw new Error(refused.error);
     expect(await chats.getMessage(alice, chat.value.id, refused.value.id)).toMatchObject({ ok: true, value: { outcome: { limit: LIMIT } } });
+    // Непринятые файлы (5.4) — у любого закончившегося ответа, и вместе с cut.
+    for (const [patch, outcome] of [
+      [{ status: 'done' }, { cut: 'length', filesNotSent: [FILE_ID] }],
+      [{ status: 'stopped' }, { filesNotSent: [FILE_ID] }],
+      [{ status: 'error', errorReason: 'other' }, { filesNotSent: [FILE_ID] }],
+    ] as const) {
+      expect(await chats.updateMessage(alice, await start(), { ...patch, outcome })).toMatchObject({ ok: true, value: { outcome } });
+    }
     const midway = await start();
     const hidden = { ...LIMIT, amount: null, spent: null };
     expect(await chats.updateMessage(alice, midway, { status: 'error', errorReason: 'limit-reached', outcome: { limit: hidden } })).toMatchObject({ ok: true, value: { outcome: { limit: hidden } } });

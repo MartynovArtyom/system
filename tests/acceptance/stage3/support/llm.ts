@@ -9,6 +9,7 @@ import { browserFetch, type BrowserResponse } from '../../stage1/support/browser
 import { stateDir, withLock } from '../../stage1/support/install';
 import { masterPage } from '../../stage1/support/people';
 import { CABINET_COMP } from '../../stage1/support/paths';
+import { JOBS_API } from '../../stage2/support/paths';
 import { PERSONAL_KEY_API, PERSONAL_KEY_OPEN_API } from '../../stage2/support/paths';
 import { CHATS_API, LLM_CONNECTIONS_API, SETTINGS_MODELS, chatMessagesApi, llmDefaultModelApi, messageUpdatesApi } from './paths';
 import type { LlmStub } from './llm-stub';
@@ -126,6 +127,40 @@ export async function createChatApi(page: Page): Promise<string> {
   const res = await browserFetch(page, CHATS_API, { method: 'POST', ...json({}) });
   expect(res.status, `чат не создан (${res.text.slice(0, 200)})`).toBe(201);
   return parse<{ chat: { id: string } }>(res).chat.id;
+}
+
+/** Новый чат ставит в очередь пересказ прежних чатов человека (3.25): дождаться, пока эти задания кончатся. master —
+ *  страница Мастера: список заданий открыт только ему. */
+export async function previousSummariesDone(master: Page): Promise<void> {
+  await master.waitForTimeout(300); // задание ставится сразу после ответа на создание чата
+  await expect
+    .poll(
+      async () => {
+        const res = await browserFetch(master, JOBS_API);
+        expect(res.status, 'список заданий не читается').toBe(200);
+        return parse<{ items: Array<{ name: string; state: string }> }>(res).items.filter((j) => j.name === 'chats.summaries' && ['created', 'retry', 'active'].includes(j.state)).length;
+      },
+      { message: 'пересказ прежних чатов не закончился', timeout: 60_000 },
+    )
+    .toBe(0);
+}
+
+/** Новый чат, за которым уже не идёт фоновый пересказ прежних. */
+export async function createQuietChat(master: Page): Promise<string> {
+  const chatId = await createChatApi(master);
+  await previousSummariesDone(master);
+  return chatId;
+}
+
+/** Пересказать всё, что осталось от прежних тестов: дальше новый чат фоновых запросов к модели не вызывает, и расход и
+ *  «Стоп» считаются только за сам тест. Нужно подключение к stub. true — пересказы были, расход подключения уже не ноль. */
+export async function drainPreviousChats(master: Page, stub: LlmStub): Promise<boolean> {
+  for (let i = 0; i < 20; i++) {
+    const asked = stub.summaries().length;
+    await createQuietChat(master);
+    if (stub.summaries().length === asked) return i > 0;
+  }
+  throw new Error('пересказ прежних чатов не кончается за 20 новых чатов');
 }
 
 /** Отправить сообщение по адресу сервера: ответ сразу (202), ответ агента идёт на сервере. */
