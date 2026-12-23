@@ -102,6 +102,8 @@ export type LlmStub = {
   revokeKeys(revoked: boolean): void;
   /** Отвечать и без ключа. */
   acceptNoKey(): void;
+  /** Чем заканчивается поток ответа: 'length' — предел длины, 'content_filter' — фильтр; null — обычный конец (3.24). */
+  finishWith(reason: 'length' | 'content_filter' | null): void;
   /** Следующий запрос ответа, в котором есть tools, получит вызов инструмента name с аргументами args (3.13).
    *  Круг с результатом инструмента (последнее сообщение — role 'tool') заглушка отвечает fastAnswer(текст результата). */
   queueToolCall(name: string, args: Record<string, unknown>): void;
@@ -168,6 +170,7 @@ export async function startLlmStub(): Promise<LlmStub> {
   let modelsFailing: Exclude<StubFailure, 'no-finish'> | null = null;
   let failing: StubFailure | null = null;
   let failAfterMs = 0;
+  let finishReason: 'stop' | 'length' | 'content_filter' = 'stop';
   const dropped = new Set<string>();
   const extra = new Set<string>();
   const unlisted = new Set<string>();
@@ -310,7 +313,7 @@ export async function startLlmStub(): Promise<LlmStub> {
         res.end();
         return;
       }
-      res.write(chunk({}, 'stop'));
+      res.write(chunk({}, summary ? 'stop' : finishReason));
       res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [], usage })}\n\n`);
       res.write('data: [DONE]\n\n');
       call.finished = true;
@@ -356,6 +359,9 @@ export async function startLlmStub(): Promise<LlmStub> {
     },
     acceptNoKey: () => {
       noKeyOk = true;
+    },
+    finishWith: (reason) => {
+      finishReason = reason ?? 'stop';
     },
     queueToolCall: (name, args) => {
       toolCalls.push({ name, args });
