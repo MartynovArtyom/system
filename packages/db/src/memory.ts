@@ -4,6 +4,7 @@
 // Пересказ личного чата — шифротекст ключом владельца; при запертом хранилище он молча не попадает ни в индекс,
 // ни в ответ инструмента (правка 3), ответ в чате идёт.
 import type pg from 'pg';
+import { noteSources, type SourceVia } from './answer-sources.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
 import type { ModelProvider, Responder } from './chats.js';
@@ -99,6 +100,11 @@ export interface Memory {
    * чужой, удалён, не прошёл проверку, личный не в личном чате автора, хранилище заперто — null. Байты читает сервер.
    */
   openFile(reader: MemoryReader, id: string): Promise<ReadableFile | null>;
+  /**
+   * Записать, что модель получает для ответа messageId (5.16, Т05.33): файлы чата — всегда, refs — записи памяти и файлы.
+   * До отправки запроса: нет true — содержимое модели не отдаётся.
+   */
+  noteSources(actor: JournalActor, chatId: string, messageId: string, via: SourceVia, refs: readonly string[]): Promise<boolean>;
 }
 
 /** Что нужно серверу, чтобы прочитать байты файла; key — у личного. */
@@ -441,6 +447,8 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       await journalRead(reader, ref, found?.file.id ?? null, found !== null);
       return found;
     },
+
+    noteSources: (actor, chatId, messageId, via, refs) => noteSources(pool, actor, chatId, messageId, via, refs),
 
     async chatsToSummarize(actor, options) {
       if (!isUuid(actor.id)) return [];

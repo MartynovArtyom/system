@@ -1574,6 +1574,12 @@ class FakeMemory implements Memory {
   async openFile(): Promise<ReadableFile | null> {
     return null;
   }
+  noted: { chatId: string; messageId: string; via: string; refs: readonly string[]; requests: number }[] = [];
+  noteFails = false;
+  async noteSources(_actor: JournalActor, chatId: string, messageId: string, via: string, refs: readonly string[]): Promise<boolean> {
+    this.noted.push({ chatId, messageId, via, refs, requests: models.requests.length });
+    return !this.noteFails;
+  }
   async chatsToSummarize(actor: JournalActor, o: { exceptChatId?: string; minMessages: number; limit: number }): Promise<string[]> {
     const fresh = (id: string) =>
       store.messages.filter((m) => m.chatId === id && m.seq > (this.summaries.get(id)?.uptoSeq ?? 0) && (m.role === 'person' || m.status === 'done')).length;
@@ -1887,6 +1893,32 @@ describe('память чата: индекс и инструмент get_record
     expect(second.system).toBe(req.system);
     expect(second.tools).toEqual(req.tools);
     expect(second.messages.slice(0, req.messages.length)).toEqual(req.messages);
+  });
+
+  it('опора ответа записана до запроса: сначала строки индекса, потом прочитанная запись (5.16, Т05.33)', async () => {
+    const chatId = await claudeChat();
+    models.scripts = [() => ({ chunks: [], end: toolsDone([callOf('c1', T1), callOf('c2', T2)]) }), answer('42 000')];
+    const sent = await send(chatId, 'Какой бюджет проекта Альфа?');
+    await readAll(chatId, sent.agent.id);
+    const at = { chatId, messageId: sent.agent.id };
+    // Записи T2 нет — модель её не получила, источника нет.
+    expect(memory.noted).toEqual([{ ...at, via: 'line', refs: [T1], requests: 0 }, { ...at, via: 'read', refs: [T1], requests: 1 }]);
+    expect(allText(must(models.requests[1]))).toContain('сумма 42 000');
+  });
+
+  it('опора не записалась — запрос к модели не уходит; прочитанное инструментом модель не получает (5.16)', async () => {
+    const chatId = await claudeChat();
+    memory.noteFails = true;
+    const sent = await send(chatId, 'Какой бюджет проекта Альфа?');
+    await readAll(chatId, sent.agent.id);
+    expect(models.requests).toEqual([]);
+    expect(must((await listed(chatId)).find((m) => m.id === sent.agent.id)).status).toBe('error');
+    memory.noteFails = false;
+    models.scripts = [() => ((memory.noteFails = true), { chunks: [], end: toolsDone([callOf('c1', T1)]) }), answer('не нашлось')];
+    const next = await send(chatId, 'А теперь бюджет проекта Альфа?');
+    await readAll(chatId, next.agent.id);
+    expect(allText(must(models.requests[1]))).toContain('record not found');
+    expect(allText(must(models.requests[1]))).not.toContain('сумма 42 000');
   });
 
   it('заголовок записи с инструкцией и закрывающим тегом остаётся данными', async () => {
