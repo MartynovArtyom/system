@@ -3,7 +3,8 @@
 // это .md в одной из этих папок, и ни его путь, ни голое имя файла не встречаются в коде, тестах, скриптах и
 // настройках (CODE_PATHS). Голое имя ищется потому, что тесты собирают путь по частям (join(REPO, 'docs', …)).
 // .md в apps/, packages/, ops/, tests/, .github/ и в корне — всегда полная: попадают в образ, читаются тестами
-// и роботом. Всё прочее и любая неясность — полная. Вывод шага: full=true|false. Git grep — по дереву головы.
+// и роботом. Всё прочее и любая неясность — полная. Вывод шага: full=true|false и
+// sandbox=true|false: касается ли PR песочницы. Git grep — по дереву головы.
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 
@@ -20,6 +21,10 @@ export function scope(files, mentioned) {
 
 // Папки, где .md может идти коротким путём. Расширять — отдельным PR (это .github/, смотрит независимый).
 export const SHORT_DIRS = ['docs/decisions/', 'docs/reports/'];
+
+/** От чего зависит песочница (карточка 6.66, #384): сама, её сторона в Системе, compose, сервер и правила робота. */
+export const SANDBOX_PATHS = ['sandbox/', 'ops/server/', '.github/', 'docker-compose', 'Dockerfile', 'apps/server/src/sandbox'];
+export const touchesSandbox = (files) => files.length === 0 || files.some((f) => SANDBOX_PATHS.some((p) => f.startsWith(p)));
 
 /** Что искать для файла: полный путь и голое имя. */
 export function needles(f) {
@@ -42,6 +47,7 @@ function git(args) {
 function main() {
   const [base, head] = process.argv.slice(2);
   let decision;
+  let sandbox = true; // не разобрались — проверяем
   try {
     if (!/^[0-9a-f]{40}$/.test(base ?? '') || !/^[0-9a-f]{40}$/.test(head ?? '')) throw new Error('нужны полные хеши базы и головы');
     // --no-renames: и старое, и новое имя; -z: имена с любыми символами.
@@ -56,12 +62,14 @@ function main() {
         throw e;
       }
     };
+    sandbox = touchesSandbox(files);
     decision = scope(files, mentioned);
   } catch (e) {
     decision = { full: true, why: `ошибка разбора, проверяю полностью: ${e.message}` };
   }
   console.log(`Полная проверка: ${decision.full} — ${decision.why}`);
-  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `full=${decision.full}\n`);
+  console.log(`Проверка песочницы: ${sandbox}`);
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `full=${decision.full}\nsandbox=${sandbox}\n`);
   if (process.env.GITHUB_STEP_SUMMARY && !decision.full) {
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, `PR меняет только тексты .md: сборка, тесты и приёмка не нужны (${decision.why}). Поиск ключей идёт.\n`);
   }

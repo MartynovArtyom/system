@@ -25,11 +25,17 @@ esac
 SITE_PORT=3000
 CANDIDATE_PORT=3001
 CANDIDATE_NAME=system-candidate
-MIN_RUNSC=20261130 # в более старых версиях gVisor есть известные ошибки безопасности
 PROJECT=system
+# Песочница лежит в версии отдельным файлом: без неё сайт поднимается по одному docker-compose.yml.
+SANDBOX_FILE=docker-compose.sandbox.yml
+SANDBOX_SERVICE=sandbox
+SANDBOX_READY=/var/lib/system/sandbox/out/r/ready
+sandbox_checked='' # хеши версий, чей файл песочницы прошёл check-compose.sh в этом запуске
+no_sandbox='' # почему этот сервер сейчас не поднимает песочницу; пусто — поднимает
 MAX_ATTEMPTS=3
 KEEP_BACKUPS=10
 DB_ENV=/etc/system/db.env
+SANDBOX_MARK="${SANDBOX_MARK:-/etc/system/sandbox-ok}" # ставит замер в конце setup.sh
 JOURNAL_DB=system_journal # журнал живёт только в рабочей базе, в копию не входит (Т13.19)
 
 REPO="$ROOT/repo"
@@ -75,10 +81,64 @@ fetch_main_head() {
   printf '%s' "${BASH_REMATCH[1]}"
 }
 
+compose_files() { # compose_files <site|all> <хеш> <команда...>: site — без песочницы, all — с ней
+  local which="$1" sha="$2" files; shift 2
+  files=(--file "$RELEASES/$sha/docker-compose.yml")
+  if [[ "$which" == all ]]; then files+=(--file "$RELEASES/$sha/$SANDBOX_FILE"); fi
+  SYSTEM_VERSION="$sha" docker compose --project-name "$PROJECT" --project-directory "$RELEASES/$sha" "${files[@]}" "$@"
+}
+
+# Сверка docker-compose.yml вместе с файлом песочницы. Нужна каждой версии, и прежней при откате: её мог поставить
+# старый deploy.sh, который второго файла не видел. Код 2 — файлы не читаются, код 1 — просят запрещённое.
+check_sandbox() {
+  local model
+  model="$(compose_files all "$1" config --format json --no-env-resolution)" || return 2
+  bash "$HERE/check-compose.sh" "$RELEASES/$1" "$1" <<<"$model" || return 1
+  sandbox_checked+=" $1 "
+}
+
+# Берём ли у этой версии песочницу: файл сверен, сервер годится, образ собран. Иначе версия идёт без неё.
+sandbox_used() {
+  [[ -z "$no_sandbox" && -f "$RELEASES/$1/$SANDBOX_FILE" && "$sandbox_checked" == *" $1 "* ]] && docker image inspect "system-sandbox:$1" >/dev/null 2>&1
+}
+
 compose() { # compose <хеш> <команда...>
-  local sha="$1"; shift
-  SYSTEM_VERSION="$sha" docker compose --project-name "$PROJECT" \
-    --project-directory "$RELEASES/$sha" --file "$RELEASES/$sha/docker-compose.yml" "$@"
+  if sandbox_used "$1"; then compose_files all "$@"; else compose_files site "$@"; fi
+}
+
+# start_site <хеш>: сайт, база и хранилище ключей. Песочницу поднимает только start_sandbox, после проверки сайта:
+# её сбой не должен отменять переключение.
+start_site() {
+  local services
+  if ! sandbox_used "$1"; then compose_files site "$1" up --detach --no-build --remove-orphans; return; fi
+  services="$(compose_files site "$1" config --services)" || return 1
+  compose_files all "$1" up --detach --no-build --remove-orphans $services
+}
+
+# Сбой только пишется в журнал: сайт уже работает, а sandbox.ts без песочницы отвечает unavailable.
+start_sandbox() {
+  local id='' why="$no_sandbox"
+  if [[ ! -f "$RELEASES/$1/$SANDBOX_FILE" ]]; then return 0; fi
+  if [[ -z "$why" && "$sandbox_checked" != *" $1 "* ]]; then why="$SANDBOX_FILE этой версии не прошёл сверку"; fi
+  if ! sandbox_used "$1"; then log "песочница: не включена, причина: ${why:-нет её образа}"; return 0; fi
+  # Контейнер всегда новый, и при откате тоже: у прежнего счётчик перезапусков не ноль (песочница перезапускается после
+  # каждого кода), а у оставшегося от неудачного запуска снят автоперезапуск.
+  if ! compose_files all "$1" up --detach --no-build --no-deps --force-recreate "$SANDBOX_SERVICE"; then
+    # Сначала снять автоперезапуск: иначе Docker может не удалить контейнер и поднимать его несколько раз в секунду.
+    id="$(compose_files all "$1" ps --all --quiet "$SANDBOX_SERVICE")" || true
+    if [[ -n "$id" ]]; then docker update --restart=no $id >/dev/null || true; docker rm --force $id >/dev/null || true; fi
+    log "песочница: не поднялась, причина: контейнер не запустился"; return 0
+  fi
+  # Отметка ready могла остаться от прежнего контейнера, поэтому смотрим ещё, что новый ни разу не падал.
+  id="$(compose_files all "$1" ps --all --quiet "$SANDBOX_SERVICE")" || true
+  for _ in $(seq 1 10); do
+    sleep 3
+    if [[ "$(docker inspect --format '{{.State.Running}} {{.RestartCount}}' "$id" 2>/dev/null)" == 'true 0' ]] \
+      && compose_files all "$1" exec -T system test -e "$SANDBOX_READY" </dev/null; then
+      log "песочница: работает"; return 0
+    fi
+  done
+  log "песочница: не поднялась, причина: нет отметки готовности за 30 секунд"
 }
 
 remove_candidate() { docker rm --force "$CANDIDATE_NAME" >/dev/null 2>&1 || true; }
@@ -196,20 +256,32 @@ main() {
   [[ "$actual" == "$approved" ]] || die "хеш файлов $actual не равен годному $approved, стоп"
 
   # Compose может дать права root, поэтому разрешено только известное. Скрипт проверки — с сервера, не из версии.
-  compose_model="$(compose "$approved" config --format json --no-env-resolution)" \
+  # Проверяются оба вида: сам docker-compose.yml и он же вместе с песочницей, даже если она здесь не включена.
+  compose_model="$(compose_files site "$approved" config --format json --no-env-resolution)" \
     || reject "$approved" "docker-compose.yml не читается"
   bash "$HERE/check-compose.sh" "$RELEASES/$approved" "$approved" <<<"$compose_model" \
     || reject "$approved" "docker-compose.yml просит запрещённое"
 
-  # Без годной среды runsc песочницу не поднимаем, а узнать об этом надо до переключения сайта.
+  # Без отметки замера или годного gVisor код не выполняется вовсе: песочница бывает только под runsc.
   if jq -e '.services | has("sandbox")' <<<"$compose_model" >/dev/null; then
-    [[ "$runsc" =~ release-([0-9]{8})\. ]] && (( BASH_REMATCH[1] >= MIN_RUNSC )) \
-      || reject "$approved" "для песочницы нужен gVisor не старше $MIN_RUNSC, на сервере: $runsc. Нужен повторный setup.sh, а после трёх попыток ещё и rm $FAILED"
-    docker info --format '{{json .Runtimes}}' | jq -e 'has("runsc")' >/dev/null \
-      || reject "$approved" "Docker не знает среду runsc: на сервере нужен повторный setup.sh, а после трёх попыток ещё и rm $FAILED"
+    reject "$approved" "sandbox стоит в docker-compose.yml, а его место в $SANDBOX_FILE"
   fi
+  if [[ -f "$RELEASES/$approved/$SANDBOX_FILE" ]]; then
+    check_sandbox "$approved" || rc=$?
+    case "$rc" in
+      0) ;;
+      2) reject "$approved" "$SANDBOX_FILE не читается" ;;
+      *) reject "$approved" "$SANDBOX_FILE просит запрещённое" ;;
+    esac
+  fi
+  if [[ ! -f "$SANDBOX_MARK" ]]; then no_sandbox='на сервере не было удачного замера, его делает setup.sh'
+  else no_sandbox="$(bash "$HERE/runsc-check.sh")" || no_sandbox="${no_sandbox:-проверка gVisor не ответила}"; fi
 
-  compose "$approved" build || reject "$approved" "сборка упала"
+  compose_files site "$approved" build || reject "$approved" "сборка упала"
+  if [[ -z "$no_sandbox" && -f "$RELEASES/$approved/$SANDBOX_FILE" ]]; then
+    compose_files all "$approved" build "$SANDBOX_SERVICE" \
+      || { log "образ песочницы не собрался, версия идёт без неё" >&2; docker image rm "system-sandbox:$approved" >/dev/null 2>&1 || true; }
+  fi
   if jq -e '.services | has("db")' <<<"$compose_model" >/dev/null; then
     start_db "$approved" "$current" || reject "$approved" "база не поднялась"
     backup_data "$approved" || reject "$approved" "копия данных не снята"
@@ -226,21 +298,24 @@ main() {
     || reject "$approved" "проверка новой сборки не прошла"
   remove_candidate
 
-  if compose "$approved" up --detach --no-build --remove-orphans \
+  if start_site "$approved" \
     && bash "$RELEASES/$approved/ops/server/smoke.sh" "http://127.0.0.1:$SITE_PORT" "$approved"; then
     ln -sfn "$RELEASES/$approved" "$CURRENT.new"
     mv -T "$CURRENT.new" "$CURRENT"
     rm -f "$FAILED"
     log "развёрнута версия $approved"
+    start_sandbox "$approved"
     cleanup_old "$approved" "$current"
     return 0
   fi
 
   if [[ -n "$current" ]]; then
     log "после переключения проверка не прошла, возвращаю $current" >&2
-    compose "$current" up --detach --no-build --remove-orphans \
+    if [[ -f "$RELEASES/$current/$SANDBOX_FILE" ]]; then check_sandbox "$current" || true; fi # не прошла — сайт без песочницы
+    start_site "$current" \
       && bash "$RELEASES/$current/ops/server/smoke.sh" "http://127.0.0.1:$SITE_PORT" "$current" \
       || log "ВНИМАНИЕ: прежняя версия $current тоже не отвечает" >&2
+    start_sandbox "$current"
   else
     compose "$approved" down || true
   fi
