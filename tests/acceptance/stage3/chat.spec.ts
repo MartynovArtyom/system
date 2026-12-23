@@ -7,7 +7,7 @@ import { signInAsInvitedUser } from '../stage1/support/people';
 import { allowUpload } from '../stage5/support/roles';
 import { eicar } from '../stage5/support/threats';
 import { CABINET_COMP, CABINET_DESK, HOME, SYSTEM_SERVICES } from '../stage1/support/paths';
-import { TELLS, fileApi, thingPage, uploadFile, uploadOk, type Uploaded } from '../stage5/support/files';
+import { TELLS, fileApi, thingPage, uploadFile, uploadOk, type Uploaded, readContent, uploadToBase } from '../stage5/support/files';
 import { signInAsMaster } from '../stage1/support/session';
 import {
   addConnection,
@@ -87,7 +87,7 @@ import {
   llmShareLimitApi,
   llmSharesApi,
 } from './support/paths';
-import { JOURNAL_API, THINGS_API } from '../stage2/support/paths';
+import { CATEGORIES_API, JOURNAL_API, THINGS_API } from '../stage2/support/paths';
 import { openJournal } from '../stage2/support/journal';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
@@ -6759,4 +6759,198 @@ test('Т04.31, Т04.05: на телефоне 390 px по-украински п�
     await expect(other.getByTestId('no-access'), 'нет экрана «нет доступа»').toBeVisible({ timeout: 15_000 });
     await narrow('«нет доступа»');
   });
+});
+
+// --- Агент и база: предложения, копия личного файла, смена типа (5.10) ---
+// Договор — #272, 7949171831; решение тимлида — 7949186165; объём — #252, 7949186584. Карточка предложения на экране —
+// другая карточка, здесь запросы к серверу. Просрочка (24 часа) — тест разработчика. Подтипы — в stage5/base.spec.ts.
+// Пометка «5.10».
+
+type Proposal = { id: string; kind: string; state: string; thing?: { id?: string; title?: string }; visibility?: unknown };
+type BaseThing = { id: string; title?: string; type?: string; subtype?: string | null; visibility?: string; categoryIds?: string[] };
+const proposalApi = (chatId: string, id: string) => `${CHATS_API}/${chatId}/proposals/${id}`;
+const answerProposal = (page: Page, chatId: string, id: string, answer: 'yes' | 'no') => browserFetch(page, proposalApi(chatId, id), { method: 'POST', ...json({ answer }) });
+
+async function proposalsOf(page: Page, chatId: string): Promise<Proposal[]> {
+  return (await readAllMessages(page, chatId)).flatMap((m) => (m as Message & { proposals?: Proposal[] }).proposals ?? []);
+}
+
+async function thingNow(page: Page, id: string): Promise<BaseThing> {
+  const res = await browserFetch(page, `${THINGS_API}/${id}`);
+  expect(res.status, `вещь не открывается (${res.text.slice(0, 200)})`).toBe(200);
+  return parse<BaseThing>(res);
+}
+
+const placeNow = async (page: Page, id: string) => {
+  const t = await thingNow(page, id);
+  return { visibility: t.visibility, categoryIds: t.categoryIds ?? [] };
+};
+
+/** Чат на модели с инструментами. */
+async function chatWithTools(page: Page, browser: Browser): Promise<string> {
+  stubA.addModel(GPT_STUB);
+  const { a } = await masterWithTwo(page, browser);
+  const chatId = await createChatApi(page);
+  expect((await putChatModel(page, chatId, a, GPT_STUB)).status, 'модель с инструментами не встала').toBe(200);
+  return chatId;
+}
+
+/** Ответ, в котором модель вызвала инструмент; вернуть то, что сервер ей ответил. */
+async function askTool(page: Page, chatId: string, name: string, args: Record<string, unknown>): Promise<string> {
+  const since = stubA.completions().length;
+  stubA.queueToolCall(name, args);
+  expect((await sendAndWait(page, chatId, marker(`просьба ${name}`))).status, `ответ с ${name} не завершён`).toBe('done');
+  const [first, second] = answerCalls(stubA, since);
+  expect(hasTool(first, name), `в запросе нет инструмента ${name}`).toBe(true);
+  return toolText(second);
+}
+
+/** Одно новое открытое предложение о вещи id. */
+async function openProposal(page: Page, chatId: string, id: string): Promise<Proposal> {
+  const open = (await proposalsOf(page, chatId)).filter((p) => p.state === 'open');
+  expect(open.length, 'под ответом не одно открытое предложение').toBe(1);
+  expect(open[0]!.thing?.id, 'предложение не о той вещи').toBe(id);
+  return open[0]!;
+}
+
+const fileState = async (page: Page, id: string) => parse<{ state: string }>(await browserFetch(page, fileApi(id))).state;
+
+async function newCategoryApi(page: Page): Promise<string> {
+  const res = await browserFetch(page, CATEGORIES_API, { method: 'POST', ...json({ name: `Агент: ${rand()}` }) });
+  expect(res.status, `категория не создана (${res.text.slice(0, 200)})`).toBe(201);
+  return parse<{ id: string }>(res).id;
+}
+
+const setVisibility = async (page: Page, id: string, visibility: string) =>
+  expect((await browserFetch(page, `${THINGS_API}/${id}`, { method: 'PATCH', ...json({ visibility }) })).status, 'видимость вещи не поставлена').toBe(200);
+
+test('Т16.06, Т16.33: инструмент агента сам ничего не меняет — под ответом предложение, вещь и круг видящих прежние; слово «да» в чате его не выполняет; «да» запросом человека выполняет один раз, «нет» — не меняет ничего', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  const chatId = await chatWithTools(page, browser);
+  const category = await newCategoryApi(page);
+  const id = await createThingApi(page, `Вещь агента ${rand()}`);
+  await setVisibility(page, id, 'hidden');
+  const before = await placeNow(page, id);
+  const args = { id, add_category_ids: [category], visibility: 'public' };
+
+  await asGrantee(browser, async (other) => {
+    const seenBy = async () => (await browserFetch(other, `${THINGS_API}/${id}`)).status;
+    expect(await seenBy(), 'скрытая вещь видна другому до всякой просьбы').toBe(404);
+    await askTool(page, chatId, 'change_thing', args);
+    const first = await openProposal(page, chatId, id);
+    expect(await placeNow(page, id), 'инструмент модели изменил вещь без согласия человека').toEqual(before);
+    expect((await sendAndWait(page, chatId, 'да')).status).toBe('done');
+    expect(await placeNow(page, id), 'слово «да» в чате выполнило предложение').toEqual(before);
+    expect(await seenBy(), 'круг видящих изменился без согласия').toBe(404);
+
+    const no = await answerProposal(page, chatId, first.id, 'no');
+    expect(no.status, `отказ не принят (${no.text.slice(0, 200)})`).toBe(200);
+    expect((await proposalsOf(page, chatId)).map((p) => p.state), 'предложение после «нет» не отклонено').toEqual(['declined']);
+    expect(await placeNow(page, id), '«нет» изменило вещь').toEqual(before);
+
+    await askTool(page, chatId, 'change_thing', args);
+    const second = await openProposal(page, chatId, id);
+    const yes = await answerProposal(page, chatId, second.id, 'yes');
+    expect(yes.status, `согласие не принято (${yes.text.slice(0, 200)})`).toBe(200);
+    expect(await placeNow(page, id), 'по «да» вещь не изменилась как предложено').toEqual({ visibility: 'public', categoryIds: [category] });
+    expect(await seenBy(), 'публичная вещь без доступа отвечает не «закрыто»').toBe(403);
+    expect((await proposalsOf(page, chatId)).map((p) => p.state), 'предложение после «да» не выполнено').toEqual(['declined', 'accepted']);
+  });
+});
+
+test('Т16.33, Т16.31: на предложение отвечает только его человек; круг видящих расширился между показом и «да» — не выполнено, 409 changed; повтор после согласия — answered', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  const chatId = await chatWithTools(page, browser);
+  const category = await newCategoryApi(page);
+  const id = await createThingApi(page, `Вещь спора ${rand()}`);
+  await setVisibility(page, id, 'hidden');
+  await askTool(page, chatId, 'change_thing', { id, add_category_ids: [category] });
+  const proposal = await openProposal(page, chatId, id);
+
+  await asGrantee(browser, async (other) => {
+    const alien = await answerProposal(other, chatId, proposal.id, 'yes');
+    const absent = await answerProposal(other, chatId, MISSING_ID, 'yes');
+    expect(alien.status, 'чужое предложение не 404').toBe(404);
+    expect({ status: alien.status, text: alien.text }, 'чужое предложение отличается от несуществующего').toEqual({ status: absent.status, text: absent.text });
+  });
+  expect((await openProposal(page, chatId, id)).id, 'чужой ответ закрыл предложение').toBe(proposal.id);
+
+  // Между показом карточки и «да» вещь стала публичной: круг видящих шире показанного.
+  await setVisibility(page, id, 'public');
+  const changed = await answerProposal(page, chatId, proposal.id, 'yes');
+  expect({ status: changed.status, error: parse<{ error?: string }>(changed).error }, 'круг расширился, а предложение выполнено').toEqual({ status: 409, error: 'changed' });
+  expect((await placeNow(page, id)).categoryIds, 'после 409 категория присвоена').toEqual([]);
+
+  // Человек увидел новый круг и согласился; второй раз предложение не выполняется.
+  const fresh = await openProposal(page, chatId, id);
+  const agreed = await answerProposal(page, chatId, fresh.id, 'yes');
+  expect(agreed.status, `согласие с обновлённой карточкой не принято (${agreed.text.slice(0, 200)})`).toBe(200);
+  expect((await placeNow(page, id)).categoryIds, 'категория не присвоена').toEqual([category]);
+  const again = await answerProposal(page, chatId, fresh.id, 'yes');
+  expect({ status: again.status, error: parse<{ error?: string }>(again).error }, 'повтор принят').toEqual({ status: 409, error: 'answered' });
+});
+
+test('Т16.06, Т16.10: файл из личного чата агент кладёт в базу копией — по «да» человека появляется новая вещь с теми же байтами, оригинал остаётся личным', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  const chatId = await chatWithTools(page, browser);
+  const category = await newCategoryApi(page);
+  const bytes = Buffer.from(`смета ${rand()}`);
+  const file = await uploadOk(page, chatId, `Смета ${rand()}.txt`, bytes);
+  await expect.poll(() => fileState(page, file.id), { message: 'файл не готов', timeout: 60_000 }).toBe('ready');
+  const named = async (who: Page) => parse<{ items: Array<{ id: string }> }>(await browserFetch(who, `${THINGS_API}?q=${encodeURIComponent(file.name)}`)).items.map((i) => i.id);
+
+  await askTool(page, chatId, 'put_in_base', { file_id: file.id, category_ids: [category], visibility: 'public' });
+  const proposal = await openProposal(page, chatId, file.id);
+  expect(await named(page), 'до согласия файл уже положен в базу').toEqual([file.id]);
+  const yes = await answerProposal(page, chatId, proposal.id, 'yes');
+  expect(yes.status, `согласие не принято (${yes.text.slice(0, 200)})`).toBe(200);
+
+  const copies = (await named(page)).filter((id) => id !== file.id);
+  expect(copies.length, 'в базе не одна копия файла').toBe(1);
+  const copy = copies[0]!;
+  await expect.poll(() => fileState(page, copy), { message: 'копия не готова', timeout: 60_000 }).toBe('ready');
+  expect((await readContent(page, copy)).bytes.equals(bytes), 'байты копии другие').toBe(true);
+  expect(await placeNow(page, copy), 'копия легла не туда').toMatchObject({ visibility: 'public', categoryIds: expect.arrayContaining([category]) as unknown });
+  expect((await readContent(page, file.id)).bytes.equals(bytes), 'оригинал в чате пропал').toBe(true);
+  await asGrantee(browser, async (other) => {
+    expect(await named(other), 'другой человек видит не только копию: оригинал из личного чата открылся').toEqual([copy]);
+    expect((await browserFetch(other, fileApi(file.id))).status, 'оригинал из личного чата открыт другому').toBe(404);
+  });
+});
+
+test('Т16.36, Т16.34: тип меняется по просьбе в чате сразу; неизвестный тип и подтип — отказ, тип прежний; у неизвестной модели инструментов базы нет', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  const chatId = await chatWithTools(page, browser);
+  const made = await uploadToBase(page, `Кошторис ${rand()}.txt`, Buffer.from('без слов о типе'));
+  expect(made.status, `файл не загружен в базу (${made.text.slice(0, 200)})`).toBe(201);
+  const { id } = parse<Uploaded>(made);
+  const typeNow = async () => {
+    const t = parse<BaseThing>(await browserFetch(page, `/api/base/${id}`));
+    return { type: t.type, subtype: t.subtype ?? null };
+  };
+  await expect.poll(typeNow, { message: 'у файла без слов о типе не «документ без подтипа»', timeout: 60_000 }).toEqual({ type: 'document', subtype: null });
+
+  // Тип по содержимому виден сразу, а просить о файле можно только после обработки.
+  await expect.poll(() => fileState(page, id), { message: 'файл не готов', timeout: 60_000 }).toBe('ready');
+
+  const title = (await thingNow(page, id)).title ?? '';
+  const since = stubA.completions().length;
+  stubA.queueToolCall('set_type', { id, type: 'document', subtype: 'report' });
+  const sent = await withProviderBudget(page, () => browserFetch(page, chatMessagesApi(chatId), { method: 'POST', ...json({ text: marker('смени тип на отчёт'), about: id }) }));
+  expect(sent.status, `просьба сменить тип не отправлена (${sent.text.slice(0, 200)})`).toBe(202);
+  expect((await waitAgent(page, chatId, parse<Sent>(sent).agent.id)).status).toBe('done');
+  expect(JSON.stringify(answerCalls(stubA, since)[0]?.messages).includes(JSON.stringify(title).slice(1, -1)), 'модель не знает, о какой вещи просьба').toBe(true);
+  expect(await typeNow(), 'тип по просьбе не сменился').toEqual({ type: 'document', subtype: 'report' });
+  expect(await proposalsOf(page, chatId), 'на смену типа спрошено согласие').toEqual([]);
+
+  for (const wrong of [{ type: `roman${rand()}` }, { type: 'document', subtype: `roman${rand()}` }]) {
+    expect(await askTool(page, chatId, 'set_type', { id, ...wrong }), `${JSON.stringify(wrong)}: модели не сказано, что типа нет`).toContain('unknown type');
+    expect(await typeNow(), `${JSON.stringify(wrong)}: неизвестный тип записан`).toEqual({ type: 'document', subtype: 'report' });
+  }
+
+  const plain = await createChatApi(page);
+  const from = stubA.completions().length;
+  expect((await sendAndWait(page, plain, marker('без инструментов базы'))).status).toBe('done');
+  const call = answerCalls(stubA, from).at(-1);
+  expect(['list_categories', 'get_thing', 'put_in_base', 'change_thing', 'set_type'].filter((t) => hasTool(call, t)), 'неизвестной модели переданы инструменты базы').toEqual([]);
 });
