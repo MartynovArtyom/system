@@ -16,6 +16,7 @@
     "scripts/check-licenses.mjs",
     "scripts/license-exceptions.json",
     "ops/watcher/",
-    "ops/server/"
+    "ops/server/",
+    "sandbox/"
   ]
 }
