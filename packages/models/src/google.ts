@@ -2,6 +2,7 @@
 // зависимость, владельца которой проверить нельзя). Ключ — только в заголовке x-goog-api-key, адрес — постоянный,
 // ни то ни другое не берётся из переменных окружения. Переадресация не выполняется, повторов нет.
 import { randomUUID } from 'node:crypto';
+import { base64 } from './attachments.js';
 import { ModelError, reasonByStatus, type ModelErrorReason } from './errors.js';
 import type {
   AdapterOptions,
@@ -28,6 +29,7 @@ const OWN_ID = 'gsys-';
 
 interface GPart {
   text?: string;
+  inlineData?: { mimeType: string; data: string };
   thought?: boolean;
   thoughtSignature?: string;
   functionCall?: { id?: string; name?: string; args?: Record<string, unknown> };
@@ -163,8 +165,16 @@ export function toGoogleContents(messages: readonly ModelMessage[]): { system: s
         });
       }
     }
-    const t = textOf(m.parts);
-    if (t !== '') out.push({ text: t });
+    if (m.parts.some((p) => p.type === 'file')) {
+      // Файл содержимым (5.4): части по порядку, пометка файла стоит прямо перед ним.
+      for (const p of m.parts) {
+        if (p.type === 'text' && p.text !== '') out.push({ text: p.text });
+        else if (p.type === 'file') out.push({ inlineData: { mimeType: p.mime, data: base64(p.data) } });
+      }
+    } else {
+      const t = textOf(m.parts);
+      if (t !== '') out.push({ text: t });
+    }
     push('user', out);
   }
   return { system: system.join('\n\n'), contents };

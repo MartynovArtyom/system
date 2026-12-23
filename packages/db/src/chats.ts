@@ -197,10 +197,12 @@ export interface MessageLimit {
   readonly resetsAt: string;
 }
 
-/** Итог ответа сверх статуса (3.24): cut — у законченного, limit — у отказа limit-reached. */
+/** Итог ответа сверх статуса (3.24): cut — у законченного, limit — у отказа limit-reached, filesNotSent — у любого закончившегося. */
 export interface MessageOutcome {
   readonly cut?: MessageCut;
   readonly limit?: MessageLimit;
+  /** Файлы, которые поставщик не принял: ответ получен без них (5.4). */
+  readonly filesNotSent?: readonly string[];
 }
 
 export interface NewMessage {
@@ -489,13 +491,18 @@ function parseUsage(v: unknown): Usage | null {
   return { input, output, extra: extra as { [key: string]: JsonValue } | null };
 }
 
+/** Файлов в filesNotSent: с запасом к пределу вложений одного запроса. */
+const NOT_SENT_MAX = 50;
+
 /** Итог ответа: только известные поля; пустой — null в значении, негодный — undefined. */
 function parseOutcome(v: unknown): MessageOutcome | null | undefined {
-  if (!isObject(v) || !onlyKeys(v, ['cut', 'limit'])) return undefined;
-  const { cut, limit } = v;
+  if (!isObject(v) || !onlyKeys(v, ['cut', 'limit', 'filesNotSent'])) return undefined;
+  const { cut, limit, filesNotSent } = v;
   if (cut !== undefined && !has(MESSAGE_CUTS, cut)) return undefined;
   if (limit !== undefined && !isLimit(limit)) return undefined;
-  return cut === undefined && limit === undefined ? null : { ...(cut !== undefined ? { cut } : {}), ...(limit !== undefined ? { limit } : {}) };
+  if (filesNotSent !== undefined && !(Array.isArray(filesNotSent) && filesNotSent.length >= 1 && filesNotSent.length <= NOT_SENT_MAX && filesNotSent.every((x) => typeof x === 'string' && isUuid(x)))) return undefined;
+  if (cut === undefined && limit === undefined && filesNotSent === undefined) return null;
+  return { ...(cut !== undefined ? { cut } : {}), ...(limit !== undefined ? { limit } : {}), ...(filesNotSent !== undefined ? { filesNotSent: filesNotSent as string[] } : {}) };
 }
 
 const isSum = (v: unknown): boolean => v === null || (typeof v === 'number' && Number.isFinite(v) && v >= 0);
@@ -515,7 +522,7 @@ function isLimit(v: unknown): v is MessageLimit {
 
 /** Подходит ли итог к окончанию ответа. */
 const outcomeFits = (o: MessageOutcome | null, role: MessageRole, status: MessageStatus, reason: MessageErrorReason | null): boolean =>
-  o === null || (role === 'agent' && (o.cut === undefined || status === 'done') && (o.limit === undefined || reason === 'limit-reached'));
+  o === null || (role === 'agent' && status !== 'streaming' && (o.cut === undefined || status === 'done') && (o.limit === undefined || reason === 'limit-reached'));
 
 function cleanText(v: unknown, max: number): string | null {
   if (typeof v !== 'string') return null;

@@ -1,5 +1,6 @@
 // Файлы на сервере (карточка 5.2, договор #250 7944301976, уточнения 7944461665): шифр кусками, хранилище, тип по
 // содержимому, адреса, содержимое для модели, уборка. Шов подменён: права и журнал проверяются в packages/db.
+import { ATTACH_LIMITS } from './attachments.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { createServer, request, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -435,7 +436,7 @@ describe('адреса файлов', () => {
       parts.push(p);
       return p;
     };
-    const chatFiles = createChatFiles(files, store);
+    const chatFiles = createChatFiles(files, store, { openFile: async () => null });
     const alice: JournalActor = { id: 'alice', email: 'a' };
     const small = await add('малый', 'a.txt');
     const max = await add('я'.repeat(UPLOAD_LIMITS.modelFileChars), 'b.txt');
@@ -456,6 +457,58 @@ describe('адреса файлов', () => {
     expect(await chatFiles.attach(alice, CHAT, [max.fileId, png.fileId])).toEqual([max, png]);
     expect(await chatFiles.attach(alice, CHAT, [max.fileId, foreign.fileId])).toBeNull();
     expect(await chatFiles.attach(alice, CHAT, [small.fileId])).toBeNull();
+  });
+
+  it('картинки и PDF содержимым (5.4): только что берёт поставщик, в пределах, новые первыми; личный — расшифрованный', async () => {
+    const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const add = async (body: Uint8Array, name: string, chat = CHAT): Promise<FilePart> => {
+      const id = await idOf(await upload(body, { name, chat }));
+      const f = files.rows.get(id)?.file as StoredFile;
+      return { type: 'file', fileId: id, name, mime: f.mime, sizeBytes: f.sizeBytes };
+    };
+    const chatFiles = createChatFiles(files, store, { openFile: async () => null });
+    const alice: JournalActor = { id: 'alice', email: 'a' };
+    const png = await add(PNG, 'настоящее имя.png');
+    const gif = await add(Buffer.from('GIF89a..'), 'b.gif');
+    const pdf = await add(Buffer.concat([Buffer.from('%PDF-1.7 '), Buffer.alloc(ATTACH_LIMITS.totalMax - 9 - PNG.length - 8)]), 'c.pdf');
+    const big = await add(Buffer.concat([PNG, Buffer.alloc(ATTACH_LIMITS.imageMax)]), 'd.png');
+    const one = await add(PNG, 'e.png');
+    const text = await add(Buffer.from('текст'), 'f.txt');
+    const secret = await add(PNG, 'g.png', PERSONAL);
+    const all = [png, gif, pdf, big, one, text, secret];
+    const ids = async (provider: 'anthropic' | 'google' | 'openai-compatible', parts = all): Promise<string[]> => [...(await chatFiles.attachments(alice, CHAT, provider, parts)).keys()];
+    // png + gif + pdf занимают предел целиком: ещё одна картинка уходит ссылкой.
+    expect(await ids('anthropic')).toEqual([png.fileId, gif.fileId, pdf.fileId]);
+    expect(await ids('google')).toEqual([png.fileId, pdf.fileId, one.fileId]);
+    expect(await ids('openai-compatible')).toEqual([]);
+    const got = await chatFiles.attachments(alice, CHAT, 'openai', [png]);
+    expect(got.get(png.fileId)).toEqual({ type: 'file', fileId: png.fileId, mime: 'image/png', name: 'image.png', data: PNG });
+    expect(Buffer.from((await chatFiles.attachments(alice, PERSONAL, 'anthropic', [secret])).get(secret.fileId)?.data ?? []).equals(PNG)).toBe(true);
+    files.deleted.add(png.fileId);
+    expect(await ids('anthropic', [png, one])).toEqual([one.fileId]);
+  });
+
+  it('read_file и search_file (5.4): права решает шов памяти; не текст, нет байтов и исчерпанный предел — отказ', async () => {
+    const id = await idOf(await upload('Привет, смета на 42', { chat: PERSONAL }));
+    const png = await idOf(await upload(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])));
+    const opened: string[] = [];
+    const chatFiles = createChatFiles(files, store, {
+      openFile: async (_reader, fileId) => {
+        opened.push(fileId);
+        return files.rows.get(fileId) ?? null;
+      },
+    });
+    const reader = { actor: { id: 'alice', email: 'a' }, agentId: 'agent', chatId: PERSONAL };
+    const read = (fileId: string, allowed = 100) => chatFiles.run(reader, { tool: 'read', id: fileId, offset: 8, length: 5 }, allowed);
+    expect(await read(id)).toMatchObject({ text: `File: ${id}\nCharacters: 8-13 of 19\n\nсмета`, isError: false, chars: 5 });
+    expect(await chatFiles.run(reader, { tool: 'search', id, query: 'СМЕТА', offset: 0 }, 100)).toMatchObject({ kept: `File: ${id}\nMatches: 1, more: no` });
+    expect(await read(png)).toMatchObject({ text: 'this file has no readable text', isError: true });
+    expect(await read(randomUUID())).toMatchObject({ text: 'record not found', isError: true });
+    await store.remove(id);
+    expect(await read(id)).toMatchObject({ text: 'record not found', isError: true });
+    opened.length = 0;
+    expect(await read(id, 0)).toMatchObject({ text: 'file reading limit for this answer is reached', isError: true });
+    expect(opened).toEqual([]);
   });
 
   it('уборка: без записи и недописанное старше суток — убраны; свежее, известное и удалённое — нет; застрявшее проверено', async () => {

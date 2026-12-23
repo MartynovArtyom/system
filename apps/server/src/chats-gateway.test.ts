@@ -22,6 +22,7 @@ const REFUSALS: Record<string, [number, unknown]> = {
   'sk-stub-nofunds': [429, { error: { type: 'insufficient_quota', code: 'insufficient_quota', message: 'тайна поставщика' } }],
   'sk-stub-wait': [429, { error: { type: 'requests', code: 'rate_limit_exceeded', message: 'тайна поставщика' } }],
   'sk-stub-gone': [404, { error: { type: 'invalid_request_error', code: 'model_not_found', message: 'тайна поставщика' } }],
+  'sk-stub-files': [400, { error: { type: 'invalid_request_error', message: 'тайна поставщика' } }],
   'sk-stub-down': [503, { error: { type: 'server_error', message: 'тайна поставщика' } }],
 };
 
@@ -377,6 +378,13 @@ describe('поток через настоящий адаптер 3.2', () => {
       { role: 'user', content: 'Привет' },
     ]);
     expect(req?.tools).toBeUndefined();
+  });
+
+  it('отказ, который мог вызвать файл, помечен (5.4): 400 — да, прочие причины — нет; текст поставщика не выходит', async () => {
+    const target = { connectionId: 'c1', provider: 'openai-compatible' as const, model: 'stub-fast' };
+    const ended = (key: string) => collect(gateway([connection('c1', 'stub-fast', 1)], () => key), target);
+    expect(await ended('sk-stub-files-0000')).toEqual([{ type: 'error', reason: 'other', filesRefused: true }]);
+    expect(await ended('sk-stub-wait-0000')).toEqual([{ type: 'error', reason: 'rate-limited' }]);
   });
 
   it('стоп: поток к поставщику оборван, последнее событие stopped с тем, что пришло', async () => {

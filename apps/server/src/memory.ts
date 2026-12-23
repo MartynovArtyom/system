@@ -2,6 +2,7 @@
 // 7926566815). Чистые правила без базы и сети: отбор записей в индекс памяти, текст индекса, инструмент get_record,
 // окно истории и порог сжатия. Данные и права — шов памяти @system/db (openMemory).
 import type { IndexCandidate, MemoryRecord } from '@system/db';
+import type { PlacedFile } from './attachments.js';
 
 // ---- Индекс памяти (Т07.11, Т07.02, Т07.04) ----
 
@@ -152,7 +153,12 @@ export interface HistoryItem {
   readonly seq: number;
   readonly role: 'person' | 'agent';
   readonly text: string;
+  /** Картинки и PDF сообщения (5.4) и сколько знаков они стоят по оценке. */
+  readonly files?: readonly PlacedFile[];
+  readonly filesChars?: number;
 }
+
+const sizeOf = (m: HistoryItem): number => m.text.length + (m.filesChars ?? 0);
 
 /**
  * Окно истории: от новых к старым набираются сообщения до windowChars, но не меньше windowMin и не больше windowMax. Возвращает seq первого
@@ -163,7 +169,7 @@ export function windowStart(history: readonly HistoryItem[]): number {
   let count = 0;
   let start = history.length;
   for (let i = history.length - 1; i >= 0; i -= 1) {
-    const len = (history[i] as HistoryItem).text.length;
+    const len = sizeOf(history[i] as HistoryItem);
     if (count >= COMPRESS.windowMax || (count >= COMPRESS.windowMin && chars + len > COMPRESS.windowChars)) break;
     chars += len;
     count += 1;
@@ -172,7 +178,7 @@ export function windowStart(history: readonly HistoryItem[]): number {
   return start < history.length ? (history[start] as HistoryItem).seq : Number.MAX_SAFE_INTEGER;
 }
 
-const charsIn = (items: readonly HistoryItem[]): number => items.reduce((n, m) => n + m.text.length, 0);
+const charsIn = (items: readonly HistoryItem[]): number => items.reduce((n, m) => n + sizeOf(m), 0);
 
 /** Нужно ли сжатие: знаков или сообщений истории больше порога (more — за страницей есть ещё сообщения). */
 export function overThreshold(history: readonly HistoryItem[], more: boolean): boolean {
@@ -194,9 +200,12 @@ export function refreshUpto(after: readonly HistoryItem[]): number | null {
   return after.length > COMPRESS.thresholdMessages || charsIn(passed) >= COMPRESS.refreshChars ? start - 1 : null;
 }
 
-/** История после пересказа целиком, пока она не больше inputChars; иначе — только окно. */
+/**
+ * История после пересказа целиком, пока её текст не больше inputChars; иначе — только окно. Вложения здесь не считаются: у
+ * них свой предел на запрос, а один PDF иначе сдвигал бы начало истории каждым вопросом (3.24, З10).
+ */
 export function historyAfter(after: readonly HistoryItem[]): readonly HistoryItem[] {
-  if (charsIn(after) <= COMPRESS.inputChars) return after;
+  if (after.reduce((n, m) => n + m.text.length, 0) <= COMPRESS.inputChars) return after;
   const start = windowStart(after);
   return after.filter((m) => m.seq >= start);
 }

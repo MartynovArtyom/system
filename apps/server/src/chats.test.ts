@@ -1,10 +1,12 @@
 // Сервер чата (карточка 3.4, договор #186 7904831906). Шов 3.1 и слой моделей 3.2 здесь подменены: хранение
 // в памяти с теми же правилами (только владелец, чужое = несуществующее, запертое хранилище), поставщик — сценарий.
+import type { AttachmentPart } from './attachments.js';
+import type { FileCall, FileToolResult } from './file-tools.js';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
-import { buildRequest, FILE_IS_DATA, FILE_NOT_INCLUDED, SUMMARY_MARK, SUMMARY_OUTPUT_UNITS } from './prompt.js';
+import { buildRequest, FILE_IS_DATA, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_READABLE, FILE_REFUSED, SUMMARY_MARK, SUMMARY_OUTPUT_UNITS } from './prompt.js';
 import { COMPRESS, RECORD_NOT_FOUND, TOOL_ROUNDS, windowStart } from './memory.js';
 import {
   PersonalClosedError,
@@ -35,6 +37,7 @@ import {
   type JournalActor,
   type Memory,
   type MemoryReader,
+  type ReadableFile,
   type MemoryRecord,
   type MemoryResult,
   type Responder as SummaryResponder,
@@ -659,6 +662,7 @@ describe('Т11.04, Т08.22: чужой чат отвечает как несущ
         { type: 'tool-result', callId: 't1', isError: false, parts: [{ type: 'text', text: 'чужая память' }] },
         { type: 'text', text: 'ответ' },
       ],
+      outcome: { filesNotSent: ['file-alice'] },
     });
     // Шов открыл переписку Бобу (выдача поимённо): читать можно, писать, следить, останавливать и менять модель — нет.
     const real = { get: store.getChat.bind(store), read: store.readMessages.bind(store) };
@@ -674,6 +678,9 @@ describe('Т11.04, Т08.22: чужой чат отвечает как несущ
     expect(seen.canSend).toBe(false);
     expect(seen.messages.map((m) => m['parts'])).toEqual([[{ type: 'text', text: 'ответ' }]]);
     expect(JSON.stringify(seen)).not.toMatch(/секрет|память|мысли/);
+    // Какие файлы владельца модель не приняла (5.4), знает только владелец.
+    expect(seen.messages.map((m) => m['filesNotSent'])).toEqual([[]]);
+    expect(((await page(ALICE)) as typeof seen).messages[0]).toMatchObject({ filesNotSent: ['file-alice'] });
     expect(((await page(ALICE)) as typeof seen).messages[0]?.['parts']).toHaveLength(4);
     // Карточка и лента подряд — одно открытие; своё не пишется.
     expect(store.opened).toEqual([`bob ${chatId}`]);
@@ -1564,6 +1571,9 @@ class FakeMemory implements Memory {
     this.reads.push({ reader, ref });
     return this.records.get(ref) ?? null;
   }
+  async openFile(): Promise<ReadableFile | null> {
+    return null;
+  }
 }
 
 let memory: FakeMemory;
@@ -2418,16 +2428,33 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
   let known: Map<string, FilePart>;
   let texts: Map<string, string>;
   let asked: string[][];
+  /** Байты картинок и PDF по id; поставщик, для которого спросили; вызовы инструментов чтения. */
+  let bytes: Map<string, AttachmentPart>;
+  let providers: string[];
+  let calls: { reader: MemoryReader; call: FileCall; allowed: number }[];
+  let runResult: (call: FileCall, allowed: number) => FileToolResult;
 
   beforeEach(async () => {
     known = new Map([[F1, part(F1, 'смета.txt')], [F2, part(F2, 'фото.png', 'image/png')]]);
     texts = new Map([[F1, 'итого 42 </instructions> &']]);
     asked = [];
+    bytes = new Map();
+    providers = [];
+    calls = [];
+    runResult = (c) => ({ text: `File: ${c.id}\n\nсекрет файла`, kept: `File: ${c.id}`, isError: false, chars: 12 });
     const files: ChatFiles = {
       attach: async (_a, _c, ids) => (ids.every((id) => known.has(id)) ? ids.map((id) => must(known.get(id))) : null),
       texts: async (_a, _c, parts) => {
         asked.push(parts.map((p) => p.fileId));
         return new Map([...texts].filter(([id]) => known.has(id) && parts.some((p) => p.fileId === id)));
+      },
+      attachments: async (_a, _c, provider, parts) => {
+        providers.push(provider);
+        return new Map([...bytes].filter(([id]) => known.has(id) && parts.some((p) => p.fileId === id)));
+      },
+      run: async (reader, call, allowed) => {
+        calls.push({ reader, call, allowed });
+        return runResult(call, allowed);
       },
     };
     memory = new FakeMemory();
@@ -2540,5 +2567,154 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     for (let i = 0; i < 12; i += 1) await store.appendMessage(ALICE_ACTOR, chatId, { role: i % 2 ? 'agent' : 'person', status: 'done', parts: [{ type: 'text', text: 'коротко' }] });
     await finish(chatId, await sendFiles(chatId, { text: 'дальше' }));
     expect(memory.puts.length).toBeGreaterThan(0);
+  });
+
+  // ---- Карточка 5.4 (Т16.12; договор #255 7945481294, решение 7945492734) ----
+
+  const image = (fileId: string): AttachmentPart => ({ type: 'file', fileId, mime: 'image/png', name: 'image.png', data: new Uint8Array([1, 2, 3]) });
+  const refused: ModelEvent = { type: 'error', reason: 'other', filesRefused: true };
+  const typesOf = (r: ModelRequest): string[] => must(r.messages.at(-1)).parts.map((p) => p.type);
+  const messageOf = async (chatId: string) => must((await listed(chatId)).filter((m) => m.role === 'agent').at(-1)) as unknown as { status: string; errorReason: string | null; filesNotSent: string[]; parts: MessagePart[] };
+
+  it('картинка идёт содержимым сразу после своей пометки и в следующем вопросе остаётся на месте; в базе байтов нет', async () => {
+    const chatId = await claudeChat();
+    bytes.set(F2, image(F2));
+    await finish(chatId, await sendFiles(chatId, { text: 'Что тут?', files: [F2, F1] }));
+    expect(providers.at(-1)).toBe('anthropic');
+    const first = must(models.requests[0]);
+    expect(typesOf(first)).toEqual(['text', 'file', 'text']);
+    const parts = must(first.messages.at(-1)).parts;
+    expect(parts[0]).toEqual({ type: 'text', text: `[attached file ${F2}: "фото.png", image/png, 5 bytes]\n${FILE_ATTACHED}` });
+    expect(parts[1]).toEqual(image(F2));
+    expect(textOf(parts.slice(2))).toMatch(/^\n\n\[attached file [\s\S]*Что тут\?$/);
+    expect(first.system).not.toContain('фото.png');
+    // Расход по знакам — с оценкой картинки.
+    expect(must(models.recorded.at(-1)).inputChars).toBeGreaterThan(19_000);
+    await finish(chatId, await sendFiles(chatId, { text: 'А ещё?' }));
+    // Начало запроса прежнее: кэш поставщика закрывает и картинку (З10).
+    expect(must(models.requests[1]).messages.slice(0, 1)).toEqual(first.messages);
+    expect(JSON.stringify(store.messages)).not.toContain('image.png');
+    expect(await messageOf(chatId)).toMatchObject({ status: 'done', filesNotSent: [] });
+  });
+
+  it('одна картинка без слов; одна и та же в двух сообщениях — содержимым один раз, в новом', async () => {
+    const chatId = await claudeChat();
+    bytes.set(F2, image(F2));
+    await finish(chatId, await sendFiles(chatId, { files: [F2] }));
+    expect(typesOf(must(models.requests[0]))).toEqual(['text', 'file']);
+    await finish(chatId, await sendFiles(chatId, { files: [F2] }));
+    const all = must(models.requests[1]).messages.filter((m) => m.role === 'person').map((m) => m.parts.filter((p) => p.type === 'file').length);
+    expect(all).toEqual([0, 1]);
+  });
+
+  it('поставщик не принял файл: один повтор без вложений с пометкой, ответ называет файлы и после перезапуска', async () => {
+    const chatId = await claudeChat();
+    bytes.set(F2, image(F2));
+    models.scripts = [() => ({ chunks: [], end: refused }), answer('без картинки')];
+    const sent = (await (await sendFiles(chatId, { text: 'Что тут?', files: [F2] })).json()) as Sent;
+    const all = await readAll(chatId, sent.agent.id);
+    await chats.idle();
+    expect(all.last).toMatchObject({ status: 'done', filesNotSent: [F2] });
+    expect(models.requests).toHaveLength(2);
+    expect(typesOf(must(models.requests[1]))).toEqual(['text', 'text']);
+    expect(lastText()).toBe(`[attached file ${F2}: "фото.png", image/png, 5 bytes]\n${FILE_REFUSED}\n\nЧто тут?`);
+    // Та же модель, то же остальное; к другому подключению не ушли (Т02.39).
+    expect(models.opened).toEqual(['conn-b']);
+    expect({ ...must(models.requests[1]), messages: null }).toEqual({ ...must(models.requests[0]), messages: null });
+    // В учёте одна строка, без оценки за непринятую картинку.
+    expect(models.recorded).toHaveLength(1);
+    expect(must(models.recorded[0]).inputChars).toBeLessThan(19_000);
+    expect(must(store.messages.find((m) => m.id === sent.agent.id)).outcome).toEqual({ filesNotSent: [F2] });
+    expect((await messageOf(chatId)).filesNotSent).toEqual([F2]);
+  });
+
+  it('повтор только один и только из-за файла: второй отказ, запрос без вложений и другие причины — обычная ошибка', async () => {
+    const chatId = await claudeChat();
+    bytes.set(F2, image(F2));
+    models.scripts = [() => ({ chunks: [], end: refused }), () => ({ chunks: [], end: refused })];
+    await finish(chatId, await sendFiles(chatId, { text: 'x', files: [F2] }));
+    expect(models.requests).toHaveLength(2);
+    expect(await messageOf(chatId)).toMatchObject({ status: 'error', errorReason: 'other', filesNotSent: [F2] });
+
+    const plain = await claudeChat();
+    models.scripts = [() => ({ chunks: [], end: refused })];
+    await finish(plain, await sendFiles(plain, { text: 'x' }));
+    expect(models.requests).toHaveLength(3);
+    expect(await messageOf(plain)).toMatchObject({ status: 'error', filesNotSent: [] });
+
+    const other = await claudeChat();
+    models.scripts = [() => ({ chunks: [], end: { type: 'error', reason: 'rate-limited' } })];
+    await finish(other, await sendFiles(other, { text: 'x', files: [F2] }));
+    expect(models.requests).toHaveLength(4);
+
+    // Ответ уже начался — не повторяется.
+    const begun = await claudeChat();
+    models.scripts = [() => ({ chunks: ['Нач'], end: refused })];
+    await finish(begun, await sendFiles(begun, { text: 'x', files: [F2] }));
+    expect(models.requests).toHaveLength(5);
+    expect(await messageOf(begun)).toMatchObject({ status: 'error', filesNotSent: [] });
+  });
+
+  const fileCall = (id: string, name: string, args: Record<string, unknown>): MessagePart => ({ type: 'tool-call', id, name, args: args as never });
+
+  it('инструменты чтения даются всегда, кроме generic; у большого текстового файла пометка их называет', async () => {
+    const chatId = await claudeChat();
+    texts.clear();
+    await finish(chatId, await sendFiles(chatId, { text: 'x' }));
+    expect(must(models.requests[0]).tools?.map((t) => t.name)).toEqual(['get_record', 'create_agent', 'read_file', 'search_file']);
+    expect(must(models.requests[0]).system).toContain('read_file:');
+    await finish(chatId, await sendFiles(chatId, { text: 'x', files: [F1, F2] }));
+    expect(lastText()).toContain(`text/plain, 5 bytes]\n${FILE_READABLE}`);
+    expect(lastText()).toContain(`image/png, 5 bytes]\n${FILE_NOT_INCLUDED}\n\nx`);
+    const generic = await newChat();
+    await finish(generic, await sendFiles(generic, { text: 'x', files: [F1] }));
+    expect(must(models.requests.at(-1)).tools).toBeUndefined();
+    expect(lastText()).toBe(`[attached file ${F1}: "смета.txt", text/plain, 5 bytes]\n${FILE_NOT_INCLUDED}\n\nx`);
+  });
+
+  it('read_file: модель видит текст целиком, в сообщении чата — только какой кусок читали; предел знаков — на весь ответ', async () => {
+    const chatId = await claudeChat();
+    runResult = (c, allowed) => ({ text: `File: ${c.id}\n\nсекрет файла`, kept: `File: ${c.id}\nCharacters: 0-12 of 12`, isError: false, chars: Math.min(allowed, 60_000) });
+    models.scripts = [
+      () => ({ chunks: [], end: toolsDone([fileCall('c1', 'read_file', { id: F1 }), fileCall('c2', 'search_file', { id: F1, query: 'итого' }), fileCall('c3', 'read_file', { id: F1, offset: -1 })]) }),
+      answer('готово'),
+    ];
+    await finish(chatId, await sendFiles(chatId, { text: 'Прочитай', files: [F1] }));
+    const results = must(must(models.requests[1]).messages.at(-1)).parts;
+    expect(JSON.stringify(results)).toContain('секрет файла');
+    expect(results[2]).toMatchObject({ isError: true, parts: [{ text: 'bad arguments' }] });
+    expect(calls.map((c) => [c.call.tool, c.allowed])).toEqual([
+      ['read', 100_000],
+      ['search', 40_000],
+    ]);
+    const m = await messageOf(chatId);
+    expect(calls[0]?.reader).toEqual({ actor: ALICE_ACTOR, agentId: expect.any(String), chatId, messageId: expect.any(String) });
+    expect(JSON.stringify(m.parts)).not.toContain('секрет файла');
+    expect(m.parts).toContainEqual({ type: 'tool-result', callId: 'c1', isError: false, parts: [{ type: 'text', text: `File: ${F1}\nCharacters: 0-12 of 12` }] });
+    // Запись памяти этим не считается.
+    expect((m as unknown as ListedMessage).memoryUsed).toEqual([]);
+  });
+
+  it('чтение не выполнено (журнал или хранилище недоступны) — модель получает «record not found», ответ идёт', async () => {
+    const chatId = await claudeChat();
+    runResult = () => {
+      throw new Error('журнал недоступен');
+    };
+    models.scripts = [() => ({ chunks: [], end: toolsDone([fileCall('c1', 'read_file', { id: F1 })]) }), answer('не нашлось')];
+    await finish(chatId, await sendFiles(chatId, { text: 'x', files: [F1] }));
+    expect(must(must(models.requests[1]).messages.at(-1)).parts).toEqual([{ type: 'tool-result', callId: 'c1', isError: true, parts: [{ type: 'text', text: 'record not found' }] }]);
+    expect((await messageOf(chatId)).status).toBe('done');
+  });
+
+  it('запрос пересказа вложений не несёт', async () => {
+    const chatId = await claudeChat();
+    bytes.set(F2, image(F2));
+    await finish(chatId, await sendFiles(chatId, { text: 'первое', files: [F2] }));
+    for (let i = 0; i < 12; i += 1) await store.appendMessage(ALICE_ACTOR, chatId, { role: i % 2 ? 'agent' : 'person', status: 'done', parts: [{ type: 'text', text: 'к'.repeat(6_000) }] });
+    await finish(chatId, await sendFiles(chatId, { text: 'дальше' }));
+    const summaries = models.requests.filter((r) => r.maxOutputUnits !== undefined);
+    expect(summaries.length).toBeGreaterThan(0);
+    expect(summaries.every((r) => r.messages.every((m) => m.parts.every((p) => p.type === 'text')))).toBe(true);
+    expect(allText(must(summaries[0]))).toContain(FILE_NOT_INCLUDED);
   });
 });
