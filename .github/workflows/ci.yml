@@ -40,6 +40,7 @@ jobs:
       contents: read
     outputs:
       full: ${{ steps.scope.outputs.full }}
+      sandbox: ${{ steps.scope.outputs.sandbox }}
     steps:
       - name: Код PR
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -355,10 +356,73 @@ jobs:
         if: ${{ failure() }}
         run: docker compose logs --no-color --tail 200
 
+  # Песочница под настоящим gVisor (карточка 6.66, #384): образ, 24 проверки, Система с ней и без неё. Идёт, только если
+  # PR трогает то, от чего она зависит (ci-scope.mjs), иначе часть зелёная сразу; ci-gate.mjs сверяет, что она не
+  # промолчала. Ключ хранилища, версия gVisor и настройки Docker — те же, что на сервере. Настройки меняются только на
+  # этой одноразовой машине.
+  sandbox:
+    name: sandbox
+    needs: scope
+    if: ${{ needs.scope.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      ran: ${{ steps.live.outputs.ran }}
+    steps:
+      - name: Код PR
+        if: ${{ needs.scope.outputs.sandbox == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      # Читаем только хранилище gVisor: зеркало Ubuntu здесь не нужно, из-за него прогоны стояли (карточка 0.12).
+      - name: gVisor и настройки Docker, как на сервере
+        if: ${{ needs.scope.outputs.sandbox == 'true' }}
+        run: |
+          sudo bash -c 'set -Eeuo pipefail
+            . ops/server/apt-lib.sh
+            gvisor_repo
+            apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/gvisor.list -o Dir::Etc::sourceparts=-
+            apt-get install -y -qq runsc
+            install -D -m 0644 ops/server/daemon.json /etc/docker/daemon.json
+            systemctl restart docker'
+          bash ops/server/runsc-check.sh
+      # На машине GitHub Compose 2.38: он раскрывает env_file, и check-compose.sh видит не то, что на сервере.
+      - name: Docker Compose той же линии, что на сервере
+        if: ${{ needs.scope.outputs.sandbox == 'true' }}
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/compose" https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-x86_64
+          echo "cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359  $RUNNER_TEMP/compose" | sha256sum --check
+          install -D -m 0755 "$RUNNER_TEMP/compose" "$HOME/.docker/cli-plugins/docker-compose"
+          [[ "$(docker compose version --short)" == 5.8.1 ]]
+      - name: Образ Системы и файл пароля базы
+        if: ${{ needs.scope.outputs.sandbox == 'true' }}
+        run: |
+          docker build --build-arg SYSTEM_VERSION="$HEAD_SHA" -t "system:$HEAD_SHA" .
+          umask 077
+          printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" > "$RUNNER_TEMP/db.env"
+          sudo install -d -m 755 /etc/system
+          sudo install -m 600 -o "$(id -u)" -g "$(id -g)" "$RUNNER_TEMP/db.env" /etc/system/db.env
+          rm -f "$RUNNER_TEMP/db.env"
+      - name: Система без песочницы, замер, Система с песочницей
+        id: live
+        if: ${{ needs.scope.outputs.sandbox == 'true' }}
+        env:
+          SANDBOX_MARK: ${{ runner.temp }}/sandbox-ok
+          SANDBOX_LOG: ${{ runner.temp }}/sandbox.log
+        run: |
+          bash sandbox/test/live.sh "$HEAD_SHA"
+          echo ran=true >> "$GITHUB_OUTPUT"
+      - name: Журнал замера при сбое
+        if: ${{ failure() }}
+        run: if [[ -f "$RUNNER_TEMP/sandbox.log" ]]; then tail -n 300 "$RUNNER_TEMP/sandbox.log"; fi
+
   # Итог. always(): задача идёт и после сбоя, отмены или пропуска частей и сама решает, зелёная ли проверка.
   ci:
     name: ci
-    needs: [scope, checks, crawl-1, crawl-2, chat-1, chat-2, acceptance, installs]
+    needs: [scope, checks, crawl-1, crawl-2, chat-1, chat-2, acceptance, installs, sandbox]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5

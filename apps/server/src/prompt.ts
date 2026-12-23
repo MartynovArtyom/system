@@ -43,6 +43,8 @@ export interface PromptSlots {
   readonly memoryIndex?: string;
   /** Узлы задач (6.43, Т07.29): незаконченные целиком. Уходят в конец нового сообщения, перед индексом памяти: меняются на каждом пункте. */
   readonly tasks?: string;
+  /** Заметки о базе (5.10): предложения, файлы без подтипа, вещь, о которой пишет человек; тоже в конец сообщения. */
+  readonly baseNotes?: string;
   /** Модели выдан get_record (3.24): harness говорит об индексе, даже когда в этом запросе он пуст. */
   readonly memoryTool?: boolean;
   /** Правило Персонализатора (Т05.21; Персонализатор — другая карточка). */
@@ -238,11 +240,11 @@ function render(family: Family, sections: readonly PromptSection[]): string {
   }
 }
 
-/** Индекс памяти в разметке семейства: последняя часть нового сообщения, с пустой строкой после слов человека (3.24). */
-function memoryPart(family: Family, index: string | undefined): RequestPart[] {
-  if (!filled(index)) return [];
-  const text = escapeSlot(family, index.trim());
-  const body = family === 'claude' ? `<memory-index>\n${text}\n</memory-index>` : family === 'generic' ? `Memory index:\n${text}` : `# Memory index\n${text}`;
+/** Меняющееся место в разметке семейства: в конце нового сообщения, с пустой строкой после слов человека (3.24). */
+function tailPart(family: Family, tag: string, title: string, value: string | undefined): RequestPart[] {
+  if (!filled(value)) return [];
+  const text = escapeSlot(family, value.trim());
+  const body = family === 'claude' ? `<${tag}>\n${text}\n</${tag}>` : family === 'generic' ? `${title}:\n${text}` : `# ${title}\n${text}`;
   return [{ type: 'text', text: `\n\n${body}`, volatile: true }];
 }
 
@@ -261,11 +263,13 @@ function tasksPart(family: Family, tasks: string | undefined): RequestPart[] {
 export function buildRequest(input: PromptInput): BuiltRequest {
   const family = modelFamily(input.target.provider, input.target.model);
   const sections = sectionsOf(family, input.slots ?? {});
+  const said: readonly RequestPart[] = typeof input.message === 'string' ? [{ type: 'text', text: input.message }] : input.message;
+  const tail = [...tasksPart(family, input.slots?.tasks), ...tailPart(family, 'base-notes', 'Base notes', input.slots?.baseNotes), ...tailPart(family, 'memory-index', 'Memory index', input.slots?.memoryIndex)];
   return {
     family,
     sections,
     system: render(family, sections),
-    messages: [...input.history, { role: 'person', parts: [...(typeof input.message === 'string' ? [{ type: 'text' as const, text: input.message }] : input.message), ...tasksPart(family, input.slots?.tasks), ...memoryPart(family, input.slots?.memoryIndex)] }],
+    messages: [...input.history, { role: 'person', parts: [...said, ...tail] }],
     cache: input.target.provider === 'anthropic',
   };
 }

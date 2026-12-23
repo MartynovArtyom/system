@@ -9,8 +9,9 @@ import { securityRecipients } from './access.js';
 import { openText, type FileTextState } from './base.js';
 import { isUuid, type FieldChange, type Journal, type JournalActor } from './journal.js';
 import { notifySystem } from './notifications.js';
-import { KeysUnavailableError, openSealedNames, type PersonalKeys } from './personal-key.js';
+import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
 import { MAX_TITLE, opens, placeThing, titleVisible, type ThingError } from './things.js';
+import { fileTypeOf, typeNeedsName, typeOfFile } from './types.js';
 
 export const FILE_STATES = ['checking', 'ready', 'quarantined'] as const;
 export type FileState = (typeof FILE_STATES)[number];
@@ -161,6 +162,11 @@ export interface Files {
    * запроса к модели (только проверенные). Остальных id в ответе нет — почему, не различается.
    */
   ofChat(actor: JournalActor, chatId: string, ids: readonly string[], withFresh?: boolean): Promise<Map<string, FileAccess>>;
+  /**
+   * Поставить тип файлам, загруженным до 5.10: один раз, фоном. Личный архив ждёт отпирания хранилища: его тип виден только
+   * по имени. Возвращает, скольким поставлен.
+   */
+  typeOld(signal?: AbortSignal): Promise<number>;
   /** Сколько байтов занимают все файлы установки. */
   usedBytes(): Promise<number>;
   /** id всех файлов, и удалённых тоже: для уборки. */
@@ -211,7 +217,13 @@ function placeError(error: ThingError): FileError {
 }
 
 /** Замок учёта места: две загрузки разом не проходят общий предел обе. */
-const SPACE_LOCK = 1_797_300_001;
+export const SPACE_LOCK = 1_797_300_001;
+
+/** Сколько байтов занимают файлы установки; карантин не считается (5.8). */
+export async function usedBytes(q: pg.Pool | pg.PoolClient): Promise<number> {
+  const r = await q.query<{ n: string }>('SELECT coalesce(sum("sizeBytes"), 0)::text AS n FROM "file" WHERE "state" <> \'quarantined\'');
+  return Number(r.rows[0]?.n ?? 0);
+}
 
 export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys): Files {
   const person = (actor: JournalActor) => ({ id: actor.id, label: actor.email });
@@ -234,11 +246,6 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
   async function isMaster(q: pg.Pool | pg.PoolClient, personId: string): Promise<boolean> {
     const r = await q.query<{ masterUserId: string }>('SELECT "masterUserId" FROM "installation"');
     return r.rows[0]?.masterUserId === personId;
-  }
-
-  async function usedBytes(q: pg.Pool | pg.PoolClient): Promise<number> {
-    const r = await q.query<{ n: string }>('SELECT coalesce(sum("sizeBytes"), 0)::text AS n FROM "file" WHERE "state" <> \'quarantined\'');
-    return Number(r.rows[0]?.n ?? 0);
   }
 
   /** Чат, в который человек пишет: только свой (как сообщения, 3.1). */
@@ -311,15 +318,16 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
   async function registerInBase(client: pg.PoolClient, actor: JournalActor, ticket: UploadTicket, stored: { readonly sizeBytes: number; readonly mime: string }): Promise<FileResult<StoredFile>> {
     const placed = await placeThing(client, actor.id, 'file', ticket.place ?? {});
     if (!placed.ok) return { ok: false, error: placeError(placed.error) };
+    const { type, subtype } = await typeOfFile(client, stored.mime, ticket.name);
     const t = await client.query<{ createdAt: Date }>(
       `INSERT INTO "thing" ("id", "kind", "title", "authorId", "type", "subtype", "visibility", "personalOrigin")
-       VALUES ($1, 'file', $2, $3, 'file', NULL, $4, false) RETURNING "createdAt"`,
-      [ticket.id, ticket.name, actor.id, placed.value.visibility],
+       VALUES ($1, 'file', $2, $3, $5, $6, $4, false) RETURNING "createdAt"`,
+      [ticket.id, ticket.name, actor.id, placed.value.visibility, type, subtype],
     );
     const createdAt = t.rows[0]?.createdAt;
     if (createdAt === undefined) throw new Error('файл: база не вернула запись');
     await client.query('INSERT INTO "thing_category" ("thingId", "categoryId") SELECT $1, unnest($2::uuid[])', [ticket.id, placed.value.categoryIds]);
-    await client.query(`INSERT INTO "file" ("id", "source", "sizeBytes", "mime", "formatVersion") VALUES ($1, 'base-upload', $2, $3, $4)`, [
+    await client.query(`INSERT INTO "file" ("id", "source", "sizeBytes", "mime", "formatVersion", "typedAt") VALUES ($1, 'base-upload', $2, $3, $4, now())`, [
       ticket.id,
       stored.sizeBytes,
       stored.mime,
@@ -374,10 +382,12 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         const chat = await ownChat(client, actor, ticket.chatId, true);
         // Чат не меняет вида (личный или нет); если разошлось с выданным разрешением, байты записаны не так.
         if (!chat || chat.personal !== (ticket.key !== null)) return { ok: false, error: 'not-found' };
+        // У личного подтип в базу не пишется: он назвал бы содержимое. Автору его показывает имя (types.ts).
+        const { type, subtype } = chat.personal ? { type: fileTypeOf(stored.mime, ticket.name), subtype: null } : await typeOfFile(client, stored.mime, ticket.name);
         const t = await client.query<{ createdAt: Date }>(
           `INSERT INTO "thing" ("id", "kind", "title", "authorId", "type", "subtype", "visibility", "personalOrigin")
-           SELECT $1, 'file', $2, $3, 'file', NULL, c."visibility", $4 FROM "thing" c WHERE c."id" = $5 RETURNING "createdAt"`,
-          [ticket.id, chat.personal ? SEALED_FILE_NAME : ticket.name, actor.id, chat.personal, chat.id],
+           SELECT $1, 'file', $2, $3, $6, $7, c."visibility", $4 FROM "thing" c WHERE c."id" = $5 RETURNING "createdAt"`,
+          [ticket.id, chat.personal ? SEALED_FILE_NAME : ticket.name, actor.id, chat.personal, chat.id, type, subtype],
         );
         const createdAt = t.rows[0]?.createdAt;
         if (createdAt === undefined) throw new Error('файл: база не вернула запись');
@@ -386,8 +396,8 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
           await client.query('INSERT INTO "thing_access" ("thingId", "userId") SELECT $1, "userId" FROM "thing_access" WHERE "thingId" = $2', [ticket.id, chat.id]);
         }
         await client.query(
-          `INSERT INTO "file" ("id", "chatId", "source", "sizeBytes", "mime", "sealedKey", "nameSealed", "formatVersion")
-           VALUES ($1, $2, 'chat-upload', $3, $4, $5, $6, $7)`,
+          `INSERT INTO "file" ("id", "chatId", "source", "sizeBytes", "mime", "sealedKey", "nameSealed", "formatVersion", "typedAt")
+           VALUES ($1, $2, 'chat-upload', $3, $4, $5, $6, $7, now())`,
           [ticket.id, chat.id, stored.sizeBytes, stored.mime, ticket.sealedKey, ticket.nameSealed, FILE_FORMAT_VERSION],
         );
         const file: StoredFile = {
@@ -572,6 +582,45 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       }
       const keyOf = new Map(sealed.map((r, i) => [r.id, Buffer.from(opened[i] as Uint8Array)]));
       return new Map(list.map((r) => [r.id, { file: toFile(r, names.get(r.id) ?? r.title), key: keyOf.get(r.id) ?? null }]));
+    },
+
+    async typeOld(signal) {
+      let after: string | null = null;
+      let done = 0;
+      while (signal?.aborted !== true) {
+        const r: pg.QueryResult<{ id: string; title: string; authorId: string; mime: string; nameSealed: Buffer | null; text: string | null }> = await pool.query(
+          `SELECT f."id", t."title", t."authorId", f."mime", f."nameSealed", left(x."text", 2000) AS "text"
+             FROM "file" f JOIN "thing" t ON t."id" = f."id" LEFT JOIN "file_text" x ON x."id" = f."id"
+            WHERE f."typedAt" IS NULL AND ($1::uuid IS NULL OR f."id" > $1::uuid) ORDER BY f."id" LIMIT 200`,
+          [after],
+        );
+        for (const row of r.rows) {
+          let type;
+          let subtype: string | null = null;
+          if (row.nameSealed === null) ({ type, subtype } = await typeOfFile(pool, row.mime, row.title, row.text));
+          else {
+            let name = '';
+            if (typeNeedsName(row.mime)) {
+              try {
+                name = (await openSealedNames(keys, row.authorId, [{ id: row.id, sealed: row.nameSealed }])).get(row.id) ?? '';
+              } catch (err) {
+                if (!vaultShut(err)) throw err;
+                continue;
+              }
+            }
+            type = fileTypeOf(row.mime, name);
+          }
+          await pool.query(
+            `WITH f AS (UPDATE "file" SET "typedAt" = now() WHERE "id" = $1 AND "typedAt" IS NULL RETURNING "id")
+             UPDATE "thing" t SET "type" = $2, "subtype" = $3 FROM f WHERE t."id" = f."id"`,
+            [row.id, type, subtype],
+          );
+          done += 1;
+        }
+        if (r.rows.length < 200) break;
+        after = r.rows[r.rows.length - 1]?.id ?? null;
+      }
+      return done;
     },
 
     usedBytes: () => usedBytes(pool),

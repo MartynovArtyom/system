@@ -1319,6 +1319,8 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         // Уже заменённое этим сообщением теперь указывает на новое: от прежнего до нынешнего всегда один шаг.
         await client.query('UPDATE "chat_message" SET "replacedBy" = $1 WHERE "chatId" = $2 AND ("id" = ANY($3::uuid[]) OR "replacedBy" = $4)', [next.id, chatId, tail.rows.map((x) => x.id), asked.id]);
         await client.query('DELETE FROM "chat_summary" WHERE "chatId" = $1 AND "uptoSeq" >= $2', [chatId, asked.seq]);
+        // Карточки прежнего ответа человеку больше не видны: неотвеченное предложение (5.10) закрывается, принятое остаётся принятым.
+        await client.query(`UPDATE "agent_proposal" SET "expiresAt" = now() WHERE "messageId" = ANY($1::uuid[]) AND "state" = 'open' AND "expiresAt" > now()`, [tail.rows.map((x) => x.id)]);
         return { ok: true, value: { person: next, agent: await insertNew(client, actor, chatId, input.agent, agent, answer) } };
       });
     },

@@ -84,6 +84,8 @@ export {
 } from './llm-spend.js';
 import { createLlmPrices, type LlmPrices } from './llm-spend.js';
 import { createBackups, type Backups, type PgTools } from './backups.js';
+import { createAgentBase, type AgentBase } from './agent-base.js';
+import { createThingTypes, type ThingTypes } from './types.js';
 import { createLlmConnections, type LlmConnections } from './llm-connections.js';
 import { QUEUE_MIGRATIONS_DIR, createJobQueue, migrateQueue, queueMigrated, type JobQueue, type JobQueueOptions } from './queue.js';
 
@@ -312,6 +314,35 @@ export {
   type TextSource,
 } from './base.js';
 export {
+  FILE_TYPES,
+  SUBTYPE_LANGUAGES,
+  SUBTYPE_LIMITS,
+  isFileType,
+  type FileType,
+  type Subtype,
+  type SubtypeFailure,
+  type SubtypeLanguage,
+  type SubtypeResult,
+  type ThingTypes,
+} from './types.js';
+export {
+  PROPOSAL_LIMITS,
+  type AgentBase,
+  type AgentPlace,
+  type AgentThing,
+  type AnswerError,
+  type AnswerResult,
+  type Audience,
+  type CategoryPath,
+  type CopyBytes,
+  type Proposal,
+  type ProposalAnswer,
+  type ProposalKind,
+  type ProposalState,
+  type ProposeError,
+  type ProposeResult,
+} from './agent-base.js';
+export {
   MEMORY_FORMAT_VERSION,
   MEMORY_LIMITS,
   parseMemoryRef,
@@ -483,6 +514,10 @@ export interface Database {
   openFiles(journal: Journal, keys?: PersonalKeys): Files;
   /** База знаний (карточка 5.6): список, поиск по словам, карточка, текст файлов. keys — для своего личного. */
   openBase(keys?: PersonalKeys): Base;
+  /** Типы и подтипы вещей (карточка 5.10): читают все, список правит Мастер. */
+  openThingTypes(journal: Journal): ThingTypes;
+  /** Агент и база (карточка 5.10): предложения агента, ответ человека, тип по просьбе. keys — для своих личных файлов. */
+  openAgentBase(journal: Journal, keys?: PersonalKeys): AgentBase;
   /** id всех файлов без журнала и ключей: команде restore, чтобы донести недостающие байты. */
   fileIds(): Promise<string[]>;
   /**
@@ -675,6 +710,15 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
     openBase(keys) {
       return createBase(pool, keys);
     },
+
+    openThingTypes(journal) {
+      return createThingTypes(pool, journal);
+    },
+
+    openAgentBase(journal, keys) {
+      return createAgentBase(pool, journal, createThings(pool, journal, keys), keys);
+    },
+
     fileIds() {
       return listFileIds(pool);
     },

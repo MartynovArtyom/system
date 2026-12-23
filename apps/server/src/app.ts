@@ -37,6 +37,8 @@ import { createUploadCheck } from './upload-check.js';
 import { DEFAULT_QUARANTINE_DIR, folderQuarantine } from './upload-quarantine.js';
 import { createSignatures, DEFAULT_SCAN_BASE_DIR, DEFAULT_SCAN_DIR } from './upload-signatures.js';
 import { createBaseRoutes, isBasePath, type BaseRoutes } from './base.js';
+import { copyBytes } from './base-tools.js';
+import { createTypeRoutes, isTypesPath, type TypeRoutes } from './types.js';
 import { createTextWork } from './file-text.js';
 import { createExtractor } from './text-extractor.js';
 import { HttpError } from './http.js';
@@ -105,6 +107,8 @@ export interface HandlerOptions {
   files?: FileRoutes;
   /** База знаний (карточка 5.6); без неё /api/base отвечает 503. */
   base?: BaseRoutes;
+  /** Типы и подтипы (карточка 5.10); без них /api/types отвечает 503. */
+  types?: TypeRoutes;
 }
 
 /** Отказ поставщика модели: его подробности в лог не идут. */
@@ -307,6 +311,7 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
   const chatRoute = options.chats ?? createChatRoutes({ whoAmI: ctx.whoAmI });
   const notificationRoute = options.notifications ?? createNotificationRoutes({ whoAmI: ctx.whoAmI });
   const baseRoute = options.base ?? createBaseRoutes({ whoAmI: ctx.whoAmI });
+  const typeRoute = options.types ?? createTypeRoutes({ whoAmI: ctx.whoAmI });
   const fileRoute = options.files ?? createFileRoutes({ whoAmI: ctx.whoAmI });
   const llmRoute = createLlmConnectionRoutes({
     llm: options.llmConnections,
@@ -397,9 +402,10 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
       return;
     }
 
-    // База знаний: список, поиск, карточка (карточка 5.6). Слова запроса в лог не идут.
-    if (isBasePath(path)) {
-      baseRoute(req, res, path, method).catch((err: unknown) => {
+    // База знаний: список, поиск, карточка (карточка 5.6); типы и подтипы (5.10). Слова запроса в лог не идут.
+    const types = isTypesPath(path);
+    if (types || isBasePath(path)) {
+      (types ? typeRoute : baseRoute)(req, res, path, method).catch((err: unknown) => {
         if (err instanceof HttpError) {
           if (!res.headersSent) {
             res.writeHead(err.status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...err.headers });
@@ -408,7 +414,7 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
           return;
         }
         const code = (err as { code?: unknown } | null)?.code;
-        console.error(`база знаний: ошибка${typeof code === 'string' ? ` ${code}` : ''}`);
+        console.error(`${types ? 'типы' : 'база знаний'}: ошибка${typeof code === 'string' ? ` ${code}` : ''}`);
         if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
         else res.end();
       });
@@ -699,6 +705,9 @@ export async function startServer(
     queuePrevious: async (actor, since) => {
       await jobs.enqueue(PREVIOUS_CHATS_JOB, { since: since.toISOString() }, { kind: 'person', id: actor.id, email: actor.email });
     },
+    agentBase: db.openAgentBase(journal, personalKeys),
+    copies: copyBytes(fileStore),
+    onCopied: () => textWork.kick(),
   });
   await jobs.start();
   await scheduleBackups(jobs);
@@ -706,6 +715,11 @@ export async function startServer(
   await uploadCheck.start();
   // Файлы, загруженные до 5.6 или не разобранные до перезапуска.
   await textWork.catchUp();
+  // Файлы, загруженные до 5.10, получают тип один раз, фоном: ни старт, ни отпирание личного его не ждут.
+  const typeOld = (): void => {
+    fileSeam.typeOld().catch((err: unknown) => console.error(`файлы: тип старых файлов не проставлен (${String((err as { code?: unknown } | null)?.code ?? 'ошибка')})`));
+  };
+  typeOld();
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
     createHandler(version, async () => (await db.isReady()) && (await journal.isReady()), routes, {
@@ -716,7 +730,10 @@ export async function startServer(
       userLanguageStore: dbUserLanguageStore(db),
       journal,
       jobs,
-      ...(personalKeys ? { personalKeys: afterOpen(personalKeys, () => textWork.catchUp()) } : {}),
+      ...(personalKeys ? { personalKeys: afterOpen(personalKeys, async () => {
+              typeOld();
+              await textWork.catchUp();
+            }) } : {}),
       backups,
       llmConnections,
       llmPrices,
@@ -725,6 +742,7 @@ export async function startServer(
       notifications: createNotificationRoutes({ whoAmI: whoAmIFromSession(auth), notifications, limit: notificationsLimit }),
       files: createFileRoutes({ whoAmI: whoAmIFromSession(auth), files: fileSeam, store: fileStore, onUploaded: uploadCheck.kick }),
       base: createBaseRoutes({ whoAmI: whoAmIFromSession(auth), base, files: fileSeam }),
+      types: createTypeRoutes({ whoAmI: whoAmIFromSession(auth), types: db.openThingTypes(journal) }),
       installed: () => auth.hasMaster(),
       rightsOf: (personId) => roles.rightsOf(personId),
     }),

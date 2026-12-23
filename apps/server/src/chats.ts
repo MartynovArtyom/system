@@ -13,6 +13,8 @@ import {
   MAX_AGENT_PROMPT,
   cleanModelId,
   type Agent,
+  type AgentBase,
+  type AnswerError,
   type Chat,
   type ChatError,
   type ChatMessage,
@@ -20,6 +22,7 @@ import {
   type FilePart,
   type FileUnread,
   type Chats,
+  type CopyBytes,
   type JournalActor,
   type JobQueue,
   type KeyTrouble,
@@ -40,6 +43,7 @@ import {
   type FileRead,
   type Tasks,
   type Notifications,
+  type Proposal,
   type ProviderUsage,
   type SpendGate,
   type Usage,
@@ -69,6 +73,7 @@ import {
   type HistoryItem,
 } from './memory.js';
 import { agentsCreatedOf, CREATE_AGENT, CREATE_AGENT_TOOL, ONE_PER_ANSWER, runCreateAgent, toolsText } from './agents.js';
+import { BASE_TOOLS, BASE_UNAVAILABLE, baseNotes, CHANGE_THING, GET_THING, isBaseTool, LIST_CATEGORIES, PUT_IN_BASE, runBaseTool } from './base-tools.js';
 import { takeNotificationsLimit } from './notifications.js';
 import { attachedFile, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_NOT_UPLOADED, FILE_READABLE, buildRequest, buildSummaryRequest, escapeSlot, modelFamily, modelHasTools, type PromptSlots, type RequestPart } from './prompt.js';
 import { attachedIds, attachmentChars, isAttachment, partsWithFiles, unreadFiles, withoutAttachments, type AttachmentPart, type PlacedFile } from './attachments.js';
@@ -473,7 +478,9 @@ interface Run {
 const toolResult = (callId: string, isError: boolean, text: string): MessagePart => ({ type: 'tool-result', callId, isError, parts: [{ type: 'text', text }] });
 
 /** Инструменты, которые только читают. Любой другой считается меняющим: новый инструмент без отметки до «в работе» закрыт (6.43, Т07.28). */
-const READING_TOOLS: ReadonlySet<string> = new Set([GET_RECORD, READ_FILE, SEARCH_FILE]);
+const READING_TOOLS: ReadonlySet<string> = new Set([GET_RECORD, READ_FILE, SEARCH_FILE, LIST_CATEGORIES, GET_THING]);
+/** Только показывают предложение, меняет кнопка человека: до «в работе» можно (решение #272 8000768805). Второй раз за ответ то же не предлагают. */
+const PROPOSING_TOOLS: ReadonlySet<string> = new Set([PUT_IN_BASE, CHANGE_THING]);
 const changesThings = (name: string): boolean => !READING_TOOLS.has(name);
 
 const cutOf = (finish: FinishReason | undefined): MessageCut | null => (finish === 'max-units' ? 'length' : finish === 'filter' ? 'filter' : null);
@@ -509,6 +516,8 @@ export function textOf(parts: readonly RequestPart[]): string {
   for (const p of parts) if (p.type === 'text') out += p.text;
   return out;
 }
+
+type AboutThing = NonNullable<Awaited<ReturnType<AgentBase['about']>>>;
 
 /** Тело сообщения в запросе: текст и вложения на своих местах. */
 type MessageBody = Pick<HistoryItem, 'text' | 'files' | 'filesChars' | 'wholeFiles' | 'closedFiles'>;
@@ -598,6 +607,12 @@ export interface ChatRoutesOptions {
   readonly tasks?: Tasks | undefined;
   /** Поставить задание «пересказать прежние чаты человека» (3.25). Нет — прежние чаты не пересказываются. */
   readonly queuePrevious?: (actor: ChatActor, since: Date) => Promise<void>;
+  /** Агент и база (5.10): инструменты, предложения и ответ на них. Нет — агент базы не касается. */
+  readonly agentBase?: AgentBase | undefined;
+  /** Байты рабочей копии личного файла (5.10). */
+  readonly copies?: CopyBytes | undefined;
+  /** Рабочая копия появилась в базе: разобрать её текст. */
+  readonly onCopied?: () => void;
   readonly now?: () => number;
   /** Подмена времён ожидания — только модульные тесты. */
   readonly pollWaitMs?: number;
@@ -647,6 +662,7 @@ const MODEL_RE = new RegExp(`^${CHATS_API}/${ID}/model$`);
 const TASKS_RE = new RegExp(`^${CHATS_API}/${ID}/tasks$`);
 const TASK_RE = new RegExp(`^${CHATS_API}/${ID}/tasks/([1-9]\\d{0,8})$`);
 const READ_RE = new RegExp(`^${CHATS_API}/${ID}/read$`);
+const PROPOSAL_RE = new RegExp(`^${CHATS_API}/${ID}/proposals/${ID}$`);
 const AGENT_RE = new RegExp(`^${AGENTS_API}/${ID}$`);
 const AGENT_MODEL_RE = new RegExp(`^${AGENTS_API}/${ID}/model$`);
 
@@ -667,6 +683,8 @@ interface AnswerInput {
   readonly more: boolean;
   /** Ответы на прежнее сообщение, вместо которого пришло это (6.48), от старых к новым. */
   readonly attempts?: readonly ChatMessage[];
+  /** Вещь, о которой пишет человек (5.10). */
+  readonly about: AboutThing | null;
 }
 
 /** Что пересказать: сообщения чата до upto; inputChars и maxChunks — пределы, если они меньше обычных COMPRESS. */
@@ -715,6 +733,38 @@ function ok<T>(r: ChatResult<T>): T {
   if (!r.ok) storeFail(r.error);
   return r.value;
 }
+
+const ANSWER_STATUS: Record<AnswerError, number> = {
+  'bad-kind': 400,
+  'bad-title': 400,
+  'bad-person': 400,
+  'bad-visibility': 400,
+  'bad-category': 400,
+  forbidden: 403,
+  'upload-forbidden': 403,
+  'widens-access': 403,
+  'not-found': 404,
+  answered: 409,
+  changed: 409,
+  expired: 410,
+  missing: 503,
+  'no-space': 507,
+};
+
+/** Предложение под ответом агента (5.10): слова карточки собирает экран из этих полей, а не модель. */
+const proposalJson = (p: Proposal) => ({
+  id: p.id,
+  kind: p.kind,
+  state: p.state,
+  thing: p.thing,
+  categories: p.categories,
+  categoriesNow: p.categoriesNow,
+  visibility: p.visibility,
+  seenNow: p.seenNow,
+  seenAfter: p.seenAfter,
+  expiresAt: p.expiresAt.toISOString(),
+  resultId: p.resultId,
+});
 
 const codeOf = (err: unknown): unknown => (err as { code?: unknown } | null)?.code;
 
@@ -814,6 +864,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   const agentCreateLimit = new RateLimiter(RULES.agentCreate, now);
   // Правка плана задачи человеком (6.45).
   const taskEditLimit = new RateLimiter(RULES.taskEdit, now);
+  const setTypeLimit = new RateLimiter(RULES.setType, now);
   const updatesLimit = new RateLimiter(CHAT_LIMITS.updates, now);
   const readLimit = options.notificationsLimit ?? new RateLimiter(RULES.notifications, now);
 
@@ -898,7 +949,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   });
 
   /** Сообщение для истории: у идущего ответа — свежий текст из памяти, а не из базы. */
-  function messageJson(m: ChatMessage, states: ReadonlyMap<string, OutwardState>, own: boolean, retryId: string | null) {
+  function messageJson(m: ChatMessage, states: ReadonlyMap<string, OutwardState>, proposals: ReadonlyMap<string, readonly Proposal[]>, own: boolean, retryId: string | null) {
     const run = runs.get(m.id);
     const all = run ? (run.finalParts ?? liveParts(run)) : m.parts;
     // Читающий по доступу видит сказанное и файлы, открытые ему самому. Работа инструментов и рассуждения могут нести
@@ -935,6 +986,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       agentsCreated: agentsCreatedOf(parts),
       // Сообщение отправлено взамен прежнего и отличается от него (6.48, Т07.50).
       edited: m.edited === true,
+      // Предложения агента (5.10): видит только тот, кому на них отвечать.
+      proposals: (proposals.get(m.id) ?? []).map(proposalJson),
       // Событие (4.1): код и данные, фразу собирает экран.
       event: m.event,
       createdAt: m.createdAt.toISOString(),
@@ -1212,7 +1265,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       others += 1;
       if (others > MAX_CALLS_PER_ROUND) text = 'too many tool calls in one turn';
       // Создаёт, меняет или отправляет — только когда задача «в работе» (Т07.28).
-      else if (options.tasks && offered && changesThings(call.name) && !actionAllowed(run.tasks)) text = NO_TASK_AT_WORK;
+      else if (options.tasks && offered && changesThings(call.name) && !PROPOSING_TOOLS.has(call.name) && !actionAllowed(run.tasks)) text = NO_TASK_AT_WORK;
       // Переделка (6.44) и ответ на отправленное взамен (6.48) видят сделанное, но могут попросить то же ещё раз.
       else if ((run.redone > 0 || run.again) && offered && changesThings(call.name) && alreadyDone(run.calls, call.name, call.args)) text = ALREADY_DONE;
       else if (call.name === CREATE_AGENT && run.request.tools?.some((t) => t.name === CREATE_AGENT)) {
@@ -1254,6 +1307,19 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         } catch (err) {
           // Журнал, хранилище или диск недоступны: содержимое не отдаётся.
           console.error(`чат: инструмент ${call.name} не выполнен (${String(codeOf(err) ?? 'ошибка')})`);
+        }
+      } else if (isBaseTool(call.name) && options.agentBase && run.request.tools?.some((t) => t.name === call.name)) {
+        try {
+          const r = await runBaseTool({ base: options.agentBase, reader, takeTypeLimit: () => setTypeLimit.take(run.owner.id) }, call.name, call.args);
+          // Опора ответа (5.16) — до того, как название или текст уйдут модели; не записалась — модель их не получит.
+          if (r.source) await noteSources(run, r.source.via, [r.source.ref]);
+          text = r.text;
+          keptText = r.kept;
+          isError = r.isError;
+        } catch (err) {
+          // Журнал или база недоступны: ничего не предложено и не изменено.
+          console.error(`чат: инструмент ${call.name} не выполнен (${String(codeOf(err) ?? 'ошибка')})`);
+          text = BASE_UNAVAILABLE;
         }
       } else if (call.name !== GET_RECORD || !options.memory) text = 'unknown tool';
       else {
@@ -1831,11 +1897,17 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         tools = [...(tools ?? []), TASK_TOOL];
       }
     }
+    // База (5.10): инструменты и правила постоянны, меняющееся — заметками в конце запроса.
+    if (options.agentBase && !generic) tools = [...(tools ?? []), ...BASE_TOOLS];
+    const notes = options.agentBase
+      ? baseNotes(generic ? { proposals: [], untyped: [] } : await options.agentBase.context(run.owner, input.chat.id), input.about)
+      : '';
+    if (notes !== '') slots.baseNotes = notes;
     if (tools) slots.tools = toolsText(tools.map((t) => t.name));
     // Подсказка агента — место agent сборщика, как данные человека (экранирование 3.12).
     if (run.agentPrompt !== null) slots.agent = run.agentPrompt;
     // Опора ответа (5.16, Т05.33) — до запроса: не записалась — запрос не уходит.
-    await noteSources(run, 'line', shown);
+    await noteSources(run, 'line', input.about === null ? shown : [...shown, `thing:${input.about.id}`]);
     const built = buildRequest({
       target: { provider: run.target.provider, model: run.target.model },
       history: history.map((m) => ({ role: m.role, parts: partsWithFiles(m.text, m.files ?? []) })),
@@ -1858,8 +1930,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     return [...messages.slice(0, -1), { ...last, parts: [...last.parts, ...partsOf(note)] }];
   }
 
-  /** Сделанное всеми попытками, по порядку. */
-  const attemptCalls = (attempts: readonly ChatMessage[]): MadeCall[] => attempts.flatMap((m) => callsIn(m.parts));
+  /** Сделанное всеми попытками, по порядку. Предложение (5.10) не в счёт: его карточка ушла вместе с прежним ответом, и новому можно предложить снова. */
+  const attemptCalls = (attempts: readonly ChatMessage[]): MadeCall[] => attempts.flatMap((m) => callsIn(m.parts)).filter((c) => !PROPOSING_TOOLS.has(c.name));
 
   // ---- Обработчики ----
 
@@ -1875,6 +1947,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
 
     const replaces = body['replaces'];
     if (replaces !== undefined && (typeof replaces !== 'string' || replaces === '')) badRequest('replaces');
+    // Вещь, о которой пишет человек (5.10): уходит модели в конце запроса и в сообщении не хранится.
+    const aboutId = body['about'] ?? undefined;
+    if (aboutId !== undefined && typeof aboutId !== 'string') badRequest('about');
 
     const s = store();
     const chat = ok(await s.getChat(actor, chatId));
@@ -1894,6 +1969,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     // Файлы — до всего: чужой, удалённый, из другого чата и несуществующий отвечают одинаково, ничего не сохранено.
     const attached = fileIds.length === 0 ? [] : ((await options.files?.attach(actor, chat.id, fileIds)) ?? null);
     if (attached === null) badRequest('files');
+    const about = aboutId === undefined ? null : ((await options.agentBase?.about(actor, chat.id, aboutId)) ?? badRequest('about'));
     const personParts: MessagePart[] = [...attached, ...(text.trim() === '' ? [] : partsOf(text))];
     // Взамен идущего ответа ничего не отправить: он не последний законченный (договор #323 7989436725).
     if (replaces !== undefined && busyChats.has(chat.id)) throw new HttpError(409, NOT_RETRYABLE);
@@ -1944,7 +2020,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const reply: NewMessage = { role: 'agent', status: 'streaming', parts: [], responder };
       let person: MessageRef;
       let agentMsg: MessageRef;
-      let input: AnswerInput = { chat, text, files: attached, page: page.messages, more: page.nextBefore !== null };
+      let input: AnswerInput = { chat, text, files: attached, page: page.messages, more: page.nextBefore !== null, about };
       if (old === null) {
         person = ok(await s.appendMessage(actor, chat.id, said));
         agentMsg = ok(await s.appendMessage(actor, chat.id, reply));
@@ -2284,6 +2360,21 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (verdict === 'no-price') throw new HttpError(400, { error: 'no-price', field: 'model' });
   }
 
+  /**
+   * Ответ человека на предложение агента (5.10): только кнопкой, его сессией. Права, срок и круг видящих проверяет шов в
+   * момент ответа; 409 и 410 несут карточку такой, какая она сейчас.
+   */
+  async function answerProposal(req: IncomingMessage, res: ServerResponse, actor: ChatActor, chatId: string, id: string): Promise<void> {
+    const { agentBase, copies } = options;
+    if (!agentBase || !copies) throw new HttpError(503, { error: 'unavailable' });
+    const { answer, categoryIds, visibility } = await readJson(req);
+    if (answer !== 'yes' && answer !== 'no') badRequest('answer');
+    const r = await agentBase.answer(actor, chatId, id, { answer, categoryIds: categoryIds ?? undefined, visibility: visibility ?? undefined }, copies);
+    if (!r.ok) throw new HttpError(ANSWER_STATUS[r.error], { error: r.error, ...(r.proposal ? { proposal: proposalJson(r.proposal) } : {}) });
+    if (r.value.resultId !== null && r.value.resultId !== r.value.thing?.id) options.onCopied?.();
+    sendJson(res, 200, { proposal: proposalJson(r.value) });
+  }
+
   async function route(req: IncomingMessage, res: ServerResponse, path: string, method: string): Promise<void> {
     if (path === AGENTS_API) {
       allow(method, ['GET', 'POST']);
@@ -2509,8 +2600,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const states = attachedIds.length === 0 ? new Map<string, OutwardState>() : ((await options.files?.states(actor, attachedIds)) ?? new Map<string, OutwardState>());
       const maybe = canSend && page.messages.some((m) => m.role === 'agent' && retryable({ status: runs.get(m.id)?.status ?? m.status, outcome: m.outcome }, true));
       const retryId = maybe ? await retryIdOf(actor, chatId) : null;
+      const proposals = (await options.agentBase?.ofMessages(actor, page.messages.filter((m) => m.role === 'agent').map((m) => m.id))) ?? new Map<string, Proposal[]>();
       sendJson(res, 200, {
-        messages: page.messages.map((m) => messageJson(m, states, canSend, retryId)),
+        messages: page.messages.map((m) => messageJson(m, states, proposals, canSend, retryId)),
         canSend,
         nextBefore: page.nextBefore,
         ...(page.nextAfter !== undefined ? { nextAfter: page.nextAfter } : {}),
@@ -2533,6 +2625,12 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       // Тело не нужно, но изменяющий запрос принимается только как JSON со своего Origin.
       await readJson(req);
       return stop(res, actor, st[1] ?? '');
+    }
+
+    const pr = PROPOSAL_RE.exec(path);
+    if (pr) {
+      allow(method, ['POST']);
+      return answerProposal(req, res, await signedIn(req), pr[1] ?? '', pr[2] ?? '');
     }
 
     // Прочие адреса под /api/chats — как несуществующий чат (после входа).
