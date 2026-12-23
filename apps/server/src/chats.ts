@@ -29,6 +29,7 @@ import {
   type MessagePart,
   type MessageStatus,
   type ModelProvider,
+  type SourceVia,
   type Notifications,
   type ProviderUsage,
   type SpendGate,
@@ -1061,6 +1062,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         const asked = parseFileCall(call.name, call.args);
         try {
           const r = asked === null ? badFileCall() : await options.files.run(reader, asked, FILE_TOOLS.answerMax - run.fileChars);
+          // Опора ответа (5.16) — до того, как текст файла уйдёт модели; не записалась — текста модель не получит.
+          if (asked !== null && !r.isError) await noteSources(run, 'read', [`file:${asked.id}`]);
           text = r.text;
           keptText = r.kept;
           isError = r.isError;
@@ -1074,6 +1077,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         try {
           const record = await options.memory.readRecord(reader, String(call.args['id'] ?? ''));
           if (record) {
+            await noteSources(run, 'read', [record.ref]);
             text = recordResult(record);
             isError = false;
           }
@@ -1279,6 +1283,11 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     return job;
   }
 
+  /** Записать, на что может опираться ответ (5.16); не вышло — ошибка: содержимое модели не отдаётся. */
+  async function noteSources(run: Run, via: SourceVia, refs: readonly string[]): Promise<void> {
+    if (options.memory && !(await options.memory.noteSources(run.owner, run.chatId, run.messageId, via, refs))) throw new Error('опора ответа не записана');
+  }
+
   /** Дождаться пересказа; signal («Стоп» ответа, остановка сервера) обрывает его. */
   async function awaitSummary(job: Summarizing, signal: AbortSignal): Promise<SummaryText | null> {
     const cut = (): void => job.abort.abort();
@@ -1453,6 +1462,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const full = expanded.items;
     let history: readonly HistoryItem[] = full;
     let tools: readonly ToolSpec[] | undefined;
+    let shown: readonly string[] = [];
     if (memory && overThreshold(full, input.more)) {
       const start = windowStart(full);
       const got = await memory.getSummary(run.owner, input.chat.id);
@@ -1477,6 +1487,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (memory && !generic) {
       const entries = selectIndex(input.text, await memory.indexCandidates(run.owner, { exceptChatId: input.chat.id }));
       const index = renderIndex(entries);
+      shown = entries.map((e) => e.ref);
       if (index !== '') slots.memoryIndex = index;
       // Инструмент есть всегда, а не только когда записи нашлись: набор инструментов — начало запроса (3.24, З10).
       slots.memoryTool = true;
@@ -1490,6 +1501,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (tools) slots.tools = toolsText(tools.map((t) => t.name));
     // Подсказка агента — место agent сборщика, как данные человека (экранирование 3.12).
     if (run.agentPrompt !== null) slots.agent = run.agentPrompt;
+    // Опора ответа (5.16, Т05.33) — до запроса: не записалась — запрос не уходит.
+    await noteSources(run, 'line', shown);
     const built = buildRequest({
       target: { provider: run.target.provider, model: run.target.model },
       history: history.map((m) => ({ role: m.role, parts: partsWithFiles(m.text, m.files ?? []) })),

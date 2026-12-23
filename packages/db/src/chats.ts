@@ -7,6 +7,7 @@
 // открытым текстом в базе не лежит. Хранилище заперто — PersonalClosedError, ключа нет — PersonalAbsentError,
 // хранилище не отвечает — KeysUnavailableError (те же ошибки шва, что у 2.4).
 import type pg from 'pg';
+import { noteAgentSources } from './answer-sources.js';
 import { isUuid, type JsonValue, type Journal, type JournalActor, type FieldChange } from './journal.js';
 import { KeysUnavailableError, type PersonalKeys } from './personal-key.js';
 import { decodeCursor, encodeCursor } from './cursor.js';
@@ -732,7 +733,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     );
     const id = t.rows[0]?.id;
     if (id === undefined) throw new Error('агент: база не вернула id');
-    await client.query('INSERT INTO "agent" ("id", "ownerId", "isDefault", "promptSealed", "connectionId", "model") VALUES ($1, $2, $3, $4, $5, $6)', [
+    await client.query('INSERT INTO "agent" ("id", "ownerId", "isDefault", "promptSealed", "connectionId", "model", "sourcesKnown") VALUES ($1, $2, $3, $4, $5, $6, true)', [
       id,
       actor.id,
       isDefault,
@@ -740,6 +741,8 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       extra.choice?.connectionId ?? null,
       extra.choice?.model ?? null,
     ]);
+    // Подсказку написала модель в чате: её опора — опора этого чата (5.16, Т05.33).
+    if (extra.promptSealed && extra.viaPlace) await noteAgentSources(client, id, extra.viaPlace.chatId, extra.sourceAgentId);
     // Текста подсказки в журнале нет (личное): только отметка, что она есть.
     const change: Record<string, FieldChange> = { kind: { after: 'agent' }, title: { after: name } };
     if (extra.promptSealed) change['prompt'] = { after: 'set' };
