@@ -19,6 +19,16 @@ export interface Brand {
 
 export class NotSignedIn extends Error {}
 
+/** Поставщик в вопросе «чей это ключ» (3.31, #298 7963403819). */
+export interface KnownProvider {
+  id: string;
+  name: string;
+}
+const knownProviders = (v: unknown): KnownProvider[] | undefined =>
+  Array.isArray(v)
+    ? v.filter((p): p is KnownProvider => typeof (p as KnownProvider | null)?.id === 'string' && typeof (p as KnownProvider).name === 'string')
+    : undefined;
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -31,6 +41,8 @@ export class ApiError extends Error {
     readonly detail?: string,
     /** Поле, которое сервер не принял (400 bad-request у подключений к моделям, #184). */
     readonly field?: string,
+    /** Чей ключ: варианты для вопроса человеку (400 provider-unknown, 3.31). */
+    readonly providers?: readonly KnownProvider[],
   ) {
     super(`${status} ${code}`);
   }
@@ -45,9 +57,9 @@ async function checked(path: string, init?: RequestInit): Promise<Response> {
   const res = await fetch(path, { credentials: 'same-origin', ...init });
   if (res.status === 401) throw new NotSignedIn();
   if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { error?: string; reason?: unknown; reasonCode?: unknown; detail?: unknown; field?: unknown };
+    const body = (await res.json().catch(() => ({}))) as { error?: string; reason?: unknown; reasonCode?: unknown; detail?: unknown; field?: unknown; providers?: unknown };
     const text = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
-    throw new ApiError(res.status, body.error ?? 'error', text(body.reason), text(body.reasonCode), text(body.detail), text(body.field));
+    throw new ApiError(res.status, body.error ?? 'error', text(body.reason), text(body.reasonCode), text(body.detail), text(body.field), knownProviders(body.providers));
   }
   return res;
 }
@@ -210,7 +222,7 @@ export interface LlmConnection {
   provider: LlmProvider;
   name: string;
   baseUrl: string | null;
-  /** Ключ наружу не отдаётся — только последние четыре знака; у выданного другим (3.10) — null. */
+  /** Ключ наружу не отдаётся — только последние четыре знака; null у своего — без ключа (3.31), у выданного другим (3.10) — всегда. */
   keyLast4: string | null;
   defaultModel: string | null;
   /** Нет в ответах до 3.6 — тогда «без роли». */
@@ -243,14 +255,27 @@ export const LLM_API = '/api/me/llm-connections';
 const llmOne = (id: string): string => `${LLM_API}/${encodeURIComponent(id)}`;
 export const getLlmConnections = (): Promise<{ store: LlmStoreState; connections: LlmConnection[] }> =>
   call<{ store: LlmStoreState; connections: LlmConnection[] }>(LLM_API);
-export const createLlmConnection = async (input: { provider: LlmProvider; name: string; key: string; baseUrl?: string }): Promise<LlmConnection> =>
-  (await postJson<{ connection: LlmConnection }>(LLM_API, input)).connection;
+/** Поставщика определяет сервер по ключу и адресу (3.31); provider — ответ человека на «чей это ключ». */
+export interface NewLlmConnection {
+  key?: string;
+  baseUrl?: string;
+  name?: string;
+  provider?: string;
+}
+/** Добавленное подключение: список моделей и поставленная средняя в connection, или причина, почему списка нет. */
+export type AddedLlmConnection = { connection: LlmConnection; models: LlmModel[] } | { connection: LlmConnection; models: null; reason: string };
+/** auto: true — ключ проверяется до записи: не принят — 502 bad-key и ничего не сохранено (3.31). */
+export const createLlmConnection = (input: NewLlmConnection): Promise<AddedLlmConnection> =>
+  postJson<AddedLlmConnection>(LLM_API, { ...input, auto: true });
 export const checkLlmConnection = async (id: string): Promise<void> => {
   await postJson<{ ok: true }>(`${llmOne(id)}/check`, {});
 };
 export const getLlmModels = async (id: string): Promise<LlmModel[]> => (await call<{ models: LlmModel[] }>(`${llmOne(id)}/models`)).models;
 export const putLlmDefaultModel = async (id: string, model: string | null): Promise<LlmConnection> =>
   (await putJson<{ connection: LlmConnection }>(`${llmOne(id)}/default-model`, { model })).connection;
+/** «Проверить ключ», пока модели нет (3.31): взять список и поставить среднюю; выбор человека не меняется. */
+export const autoLlmDefaultModel = (id: string): Promise<{ connection: LlmConnection; models: LlmModel[] }> =>
+  putJson<{ connection: LlmConnection; models: LlmModel[] }>(`${llmOne(id)}/default-model`, { auto: true });
 /** Смена роли (3.6): сервер отвечает всем списком — роли могли поменяться у двух подключений. */
 export const putLlmRole = async (id: string, role: LlmRole): Promise<{ store: LlmStoreState; connections: LlmConnection[] }> =>
   putJson<{ store: LlmStoreState; connections: LlmConnection[] }>(`${llmOne(id)}/role`, { role });
@@ -347,6 +372,8 @@ export type ModelSource = 'chat' | 'agent' | 'default';
 export interface ChatModelChoice {
   connectionId: string;
   model: string;
+  /** Имя вписано руками (3.31, Т02.47): в списке поставщика его не ищут. */
+  manual?: true;
 }
 export type MessageStatus = 'streaming' | 'done' | 'stopped' | 'error';
 /** Событие Системы: код и параметры, текст даёт экран (4.1, #245 7944319771 пп. 2, 5). */
@@ -454,6 +481,7 @@ export interface AgentInput {
   prompt?: string;
   connectionId?: string;
   model?: string;
+  manual?: true;
 }
 export const AGENTS_API = '/api/agents';
 const agentOne = (id: string): string => `${AGENTS_API}/${encodeURIComponent(id)}`;

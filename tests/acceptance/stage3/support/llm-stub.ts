@@ -24,6 +24,7 @@
 // - failCompletions(вид) — этот отказ на каждый следующий запрос ответа, пока не снят failCompletions(null);
 //   с { afterMs } отказ приходит не сразу, а через столько миллисекунд (4.1: человек успевает уйти);
 //   вид 'no-finish' — поток с текстом, который обрывается без finish_reason и без [DONE];
+// - failModels(вид) — этот отказ на запрос списка моделей, ответы при этом идут (3.32);
 // - dropModel(id) — модели нет ни в списке, ни в ответе (404 model_not_found), пока не вернули restoreModels().
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -95,10 +96,14 @@ export type LlmStub = {
    *  а со steps — как SLOW_MODEL: steps кусков раз в SLOW_STEP_MS (4.1: ответ, от которого успевают отойти);
    *  unlisted — отвечает, но в списке моделей её нет (3.31: имя, вписанное руками). */
   addModel(id: string, options?: { steps?: number; unlisted?: boolean }): void;
+  /** Отказ на каждый следующий запрос списка моделей; null — снять (3.32: поставщик списка не отдаёт). */
+  failModels(kind: Exclude<StubFailure, 'no-finish'> | null): void;
   /** Поставщик отозвал ключи, которые раньше принимал; false — снова принимает. */
   revokeKeys(revoked: boolean): void;
   /** Отвечать и без ключа. */
   acceptNoKey(): void;
+  /** Чем заканчивается поток ответа: 'length' — предел длины, 'content_filter' — фильтр; null — обычный конец (3.24). */
+  finishWith(reason: 'length' | 'content_filter' | null): void;
   /** Следующий запрос ответа, в котором есть tools, получит вызов инструмента name с аргументами args (3.13).
    *  Круг с результатом инструмента (последнее сообщение — role 'tool') заглушка отвечает fastAnswer(текст результата). */
   queueToolCall(name: string, args: Record<string, unknown>): void;
@@ -162,8 +167,10 @@ function failureOfKey(key: string): Exclude<StubFailure, 'no-finish'> | null {
 export async function startLlmStub(): Promise<LlmStub> {
   const calls: StubCall[] = [];
   let seq = 0;
+  let modelsFailing: Exclude<StubFailure, 'no-finish'> | null = null;
   let failing: StubFailure | null = null;
   let failAfterMs = 0;
+  let finishReason: 'stop' | 'length' | 'content_filter' = 'stop';
   const dropped = new Set<string>();
   const extra = new Set<string>();
   const unlisted = new Set<string>();
@@ -211,6 +218,10 @@ export async function startLlmStub(): Promise<LlmStub> {
     }
     const path = url.pathname.replace(/\/+$/, '');
     if (req.method === 'GET' && path === '/v1/models') {
+      if (modelsFailing) {
+        sendFailure(res, modelsFailing);
+        return;
+      }
       const created = Math.floor(Date.now() / 1000);
       sendJson(res, 200, {
         object: 'list',
@@ -302,7 +313,7 @@ export async function startLlmStub(): Promise<LlmStub> {
         res.end();
         return;
       }
-      res.write(chunk({}, 'stop'));
+      res.write(chunk({}, summary ? 'stop' : finishReason));
       res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [], usage })}\n\n`);
       res.write('data: [DONE]\n\n');
       call.finished = true;
@@ -329,6 +340,9 @@ export async function startLlmStub(): Promise<LlmStub> {
       failing = kind;
       failAfterMs = options?.afterMs ?? 0;
     },
+    failModels: (kind) => {
+      modelsFailing = kind;
+    },
     dropModel: (id) => {
       dropped.add(id);
     },
@@ -345,6 +359,9 @@ export async function startLlmStub(): Promise<LlmStub> {
     },
     acceptNoKey: () => {
       noKeyOk = true;
+    },
+    finishWith: (reason) => {
+      finishReason = reason ?? 'stop';
     },
     queueToolCall: (name, args) => {
       toolCalls.push({ name, args });

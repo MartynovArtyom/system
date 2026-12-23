@@ -14,6 +14,7 @@ import {
 } from "./api";
 import { useApp } from "./app-context";
 import type { Key } from "./i18n";
+import { MODEL_NAME_MAX, modelName } from "./model-name";
 
 /** Отказы на выбор модели: создание чата, смена, возврат и список моделей (договор 3.7, п. 3). */
 export const CHOICE_ERRORS = [
@@ -162,12 +163,18 @@ export function DefaultLine({
 export interface PickerValue {
   connectionId: string | null;
   model: string | null;
+  /** Имя вписано руками (3.32, Т02.47). */
+  manual?: boolean;
 }
 export const EMPTY_PICK: PickerValue = { connectionId: null, model: null };
 
 /** Готовый выбор для сервера: null — умолчание; "incomplete" — подключение есть, модели ещё нет. */
 export function choiceOf(v: PickerValue): ChatModelChoice | null | "incomplete" {
   if (v.connectionId === null) return null;
+  if (v.manual) {
+    const model = modelName(v.model ?? "");
+    return model === null ? "incomplete" : { connectionId: v.connectionId, model, manual: true };
+  }
   if (v.model === null) return "incomplete";
   return { connectionId: v.connectionId, model: v.model };
 }
@@ -230,14 +237,18 @@ export function ModelPicker({
       (list) => {
         setModels((m) => ({ ...m, [id]: { state: "ready", list } }));
         const cur = valueRef.current;
-        if (cur.connectionId === id && (cur.model === null || !list.some((x) => x.id === cur.model)))
-          onChange({ connectionId: id, model: firstPick(id, list) });
+        if (cur.connectionId !== id || cur.manual) return;
+        if (cur.model === null) onChange({ connectionId: id, model: firstPick(id, list), manual: list.length === 0 });
+        // Модели нет в списке: её могли вписать руками. Не подменяем, а показываем именем.
+        else if (!list.some((x) => x.id === cur.model)) onChange({ ...cur, manual: true });
       },
       (err: unknown) => {
         if (err instanceof NotSignedIn) return;
         // Ошибку можно повторить: следующий выбор этого подключения спросит снова.
         asked.current.delete(id);
         setModels((m) => ({ ...m, [id]: { state: "error", error: choiceError(err) } }));
+        // Списка нет — имя можно вписать сразу.
+        if (valueRef.current.connectionId === id && err instanceof ApiError && isProviderReason(err.code)) onChange({ ...valueRef.current, manual: true });
       },
     );
   };
@@ -282,7 +293,22 @@ export function ModelPicker({
           ))}
         </select>
       </label>
-      {chosen !== null && (
+      {chosen !== null && value.manual && (
+        <label className="field">
+          {tr("modelName")}
+          <input
+            data-testid={`${ids.model}-name`}
+            type="text"
+            autoComplete="off"
+            autoCapitalize="none"
+            spellCheck={false}
+            maxLength={MODEL_NAME_MAX}
+            value={value.model ?? ""}
+            onChange={(e) => onChange({ connectionId: chosen, model: e.target.value, manual: true })}
+          />
+        </label>
+      )}
+      {chosen !== null && !value.manual && (
         <label className="field">
           {tr("chatModel")}
           <select
@@ -304,6 +330,21 @@ export function ModelPicker({
           </select>
         </label>
       )}
+      {chosen !== null && (!value.manual || list.length > 0) && (
+        <button
+          type="button"
+          data-testid={`${ids.model}-manual`}
+          onClick={() =>
+            onChange(
+              value.manual
+                ? { connectionId: chosen, model: list.find((m) => m.id === value.model)?.id ?? firstPick(chosen, list) }
+                : { connectionId: chosen, model: "", manual: true },
+            )
+          }
+        >
+          {tr(value.manual ? "modelFromList" : "modelManual")}
+        </button>
+      )}
       {state?.state === "loading" && (
         <p className="hint" role="status" data-testid={ids.loading}>
           {tr("llmModelsLoading")}
@@ -316,7 +357,7 @@ export function ModelPicker({
           data-testid={ids.error}
           data-error={state.error}
         >
-          {tr(choiceText(state.error))}
+          {tr(state.error === "model-unavailable" ? "llmNoList" : choiceText(state.error))}
         </p>
       )}
     </div>

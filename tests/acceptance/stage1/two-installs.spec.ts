@@ -1058,8 +1058,7 @@ test('Т02.01, Т08.29: пока код личного не создан или 
     };
     /** Вкладка уже открыта и не обновляется: форма должна ожить сама. */
     const expectForm = async (when: string, p: Page): Promise<void> => {
-      await expect(p.getByTestId('llm-add-provider'), `${when}: форма подключения не работает`).toBeEnabled({ timeout: 30_000 });
-      await expect(p.getByTestId('llm-add-key'), `${when}: ключ ввести нельзя`).toBeEditable();
+      await expect(p.getByTestId('llm-add-key'), `${when}: форма подключения не работает, ключ ввести нельзя`).toBeEditable({ timeout: 30_000 });
       for (const state of ['absent', 'closed', 'unavailable']) {
         await expect(p.getByTestId(`llm-store-${state}`), `${when}: сказано, что ключ сохранить некуда`).toHaveCount(0);
       }
