@@ -4535,6 +4535,134 @@ test('Т05.26, Т08.22: чужой чат в память нового чата 
   });
 });
 
+// --- Экраны чата и «Моделей» после сверки этапа 3 (3.27) ---
+// Метки — #259, 7945640965; решение тимлида 7945878196; поля сервера — #256, 7945997831. Объём — #197, 7945879746.
+
+test('Т05.01: на телефоне 390×844 по-украински поле ввода и «Отправить» стоят выше нижнего меню — в чате с моделью, при открытом выборе модели и в чате уведомлений', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  const { conn } = await masterWithKey(page, browser);
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  try {
+    const phone = await ctx.newPage();
+    const person = await signInAsInvitedUser(phone, browser);
+    await shareWith(page, conn.id, person.email);
+    const was = parse<{ language?: string }>(await browserFetch(phone, '/api/me')).language ?? 'en';
+    const setLanguage = async (language: string) =>
+      expect((await browserFetch(phone, '/api/me/language', { method: 'PUT', ...json({ language }) })).status, `язык ${language} не записан`).toBe(200);
+    /** Нижний край поля и кнопки не ниже верхнего края меню, страница не прокручена. */
+    const aboveNav = async (where: string) => {
+      const box = async (id: string) => {
+        const b = await phone.getByTestId(id).boundingBox();
+        expect(b, `${where}: нет ${id}`).toBeTruthy();
+        return b!;
+      };
+      await expect(phone.getByTestId('mobile-nav'), `${where}: нет нижнего меню`).toBeVisible();
+      await expect(phone.getByTestId('chat-input'), `${where}: нет поля ввода`).toBeVisible();
+      await expect.poll(() => phone.evaluate(() => document.documentElement.lang), { message: `${where}: страница не по-украински` }).toBe('uk');
+      expect(await phone.evaluate(() => window.scrollY), `${where}: страница прокручена`).toBe(0);
+      const top = (await box('mobile-nav')).y;
+      for (const id of ['chat-input', 'chat-send']) {
+        const b = await box(id);
+        expect(b.y + b.height, `${where}: ${id} под нижним меню`).toBeLessThanOrEqual(top);
+        expect(b.y, `${where}: ${id} выше экрана`).toBeGreaterThanOrEqual(0);
+      }
+    };
+    await setLanguage('uk');
+    try {
+      const chatId = await createChatApi(phone);
+      for (let i = 1; i <= 3; i++) expect((await sendAndWait(phone, chatId, `${marker(`строка ${i}`)} ${'длинный текст. '.repeat(30)}`)).status).toBe('done');
+      await phone.goto(chatPage(chatId));
+      await expect(messages(phone, 'agent').last(), 'переписка не открылась').toBeVisible({ timeout: 15_000 });
+      await expect(phone.getByTestId('chat-model-current'), 'у чата нет строки модели').toContainText(modelRe(FAST_MODEL));
+      await aboveNav('чат с моделью');
+      await phone.getByTestId('chat-model-change').click();
+      await expect(phone.getByTestId('chat-model-connection'), 'выбор модели не открылся').toBeVisible();
+      await aboveNav('открыт выбор модели');
+      const { chatId: notices } = await noticeHome(phone);
+      await phone.goto(chatPage(notices));
+      await expect(phone.getByTestId('chat-page'), 'чат уведомлений не открылся').toBeVisible({ timeout: 15_000 });
+      await aboveNav('чат уведомлений');
+    } finally {
+      await setLanguage(was);
+    }
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('Т02.34, Т02.38: старое сообщение о лимите хранит свои числа — лимит подняли, а сумма прежняя и «Поднять лимит» пропала', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  const { conn } = await masterWithKey(page, browser);
+  expect((await putPrice(page, FAST_MODEL, { input: CENT_PRICE, output: CENT_PRICE })).status, 'цена в 1 цент за единицу не поставлена').toBe(200);
+  try {
+    await setLimit(page, conn.id, 100_000, 'лимит $0.10');
+    const chatId = await createChatApi(page);
+    const t1 = marker('до лимита');
+    expect((await sendForLimit(page, chatId, t1)).status).toBe('done');
+    await expect.poll(async () => (await limitOf(page, conn.id))?.reached, { message: 'лимит не достигнут', timeout: 10_000 }).toBe(true);
+    expect((await sendForLimit(page, chatId, marker('после лимита'))).status).toBe('error');
+    const spent = usd(fastCost(t1) * 10_000);
+
+    await page.goto(chatPage(chatId));
+    const reply = messages(page, 'agent').last();
+    const line = reply.getByTestId('chat-message-limit');
+    const then = async (what: string) => {
+      await expect(line, `${what}: числа не помечены как прошедшие`).toHaveAttribute('data-at', 'then', { timeout: 15_000 });
+      for (const sum of [usd(100_000), spent]) await expect(line, `${what}: нет суммы ${sum} на момент отказа`).toContainText(sum);
+    };
+    await then('лимит исчерпан');
+    await expect(reply.getByTestId('chat-message-raise-limit'), 'пока лимит исчерпан, нет «Поднять лимит»').toBeVisible();
+
+    await setLimit(page, conn.id, 50_000_000, 'лимит $50');
+    await page.reload();
+    await then('лимит подняли');
+    await expect(line, 'в старом сообщении нынешний лимит').not.toContainText(usd(50_000_000));
+    await expect(reply.getByTestId('chat-message-raise-limit'), 'лимит уже поднят, а «Поднять лимит» осталась').toHaveCount(0);
+  } finally {
+    await setPrice(page, FAST_MODEL);
+  }
+});
+
+test('Т05.24, Т02.12: под оборванным ответом сказано, что он не целый, — предел длины и фильтр поставщика разными словами, сразу и после перезагрузки; под целым ничего нет', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  await masterWithStub(page, browser, stubA, FAST_MODEL);
+  await createChatUi(page);
+  const cuts = () =>
+    messages(page, 'agent').evaluateAll((all) => all.map((m) => m.querySelector('[data-testid="chat-message-cut"]')?.getAttribute('data-cut') ?? null));
+  try {
+    await askUi(page, marker('целый'));
+    stubA.finishWith('length');
+    await askUi(page, marker('длинный'));
+    await expect.poll(cuts, { message: 'предел длины: под ответом нет пометки или она под целым' }).toEqual([null, 'length']);
+    stubA.finishWith('content_filter');
+    await askUi(page, marker('под фильтром'));
+    await expect.poll(cuts, { message: 'фильтр: под ответом нет пометки' }).toEqual([null, 'length', 'filter']);
+  } finally {
+    stubA.finishWith(null);
+  }
+  await page.reload();
+  await expect.poll(cuts, { message: 'после перезагрузки пометки не те', timeout: 15_000 }).toEqual([null, 'length', 'filter']);
+  const texts = await page.getByTestId('chat-message-cut').allInnerTexts();
+  expect(new Set(texts.map((t) => t.trim()).filter(Boolean)).size, 'предел длины и фильтр названы одинаково').toBe(2);
+});
+
+test('Т07.01, Т05.04: у модели неизвестного семейства на «Моделях» и в чате сказано, что памяти и инструментов нет; у gpt-… этого нет', async ({ browser, page }) => {
+  test.setTimeout(60_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterWithKey(page, browser);
+  const chatId = await createChatApi(page);
+  for (const [model, count] of [[FAST_MODEL, 1], [GPT_STUB, 0]] as const) {
+    expect((await browserFetch(page, llmDefaultModelApi(conn.id), { method: 'PUT', ...json({ model }) })).status).toBe(200);
+    await page.goto(SETTINGS_MODELS);
+    const row = connectionRow(page, conn.id);
+    await expect(row, `${model}: подключения нет на «Моделях»`).toBeVisible({ timeout: 15_000 });
+    await expect(row.getByTestId('llm-connection-no-tools'), `${model}: пояснение на «Моделях»`).toHaveCount(count);
+    await page.goto(chatPage(chatId));
+    await expect(page.getByTestId('chat-model-current'), `${model}: строка модели чата`).toContainText(modelRe(model), { timeout: 15_000 });
+    await expect(page.getByTestId('chat-model-no-tools'), `${model}: пояснение в чате`).toHaveCount(count);
+  }
+});
+
 // ---------------------------------------------------------------------------------------------------------------
 // Карточка 5.0 (#252): файл в запросе к модели, Т16.12, сервер — карточка 5.2 (#250). Договор — 7944301976, решение
 // тимлида — 7944321067, точный вид в запросе — 7944461665. Остальные тесты файлов — stage5/files.spec.ts; этот здесь,

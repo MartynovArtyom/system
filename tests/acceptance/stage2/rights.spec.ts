@@ -3,6 +3,8 @@ import { expect, test } from '../../support/test';
 import { baseUrl, ensureInstalled, withLock } from '../stage1/support/install';
 import { configureMail, externalEmail, invite, masterPage, newMailSettings, signInAsInvitedUser } from '../stage1/support/people';
 import { CABINET, HOME, LOGIN, SYSTEM_APPEARANCE, SYSTEM_PEOPLE, SYSTEM_SERVICES } from '../stage1/support/paths';
+import { listConnections } from '../stage3/support/llm';
+import { SETTINGS_MODELS } from '../stage3/support/paths';
 import { SYSTEM_JOURNAL } from './support/paths';
 import { browserFetch, expectSessionCarried } from '../stage1/support/browser-api';
 
@@ -87,7 +89,8 @@ test('Т11.03: прямые запросы в обход интерфейса к
     if (isApi(req)) ownNeeds.add(`${req.method()} ${new URL(req.url()).pathname}`);
   };
   page.on('request', onOwn);
-  for (const path of [HOME, CABINET]) {
+  // «Модели» — его личная вкладка: с 3.27 подключения читает и экран «Сторонние сервисы» (#197, 7947287451).
+  for (const path of [HOME, CABINET, SETTINGS_MODELS]) {
     await page.goto(path);
     await page.waitForLoadState('networkidle').catch(() => undefined);
   }
@@ -96,8 +99,10 @@ test('Т11.03: прямые запросы в обход интерфейса к
 
   // Мастер: чтение экранов и два изменения.
   const master = await masterPage(browser);
+  const masterConnections = new Set<string>();
   try {
     const m = master.page;
+    for (const c of await listConnections(m)) masterConnections.add(c.id);
     for (const [screen, path] of [
       ['люди', SYSTEM_PEOPLE],
       ['сторонние сервисы', SYSTEM_SERVICES],
@@ -152,6 +157,10 @@ test('Т11.03: прямые запросы в обход интерфейса к
     }
   });
   expect(refusedInvited, 'человек без права получил не отказ (401/403) на прямой запрос').toEqual([]);
+
+  // Адрес подключений открыт каждому, но отдаёт только своё и выданное (у выданного есть поле shared).
+  const leaked = (await listConnections(page)).filter((c) => masterConnections.has(c.id) && !(c as { shared?: unknown }).shared);
+  expect(leaked.map((c) => c.id), 'человек без права видит подключения Мастера, которых ему не выдавали').toEqual([]);
 
   // Без входа: отказ на всё, кроме открытого для входа.
   const anonApi = await playwrightRequest.newContext({ baseURL: baseUrl() });
