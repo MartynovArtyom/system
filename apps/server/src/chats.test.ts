@@ -974,6 +974,23 @@ describe('отправка сразу после конца ответа: про
     expect(said(must(models.requests[1]))).toEqual(['первый', 'Привет!', 'второй']);
   });
 
+  it('answersSaved (5.11): ждёт записи ответов этого человека, чужих не ждёт; не записались в срок — не отказ', async () => {
+    const chatId = await newChat();
+    slowSave(150);
+    await readAll(chatId, (await send(chatId, 'первый')).agent.id);
+    const stored = () => must(store.messages.find((m) => m.role === 'agent')).status;
+    await chats.answersSaved('bob');
+    expect(stored()).toBe('streaming');
+    await chats.answersSaved('alice');
+    expect(stored()).toBe('done');
+    await restart(80);
+    slowSave(Infinity);
+    await readAll(chatId, (await send(chatId, 'второй')).agent.id);
+    await expect(chats.answersSaved('alice')).resolves.toBeUndefined();
+    // Этот ответ не закончится никогда: следующий тест берёт свежий экземпляр.
+    chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models });
+  });
+
   it('первая запись не прошла — отправка пишет ответ ещё раз и идёт с полной историей', async () => {
     const chatId = await newChat();
     const saves = slowSave(0, 1);

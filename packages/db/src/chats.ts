@@ -522,6 +522,13 @@ export function decodeContent(version: number, content: unknown): MessagePart[] 
   return parts;
 }
 
+/** Слова сообщения для поиска (5.11): только текст, без рассуждений, инструментов и файлов. */
+export function messageText(version: number, content: unknown): string {
+  return decodeContent(version, content)
+    .flatMap((p) => (p.type === 'text' ? [p.text] : []))
+    .join('\n');
+}
+
 function parseResponder(v: unknown): Responder | null {
   if (v === undefined || v === null) return { connectionId: null, provider: null, model: null };
   if (!isObject(v) || !onlyKeys(v, ['connectionId', 'provider', 'model'])) return null;

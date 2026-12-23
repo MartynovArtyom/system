@@ -744,7 +744,7 @@ export async function startServer(
       chats,
       notifications: createNotificationRoutes({ whoAmI: whoAmIFromSession(auth), notifications, limit: notificationsLimit }),
       files: createFileRoutes({ whoAmI: whoAmIFromSession(auth), files: fileSeam, store: fileStore, onUploaded: uploadCheck.kick }),
-      base: createBaseRoutes({ whoAmI: whoAmIFromSession(auth), base, files: fileSeam }),
+      base: createBaseRoutes({ whoAmI: whoAmIFromSession(auth), base, files: fileSeam, answersSaved: chats.answersSaved }),
       types: createTypeRoutes({ whoAmI: whoAmIFromSession(auth), types: db.openThingTypes(journal) }),
       installed: () => auth.hasMaster(),
       rightsOf: (personId) => roles.rightsOf(personId),
