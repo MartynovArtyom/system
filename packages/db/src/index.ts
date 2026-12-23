@@ -304,8 +304,9 @@ export {
 } from './memory.js';
 export type { AnswerSource, SourceVia } from './answer-sources.js';
 export { describeRead, isRead, mergeRead, UNSTATED_IS_WHOLE, type FileRead, type ReadNeed } from './task-reading.js';
-export { FINISHED_PAGE, TASK_FORMAT_VERSION, type FinishedTasks, type ChatTask, type TaskChange, type TaskChangeResult, type Tasks } from './tasks.js';
-export { acceptClosed, applyTaskChanges, currentPath, duringAnswer, mayAct, namedTasks, parseTaskRef, TASK_LIMITS, TASK_STATUSES, TaskRefused, unreadMaterials, untilAccepted, withRead, type TaskRead, type TaskDoc, type TaskItem, type TaskRefusal, type TaskStatus } from './task-rules.js';
+export { EDITABLE, EditMalformed, editReason, editToChanges, viewTask, type EditReason, type TaskReader, type TaskView } from './task-view.js';
+export { FINISHED_PAGE, TASK_FORMAT_VERSION, type FinishedTasks, type ChatTask, type TaskChange, type TaskChangeResult, type TaskEditResult, type Tasks, type TasksView } from './tasks.js';
+export { acceptClosed, applyTaskChanges, currentPath, duringAnswer, mayAct, namedTasks, parseTaskRef, TASK_LIMITS, TASK_STATUSES, TaskRefused, unreadMaterials, untilAccepted, withRead, type PersonField, type TaskRead, type TaskDoc, type TaskItem, type TaskRefusal, type TaskStatus } from './task-rules.js';
 export {
   createPersonalKeys,
   PersonalClosedError,
@@ -452,7 +453,7 @@ export interface Database {
   /** Память чата (3.13): пересказы, кандидаты индекса, записи для инструмента. */
   openMemory(journal: Journal, keys?: PersonalKeys): Memory;
   /** Узлы задач в чатах (карточка 6.43); keys — содержимое у личных чатов. */
-  openTasks(keys?: PersonalKeys): Tasks;
+  openTasks(journal: Journal, keys?: PersonalKeys): Tasks;
   /** Уведомления и непрочитанное (карточка 4.1); keys — только названия личных чатов в списке. */
   openNotifications(journal: Journal, keys?: PersonalKeys): Notifications;
   /** Файлы (карточка 5.2): запись, право, ключ байтов, журнал. Байты — у сервера. */
@@ -636,8 +637,8 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
     openMemory(journal, keys) {
       return createMemory(pool, journal, keys);
     },
-    openTasks(keys) {
-      return createTasks(pool, keys);
+    openTasks(journal, keys) {
+      return createTasks(pool, journal, keys);
     },
     openNotifications(journal, keys) {
       return createNotifications(pool, journal, keys);

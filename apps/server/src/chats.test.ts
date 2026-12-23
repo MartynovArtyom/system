@@ -13,7 +13,10 @@ import {
   acceptClosed,
   applyTaskChanges,
   duringAnswer,
+  editReason,
+  editToChanges,
   namedTasks,
+  viewTask,
   PersonalClosedError,
   TaskRefused,
   untilAccepted,
@@ -3113,7 +3116,34 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
         }),
       }));
 
+  const OWNER = { owner: true, closedFrom: null };
+  const show = (t: ChatTask) => viewTask(t, OWNER, new Map());
   const tasks: Tasks = {
+    async view(actor, chatId, below) {
+      const all = view(chatId).filter((t) => below === undefined || t.number < below).map(show);
+      const finished = all.filter((t) => t.status === 'done').map((t) => ({ number: t.number, deliverable: t.deliverable, closed: false }));
+      return { ok: true, value: { tasks: below === undefined ? all.filter((t) => t.status !== 'done') : [], finished, more: false, canEdit: actor.id === 'alice', closed: false } };
+    },
+    async viewOne(actor, chatId, number) {
+      const [t] = view(chatId, [number]);
+      return { ok: true, value: t ? show(t) : null, canEdit: actor.id === 'alice' };
+    },
+    async edit(_actor, chatId, number, version, changes) {
+      if (broken) throw broken;
+      const own = kept.get(chatId)?.get(number);
+      if (!own) return { ok: false, error: 'not-found' };
+      if (own.version !== version) return { ok: false, error: 'changed', value: show(must(view(chatId, [number])[0])) };
+      try {
+        const ctx = { answerId: '', message: { id: '', text: '' }, fileIds: new Set<string>(), answerSeq: 0, reading: { read: new Map(), unreadable: new Set<string>() }, byPerson: true };
+        const doc = untilAccepted(must(applyTaskChanges(new Map([[number, own.doc]]), number + 1, editToChanges(number, changes), ctx).get(number)), '');
+        if (JSON.stringify(doc) !== JSON.stringify(own.doc)) kept.get(chatId)?.set(number, { version: version + 1, doc });
+      } catch (err) {
+        if (err instanceof TaskRefused) return { ok: false, error: 'refused', at: err.at, reason: editReason(err.code), field: err.detail, ...(err.item === undefined ? {} : { item: err.item }) };
+        throw err;
+      }
+      const task = must(view(chatId, [number])[0]);
+      return { ok: true, value: show(task), task };
+    },
     async finished(_actor, chatId, below) {
       const done = view(chatId).filter((t) => t.status === 'done' && (below === undefined || t.number < below)).reverse();
       return { ok: true, value: { tasks: done.slice(0, 1).map((t) => ({ number: t.number, deliverable: t.doc.deliverable ?? '' })), more: done.length > 1 } };
@@ -3376,6 +3406,126 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
     await ask(chatId, 'Сделай отчёт');
     expect(must(models.requests[0]).tools).toBeUndefined();
     expect(lastPerson(must(models.requests[0]))).toBe('Сделай отчёт');
+  });
+
+  describe('план: чтение и правка человеком (карточка 6.45; Т07.27, Т07.31; договор #320 7982128999)', () => {
+    const PLAN: JsonValue = { op: 'plan', node: 'new', items: [{ deliverable: 'собрать' }, { deliverable: 'написать' }] };
+    const patch = (chatId: string, number: number, body: unknown, who = ALICE): Promise<Response> =>
+      fetch(`${base}/api/chats/${chatId}/tasks/${number}`, { method: 'PATCH', body: JSON.stringify(body), headers: { ...cookie(who), origin: base, 'Content-Type': 'application/json' } });
+    async function planned(): Promise<string> {
+      const chatId = await claudeChat();
+      models.scripts = [use(taskCall(OPEN, PLAN, to('new', 'awaiting-ok'))), answer('Вот план.')];
+      await ask(chatId, 'Сделай');
+      return chatId;
+    }
+
+    it('план читается списком и по номеру; чужому и без входа — нет; негодный номер и метод', async () => {
+      const chatId = await planned();
+      const all = await get(ALICE, `/api/chats/${chatId}/tasks`);
+      expect([all.status, await all.json()]).toMatchObject([200, { tasks: [{ number: 1, version: 1, status: 'awaiting-ok', current: '1', items: [{ path: '1', deliverable: 'собрать' }, { path: '2' }] }], finished: [], more: false, canEdit: true, closed: false, tasksRevision: 0 }]);
+      const one = await get(ALICE, `/api/chats/${chatId}/tasks/1`);
+      expect([one.status, await one.json()]).toMatchObject([200, { task: { number: 1, deliverable: 'новый агент' }, canEdit: true }]);
+      expect((await get(ALICE, `/api/chats/${chatId}/tasks?before=1`)).status).toBe(200);
+      expect((await get(ALICE, `/api/chats/${chatId}/tasks?before=x`)).status).toBe(400);
+      for (const path of [`/api/chats/${chatId}/tasks`, `/api/chats/${chatId}/tasks/1`]) {
+        expect((await get(BOB, path)).status).toBe(404);
+        expect((await get(null, path)).status).toBe(401);
+        expect((await post(ALICE, path, {})).status).toBe(405);
+      }
+      for (const n of ['2', '0', 'x']) expect((await get(ALICE, `/api/chats/${chatId}/tasks/${n}`)).status).toBe(404);
+    });
+
+    it('правка: новый узел в ответе, агент видит её в следующем запросе с пометкой; сам ответ не запускается', async () => {
+      const chatId = await planned();
+      const before = models.requests.length;
+      const r = await patch(chatId, 1, { version: 1, changes: [{ op: 'plan', path: '', items: [{ keep: '1' }, { keep: '2', deliverable: 'написать коротко' }] }] });
+      expect([r.status, await r.json()]).toMatchObject([200, { task: { version: 2, status: 'filling', byPerson: ['plan'], items: [{}, { deliverable: 'написать коротко', byPerson: ['deliverable'] }] } }]);
+      await chats.idle();
+      expect(models.requests).toHaveLength(before);
+      await ask(chatId, 'дальше');
+      const said = lastPerson(must(models.requests.at(-1)));
+      expect(said).toContain('Plan (changed by the person):');
+      expect(said).toContain('- T1.2 [filling] (changed by the person) написать коротко');
+    });
+
+    it('отказы: чужая правка — 409 с нынешним узлом, негодная — 400 с местом, чужой чат — 404, хранилище — 423', async () => {
+      const chatId = await planned();
+      const change = [{ op: 'set', path: '', aim: 'x' }];
+      const stale = await patch(chatId, 1, { version: 7, changes: change });
+      expect([stale.status, await stale.json()]).toMatchObject([409, { error: 'task-changed', task: { version: 1 } }]);
+      const long = await patch(chatId, 1, { version: 1, changes: [...change, { op: 'set', path: '2', deliverable: 'я'.repeat(2_001) }] });
+      expect([long.status, await long.json()]).toEqual([400, { error: 'bad-change', change: 1, reason: 'too-long', field: 'deliverable' }]);
+      const inPlan = await patch(chatId, 1, { version: 1, changes: [{ op: 'plan', path: '', items: [{ keep: '1' }, { keep: '2', items: [{ deliverable: 'а' }, { deliverable: 'я'.repeat(2_001) }] }] }] });
+      expect([inPlan.status, await inPlan.json()]).toEqual([400, { error: 'bad-change', change: 0, reason: 'too-long', field: 'deliverable', item: [1, 1] }]);
+      expect((await patch(chatId, 1, { changes: change })).status).toBe(400);
+      expect((await patch(chatId, 1, { version: 1, changes: change, status: 'done' })).status).toBe(400);
+      expect((await patch(chatId, 5, { version: 1, changes: change })).status).toBe(404);
+      expect((await patch(chatId, 1, { version: 1, changes: change }, BOB)).status).toBe(404);
+      broken = new PersonalClosedError();
+      expect((await patch(chatId, 1, { version: 1, changes: change })).status).toBe(423);
+      broken = null;
+      expect(kept.get(chatId)?.get(1)?.version).toBe(1);
+    });
+
+    it('правка посреди ответа: действие по старому плану закрыто, запись агента отклонена, он перечитывает', async () => {
+      const chatId = await claudeChat();
+      let edited: Promise<Response> | undefined;
+      models.scripts = [
+        use(taskCall(OPEN, to('new', 'awaiting-ok'), to('new', 'working'))),
+        () => {
+          edited = patch(chatId, 1, { version: 1, changes: [{ op: 'set', path: '', deliverable: 'другое' }] });
+          return { chunks: ['a', 'b', 'c', 'd'], end: toolsDone([agentCall('По старому плану'), taskCall(to('T1', 'done'))]) };
+        },
+        answer('Понял.'),
+      ];
+      models.delayMs = 40;
+      await ask(chatId, 'Сделай');
+      models.delayMs = 0;
+      expect((await must(edited)).status).toBe(200);
+      const [act, write] = results(must(models.requests[2]));
+      expect(act).toEqual([true, NO_TASK_AT_WORK]);
+      expect(write?.[0]).toBe(true);
+      expect(write?.[1]).toContain('Deliverable (changed by the person): другое');
+      expect(kept.get(chatId)?.get(1)?.doc).toMatchObject({ status: 'filling', deliverable: 'другое' });
+    });
+
+    it('правка следующего пункта посреди ответа: на закрытом в нём пункте действовать нельзя, а «готово» он получит', async () => {
+      const chatId = await claudeChat();
+      const go = (node: string) => [to(node, 'awaiting-ok'), to(node, 'working')];
+      models.scripts = [use(taskCall(OPEN, { op: 'plan', node: 'new', items: [{ deliverable: 'раз' }, { deliverable: 'два' }] }, to('new', 'awaiting-ok'))), answer('План.')];
+      await ask(chatId, 'Сделай');
+      let edited: Promise<Response> | undefined;
+      const from = models.requests.length;
+      models.scripts = [
+        use(taskCall(to('T1', 'working'), ...go('T1.1'), to('T1.1', 'done'), ...go('T1.2'))),
+        () => {
+          const version = must(kept.get(chatId)?.get(1)).version;
+          edited = patch(chatId, 1, { version, changes: [{ op: 'set', path: '2', deliverable: 'иначе' }] });
+          return { chunks: ['a', 'b', 'c', 'd'], end: toolsDone([agentCall('По старому плану')]) };
+        },
+        answer('Понял.'),
+      ];
+      models.delayMs = 40;
+      await ask(chatId, 'ок');
+      models.delayMs = 0;
+      expect((await must(edited)).status).toBe(200);
+      expect(results(must(models.requests[from + 2]))[0]).toEqual([true, NO_TASK_AT_WORK]);
+      expect(kept.get(chatId)?.get(1)?.doc).toMatchObject({ status: 'working', items: [{ status: 'done' }, { status: 'filling', deliverable: 'иначе' }] });
+    });
+
+    it('updates: план изменился — ответ сразу, с новым числом', async () => {
+      const chatId = await claudeChat();
+      models.scripts = [use(taskCall(OPEN)), () => ({ chunks: ['Г', 'о'], end: DONE })];
+      models.delayMs = 150;
+      const sent = await send(chatId, 'x');
+      const url = `/api/chats/${chatId}/messages/${sent.agent.id}/updates?after=0&tasks=0`;
+      const u = (await (await get(ALICE, url)).json()) as { tasksRevision: number; text: string };
+      expect([u.tasksRevision, u.text]).toEqual([1, '']);
+      // С этим числом экран и сравнивает: план прочитан уже новый.
+      expect(await (await get(ALICE, `/api/chats/${chatId}/tasks`)).json()).toMatchObject({ tasksRevision: 1, tasks: [{ number: 1 }] });
+      models.delayMs = 0;
+      await chats.idle();
+    });
   });
 
   describe('возврат на переделку и чтение материалов (карточка 6.44; Т07.28, Т07.20)', () => {

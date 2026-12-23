@@ -35,6 +35,7 @@ export const JOURNAL_ACTIONS = [
   'thing.created',
   'chat.model-changed',
   'chat.opened',
+  'chat.task-edited',
   'agent.changed',
   'thing.changed',
   'thing.access-granted',
@@ -72,6 +73,8 @@ export const JOURNAL_ACTIONS = [
  * (почта, имя), показывается как есть; кода без перевода показывается сам код.
  */
 export const JOURNAL_FIELDS = [
+  'task',
+  'places',
   'session',
   'sessions',
   'master',
