@@ -18,6 +18,7 @@ import { journalOptionsFromEnv, type Database, type JobQueue, type LlmConnection
 import { canOpenSystem, nobody, whoAmIFromSession, type WhoAmI } from './auth.js';
 import { createRoutes, type Routes } from './routes.js';
 import { DEFAULT_BRAND, sendManifest, sendServiceWorker } from './pwa.js';
+import { createSpendDebts, type SpendDebts } from './spend-debts.js';
 import { isSpaPath, serveStatic, serveSpaIndex } from './static.js';
 import { dbTileStore, memoryTileStore, saveTiles, tilesFor, type TileStore } from './tiles.js';
 import { handleJournal, isJournalPath, type JournalReader } from './journal.js';
@@ -614,7 +615,7 @@ export async function startServer(
   env: NodeJS.ProcessEnv,
   db: Database,
   options: StartOptions = {},
-): Promise<{ server: Server; version: string; jobs: JobQueue }> {
+): Promise<{ server: Server; version: string; jobs: JobQueue; spendDebts: SpendDebts }> {
   const version = resolveVersion(env);
   await migrateWithRetry(db, options);
   // Журнал — до входа: действие входа без записи в журнал невозможно (карточка 2.2).
@@ -693,10 +694,12 @@ export async function startServer(
   const notificationsLimit = new RateLimiter(RULES.notifications);
   // Память чата (3.13): пересказ, индекс, get_record и открытие файла инструментами (5.4) — права и журнал в шве.
   const memory = db.openMemory(journal, personalKeys);
+  // Расход, который не записался, ждёт записи и держит лимит (карточка 3.34).
+  const spendDebts = createSpendDebts(llmConnections, { onStuck: (since, requests, recorded) => events.spendUnrecorded(since, requests, recorded) });
   const chats = createChatRoutes({
     whoAmI: whoAmIFromSession(auth),
     store: chatStore,
-    models: createModelGateway(llmConnections, createLlmService(llmConnections), { providerLimit }),
+    models: createModelGateway({ ...llmConnections, ...spendDebts }, createLlmService(llmConnections), { providerLimit }),
     memory,
     tasks: db.openTasks(journal, personalKeys),
     notifications,
@@ -749,5 +752,5 @@ export async function startServer(
   );
   server.listen(port, env['HOST']);
   await once(server, 'listening');
-  return { server, version, jobs };
+  return { server, version, jobs, spendDebts };
 }
