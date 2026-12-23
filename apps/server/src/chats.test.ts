@@ -2421,6 +2421,8 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
   let waited: string[][];
   let checkedBefore: number;
   let caught: Set<string>;
+  /** Файлы, закрытые для Боба: ему открыт сам чат, а не всё, что в нём (5.8). */
+  let closedToBob: Set<string>;
 
   beforeEach(async () => {
     known = new Map([[F1, part(F1, 'смета.txt')], [F2, part(F2, 'фото.png', 'image/png')]]);
@@ -2429,13 +2431,14 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     waited = [];
     checkedBefore = -1;
     caught = new Set();
+    closedToBob = new Set();
     const files: ChatFiles = {
       attach: async (_a, _c, ids) => (ids.every((id) => known.has(id)) ? ids.map((id) => must(known.get(id))) : null),
       texts: async (_a, _c, parts) => {
         asked.push(parts.map((p) => p.fileId));
         return new Map([...texts].filter(([id]) => known.has(id) && parts.some((p) => p.fileId === id)));
       },
-      states: async (_a, ids) => new Map(ids.filter((id) => known.has(id)).map((id) => [id, id === F1 ? ('ready' as const) : ('processing' as const)])),
+      states: async (a, ids) => new Map(ids.filter((id) => known.has(id) && !(a.id === 'bob' && closedToBob.has(id))).map((id) => [id, id === F1 ? ('ready' as const) : ('processing' as const)])),
       caught: async (parts) => new Set(parts.map((p) => p.fileId).filter((id) => caught.has(id))),
       // Проверка (5.8): до её конца содержимое не спрашивается.
       checked: async (parts) => {
@@ -2472,6 +2475,23 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     expect(mine.parts).toEqual([{ ...known.get(F1), state: 'ready' }, { ...known.get(F2), state: 'processing' }, { type: 'text', text: 'Сколько?' }]);
     expect(waited).toEqual([[F1, F2]]);
     expect(checkedBefore).toBe(0);
+  });
+
+  it('читающий чужой чат видит в ленте только файлы, открытые ему самому (5.8 поверх 5.5; Т11.32)', async () => {
+    const chatId = await newChat();
+    await finish(chatId, await sendFiles(chatId, { text: 'Сколько?', files: [F1, F2] }));
+    const chat = must(store.chats.find((c) => c.id === chatId));
+    const real = { get: store.getChat.bind(store), read: store.readMessages.bind(store) };
+    store.getChat = async (actor, id) => (id === chatId ? { ok: true, value: chat } : real.get(actor, id));
+    store.transcriptOpen = async () => new Set([chatId]);
+    store.readMessages = async (_actor, id, o) => real.read({ id: 'alice', email: 'alice' }, id, o);
+    closedToBob.add(F2);
+    const r = await get(BOB, `/api/chats/${chatId}/messages`);
+    expect(r.status).toBe(200);
+    const text = await r.text();
+    const mine = must((JSON.parse(text) as { messages: { role: string; parts: unknown[] }[] }).messages.find((m) => m.role === 'person'));
+    expect(mine.parts).toEqual([{ ...known.get(F1), state: 'ready' }, { type: 'text', text: 'Сколько?' }]);
+    for (const word of [F2, 'фото.png']) expect(text).not.toContain(word);
   });
 
   it('семейство claude: содержимое экранируется правилом мест', async () => {
