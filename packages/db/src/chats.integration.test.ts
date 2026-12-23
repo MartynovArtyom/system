@@ -779,6 +779,43 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
     expect((await texts(other)).list).toHaveLength(0);
   });
 
+  it('агент шёл по пунктам сам (6.59, Т07.49): признак хранится с начала ответа; взамен последнего ответа меняется только он', async () => {
+    const memory = db.openMemory(journal, keys);
+    const c = await chats.createChat(alice);
+    if (!c.ok) throw new Error(c.error);
+    const chatId = c.value.id;
+    const add = async (message: Parameters<typeof chats.appendMessage>[2]): Promise<string> => {
+      const r = await chats.appendMessage(alice, chatId, message);
+      if (!r.ok) throw new Error(r.error);
+      return r.value.id;
+    };
+    const part = (text: string) => [{ type: 'text', text }];
+    const stream = { role: 'agent', status: 'streaming', parts: [] };
+    const feed = async () => {
+      const r = await chats.readMessages(alice, chatId);
+      if (!r.ok) throw new Error(r.error);
+      return r.value.messages.map((m) => [m.parts.map((p) => (p.type === 'text' ? p.text : p.type)).join(''), m.status, m.continued]).reverse();
+    };
+    // У сообщения человека признака нет, даже если его прислали.
+    await add({ role: 'person', parts: part('ок'), continued: true });
+    await add({ role: 'agent', parts: part('раз') });
+    const second = await add({ ...stream, continued: true });
+    expect(await feed()).toEqual([['ок', 'done', false], ['раз', 'done', false], ['', 'streaming', true]]);
+    // Остановка сервера: признак остаётся.
+    await chats.interruptStreaming();
+    expect((await feed())[2]).toEqual(['', 'error', true]);
+
+    const responder = { connectionId: null, provider: null, model: null };
+    expect(await memory.putSummary(alice, chatId, { uptoSeq: 2, text: 'до 2', responder })).toMatchObject({ ok: true });
+    const r = await chats.replaceLast(alice, chatId, { answerId: second, edited: true, person: { role: 'person', parts: part('иначе') }, agent: { role: 'agent', parts: part('два') } });
+    if (!r.ok) throw new Error(r.error);
+    expect(await feed()).toEqual([['ок', 'done', false], ['раз', 'done', false], ['иначе', 'done', false], ['два', 'done', false]]);
+    // Пересказ принятого не тронут.
+    expect(await memory.getSummary(alice, chatId)).toMatchObject({ ok: true, value: { uptoSeq: 2 } });
+    const prior = await chats.replacedAnswers(alice, chatId, r.value.person.id);
+    expect(prior.ok ? prior.value.map((m) => m.id) : prior.error).toEqual([second]);
+  });
+
   it('агенты 3.14: хранилище заперто — агента с подсказкой не создать (ничего не записано), подсказку не прочитать; список работает', async () => {
     const before = (await chats.listAgents(alice)).length;
     const withPrompt = (await chats.listAgents(alice)).find((x) => x.hasPrompt);

@@ -9,6 +9,7 @@ import {
   PERSONAL_CLOSED,
   KEY_TROUBLES,
   acceptClosed,
+  type ChatTask,
   FILE_LIMITS,
   MAX_AGENT_PROMPT,
   cleanModelId,
@@ -77,7 +78,7 @@ import { BASE_TOOLS, BASE_UNAVAILABLE, baseNotes, CHANGE_THING, GET_THING, isBas
 import { takeNotificationsLimit } from './notifications.js';
 import { attachedFile, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_NOT_UPLOADED, FILE_READABLE, buildRequest, buildSummaryRequest, escapeSlot, modelFamily, modelHasTools, type PromptSlots, type RequestPart } from './prompt.js';
 import { attachedIds, attachmentChars, isAttachment, partsWithFiles, unreadFiles, withoutAttachments, type AttachmentPart, type PlacedFile } from './attachments.js';
-import { actionAllowed, NO_TASK_AT_WORK, editedByPerson, look, renderTasks, runTask, sightOf, TASK, TASK_CALLS_PER_ANSWER, TASK_TOOL, TOO_MANY_TASK_CALLS, type TaskSight } from './task.js';
+import { actionAllowed, closedItemsIn, endsWithQuestion, NO_TASK_AT_WORK, editedByPerson, goOnNote, look, nextItemRef, renderTasks, runTask, sightOf, TASK, TASK_CALLS_PER_ANSWER, TASK_TOOL, TOO_MANY_TASK_CALLS, type TaskSight } from './task.js';
 import { badFileCall, FILE_TOOLS, NOT_TEXT, parseFileCall, readSpan, READ_FILE, READ_FILE_TOOL, SEARCH_FILE, SEARCH_FILE_TOOL } from './file-tools.js';
 import { TEXTUAL } from './file-type.js';
 import { ALREADY_DONE, alreadyDone, brokenRules, readingCheck, REDO_MAX, redoNote, retryable, retryNote, retryTarget, SHOW_DRAFTS, shownRules, toBeChecked, callsIn, type AnswerCheck, type Attempt, type MadeCall, type Violation } from './redo.js';
@@ -430,8 +431,19 @@ interface Run {
   readonly agentPrompt: string | null;
   /** Сообщение человека, на которое идёт ответ: из него слова в узле задачи (6.43). */
   readonly personMessageId: string;
+  /** Слова человека, на которые дан ответ: по ним подбирается память (6.59). */
+  readonly asked: string;
   /** Ответ на сообщение, отправленное взамен прежнего (6.48). */
   readonly again: boolean;
+  /** Сделанное прежними попытками (6.48): ответы, продолжающие план, это тоже не повторяют. */
+  readonly made: readonly MadeCall[];
+  /** План в начале ответа и пункт, который агент возьмёт следующим сам (6.59, Т07.49). */
+  planned: readonly ChatTask[];
+  nextItem: string | null;
+  /** Ответ, который агент начал вслед за этим. */
+  nextId: string | null;
+  /** Человек пробовал отправить сообщение, пока агент отвечал: дальше этого ответа агент сам не идёт. */
+  yields: boolean;
   /** Задачи чата, какими их видела модель в этом ответе (6.43). */
   tasks: TaskSight;
   /** Вызовов task в этом ответе (6.43): у них свой предел. */
@@ -467,7 +479,7 @@ interface Run {
   /** Поток закрыт, дальше — запись итога. */
   readonly ended: Promise<void>;
   readonly markEnded: () => void;
-  /** Расход ответа учтён (3.33). */
+  /** Итог записан и расход ответа учтён (3.33): этого ждут проверка лимита и следующий пункт плана (6.59). */
   readonly spent: Promise<void>;
   readonly markSpent: () => void;
   /** Итог для базы и его запись: идёт или прошла. */
@@ -685,6 +697,8 @@ interface AnswerInput {
   readonly attempts?: readonly ChatMessage[];
   /** Вещь, о которой пишет человек (5.10). */
   readonly about: AboutThing | null;
+  /** Агент продолжает план сам (6.59): ответ, вслед за которым, и слова Системы вместо нового сообщения. */
+  readonly goOn?: { readonly after: Run; readonly note: string };
 }
 
 /** Что пересказать: сообщения чата до upto; inputChars и maxChunks — пределы, если они меньше обычных COMPRESS. */
@@ -988,6 +1002,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       edited: m.edited === true,
       // Предложения агента (5.10): видит только тот, кому на них отвечать.
       proposals: (proposals.get(m.id) ?? []).map(proposalJson),
+      // Агент продолжил план сам, без нового сообщения человека (6.59, Т07.49).
+      continued: m.continued,
       // Событие (4.1): код и данные, фразу собирает экран.
       event: m.event,
       createdAt: m.createdAt.toISOString(),
@@ -1023,7 +1039,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
 
   /** Ответ закончился не на глазах — уведомление (на глазах «прочитано» записано вместе с ним); сбой выданного ключа — его владельцу. */
   async function tellFinished(run: Run): Promise<void> {
-    if (!run.watched && (run.status === 'done' || run.status === 'error')) {
+    // Агент идёт по пунктам дальше (6.59): уведомление одно, о последнем ответе.
+    if (run.nextId === null && !run.watched && (run.status === 'done' || run.status === 'error')) {
       await tell('answer', (n) => n.answerFinished(run.owner, run.chatId, run.messageId));
     }
     const reason = run.errorReason;
@@ -1403,8 +1420,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   /** Ответ принят: закрытое в нём — «готово» (Т07.26). Не записалось — задача останется «в работе», в лог причина. */
   async function keepClosed(run: Run): Promise<void> {
     if (!options.tasks || ![...run.tasks.tasks.values()].some((t) => acceptClosed(t.doc, run.messageId) !== null)) return;
+    const closed = closedItemsIn(run.tasks, run.messageId);
     try {
       for (const t of await options.tasks.accept(run.owner, run.chatId, run.messageId)) look(run.tasks, t);
+      run.nextItem = nextItemRef(run.planned, run.tasks, closed);
       notify(run);
     } catch (err) {
       console.error(`чат: «готово» не записано в задачу (${String(codeOf(err) ?? 'ошибка')})`);
@@ -1511,6 +1530,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
             if (next !== null || run.status !== 'streaming') break;
             run.finalParts = event.parts;
             run.cut = cutOf(event.finish);
+            await goOn(run);
             settle(run, 'done', null);
           } else if (event.type === 'stopped') {
             // Стоп уже отмечен в stop(); здесь — расход того, что успело прийти.
@@ -1533,8 +1553,56 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       else if (!(await backToDraft(run, undefined))) settle(run, 'error', 'other');
     }
     await keepRead(run);
+    const saved = await finish(run);
     // Ответ не записан — пересказ по базе вышел бы без него.
-    if ((await finish(run)) && run.status === 'done') await summarizeAfter(run);
+    if (saved && run.status === 'done') await summarizeAfter(run);
+  }
+
+  /**
+   * Ответ принят и закрыл пункт — агент берёт следующий сам (6.59, Т07.49): новый ответ на то же сообщение человека, модель и ключ
+   * выбираются заново. Место в чате переходит к нему до конца этого ответа: между пунктами чат не освобождается. Не вышло — ход
+   * встаёт, а этот ответ цел.
+   */
+  async function goOn(run: Run): Promise<void> {
+    if (run.nextItem === null || run.cut !== null || run.yields || endsWithQuestion(run.text) || run.status !== 'streaming') return;
+    const s = store();
+    try {
+      const chat = ok(await s.getChat(run.owner, run.chatId));
+      const agent = (await s.listAgents(run.owner)).find((a) => a.id === chat.agentId);
+      const picked = await models().pick(run.owner, chat, agent);
+      // Модели нет или план ей не вести (Т07.43) — ждём человека.
+      if (!picked.ok || !modelHasTools(picked.target.provider, picked.target.model)) return;
+      const agentPrompt = agent?.hasPrompt ? ok(await s.agentPrompt(run.owner, agent.id)) : null;
+      const call = await models().open(run.owner, picked.target);
+      if (run.yields || (run.status as MessageStatus) !== 'streaming') return;
+      const { connectionId, provider, model } = picked.target;
+      const next = ok(await s.appendMessage(run.owner, run.chatId, { role: 'agent', status: 'streaming', parts: [], responder: { connectionId, provider, model }, continued: true }));
+      if ((run.status as MessageStatus) !== 'streaming') {
+        // «Стоп» нажат, пока записывалось начало: следующий ответ остановлен вместе с этим.
+        await s.updateMessage(run.owner, next.id, { status: 'stopped', seen: true });
+        return;
+      }
+      run.nextId = next.id;
+      inc(runningOf, run.owner.id, 1);
+      startAnswer(run.owner, picked.target, call, agentPrompt, next.id, run.personMessageId, { chat, text: run.asked, files: [], page: [], more: false, about: null, goOn: { after: run, note: goOnNote(run.nextItem) } });
+    } catch (err) {
+      console.error(`чат: следующий пункт плана не начат (${String(codeOf(err) ?? 'ошибка')})`);
+    }
+  }
+
+  /** Дождаться записи и расхода прошлого пункта, проверить лимит и прочитать чат уже с ним (6.59). */
+  async function afterPrevious(run: Run, input: AnswerInput, after: Run): Promise<AnswerInput> {
+    await after.spent;
+    await previousSaved(run.chatId);
+    const gate = await models().spend(run.owner, run.target, new Date(now()));
+    if (run.status === 'streaming' && !gateOpen(gate)) {
+      run.limit = limitSnapshot(gate);
+      settle(run, 'error', 'limit-reached');
+      await tellLimit(run.owner, run.target, gate);
+    }
+    if (run.status !== 'streaming') throw new Error('stopped');
+    const page = ok(await store().readMessages(run.owner, run.chatId, { limit: CHAT_LIMITS.historyMax }));
+    return { ...input, page: page.messages, more: page.nextBefore !== null };
   }
 
   // ---- Пересказ длинного чата (3.13, Т05.06; правка 1 решения 7926566815: после ответа, запасной путь — перед) ----
@@ -1887,6 +1955,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const current = await options.tasks.current(run.owner, input.chat.id);
       if (current.ok) {
         run.tasks = sightOf(current.value);
+        run.planned = current.value;
         // Прочитанное (6.44): куски из прежних ответов и то, что уходит содержимым сейчас. Сам узел помнит и более старое.
         for (const m of [...input.page, ...(input.attempts ?? [])]) for (const s of m.role === 'agent' ? spansIn(m.parts) : []) noteRead(run, s.id, s.read);
         for (const m of [...history, expanded.latest]) {
@@ -1912,7 +1981,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       target: { provider: run.target.provider, model: run.target.model },
       history: history.map((m) => ({ role: m.role, parts: partsWithFiles(m.text, m.files ?? []) })),
       // Файлы нового сообщения, затем слова человека (если они есть).
-      message: partsWithFiles(expanded.latest.text, expanded.latest.files ?? []),
+      // Агент продолжает план сам (6.59): слова человека уже в истории, вместо них — слова Системы.
+      message: input.goOn === undefined ? partsWithFiles(expanded.latest.text, expanded.latest.files ?? []) : partsOf(input.goOn.note),
       slots,
     });
     run.tools = tools;
@@ -1973,6 +2043,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const personParts: MessagePart[] = [...attached, ...(text.trim() === '' ? [] : partsOf(text))];
     // Взамен идущего ответа ничего не отправить: он не последний законченный (договор #323 7989436725).
     if (replaces !== undefined && busyChats.has(chat.id)) throw new HttpError(409, NOT_RETRYABLE);
+    // Человек хочет сказать своё: агент закончит этот пункт и дальше сам не пойдёт (6.59); экран отправит, когда ответ закончится.
+    const going = runs.get(busyChats.get(chat.id) ?? '');
+    if (going !== undefined) going.yields = true;
     await reserved(actor, chat.id, async (started) => {
       const old = replaces === undefined ? null : await replacing(actor, chat.id, replaces as string);
       const agents = await s.listAgents(actor);
@@ -2025,13 +2098,13 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         person = ok(await s.appendMessage(actor, chat.id, said));
         agentMsg = ok(await s.appendMessage(actor, chat.id, reply));
       } else {
-        const { asked } = old;
+        const { asked, from } = old;
         const files = (list: readonly FilePart[]): string => JSON.stringify([...new Set(list.map((f) => f.fileId))].sort());
         const edited = textOf(asked.parts).trim() !== text.trim() || files(filesOf(asked.parts)) !== files(attached);
         const put = await s.replaceLast(actor, chat.id, { answerId: old.answer.id, edited, person: said, agent: reply });
         if (!put.ok && put.error === 'not-last') throw new HttpError(409, NOT_RETRYABLE);
         ({ person, agent: agentMsg } = ok(put));
-        input = { ...input, page: page.messages.filter((m) => m.seq < asked.seq), attempts: old.attempts };
+        input = { ...input, page: page.messages.filter((m) => m.seq < from), attempts: old.attempts };
       }
 
       startAnswer(actor, picked.target, call, agentPrompt, agentMsg.id, person.id, input);
@@ -2043,16 +2116,19 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     });
   }
 
-  /** Что заменяет эта отправка (6.48): последний ответ, сообщение человека перед ним и ответы всех прежних попыток, от старых к новым. */
-  async function replacing(actor: ChatActor, chatId: string, answerId: string): Promise<{ answer: ChatMessage; asked: ChatMessage; attempts: ChatMessage[] }> {
+  /**
+   * Что заменяет эта отправка (6.48): последний ответ, сообщение человека перед ним и ответы всех прежних попыток, от старых к новым.
+   * from — с какого сообщения начинается заменяемое: агент шёл по пунктам сам (6.59) — только последний ответ, принятые остаются.
+   */
+  async function replacing(actor: ChatActor, chatId: string, answerId: string): Promise<{ answer: ChatMessage; asked: ChatMessage; from: number; attempts: ChatMessage[] }> {
     const s = store();
     ok(await s.getMessage(actor, chatId, answerId));
     await previousSaved(chatId);
     const { messages } = ok(await s.readMessages(actor, chatId, { limit: RETRY_TAIL }));
     const target = retryTarget(messages);
     if (target?.answer.id !== answerId) throw new HttpError(409, NOT_RETRYABLE);
-    const last = messages.slice(0, messages.indexOf(target.asked)).reverse();
-    return { ...target, attempts: [...ok(await s.replacedAnswers(actor, chatId, target.asked.id)), ...last] };
+    const alone = messages.indexOf(target.asked) === 1;
+    return { ...target, from: alone ? target.asked.seq : target.answer.seq, attempts: [...ok(await s.replacedAnswers(actor, chatId, target.asked.id)), target.answer] };
   }
 
   /** Место в чате и в счёте ответов человека на время подготовки. started — ответ пошёл, и место за ним до его конца. */
@@ -2097,6 +2173,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const spent = new Promise<void>((r) => {
       markSpent = r;
     });
+    const after = input.goOn?.after;
+    const made = after?.made ?? attemptCalls(input.attempts ?? []);
     const run: Run = {
       messageId,
       chatId: input.chat.id,
@@ -2106,7 +2184,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       waiters: new Set(),
       watching: 0,
       // Отправил — значит, здесь: короткий ответ успевает закончиться до первого запроса «что нового».
-      seenAt: now(),
+      seenAt: after === undefined || after.watching > 0 ? now() : after.seenAt,
       watched: false,
       text: '',
       finalParts: undefined,
@@ -2125,13 +2203,19 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       agentId: input.chat.agentId,
       agentPrompt,
       personMessageId,
-      again: input.attempts !== undefined,
+      asked: input.text,
+      again: after?.again ?? input.attempts !== undefined,
+      made,
+      planned: [],
+      nextItem: null,
+      nextId: null,
+      yields: false,
       tasks: sightOf([]),
       taskCalls: 0,
       requests: 1,
       reading: { read: new Map(), unreadable: new Set() },
       tools: undefined,
-      calls: attemptCalls(input.attempts ?? []),
+      calls: [...made],
       redone: 0,
       notAccepted: [],
       draft: null,
@@ -2158,7 +2242,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     // Запрос собирается уже в ходе ответа (пересказ по запасному пути может занять время): сборщик 3.12 (Т07.05) с
     // памятью 3.13 — пересказ старой части, окно истории, индекс памяти и инструмент.
     const p = drive(run, async () => {
-      run.request = await prepare(run, input);
+      run.request = await prepare(run, after === undefined ? input : await afterPrevious(run, input, after));
       // «Стоп» нажат, пока собирали запрос (ждали пересказ): к модели он не идёт и в учёт не попадает (3.25).
       if (run.abort.signal.aborted) throw new Error('stopped');
       run.inputChars = charsOf(run.request);
@@ -2192,6 +2276,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     checking: boolean;
     redone: number;
     canRetry: boolean;
+    /** Ответ, который агент начал вслед за этим сам (6.59). */
+    nextId?: string | null;
     /** Растёт, когда план задачи изменился (6.45); ответ уже не идёт — 0. */
     tasksRevision?: number;
     /** Сдвиг позиции и граница «начать заново» после замены черновика (6.44). */
@@ -2219,6 +2305,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       checking: v.checking,
       redone: v.redone,
       tasksRevision: v.tasksRevision ?? 0,
+      nextMessageId: v.nextId ?? null,
       filesUnread: v.filesUnread,
       provider: v.provider,
       model: v.model,
@@ -2248,7 +2335,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       sendJson(res, 200, updateJson({ text: textOf(m.parts), status: m.status, errorReason: m.errorReason, cut: m.outcome?.cut ?? null, limit: m.outcome?.limit ?? null, filesNotSent: m.outcome?.filesNotSent ?? [], filesUnread: m.outcome?.filesUnread ?? [], notAccepted, canRetry: retryable(m, true) && (await retryIdOf(actor, chatId)) === m.id, checking: false, redone: m.outcome?.redone ?? 0, resetBelow: m.outcome?.redone ? Number.MAX_SAFE_INTEGER : 0, provider: m.responder.provider, model: m.responder.model }, after));
       return;
     }
-    const view = () => updateJson({ text: shownText(run), shift: run.shift, resetBelow: run.resetBelow, tasksRevision: run.tasks.revision, notAccepted: run.notAccepted, canRetry: retryable({ status: run.status, outcome: { notAccepted: run.notAccepted } }, run.again) && !busyChats.has(chatId), checking: beingChecked(run), redone: run.redone, status: run.status, errorReason: run.errorReason, cut: run.cut, limit: run.limit, filesNotSent: run.filesNotSent, filesUnread: run.filesUnread, provider: run.target.provider, model: run.target.model }, after);
+    const view = () => updateJson({ text: shownText(run), shift: run.shift, resetBelow: run.resetBelow, tasksRevision: run.tasks.revision, nextId: run.nextId, notAccepted: run.notAccepted, canRetry: retryable({ status: run.status, outcome: { notAccepted: run.notAccepted } }, run.again) && !busyChats.has(chatId), checking: beingChecked(run), redone: run.redone, status: run.status, errorReason: run.errorReason, cut: run.cut, limit: run.limit, filesNotSent: run.filesNotSent, filesUnread: run.filesUnread, provider: run.target.provider, model: run.target.model }, after);
     if (!away) run.seenAt = now();
     else if (run.watching === 0) run.seenAt = 0;
     if (positionOf(run) !== after || (plan !== undefined && plan !== run.tasks.revision) || run.status !== 'streaming') {
