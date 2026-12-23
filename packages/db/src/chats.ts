@@ -342,17 +342,31 @@ export interface Chats {
     options?: { readonly before?: number; readonly after?: number; readonly around?: string; readonly limit?: number },
   ): Promise<ChatResult<MessagePage>>;
   /**
-   * Каким из чатов человек читает переписку (3.16, договор #229): то же правило, что у адреса сообщений — сейчас
-   * только владелец чата. По нему же журнал решает, открыто ли место записи.
+   * Каким из чатов человек читает переписку (3.16, договор #229): то же правило, что у адреса сообщений — владелец и
+   * тот, кому чат выдан поимённо (5.5, Т11.32). По нему же журнал решает, открыто ли место записи.
    */
   transcriptOpen(actor: { readonly id: string }, chatIds: readonly string[]): Promise<ReadonlySet<string>>;
+  /**
+   * Человек открыл чужой чат, выданный ему поимённо (5.5): запись в журнал — кто, чей чат, когда; ни названия, ни текста.
+   * Свой чат не пишется. Журнал недоступен — исключение: переписку без записи не отдают.
+   */
+  recordOpened(actor: JournalActor, chatId: string): Promise<void>;
 }
 
-/** Правило чтения переписки (3.16) — одно для адреса сообщений и места записи журнала: сейчас владелец чата. */
+/**
+ * Правило чтения переписки (3.16) — одно для карточки чата, адреса сообщений и места записи журнала: владелец и тот,
+ * кому этот чат выдан поимённо (Т11.27, Т11.32). Ни роль с категорией, ни Мастер чужую переписку этим не открывают;
+ * личный чат не читает никто, кроме владельца, даже если строка доступа откуда-то взялась (Т08.22).
+ */
 export async function openTranscripts(q: pg.Pool | pg.PoolClient, viewerId: string, chatIds: readonly string[]): Promise<ReadonlySet<string>> {
   const ids = chatIds.filter(isUuid);
   if (!isUuid(viewerId) || ids.length === 0) return new Set();
-  const r = await q.query<{ id: string }>('SELECT "id" FROM "chat" WHERE "id" = ANY($1::uuid[]) AND "ownerId" = $2', [ids, viewerId]);
+  const r = await q.query<{ id: string }>(
+    `SELECT c."id" FROM "chat" c JOIN "thing" t ON t."id" = c."id"
+     WHERE c."id" = ANY($1::uuid[]) AND (c."ownerId" = $2 OR (NOT c."personal" AND NOT t."personalOrigin" AND NOT t."system" AND t."deletedAt" IS NULL
+       AND EXISTS (SELECT 1 FROM "thing_access" a WHERE a."thingId" = t."id" AND a."userId" = $2)))`,
+    [ids, viewerId],
+  );
   return new Set(r.rows.map((x) => x.id));
 }
 
@@ -1301,6 +1315,14 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
 
     async transcriptOpen(actor, chatIds) {
       return openTranscripts(pool, actor.id, chatIds);
+    },
+
+    async recordOpened(actor, chatId) {
+      if (!isUuid(chatId)) return;
+      const r = await pool.query<{ ownerId: string; email: string }>('SELECT c."ownerId", u."email" FROM "chat" c JOIN "user" u ON u."id" = c."ownerId" WHERE c."id" = $1', [chatId]);
+      const chat = r.rows[0];
+      if (!chat || chat.ownerId === actor.id) return;
+      await journal.record({ action: 'chat.opened', person: person(actor), object: { type: 'thing', id: chatId }, place: { chatId }, change: { owner: { after: chat.email } } });
     },
 
     async readMessages(actor, chatId, options = {}) {

@@ -298,6 +298,12 @@ class FakeStore implements Chats {
   async transcriptOpen(actor: { readonly id: string }, chatIds: readonly string[]): Promise<ReadonlySet<string>> {
     return new Set(this.chats.filter((c) => c.ownerId === actor.id && chatIds.includes(c.id)).map((c) => c.id));
   }
+  readonly opened: string[] = [];
+  journalDown = false;
+  async recordOpened(actor: ChatActor, chatId: string): Promise<void> {
+    if (this.journalDown) throw Object.assign(new Error('журнал'), { code: 'JOURNAL_UNAVAILABLE' });
+    this.opened.push(`${actor.id} ${chatId}`);
+  }
   async getMessage(actor: ChatActor, chatId: string, messageId: string): Promise<ChatResult<ChatMessage>> {
     const m = this.messages.find((x) => x.id === messageId && x.chatId === chatId && this.chatOf(actor, chatId));
     return m ? okv(m) : fail('not-found');
@@ -624,6 +630,56 @@ describe('Т11.04, Т08.22: чужой чат отвечает как несущ
       expect(list.chats).toEqual([]);
     }
     expect(models.requests).toHaveLength(1);
+  });
+
+  it('canSend — тем же правилом, что отправка (5.5): своему — true; выданный чат читают, но не пишут, без дел владельца', async () => {
+    const chatId = await newChat(ALICE);
+    const card = async (who: string) => {
+      const r = await get(who, `/api/chats/${chatId}`);
+      return r.status === 200 ? ((await r.json()) as { chat: Record<string, unknown> }).chat : r.status;
+    };
+    const page = async (who: string) => {
+      const r = await get(who, `/api/chats/${chatId}/messages`);
+      return r.status === 200 ? ((await r.json()) as { canSend: boolean; messages: Record<string, unknown>[] }) : r.status;
+    };
+    const list = async (who: string) => ((await (await get(who, '/api/chats')).json()) as { chats: { canSend: unknown }[] }).chats.map((c) => c.canSend);
+    expect(await card(ALICE)).toMatchObject({ canSend: true });
+    expect(await page(ALICE)).toMatchObject({ canSend: true });
+    expect(await list(ALICE)).toEqual([true]);
+    expect([await card(BOB), await page(BOB), await list(BOB)]).toEqual([404, 404, []]);
+
+    const chat = store.chats.find((c) => c.id === chatId) as (typeof store.chats)[number];
+    Object.assign(chat, { connectionId: 'conn-alice', model: 'm', unread: 3 });
+    await store.appendMessage({ id: 'alice', email: 'alice' }, chatId, {
+      role: 'agent',
+      status: 'done',
+      parts: [
+        { type: 'reasoning', text: 'мысли' },
+        { type: 'tool-call', id: 't1', name: 'get_record', args: { ref: 'секрет' } },
+        { type: 'tool-result', callId: 't1', isError: false, parts: [{ type: 'text', text: 'чужая память' }] },
+        { type: 'text', text: 'ответ' },
+      ],
+    });
+    // Шов открыл переписку Бобу (выдача поимённо): читать можно, писать, следить, останавливать и менять модель — нет.
+    const real = { get: store.getChat.bind(store), read: store.readMessages.bind(store) };
+    store.getChat = async (actor, id) => (id === chatId ? { ok: true, value: chat } : real.get(actor, id));
+    store.transcriptOpen = async () => new Set([chatId]);
+    store.readMessages = async (_actor, id, o) => real.read({ id: 'alice', email: 'alice' }, id, o);
+    // Без записи в журнал чужая переписка не отдаётся.
+    store.journalDown = true;
+    expect([await card(BOB), await page(BOB)]).toEqual([503, 503]);
+    store.journalDown = false;
+    expect(await card(BOB)).toMatchObject({ canSend: false, connectionId: null, connectionMissing: false, unread: 0, runningMessageId: null });
+    const seen = (await page(BOB)) as { canSend: boolean; messages: Record<string, unknown>[] };
+    expect(seen.canSend).toBe(false);
+    expect(seen.messages.map((m) => m['parts'])).toEqual([[{ type: 'text', text: 'ответ' }]]);
+    expect(JSON.stringify(seen)).not.toMatch(/секрет|память|мысли/);
+    expect(((await page(ALICE)) as typeof seen).messages[0]?.['parts']).toHaveLength(4);
+    // Карточка и лента подряд — одно открытие; своё не пишется.
+    expect(store.opened).toEqual([`bob ${chatId}`]);
+    expect((await post(BOB, `/api/chats/${chatId}/messages`, { text: 'чужое' })).status).toBe(404);
+    expect((await post(BOB, `/api/chats/${chatId}/stop`, {})).status).toBe(404);
+    expect(models.requests).toHaveLength(0);
   });
 
   it('чужой идущий ответ: «что нового» и «стоп» чужим не отвечают и ответ не останавливают', async () => {
@@ -1067,7 +1123,7 @@ describe('3.16: переход к месту в переписке (Т13.05)', (
     expect(after.messages.map((m) => m.seq)).toEqual([6, 5]);
     expect(after.nextAfter).toBeNull();
     // Обычная страница без курсоров отвечает как прежде — без новых полей.
-    expect(Object.keys(await page('?limit=2')).sort()).toEqual(['messages', 'nextBefore']);
+    expect(Object.keys(await page('?limit=2')).sort()).toEqual(['canSend', 'messages', 'nextBefore']);
     for (const q of [`?around=${ids[1]}&before=3`, '?after=2&before=3', '?after=-1', '?after=x']) {
       expect((await get(ALICE, `/api/chats/${chatId}/messages${q}`)).status, q).toBe(400);
     }

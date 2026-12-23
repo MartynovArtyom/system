@@ -11,6 +11,7 @@ import { createPeople, type People } from './people.js';
 import { createAppearance, type AppearanceRepository } from './appearance.js';
 import { createThings, type Things } from './things.js';
 import { createRoles, type Roles } from './roles.js';
+import { createAccessRequests, type AccessRequests } from './access-requests.js';
 import { createChats, openTranscripts, type Chats } from './chats.js';
 import { createMemory, type Memory } from './memory.js';
 import { createNotifications, type Notifications } from './notifications.js';
@@ -201,6 +202,21 @@ export {
   type ThingVisibility,
   type Things,
 } from './things.js';
+export {
+  ACCESS_DENIED_PAUSE_HOURS,
+  ACCESS_REQUESTS_PER_HOUR,
+  ACCESS_REQUEST_STATES,
+  isAccessRequestState,
+  type AccessRequest,
+  type AccessRequestFailure,
+  type AccessRequestResult,
+  type AccessRequestState,
+  type AccessRequests,
+  type ClosedThing,
+  type PersonRef,
+  type ThingGrant,
+} from './access-requests.js';
+export type { AccessAnswer } from './access-answer.js';
 export { UPLOAD_KINDS, isUploadKind, type CategoryVisibility, type Rights, type UploadKind } from './access.js';
 export {
   MAX_CATEGORY_NAME,
@@ -401,6 +417,8 @@ export interface Database {
   openThings(journal: Journal, keys?: PersonalKeys): Things;
   /** Роли и доступ ролей (карточка 5.1): право внутри, действия пишутся в журнал. */
   openRoles(journal: Journal): Roles;
+  /** Запрос доступа к вещи, ответ и выданные доступы (карточка 5.5): право внутри, действия — в журнал и уведомления. */
+  openAccessRequests(journal: Journal): AccessRequests;
   /**
    * Очередь заданий (карточка 2.3): pg-boss за швом; схема — из migrate(). Постановка, сбой и завершение — в журнал.
    * Список заданий — только Мастеру (проверка внутри).
@@ -574,6 +592,10 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
     openRoles(journal) {
       return createRoles(pool, journal);
+    },
+
+    openAccessRequests(journal) {
+      return createAccessRequests(pool, journal);
     },
 
     openJobs(journal, jobOptions = {}) {

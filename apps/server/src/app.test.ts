@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { Auth, Chats, Database, Files, Journal, Memory, Notifications, People, Roles, Things } from '@system/db';
+import type { AccessRequests, Auth, Chats, Database, Files, Journal, Memory, Notifications, People, Roles, Things } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler, migrateWithRetry, resolveVersion, startServer } from './app.js';
 
@@ -76,6 +76,7 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     openPeople: () => unusedPeople,
     openThings: () => unusedThings,
     openRoles: () => unusedRoles,
+    openAccessRequests: () => ({}) as AccessRequests,
     openPersonalKeys: () => {
       throw new Error("ключ личного в этом тесте не нужен");
     },

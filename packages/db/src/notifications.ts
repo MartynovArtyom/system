@@ -24,6 +24,9 @@ export const SYSTEM_EVENTS = [
   'llm-limit.reached',
   'security.sign-in-limit',
   'security.recovery-code',
+  'access.requested',
+  'access.granted',
+  'access.denied',
 ] as const;
 export type SystemEventCode = (typeof SYSTEM_EVENTS)[number];
 /** Ответ агента уведомлений на сообщение человека: модель здесь не отвечает. */
