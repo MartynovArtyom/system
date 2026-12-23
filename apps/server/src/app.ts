@@ -36,6 +36,9 @@ import { DEFAULT_FILES_DIR, folderFileStore } from './file-store.js';
 import { createUploadCheck } from './upload-check.js';
 import { DEFAULT_QUARANTINE_DIR, folderQuarantine } from './upload-quarantine.js';
 import { createSignatures, DEFAULT_SCAN_BASE_DIR, DEFAULT_SCAN_DIR } from './upload-signatures.js';
+import { createBaseRoutes, isBasePath, type BaseRoutes } from './base.js';
+import { createTextWork } from './file-text.js';
+import { createExtractor } from './text-extractor.js';
 import { HttpError } from './http.js';
 import { RateLimiter, RULES } from './rate-limit.js';
 
@@ -100,6 +103,8 @@ export interface HandlerOptions {
   notifications?: NotificationRoutes;
   /** Файлы (карточка 5.2); без них /api/files и загрузка в чат отвечают 503. */
   files?: FileRoutes;
+  /** База знаний (карточка 5.6); без неё /api/base отвечает 503. */
+  base?: BaseRoutes;
 }
 
 /** Отказ поставщика модели: его подробности в лог не идут. */
@@ -301,6 +306,7 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
   // Без шва чата и слоя моделей адреса чата отвечают 503 (после проверки входа).
   const chatRoute = options.chats ?? createChatRoutes({ whoAmI: ctx.whoAmI });
   const notificationRoute = options.notifications ?? createNotificationRoutes({ whoAmI: ctx.whoAmI });
+  const baseRoute = options.base ?? createBaseRoutes({ whoAmI: ctx.whoAmI });
   const fileRoute = options.files ?? createFileRoutes({ whoAmI: ctx.whoAmI });
   const llmRoute = createLlmConnectionRoutes({
     llm: options.llmConnections,
@@ -385,6 +391,24 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
           return;
         }
         console.error(err instanceof Error ? err.message : files ? 'файлы: ошибка' : 'чат: ошибка');
+        if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+        else res.end();
+      });
+      return;
+    }
+
+    // База знаний: список, поиск, карточка (карточка 5.6). Слова запроса в лог не идут.
+    if (isBasePath(path)) {
+      baseRoute(req, res, path, method).catch((err: unknown) => {
+        if (err instanceof HttpError) {
+          if (!res.headersSent) {
+            res.writeHead(err.status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...err.headers });
+            res.end(JSON.stringify(err.body));
+          } else res.end();
+          return;
+        }
+        const code = (err as { code?: unknown } | null)?.code;
+        console.error(`база знаний: ошибка${typeof code === 'string' ? ` ${code}` : ''}`);
         if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
         else res.end();
       });
@@ -540,6 +564,18 @@ export function resolveWebRoot(env: NodeJS.ProcessEnv): string {
   return fromEnv ? fromEnv : fileURLToPath(new URL('../web/', import.meta.url));
 }
 
+/** Личное отперли — файлы, ждавшие ключа, можно разобрать (карточка 5.6). */
+function afterOpen(keys: PersonalKeys, then: () => Promise<void>): PersonalKeys {
+  return {
+    ...keys,
+    async open(code, actor) {
+      const opened = await keys.open(code, actor);
+      if (opened.ok) void then();
+      return opened;
+    },
+  };
+}
+
 /** Код ошибки @system/db «база недоступна» (DB_UNAVAILABLE); здесь строкой, чтобы app.ts брал из шва только тип. */
 const DB_UNAVAILABLE = 'DB_UNAVAILABLE';
 
@@ -596,7 +632,10 @@ export async function startServer(
   const fileSeam = db.openFiles(journal, personalKeys);
   // Проверка загруженного (карточка 5.8): карантин и сигнатуры — рядом с файлами, в том же томе.
   const quarantine = folderQuarantine(env['SYSTEM_QUARANTINE_DIR']?.trim() || DEFAULT_QUARANTINE_DIR, fileStore);
-  defineFileCleanup(jobs, fileSeam, fileStore, quarantine);
+  // База знаний (карточка 5.6): текст файлов достаётся заданием очереди, отдельным процессом.
+  const base = db.openBase(personalKeys);
+  const textWork = createTextWork(jobs, base, fileStore, createExtractor());
+  defineFileCleanup(jobs, fileSeam, fileStore, quarantine, () => textWork.catchUp());
   const uploadCheck = createUploadCheck({
     files: fileSeam,
     store: fileStore,
@@ -608,6 +647,7 @@ export async function startServer(
     queue: jobs,
     notifications: events,
     keys: personalKeys,
+    onReady: () => textWork.kick(),
   });
   uploadCheck.define();
   // Резервные копии (карточка 2.5): задание очереди и расписание раз в сутки; папка места server — том backups.
@@ -664,6 +704,8 @@ export async function startServer(
   await scheduleBackups(jobs);
   await scheduleFileCleanup(jobs);
   await uploadCheck.start();
+  // Файлы, загруженные до 5.6 или не разобранные до перезапуска.
+  await textWork.catchUp();
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
     createHandler(version, async () => (await db.isReady()) && (await journal.isReady()), routes, {
@@ -674,7 +716,7 @@ export async function startServer(
       userLanguageStore: dbUserLanguageStore(db),
       journal,
       jobs,
-      ...(personalKeys ? { personalKeys } : {}),
+      ...(personalKeys ? { personalKeys: afterOpen(personalKeys, () => textWork.catchUp()) } : {}),
       backups,
       llmConnections,
       llmPrices,
@@ -682,6 +724,7 @@ export async function startServer(
       chats,
       notifications: createNotificationRoutes({ whoAmI: whoAmIFromSession(auth), notifications, limit: notificationsLimit }),
       files: createFileRoutes({ whoAmI: whoAmIFromSession(auth), files: fileSeam, store: fileStore, onUploaded: uploadCheck.kick }),
+      base: createBaseRoutes({ whoAmI: whoAmIFromSession(auth), base, files: fileSeam }),
       installed: () => auth.hasMaster(),
       rightsOf: (personId) => roles.rightsOf(personId),
     }),

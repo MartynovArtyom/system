@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PersonalClosedError, FILE_LIMITS, type FileAccess, type FilePart, type FileResult, type Files, type JournalActor, type StoredFile, type UncheckedFile, type UploadTicket } from '@system/db';
+import { PersonalClosedError, FILE_LIMITS, type FileAccess, type FilePart, type FileResult, type FileText, type Files, type JournalActor, type StoredFile, type UncheckedFile, type UploadPlace, type UploadTicket } from '@system/db';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHandler } from './app.js';
 import { CHUNK, openBytes, sealBytes, sealedSize } from './file-cipher.js';
@@ -164,11 +164,19 @@ class FakeFiles implements Files {
     if (typeof name !== 'string' || name === '') return { ok: false, error: 'bad-name' };
     if (this.locked && chatId === PERSONAL) throw new PersonalClosedError();
     const key = chatId === PERSONAL ? randomBytes(32) : null;
-    return { ok: true, value: { id: randomUUID(), chatId, name, key, sealedKey: key, nameSealed: null } };
+    return { ok: true, value: { id: randomUUID(), chatId, place: null, name, key, sealedKey: key, nameSealed: null } };
+  }
+  places: UploadPlace[] = [];
+  async beginBaseUpload(actor: JournalActor, name: unknown, place: UploadPlace): Promise<FileResult<UploadTicket>> {
+    if (actor.id !== 'alice') return { ok: false, error: 'upload-forbidden' };
+    if (typeof name !== 'string' || name === '') return { ok: false, error: 'bad-name' };
+    if (place.visibility === 'никому') return { ok: false, error: 'bad-visibility' };
+    this.places.push(place);
+    return { ok: true, value: { id: randomUUID(), chatId: null, place, name, key: null, sealedKey: null, nameSealed: null } };
   }
   async register(actor: JournalActor, ticket: UploadTicket, stored: { sizeBytes: number; mime: string }): Promise<FileResult<StoredFile>> {
     if (this.registerFails) throw this.registerFails;
-    const file: StoredFile = { id: ticket.id, name: ticket.name, authorId: actor.id, source: 'chat-upload', chatId: ticket.chatId, ...stored, state: 'checking', personal: ticket.key !== null, createdAt: new Date() };
+    const file: StoredFile = { id: ticket.id, name: ticket.name, authorId: actor.id, source: ticket.chatId === null ? 'base-upload' : 'chat-upload', chatId: ticket.chatId, ...stored, state: 'checking', personal: ticket.key !== null, createdAt: new Date() };
     this.rows.set(file.id, { file, key: ticket.key });
     return { ok: true, value: file };
   }
@@ -213,6 +221,10 @@ class FakeFiles implements Files {
   async get(actor: JournalActor, id: string): Promise<FileResult<StoredFile>> {
     const r = await this.access(actor, id);
     return r.ok ? { ok: true, value: r.value.file } : r;
+  }
+  async text(): Promise<FileResult<FileText>> {
+    // Текст отдаёт адрес базы: он проверяется в base.test.ts и на настоящей базе.
+    return { ok: false, error: 'not-found' };
   }
   async recordDownload(_actor: JournalActor, file: StoredFile): Promise<void> {
     if (this.journalFails) throw Object.assign(new Error('журнал'), { code: 'JOURNAL_UNAVAILABLE' });
@@ -351,6 +363,25 @@ describe('адреса файлов', () => {
     expect(await createChatFiles(files, store, NO_MEMORY).attach(alice, CHAT, [id])).toBeNull();
   });
 
+  it('прямо в базу (5.6): POST /api/files — место из запроса, байты на диске, текст пора доставать; отказы до приёма', async () => {
+    const put = (query: string, who = 'employee:alice', type = 'application/octet-stream'): Promise<Response> =>
+      fetch(`${base}/api/files?${query}`, { method: 'POST', body: 'регламент', headers: { ...head(who), 'Content-Type': type } });
+    const r = await put('name=a.txt&visibility=shared&categoryId=c1&categoryId=c2');
+    const made = (await r.json()) as { id: string };
+    expect([r.status, made]).toEqual([201, expect.objectContaining({ name: 'a.txt', mime: 'text/plain' })]);
+    expect(await (await call(`/api/files/${made.id}`)).json()).toMatchObject({ source: 'base-upload', chatId: null });
+    expect((await put('name=b.txt')).status).toBe(201);
+    expect(files.places).toEqual([{ visibility: 'shared', categoryIds: ['c1', 'c2'] }, {}]);
+    expect([kicks, await onDisk()]).toEqual([2, 2]);
+    const no = async (x: Promise<Response>): Promise<unknown[]> => [(await x).status, await (await x).json()];
+    expect(await no(put('name=c.txt', 'employee:bob'))).toEqual([403, { error: 'upload-forbidden' }]);
+    expect(await no(put('name='))).toEqual([400, { error: 'bad-request', field: 'name' }]);
+    expect(await no(put(`name=c&visibility=${encodeURIComponent('никому')}`))).toEqual([400, { error: 'bad-visibility' }]);
+    expect((await put('name=c', 'employee:alice', 'text/plain')).status).toBe(415);
+    expect((await call('/api/files')).status).toBe(405);
+    expect([kicks, await onDisk()]).toEqual([2, 2]);
+  });
+
   it('?view=1 показывает разрешённые типы, HTML и SVG — только скачивание', async () => {
     const text = await idOf(await upload('просто'));
     const html = await idOf(await upload('<html><script>1</script>'));
@@ -414,7 +445,7 @@ describe('адреса файлов', () => {
       expect((await call(path, 'nobody!')).status).toBe(401);
     }
     expect((await call(`/api/files/${randomUUID()}`)).status).toBe(404);
-    expect((await call('/api/files')).status).toBe(404);
+    expect((await call('/api/files/')).status).toBe(404);
     expect((await upload('x', { who: 'employee:bob' })).status).toBe(404);
     files.forbidden.add(id);
     expect((await call(`/api/files/${id}/content`)).status).toBe(403);
