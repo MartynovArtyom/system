@@ -1,0 +1,31 @@
+# Проверка песочницы под gVisor. Сервис sandbox и папки обмена — ровно как требует ops/server/README.md, «Песочница».
+name: sandbox-test
+services:
+  system:
+    image: node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33
+    user: node
+    command: ["sleep", "infinity"]
+    init: true
+    network_mode: none
+    volumes:
+      - sandbox-in:/var/lib/system/sandbox/in
+      - sandbox-out:/var/lib/system/sandbox/out:ro
+  sandbox:
+    image: ${SANDBOX_IMAGE:?}
+    runtime: runsc
+    network_mode: none
+    read_only: true
+    tmpfs: ["/tmp:size=256m,mode=1777,nosuid,nodev,noexec"]
+    volumes: ["sandbox-in:/in:ro", "sandbox-out:/out"]
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, KILL]
+    cpus: 1
+    mem_limit: 768m
+    memswap_limit: 768m
+    pids_limit: 256
+    restart: always
+volumes:
+  sandbox-in: &exchange
+    driver: local
+    driver_opts: { type: tmpfs, device: tmpfs, o: "size=64m,nr_inodes=4096,mode=1777,noswap,nosuid,nodev,noexec" }
+  sandbox-out: *exchange
