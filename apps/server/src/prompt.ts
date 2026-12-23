@@ -41,6 +41,8 @@ export interface PromptSlots {
   readonly tools?: string;
   /** Индекс памяти (3.13): уходит не в подсказку, а в конец нового сообщения (3.24). */
   readonly memoryIndex?: string;
+  /** Узлы задач (6.43, Т07.29): незаконченные целиком. Уходят в конец нового сообщения, перед индексом памяти: меняются на каждом пункте. */
+  readonly tasks?: string;
   /** Модели выдан get_record (3.24): harness говорит об индексе, даже когда в этом запросе он пуст. */
   readonly memoryTool?: boolean;
   /** Правило Персонализатора (Т05.21; Персонализатор — другая карточка). */
@@ -242,6 +244,17 @@ function memoryPart(family: Family, index: string | undefined): RequestPart[] {
   return [{ type: 'text', text: `\n\n${body}`, volatile: true }];
 }
 
+/**
+ * Узлы задач в разметке семейства (6.43): часть нового сообщения, только этого запроса. Стоят в конце, а не рядом с пересказом:
+ * узел меняется на каждом пункте и сдвигал бы начало запроса (решение #315 7980895738, п. 3). Текст внутри уже экранирован.
+ */
+function tasksPart(family: Family, tasks: string | undefined): RequestPart[] {
+  if (!filled(tasks)) return [];
+  const text = tasks.trim();
+  const body = family === 'claude' ? `<tasks>\n${text}\n</tasks>` : family === 'generic' ? `Tasks of this chat:\n${text}` : `# Tasks of this chat\n${text}`;
+  return [{ type: 'text', text: `\n\n${body}`, volatile: true }];
+}
+
 /** Запрос к модели для ответа в чате (Т07.05): системная подсказка под семейство, история, новое сообщение. */
 export function buildRequest(input: PromptInput): BuiltRequest {
   const family = modelFamily(input.target.provider, input.target.model);
@@ -250,7 +263,7 @@ export function buildRequest(input: PromptInput): BuiltRequest {
     family,
     sections,
     system: render(family, sections),
-    messages: [...input.history, { role: 'person', parts: [...(typeof input.message === 'string' ? [{ type: 'text' as const, text: input.message }] : input.message), ...memoryPart(family, input.slots?.memoryIndex)] }],
+    messages: [...input.history, { role: 'person', parts: [...(typeof input.message === 'string' ? [{ type: 'text' as const, text: input.message }] : input.message), ...tasksPart(family, input.slots?.tasks), ...memoryPart(family, input.slots?.memoryIndex)] }],
     cache: input.target.provider === 'anthropic',
   };
 }
