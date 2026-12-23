@@ -6,7 +6,8 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { securityRecipients } from './access.js';
-import { openText, type FileTextState } from './base.js';
+import type { FileTextState } from './base.js';
+import { openText, PENDING_TEXT, textInfos, wholeText, type FileTextInfo, type NoTextReason } from './file-text.js';
 import { isUuid, type FieldChange, type Journal, type JournalActor } from './journal.js';
 import { notifySystem } from './notifications.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
@@ -97,6 +98,8 @@ export interface UncheckedFile {
 export interface FileText {
   readonly state: FileTextState | 'pending';
   readonly text: string | null;
+  /** Почему текста нет (5.20); у остальных состояний и у разобранного до 5.20 — null. */
+  readonly why: NoTextReason | null;
 }
 
 export type FileError = 'not-found' | 'forbidden' | 'bad-name' | 'no-space' | 'files-not-here' | 'upload-forbidden' | 'bad-visibility' | 'bad-category';
@@ -167,6 +170,13 @@ export interface Files {
    * по имени. Возвращает, скольким поставлен.
    */
   typeOld(signal?: AbortSignal): Promise<number>;
+  /**
+   * Что известно о тексте этих файлов чата (5.20): закрытый, удалённый и непроверенный в ответ не входят, как в ofChat.
+   * Личное заперто — pending.
+   */
+  textInfo(actor: JournalActor, chatId: string, ids: readonly string[]): Promise<Map<string, FileTextInfo>>;
+  /** Весь текст файла чата для запроса к модели; права — как у textInfo. Текста нет, ждёт разбора, личное заперто — null. */
+  modelText(actor: JournalActor, chatId: string, id: string): Promise<string | null>;
   /** Сколько байтов занимают все файлы установки. */
   usedBytes(): Promise<number>;
   /** id всех файлов, и удалённых тоже: для уборки. */
@@ -299,6 +309,26 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     const [row] = await rows(q, actor.id, [id], lock);
     if (!row || row.caught) return { ok: false, error: 'not-found' };
     return row.open ? { ok: true, value: row } : { ok: false, error: 'forbidden' };
+  }
+
+  /** Файлы чата, которые человек открывает и которые прошли проверку. */
+  async function inChat(actor: JournalActor, chatId: string, ids: readonly string[], withFresh = false): Promise<FileRow[]> {
+    const wanted = [...new Set(ids.map((x) => x.toLowerCase()))];
+    return (await rows(pool, actor.id, wanted)).filter((r) => r.open && (r.state === 'ready' || (withFresh && r.state === 'checking')) && r.chatId === chatId.toLowerCase());
+  }
+
+  /** Ключи личных из этих файлов; заперто — null. */
+  async function fileKeys(actor: JournalActor, list: readonly FileRow[]): Promise<Map<string, Buffer> | null> {
+    const sealed = list.filter((r) => r.sealedKey !== null);
+    if (sealed.length === 0) return new Map();
+    try {
+      if (!keys) throw new KeysUnavailableError('не подключено');
+      const opened = await keys.decryptPersonalMany(actor.id, sealed.map((r) => new Uint8Array(r.sealedKey as Buffer)));
+      return new Map(sealed.map((r, i) => [r.id, Buffer.from(opened[i] as Uint8Array)]));
+    } catch (err) {
+      if (!vaultShut(err)) throw err;
+      return null;
+    }
   }
 
   async function record(action: 'file.uploaded' | 'file.downloaded' | 'file.deleted', actor: JournalActor, file: Omit<StoredFile, 'createdAt' | 'state'>): Promise<void> {
@@ -543,16 +573,16 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         key = Buffer.from(await keys.decryptPersonal(actor.id, new Uint8Array(row.sealedKey)));
       }
       const x = (
-        await pool.query<{ state: FileTextState; text: string | null; textSealed: Buffer | null }>(
-          'SELECT "state", "text", "textSealed" FROM "file_text" WHERE "id" = $1',
+        await pool.query<{ state: FileTextState; text: string | null; textSealed: Buffer | null; why: NoTextReason | null }>(
+          'SELECT "state", "text", "textSealed", "why" FROM "file_text" WHERE "id" = $1',
           [row.id],
         )
       ).rows[0];
-      if (x === undefined) return { ok: true, value: { state: 'pending', text: null } };
+      if (x === undefined) return { ok: true, value: { state: 'pending', text: null, why: null } };
       const text = x.textSealed !== null && key !== null ? openText(x.textSealed, key, row.id) : x.text;
-      if (text === null) return { ok: true, value: { state: 'none', text: null } };
+      if (text === null) return { ok: true, value: { state: 'none', text: null, why: x.why } };
       await record('file.downloaded', actor, toFile(row, row.title));
-      return { ok: true, value: { state: x.state, text } };
+      return { ok: true, value: { state: x.state, text, why: null } };
     },
 
     recordDownload: (actor, file) => record('file.downloaded', actor, file),
@@ -570,9 +600,23 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       });
     },
 
+    async textInfo(actor, chatId, ids) {
+      const list = await inChat(actor, chatId, ids);
+      const known = await textInfos(pool, list.map((r) => r.id));
+      // Текст есть, но личное заперто: модели его не отдать.
+      const shut = list.some((r) => r.sealedKey !== null && known.has(r.id)) && (await fileKeys(actor, list)) === null;
+      return new Map(list.map((r) => [r.id, shut && r.sealedKey !== null ? PENDING_TEXT : (known.get(r.id) ?? PENDING_TEXT)]));
+    },
+
+    async modelText(actor, chatId, id) {
+      const list = await inChat(actor, chatId, [id]);
+      const row = list[0];
+      const opened = row === undefined ? null : await fileKeys(actor, list);
+      return row === undefined || opened === null ? null : wholeText(pool, row.id, opened.get(row.id) ?? null);
+    },
+
     async ofChat(actor, chatId, ids, withFresh = false) {
-      const wanted = [...new Set(ids.map((x) => x.toLowerCase()))];
-      const list = (await rows(pool, actor.id, wanted)).filter((r) => r.open && (r.state === 'ready' || (withFresh && r.state === 'checking')) && r.chatId === chatId.toLowerCase());
+      const list = await inChat(actor, chatId, ids, withFresh);
       const names = await namesOf(actor.id, list);
       const sealed = list.filter((r) => r.sealedKey !== null);
       let opened: Uint8Array[] = [];

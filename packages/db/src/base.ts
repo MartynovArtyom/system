@@ -4,11 +4,11 @@
 // названию (Т11.23) и только без отбора по автору, дате и категории: само попадание в отбор раскрыло бы это поле.
 // Сообщения чатов ищет chat-search.ts (карточка 5.11), здесь они встают в общую выдачу.
 // Личное по происхождению находит только автор: его имена и тексты расшифровываются и сравниваются в памяти.
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
 import { setImmediate as breathe } from 'node:timers/promises';
 import type pg from 'pg';
 import { loadAccess, loadTree, type CategoryTree } from './access.js';
 import { messagePlace, messageSpots, scanMessages, searchableChats, type MessageHit, type MessagePlace, type MessageSpot } from './chat-search.js';
+import { openText, sealText, TEXT_VIEW, WAITS_FOR_TEXT, type NoTextReason } from './file-text.js';
 import type { FileSource } from './files.js';
 import { FILE_TYPES, SUBTYPED, loadSubtypes, recognizeSubtype, withPersonalSubtypes } from './types.js';
 import { isUuid, likePattern } from './journal.js';
@@ -139,30 +139,15 @@ export interface Base {
    */
   nextPendingText(after: string | null, sealed: boolean): Promise<{ readonly id: string; readonly source: TextSource | 'locked' } | null>;
   /** Записать извлечённое (null — текста нет). Сверх пределов — начало текста или none. */
-  saveText(id: string, text: string | null, truncated: boolean, key: Buffer | null): Promise<FileTextState>;
+  saveText(id: string, text: string | null, truncated: boolean, key: Buffer | null, about?: { readonly why?: NoTextReason; readonly table?: boolean }): Promise<FileTextState>;
+  /**
+   * Один файл для разбора вне очереди (5.20). waiting — ещё на проверке или личное заперто: спросить позже; done — разбирать
+   * нечего.
+   */
+  pendingText(id: string): Promise<TextSource | 'waiting' | 'done'>;
 }
 
 const MICROS = (t: string): string => `(extract(epoch FROM ${t}."createdAt") * 1000000)::bigint`;
-const IV = 12;
-const TAG = 16;
-
-/** Ключ текста — свой, выведенный из ключа файла: байты файла зашифрованы тем же ключом с nonce по номеру куска. */
-const textKey = (fileKey: Buffer): Buffer => Buffer.from(hkdfSync('sha256', fileKey, Buffer.alloc(0), 'system file text v1', 32));
-
-export function sealText(text: string, fileKey: Buffer, id: string): Buffer {
-  const iv = randomBytes(IV);
-  const c = createCipheriv('aes-256-gcm', textKey(fileKey), iv);
-  c.setAAD(Buffer.from(id, 'utf8'));
-  return Buffer.concat([iv, c.update(text, 'utf8'), c.final(), c.getAuthTag()]);
-}
-
-export function openText(sealed: Buffer, fileKey: Buffer, id: string): string {
-  if (sealed.length < IV + TAG) throw new Error('текст файла: шифротекст обрезан');
-  const d = createDecipheriv('aes-256-gcm', textKey(fileKey), sealed.subarray(0, IV), { authTagLength: TAG });
-  d.setAAD(Buffer.from(id, 'utf8'));
-  d.setAuthTag(sealed.subarray(sealed.length - TAG));
-  return Buffer.concat([d.update(sealed.subarray(IV, sealed.length - TAG)), d.final()]).toString('utf8');
-}
 
 interface Row {
   id: string;
@@ -566,6 +551,18 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
     return { ok: true, value: { items, next, personal } };
   }
 
+  /** Ключ байтов: null — файл не личный. */
+  async function sourceKey(row: { readonly sealedKey: Buffer | null; readonly authorId: string }): Promise<Buffer | null | 'locked'> {
+    if (row.sealedKey === null) return null;
+    try {
+      if (!keys) throw new KeysUnavailableError('не подключено');
+      return Buffer.from(await keys.decryptPersonal(row.authorId, new Uint8Array(row.sealedKey)));
+    } catch (err) {
+      if (!vaultShut(err)) throw err;
+      return 'locked';
+    }
+  }
+
   return {
     search,
 
@@ -592,48 +589,55 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
     async hasPendingText() {
       const r = await pool.query(
         `SELECT 1 FROM "file" f JOIN "thing" t ON t."id" = f."id"
-          WHERE f."state" = 'ready' AND t."deletedAt" IS NULL AND NOT EXISTS (SELECT 1 FROM "file_text" x WHERE x."id" = f."id") LIMIT 1`,
+          WHERE f."state" = 'ready' AND t."deletedAt" IS NULL AND ${WAITS_FOR_TEXT} LIMIT 1`,
       );
       return r.rows.length > 0;
+    },
+
+    async pendingText(id) {
+      if (!isUuid(id)) return 'done';
+      const r = await pool.query<{ state: string; pending: boolean; mime: string; sizeBytes: string; sealedKey: Buffer | null; authorId: string }>(
+        `SELECT f."state", ${WAITS_FOR_TEXT} AS "pending", f."mime", f."sizeBytes"::text AS "sizeBytes", f."sealedKey", t."authorId"
+           FROM "file" f JOIN "thing" t ON t."id" = f."id" WHERE f."id" = $1 AND t."deletedAt" IS NULL`,
+        [id],
+      );
+      const row = r.rows[0];
+      if (row === undefined || !row.pending || row.state === 'quarantined') return 'done';
+      if (row.state !== 'ready') return 'waiting';
+      const key = await sourceKey(row);
+      return key === 'locked' ? 'waiting' : { id: id.toLowerCase(), mime: row.mime, sizeBytes: Number(row.sizeBytes), key };
     },
 
     async nextPendingText(after, sealed) {
       const r = await pool.query<{ id: string; mime: string; sizeBytes: string; sealedKey: Buffer | null; authorId: string }>(
         `SELECT f."id", f."mime", f."sizeBytes"::text AS "sizeBytes", f."sealedKey", t."authorId" FROM "file" f JOIN "thing" t ON t."id" = f."id"
-          WHERE f."state" = 'ready' AND t."deletedAt" IS NULL AND NOT EXISTS (SELECT 1 FROM "file_text" x WHERE x."id" = f."id")
+          WHERE f."state" = 'ready' AND t."deletedAt" IS NULL AND ${WAITS_FOR_TEXT}
             AND ($1::uuid IS NULL OR f."id" > $1::uuid) AND ($2::boolean OR f."sealedKey" IS NULL)
           ORDER BY f."id" LIMIT 1`,
         [after, sealed],
       );
       const row = r.rows[0];
       if (row === undefined) return null;
-      const source = { id: row.id, mime: row.mime, sizeBytes: Number(row.sizeBytes) };
-      if (row.sealedKey === null) return { id: row.id, source: { ...source, key: null } };
-      try {
-        if (!keys) throw new KeysUnavailableError('не подключено');
-        return { id: row.id, source: { ...source, key: Buffer.from(await keys.decryptPersonal(row.authorId, new Uint8Array(row.sealedKey))) } };
-      } catch (err) {
-        if (!vaultShut(err)) throw err;
-        return { id: row.id, source: 'locked' };
-      }
+      const key = await sourceKey(row);
+      return { id: row.id, source: key === 'locked' ? key : { id: row.id, mime: row.mime, sizeBytes: Number(row.sizeBytes), key } };
     },
 
-    async saveText(id, raw, truncated, key) {
+    async saveText(id, raw, truncated, key, about = {}) {
       const clean = (raw ?? '').replaceAll('\0', ' ').replaceAll('\u00ad', '').toWellFormed().normalize('NFC').trim();
       let text = clean.length > BASE_LIMITS.fileChars ? clean.slice(0, BASE_LIMITS.fileChars).toWellFormed() : clean;
       let cut = truncated || text.length < clean.length;
-      const used = await pool.query<{ n: string }>('SELECT coalesce(sum("chars"), 0)::text AS "n" FROM "file_text"');
+      const used = await pool.query<{ n: string }>('SELECT coalesce(sum("chars"), 0)::text AS "n" FROM "file_text" WHERE "id" <> $1', [id]);
       if (Number(used.rows[0]?.n ?? 0) + text.length > BASE_LIMITS.totalChars) text = '';
       const none = async (): Promise<FileTextState> => {
-        await pool.query(`INSERT INTO "file_text" ("id", "state", "chars") VALUES ($1, 'none', 0) ON CONFLICT ("id") DO NOTHING`, [id]);
+        await pool.query(`INSERT INTO "file_text" ("id", "state", "chars", "view", "why") VALUES ($1, 'none', 0, ${TEXT_VIEW}, $2) ${RENEW}`, [id, about.why ?? 'unreadable']);
         return 'none';
       };
       if (text === '') return none();
       if (key !== null) {
         const state = cut ? 'truncated' : 'ready';
         await pool.query(
-          `INSERT INTO "file_text" ("id", "state", "chars", "textSealed") VALUES ($1, $2, $3, $4) ON CONFLICT ("id") DO NOTHING`,
-          [id, state, text.length, sealText(text, key, id)],
+          `INSERT INTO "file_text" ("id", "state", "chars", "textSealed", "view", "isTable") VALUES ($1, $2, $3, $4, ${TEXT_VIEW}, $5) ${RENEW}`,
+          [id, state, text.length, sealText(text, key, id), about.table ?? false],
         );
         return state;
       }
@@ -652,10 +656,10 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
           }
           await client.query(`SELECT length(${searchWords('$1::text')})`, [`${ROOM} ${text}`]);
           await client.query(
-            `INSERT INTO "file_text" ("id", "state", "chars", "text", "words")
-             SELECT t."id", $2, $3, $4, ${searchWords(`t."title" || ' ' || $4::text`)} FROM "thing" t WHERE t."id" = $1
-             ON CONFLICT ("id") DO NOTHING`,
-            [id, state, text.length, text],
+            `INSERT INTO "file_text" ("id", "state", "chars", "text", "words", "view", "isTable")
+             SELECT t."id", $2, $3, $4, ${searchWords(`t."title" || ' ' || $4::text`)}, ${TEXT_VIEW}, $5 FROM "thing" t WHERE t."id" = $1
+             ${RENEW}`,
+            [id, state, text.length, text, about.table ?? false],
           );
           await client.query('COMMIT');
           return state;
@@ -671,6 +675,10 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
     },
   };
 }
+
+/** Разобранное прежним видом заменяется целиком, разобранное нынешним — нет. */
+const RENEW = `ON CONFLICT ("id") DO UPDATE SET "state" = excluded."state", "chars" = excluded."chars", "text" = excluded."text", "words" = excluded."words",
+  "textSealed" = excluded."textSealed", "view" = excluded."view", "why" = excluded."why", "isTable" = excluded."isTable" WHERE "file_text"."view" < ${TEXT_VIEW}`;
 
 /** Запас в списке слов под новое название: 300 разных знаков словами по одному — больше любого названия. */
 const ROOM = Array.from({ length: 300 }, (_, i) => `${String.fromCodePoint(0x4e00 + i)}${String.fromCodePoint(0x4e00 + i)}`).join(' ');

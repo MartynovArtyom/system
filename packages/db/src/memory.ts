@@ -5,6 +5,7 @@
 // ни в ответ инструмента (правка 3), ответ в чате идёт.
 import type pg from 'pg';
 import { noteSources, type SourceVia } from './answer-sources.js';
+import { PENDING_TEXT, textInfos, textReader, type FileTextInfo } from './file-text.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
 import type { ModelProvider, Responder } from './chats.js';
@@ -102,6 +103,11 @@ export interface Memory {
    */
   openFile(reader: MemoryReader, id: string): Promise<ReadableFile | null>;
   /**
+   * То же и извлечённый текст файла (5.20): права, ключ и запись memory.read — как у openFile, обращение одно и для байтов, и
+   * для текста. read — кусок в единицах строки JavaScript; пара суррогатов на краю может быть разрезана, как у slice.
+   */
+  openFileText(reader: MemoryReader, id: string): Promise<ReadableText | null>;
+  /**
    * Записать, что модель получает для ответа messageId (5.16, Т05.33): файлы чата — всегда, refs — записи памяти и файлы.
    * До отправки запроса: нет true — содержимое модели не отдаётся.
    */
@@ -112,6 +118,12 @@ export interface Memory {
 export interface ReadableFile {
   readonly file: { readonly id: string; readonly mime: string; readonly sizeBytes: number };
   readonly key: Buffer | null;
+}
+
+export interface ReadableText extends ReadableFile {
+  readonly info: FileTextInfo;
+  /** Текста нет или место за концом — пустая строка. */
+  read(offset: number, length: number): Promise<string>;
 }
 
 interface SummaryRow {
@@ -300,6 +312,31 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     });
   }
 
+  async function openFile(reader: MemoryReader, id: string): Promise<ReadableFile | null> {
+    const ref = `file:${id}`;
+    let found: ReadableFile | null = null;
+    if (isUuid(id) && isUuid(reader.actor.id)) {
+      const personal = await personalHere(reader.actor, reader.chatId);
+      const r = await pool.query<{ id: string; mime: string; sizeBytes: string; sealedKey: Buffer | null }>(
+        `SELECT f."id", f."mime", f."sizeBytes", f."sealedKey" FROM "file" f JOIN "thing" t ON t."id" = f."id"
+          WHERE f."id" = $1 AND f."state" = 'ready' AND ${opens('t', '$2', '$3')} AND ${thingAllowed('t', '$2', personal)}`,
+        [id, reader.actor.id, await isMaster(pool, reader.actor.id)],
+      );
+      const row = r.rows[0];
+      if (row) {
+        try {
+          const key = row.sealedKey === null ? null : Buffer.from(await vault().decryptPersonal(reader.actor.id, new Uint8Array(row.sealedKey)));
+          found = { file: { id: row.id, mime: row.mime, sizeBytes: Number(row.sizeBytes) }, key };
+        } catch (err) {
+          if (!vaultShut(err)) throw err;
+        }
+      }
+    }
+    // Журнал — до байтов: не записалось — содержимое не отдаётся.
+    await journalRead(reader, ref, found?.file.id ?? null, found !== null);
+    return found;
+  }
+
   return {
     async getSummary(actor, chatId) {
       const chat = await openChat(pool, actor, chatId);
@@ -438,29 +475,13 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       return out;
     },
 
-    async openFile(reader, id) {
-      const ref = `file:${id}`;
-      let found: ReadableFile | null = null;
-      if (isUuid(id) && isUuid(reader.actor.id)) {
-        const personal = await personalHere(reader.actor, reader.chatId);
-        const r = await pool.query<{ id: string; mime: string; sizeBytes: string; sealedKey: Buffer | null }>(
-          `SELECT f."id", f."mime", f."sizeBytes", f."sealedKey" FROM "file" f JOIN "thing" t ON t."id" = f."id"
-            WHERE f."id" = $1 AND f."state" = 'ready' AND ${opens('t', '$2', '$3')} AND ${thingAllowed('t', '$2', personal)}`,
-          [id, reader.actor.id, await isMaster(pool, reader.actor.id)],
-        );
-        const row = r.rows[0];
-        if (row) {
-          try {
-            const key = row.sealedKey === null ? null : Buffer.from(await vault().decryptPersonal(reader.actor.id, new Uint8Array(row.sealedKey)));
-            found = { file: { id: row.id, mime: row.mime, sizeBytes: Number(row.sizeBytes) }, key };
-          } catch (err) {
-            if (!vaultShut(err)) throw err;
-          }
-        }
-      }
-      // Журнал — до байтов: не записалось — содержимое не отдаётся.
-      await journalRead(reader, ref, found?.file.id ?? null, found !== null);
-      return found;
+    openFile,
+
+    async openFileText(reader, id) {
+      const opened = await openFile(reader, id);
+      if (opened === null) return null;
+      const info = (await textInfos(pool, [opened.file.id])).get(opened.file.id) ?? PENDING_TEXT;
+      return { ...opened, info, read: info.chars === 0 ? () => Promise.resolve('') : textReader(pool, opened.file.id, opened.key) };
     },
 
     noteSources: (actor, chatId, messageId, via, refs) => noteSources(pool, actor, chatId, messageId, via, refs),

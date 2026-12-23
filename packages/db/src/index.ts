@@ -344,6 +344,7 @@ export {
   type PersonalScan,
   type TextSource,
 } from './base.js';
+export { NO_TEXT_REASONS, TEXT_VIEW, type FileTextInfo, type NoTextReason } from './file-text.js';
 export {
   FILE_TYPES,
   SUBTYPE_LANGUAGES,
@@ -383,6 +384,7 @@ export {
   type MemoryError,
   type MemoryReader,
   type ReadableFile,
+  type ReadableText,
   type MemoryRecord,
   type MemoryRef,
   type MemoryResult,
