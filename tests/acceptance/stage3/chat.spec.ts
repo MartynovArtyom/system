@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { request as playwrightRequest, type Browser, type Locator, type Page } from '@playwright/test';
 import { expect, test } from '../../support/test';
 import { browserFetch, type BrowserResponse } from '../stage1/support/browser-api';
@@ -5,8 +6,8 @@ import { baseUrl, ensureInstalled, readState, withMasterCredentials, writeState,
 import { signInAsInvitedUser } from '../stage1/support/people';
 import { allowUpload } from '../stage5/support/roles';
 import { eicar } from '../stage5/support/threats';
-import { fileApi, uploadFile, uploadOk, type Uploaded } from '../stage5/support/files';
 import { CABINET_COMP, CABINET_DESK, HOME, SYSTEM_SERVICES } from '../stage1/support/paths';
+import { TELLS, fileApi, thingPage, uploadFile, uploadOk, type Uploaded } from '../stage5/support/files';
 import { signInAsMaster } from '../stage1/support/session';
 import {
   addConnection,
@@ -6608,4 +6609,154 @@ test('Т05.01: на телефоне 390×844 по-украински поле �
   } finally {
     await ctx.close();
   }
+});
+
+// --- Экран: файл в чате (5.7) ---
+// Метки и перечень (а)–(е), (л) — #271, 7948843863; решение тимлида и объём — #252, 7948855809. Запрос доступа — в
+// stage5/roles.spec.ts. Пометка «5.7».
+
+const pick = (name: string, text: string | Buffer = `текст ${rand()}`) => ({ name, mimeType: 'application/octet-stream', buffer: Buffer.from(text) });
+const attached = (page: Page) => page.getByTestId('chat-attachment');
+
+/** Приложить файлы в поле чата и дождаться, что они загрузились (обработка отправке не мешает). */
+async function attach(page: Page, files: ReturnType<typeof pick>[]): Promise<void> {
+  await page.getByTestId('chat-attach-input').setInputFiles(files);
+  await expect(attached(page), 'приложены не все файлы').toHaveCount(files.length);
+  await expect(page.locator('[data-testid="chat-attachment"][data-state="uploading"]'), 'файлы не загрузились').toHaveCount(0, { timeout: 20_000 });
+}
+
+test('Т16.11, Т04.05: файл, приложенный на экране чата, уходит в сообщении и без слов, остаётся после перезагрузки и скачивается со своей страницы теми же байтами', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  await masterWithStub(page, browser, stubA, FAST_MODEL);
+  const chatId = await createChatApi(page);
+  await page.goto(chatPage(chatId));
+  const file = pick(`Экран ${rand()}.txt`);
+  await attach(page, [file]);
+  await page.getByTestId('chat-send').click();
+  const said = messages(page, 'person').last().getByTestId('chat-message-file');
+  await expect(said, 'в отправленном сообщении нет файла').toContainText(file.name, { timeout: 10_000 });
+  await expect(attached(page), 'после отправки файл остался в поле').toHaveCount(0);
+  await expect(messages(page, 'agent').last(), 'на сообщение без слов нет ответа').toHaveAttribute('data-status', 'done', { timeout: 30_000 });
+  await page.reload();
+  await expect(said, 'после перезагрузки файла в сообщении нет').toContainText(file.name, { timeout: 15_000 });
+  await expect(said, 'файл в сообщении не готов').toHaveAttribute('data-state', 'ready', { timeout: 60_000 });
+  const id = await said.getAttribute('data-id');
+  await said.click();
+  await expect(page.getByTestId('thing-page'), 'файл из сообщения не открыл свою страницу').toHaveAttribute('data-id', id ?? '', { timeout: 15_000 });
+  await expect(page.getByTestId('thing-title'), 'на странице не тот файл').toContainText(file.name);
+  const [download] = await Promise.all([page.waitForEvent('download', { timeout: 10_000 }), page.getByTestId('file-download').click()]);
+  expect(readFileSync(await download.path()).equals(file.buffer), 'скачанные байты отличаются от приложенных').toBe(true);
+});
+
+test('Т04.05: пустой и одиннадцатый файл не прикладываются — причина на экране, сообщение не ушло; убранный крестиком файл не отправляется', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  await masterWithStub(page, browser, stubA, FAST_MODEL);
+  const chatId = await createChatApi(page);
+  await page.goto(chatPage(chatId));
+  const error = page.getByTestId('chat-attach-error');
+  await page.getByTestId('chat-attach-input').setInputFiles([pick('пустой.txt', '')]);
+  await expect(error, 'пустой файл: на экране нет причины').toBeVisible();
+  await expect(error).toHaveAttribute('data-error', /.+/);
+  await page.reload();
+  await attach(page, Array.from({ length: 10 }, (_, i) => pick(`файл-${i + 1}.txt`)));
+  await page.getByTestId('chat-attach-input').setInputFiles([pick('файл-11.txt')]);
+  await expect(error, 'одиннадцатый файл: на экране нет причины').toBeVisible();
+  await expect(attached(page), 'приложено больше десяти файлов').toHaveCount(10);
+  expect((await readAllMessages(page, chatId)).length, 'отказ в приложении отправил сообщение').toBe(0);
+
+  const dropped = attached(page).filter({ hasText: 'файл-3.txt' });
+  const id = await dropped.getAttribute('data-id');
+  await dropped.getByTestId('chat-attachment-remove').click();
+  await expect(attached(page), 'крестик не убрал файл').toHaveCount(9);
+  await page.getByTestId('chat-send').click();
+  await expect(messages(page, 'person').last().getByTestId('chat-message-file'), 'отправлены не те файлы').toHaveCount(9, { timeout: 10_000 });
+  await expect.poll(async () => (await browserFetch(page, fileApi(id ?? ''))).status, { message: 'убранный файл остался в базе' }).toBe(404);
+});
+
+test('Т17.14, Т17.24, Т17.08: файл отправляется, не дожидаясь обработки, и становится готовым; пойманный — только «не загрузился», без слов о проверке, а Мастеру пришло событие', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  const { conn } = await masterWithKey(page, browser);
+  await asGrantee(browser, async (other, email) => {
+    await shareWith(page, conn.id, email);
+    const seen = await seenEvents(page);
+    const chatId = await createChatApi(other);
+    await other.goto(chatPage(chatId));
+    const [good, bad] = [pick(`Отчёт ${rand()}.txt`), pick(`Письмо ${rand()}.txt`, eicar())];
+    await attach(other, [good, bad]);
+    await other.getByTestId('chat-send').click();
+    const last = messages(other, 'person').last();
+    await expect(last, 'сообщение с файлами в обработке не ушло').toBeVisible({ timeout: 10_000 });
+    await expect(last.getByTestId('chat-message-file').filter({ hasText: good.name }), 'чистый файл не стал готовым').toHaveAttribute('data-state', 'ready', { timeout: 60_000 });
+    await expect(last.getByTestId('chat-message-file-failed'), 'пойманный файл не показан как «не загрузился»').toHaveCount(1, { timeout: 60_000 });
+    await expect(messages(other, 'agent').last(), 'ответа на сообщение нет').toHaveAttribute('data-status', 'done', { timeout: 30_000 });
+    const shown = await other.getByTestId('chat-page').innerText();
+    expect(shown.match(TELLS)?.[0], 'на экране загрузившего слова о проверке').toBeUndefined();
+    await oneEvent(page, 'security.file-blocked', seen, 'файл закрыт проверкой');
+  });
+});
+
+test('Т16.12: модель не приняла файл — ответ на месте, под ним назван файл, и после перезагрузки тоже', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  await masterWithStub(page, browser, stubA, FAST_MODEL);
+  const chatId = await createChatApi(page);
+  const file = await uploadOk(page, chatId, `Фото ${rand()}.txt`, Buffer.from('не ушло'));
+  await askWithFiles(page, chatId, marker('что на фото'), [file.id]);
+  // Заглушка — «совместимый» поставщик, вложений ему не отправляют и отказа на них нет. Сам отказ поставщика проверяет
+  // разработчик (5.4), здесь — экран: подставляем в ответ сервера файл, который модель не приняла.
+  await page.route(
+    (url) => url.pathname === chatMessagesApi(chatId),
+    async (route) => {
+      const res = await route.fetch();
+      const body = (await res.json()) as { messages: Array<{ role: string; filesNotSent?: string[] }> };
+      for (const m of body.messages) if (m.role === 'agent') m.filesNotSent = [file.id];
+      await route.fulfill({ response: res, json: body });
+    },
+  );
+  for (const when of ['сразу', 'после перезагрузки']) {
+    await page.goto(chatPage(chatId));
+    const note = messages(page, 'agent').last().getByTestId('chat-message-files-not-sent');
+    await expect(note, `${when}: под ответом не сказано, что файл не ушёл`).toContainText(file.name, { timeout: 15_000 });
+    await expect(note).toHaveAttribute('data-ids', new RegExp(file.id));
+    await expect(messages(page, 'agent').last(), `${when}: ответа нет`).toHaveAttribute('data-status', 'done');
+  }
+});
+
+test('Т14.04, Т04.05: в чате уведомлений нет скрепки', async ({ browser, page }) => {
+  await masterWithStub(page, browser, stubA, FAST_MODEL);
+  await page.goto(chatPage(await createChatApi(page)));
+  await expect(page.getByTestId('chat-attach'), 'в рабочем чате нет скрепки').toBeVisible({ timeout: 15_000 });
+  await page.goto(chatPage((await noticeHome(page)).chatId));
+  await expect(page.getByTestId('chat-page'), 'чат уведомлений не открылся').toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('chat-attach'), 'в чате уведомлений есть скрепка').toHaveCount(0);
+});
+
+test('Т04.31, Т04.05: на телефоне 390 px по-украински поле с тремя файлами, страница файла и «нет доступа» — без боковой прокрутки', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { conn } = await masterWithKey(page, browser);
+  const made = await browserFetch(page, THINGS_API, { method: 'POST', ...json({ kind: 'artifact', title: `Закрытая вещь с длинным названием ${rand()}`, visibility: 'public' }) });
+  expect(made.status, 'вещь не создана').toBe(201);
+  await asGrantee(browser, async (other, email) => {
+    await shareWith(page, conn.id, email);
+    await other.setViewportSize({ width: 390, height: 844 });
+    // Язык подменяем в ответе только этой вкладке: приглашённый общий для соседних файлов тестов.
+    await other.route('**/api/me', async (route) => {
+      const res = await route.fetch();
+      await route.fulfill({ response: res, json: { ...((await res.json()) as object), language: 'uk' } });
+    });
+    const narrow = async (where: string) => {
+      await expect.poll(() => other.evaluate(() => document.documentElement.lang), { message: `${where}: страница не по-украински` }).toBe('uk');
+      await expectNoSideScroll(other, where);
+    };
+    await other.goto(chatPage(await createChatApi(other)));
+    await attach(other, [1, 2, 3].map((i) => pick(`Довга назва файла для перевірки ${i} ${rand()}.txt`)));
+    const [send, nav] = [await other.getByTestId('chat-send').boundingBox(), await other.getByTestId('mobile-nav').boundingBox()];
+    expect(send!.y + send!.height, 'кнопка отправки под нижней полосой').toBeLessThanOrEqual(nav!.y + 1);
+    await narrow('поле с тремя файлами');
+    await other.goto(thingPage((await attached(other).first().getAttribute('data-id')) ?? ''));
+    await expect(other.getByTestId('thing-page'), 'страница файла не открылась').toBeVisible({ timeout: 15_000 });
+    await narrow('страница файла');
+    await other.goto(thingPage(parse<{ id: string }>(made).id));
+    await expect(other.getByTestId('no-access'), 'нет экрана «нет доступа»').toBeVisible({ timeout: 15_000 });
+    await narrow('«нет доступа»');
+  });
 });
