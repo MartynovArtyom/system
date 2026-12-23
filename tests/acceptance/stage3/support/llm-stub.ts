@@ -84,8 +84,15 @@ export type LlmStub = {
   baseUrl: string;
   port: number;
   calls: StubCall[];
-  /** Запросы ответа (chat/completions). */
-  completions(): StubCall[];
+  /** Запросы ответа. Запросов пересказа здесь нет: с 3.25 новый чат запускает пересказ прежних (#257, 7945852979),
+   *  и он приходит к заглушке в любой момент чужого теста. */
+  completions: () => StubCall[];
+  /** Запросы пересказа (системная подсказка начинается с SUMMARY_SYSTEM_PREFIX; у известных семейств перед ней заголовок «# Task»). */
+  summaries: () => StubCall[];
+  /** Запросы ответа и пересказа по порядку прихода. */
+  allCompletions: () => StubCall[];
+  /** Пауза между кусками пересказа, мс; 0 — без пауз. */
+  slowSummaries: (stepMs: number) => void;
   /** Отказ на каждый следующий запрос ответа; null — снять. */
   failCompletions(kind: StubFailure | null, options?: { afterMs?: number }): void;
   /** Убрать модель у поставщика: её нет в списке, запрос к ней — 404 model_not_found. */
@@ -149,6 +156,9 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(text);
 }
 
+const isCompletion = (c: StubCall) => c.path.replace(/\/+$/, '') === '/v1/chat/completions';
+const isSummary = (c: StubCall) => messageText(c.messages.find((m) => m.role === 'system')?.content).replace(/^# Task\n/, '').startsWith(SUMMARY_SYSTEM_PREFIX);
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function sendFailure(res: ServerResponse, kind: Exclude<StubFailure, 'no-finish'>): void {
@@ -170,6 +180,7 @@ export async function startLlmStub(): Promise<LlmStub> {
   let modelsFailing: Exclude<StubFailure, 'no-finish'> | null = null;
   let failing: StubFailure | null = null;
   let failAfterMs = 0;
+  let summaryStepMs = 0;
   let finishReason: 'stop' | 'length' | 'content_filter' = 'stop';
   const dropped = new Set<string>();
   const extra = new Set<string>();
@@ -271,8 +282,7 @@ export async function startLlmStub(): Promise<LlmStub> {
         return;
       }
       const lastUser = last?.role === 'tool' ? last : [...call.messages].reverse().find((m) => m.role === 'user');
-      const system = call.messages.find((m) => m.role === 'system');
-      const summary = messageText(system?.content).startsWith(SUMMARY_SYSTEM_PREFIX);
+      const summary = isSummary(call);
       const cut = failing === 'no-finish';
       const slowSteps = stepsOf.get(model);
       const pieces = cut
@@ -305,7 +315,9 @@ export async function startLlmStub(): Promise<LlmStub> {
       for (const piece of pieces) {
         if (call.aborted || res.destroyed) return;
         res.write(chunk({ content: piece }, null));
-        if (slowSteps !== undefined) await sleep(SLOW_STEP_MS);
+        if (summary) {
+          if (summaryStepMs) await sleep(summaryStepMs);
+        } else if (slowSteps !== undefined) await sleep(SLOW_STEP_MS);
       }
       if (call.aborted || res.destroyed) return;
       if (cut) {
@@ -335,7 +347,12 @@ export async function startLlmStub(): Promise<LlmStub> {
     baseUrl: `http://${hostForSystem()}:${port}/v1`,
     port,
     calls,
-    completions: () => calls.filter((c) => c.path.replace(/\/+$/, '') === '/v1/chat/completions'),
+    completions: () => calls.filter((c) => isCompletion(c) && !isSummary(c)),
+    summaries: () => calls.filter((c) => isCompletion(c) && isSummary(c)),
+    allCompletions: () => calls.filter(isCompletion),
+    slowSummaries: (stepMs) => {
+      summaryStepMs = stepMs;
+    },
     failCompletions: (kind, options) => {
       failing = kind;
       failAfterMs = options?.afterMs ?? 0;
