@@ -65,7 +65,7 @@ export interface MemoryRecord {
   readonly text: string;
 }
 
-export type MemoryError = 'not-found' | 'forbidden' | 'bad-summary';
+export type MemoryError = 'not-found' | 'forbidden' | 'bad-summary' | 'replaced';
 export type MemoryResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: MemoryError };
 
 /** Кто читает запись через инструмент: человек чата и агент, от чьего имени идёт вызов (для журнала). */
@@ -243,7 +243,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     while (left > 0) {
       const page: pg.QueryResult<{ seq: string; role: string; sealed: Buffer | null; parts: unknown }> = await pool.query(
         `SELECT m."seq", m."role", m."sealed", m."parts" FROM "chat_message" m
-          WHERE m."chatId" = $1 AND m."role" IN ('person', 'agent') AND m."status" <> 'streaming' AND ($2::bigint IS NULL OR m."seq" < $2::bigint)
+          WHERE m."chatId" = $1 AND m."replacedBy" IS NULL AND m."role" IN ('person', 'agent') AND m."status" <> 'streaming' AND ($2::bigint IS NULL OR m."seq" < $2::bigint)
           ORDER BY m."seq" DESC LIMIT $3`,
         [chat.id, before, MEMORY_LIMITS.recordPage],
       );
@@ -317,6 +317,12 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         if (!chat || chat.ownerId !== actor.id) {
           await client.query('ROLLBACK');
           return { ok: false, error: 'not-found' };
+        }
+        // Пока пересказывали, последнюю пару заменили новой отправкой (6.48): такой пересказ захватил то, чего в чате уже нет.
+        const gone = await client.query('SELECT 1 FROM "chat_message" WHERE "chatId" = $1 AND "seq" = $2 AND "replacedBy" IS NOT NULL', [chat.id, input.uptoSeq]);
+        if (gone.rows.length > 0) {
+          await client.query('ROLLBACK');
+          return { ok: false, error: 'replaced' };
         }
         // Пересказ не уходит назад: более старый (гонка двух пересказов) не заменяет новый.
         await client.query(
@@ -392,7 +398,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
            LEFT JOIN "chat_summary" s ON s."chatId" = c."id"
            LEFT JOIN LATERAL (
              SELECT m."sealed", m."parts" FROM "chat_message" m
-              WHERE s."chatId" IS NULL AND m."chatId" = c."id" AND m."role" = 'person' ORDER BY m."seq" LIMIT 1
+              WHERE s."chatId" IS NULL AND m."chatId" = c."id" AND m."role" = 'person' AND m."replacedBy" IS NULL ORDER BY m."seq" LIMIT 1
            ) f ON true
           WHERE c."ownerId" = $1 AND ($2::uuid IS NULL OR c."id" <> $2::uuid) AND ($4::boolean OR NOT c."personal")
             AND NOT t."system" AND (s."chatId" IS NOT NULL OR f."sealed" IS NOT NULL OR f."parts" IS NOT NULL)
@@ -458,7 +464,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
           WHERE c."ownerId" = $1 AND ($2::uuid IS NULL OR c."id" <> $2::uuid) AND NOT t."system"
             AND (SELECT count(*) FROM (
                   SELECT 1 FROM "chat_message" m
-                   WHERE m."chatId" = c."id" AND m."seq" > coalesce(s."uptoSeq", 0) AND (m."role" = 'person' OR (m."role" = 'agent' AND m."status" = 'done'))
+                   WHERE m."chatId" = c."id" AND m."replacedBy" IS NULL AND m."seq" > coalesce(s."uptoSeq", 0) AND (m."role" = 'person' OR (m."role" = 'agent' AND m."status" = 'done'))
                    LIMIT $3) n) >= $3
           ORDER BY coalesce(c."lastMessageAt", c."createdAt") DESC, c."id" LIMIT $4`,
         [actor.id, except, options.minMessages, options.limit],

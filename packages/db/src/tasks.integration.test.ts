@@ -469,6 +469,28 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
     expect(await waits()).toBe(false);
   });
 
+  it('человек отправил запрос заново (6.48): «дано» ссылается на новое сообщение; пересланное — только если текст тот же', async () => {
+    for (const same of [true, false]) {
+      const chatId = await newChat(true);
+      const text = 'Ответь. Он пишет: привет всем';
+      const t = await turn(chatId, text);
+      const forwarded = [{ start: 'привет', end: 'всем' }];
+      expect(await tasks.change(alice, chatId, { ...t, seen: new Map(), reading, changes: [{ op: 'open', aim: 'a', forwarded }] })).toMatchObject({ ok: true });
+      await chats.updateMessage(alice, t.answerId, { status: 'done', parts: [{ type: 'text', text: 'плохо' }] });
+      const next = same ? text : 'Ответь иначе';
+      const put = await chats.replaceLast(alice, chatId, { answerId: t.answerId, edited: !same, person: { role: 'person', parts: [{ type: 'text', text: next }] }, agent: { role: 'agent', status: 'streaming', parts: [] } });
+      if (!put.ok) throw new Error(put.error);
+      const now = { messageId: put.value.person.id, answerId: put.value.agent.id };
+      const [task] = await current(chatId);
+      expect(task?.messages).toMatchObject([{ id: now.messageId, text: next }]);
+      expect(task?.doc.given.messages).toEqual([now.messageId]);
+      expect(task?.doc.given.forwarded.map((f) => f.messageId)).toEqual(same ? [now.messageId] : []);
+      // Следующая запись хранит уже новое сообщение, и добавить его ещё раз нельзя.
+      expect(await tasks.change(alice, chatId, { ...now, seen: seenOf(await current(chatId)), reading, changes: [{ op: 'fill', node: 'T1', deliverable: 'b' }] })).toMatchObject({ ok: true });
+      expect((await current(chatId))[0]?.doc.given.messages).toEqual([now.messageId]);
+    }
+  });
+
   it('удаляется вместе с чатом', async () => {
     const chatId = await newChat(true);
     await tasks.change(alice, chatId, { ...(await turn(chatId, 'x')), seen: new Map(), reading, changes: [{ op: 'open' }] });

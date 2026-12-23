@@ -257,6 +257,8 @@ export {
   type MessagePage,
   type MessagePart,
   type MessagePatch,
+  type MessageRef,
+  type Replacement,
   type MessageRole,
   FILE_UNREAD_REASONS,
   type FileUnread,
