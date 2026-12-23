@@ -13,6 +13,8 @@ MARK="${SANDBOX_MARK:-/etc/system/sandbox-ok}"
 LOG="${SANDBOX_LOG:-/var/log/system-sandbox-check.log}"
 LOCK="${SYSTEM_ROOT:-/srv/system}/deploy.lock"
 MEMINFO="${MEMINFO:-/proc/meminfo}"
+MIN_COMPOSE=5 # Compose 2 раскрывает env_file: check-compose.sh откажет на выкатке любой версии
+MIN_DOCKER=28 # старее не проверялось
 MIN_FREE_MB=1500 # предел исполнителя, не строка ТЗ: песочнице 768 МБ, остальное — запас сайту и сборке образа
 
 skip() { echo "Замер не запускался: $1"; echo 'Сайт работает как раньше.'; exit 0; }
@@ -21,7 +23,17 @@ ours() { docker ps --all --quiet --filter label=com.docker.compose.project=syste
 # Когда запущен каждый контейнер Системы и сколько раз перезапускался.
 state() { local ids; ids="$(ours)"; [[ -z "$ids" ]] || docker inspect --format '{{.Id}} {{.State.StartedAt}} {{.RestartCount}}' $ids | sort; }
 
+# Номер версии и ничего больше. Нет программы или ответ непонятен — «не определена».
+number() { local v; v="$("$@" 2>/dev/null | sed -nE '1s/^v?([0-9]+(\.[0-9]+)+).*/\1/p')" || true; echo "${v:-не определена}"; }
+old() { [[ ! "$1" =~ ^([0-9]+)\. ]] || (( BASH_REMATCH[1] < $2 )); }
+
 echo 'Замер песочницы'
+docker_v="$(number docker info --format '{{.ServerVersion}}')"
+compose_v="$(number docker compose version --short)"
+runsc_v="$(runsc --version 2>/dev/null | sed -nE '1s/.*(release-[0-9.]+).*/\1/p')" || true
+echo "Docker: $docker_v. Compose: $compose_v. gVisor: ${runsc_v:-не определена}"
+! old "$docker_v" "$MIN_DOCKER" || skip "Docker ниже нужной версии: $docker_v, нужна $MIN_DOCKER или новее"
+! old "$compose_v" "$MIN_COMPOSE" || skip "Compose ниже нужной версии: $compose_v, нужна $MIN_COMPOSE или новее"
 [[ "$sha" =~ ^[0-9a-f]{40}$ ]] && docker image inspect "system:$sha" >/dev/null 2>&1 \
   || skip 'эта версия ещё не развёрнута. Повторите setup.sh после выкатки'
 why="$(bash "$here/runsc-check.sh")" || skip "$why"
@@ -48,8 +60,7 @@ sampler=$!
 
 echo "Версия: $sha"
 echo "Процессор: $(uname -m), ядер $(nproc). Ядро Linux: $(uname -r)"
-echo "cgroup: v$(docker info --format '{{.CgroupVersion}}'). Docker: $(docker info --format '{{.ServerVersion}}')"
-echo "gVisor: $(runsc --version | sed -nE '1s/.*(release-[0-9.]+).*/\1/p')"
+echo "cgroup: v$(docker info --format '{{.CgroupVersion}}')"
 echo "Память сервера: $(awk '$1 == "MemTotal:" {print int($2 / 1024)}' "$MEMINFO") МБ, свободно до замера: $before_mb МБ"
 ids="$(ours)"
 if [[ -n "$ids" ]]; then

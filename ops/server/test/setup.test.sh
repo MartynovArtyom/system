@@ -265,7 +265,8 @@ case "$*" in
   "image inspect system:"*) [[ ! -f "$T/no-image" ]] ;;
   'info --format {{json .Runtimes}}') echo '{"runc":{},"runsc":{}}' ;;
   'info --format {{.CgroupVersion}}') echo 2 ;;
-  'info --format {{.ServerVersion}}') echo 29.9.3 ;;
+  'info --format {{.ServerVersion}}') cat "$T/docker-version" ;;
+  'compose version --short') [[ -f "$T/compose-version" ]] && cat "$T/compose-version" ;;
   'ps --all --quiet --filter label=com.docker.compose.project=system') echo c1 ;;
   'inspect --format {{.Id}} {{.State.StartedAt}} {{.RestartCount}} c1') cat "$T/state" ;;
   'inspect --format {{index .Config.Labels "com.docker.compose.service"}} c1') echo db ;;
@@ -277,7 +278,7 @@ esac
 EOF
 chmod +x "$T/bin/"*
 good_run() {
-  echo 0 > "$T/run-code"; echo 'c1 раньше 0' > "$T/state"; echo 20261223.0 > "$T/runsc-version"; rm -f "$T"/{no-image,build-fails,restart-in-run}
+  echo 0 > "$T/run-code"; echo 'c1 раньше 0' > "$T/state"; echo 20261223.0 > "$T/runsc-version"; echo 29.9.3 > "$T/docker-version"; echo v5.8.1 > "$T/compose-version"; rm -f "$T"/{no-image,build-fails,restart-in-run}
   printf 'MemTotal: 4000000 kB\nMemAvailable: 2097152 kB\n' > "$T/meminfo"
   cat > "$T/run-output" <<'EOF'
   от постановки до итога 812 мс, код 140 мс
@@ -296,14 +297,14 @@ measure() { # measure <ожидаемый код>
   local rc=0; : > "$T/log"
   SANDBOX_MARK="$T/mark" SANDBOX_LOG="$T/check.log" SYSTEM_ROOT="$T/root" MEMINFO="$T/meminfo" bash "$S/sandbox-check.sh" "$SHA" > "$T/out" 2>&1 || rc=$?
   [[ "$rc" == "$1" ]] || fail "sandbox-check: код $rc, ждали $1"
-  grep -Eq 'docker (rm|stop|restart|kill|compose|update|exec|volume)' "$T/log" && fail 'замер трогает контейнеры'
+  grep -Eq 'docker (rm|stop|restart|kill|compose [^v]|update|exec|volume)' "$T/log" && fail 'замер трогает контейнеры'
   grep -Eq 'secret-site|KEY-IN-LOG|10\.20\.30|ivan|server-name|://|@' "$T/out" && fail 'в вывод замера попало лишнее'
   return 0
 }
 says() { grep -qF -- "$1" "$T/out" || fail "в выводе замера нет: $1"; }
 idle() { grep -Eq 'docker (build|run)|^run ' "$T/log" && fail "$1: замер всё же шёл"; [[ "$(cat "$T/mark" 2>/dev/null)" == "$2" ]] || fail "$1: отметка изменилась"; ok "замер: $1"; }
 rm -f "$T/mark"; good_run; measure 0
-for line in 'cgroup: v2. Docker: 29.9.3' 'gVisor: release-20261223.0' 'Память сервера: 3906 МБ, свободно до замера: 2048 МБ' '  db: 70MiB' \
+for line in 'Docker: 29.9.3. Compose: 5.8.1. gVisor: release-20261223.0' 'cgroup: v2' 'Память сервера: 3906 МБ, свободно до замера: 2048 МБ' '  db: 70MiB' \
     'Первый запуск: 812 мс от постановки до итога, сам код 140 мс' 'Таблица 14 МБ и книга Excel: 2100 мс' 'Запрос данных из кода: медиана 5.1 мс, худший 40.2 мс' \
     'Меньше всего свободной памяти за время замера: 2048 МБ' 'Контейнеры Системы: не перезапускались' 'Проверки: 24 из 24' 'Итог: песочница годится, отметка стоит'; do says "$line"; done
 [[ -s "$T/mark" && "$(stat -c '%a' "$T/mark" "$T/check.log" | xargs)" == '644 600' ]] || fail 'отметка или права журнала'
@@ -317,6 +318,9 @@ echo old > "$T/mark"
 good_run; printf 'MemTotal: 4000000 kB\nMemAvailable: 1535000 kB\n' > "$T/meminfo"; measure 0; says 'свободно 1499 МБ памяти, нужно 1500'; idle 'мало памяти, ничего не собирается' old
 good_run; touch "$T/no-image"; measure 0; says 'эта версия ещё не развёрнута'; idle 'версия не развёрнута' old
 good_run; echo 20261116.0 > "$T/runsc-version"; measure 0; says 'нужен gVisor не старше 20261130'; idle 'старый gVisor' old
+good_run; echo 2.38.2 > "$T/compose-version"; measure 0; says 'Compose: 2.38.2.'; says 'Compose ниже нужной версии: 2.38.2, нужна 5 или новее'; idle 'старый Compose назван' old
+good_run; rm "$T/compose-version"; measure 0; says 'Compose ниже нужной версии: не определена'; idle 'Compose не ответил' old
+good_run; echo 27.5.1 > "$T/docker-version"; measure 0; says 'Docker ниже нужной версии: 27.5.1, нужна 28 или новее'; idle 'старый Docker назван' old
 bad_measure() { measure 1; says 'Итог: НЕ ПРОШЛО'; [[ ! -e "$T/mark" ]] || fail "$1: отметка осталась"; ok "замер: $1, отметка снята"; echo old > "$T/mark"; }
 good_run; sed -i 's/pass 24/pass 23/' "$T/run-output"; bad_measure 'прошли не все проверки'
 good_run; sed -i '/ℹ/d' "$T/run-output"; bad_measure 'проверки не посчитаны'
