@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
 import { buildRequest, FILE_IS_DATA, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_READABLE, FILE_REFUSED, SUMMARY_MARK, SUMMARY_OUTPUT_UNITS } from './prompt.js';
-import { COMPRESS, RECORD_NOT_FOUND, TOOL_ROUNDS, windowStart } from './memory.js';
+import { COMPRESS, PREVIOUS_CHATS, RECORD_NOT_FOUND, TOOL_ROUNDS, windowStart } from './memory.js';
 import {
   PersonalClosedError,
   periodOf,
@@ -1574,7 +1574,18 @@ class FakeMemory implements Memory {
   async openFile(): Promise<ReadableFile | null> {
     return null;
   }
+  async chatsToSummarize(actor: JournalActor, o: { exceptChatId?: string; minMessages: number; limit: number }): Promise<string[]> {
+    const fresh = (id: string) =>
+      store.messages.filter((m) => m.chatId === id && m.seq > (this.summaries.get(id)?.uptoSeq ?? 0) && (m.role === 'person' || m.status === 'done')).length;
+    return store.chats
+      .filter((c) => c.ownerId === actor.id && c.id !== o.exceptChatId && fresh(c.id) >= o.minMessages)
+      .map((c) => c.id)
+      .reverse()
+      .slice(0, o.limit);
+  }
 }
+/** Кому поставлено задание пересказа прежних чатов (3.25). */
+let queued: string[] = [];
 
 let memory: FakeMemory;
 /** На сколько часы сервера впереди настоящих (withMemory): длинная переписка не упирается в 30 отправок в минуту. */
@@ -1583,9 +1594,10 @@ let ahead = 0;
 /** Пересобрать сервер чата с памятью (beforeEach строит без неё). */
 async function withMemory(): Promise<void> {
   memory = new FakeMemory();
+  queued = [];
   ahead = 0;
   await new Promise<void>((r) => server.close(() => r()));
-  chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, memory, now: () => Date.now() + ahead, pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
+  chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, memory, queuePrevious: async (a) => void queued.push(a.id), now: () => Date.now() + ahead, pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
   server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -1626,6 +1638,204 @@ async function seedLong(chatId: string, count: number, size: number, fact: strin
     expect(r.ok).toBe(true);
   }
 }
+
+describe('прежние чаты и один пересказ за раз (3.25; Т05.24, Т07.01)', () => {
+  beforeEach(withMemory);
+  const stop = async (chatId: string) => expect((await post(ALICE, `/api/chats/${chatId}/stop`, {})).status).toBe(200);
+  const runPrevious = () => chats.summarizePrevious(ALICE_ACTOR, new AbortController().signal);
+  const summaryRequests = () => models.requests.filter((q) => q.system.includes(SUMMARY_MARK));
+  const until = async (ready: () => boolean) => {
+    for (let i = 0; i < 200 && !ready(); i++) await sleep(5);
+    expect(ready()).toBe(true);
+  };
+
+  it('новый чат: задание одно на человека и только если есть что пересказать', async () => {
+    const first = await claudeChat();
+    await chats.idle();
+    expect(queued).toEqual([]);
+    await seedLong(first, 4, 100, 'поставщик — Nordwind');
+    await claudeChat();
+    await claudeChat();
+    await chats.idle();
+    expect(queued).toEqual(['alice']);
+    // Сам ответ и создание чата модель пересказом не нагружают: он идёт заданием.
+    expect(models.requests).toEqual([]);
+    await runPrevious();
+    expect(summaryRequests()).toHaveLength(1);
+    // Повторно — только когда накопится ещё 4 сообщения.
+    await claudeChat();
+    await chats.idle();
+    await runPrevious();
+    expect(queued).toEqual(['alice']);
+    expect(summaryRequests()).toHaveLength(1);
+    await seedLong(first, 4, 100, 'новый поставщик — Südwind');
+    await claudeChat();
+    await chats.idle();
+    expect(queued).toEqual(['alice', 'alice']);
+    await runPrevious();
+    expect(allText(must(summaryRequests()[1]))).toContain('Previous summary:');
+    expect(allText(must(summaryRequests()[1]))).not.toContain('Nordwind');
+  });
+
+  it('пересказ прежнего чата — моделью этого чата до последнего сообщения, расход — на последний его ответ', async () => {
+    const chatId = await claudeChat();
+    await seedLong(chatId, 4, 100, 'поставщик — Nordwind');
+    models.scripts = [answer('Поставщик — Nordwind.')];
+    await runPrevious();
+    expect(models.opened).toEqual(['conn-b']);
+    expect(memory.puts).toEqual([{ chatId, uptoSeq: 4, text: 'Поставщик — Nordwind.' }]);
+    const last = must(store.messages.filter((m) => m.chatId === chatId && m.role === 'agent').at(-1));
+    expect(models.recorded.map((e) => e.messageId)).toEqual([last.id]);
+  });
+
+  it(`за раз не больше ${PREVIOUS_CHATS.perRun} чатов; отказ модели не повторяется в том же задании`, async () => {
+    for (let i = 0; i < 7; i++) await seedLong(await claudeChat(), 4, 100, `чат ${i}`);
+    await chats.idle();
+    models.scripts = [answer('', { type: 'error', reason: 'provider-unavailable' })];
+    await runPrevious();
+    expect(models.requests).toHaveLength(PREVIOUS_CHATS.perRun);
+    expect(memory.puts).toHaveLength(PREVIOUS_CHATS.perRun - 1);
+  });
+
+  it('длинный прежний чат идёт до 60 000 знаков за раз, остальное — в следующий раз', async () => {
+    const chatId = await claudeChat();
+    await seedLong(chatId, 30, 3_000, 'поставщик — Nordwind');
+    await runPrevious();
+    expect(models.requests).toHaveLength(1);
+    expect(memory.puts.map((x) => x.uptoSeq)).toEqual([20]);
+    await runPrevious();
+    expect(memory.puts.map((x) => x.uptoSeq)).toEqual([20, 30]);
+  });
+
+  it('лимит трат достигнут, хранилище заперто, модели нет — запросов нет', async () => {
+    const chatId = await claudeChat();
+    await seedLong(chatId, 4, 100, 'поставщик — Nordwind');
+    models.limit = { amount: 1, period: 'month' };
+    models.recorded = [{ target: { connectionId: 'conn-b', provider: 'anthropic', model: 'model-b' }, messageId: 'm', usage: null, inputChars: 1, outputChars: 1, refusedBeforeStream: false, at: new Date() }];
+    await runPrevious();
+    models.limit = null;
+    models.locked = true;
+    await runPrevious();
+    models.locked = false;
+    store.chats = store.chats.map((c) => ({ ...c, connectionId: null }));
+    await runPrevious();
+    expect(models.requests).toEqual([]);
+    expect(memory.puts).toEqual([]);
+  });
+
+  it('последний ответ ещё не записан в базу — прежний чат пропущен, записан — пересказан вместе с ним (3.24, #256 7976557609)', async () => {
+    const chatId = await claudeChat();
+    await seedLong(chatId, 4, 100, 'поставщик — Nordwind');
+    let release = (): void => undefined;
+    const gate = new Promise<void>((r) => (release = r));
+    const real = store.updateMessage.bind(store);
+    store.updateMessage = async (actor, id, patch) => {
+      if (patch.status !== undefined) await gate;
+      return real(actor, id, patch);
+    };
+    models.scripts = [answer('Теперь Südwind.')];
+    await readAll(chatId, (await send(chatId, 'Кто теперь?')).agent.id);
+    await runPrevious();
+    expect(summaryRequests()).toEqual([]);
+    release();
+    await chats.idle();
+    await runPrevious();
+    expect(summaryRequests()).toHaveLength(1);
+    expect(allText(must(summaryRequests()[0]))).toContain('Теперь Südwind.');
+  });
+
+  it('продолжили прежний чат, пересказанный до конца, — последние сообщения идут слово в слово, начало запроса не сдвигается', async () => {
+    const chatId = await claudeChat();
+    await seedLong(chatId, 30, 3_000, 'поставщик — Nordwind');
+    await runPrevious();
+    await runPrevious();
+    expect(must(memory.puts.at(-1)).uptoSeq).toBe(30);
+    models.requests = [];
+    for (const text of ['Продолжим?', 'И ещё раз?']) {
+      const sent = await send(chatId, text);
+      await readAll(chatId, sent.agent.id);
+      await chats.idle();
+    }
+    const [a, b] = models.requests;
+    expect(models.requests).toHaveLength(2);
+    expect(must(a).system).toContain('<history-summary>');
+    for (let seq = 18; seq <= 30; seq += 1) expect(allText(must(a))).toContain(`сообщение ${seq} `);
+    expect(allText(must(a))).not.toContain('сообщение 17 ');
+    expect(must(b).messages[0]).toEqual(must(a).messages[0]);
+  });
+
+  it('«Стоп», пока ответ ждёт свой пересказ: запрос оборван, не сохранён, расход записан, запрос ответа не ушёл', async () => {
+    const chatId = await claudeChat();
+    await seedLong(chatId, 30, 3_000, 'кодовое слово ZEBRA-17');
+    models.delayMs = 30;
+    models.scripts = [() => ({ chunks: Array.from({ length: 50 }, () => 'кусок '), end: DONE })];
+    const sent = await send(chatId, 'Какое было кодовое слово?');
+    await until(() => models.requests.length === 1);
+    await sleep(50);
+    await stop(chatId);
+    await chats.idle();
+    expect(models.aborted).toBeGreaterThan(0);
+    expect(models.requests).toHaveLength(1);
+    expect(memory.puts).toEqual([]);
+    const spent = models.recorded.filter((e) => e.messageId === sent.agent.id);
+    expect(must(spent[0]).usage).toMatchObject({ input: 10 });
+    // Сам ответ к модели не ходил: оценивать по знакам нечего.
+    expect(spent.slice(1).every((e) => e.inputChars === 0 && e.outputChars === 0)).toBe(true);
+    expect(must((await listed(chatId)).find((m) => m.id === sent.agent.id)).status).toBe('stopped');
+  });
+
+  it('пересказ уже идёт, а готового нет: ответ ждёт его, второго запроса нет; «Стоп» обрывает и начатый раньше', async () => {
+    const chatId = await claudeChat();
+    await seedLong(chatId, 30, 3_000, 'кодовое слово ZEBRA-17');
+    models.delayMs = 40;
+    models.scripts = [answer('Ранее: ZEBRA-17.'), answer('ZEBRA-17.')];
+    const job = runPrevious();
+    await until(() => models.requests.length === 1);
+    const sent = await send(chatId, 'Какое было кодовое слово?');
+    await readAll(chatId, sent.agent.id);
+    await job;
+    await chats.idle();
+    expect(summaryRequests()).toHaveLength(1);
+    expect(models.requests).toHaveLength(2);
+    expect(must(models.requests[1]).system).toContain('Ранее: ZEBRA-17.');
+
+    const other = await claudeChat();
+    await seedLong(other, 30, 3_000, 'другое слово');
+    models.requests = [];
+    memory.puts = [];
+    models.scripts = [() => ({ chunks: Array.from({ length: 50 }, () => 'кусок '), end: DONE })];
+    const again = runPrevious();
+    await until(() => models.requests.length === 1);
+    await send(other, 'Какое слово?');
+    await sleep(50);
+    await stop(other);
+    await Promise.all([again, chats.idle()]);
+    // Задание пошло дальше, к остатку первого чата; у остановленного — один оборванный запрос и ничего не сохранено.
+    expect(models.requests.filter((q) => allText(q).includes('другое слово'))).toHaveLength(1);
+    expect(memory.puts.filter((x) => x.chatId === other)).toEqual([]);
+  });
+
+  it('новое сообщение, пока после ответа обновляется пересказ: ответ сразу со старым, второго пересказа нет, «Стоп» его не трогает', async () => {
+    const chatId = await claudeChat();
+    await seedLong(chatId, 30, 3_000, 'кодовое слово ZEBRA-17');
+    await memory.putSummary(ALICE_ACTOR, chatId, { uptoSeq: 2, text: 'Старый пересказ: ZEBRA-17.', responder: { connectionId: 'conn-b', provider: 'anthropic', model: 'model-b' } });
+    memory.puts = [];
+    models.delayMs = 20;
+    const slow = (n: number, text: string) => () => ({ chunks: Array.from({ length: n }, () => text), end: DONE });
+    models.scripts = [slow(1, 'Первый.'), slow(30, 'новое '), slow(50, 'второй ')];
+    const one = await send(chatId, 'Раз?');
+    await readAll(chatId, one.agent.id);
+    await until(() => summaryRequests().length === 1);
+    const two = await send(chatId, 'Два?');
+    await until(() => models.requests.length === 3);
+    expect(must(models.requests[2]).system).toContain('Старый пересказ: ZEBRA-17.');
+    await stop(chatId);
+    await chats.idle();
+    expect(summaryRequests()).toHaveLength(1);
+    expect(memory.puts).toHaveLength(1);
+    expect(must((await listed(chatId)).find((m) => m.id === two.agent.id)).status).toBe('stopped');
+  });
+});
 
 describe('память чата: индекс и инструмент get_record (Т07.01–Т07.04, Т07.06, Т07.11)', () => {
   beforeEach(async () => {

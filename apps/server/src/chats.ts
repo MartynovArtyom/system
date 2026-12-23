@@ -4,6 +4,9 @@
 // (ModelGateway); здесь только HTTP, ход ответа в памяти сервера и пределы.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  KEYS_UNAVAILABLE,
+  PERSONAL_ABSENT,
+  PERSONAL_CLOSED,
   KEY_TROUBLES,
   FILE_LIMITS,
   MAX_AGENT_PROMPT,
@@ -16,6 +19,7 @@ import {
   type FilePart,
   type Chats,
   type JournalActor,
+  type JobQueue,
   type KeyTrouble,
   type LlmConnections,
   type Memory,
@@ -41,7 +45,9 @@ import {
   GET_RECORD,
   GET_RECORD_TOOL,
   historyAfter,
+  historyFrom,
   overThreshold,
+  PREVIOUS_CHATS,
   RECORD_NOT_FOUND,
   recordResult,
   refreshUpto,
@@ -510,6 +516,8 @@ export interface ChatRoutesOptions {
   readonly notificationsLimit?: RateLimiter;
   /** Файлы чата (5.2). Нет — сообщение с файлами не принимается, приложенные раньше уходят ссылкой. */
   readonly files?: ChatFiles | undefined;
+  /** Поставить задание «пересказать прежние чаты человека» (3.25). Нет — прежние чаты не пересказываются. */
+  readonly queuePrevious?: (actor: ChatActor) => Promise<void>;
   readonly now?: () => number;
   /** Подмена времён ожидания — только модульные тесты. */
   readonly pollWaitMs?: number;
@@ -521,6 +529,25 @@ export interface ChatRoutes {
   (req: IncomingMessage, res: ServerResponse, path: string, method: string): Promise<void>;
   /** Для тестов и остановки сервера: дождаться окончания всех идущих ответов. */
   idle(): Promise<void>;
+  /** Задание очереди (3.25): пересказать прежние чаты человека. */
+  summarizePrevious(actor: ChatActor, signal: AbortSignal): Promise<void>;
+}
+
+/** Вид задания очереди: пересказ прежних чатов человека (3.25). */
+export const PREVIOUS_CHATS_JOB = 'chats.summaries';
+
+/** Задание — до start() очереди; сам чат собирается позже, поэтому routes — функция. */
+export function definePreviousChatsJob(queue: JobQueue, routes: () => Promise<ChatRoutes>): void {
+  queue.define({
+    name: PREVIOUS_CHATS_JOB,
+    handler: async (run) => {
+      if (run.actor.kind !== 'person') return;
+      await (await routes()).summarizePrevious({ id: run.actor.id, email: run.actor.email }, run.signal);
+    },
+    // Отказ модели заданием не считается (не повторяется до следующего нового чата); повтор — только после сбоя сервера.
+    retryLimit: 1,
+    heartbeatSeconds: 30,
+  });
 }
 
 const ID = '([0-9A-Za-z-]{1,64})';
@@ -536,6 +563,29 @@ const AGENT_MODEL_RE = new RegExp(`^${AGENTS_API}/${ID}/model$`);
 const NOT_FOUND = { error: 'not-found' } as const;
 /** Чат уведомлений файлов не принимает (решение #250 7947105688). */
 const FILES_NOT_HERE = { error: 'files-not-here' } as const;
+
+/** Что пересказать: сообщения чата до upto; inputChars и maxChunks — пределы, если они меньше обычных COMPRESS. */
+interface SummaryWork {
+  readonly actor: ChatActor;
+  readonly chatId: string;
+  readonly target: ModelTarget;
+  readonly call: Run['call'];
+  /** Сообщение, на которое пишется расход. */
+  readonly messageId: string;
+  readonly upto: number;
+  readonly inputChars?: number;
+  readonly maxChunks?: number;
+}
+
+/** Пересказ чата в работе: чем оборвать и чем кончится. */
+interface Summarizing {
+  readonly abort: AbortController;
+  readonly done: Promise<SummaryText | null>;
+}
+interface SummaryText {
+  readonly text: string;
+  readonly uptoSeq: number;
+}
 
 /** Поле запроса, к которому относится отказ шва. */
 const FIELD: Partial<Record<ChatError, string>> = {
@@ -562,6 +612,9 @@ function ok<T>(r: ChatResult<T>): T {
 }
 
 const codeOf = (err: unknown): unknown => (err as { code?: unknown } | null)?.code;
+
+/** Личное сейчас не открыть: заперто, не создано или хранилище не отвечает. */
+const VAULT_CODES: ReadonlySet<unknown> = new Set([PERSONAL_CLOSED, PERSONAL_ABSENT, KEYS_UNAVAILABLE]);
 
 function allow(method: string, allowed: readonly string[]): void {
   if (!allowed.includes(method)) throw new HttpError(405, { error: 'method' }, { Allow: allowed.join(', ') });
@@ -669,6 +722,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   const unsaved = new Map<string, Run>();
   const waitingOf = new Map<string, number>();
   const active = new Set<Promise<void>>();
+  /** Чат → идущий пересказ (3.25, Т05.24): на чат один за раз. Сервер у установки один, после перезапуска запросов нет. */
+  const summarizing = new Map<string, Summarizing>();
+  /** Люди, у которых задание «пересказать прежние чаты» поставлено или идёт: второго не ставим. */
+  const previousQueued = new Set<string>();
 
   const inc = (m: Map<string, number>, k: string, d: number): void => {
     const v = (m.get(k) ?? 0) + d;
@@ -1212,41 +1269,60 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   }
 
   /**
+   * Начать пересказ чата, если он ещё не идёт (3.25); идёт — null, второго запроса нет. Кто начал, тот и ждёт done.
+   */
+  function startSummary(work: SummaryWork): Summarizing | null {
+    if (summarizing.has(work.chatId)) return null;
+    const abort = new AbortController();
+    const job: Summarizing = { abort, done: summarize(work, abort.signal).finally(() => summarizing.delete(work.chatId)) };
+    summarizing.set(work.chatId, job);
+    return job;
+  }
+
+  /** Дождаться пересказа; signal («Стоп» ответа, остановка сервера) обрывает его. */
+  async function awaitSummary(job: Summarizing, signal: AbortSignal): Promise<SummaryText | null> {
+    const cut = (): void => job.abort.abort();
+    if (signal.aborted) cut();
+    signal.addEventListener('abort', cut, { once: true });
+    try {
+      return await job.done;
+    } finally {
+      signal.removeEventListener('abort', cut);
+    }
+  }
+
+  /**
    * Пересказать старую часть чата до сообщения upto (включительно): прежний пересказ и сообщения после него — модели
    * чата, кусками по COMPRESS.inputChars. Расход — на сообщение messageId. Отказ модели или лимит — что успели, без
-   * ошибки человеку. Возвращает пересказ после работы (или прежний, или null).
+   * ошибки человеку. Оборван (signal) — недоделанный кусок не сохраняется, израсходованное — в учёте (3.25).
+   * Возвращает пересказ после работы (или прежний, или null).
    */
-  async function summarize(
-    actor: ChatActor,
-    chatId: string,
-    target: ModelTarget,
-    call: Run['call'],
-    messageId: string,
-    upto: number,
-  ): Promise<{ text: string; uptoSeq: number } | null> {
+  async function summarize(work: SummaryWork, signal: AbortSignal): Promise<SummaryText | null> {
+    const { actor, chatId, target, call, messageId, upto } = work;
+    const inputChars = work.inputChars ?? COMPRESS.inputChars;
     const memory = options.memory;
     if (!memory) return null;
     const prev = await memory.getSummary(actor, chatId);
     let current = prev.ok && prev.value !== null ? { text: prev.value.text, uptoSeq: prev.value.uptoSeq } : null;
     const items = await summaryItems(actor, chatId, await messagesBetween(actor, chatId, current?.uptoSeq ?? 0, upto + 1));
     let i = 0;
-    for (let chunk = 0; chunk < COMPRESS.maxChunks && i < items.length; chunk += 1) {
+    for (let chunk = 0; chunk < (work.maxChunks ?? COMPRESS.maxChunks) && i < items.length; chunk += 1) {
       const part: HistoryItem[] = [];
       let chars = 0;
-      while (i < items.length && (part.length === 0 || chars + (items[i] as HistoryItem).text.length <= COMPRESS.inputChars)) {
+      while (i < items.length && (part.length === 0 || chars + (items[i] as HistoryItem).text.length <= inputChars)) {
         const m = items[i] as HistoryItem;
         part.push(m);
         chars += m.text.length;
         i += 1;
       }
-      if (!(await spendAllows(actor, target))) break;
+      if (!(await spendAllows(actor, target)) || signal.aborted) break;
       const built = buildSummaryRequest({ target, ...(current ? { previous: current.text } : {}), messages: part });
       const request: ModelRequest = { system: built.system, messages: built.messages, cache: false, maxOutputUnits: built.maxOutputUnits };
       let text = '';
       let usage: Usage | undefined;
       let done = false;
       try {
-        for await (const ev of call(request, AbortSignal.timeout(SUMMARY_TIMEOUT_MS))) {
+        for await (const ev of call(request, AbortSignal.any([signal, AbortSignal.timeout(SUMMARY_TIMEOUT_MS)]))) {
           if (ev.type === 'text') text += ev.text;
           else if (ev.type === 'done') {
             usage = ev.usage;
@@ -1263,7 +1339,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       await recordExtra(actor, target, messageId, usage, charsOf(request), text.length);
       const summary = clipSummary(text);
       if (!done || summary === '') {
-        console.error('чат: пересказ не получен, ответ идёт без него');
+        if (!signal.aborted) console.error('чат: пересказ не получен, ответ идёт без него');
         break;
       }
       const last = part[part.length - 1] as HistoryItem;
@@ -1276,6 +1352,71 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       current = { text: put.value.text, uptoSeq: put.value.uptoSeq };
     }
     return current;
+  }
+
+  /**
+   * Пересказать прежние чаты человека (3.25, #257; Т07.01): те, где после пересказа накопилось minMessages сообщений,
+   * последние первыми, не больше perRun запросов. Модель — та, что ответила бы в этом чате; расход — на последний его
+   * ответ. Лимит трат достигнут — конец. Личное заперто, модели или подключения нет, в чате идёт ответ — чат пропущен.
+   */
+  async function summarizePrevious(actor: ChatActor, signal: AbortSignal): Promise<void> {
+    const memory = options.memory;
+    if (!memory) return;
+    try {
+      const ids = await memory.chatsToSummarize(actor, { minMessages: PREVIOUS_CHATS.minMessages, limit: PREVIOUS_CHATS.look });
+      const agents = await store().listAgents(actor);
+      let asked = 0;
+      for (const chatId of ids) {
+        if (signal.aborted || asked >= PREVIOUS_CHATS.perRun) return;
+        // Последний ответ ещё не записан (3.24) — пересказ по базе вышел бы без него.
+        if (busyChats.has(chatId) || unsaved.has(chatId) || summarizing.has(chatId)) continue;
+        try {
+          const chat = ok(await store().getChat(actor, chatId));
+          const picked = await models().pick(actor, chat, agents.find((a) => a.id === chat.agentId));
+          if (!picked.ok) continue;
+          const gate = await models().spend(actor, picked.target, new Date(now()));
+          if (gate.limit?.reached) return;
+          if (!gateOpen(gate)) continue;
+          const page = ok(await store().readMessages(actor, chatId, { limit: CHAT_LIMITS.historyMax }));
+          const answered = page.messages.find((m) => m.role === 'agent' && m.status === 'done');
+          const newest = page.messages[0];
+          if (!answered || !newest) continue;
+          const call = await models().open(actor, picked.target);
+          const job = startSummary({
+            actor,
+            chatId,
+            target: picked.target,
+            call,
+            messageId: answered.id,
+            upto: newest.seq,
+            inputChars: PREVIOUS_CHATS.inputChars,
+            maxChunks: 1,
+          });
+          if (!job) continue;
+          asked += 1;
+          await awaitSummary(job, signal);
+        } catch (err) {
+          // Запертое личное — не сбой: чат возьмётся при следующем новом чате. Остальное — в лог, другие чаты идут дальше.
+          if (!VAULT_CODES.has(codeOf(err))) console.error(`чат: прежний чат не пересказан (${String(codeOf(err) ?? 'ошибка')})`);
+        }
+      }
+    } finally {
+      previousQueued.delete(actor.id);
+    }
+  }
+
+  /** Человек создал чат: есть что пересказать — задание в очередь, одно на человека. Ответ чата этого не ждёт. */
+  async function queuePrevious(actor: ChatActor, exceptChatId: string): Promise<void> {
+    if (!options.memory || !options.queuePrevious || previousQueued.has(actor.id)) return;
+    previousQueued.add(actor.id);
+    try {
+      const ids = await options.memory.chatsToSummarize(actor, { exceptChatId, minMessages: PREVIOUS_CHATS.minMessages, limit: 1 });
+      if (ids.length === 0) previousQueued.delete(actor.id);
+      else await options.queuePrevious(actor);
+    } catch (err) {
+      previousQueued.delete(actor.id);
+      console.error(`чат: пересказ прежних чатов не поставлен (${String(codeOf(err) ?? 'ошибка')})`);
+    }
   }
 
   /** После ответа: порог превышен (с готовым пересказом — сообщениями после него, 3.24) — пересказать к следующему запросу. */
@@ -1292,7 +1433,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
           ? refreshUpto(await sinceSummary(run.owner, run.chatId, prev.value.uptoSeq, page.messages, items, run.target))
           : windowStart(items) - 1;
       if (upto === null) return;
-      await summarize(run.owner, run.chatId, run.target, run.call, run.messageId, upto);
+      await startSummary({ actor: run.owner, chatId: run.chatId, target: run.target, call: run.call, messageId: run.messageId, upto })?.done;
     } catch (err) {
       console.error(`чат: пересказ после ответа не сделан (${String(codeOf(err) ?? 'ошибка')})`);
     }
@@ -1316,11 +1457,19 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const start = windowStart(full);
       const got = await memory.getSummary(run.owner, input.chat.id);
       let summary = got.ok && got.value !== null ? { text: got.value.text, uptoSeq: got.value.uptoSeq } : null;
-      if (summary === null) summary = await summarize(run.owner, input.chat.id, run.target, run.call, run.messageId, start - 1);
+      if (summary === null) {
+        // Пересказ уже идёт (после прошлого ответа или из прежних чатов) — ждём его, второго не начинаем (3.25).
+        const job =
+          summarizing.get(input.chat.id) ??
+          startSummary({ actor: run.owner, chatId: input.chat.id, target: run.target, call: run.call, messageId: run.messageId, upto: start - 1 });
+        summary = job && (await awaitSummary(job, run.abort.signal));
+      }
       if (summary === null) history = full.filter((m) => m.seq >= start);
       else {
         // Все сообщения после пересказа, пока новый не готов; совсем много — только окно.
-        history = historyAfter(await sinceSummary(run.owner, input.chat.id, summary.uptoSeq, input.page, full, run.target, input.files));
+        // Пересказ захватил и окно (прежний чат, 3.25) — последние сообщения всё равно идут слово в слово.
+        const from = historyFrom(full, summary.uptoSeq);
+        history = historyAfter(await sinceSummary(run.owner, input.chat.id, from - 1, input.page, full, run.target, input.files));
         slots.historySummary = summary.text;
       }
     }
@@ -1483,6 +1632,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       // памятью 3.13 — пересказ старой части, окно истории, индекс памяти и инструмент.
       const p = drive(run, async () => {
         run.request = await prepare(run, { chat, text, files: attached, page: page.messages, more: page.nextBefore !== null });
+        // «Стоп» нажат, пока собирали запрос (ждали пересказ): к модели он не идёт и в учёт не попадает (3.25).
+        if (run.abort.signal.aborted) throw new Error('stopped');
         run.inputChars = charsOf(run.request);
         return run.call(run.request, run.abort.signal);
       }).finally(() => active.delete(p));
@@ -1745,6 +1896,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         input.model = choice.model;
       }
       const chat = ok(await store().createChat(actor, input));
+      const queued = queuePrevious(actor, chat.id).finally(() => active.delete(queued));
+      active.add(queued);
       sendJson(res, 201, { chat: (await chatView(actor))(chat) });
       return;
     }
@@ -1857,6 +2010,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     }
   }) as ChatRoutes;
 
+  handler.summarizePrevious = summarizePrevious;
   handler.idle = async () => {
     while (active.size > 0) await Promise.all([...active]);
   };

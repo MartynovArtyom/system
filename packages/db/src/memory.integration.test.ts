@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { openDatabase, parseMemoryRef, PersonalClosedError, type Chats, type Database, type Memory, type PersonalKeys } from './index.js';
+import { MEMORY_LIMITS, openDatabase, parseMemoryRef, PersonalClosedError, type Chats, type Database, type Memory, type PersonalKeys } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
@@ -319,6 +319,89 @@ describe.skipIf(url === '')('память чата на настоящих Postg
     expect(reads.slice(0, 5).every((r) => r.object === undefined)).toBe(true);
     // Чужой личный чат как «откуда» не делает обращение личным: bob из личного чата alice не получает ничего личного.
     expect(await memory.readRecord({ actor: bob, agentId, chatId: personal }, `chat:${other}`)).toBeNull();
+  });
+
+  it('чат без пересказа (3.25): в индексе название и начало первого сообщения, get_record — последние сообщения; права те же', async () => {
+    const say = async (chatId: string, role: 'person' | 'agent', text: string, status: 'done' | 'streaming' | 'stopped' = 'done') => {
+      const r = await chats.appendMessage(alice, chatId, { role, status, parts: [{ type: 'text', text }], ...(role === 'agent' ? { responder: RESPONDER } : {}) });
+      if (!r.ok) throw new Error(r.error);
+      return r.value;
+    };
+    const priv = await newChat(alice, { title: 'Закупівлі' });
+    const open = await newChat(alice, { title: 'План закупок', personal: false });
+    const empty = await newChat(alice, { title: 'Порожній' });
+    const first = `Постачальник меблів — Nordwind ${SECRET}`;
+    for (const id of [priv, open]) {
+      await say(id, 'person', id === priv ? first : `Поставщик — ${PLAIN}`);
+      await say(id, 'agent', 'Записал.');
+      await say(id, 'person', 'Оплата после доставки.');
+      await say(id, 'agent', 'Обрывок', 'stopped');
+    }
+
+    const list = await memory.indexCandidates(alice, { exceptChatId: personal });
+    expect(list.find((c) => c.ref === `chat:${priv}`)).toMatchObject({ title: 'Закупівлі', line: first.slice(0, 119) + (first.length > 120 ? '…' : first.slice(119)) });
+    expect(list.find((c) => c.ref === `chat:${priv}`)?.text).toBeUndefined();
+    expect(list.find((c) => c.ref === `chat:${open}`)?.line).toContain('Поставщик — plain-');
+    expect(list.some((c) => c.ref === `chat:${empty}`)).toBe(false);
+    // Из неличного чата личного нет; у чужого — ничего.
+    const fromShared = await memory.indexCandidates(alice, { exceptChatId: shared });
+    expect(fromShared.some((c) => c.ref === `chat:${priv}`)).toBe(false);
+    expect(fromShared.some((c) => c.ref === `chat:${open}`)).toBe(true);
+    expect((await memory.indexCandidates(bob)).some((c) => c.ref.startsWith('chat:'))).toBe(false);
+
+    const here = { actor: alice, agentId, chatId: personal };
+    expect((await memory.readRecord(here, `chat:${priv}`))?.text).toBe(
+      `Title: Закупівлі\nKind: chat\nLast messages:\nPerson: ${first}\nAgent: Записал.\nPerson: Оплата после доставки.\nAgent: Обрывок`,
+    );
+    expect(await memory.readRecord({ ...here, chatId: shared }, `chat:${priv}`)).toBeNull();
+    expect(await memory.readRecord({ actor: bob, agentId }, `chat:${open}`)).toBeNull();
+    expect(await memory.readRecord(here, `chat:${empty}`)).toBeNull();
+
+    // Длинный чат — конец разговора в пределах записи; порядок и страницы не путаются.
+    for (let i = 0; i < 45; i += 1) await say(open, i % 2 === 0 ? 'person' : 'agent', `сообщение ${i} ${'x'.repeat(900)}`);
+    const long = (await memory.readRecord(here, `chat:${open}`))?.text ?? '';
+    expect([...long].length).toBeLessThanOrEqual(MEMORY_LIMITS.recordMax);
+    expect([...long].length).toBeGreaterThan(MEMORY_LIMITS.recordMax - 100);
+    const seen = [...long.matchAll(/сообщение (\d+) /g)].map((m) => Number(m[1]));
+    expect(seen.at(-1)).toBe(44);
+    expect(seen).toEqual([...seen].sort((a, b) => a - b));
+    expect(long).not.toContain(PLAIN);
+  });
+
+  it('чаты на пересказ (3.25): только свои, от minMessages новых сообщений, последние первыми, без чата уведомлений', async () => {
+    const who = await person('dora@example.invalid');
+    const say = async (chatId: string, n: number, status: 'done' | 'stopped' = 'done') => {
+      for (let i = 0; i < n; i += 1) {
+        const role = i % 2 === 0 ? 'person' : 'agent';
+        const r = await chats.appendMessage(who, chatId, { role, status: role === 'person' ? 'done' : status, parts: [{ type: 'text', text: `т${i}` }], ...(role === 'agent' ? { responder: RESPONDER } : {}) });
+        if (!r.ok) throw new Error(r.error);
+      }
+    };
+    const older = await newChat(who, { title: 'Старый' });
+    const newer = await newChat(who, { title: 'Новый' });
+    const few = await newChat(who, { title: 'Короткий' });
+    const broken = await newChat(who, { title: 'Оборванный' });
+    await say(older, 4);
+    await say(newer, 4);
+    await say(few, 3);
+    await say(broken, 4, 'stopped');
+    const due = (o: { exceptChatId?: string; limit?: number } = {}) => memory.chatsToSummarize(who, { minMessages: 4, limit: 50, ...o });
+    expect(await due()).toEqual([newer, older]);
+    expect(await due({ limit: 1 })).toEqual([newer]);
+    expect(await due({ exceptChatId: newer })).toEqual([older]);
+    expect(await memory.chatsToSummarize(bob, { minMessages: 1, limit: 50 })).toEqual([]);
+    expect(await memory.putSummary(who, newer, { uptoSeq: 2, text: 'Часть', responder: RESPONDER })).toMatchObject({ ok: true });
+    expect(await due()).toEqual([older]);
+    await say(newer, 2);
+    expect(await due()).toEqual([newer, older]);
+    // Чат уведомлений — не разговор: ни на пересказ, ни в индекс, ни записью.
+    await admin.query('ALTER TABLE "thing" DISABLE TRIGGER USER');
+    await admin.query('UPDATE "thing" SET "system" = true WHERE "id" = $1', [older]);
+    await admin.query('ALTER TABLE "thing" ENABLE TRIGGER USER');
+    expect(await due()).toEqual([newer]);
+    const mine = await newChat(who, { title: 'Откуда' });
+    expect((await memory.indexCandidates(who, { exceptChatId: mine })).map((c) => c.ref)).not.toContain(`chat:${older}`);
+    expect(await memory.readRecord({ actor: who, agentId, chatId: mine }, `chat:${older}`)).toBeNull();
   });
 
   it('пересказ удаляется вместе с чатом', async () => {
