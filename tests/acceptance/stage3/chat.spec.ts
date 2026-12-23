@@ -210,7 +210,7 @@ test('Т02.28: третье и четвёртое подключение доб�
 
 // --- Подключения: вкладка «Модели» в настройках кабинета (3.3) ---
 
-test('Т02.01, Т02.29: во вкладке «Модели» настроек кабинета человек добавляет подключение, список моделей появляется сам, ключ после сохранения не виден', async ({ browser, page }) => {
+test('Т02.01, Т02.29, Т02.45: во вкладке «Модели» человек вставляет ключ и адрес, поставщика не выбирает — список моделей появляется сам, ключ после сохранения не виден', async ({ browser, page }) => {
   await ensureInstalled(browser);
   await ensurePersonalKey(browser);
   await signInAsMaster(page, browser);
@@ -218,7 +218,8 @@ test('Т02.01, Т02.29: во вкладке «Модели» настроек к
   const key = stubKey();
   const name = marker('заглушка экрана');
   await openLlmTab(page);
-  await page.getByTestId('llm-add-provider').selectOption('openai-compatible');
+  await expect(page.getByTestId('llm-add-key'), 'в форме нет поля ключа').toBeEditable();
+  await expect(page.getByTestId('llm-add-provider'), 'в форме остался список поставщиков').toHaveCount(0);
   await page.getByTestId('llm-add-base-url').fill(stubA.baseUrl);
   await page.getByTestId('llm-add-name').fill(name);
   await page.getByTestId('llm-add-key').fill(key);
@@ -243,18 +244,16 @@ test('Т02.01, Т02.29: во вкладке «Модели» настроек к
 
 // Правило 3.2 «совместимый только с правом „Система“» заменено в 3.6 (#194, решение 7909152402): «совместимый» и поле
 // адреса есть у всех, публичный адрес по https разрешён всем, адрес своей сети у человека без права «Система» даёт
-// отказ. Экран — карточка 3.18 (#203: testid 7913419465, решение 7913428893, п. 3 и 4).
-test('Т02.01: во вкладке «Модели» человек без права «Система» выбирает «совместимый» и видит поле адреса; адрес во внутренней сети отклоняется, подключение не появляется', async ({ browser, page }) => {
+// отказ. Экран — карточка 3.18 (#203: testid 7913419465, решение 7913428893, п. 3 и 4); с 3.32 (#299) поставщика не
+// выбирают ни у кого, поле адреса видно всегда.
+test('Т02.01, Т02.45: во вкладке «Модели» у человека без права «Система» есть ключ и необязательный адрес, списка поставщиков нет; адрес во внутренней сети отклоняется, подключение не появляется', async ({ browser, page }) => {
   await ensureInstalled(browser);
   await ensurePersonalKey(browser);
   await signInAsInvitedUser(page, browser);
   await openLlmTab(page);
-  const provider = page.getByTestId('llm-add-provider');
-  for (const value of ['anthropic', 'openai', 'openai-compatible']) {
-    await expect(provider.locator(`option[value="${value}"]`), `в форме нет поставщика ${value}`).toHaveCount(1);
-  }
-  await provider.selectOption('openai-compatible');
-  await expect(page.getByTestId('llm-add-base-url'), 'при «совместимом» нет поля адреса').toBeVisible();
+  await expect(page.getByTestId('llm-add-key'), 'в форме нет поля ключа').toBeEditable();
+  await expect(page.getByTestId('llm-add-base-url'), 'в форме нет поля адреса').toBeVisible();
+  await expect(page.getByTestId('llm-add-provider'), 'в форме остался список поставщиков').toHaveCount(0);
 
   const error = page.getByTestId('llm-add-error');
   // Каждая попытка — со своим именем; отказ проверяется по ответу сервера именно на эту попытку,
@@ -4577,5 +4576,237 @@ test('Т02.47, Т02.12: имя модели можно вписать рукам
     const asked = marker('агент');
     expect((await sendAndWait(page, await chatWithAgent(page, agent.id), asked)).text, 'агент с вписанной моделью не ответил').toBe(fastAnswer(asked));
     expect(stub.completions().at(-1)?.model, 'агент ответил не вписанной моделью').toBe(hidden);
+  });
+});
+
+// --- Любая модель по ключу: экран (3.32) ---
+// Карточка 3.32 (#299): экран, метки и перечень — 7966385383. Строки ТЗ ред. 656: Т02.45–Т02.48, Т02.12, Т02.31. Серверная
+// часть — тесты 3.31 выше. Пометка «ждём падения» — «3.32».
+
+/** Заполнить форму подключения и нажать «Добавить». */
+async function addOnScreen(page: Page, fields: { key?: string; baseUrl?: string; name?: string }): Promise<void> {
+  await expect(page.getByTestId('llm-add-key'), 'в форме нет поля ключа').toBeEditable();
+  await expect(page.getByTestId('llm-add-provider'), 'в форме остался список поставщиков').toHaveCount(0);
+  if (fields.key !== undefined) await page.getByTestId('llm-add-key').fill(fields.key);
+  if (fields.baseUrl !== undefined) await page.getByTestId('llm-add-base-url').fill(fields.baseUrl);
+  if (fields.name !== undefined) await page.getByTestId('llm-add-name').fill(fields.name);
+  await page.getByTestId('llm-add-save').click();
+}
+
+/** Добавить подключение, которое Система сразу проверяет у поставщика. Проверок — не больше 20 в минуту на человека, и
+ *  предел в тестах не ослабляется: на too-many подключение убирается, через 65 с всё повторяется с начала.
+ *  Функция вместо полей — новые поля на каждую попытку: название, по которому потом ищут запись в журнале. */
+async function addAndCheck<T extends { key?: string; baseUrl?: string; name?: string }>(page: Page, make: T | (() => T)): Promise<T> {
+  for (let i = 0; i < 3; i++) {
+    const added = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === LLM_CONNECTIONS_API, { timeout: 30_000 });
+    added.catch(() => undefined);
+    const fields = typeof make === 'function' ? make() : make;
+    await addOnScreen(page, fields);
+    if (((await (await added).json()) as { reason?: string }).reason !== 'too-many') return fields;
+    test.info().setTimeout(test.info().timeout + 70_000);
+    await clearConnections(page);
+    await page.waitForTimeout(65_000);
+    await openLlmTab(page);
+  }
+  throw new Error('проверка ключа трижды упёрлась в предел проверок');
+}
+
+/** Единственная строка подключения на экране. */
+async function onlyRow(page: Page): Promise<Locator> {
+  const row = page.getByTestId('llm-connection');
+  await expect(row, 'на экране не одно подключение').toHaveCount(1, { timeout: 15_000 });
+  return row;
+}
+
+test('Т02.45, Т02.48, Т02.31: человек вставляет ключ — тут же появляется список моделей, средняя уже стоит и сказано, что её поставила Система; новый чат отвечает ею; выбор человека остаётся после обновления страницы', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  const [costly, cheap, middle] = ['a-costly', 'b-cheap', 'c-middle'].map((n) => `${n}-${rand()}`) as [string, string, string];
+  await withOwnStub(page, browser, [costly, cheap, middle], async (stub) => {
+    try {
+      for (const [model, price] of [[cheap, 1_000_000], [middle, 3_000_000], [costly, 9_000_000]] as const) {
+        expect((await putPrice(page, model, { input: price, output: price })).status, 'цена не записана').toBeLessThan(300);
+      }
+      await openLlmTab(page);
+      await addAndCheck(page, { key: stubKey(), baseUrl: stub.baseUrl });
+      const row = await onlyRow(page);
+      const select = row.getByTestId('llm-connection-model-select');
+      await expect(select, 'после ключа в списке не стоит средняя модель').toHaveValue(middle, { timeout: 15_000 });
+      for (const model of [costly, cheap]) await expect(select.locator(`option[value="${model}"]`), `в списке нет модели ${model}`).toHaveCount(1);
+      await expect(row.getByTestId('llm-connection-model-auto'), 'не сказано, что модель поставила Система').toBeVisible();
+
+      await createChatUi(page);
+      const reply = await askUi(page, marker('сразу после ключа'));
+      await expect(reply.getByTestId('chat-message-model'), 'ответила не средняя модель').toContainText(modelRe(middle));
+
+      await openLlmTab(page);
+      await expect(select, 'модель по умолчанию не осталась').toHaveValue(middle, { timeout: 15_000 });
+      await select.focus(); // список грузится при открытии выбора (3.18)
+      await expect(select.locator(`option[value="${costly}"]`), 'список моделей не подгрузился').toHaveCount(1, { timeout: 15_000 });
+      await select.selectOption(costly);
+      await expect(row.getByTestId('llm-connection-model-saved'), 'смена модели не подтверждена').toBeVisible();
+      await expect(row.getByTestId('llm-connection-model-auto'), 'после выбора человека сказано, что модель поставила Система').toHaveCount(0);
+      await page.reload();
+      await expect(select, 'после обновления страницы выбор человека пропал').toHaveValue(costly, { timeout: 15_000 });
+      await createChatUi(page);
+      const own = await askUi(page, marker('свой выбор'));
+      await expect(own.getByTestId('chat-message-model'), 'новый чат отвечает не выбранной моделью').toContainText(modelRe(costly));
+    } finally {
+      for (const model of [cheap, middle, costly]) await deletePrice(page, model);
+    }
+  });
+});
+
+test('Т02.46: на незнакомый ключ экран спрашивает, чей он, — подключения нет, введённое на месте; «Другой» просит адрес, с адресом подключение появляется', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  await withOwnStub(page, browser, [`m-${rand()}`], async (stub) => {
+    const [key, name] = [`sk-${rand()}${rand()}${rand()}`, marker('чей ключ')];
+    await openLlmTab(page);
+    await addOnScreen(page, { key, name });
+    const whose = page.getByTestId('llm-add-whose');
+    await expect(whose, 'экран не спрашивает, чей ключ').toBeVisible();
+    for (const id of ['anthropic', 'openai', 'google', 'other']) await expect(whose.getByTestId(`llm-add-whose-${id}`), `в вопросе нет варианта ${id}`).toBeVisible();
+    await expect(page.getByTestId('llm-connection'), 'до ответа человека появилось подключение').toHaveCount(0);
+    expect(await listConnections(page), 'до ответа человека подключение сохранено').toEqual([]);
+    await expect(page.getByTestId('llm-add-key'), 'ключ пропал из поля').toHaveValue(key);
+    await expect(page.getByTestId('llm-add-name'), 'название пропало из поля').toHaveValue(name);
+
+    await whose.getByTestId('llm-add-whose-other').click();
+    await expect(page.getByTestId('llm-add-base-url'), '«Другой» не ведёт в поле адреса').toBeFocused();
+    await expect(page.getByTestId('llm-add-key'), 'после «Другой» ключ пропал из поля').toHaveValue(key);
+    expect(await listConnections(page), '«Другой» без адреса сохранил подключение').toEqual([]);
+    await addAndCheck(page, { key, name, baseUrl: stub.baseUrl });
+    const row = await onlyRow(page);
+    await expect(row).toContainText(name);
+    await expect(row.getByTestId('llm-connection-status'), 'подключение с адресом не проверено').toHaveAttribute('data-state', 'ok', { timeout: 15_000 });
+    expect(stub.calls.at(-1)?.keyLast4, 'на указанный адрес ушёл не этот ключ').toBe(key.slice(-4));
+  });
+});
+
+test('Т02.45: одного адреса хватает — подключение без ключа появляется со словами «без ключа», и модель у него стоит', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const model = `m-${rand()}`;
+  await withOwnStub(page, browser, [model], async (stub) => {
+    stub.acceptNoKey();
+    await openLlmTab(page);
+    await addAndCheck(page, { baseUrl: stub.baseUrl });
+    const row = await onlyRow(page);
+    await expect(row.getByTestId('llm-connection-model-select'), 'модель без ключа не поставлена').toHaveValue(model, { timeout: 15_000 });
+    await expect(row.getByTestId('llm-connection-key'), 'не сказано, что подключение без ключа').toHaveText(/no key|без ключа/i);
+  });
+});
+
+test('Т02.45, Т02.12: неверный ключ — причина видна в форме, подключения и списка моделей нет, в журнале нет записи о добавлении, адрес и название остаются в полях', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  await withOwnStub(page, browser, [`m-${rand()}`], async (stub) => {
+    await openLlmTab(page);
+    const { name } = await addAndCheck(page, () => ({ key: `${BAD_KEY_PREFIX}-${rand()}`, baseUrl: stub.baseUrl, name: marker('неверный ключ') }));
+    const error = page.getByTestId('llm-add-error');
+    await expect(error, 'причина отказа не в форме').toHaveAttribute('data-error', 'bad-key', { timeout: 15_000 });
+    await expect(error, 'на экране сырой текст поставщика').not.toContainText(RAW_PROVIDER_TEXT);
+    await expect(page.getByTestId('llm-connection'), 'подключение с неверным ключом осталось на экране').toHaveCount(0);
+    await expect(page.getByTestId('llm-add-base-url'), 'адрес пропал из поля').toHaveValue(stub.baseUrl);
+    await expect(page.getByTestId('llm-add-name'), 'название пропало из поля').toHaveValue(name);
+    expect(await listConnections(page), 'подключение с неверным ключом осталось у Системы').toEqual([]);
+    const names = (await journalOf(page, 'llm-connection.created')).entries.map((e) => e.change?.['name']?.after);
+    expect(names, 'в журнале есть запись о добавлении подключения с неверным ключом').not.toContain(name);
+  });
+});
+
+test('Т02.47, Т02.12: имя модели вписывают руками на «Моделях», в новом чате и у агента — отвечает вписанная; на имя, которого поставщик не знает, в чате видна причина', async ({ browser, page }) => {
+  test.setTimeout(200_000);
+  const [listed, hidden, wrong] = [`m-${rand()}`, `hidden-${rand()}`, `no-such-${rand()}`];
+  await withOwnStub(page, browser, [listed], async (stub) => {
+    stub.addModel(hidden, { unlisted: true });
+    await openLlmTab(page);
+    await addAndCheck(page, { key: stubKey(), baseUrl: stub.baseUrl });
+    const row = await onlyRow(page);
+    await expect(row.getByTestId('llm-connection-model-select')).toHaveValue(listed, { timeout: 15_000 });
+    const id = (await row.getAttribute('data-id')) ?? '';
+    const answeredBy = async (what: string, model: string) => {
+      const reply = await askUi(page, marker(what));
+      await expect(reply.getByTestId('chat-message-model'), `${what}: ответила не вписанная модель`).toContainText(modelRe(model));
+    };
+
+    // Новый чат: имя вписано в окне создания, на «Моделях» стоит модель из списка.
+    const createWith = async (model: string) => {
+      await page.goto(CABINET_COMP);
+      await page.getByTestId('comp-new-chat').click();
+      await page.getByTestId('chat-create-connection').selectOption(id);
+      await page.getByTestId('chat-create-model-manual').click();
+      await page.getByTestId('chat-create-model-name').fill(model);
+      await page.getByTestId('chat-create-submit').click();
+      await expect(page.getByTestId('chat-page'), 'чат с вписанной моделью не создан').toBeVisible({ timeout: 15_000 });
+    };
+    await createWith(hidden);
+    await answeredBy('новый чат', hidden);
+    await createWith(wrong);
+    await sendUiWithinLimit(page, marker('неизвестная'));
+    await expect(messages(page, 'agent').last().getByTestId('chat-message-error'), 'на неизвестное имя в чате не видна причина').toHaveAttribute('data-error', 'model-unavailable', { timeout: 15_000 });
+
+    // Агент: имя вписано при создании. Создаёт приглашённый на выданном подключении: агентов можно 10 в час на человека,
+    // и свои Мастер расходует в тестах выше.
+    await asGrantee(browser, async (other, email) => {
+      await shareWith(page, id, email);
+      await other.goto(CABINET_COMP);
+      await other.getByTestId('comp-new-agent').click();
+      await other.getByTestId('agent-create-name').fill(`Агент ${rand()}`);
+      await other.getByTestId('agent-create-connection').selectOption(id);
+      await other.getByTestId('agent-create-model-manual').click();
+      await other.getByTestId('agent-create-model-name').fill(hidden);
+      await other.getByTestId('agent-create-submit').click();
+      await expect(other.getByTestId('agent-page'), 'агент с вписанной моделью не создан').toBeVisible({ timeout: 15_000 });
+      await expect(other.getByTestId('agent-model-current'), 'у агента не вписанная модель').toContainText(modelRe(hidden));
+    });
+
+    // «Модели»: вписанное имя становится моделью по умолчанию, новый чат отвечает ею.
+    await openLlmTab(page);
+    await row.getByTestId('llm-connection-model-manual').click();
+    await row.getByTestId('llm-connection-model-name').fill(hidden);
+    await row.getByTestId('llm-connection-model-name-save').click();
+    await expect(row.getByTestId('llm-connection-model'), 'вписанное имя не стало моделью по умолчанию').toContainText(modelRe(hidden), { timeout: 15_000 });
+    await createChatUi(page);
+    await answeredBy('по умолчанию', hidden);
+  });
+});
+
+test('Т02.47: поставщик списка моделей не отдал — подключение остаётся, поле имени уже открыто; с вписанным именем агент отвечает', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const model = `m-${rand()}`;
+  await withOwnStub(page, browser, [model], async (stub) => {
+    stub.failModels('model-gone');
+    await openLlmTab(page);
+    await addAndCheck(page, { key: stubKey(), baseUrl: stub.baseUrl });
+    const row = await onlyRow(page);
+    const field = row.getByTestId('llm-connection-model-name');
+    await expect(field, 'списка нет, а имя вписать негде').toBeVisible({ timeout: 15_000 });
+    await field.fill(model);
+    await row.getByTestId('llm-connection-model-name-save').click();
+    await expect(row.getByTestId('llm-connection-model'), 'вписанное имя не сохранилось').toContainText(modelRe(model), { timeout: 15_000 });
+    await createChatUi(page);
+    const reply = await askUi(page, marker('без списка'));
+    await expect(reply.getByTestId('chat-message-model')).toContainText(modelRe(model));
+  });
+});
+
+test('Т02.45, Т02.46: на телефоне 390 px по-украински форма ключа, вопрос «чей ключ» и подключение со списком — без боковой прокрутки', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  await withOwnStub(page, browser, [`${'very-long-model-name-'.repeat(4)}${rand()}`], async (stub) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.route('**/api/me', async (route) => {
+      const res = await route.fetch();
+      await route.fulfill({ response: res, json: { ...((await res.json()) as object), language: 'uk' } });
+    });
+    await openLlmTab(page);
+    await expect.poll(() => page.evaluate(() => document.documentElement.lang), { message: 'страница не по-украински' }).toBe('uk');
+    const key = `sk-${rand()}${rand()}${rand()}`;
+    await addOnScreen(page, { key });
+    await expect(page.getByTestId('llm-add-whose'), 'на телефоне нет вопроса «чей ключ»').toBeVisible();
+    await expectNoSideScroll(page, 'вопрос «чей ключ»');
+    await addAndCheck(page, { key, baseUrl: stub.baseUrl });
+    const row = await onlyRow(page);
+    await expect(row.getByTestId('llm-connection-model-auto'), 'на телефоне не сказано, что модель поставила Система').toBeVisible({ timeout: 15_000 });
+    await row.getByTestId('llm-connection-model-manual').click();
+    await expect(row.getByTestId('llm-connection-model-name')).toBeVisible();
+    await expectNoSideScroll(page, 'подключение со списком моделей');
   });
 });
