@@ -8,6 +8,7 @@ import { setImmediate as breathe } from 'node:timers/promises';
 import type pg from 'pg';
 import { loadAccess, loadTree, type CategoryTree } from './access.js';
 import type { FileSource } from './files.js';
+import { FILE_TYPES, SUBTYPED, loadSubtypes, recognizeSubtype, withPersonalSubtypes } from './types.js';
 import { isUuid, likePattern } from './journal.js';
 import { KeysUnavailableError, vaultShut, type PersonalKeys } from './personal-key.js';
 import { QUERY_LIMITS, queryWords, searchWords, snippetAt, textMatcher, type QueryWord } from './search-words.js';
@@ -209,6 +210,13 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
     file: r.mime !== null && r.sizeBytes !== null && r.source !== null ? { mime: r.mime, sizeBytes: Number(r.sizeBytes), source: r.source } : null,
   });
 
+  /** Подтип личного файла в базе не хранится: автор видит его по имени (5.10). */
+  async function shown(r: Row, title: string | null, tree: CategoryTree): Promise<Omit<BaseItem, 'match' | 'snippet'>> {
+    const plain = item(r, title, tree);
+    if (r.kind !== 'file' || r.sealed === null || title === null) return plain;
+    return (await withPersonalSubtypes(pool, [{ ...plain, title }], new Set([r.id])))[0] ?? plain;
+  }
+
   /** Личные названия одним обращением к хранилищу; заперто — null. Открывает их только автор, ключ — смотрящего. */
   async function titles(viewerId: string, rows: readonly Row[]): Promise<Map<string, string> | null> {
     const list = rows.filter((r) => r.sealed !== null && r.authorId === viewerId);
@@ -322,7 +330,7 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
     if (words.length > QUERY_LIMITS.words) return bad('q');
     const limit = input.limit ?? BASE_LIMITS.page;
     if (!Number.isInteger(limit) || limit < 1 || limit > BASE_LIMITS.pageMax) return bad('limit');
-    if (input.types?.some((t) => !isThingKind(t))) return bad('type');
+    if (input.types?.some((t) => !isThingKind(t) && !(FILE_TYPES as readonly string[]).includes(t))) return bad('type');
     if (input.subtypes?.some((s) => s.length < 1 || s.length > 100 || s.includes('\0'))) return bad('subtype');
     if (input.author !== undefined && input.author !== 'me' && !isUuid(input.author)) return bad('author');
     const cursor = input.cursor === undefined ? null : /^([012])\.([0-9a-f-]{36})$/.exec(input.cursor);
@@ -460,7 +468,7 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
         continue;
       }
       const snippet = h.rank === 2 && !h.personal ? await snippetOf(h.row.id, matcher) : h.snippet;
-      items.push({ ...item(h.row, h.title, tree), match: h.rank === 1 ? 'title' : h.rank === 2 ? 'text' : null, snippet });
+      items.push({ ...(await shown(h.row, h.title, tree)), match: h.rank === 1 ? 'title' : h.rank === 2 ? 'text' : null, snippet });
     }
     const last = page.at(-1);
     return { ok: true, value: { items, next: hits.length > limit && last ? `${last.rank}.${last.row.id}` : null, personal } };
@@ -486,7 +494,7 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
       if (row === undefined) return { ok: false, error: 'not-found' };
       if (!row.open) return { ok: false, error: 'forbidden' };
       const title = !row.hidden ? row.title : ((await titles(viewerId, [row]))?.get(row.id) ?? null);
-      return { ok: true, value: { ...item(row, title, tree), chatId: row.chatId, text: row.mime === null ? null : (row.text ?? 'pending') } };
+      return { ok: true, value: { ...(await shown(row, title, tree)), chatId: row.chatId, text: row.mime === null ? null : (row.text ?? 'pending') } };
     },
 
     async hasPendingText() {
@@ -544,7 +552,12 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
         try {
           await client.query('BEGIN');
           // Замок названия: переименование в это время подождёт и пересчитает слова само.
-          await client.query('SELECT 1 FROM "thing" WHERE "id" = $1 FOR SHARE', [id]);
+          const t = await client.query<{ title: string; type: string; subtype: string | null }>('SELECT "title", "type", "subtype" FROM "thing" WHERE "id" = $1 FOR NO KEY UPDATE', [id]);
+          // По имени подтип не нашёлся — может назвать первая строка текста (5.10, Т16.34).
+          if (t.rows[0]?.type === SUBTYPED && t.rows[0].subtype === null) {
+            const subtype = recognizeSubtype(await loadSubtypes(client), t.rows[0].title, text);
+            if (subtype !== null) await client.query('UPDATE "thing" SET "subtype" = $2 WHERE "id" = $1', [id, subtype]);
+          }
           await client.query(`SELECT length(${searchWords('$1::text')})`, [`${ROOM} ${text}`]);
           await client.query(
             `INSERT INTO "file_text" ("id", "state", "chars", "text", "words")

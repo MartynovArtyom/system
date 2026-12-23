@@ -74,6 +74,11 @@ describe.skipIf(url === '')('шов к базе на настоящем PostgreS
           expect((await admin.query('SELECT 1 FROM "llm_price" WHERE "provider" = \'openai-compatible\'')).rowCount).toBe(0);
           continue;
         }
+        // Пять подтипов документа приходят с миграцией (карточка 5.10, Т16.36): справочник Системы.
+        if (table === 'thing_subtype') {
+          expect((await admin.query('SELECT "code", "builtin" FROM "thing_subtype" ORDER BY "position"')).rows).toEqual(['report', 'regulation', 'procedure', 'book', 'article'].map((code) => ({ code, builtin: true })));
+          continue;
+        }
         // Две роли коробки приходят с миграцией (карточка 5.1, Т11.26); прав, категорий и людей у них нет.
         if (table === 'role') {
           const roles = await admin.query('SELECT "builtin", "canCreateCategories" OR "canAssignCategories" OR "canGrantAccess" AS "rights", "uploadKinds" FROM "role" ORDER BY 1');

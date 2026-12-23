@@ -66,6 +66,10 @@ export const JOURNAL_ACTIONS = [
   'file.downloaded',
   'file.deleted',
   'file.blocked',
+  'agent.proposed',
+  'agent.declined',
+  'subtype.created',
+  'subtype.changed',
 ] as const;
 
 /**
@@ -167,8 +171,23 @@ export const JOURNAL_FIELDS = [
   // Файл не прошёл проверку (5.8): вид угрозы и название сигнатуры.
   'threat',
   'threat-name',
+  // Агент и база (5.10): номер предложения, тип и подтип вещи; названия подтипа.
+  'proposal',
+  'type',
+  'subtype',
+  'en',
+  'uk',
 ] as const;
 export const JOURNAL_VALUES = [
+  'put',
+  'change',
+  'document',
+  'image',
+  'report',
+  'regulation',
+  'procedure',
+  'book',
+  'article',
   'none',
   'open',
   'closed',
@@ -230,7 +249,7 @@ export const JOURNAL_VALUES = [
   'archive',
   'virus',
 ] as const;
-export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection', 'llm-price', 'role'] as const;
+export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection', 'llm-price', 'role', 'subtype'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */
 export const JOURNAL_SETTINGS = ['mail', 'login', 'login-google', 'login-microsoft', 'appearance', 'backup-target'] as const;
 export const JOURNAL_VIA = ['agent', 'process', 'system'] as const;

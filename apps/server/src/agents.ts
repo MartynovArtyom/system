@@ -2,6 +2,8 @@
 // целиком (7927799579). Инструмент create_agent: модель вызывает его по просьбе человека; Система выполняет от имени
 // человека чата и только с его агентами. Текст результата — данные для модели и основа поля agentsCreated.
 import type { Agent, Chats, JournalActor, MessagePart } from '@system/db';
+import { BASE_RULES } from './base-rules.js';
+import { BASE_TOOL_LINES, PUT_IN_BASE } from './base-tools.js';
 import { READ_FILE, SEARCH_FILE } from './file-tools.js';
 import { TASK } from './task.js';
 
@@ -53,6 +55,8 @@ export function toolsText(names: readonly string[]): string {
     );
   }
   if (names.includes(SEARCH_FILE)) lines.push('search_file: find an exact phrase in an attached text file by its id.');
+  // Инструменты базы даются все вместе, правила — сразу за ними (5.10).
+  if (names.includes(PUT_IN_BASE)) lines.push(...BASE_TOOL_LINES, BASE_RULES);
   return lines.join('\n');
 }
 
