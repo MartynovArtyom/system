@@ -85,10 +85,24 @@ export {
 import { createLlmPrices, type LlmPrices } from './llm-spend.js';
 import { createBackups, type Backups, type PgTools } from './backups.js';
 import { createAgentBase, type AgentBase } from './agent-base.js';
+import { createThingProperties, type ThingPropertiesStore } from './thing-properties.js';
 import { createThingTypes, type ThingTypes } from './types.js';
 import { createLlmConnections, type LlmConnections } from './llm-connections.js';
 import { QUEUE_MIGRATIONS_DIR, createJobQueue, migrateQueue, queueMigrated, type JobQueue, type JobQueueOptions } from './queue.js';
 
+export {
+  CATEGORY_PROPOSAL_LIMITS,
+  type CategoryProposal,
+  type CategoryProposalFailure,
+  type CategoryProposalResult,
+  type CategoryProposalSource,
+  type CategoryProposalState,
+  type ChangedCircle,
+  type CircleChange,
+  type Seen,
+  type ThingProperties,
+  type ThingPropertiesStore,
+} from './thing-properties.js';
 export { databaseConfigFromEnv, type DatabaseConfig } from './config.js';
 export {
   AUTH_BASE_PATH,
@@ -335,7 +349,6 @@ export {
   type AnswerError,
   type AnswerResult,
   type Audience,
-  type CategoryPath,
   type CopyBytes,
   type Proposal,
   type ProposalAnswer,
@@ -344,6 +357,7 @@ export {
   type ProposeError,
   type ProposeResult,
 } from './agent-base.js';
+export type { CategoryPath } from './circle.js';
 export {
   MEMORY_FORMAT_VERSION,
   MEMORY_LIMITS,
@@ -520,6 +534,8 @@ export interface Database {
   openThingTypes(journal: Journal): ThingTypes;
   /** Агент и база (карточка 5.10): предложения агента, ответ человека, тип по просьбе. keys — для своих личных файлов. */
   openAgentBase(journal: Journal, keys?: PersonalKeys): AgentBase;
+  /** Свойства вещи и предложения категорий (карточка 5.14). */
+  openThingProperties(journal: Journal, keys?: PersonalKeys): ThingPropertiesStore;
   /** id всех файлов без журнала и ключей: команде restore, чтобы донести недостающие байты. */
   fileIds(): Promise<string[]>;
   /**
@@ -715,6 +731,10 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
     openThingTypes(journal) {
       return createThingTypes(pool, journal);
+    },
+
+    openThingProperties(journal, keys) {
+      return createThingProperties(pool, journal, createThings(pool, journal, keys));
     },
 
     openAgentBase(journal, keys) {

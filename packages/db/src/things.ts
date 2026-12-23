@@ -76,6 +76,8 @@ export interface ThingPatch {
 export interface ThingPlan {
   readonly thingId: string | null;
   readonly personalOrigin: boolean;
+  /** Категория, давшая видимость (Т16.41); null — видимость своя. */
+  readonly visibilityFrom: string | null;
   /** null — вещь создаётся. */
   readonly before: { readonly categoryIds: readonly string[]; readonly visibility: ThingVisibility } | null;
   readonly after: { readonly categoryIds: readonly string[]; readonly visibility: ThingVisibility };
@@ -267,6 +269,7 @@ interface ThingRow {
   subtype: string | null;
   visibility: ThingVisibility;
   personalOrigin: boolean;
+  visibilityFrom: string | null;
   createdAt: Date;
   categoryIds: string[] | null;
   open: boolean;
@@ -274,7 +277,7 @@ interface ThingRow {
   nameSealed: Buffer | null;
 }
 
-const THING_COLUMNS = `t."id", t."kind", t."title", t."authorId", t."type", t."subtype", t."visibility", t."personalOrigin", t."createdAt",
+const THING_COLUMNS = `t."id", t."kind", t."title", t."authorId", t."type", t."subtype", t."visibility", t."personalOrigin", t."visibilityFrom", t."createdAt",
   ARRAY(SELECT tc."categoryId"::text FROM "thing_category" tc WHERE tc."thingId" = t."id" ORDER BY tc."categoryId") AS "categoryIds",
   (SELECT f."nameSealed" FROM "file" f WHERE f."id" = t."id") AS "nameSealed"`;
 
@@ -310,9 +313,60 @@ async function uploadCategories(q: pg.Pool | pg.PoolClient, access: Access): Pro
 
 export interface Placement {
   readonly visibility: ThingVisibility;
+  /** Категория, давшая видимость; null — названа человеком или по умолчанию. */
+  readonly visibilityFrom: string | null;
   readonly categoryIds: string[];
   readonly tree: CategoryTree;
 }
+
+/** Видимость от категорий: самая закрытая (Т16.40) и категория, от которой она взята; ни у одной нет — null. */
+export function visibilityOf(tree: CategoryTree, ids: readonly string[]): { readonly visibility: ThingVisibility; readonly from: string } | null {
+  const visibility = strictest(ids.map((id) => tree.effectiveVisibility(id)));
+  const from = ids.find((id) => tree.effectiveVisibility(id) === visibility);
+  return visibility === null || from === undefined ? null : { visibility, from };
+}
+
+/** Где вещь и кому видна. */
+export interface Place {
+  readonly categoryIds: readonly string[];
+  readonly visibility: ThingVisibility;
+  readonly visibilityFrom: string | null;
+}
+
+/**
+ * Место вещи после смены категорий: видимость она получает в момент попадания в категорию, снятие категории её не меняет
+ * (Т16.41). Личное по происхождению видимости от категории не берёт.
+ */
+export function moved(tree: CategoryTree, before: Place & { readonly personalOrigin: boolean }, now: readonly string[]): Place {
+  const added = now.filter((c) => !before.categoryIds.includes(c));
+  const given = !before.personalOrigin && added.some((c) => tree.effectiveVisibility(c) !== null) ? visibilityOf(tree, now) : null;
+  return { categoryIds: now, visibility: given?.visibility ?? before.visibility, visibilityFrom: given?.from ?? before.visibilityFrom };
+}
+
+/**
+ * Вправе ли человек расширять круг видящих вещь (Т16.32): автор, Мастер и роль с правом присваивать, которой открыта одна
+ * из её категорий.
+ */
+export function mayWiden(access: Access, tree: CategoryTree, thing: Place & { readonly authorId: string }): boolean {
+  if (access.master || thing.authorId === access.personId) return true;
+  return access.assignCategories && access.roleId !== null && thing.visibility !== 'personal' && tree.rolesOpening(thing.categoryIds).has(access.roleId);
+}
+
+/** Открылась ли вещь тем, кому раньше была закрыта, — целиком или названием. */
+export function widens(tree: CategoryTree, before: Place, after: Place): boolean {
+  const rolesOf = (p: Place): Set<string> => (p.visibility === 'personal' ? new Set() : tree.rolesOpening(p.categoryIds));
+  const opened = rolesOf(before);
+  return isLooser(before.visibility, after.visibility) || [...rolesOf(after)].some((r) => !opened.has(r));
+}
+
+export async function setCategories(q: pg.PoolClient, thingId: string, ids: readonly string[]): Promise<void> {
+  await q.query('DELETE FROM "thing_category" WHERE "thingId" = $1', [thingId]);
+  if (ids.length > 0) {
+    await q.query('INSERT INTO "thing_category" ("thingId", "categoryId") SELECT $1, unnest($2::uuid[])', [thingId, ids]);
+  }
+}
+
+export const journalNames = (tree: CategoryTree, ids: readonly string[]): string[] => ids.map((id) => tree.journalName(id)).sort();
 
 /**
  * Куда ложится новая вещь: право роли на загрузку (Т11.17), категории — названные человеком и заданные роли (Т11.18),
@@ -339,8 +393,8 @@ export async function placeThing(
   if (refused !== null) return { ok: false, error: refused };
   // Кому видно загруженное, задаёт роль (Т11.18): её категории Система ставит сама, права присваивать для них не нужно.
   const all = [...new Set([...categoryIds, ...(upload ? await uploadCategories(client, access) : [])])];
-  const fromCategories = personalOrigin ? null : strictest(all.map((id) => tree.effectiveVisibility(id)));
-  return { ok: true, value: { visibility: named ?? fromCategories ?? DEFAULT_VISIBILITY, categoryIds: all, tree } };
+  const given = personalOrigin || named !== undefined ? null : visibilityOf(tree, all);
+  return { ok: true, value: { visibility: named ?? given?.visibility ?? DEFAULT_VISIBILITY, visibilityFrom: given?.from ?? null, categoryIds: all, tree } };
 }
 
 export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKeys): Things & SteppedThings {
@@ -381,15 +435,6 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
   async function eyes(q: pg.Pool | pg.PoolClient, personId: string): Promise<{ access: Access; tree: CategoryTree }> {
     const access = await loadAccess(q, personId);
     return { access, tree: await loadTree(q, access) };
-  }
-
-  const journalNames = (tree: CategoryTree, ids: readonly string[]): string[] => ids.map((id) => tree.journalName(id)).sort();
-
-  async function setCategories(q: pg.PoolClient, thingId: string, ids: string[]): Promise<void> {
-    await q.query('DELETE FROM "thing_category" WHERE "thingId" = $1', [thingId]);
-    if (ids.length > 0) {
-      await q.query('INSERT INTO "thing_category" ("thingId", "categoryId") SELECT $1, unnest($2::uuid[])', [thingId, ids]);
-    }
   }
 
   /**
@@ -438,13 +483,13 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       const personalOrigin = marks.personalOrigin === true;
       const placed = await placeThing(client, actor.id, kind, input, personalOrigin);
       if (!placed.ok) return placed;
-      const { visibility, categoryIds: all, tree } = placed.value;
-      const stopped = await step.gate?.(client, { thingId: null, personalOrigin, before: null, after: { categoryIds: all, visibility }, tree });
+      const { visibility, visibilityFrom, categoryIds: all, tree } = placed.value;
+      const stopped = await step.gate?.(client, { thingId: null, personalOrigin, visibilityFrom, before: null, after: { categoryIds: all, visibility }, tree });
       if (stopped != null) return { ok: false, error: stopped };
       const r = await client.query<{ id: string }>(
-        `INSERT INTO "thing" ("id", "kind", "title", "authorId", "type", "subtype", "visibility", "personalOrigin")
-         VALUES (coalesce($8::uuid, gen_random_uuid()), $1, $2, $3, $4, $5, $6, $7) RETURNING "id"`,
-        [kind, title, actor.id, type, subtype, visibility, personalOrigin, marks.id ?? null],
+        `INSERT INTO "thing" ("id", "kind", "title", "authorId", "type", "subtype", "visibility", "personalOrigin", "visibilityFrom")
+         VALUES (coalesce($8::uuid, gen_random_uuid()), $1, $2, $3, $4, $5, $6, $7, $9) RETURNING "id"`,
+        [kind, title, actor.id, type, subtype, visibility, personalOrigin, marks.id ?? null, visibilityFrom],
       );
       const id = r.rows[0]?.id;
       if (id === undefined) throw new Error('вещь: база не вернула id');
@@ -493,9 +538,10 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       const owner = before.authorId === actor.id || access.master;
       if (!owner && (title !== undefined || visibility !== undefined || categoryIds === undefined)) return { ok: false, error: 'forbidden' };
       const change: Record<string, FieldChange> = {};
-      let nextVisibility = visibility ?? before.visibility;
-
       const was = before.categoryIds ?? [];
+      // Видимость назвал человек — она своя, от какой бы категории ни была прежняя.
+      const named = visibility === undefined ? null : { visibility, visibilityFrom: null };
+      let next: Place = { categoryIds: was, visibility: before.visibility, visibilityFrom: before.visibilityFrom, ...named };
       let now = was;
       if (categoryIds !== undefined) {
         if (!categoryIds.every((c) => tree.visible(c))) return { ok: false, error: 'bad-category' };
@@ -505,30 +551,20 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         const removed = was.filter((c) => !now.includes(c));
         const refused = assignable(tree, added, before.authorId === actor.id);
         if (refused !== null) return { ok: false, error: refused };
-        // Видимость вещь получает в момент попадания в категорию; снятие категории её не меняет (Т16.41).
-        if (visibility === undefined && !before.personalOrigin && added.some((c) => tree.effectiveVisibility(c) !== null)) {
-          nextVisibility = strictest(now.map((c) => tree.effectiveVisibility(c))) ?? before.visibility;
-        }
-        if (!owner) {
-          // Вправе делиться вещью и роль с правом присваивать, которой открыта одна из её категорий (Т16.32).
-          const sharer =
-            access.assignCategories && access.roleId !== null && before.visibility !== 'personal' && tree.rolesOpening(was).has(access.roleId);
-          if (!sharer) {
-            if (removed.length > 0) return { ok: false, error: 'forbidden' };
-            const opened = before.visibility === 'personal' ? new Set<string>() : tree.rolesOpening(was);
-            const opens = nextVisibility === 'personal' ? new Set<string>() : tree.rolesOpening(now);
-            if (isLooser(before.visibility, nextVisibility) || [...opens].some((r) => !opened.has(r))) {
-              return { ok: false, error: 'widens-access' };
-            }
-          }
+        next = { ...moved(tree, { ...before, categoryIds: was }, now), ...named };
+        const at = { ...before, categoryIds: was };
+        if (!mayWiden(access, tree, at)) {
+          if (removed.length > 0) return { ok: false, error: 'forbidden' };
+          if (widens(tree, at, next)) return { ok: false, error: 'widens-access' };
         }
         if (added.length > 0 || removed.length > 0) change['categories'] = { before: journalNames(tree, was), after: journalNames(tree, now) };
       }
       const stopped = await step.gate?.(client, {
         thingId: before.id,
         personalOrigin: before.personalOrigin,
+        visibilityFrom: next.visibilityFrom,
         before: { categoryIds: was, visibility: before.visibility },
-        after: { categoryIds: now, visibility: nextVisibility },
+        after: { categoryIds: now, visibility: next.visibility },
         tree,
       });
       if (stopped != null) return { ok: false, error: stopped };
@@ -543,9 +579,9 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         await client.query(`UPDATE "file_text" SET "words" = ${searchWords(`$2::text || ' ' || "text"`)} WHERE "id" = $1 AND "words" IS NOT NULL`, [before.id, title]);
         change['title'] = { before: before.title, after: title };
       }
-      if (nextVisibility !== before.visibility) {
-        await client.query('UPDATE "thing" SET "visibility" = $2 WHERE "id" = $1', [before.id, nextVisibility]);
-        change['visibility'] = { before: before.visibility, after: nextVisibility };
+      if (next.visibility !== before.visibility || next.visibilityFrom !== before.visibilityFrom) {
+        await client.query('UPDATE "thing" SET "visibility" = $2, "visibilityFrom" = $3 WHERE "id" = $1', [before.id, next.visibility, next.visibilityFrom]);
+        if (next.visibility !== before.visibility) change['visibility'] = { before: before.visibility, after: next.visibility };
       }
       await step.done?.(client, before.id);
       if (Object.keys(change).length > 0 || step.entry !== undefined) {

@@ -31,6 +31,7 @@ export const SYSTEM_EVENTS = [
   'access.requested',
   'access.granted',
   'access.denied',
+  'category.proposed',
 ] as const;
 export type SystemEventCode = (typeof SYSTEM_EVENTS)[number];
 /** Ответ агента уведомлений на сообщение человека: модель здесь не отвечает. */

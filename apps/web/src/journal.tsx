@@ -70,6 +70,8 @@ export const JOURNAL_ACTIONS = [
   'agent.declined',
   'subtype.created',
   'subtype.changed',
+  'category.proposed',
+  'category.proposal-declined',
 ] as const;
 
 /**
@@ -173,6 +175,7 @@ export const JOURNAL_FIELDS = [
   'threat-name',
   // Агент и база (5.10): номер предложения, тип и подтип вещи; названия подтипа.
   'proposal',
+  'proposed-by',
   'type',
   'subtype',
   'en',
