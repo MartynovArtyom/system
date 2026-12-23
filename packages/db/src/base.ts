@@ -2,15 +2,17 @@
 // Т16.03, Т16.09, Т16.15, Т16.35, Т16.37, Т16.38, Н.12; договор #268 7947819782, решение 7947833253).
 // Кто что видит, решает правило things.ts (opens, titleVisible): своего здесь нет. Закрытая вещь находится только по
 // названию (Т11.23) и только без отбора по автору, дате и категории: само попадание в отбор раскрыло бы это поле.
+// Сообщения чатов ищет chat-search.ts (карточка 5.11), здесь они встают в общую выдачу.
 // Личное по происхождению находит только автор: его имена и тексты расшифровываются и сравниваются в памяти.
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
 import { setImmediate as breathe } from 'node:timers/promises';
 import type pg from 'pg';
 import { loadAccess, loadTree, type CategoryTree } from './access.js';
+import { messagePlace, messageSpots, scanMessages, searchableChats, type MessageHit, type MessagePlace, type MessageSpot } from './chat-search.js';
 import type { FileSource } from './files.js';
 import { FILE_TYPES, SUBTYPED, loadSubtypes, recognizeSubtype, withPersonalSubtypes } from './types.js';
 import { isUuid, likePattern } from './journal.js';
-import { KeysUnavailableError, vaultShut, type PersonalKeys } from './personal-key.js';
+import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
 import { QUERY_LIMITS, queryWords, searchWords, snippetAt, textMatcher, type QueryWord } from './search-words.js';
 import { isThingKind, opens, titleVisible, type ThingKind, type ThingVisibility } from './things.js';
 
@@ -74,6 +76,23 @@ export interface BaseClosedItem {
   readonly title: string;
 }
 
+/** Вид найденного сообщения в отборе по type: вещью сообщение не бывает. */
+export const MESSAGE_TYPE = 'message';
+
+/** Сообщение своего чата, найденное по тексту (5.11). */
+export interface BaseMessageItem {
+  readonly access: true;
+  readonly kind: typeof MESSAGE_TYPE;
+  readonly chatId: string;
+  readonly messageId: string;
+  /** Название чата; null — его нет или его сейчас не раскрыть. */
+  readonly title: string | null;
+  readonly role: 'person' | 'agent';
+  readonly createdAt: Date;
+  readonly match: 'text';
+  readonly snippet: string;
+}
+
 export interface BaseCard extends Omit<BaseItem, 'match' | 'snippet'> {
   /** Чат рождения файла; null — его нет или смотрящий его не открывает. */
   readonly chatId: string | null;
@@ -81,11 +100,14 @@ export interface BaseCard extends Omit<BaseItem, 'match' | 'snippet'> {
   readonly text: FileTextState | 'pending' | null;
 }
 
-/** ok — личное просмотрено; locked — хранилище ключей заперто; partial — просмотрено не всё (пределы). */
+/**
+ * ok — личное просмотрено; locked — хранилище ключей заперто; partial — просмотрено не всё (пределы). Сообщения после
+ * предела — на следующих страницах: next есть и у неполной, даже пустой страницы.
+ */
 export type PersonalScan = 'ok' | 'locked' | 'partial';
 
 export interface BasePage {
-  readonly items: (BaseItem | BaseClosedItem)[];
+  readonly items: (BaseItem | BaseClosedItem | BaseMessageItem)[];
   readonly next: string | null;
   readonly personal: PersonalScan;
 }
@@ -176,6 +198,13 @@ const COLUMNS = `t."id", t."kind", t."title", t."authorId", au."email", t."type"
   ${HIDDEN_TITLE} AS "hidden"`;
 const JOINS = `JOIN "user" au ON au."id" = t."authorId" LEFT JOIN "file" f ON f."id" = t."id" LEFT JOIN "chat" ch ON ch."id" = t."id"`;
 
+/** Условия с их параметрами в новую нумерацию: $1 и $2 (смотрящий, Мастер ли) остаются. */
+function rebind(clauses: readonly string[], params: readonly unknown[]): { clauses: string[]; params: unknown[] } {
+  const out = params.slice(0, 2);
+  const again = clauses.map((w) => w.replace(/\$(\d+)/g, (_, n: string) => (Number(n) <= 2 ? `$${n}` : `$${out.push(params[Number(n) - 1])}`)));
+  return { clauses: again, params: out };
+}
+
 const isTimeout = (err: unknown): boolean => (err as { code?: unknown } | null)?.code === '57014';
 
 export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
@@ -229,6 +258,23 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
       if (!vaultShut(err)) throw err;
       return null;
     }
+  }
+
+  /** Названия чатов найденных сообщений: право на чат уже проверено. */
+  async function titlesOfChats(viewerId: string, ids: readonly string[]): Promise<Map<string, string>> {
+    if (ids.length === 0) return new Map();
+    const r = await pool.query<{ id: string; title: string; personal: boolean; sealed: Buffer | null }>(
+      `SELECT t."id", t."title", c."personal", c."titleSealed" AS "sealed" FROM "chat" c JOIN "thing" t ON t."id" = c."id" WHERE c."id" = ANY($1::uuid[])`,
+      [[...new Set(ids)]],
+    );
+    const out = new Map<string, string>(r.rows.flatMap((x) => (x.personal ? [] : [[x.id, x.title] as const])));
+    try {
+      const sealed = r.rows.flatMap((x) => (x.sealed !== null ? [{ id: x.id, sealed: x.sealed }] : []));
+      for (const [id, title] of await openSealedNames(keys, viewerId, sealed)) out.set(id, title);
+    } catch (err) {
+      if (!vaultShut(err)) throw err;
+    }
+    return out;
   }
 
   /** Основы английских слов запроса из словаря PostgreSQL; служебное слово — пустая строка. */
@@ -330,12 +376,17 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
     if (words.length > QUERY_LIMITS.words) return bad('q');
     const limit = input.limit ?? BASE_LIMITS.page;
     if (!Number.isInteger(limit) || limit < 1 || limit > BASE_LIMITS.pageMax) return bad('limit');
-    if (input.types?.some((t) => !isThingKind(t) && !(FILE_TYPES as readonly string[]).includes(t))) return bad('type');
+    if (input.types?.some((t) => t !== MESSAGE_TYPE && !isThingKind(t) && !(FILE_TYPES as readonly string[]).includes(t))) return bad('type');
     if (input.subtypes?.some((s) => s.length < 1 || s.length > 100 || s.includes('\0'))) return bad('subtype');
     if (input.author !== undefined && input.author !== 'me' && !isUuid(input.author)) return bad('author');
-    const cursor = input.cursor === undefined ? null : /^([012])\.([0-9a-f-]{36})$/.exec(input.cursor);
-    if (input.cursor !== undefined && (cursor === null || !isUuid(cursor[2] as string))) return bad('cursor');
+    const cursor = input.cursor === undefined ? null : /^([012])(m?)\.([0-9a-f-]{36})$/.exec(input.cursor);
+    if (input.cursor !== undefined && (cursor === null || !isUuid(cursor[3] as string) || (cursor[2] === 'm' && cursor[1] !== '2'))) return bad('cursor');
     if (!isUuid(viewerId)) return { ok: true, value: { items: [], next: null, personal: 'ok' } };
+
+    // Сообщения — только в поиске по словам и когда отбор их допускает.
+    const things = input.types?.filter((t) => t !== MESSAGE_TYPE) ?? [];
+    const onlyMessages = things.length === 0 && (input.types?.length ?? 0) > 0;
+    const withMessages = q !== '' && (input.types === undefined || input.types.length === 0 || input.types.includes(MESSAGE_TYPE)) && (input.subtypes?.length ?? 0) === 0;
 
     const read = await reading(async (client) => {
       const access = await loadAccess(client, viewerId);
@@ -346,16 +397,20 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
       const params: unknown[] = [viewerId, access.master];
       const p = (v: unknown): string => `$${params.push(v)}`;
       const where: string[] = ['NOT t."system"'];
-      if (input.types && input.types.length > 0) where.push(`t."type" = ANY(${p(input.types)}::text[])`);
+      /** Отбор, который у сообщения берётся от его чата. */
+      const chatWhere: string[] = [];
+      if (onlyMessages) where.push('false');
+      else if (things.length > 0) where.push(`t."type" = ANY(${p(things)}::text[])`);
       if (input.subtypes && input.subtypes.length > 0) where.push(`t."subtype" = ANY(${p(input.subtypes)}::text[])`);
       if (input.category !== undefined) {
-        where.push(`EXISTS (
+        chatWhere.push(`EXISTS (
           WITH RECURSIVE down(id) AS (
             SELECT ${p(input.category)}::uuid UNION SELECT c."id" FROM "category" c JOIN down ON c."parentId" = down.id
           )
           SELECT 1 FROM "thing_category" tc JOIN down ON tc."categoryId" = down.id WHERE tc."thingId" = t."id")`);
       }
-      if (input.author !== undefined) where.push(`t."authorId" = ${p(input.author === 'me' ? viewerId : input.author)}::uuid`);
+      if (input.author !== undefined) chatWhere.push(`t."authorId" = ${p(input.author === 'me' ? viewerId : input.author)}::uuid`);
+      where.push(...chatWhere);
       if (input.from !== undefined) where.push(`t."createdAt" >= ${p(input.from)}`);
       if (input.to !== undefined) where.push(`t."createdAt" < ${p(input.to)}`);
       // Поля закрытой вещи отбором не раскрываются.
@@ -387,13 +442,19 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
       let start: { rank: number; at: bigint; id: string } | null = null;
       if (cursor !== null) {
         // Место прошлой страницы — по id: дата закрытой вещи в курсоре не видна.
-        const c = await client.query<{ at: string }>(
-          `SELECT ${MICROS('t')}::text AS "at" FROM "thing" t WHERE t."id" = $3 AND NOT t."system" AND (${open} OR ${titleVisible('t')})`,
-          [viewerId, access.master, cursor[2]],
-        );
-        if (c.rows[0] === undefined) return 'bad-cursor' as const;
-        start = { rank: Number(cursor[1]), at: BigInt(c.rows[0].at), id: cursor[2] as string };
-        const [r, a, i] = [p(start.rank), p(c.rows[0].at), p(start.id)];
+        const id = cursor[3] as string;
+        let at: bigint | undefined;
+        if (cursor[2] === 'm') at = (await messagePlace(client, viewerId, access.master, id))?.at;
+        else {
+          const c = await client.query<{ at: string }>(
+            `SELECT ${MICROS('t')}::text AS "at" FROM "thing" t WHERE t."id" = $3 AND NOT t."system" AND (${open} OR ${titleVisible('t')})`,
+            [viewerId, access.master, id],
+          );
+          if (c.rows[0] !== undefined) at = BigInt(c.rows[0].at);
+        }
+        if (at === undefined) return 'bad-cursor' as const;
+        start = { rank: Number(cursor[1]), at, id };
+        const [r, a, i] = [p(start.rank), p(String(at)), p(start.id)];
         after = `AND (${rank} > ${r}::int OR (${rank} = ${r}::int AND (${MICROS('t')} < ${a}::bigint OR (${MICROS('t')} = ${a}::bigint AND t."id" > ${i}::uuid))))`;
       }
       const rows = (
@@ -406,8 +467,7 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
       ).rows;
       let own: Row[] = [];
       if (q !== '') {
-        const mine: unknown[] = params.slice(0, 2);
-        const again = where.map((w) => w.replace(/\$(\d+)/g, (_, n: string) => (Number(n) <= 2 ? `$${n}` : `$${mine.push(params[Number(n) - 1])}`)));
+        const { clauses: again, params: mine } = rebind(where, params);
         own = (
           await client.query<Row>(
             `SELECT ${COLUMNS}, true AS "open", 0 AS "rank" FROM "thing" t ${JOINS}
@@ -418,60 +478,92 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
           )
         ).rows;
       }
-      return { tree, stems, rows, own, start };
+      const matcher = textMatcher(words, stems);
+      let spots: MessageSpot[] = [];
+      if (withMessages && !matcher.empty) {
+        // Автор и категория — у чата, дата — у самого сообщения.
+        const { clauses, params: bound } = rebind(chatWhere, params);
+        const chats = await searchableChats(client, viewerId, ['true', ...clauses].join(' AND '), bound);
+        spots = await messageSpots(client, chats, { start: start !== null && start.rank === 2 ? start : null, from: input.from, to: input.to });
+      }
+      return { tree, matcher, stems, rows, own, start, spots };
     }).catch((err: unknown) => {
       if (isTimeout(err)) return 'busy' as const;
       throw err;
     });
     if (read === 'bad-cursor') return bad('cursor');
     if (typeof read === 'string') return { ok: false, error: read };
-    const { tree, stems, rows, own, start } = read;
+    const { tree, matcher, stems, rows, own, start, spots } = read;
 
-    interface Hit {
+    interface ThingHit {
       readonly row: Row;
       readonly rank: number;
       readonly title: string | null;
       readonly snippet: string | null;
       readonly personal: boolean;
     }
+    interface Place {
+      readonly rank: number;
+      readonly at: bigint;
+      readonly id: string;
+    }
+    /** Найденное с местом в выдаче: вещь или сообщение. */
+    type Hit = Place & ({ readonly thing: ThingHit } | { readonly message: MessageHit });
+    const thingHit = (h: ThingHit): Hit => ({ rank: h.rank, at: BigInt(h.row.at), id: h.row.id, thing: h });
+    /** Порядок выдачи: ранг, новые первыми, id. */
+    const order = (a: Place, b: Place): number => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      if (a.at !== b.at) return a.at > b.at ? -1 : 1;
+      return a.id === b.id ? 0 : a.id < b.id ? -1 : 1;
+    };
     let personal: PersonalScan = 'ok';
     let hits: Hit[];
+    let stoppedAt: MessagePlace | null = null;
     if (q === '') {
       const names = await titles(viewerId, rows);
       if (names === null) personal = 'locked';
-      hits = rows.map((row) => ({ row, rank: 0, title: !row.hidden ? row.title : (names?.get(row.id) ?? null), snippet: null, personal: false }));
+      hits = rows.map((row) => thingHit({ row, rank: 0, title: !row.hidden ? row.title : (names?.get(row.id) ?? null), snippet: null, personal: false }));
     } else {
       const scan = await scanPersonal(viewerId, own, q, words, stems);
       personal = scan.state;
-      const later = (h: { row: Row; rank: number }): boolean => {
-        if (start === null) return true;
-        if (h.rank !== start.rank) return h.rank > start.rank;
-        const at = BigInt(h.row.at);
-        return at !== start.at ? at < start.at : h.row.id > start.id;
-      };
+      const mine = scan.found.map((f) => thingHit({ ...f, personal: true })).filter((h) => start === null || order(start, h) < 0);
+      const messages = await scanMessages(pool, keys, viewerId, spots, matcher, limit + 1);
+      if (messages.locked) personal = 'locked';
+      else if (messages.stoppedAt !== null && personal === 'ok') personal = 'partial';
+      stoppedAt = messages.stoppedAt;
       hits = [
-        ...rows.map((row) => ({ row, rank: row.rank, title: row.title, snippet: null, personal: false })),
-        ...scan.found.filter(later).map((f) => ({ ...f, personal: true })),
-      ].sort((a, b) => {
-        if (a.rank !== b.rank) return a.rank - b.rank;
-        const [x, y] = [BigInt(a.row.at), BigInt(b.row.at)];
-        if (x !== y) return x > y ? -1 : 1;
-        return a.row.id < b.row.id ? -1 : 1;
-      });
+        ...rows.map((row) => thingHit({ row, rank: row.rank, title: row.title, snippet: null, personal: false })),
+        ...mine,
+        ...messages.found.map((m): Hit => ({ rank: 2, at: m.at, id: m.id, message: m })),
+      ].sort(order);
+      if (stoppedAt !== null) {
+        // Дальше места остановки сообщений не видели: старшее по дате — на следующей странице, иначе порядок собьётся.
+        const stop: Place = { rank: 2, ...stoppedAt };
+        hits = hits.filter((h) => order(h, stop) <= 0);
+      }
     }
     const page = hits.slice(0, limit);
-    const matcher = textMatcher(words, stems);
-    const items: (BaseItem | BaseClosedItem)[] = [];
+    const chatTitles = await titlesOfChats(viewerId, page.flatMap((h) => ('message' in h ? [h.message.chatId] : [])));
+    const items: (BaseItem | BaseClosedItem | BaseMessageItem)[] = [];
     for (const h of page) {
-      if (!h.row.open) {
-        items.push({ access: false, id: h.row.id, kind: h.row.kind, type: h.row.type, subtype: h.row.subtype, title: h.row.title });
+      if ('message' in h) {
+        const { chatId, role, createdAt, snippet } = h.message;
+        items.push({ access: true, kind: MESSAGE_TYPE, chatId, messageId: h.id, title: chatTitles.get(chatId) ?? null, role, createdAt, match: 'text', snippet });
         continue;
       }
-      const snippet = h.rank === 2 && !h.personal ? await snippetOf(h.row.id, matcher) : h.snippet;
-      items.push({ ...(await shown(h.row, h.title, tree)), match: h.rank === 1 ? 'title' : h.rank === 2 ? 'text' : null, snippet });
+      const { row, title } = h.thing;
+      if (!row.open) {
+        items.push({ access: false, id: row.id, kind: row.kind, type: row.type, subtype: row.subtype, title: row.title });
+        continue;
+      }
+      const snippet = h.rank === 2 && !h.thing.personal ? await snippetOf(row.id, matcher) : h.thing.snippet;
+      items.push({ ...(await shown(row, title, tree)), match: h.rank === 1 ? 'title' : h.rank === 2 ? 'text' : null, snippet });
     }
     const last = page.at(-1);
-    return { ok: true, value: { items, next: hits.length > limit && last ? `${last.rank}.${last.row.id}` : null, personal } };
+    let next: string | null = null;
+    if (hits.length > limit && last) next = `${last.rank}${'message' in last ? 'm' : ''}.${last.id}`;
+    else if (stoppedAt !== null) next = `2m.${stoppedAt.id}`;
+    return { ok: true, value: { items, next, personal } };
   }
 
   return {

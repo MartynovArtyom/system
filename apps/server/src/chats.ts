@@ -638,6 +638,8 @@ export interface ChatRoutes {
   idle(): Promise<void>;
   /** Задание очереди (3.25): пересказать прежние чаты человека — те, где после since никто не писал (3.29). */
   summarizePrevious(actor: ChatActor, since: Date, signal: AbortSignal): Promise<void>;
+  /** Дождаться записи ответов человека, уже показанных законченными (5.11): до неё поиск по базе их не видит. */
+  answersSaved(personId: string): Promise<void>;
 }
 
 /** Вид задания очереди: пересказ прежних чатов человека (3.25). */
@@ -1858,6 +1860,14 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     }
   }
 
+  /**
+   * Ответы человека, уже показанные законченными, могли ещё не дойти до базы (3.33). Не записались в срок — дальше идёт
+   * то, что есть.
+   */
+  async function answersSaved(personId: string): Promise<void> {
+    await Promise.allSettled([...unsaved.values()].filter((run) => run.owner.id === personId).map((run) => previousSaved(run.chatId)));
+  }
+
   /** Человек создал чат: есть что пересказать — задание в очередь, одно на человека. Ответ чата этого не ждёт. */
   async function queuePrevious(actor: ChatActor, chat: Chat): Promise<void> {
     if (!options.memory || !options.queuePrevious) return;
@@ -1865,9 +1875,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     previousQueued.set(actor.id, latest(chat.createdAt, waiting));
     if (waiting !== undefined) return;
     try {
-      // Ответы, уже показанные законченными, могли ещё не дойти до базы (3.33): без них чат на пороге не посчитается. Не
-      // записались в срок — считается то, что есть.
-      await Promise.allSettled([...unsaved.values()].filter((run) => run.owner.id === actor.id).map((run) => previousSaved(run.chatId)));
+      // Без незаписанных ответов чат на пороге не посчитается.
+      await answersSaved(actor.id);
       const ids = await options.memory.chatsToSummarize(actor, { exceptChatId: chat.id, minMessages: PREVIOUS_CHATS.minMessages, limit: 1 });
       if (ids.length === 0) previousQueued.delete(actor.id);
       else await options.queuePrevious(actor, chat.createdAt);
@@ -2734,6 +2743,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   }) as ChatRoutes;
 
   handler.summarizePrevious = summarizePrevious;
+  handler.answersSaved = answersSaved;
   handler.idle = async () => {
     while (active.size > 0) await Promise.all([...active]);
   };

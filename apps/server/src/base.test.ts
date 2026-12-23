@@ -44,10 +44,11 @@ describe('адреса базы', () => {
   let text: () => Promise<FileResult<FileText>>;
   let readers: unknown[];
   let hold: (() => Promise<void>) | null;
+  let saved: (personId: string) => Promise<void>;
   let server: Server;
   let url: string;
   const start = async (base?: Base): Promise<void> => {
-    server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, base: createBaseRoutes({ whoAmI: stubWhoAmI, base, files }) }));
+    server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, base: createBaseRoutes({ whoAmI: stubWhoAmI, base, files, answersSaved: (id) => saved(id) }) }));
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
     url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   };
@@ -66,6 +67,7 @@ describe('адреса базы', () => {
     card = { ok: false, error: 'not-found' };
     asked = [];
     hold = null;
+    saved = async () => undefined;
     readers = [];
     text = async () => ({ ok: false, error: 'not-found' });
     await start({
@@ -91,6 +93,32 @@ describe('адреса базы', () => {
       personal: 'partial',
     });
     expect(asked).toEqual([['alice', { q: 'д', types: ['file'], subtypes: [] }]]);
+  });
+
+  it('сообщение чата (5.11): только поля договора, вместе с вещами; type=message и курсор доходят до шва', async () => {
+    const m = { access: true as const, kind: 'message' as const, chatId: 'c', messageId: 'm', title: null, role: 'agent' as const, createdAt: at, match: 'text' as const, snippet: '…слово…' };
+    answer = { ok: true, value: { items: [{ ...m, text: 'всё сообщение' } as typeof m], next: '2m.m', personal: 'partial' } };
+    const r = await get('/api/base?q=x&type=message&cursor=2m.m');
+    expect(await r.json()).toEqual({ items: [{ ...m, createdAt: at.toISOString() }], next: '2m.m', personal: 'partial' });
+    expect(asked).toEqual([['alice', { q: 'x', types: ['message'], subtypes: [], cursor: '2m.m' }]]);
+  });
+
+  it('поиск по словам ждёт записи законченных ответов этого человека (5.11); список без слов не ждёт', async () => {
+    const waited: string[] = [];
+    let release = (): void => undefined;
+    const gate = new Promise<void>((r) => (release = r));
+    saved = (id) => {
+      waited.push(id);
+      return gate;
+    };
+    expect((await get('/api/base')).status).toBe(200);
+    expect([waited, asked.length]).toEqual([[], 1]);
+    const found = get('/api/base?q=x');
+    await vi.waitFor(() => expect(waited).toEqual(['alice']));
+    expect(asked).toHaveLength(1);
+    release();
+    expect((await found).status).toBe(200);
+    expect(asked).toHaveLength(2);
   });
 
   it('карточка и отказы: 403, 404, 503 busy, 400 с полем, 401, 405, без шва 503', async () => {

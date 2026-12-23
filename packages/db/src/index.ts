@@ -302,10 +302,12 @@ export {
 export {
   BASE_LIMITS,
   FILE_TEXT_STATES,
+  MESSAGE_TYPE,
   type Base,
   type BaseCard,
   type BaseClosedItem,
   type BaseItem,
+  type BaseMessageItem,
   type BasePage,
   type BaseQuery,
   type BaseResult,
