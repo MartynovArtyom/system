@@ -63,11 +63,18 @@ export function queryWords(query: string): QueryWord[] {
 
 const escape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+export interface TextMatcher {
+  /** Искать нечего: слов нет или все служебные. */
+  readonly empty: boolean;
+  all(text: string): boolean;
+  first(text: string): number;
+}
+
 /**
  * Поиск слов в тексте в памяти: для личного и для отрывка. stems — основы английских слов из словаря PostgreSQL
  * (пустая — служебное слово, его не ищем). Основа ищется как начало слова, поэтому находит чуть шире словаря.
  */
-export function textMatcher(words: readonly QueryWord[], stems: ReadonlyMap<string, string>): { all(text: string): boolean; first(text: string): number } {
+export function textMatcher(words: readonly QueryWord[], stems: ReadonlyMap<string, string>): TextMatcher {
   const patterns: RegExp[] = [];
   for (const w of words) {
     let start = w.start;
@@ -80,6 +87,7 @@ export function textMatcher(words: readonly QueryWord[], stems: ReadonlyMap<stri
     patterns.push(new RegExp(`(?<![\\p{L}\\p{M}\\p{N}])${escape(start)}${w.rule === 'exact' ? '(?![\\p{L}\\p{M}\\p{N}])' : ''}`, 'u'));
   }
   return {
+    empty: patterns.length === 0,
     all(text) {
       if (patterns.length === 0) return false;
       const line = flat(text);

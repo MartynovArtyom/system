@@ -8,7 +8,8 @@ import { createServer } from 'node:net';
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { openText, sealText } from './base.js';
-import { openDatabase, PERSONAL_CLOSED, type Base, type BaseItem, type BaseQuery, type Chats, type Database, type Files, type PersonalKeys, type Roles, type Things } from './index.js';
+import { CHAT_SEARCH_LIMITS, withinLimits } from './chat-search.js';
+import { openDatabase, PERSONAL_CLOSED, type Base, type BaseItem, type BaseMessageItem, type BasePage, type BaseQuery, type Chats, type Database, type Files, type PersonalKeys, type Roles, type Things } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 import { queryWords, snippetAt, textMatcher } from './search-words.js';
 
@@ -55,6 +56,9 @@ const ownUrl = (): string => {
   return u.toString();
 };
 const quiet = () => undefined;
+
+/** id вещи или сообщения. */
+const idOf = (i: BasePage['items'][number]): string => (i.kind === 'message' ? i.messageId : i.id);
 
 interface Person {
   readonly id: string;
@@ -115,6 +119,17 @@ describe('слова запроса и поиск в памяти', () => {
   });
 });
 
+describe('предел просмотра сообщений', () => {
+  const spots = (...bytes: number[]) => bytes.map((b, i) => ({ id: String(i), at: 0n, personal: true, bytes: b }));
+
+  it('по числу и по объёму; одно слишком большое всё равно просматривается', () => {
+    expect(withinLimits([])).toBe(0);
+    expect(withinLimits(spots(1, 1, 1), { messages: 2, bytes: 10 })).toBe(2);
+    expect(withinLimits(spots(6, 4, 1), { messages: 9, bytes: 10 })).toBe(2);
+    expect(withinLimits(spots(60, 1), { messages: 9, bytes: 10 })).toBe(1);
+  });
+});
+
 describe.skipIf(url === '')('база знаний на настоящих PostgreSQL и OpenBao', () => {
   const server = new pg.Client({ connectionString: url });
   let admin: pg.Client;
@@ -155,7 +170,7 @@ describe.skipIf(url === '')('база знаний на настоящих Postg
     return f.id;
   }
   const page = (who: Person, q: BaseQuery) => good(base.search(who.id, q));
-  const ids = async (who: Person, q: BaseQuery): Promise<string[]> => (await page(who, q)).items.map((i) => i.id);
+  const ids = async (who: Person, q: BaseQuery): Promise<string[]> => (await page(who, q)).items.map(idOf);
   const chat = async (who: Person, title: string, personal: boolean): Promise<string> => (await good(chats.createChat(who, { title, personal }))).id;
 
   beforeAll(async () => {
@@ -228,8 +243,8 @@ describe.skipIf(url === '')('база знаний на настоящих Postg
       for (const id of made) if (await things.canOpen(who.id, id)) open.add(id);
       const closed = new Set((await things.list(who, 'матриця')).filter((t) => !t.access).map((t) => t.id));
       const byTitle = (await page(who, { q: 'матриця', limit: 100 })).items;
-      expect(new Set(byTitle.filter((i) => i.access).map((i) => i.id))).toEqual(open);
-      expect(new Set(byTitle.filter((i) => !i.access).map((i) => i.id))).toEqual(closed);
+      expect(new Set(byTitle.filter((i) => i.access).map(idOf))).toEqual(open);
+      expect(new Set(byTitle.filter((i) => !i.access).map(idOf))).toEqual(closed);
       for (const i of byTitle) if (!i.access) expect(Object.keys(i).sort()).toEqual(['access', 'id', 'kind', 'subtype', 'title', 'type']);
       // Слово есть только в тексте: закрытая вещь о нём молчит.
       expect(new Set(await ids(who, { q: 'лишетекст', limit: 100 }))).toEqual(open);
@@ -237,7 +252,7 @@ describe.skipIf(url === '')('база знаний на настоящих Postg
       // Без слов и с отбором по автору, дате, категории — только открытое.
       const inCategory = who === master || who === bob ? [{ category: sales }, { category: sales, q: 'матриця' }] : [];
       for (const q of [...inCategory, { author: master.id, q: 'матриця' }, { from: new Date(0), q: 'матриця' }, { to: new Date(Date.now() + 1e6), q: 'матриця' }]) {
-        for (const i of (await page(who, { ...q, limit: 100 })).items) expect([i.access, open.has(i.id)]).toEqual([true, true]);
+        for (const i of (await page(who, { ...q, limit: 100 })).items) expect([i.access, open.has(idOf(i))]).toEqual([true, true]);
       }
       for (const id of made) {
         const card = await base.card(who.id, id);
@@ -280,30 +295,30 @@ describe.skipIf(url === '')('база знаний на настоящих Postg
     // Одинаковое время с точностью до микросекунды — порядок по id.
     await admin.query(`UPDATE "thing" SET "createdAt" = '2026-01-01T00:00:00.000001Z' WHERE "id" = ANY($1)`, [made.slice(0, 4)]);
     const whole = await page(master, { q: 'порядокслово', limit: 100 });
-    expect(new Set(whole.items.map((i) => i.id))).toEqual(new Set(made));
+    expect(new Set(whole.items.map(idOf))).toEqual(new Set(made));
     const ranks = whole.items.map((i) => (i.access && i.match === 'title' ? 1 : 2));
     expect(ranks).toEqual([...ranks].sort());
     for (const limit of [1, 3]) {
       const got: string[] = [];
       let cursor: string | undefined;
       do {
-        const p: { items: { id: string }[]; next: string | null } = await page(master, { q: 'порядокслово', limit, ...(cursor === undefined ? {} : { cursor }) });
+        const p: BasePage = await page(master, { q: 'порядокслово', limit, ...(cursor === undefined ? {} : { cursor }) });
         expect(p.items.length).toBeLessThanOrEqual(limit);
-        got.push(...p.items.map((i) => i.id));
+        got.push(...p.items.map(idOf));
         cursor = p.next ?? undefined;
       } while (cursor !== undefined);
-      expect(got).toEqual(whole.items.map((i) => i.id));
+      expect(got).toEqual(whole.items.map(idOf));
     }
     // Список без слов — тоже страницами, весь.
     const all: string[] = [];
     let cursor: string | undefined;
     do {
-      const p: { items: { id: string }[]; next: string | null } = await page(master, { limit: 4, ...(cursor === undefined ? {} : { cursor }) });
-      all.push(...p.items.map((i) => i.id));
+      const p: BasePage = await page(master, { limit: 4, ...(cursor === undefined ? {} : { cursor }) });
+      all.push(...p.items.map(idOf));
       cursor = p.next ?? undefined;
     } while (cursor !== undefined);
     expect(new Set(all).size).toBe(all.length);
-    expect(all).toEqual((await page(master, { limit: 100 })).items.map((i) => i.id));
+    expect(all).toEqual((await page(master, { limit: 100 })).items.map(idOf));
     // Место страницы — чужая невидимая вещь: не подсказывает ни даты, ни того, что она есть.
     for (const c of [`1.${own}`, '1.00000000-0000-4000-8000-000000000000', '9.x', 'x']) expect(await base.search(eve.id, { q: 'x', cursor: c })).toEqual({ ok: false, error: 'bad-request', field: 'cursor' });
   });
@@ -417,9 +432,9 @@ describe.skipIf(url === '')('база знаний на настоящих Postg
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
     const locked = await page(ann, { q: 'замокслово' });
-    expect([locked.items.map((i) => i.id), locked.personal]).toEqual([[open], 'locked']);
+    expect([locked.items.map(idOf), locked.personal]).toEqual([[open], 'locked']);
     const list = await page(ann, { limit: 100 });
-    expect([list.items.find((i) => i.id === sealed), list.personal]).toEqual([expect.objectContaining({ title: null, access: true }), 'locked']);
+    expect([list.items.find((i) => idOf(i) === sealed), list.personal]).toEqual([expect.objectContaining({ title: null, access: true }), 'locked']);
     expect(await good(base.card(ann.id, waiting))).toMatchObject({ title: null, text: 'pending' });
     await expect(files.text(ann, sealed)).rejects.toMatchObject({ code: PERSONAL_CLOSED });
     expect(await base.nextPendingText(null, true)).toEqual({ id: waiting, source: 'locked' });
@@ -484,6 +499,192 @@ describe.skipIf(url === '')('база знаний на настоящих Postg
     }
     await page(ann, { q: 'сповіщення' });
     expect(journal.records).toEqual([]);
+  });
+
+  describe('сообщения чатов (5.11)', () => {
+    type Part = { readonly type: string; readonly [key: string]: unknown };
+    const text = (t: string): Part => ({ type: 'text', text: t });
+    async function say(who: Person, chatId: string, role: 'person' | 'agent' | 'system', parts: readonly Part[], status = 'done'): Promise<string> {
+      const m = { role, status, parts, ...(status === 'error' ? { errorReason: 'other' } : {}) } as unknown as Parameters<Chats['appendMessage']>[2];
+      return (await good(chats.appendMessage(who, chatId, m))).id;
+    }
+    const when = (id: string, at: string) => admin.query('UPDATE "chat_message" SET "createdAt" = $2 WHERE "id" = $1', [id, at]);
+    const messages = async (who: Person, q: BaseQuery): Promise<BaseMessageItem[]> => (await page(who, q)).items.filter((i): i is BaseMessageItem => i.kind === 'message');
+    /** Все страницы подряд; пустая страница с next — тоже страница. */
+    async function walk(who: Person, q: BaseQuery): Promise<{ got: string[]; pages: BasePage[] }> {
+      const got: string[] = [];
+      const pages: BasePage[] = [];
+      for (let cursor: string | undefined; ; ) {
+        const p: BasePage = await page(who, { ...q, ...(cursor === undefined ? {} : { cursor }) });
+        pages.push(p);
+        got.push(...p.items.map(idOf));
+        if (p.next === null) return { got, pages };
+        cursor = p.next;
+      }
+    }
+
+    it('своё сообщение находится с отрывком, ролью и названием чата, и по нему открывается окно истории', async () => {
+      const own = await chat(ann, 'Поездка', true);
+      for (let i = 0; i < 3; i += 1) await say(ann, own, 'person', [text(`пустое ${i}`)]);
+      const asked = await say(ann, own, 'person', [text('Подскажи условия ГІПЕРБОЛІЧНОГО договору')]);
+      const answered = await say(ann, own, 'agent', [text('Первая часть.'), text(`${'а '.repeat(200)}гіперболічний payment внутри`)]);
+      const r = await page(ann, { q: 'гіперболічний' });
+      expect(r).toMatchObject({ next: null, personal: 'ok' });
+      expect(r.items).toEqual([
+        { access: true, kind: 'message', chatId: own, messageId: answered, title: 'Поездка', role: 'agent', createdAt: expect.any(Date), match: 'text', snippet: expect.stringMatching(/^….*гіперболічний payment внутри$/) },
+        { access: true, kind: 'message', chatId: own, messageId: asked, title: 'Поездка', role: 'person', createdAt: expect.any(Date), match: 'text', snippet: 'Подскажи условия ГІПЕРБОЛІЧНОГО договору' },
+      ]);
+      expect(await ids(ann, { q: 'payments гіперболічна' })).toEqual([answered]);
+      const window = await good(chats.readMessages(ann, own, { around: asked }));
+      expect(window.focus).toBe(asked);
+      expect(window.messages.map((m) => m.id)).toContain(asked);
+      // Чужое не находит никто, и место страницы о нём молчит.
+      for (const who of [master, bob, eve]) {
+        expect(await page(who, { q: 'гіперболічний' })).toEqual({ items: [], next: null, personal: 'ok' });
+        expect(await base.search(who.id, { q: 'x', cursor: `2m.${asked}` })).toEqual({ ok: false, error: 'bad-request', field: 'cursor' });
+      }
+      for (const c of [`1m.${asked}`, `0m.${asked}`, `2.${asked}`, `2m.${own}`, '2m.00000000-0000-4000-8000-000000000000']) {
+        expect(await base.search(ann.id, { q: 'x', cursor: c })).toEqual({ ok: false, error: 'bad-request', field: 'cursor' });
+      }
+    });
+
+    it('заменённая пара (6.48) не находится, новая находится; место страницы на заменённом — отказ', async () => {
+      const own = await chat(ann, 'Замена', true);
+      const word = 'заміненеслово';
+      const asked = await say(ann, own, 'person', [text(`${word} раз`)]);
+      const refused = await say(ann, own, 'agent', [text(`${word} не принято`)]);
+      expect(await ids(ann, { q: word })).toEqual([refused, asked]);
+      const next = await good(chats.replaceLast(ann, own, {
+        answerId: refused,
+        edited: true,
+        person: { role: 'person', parts: [text(`${word} два`)] },
+        agent: { role: 'agent', status: 'done', parts: [text(`${word} принято`)] },
+      }));
+      expect((await ids(ann, { q: word })).sort()).toEqual([next.agent.id, next.person.id].sort());
+      for (const id of [asked, refused]) expect(await base.search(ann.id, { q: word, cursor: `2m.${id}` })).toEqual({ ok: false, error: 'bad-request', field: 'cursor' });
+    });
+
+    it('не ищется: ответ, который пишется, рассуждения, инструменты, служебное, пересказ, чат уведомлений', async () => {
+      const own = await chat(ann, 'Разное', true);
+      const word = 'невидимкаслово';
+      const partial = await say(ann, own, 'agent', [text(`${word} оборвано`)], 'error');
+      const stopped = await say(ann, own, 'agent', [text(`${word} остановлено`)], 'stopped');
+      const streaming = await say(ann, own, 'agent', [text(`${word} идёт`)], 'streaming');
+      await say(ann, own, 'agent', [
+        { type: 'reasoning', text: `${word} думаю` },
+        { type: 'tool-call', id: 'c1', name: 'get_record', args: { ref: word } },
+        { type: 'tool-result', callId: 'c1', isError: false, parts: [{ type: 'text', text: word }] },
+        text('итог без него'),
+      ]);
+      await say(ann, own, 'system', [text(`${word} служебное`)]);
+      await good(db.openMemory(journal, keys).putSummary(ann, own, { uptoSeq: 1, text: `${word} пересказ`, responder: { connectionId: null, provider: null, model: null } }));
+      const home = await db.openNotifications(journal, keys).ensure(ann);
+      expect(home).toBeDefined();
+      const system = await admin.query<{ id: string }>(`SELECT t."id" FROM "thing" t WHERE t."system" AND t."kind" = 'chat' AND t."authorId" = $1`, [ann.id]);
+      expect(system.rows).toHaveLength(1);
+      await admin.query(
+        `INSERT INTO "chat_message" ("chatId", "seq", "role", "status", "formatVersion", "sealed") SELECT $1, 9000, 'agent', 'done', "formatVersion", "sealed" FROM "chat_message" WHERE "id" = $2`,
+        [system.rows[0]?.id, partial],
+      );
+      expect(await ids(ann, { q: word })).toEqual([stopped, partial]);
+      await good(chats.updateMessage(ann, streaming, { status: 'done' }));
+      expect((await ids(ann, { q: word }))[0]).toBe(streaming);
+    });
+
+    it('вперемешку с файлами по дате, без повторов и пропусков; одинаковое время — по id', async () => {
+      const own = await chat(ann, 'смесьслово в названии', true);
+      const made: string[] = [];
+      for (let i = 0; i < 9; i += 1) {
+        const id = i % 3 === 0 ? await file(ann, `f${i}.txt`, 'смесьслово', { chat: own }) : await say(ann, own, i % 3 === 1 ? 'person' : 'agent', [text(`смесьслово ${i}`)]);
+        made.push(id);
+        const at = i < 4 ? '2026-02-01T00:00:00.000001Z' : `2026-02-0${i}T00:00:00Z`;
+        await when(id, at);
+        await admin.query('UPDATE "thing" SET "createdAt" = $2 WHERE "id" = $1', [id, at]);
+      }
+      const want = [own, ...made.slice(4).reverse(), ...made.slice(0, 4).sort()];
+      expect(await ids(ann, { q: 'смесьслово' })).toEqual(want);
+      for (const limit of [1, 2, 4]) expect((await walk(ann, { q: 'смесьслово', limit })).got).toEqual(want);
+      expect((await walk(ann, { q: 'смесьслово', limit: 2, types: ['message'] })).got).toEqual(want.filter((id) => made.indexOf(id) % 3 > 0));
+    });
+
+    it('отбор: type, автор и категория чата, дата сообщения; без слов и со служебным словом сообщений нет', async () => {
+      const own = await chat(ann, 'Отбор', true);
+      const old = await say(ann, own, 'person', [text('фільтрслово the старое')]);
+      const fresh = await say(ann, own, 'person', [text('фільтрслово the новое')]);
+      await when(old, '2026-03-05T12:00:00Z');
+      const q = 'фільтрслово';
+      expect(await ids(ann, { q, types: ['message'] })).toEqual([fresh, old]);
+      expect(await ids(ann, { q, types: ['message', 'chat'] })).toEqual([fresh, old]);
+      expect(await ids(ann, { q, types: ['chat'] })).toEqual([]);
+      expect(await ids(ann, { q, subtypes: ['регламент'] })).toEqual([]);
+      expect(await ids(ann, { q, author: 'me' })).toEqual([fresh, old]);
+      expect(await ids(ann, { q, author: bob.id })).toEqual([]);
+      expect(await ids(ann, { q, from: new Date('2026-03-05T12:00:00Z'), to: new Date('2026-03-06T00:00:00Z') })).toEqual([old]);
+      expect(await ids(ann, { q, to: new Date('2026-03-05T12:00:00Z') })).toEqual([]);
+      expect(await page(ann, { types: ['message'] })).toEqual({ items: [], next: null, personal: 'ok' });
+      expect(await messages(ann, { q: 'the' })).toEqual([]);
+      expect(await messages(ann, { q: '...' })).toEqual([]);
+      await admin.query('INSERT INTO "thing_category" ("thingId", "categoryId") VALUES ($1, $2)', [own, sales]);
+      expect(await ids(master, { q, category: sales })).toEqual([]);
+      await admin.query('INSERT INTO "thing_category" ("thingId", "categoryId") SELECT "id", $2 FROM "thing" WHERE "id" = $1', [await chat(master, 'x', true), sales]);
+      const other = await chat(master, 'Чат Мастера', true);
+      const inside = await say(master, other, 'person', [text(q)]);
+      expect(await ids(master, { q, category: sales })).toEqual([]);
+      await admin.query('INSERT INTO "thing_category" ("thingId", "categoryId") VALUES ($1, $2)', [other, sales]);
+      expect(await ids(master, { q, category: sales })).toEqual([inside]);
+    });
+
+    it('неличный чат: сообщения находит только владелец; кому чат выдан поимённо — находит его по названию; Мастер и коллега — не находят', async () => {
+      const work = await chat(bob, 'Рабочий', false);
+      const id = await say(bob, work, 'person', [text('общеслово внутри')]);
+      expect(await messages(bob, { q: 'общеслово' })).toEqual([expect.objectContaining({ messageId: id, title: 'Рабочий', chatId: work })]);
+      for (const who of [master, ann, eve]) expect(await messages(who, { q: 'общеслово' })).toEqual([]);
+      // Чат выдан поимённо (5.5): по словам — только свои чаты (Т05.25), выданный — по названию.
+      await admin.query('INSERT INTO "thing_access" ("thingId", "userId") VALUES ($1, $2)', [work, ann.id]);
+      expect((await page(ann, { q: 'Рабочий' })).items).toContainEqual(expect.objectContaining({ id: work, title: 'Рабочий', access: true }));
+      expect((await base.search(ann.id, { q: 'общеслово', cursor: `2m.${id}` })).ok).toBe(false);
+      for (const who of [master, ann, eve]) expect(await messages(who, { q: 'общеслово' })).toEqual([]);
+    });
+
+    it('заперто: личные сообщения не найдены, personal — locked, неличные находятся; отперли — всё на месте', async () => {
+      const own = await chat(bob, 'Личный', true);
+      const work = await chat(bob, 'Рабочий 2', false);
+      const sealed = await say(bob, own, 'person', [text('запертослово')]);
+      const open = await say(bob, work, 'person', [text('запертослово')]);
+      docker('restart', container);
+      for (let i = 0; i < 100; i += 1) {
+        if (await fetch(`${address}/v1/sys/seal-status`).then((r) => r.status === 200, () => false)) break;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      const locked = await page(bob, { q: 'запертослово' });
+      expect([locked.items.map(idOf), locked.personal, locked.next]).toEqual([[open], 'locked', null]);
+      expect((await keys.open(code, master)).ok).toBe(true);
+      const again = await page(bob, { q: 'запертослово' });
+      expect([again.items.map(idOf), again.personal]).toEqual([[open, sealed], 'ok']);
+    });
+
+    it('предел: не досмотрели — partial и next, старое и файл между ними приходят дальше по порядку', async () => {
+      const work = await chat(eve, 'Архив', false);
+      const own = await chat(eve, 'Свой', true);
+      const [first, last] = [await say(eve, work, 'person', [text('архивслово начало')]), await say(eve, work, 'person', [text('архивслово конец')])];
+      await when(first, '2020-01-01T00:00:00Z');
+      const doc = await file(eve, 'doc.txt', 'архивслово', { chat: own });
+      await admin.query('UPDATE "thing" SET "createdAt" = $2 WHERE "id" = $1', [doc, '2020-06-01T00:00:00Z']);
+      await admin.query(
+        `INSERT INTO "chat_message" ("chatId", "seq", "role", "status", "formatVersion", "parts", "createdAt")
+         SELECT $1, 100 + n, 'agent', 'done', 1, '{"parts":[{"type":"text","text":"ничего"}]}', '2021-01-01T00:00:00Z'::timestamptz + n * interval '1 second' FROM generate_series(1, $2::int) n`,
+        [work, CHAT_SEARCH_LIMITS.messages],
+      );
+      const { got, pages } = await walk(eve, { q: 'архивслово' });
+      expect(got).toEqual([last, doc, first]);
+      expect(pages.map((p) => [p.items.length, p.personal])).toEqual([[1, 'partial'], [2, 'ok']]);
+      expect(pages[0]?.next).toMatch(/^2m\./);
+    }, 60_000);
+
+    it('поиск по сообщениям не пишется в журнал', async () => {
+      await page(ann, { q: 'смесьслово' });
+      expect(journal.records).toEqual([]);
+    });
   });
 
   it('база не ответила вовремя — busy', async () => {
