@@ -655,6 +655,11 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
       expect(await chats.updateMessage(alice, cut, patch)).toEqual({ ok: false, error: 'bad-outcome' });
     }
     expect(await chats.updateMessage(alice, cut, { status: 'done', outcome: { cut: 'length' } })).toMatchObject({ ok: true, value: { status: 'done', outcome: { cut: 'length' } } });
+    // Правка законченного ответа без outcome (статус, части, «прочитано») отказана, и итог на месте.
+    for (const patch of [{ status: 'done' as const }, { parts: [{ type: 'text' as const, text: 'другое' }] }, { seen: true }]) {
+      expect(await chats.updateMessage(alice, cut, patch)).toEqual({ ok: false, error: 'finished' });
+      expect(await chats.getMessage(alice, chat.value.id, cut)).toMatchObject({ ok: true, value: { outcome: { cut: 'length' } } });
+    }
     const whole = await start();
     expect(await chats.updateMessage(alice, whole, { status: 'done' })).toMatchObject({ ok: true, value: { outcome: null } });
     const page = await chats.readMessages(alice, chat.value.id);

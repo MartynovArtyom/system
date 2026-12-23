@@ -1237,7 +1237,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
              "sealed" = CASE WHEN $12 THEN $13::bytea ELSE m."sealed" END,
              "parts" = CASE WHEN $12 THEN $14::jsonb ELSE m."parts" END,
              "formatVersion" = CASE WHEN $12 THEN $15::smallint ELSE m."formatVersion" END,
-             "outcome" = $16::jsonb,
+             "outcome" = CASE WHEN $16 THEN $17::jsonb ELSE m."outcome" END,
              "updatedAt" = now()
            WHERE m."id" = $1
            RETURNING ${MESSAGE_COLUMNS}`,
@@ -1257,6 +1257,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
             body?.sealed ?? null,
             body?.parts ?? null,
             versionOf(parts ?? []),
+            patch.outcome !== undefined,
             outcome === null ? null : JSON.stringify(outcome),
           ],
         );
