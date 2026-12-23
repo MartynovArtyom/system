@@ -7,6 +7,7 @@ import { masterPage, signInAsInvitedUser } from '../stage1/support/people';
 import { BACKUPS_API, CATEGORIES_API, JOBS_API, JOURNAL_API, PERSONAL_KEY_API, THINGS_API } from '../stage2/support/paths';
 import { createChatApi, ensurePersonalKey, json, parse } from '../stage3/support/llm';
 import { NOTIFICATIONS_API } from '../stage3/support/paths';
+import { uploadToBase, type FileCard } from './support/files';
 import {
   PEOPLE_API,
   ROLES_API,
@@ -86,6 +87,9 @@ async function expectOpens(page: Page, thing: Thing, opens: boolean, what: strin
   expect((await browserFetch(page, `${THINGS_API}/${thing.id}`)).status, `${what}: по адресу`).toBe(opens ? 200 : 404);
   expect(await listed(page, thing), `${what}: в списке`).toBe(opens);
 }
+
+/** Есть ли в списке вещь с таким названием. */
+const titled = async (page: Page, title: string): Promise<boolean> => (await browserFetch(page, `${THINGS_API}?q=${encodeURIComponent(title)}`)).text.includes(title);
 
 type Cast = { master: Page; person: Page; personId: string; peer: Page };
 
@@ -598,5 +602,40 @@ test('Т11.32, Т11.35: автор поделился вещью, пока за�
     const items = (Array.isArray(rows) ? rows : ((rows as { items?: unknown[] }).items ?? [])) as Array<{ person: { id: string }; byRequest: boolean; grantedBy?: unknown; grantedAt?: string }>;
     expect(items.map((r) => [r.person.id, r.byRequest]), 'выданный по запросу доступ не виден у вещи').toEqual([[peerId, true]]);
     expect(Number.isNaN(Date.parse(items[0]?.grantedAt ?? '')), 'не сказано, когда выдан доступ').toBe(false);
+  });
+});
+
+// Карточка 5.6 (#268): загрузка прямо в базу — договор 7947819782, решение тимлида 7947833253, п. 1. Поиск и отбор — в
+// base.spec.ts; здесь то, для чего человеку меняют роль. Пометка «5.6».
+test('Т11.17, Т11.18, Т16.09: файл прямо в базу загружает только роль с правом на файлы — иначе отказ и в базе его нет; загруженный получает категории роли и виден только тем, кому они открыты', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, person, personId, peer }) => {
+    const bytes = Buffer.from(`содержимое ${rand()}`, 'utf8');
+    const refused = `Без права ${rand()}.txt`;
+    expectError(await uploadToBase(person, refused, bytes), 403, 'upload-forbidden', 'роль без загрузки');
+
+    const inbox = await newCategory(master, 'Входящие файлы');
+    const role = await createRole(master, `загрузка файлов ${rand()}`, { upload: ['record'], uploadCategoryIds: [inbox.id] });
+    await assignRole(master, personId, role.id);
+    expectError(await uploadToBase(person, refused, bytes), 403, 'upload-forbidden', 'роль с загрузкой только записей');
+    for (const who of [person, master]) expect(await titled(who, refused), 'файл, в загрузке которого отказано, попал в базу').toBe(false);
+
+    await setAccess(master, role.id, { upload: ['file'] });
+    const made = await uploadToBase(person, `По праву ${rand()}.txt`, bytes);
+    expect(made.status, `роль с правом не загрузила файл (${made.text.slice(0, 200)})`).toBe(201);
+    const file = parse<FileCard>(made);
+    const card = await browserFetch(person, `/api/files/${file.id}`);
+    expect(parse<FileCard>(card), 'источник файла — не загрузка в базу').toMatchObject({ source: 'base-upload', authorId: personId });
+    // Другим файл виден после обработки (5.8): ждём её конца, без неё он готов сразу.
+    await expect.poll(async () => parse<FileCard>(await browserFetch(person, `/api/files/${file.id}`)).state, { message: 'файл не обработан', timeout: 60_000 }).toBe('ready');
+
+    const thing = { id: file.id, title: file.name } as Thing;
+    expect(parse<Thing>(await browserFetch(master, `${THINGS_API}/${file.id}`)).categoryIds, 'файл не получил категорию роли').toEqual([inbox.id]);
+    await expectOpens(person, thing, true, 'автор');
+    await expectOpens(master, thing, true, 'Мастер');
+    await expectOpens(peer, thing, false, 'роль, которой файл не открыт');
+    await withInvitedCategories(master, peer, [inbox.id], () => expectOpens(peer, thing, true, 'роль, которой открыта категория файла'));
+
+    await setAccess(master, role.id, { upload: [] });
+    expectError(await uploadToBase(person, refused, bytes), 403, 'upload-forbidden', 'право загрузки забрано');
   });
 });
