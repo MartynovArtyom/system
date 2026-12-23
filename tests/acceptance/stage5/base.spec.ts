@@ -316,3 +316,79 @@ test('Н.12: поиск находит английское слово в дру
     }
   });
 });
+
+// --- Типы и подтипы (5.10) ---
+// Договор — #272, 7949171831 (п. 4) и 7949538810 (адреса); решения тимлида — 7949186165, 7949241062. Смена типа по
+// просьбе в чате — в stage3/chat.spec.ts. Пометка «5.10».
+
+const TYPES_API = '/api/types';
+const SUBTYPES_API = '/api/system/types/document/subtypes';
+type Subtype = { code: string; names: { en: string; uk: string }; builtin?: boolean };
+const documentSubtypes = async (page: Page): Promise<Subtype[]> => {
+  const res = await browserFetch(page, TYPES_API);
+  expect(res.status, 'список типов не ответил').toBe(200);
+  return parse<{ items: Array<{ code: string; subtypes: Subtype[] }> }>(res).items.find((t) => t.code === 'document')?.subtypes ?? [];
+};
+const kindOf = async (page: Page, id: string) => {
+  const item = parse<Item & { subtype?: string | null }>(await card(page, id));
+  return { type: item.type, subtype: item.subtype ?? null };
+};
+
+test('Т16.34, Т04.04: подтип документа узнаётся по имени файла на английском и украинском; ни одного слова или два разных — без подтипа; картинка и прочее — свой тип', async ({ browser, page }) => {
+  await withPeople(browser, page, async (master) => {
+    const text = Buffer.from('просто строка');
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+    const cases: Array<[string, Buffer, string, string | null]> = [
+      ['Monthly report', text, 'document', 'report'],
+      ['Звіт за квітень', text, 'document', 'report'],
+      ['Office regulation', text, 'document', 'regulation'],
+      ['Регламент роботи', text, 'document', 'regulation'],
+      ['Hiring procedure', text, 'document', 'procedure'],
+      ['Процедура найму', text, 'document', 'procedure'],
+      ['Sales book', text, 'document', 'book'],
+      ['Книга продажів', text, 'document', 'book'],
+      ['Article on prices', text, 'document', 'article'],
+      ['Стаття про ціни', text, 'document', 'article'],
+      ['Кошторис', text, 'document', null],
+      ['Report on hiring procedure', text, 'document', null],
+      ['Логотип', png, 'image', null],
+      ['Прошивка', Buffer.from([0, 1, 2, 3, 0xff, 0xfe, 0, 9]), 'file', null],
+    ];
+    const files: Uploaded[] = [];
+    for (const [name, bytes, type] of cases) files.push(await put(master, `${name} ${word()}.${type === 'image' ? 'png' : type === 'file' ? 'bin' : 'txt'}`, bytes));
+    for (const [i, [name, , type, subtype]] of cases.entries()) {
+      if (type === 'document') await textReady(master, files[i]!);
+      await expect.poll(() => kindOf(master, files[i]!.id), { message: `«${name}»: не тот тип`, timeout: 30_000, intervals: [1_000, 3_000] }).toEqual({ type, subtype });
+    }
+  });
+});
+
+test('Т16.48: в коробке у документа пять подтипов; Мастер добавляет и переименовывает подтип без сборки, вещь остаётся с ним; повтор названия и не-Мастер — отказ, удаления нет', async ({ browser, page }) => {
+  await withPeople(browser, page, async (master) => {
+    const box = (await documentSubtypes(page)).filter((s) => s.builtin);
+    expect(box.map((s) => s.code).sort(), 'в коробке не пять подтипов').toEqual(['article', 'book', 'procedure', 'regulation', 'report']);
+    for (const s of box) for (const lang of ['en', 'uk'] as const) expect(s.names[lang]?.trim().length, `${s.code}: нет названия ${lang}`).toBeGreaterThan(0);
+
+    const m = word();
+    const add = (who: Page, names: unknown) => browserFetch(who, SUBTYPES_API, { method: 'POST', ...json({ names }) });
+    const refused = await add(page, { en: `Memo ${m}`, uk: `Записка ${m}` });
+    expect(refused.status, 'подтип завёл не Мастер').toBe(403);
+    const made = await add(master, { en: `Memo ${m}`, uk: `Записка ${m}` });
+    expect(made.status, `подтип не добавлен (${made.text.slice(0, 200)})`).toBe(201);
+    const { code } = parse<Subtype>(made);
+    expect((await add(master, { en: `memo ${m}`, uk: `Інша ${m}` })).status, 'повтор названия в другом регистре принят').toBe(409);
+    expect((await add(master, { en: `Only ${m}` })).status, 'подтип без украинского названия принят').toBe(400);
+
+    // Название добавленного подтипа узнаётся в имени файла целиком.
+    const file = await put(master, `Записка ${m} о ценах.txt`, 'просто строка');
+    await textReady(master, file);
+    await expect.poll(() => kindOf(master, file.id), { message: 'добавленный подтип не узнан', timeout: 30_000, intervals: [1_000, 3_000] }).toEqual({ type: 'document', subtype: code });
+
+    const rename = (who: Page) => browserFetch(who, `${SUBTYPES_API}/${code}`, { method: 'PATCH', ...json({ names: { uk: `Нотатка ${m}` } }) });
+    expect((await rename(page)).status, 'подтип переименовал не Мастер').toBe(403);
+    expect((await rename(master)).status, 'подтип не переименован').toBe(200);
+    expect((await documentSubtypes(page)).find((s) => s.code === code)?.names, 'переименование не видно другому').toEqual({ en: `Memo ${m}`, uk: `Нотатка ${m}` });
+    expect(await kindOf(master, file.id), 'после переименования вещь потеряла подтип').toEqual({ type: 'document', subtype: code });
+    expect((await browserFetch(master, `${SUBTYPES_API}/${code}`, { method: 'DELETE' })).status, 'подтип можно удалить').toBe(405);
+  });
+});
