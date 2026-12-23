@@ -1,5 +1,5 @@
 # Сборка: компилируем шов к базе, почту (SMTP-клиент, карточка 1.4) и сервер, собираем рабочие зависимости сервера и интерфейс (apps/web).
-FROM node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS build
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS build
 WORKDIR /app
 RUN npm install -g pnpm@10.28.0
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
@@ -19,7 +19,7 @@ RUN pnpm --filter @system/db build && pnpm --filter @system/mail build && pnpm -
 RUN pnpm --filter @system/server deploy --legacy --prod /out
 
 # Запуск: только скомпилированный код и рабочие зависимости.
-FROM node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS runtime
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS runtime
 # Полный хеш правки, без значения по умолчанию: без него сервер не стартует.
 ARG SYSTEM_VERSION
 ENV NODE_ENV=production \
