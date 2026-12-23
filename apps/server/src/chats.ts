@@ -31,6 +31,7 @@ import {
   type MessageStatus,
   type ModelProvider,
   type SourceVia,
+  type Tasks,
   type Notifications,
   type ProviderUsage,
   type SpendGate,
@@ -64,6 +65,7 @@ import { agentsCreatedOf, CREATE_AGENT, CREATE_AGENT_TOOL, ONE_PER_ANSWER, runCr
 import { takeNotificationsLimit } from './notifications.js';
 import { attachedFile, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_NOT_UPLOADED, FILE_READABLE, buildRequest, buildSummaryRequest, escapeSlot, modelFamily, modelHasTools, type PromptSlots, type RequestPart } from './prompt.js';
 import { attachedIds, attachmentChars, isAttachment, partsWithFiles, unreadFiles, withoutAttachments, type AttachmentPart, type PlacedFile } from './attachments.js';
+import { actionAllowed, NO_TASK_AT_WORK, renderTasks, runTask, sightOf, TASK, TASK_CALLS_PER_ANSWER, TASK_TOOL, TOO_MANY_TASK_CALLS, type TaskSight } from './task.js';
 import { badFileCall, FILE_TOOLS, parseFileCall, READ_FILE, READ_FILE_TOOL, SEARCH_FILE, SEARCH_FILE_TOOL } from './file-tools.js';
 import { TEXTUAL } from './file-type.js';
 import { RateLimiter, RULES, type RateRule } from './rate-limit.js';
@@ -411,6 +413,14 @@ interface Run {
   readonly agentId: string;
   /** Подсказка агента чата (3.14): прочитана до сохранения сообщений; null — нет. */
   readonly agentPrompt: string | null;
+  /** Сообщение человека, на которое идёт ответ: из него слова в узле задачи (6.43). */
+  readonly personMessageId: string;
+  /** Задачи чата, какими их видела модель в этом ответе (6.43). */
+  tasks: TaskSight;
+  /** Вызовов task в этом ответе (6.43): у них свой предел. */
+  taskCalls: number;
+  /** Запросов к поставщику в этом ответе: круги, где был только task, номер круга не двигают (6.43). */
+  requests: number;
   /** Сколько агентов создано в этом ответе (3.14: не больше одного). */
   agentsMade: number;
   /** Знаков из файлов, отданных инструментами в этом ответе (5.4). */
@@ -429,6 +439,12 @@ interface Run {
   finalPatch: Parameters<Chats['updateMessage']>[2] | undefined;
   saving: Promise<boolean> | undefined;
 }
+
+const toolResult = (callId: string, isError: boolean, text: string): MessagePart => ({ type: 'tool-result', callId, isError, parts: [{ type: 'text', text }] });
+
+/** Инструменты, которые только читают. Любой другой считается меняющим: новый инструмент без отметки до «в работе» закрыт (6.43, Т07.28). */
+const READING_TOOLS: ReadonlySet<string> = new Set([GET_RECORD, READ_FILE, SEARCH_FILE]);
+const changesThings = (name: string): boolean => !READING_TOOLS.has(name);
 
 const cutOf = (finish: FinishReason | undefined): MessageCut | null => (finish === 'max-units' ? 'length' : finish === 'filter' ? 'filter' : null);
 
@@ -521,6 +537,8 @@ export interface ChatRoutesOptions {
   readonly notificationsLimit?: RateLimiter;
   /** Файлы чата (5.2). Нет — сообщение с файлами не принимается, приложенные раньше уходят ссылкой. */
   readonly files?: ChatFiles | undefined;
+  /** Узлы задач (6.43). Нет — агент задач не ведёт. */
+  readonly tasks?: Tasks | undefined;
   /** Поставить задание «пересказать прежние чаты человека» (3.25). Нет — прежние чаты не пересказываются. */
   readonly queuePrevious?: (actor: ChatActor, since: Date) => Promise<void>;
   readonly now?: () => number;
@@ -771,10 +789,11 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   async function chatView(actor: ChatActor): Promise<(c: Chat) => ReturnType<typeof chatJson>> {
     const agents = await store().listAgents(actor);
     const tools = options.models ? await options.models.tools(actor) : () => null;
-    return (c) => chatJson(actor, c, agents, tools);
+    // Чат агента уведомлений и чужой чат: модель отсюда не отвечает и не показывается.
+    return (c) => chatJson(actor, c, agents, c.system !== null || !mayWrite(actor, c) ? null : tools(c, agents.find((a) => a.id === c.agentId)));
   }
 
-  const chatJson = (actor: ChatActor, c: Chat, agents: readonly Agent[], tools: (chat: Chat, agent: Agent | undefined) => boolean | null) => ({
+  const chatJson = (actor: ChatActor, c: Chat, agents: readonly Agent[], tools: boolean | null) => ({
     id: c.id,
     agentId: c.agentId,
     title: c.title,
@@ -786,7 +805,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     connectionMissing: mayWrite(actor, c) && c.model !== null && c.connectionId === null,
     modelSource: modelSourceOf(c, agents.find((a) => a.id === c.agentId)),
     // Даст ли Система память и инструменты модели, которая ответит сейчас (3.24); null — отвечать некому.
-    tools: c.system !== null || !mayWrite(actor, c) ? null : tools(c, agents.find((a) => a.id === c.agentId)),
+    tools,
+    // Ведёт ли эта модель план задачи (Т07.43): план она пишет инструментом. Начатый прежней моделью остаётся виден и стоит.
+    plan: tools === null ? null : tools ? ('on' as const) : ('no-tools' as const),
     createdAt: c.createdAt.toISOString(),
     lastMessageAt: iso(c.lastMessageAt),
     // Следить за идущим ответом может владелец; читающий увидит его, открыв ленту снова.
@@ -1003,7 +1024,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         usage,
         inputChars: run.inputChars,
         outputChars: run.text.length - run.roundStart,
-        refusedBeforeStream: run.status === 'error' && run.text.length === run.roundStart && run.round === 1 && !reported,
+        refusedBeforeStream: run.status === 'error' && run.text.length === run.roundStart && run.requests === 1 && !reported,
         at: new Date(now()),
       });
     } catch (err) {
@@ -1046,11 +1067,42 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const results: MessagePart[] = [];
     /** То же для сообщения чата: у инструментов чтения файла — без текста файла (5.4, договор #255, п. 5). */
     const kept: MessagePart[] = [];
-    for (const [i, call] of calls.entries()) {
+    /** Круг, где модель только вела задачу в своём пределе, общий предел кругов не тратит (решение #315 7980895738, п. 5). */
+    let onlyTask = calls.length > 0;
+    let others = 0;
+    for (const call of calls) {
       let text = RECORD_NOT_FOUND;
       let keptText: string | undefined;
       let isError = true;
-      if (i >= MAX_CALLS_PER_ROUND) text = 'too many tool calls in one turn';
+      const offered = run.request.tools?.some((t) => t.name === call.name) === true;
+      if (call.name === TASK && options.tasks && offered) {
+        run.taskCalls += 1;
+        if (run.taskCalls > TASK_CALLS_PER_ANSWER) {
+          text = TOO_MANY_TASK_CALLS;
+          onlyTask = false;
+        } else {
+          try {
+            const r = await runTask(
+              { tasks: options.tasks, actor: run.owner, chatId: run.chatId, answerId: run.messageId, messageId: run.personMessageId, sight: run.tasks, escape: escaperOf(run.target) },
+              call.args,
+            );
+            text = r.text;
+            keptText = r.kept;
+            isError = r.isError;
+          } catch (err) {
+            console.error(`чат: инструмент ${TASK} не выполнен (${String(codeOf(err) ?? 'ошибка')})`);
+            text = 'cannot save the task now';
+          }
+        }
+        results.push(toolResult(call.id, isError, text));
+        kept.push(toolResult(call.id, isError, keptText ?? text));
+        continue;
+      }
+      onlyTask = false;
+      others += 1;
+      if (others > MAX_CALLS_PER_ROUND) text = 'too many tool calls in one turn';
+      // Создаёт, меняет или отправляет — только когда задача «в работе» (Т07.28).
+      else if (options.tasks && offered && changesThings(call.name) && !actionAllowed(run.tasks)) text = NO_TASK_AT_WORK;
       else if (call.name === CREATE_AGENT && run.request.tools?.some((t) => t.name === CREATE_AGENT)) {
         if (run.agentsMade >= 1) text = ONE_PER_ANSWER;
         else {
@@ -1101,9 +1153,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
           console.error(`чат: инструмент ${GET_RECORD} не выполнен (${String(codeOf(err) ?? 'ошибка')})`);
         }
       }
-      const result = (t: string): MessagePart => ({ type: 'tool-result', callId: call.id, isError, parts: [{ type: 'text', text: t }] });
-      results.push(result(text));
-      kept.push(result(keptText ?? text));
+      results.push(toolResult(call.id, isError, text));
+      kept.push(toolResult(call.id, isError, keptText ?? text));
     }
     const asked: MessagePart[] = [...partsOf(roundText), ...calls];
     run.transcript.push(...asked, ...kept);
@@ -1118,7 +1169,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       return null;
     }
     if (run.status !== 'streaming') return null;
-    run.round += 1;
+    if (!onlyTask) run.round += 1;
+    run.requests += 1;
     const last = run.round >= TOOL_ROUNDS;
     const { tools: _offered, ...rest } = run.request;
     void _offered;
@@ -1140,7 +1192,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
    */
   function withoutFiles(run: Run): AsyncIterable<ModelEvent> | null {
     const ids = attachedIds(run.request.messages);
-    if (run.status !== 'streaming' || run.round > 1 || run.text !== '' || ids.length === 0) return null;
+    if (run.status !== 'streaming' || run.requests > 1 || run.text !== '' || ids.length === 0) return null;
     run.filesNotSent = ids;
     run.request = { ...run.request, messages: withoutAttachments(run.request.messages) };
     run.inputChars = charsOf(run.request);
@@ -1530,6 +1582,15 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (!generic) tools = [...(tools ?? []), CREATE_AGENT_TOOL];
     // Чтение больших файлов (5.4) — тоже всегда, а не только когда файл есть: набор инструментов — начало запроса (З10).
     if (!generic && options.files) tools = [...(tools ?? []), READ_FILE_TOOL, SEARCH_FILE_TOOL];
+    // Задачи чата (6.43, Т07.29) — целиком в каждый запрос; пересказ идёт в дополнение. Инструмент — всегда, как и остальные.
+    if (!generic && options.tasks) {
+      const current = await options.tasks.current(run.owner, input.chat.id);
+      if (current.ok) {
+        run.tasks = sightOf(current.value);
+        slots.tasks = renderTasks(current.value, escaperOf(run.target));
+        tools = [...(tools ?? []), TASK_TOOL];
+      }
+    }
     if (tools) slots.tools = toolsText(tools.map((t) => t.name));
     // Подсказка агента — место agent сборщика, как данные человека (экранирование 3.12).
     if (run.agentPrompt !== null) slots.agent = run.agentPrompt;
@@ -1658,6 +1719,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         spentRecorded: false,
         agentId: chat.agentId,
         agentPrompt,
+        personMessageId: person.id,
+        tasks: sightOf([]),
+        taskCalls: 0,
+        requests: 1,
         agentsMade: 0,
         fileChars: 0,
         filesNotSent: [],

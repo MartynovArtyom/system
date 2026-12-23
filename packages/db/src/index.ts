@@ -14,6 +14,7 @@ import { createRoles, type Roles } from './roles.js';
 import { createAccessRequests, type AccessRequests } from './access-requests.js';
 import { createChats, openTranscripts, type Chats } from './chats.js';
 import { createMemory, type Memory } from './memory.js';
+import { createTasks, type Tasks } from './tasks.js';
 import { createNotifications, type Notifications } from './notifications.js';
 import { createFiles, listFileIds, type Files } from './files.js';
 import { createPersonalKeys, type PersonalKeys, type PersonalKeysOptions } from './personal-key.js';
@@ -305,6 +306,8 @@ export {
   type MemoryResult,
 } from './memory.js';
 export type { AnswerSource, SourceVia } from './answer-sources.js';
+export { FINISHED_PAGE, TASK_FORMAT_VERSION, type FinishedTasks, type ChatTask, type TaskChange, type TaskChangeResult, type Tasks } from './tasks.js';
+export { applyTaskChanges, currentPath, mayAct, namedTasks, parseTaskRef, TASK_LIMITS, TASK_STATUSES, TaskRefused, type TaskDoc, type TaskItem, type TaskRefusal, type TaskStatus } from './task-rules.js';
 export {
   createPersonalKeys,
   PersonalClosedError,
@@ -450,6 +453,8 @@ export interface Database {
   openChats(journal: Journal, keys?: PersonalKeys): Chats;
   /** Память чата (3.13): пересказы, кандидаты индекса, записи для инструмента. */
   openMemory(journal: Journal, keys?: PersonalKeys): Memory;
+  /** Узлы задач в чатах (карточка 6.43); keys — содержимое у личных чатов. */
+  openTasks(keys?: PersonalKeys): Tasks;
   /** Уведомления и непрочитанное (карточка 4.1); keys — только названия личных чатов в списке. */
   openNotifications(journal: Journal, keys?: PersonalKeys): Notifications;
   /** Файлы (карточка 5.2): запись, право, ключ байтов, журнал. Байты — у сервера. */
@@ -632,6 +637,9 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
     },
     openMemory(journal, keys) {
       return createMemory(pool, journal, keys);
+    },
+    openTasks(keys) {
+      return createTasks(pool, keys);
     },
     openNotifications(journal, keys) {
       return createNotifications(pool, journal, keys);

@@ -473,7 +473,7 @@ export function parseParts(v: unknown): MessagePart[] | null {
 }
 
 /** Содержимое сообщения в базе: { parts } в формате версии formatVersion. Неизвестная версия — ошибка шва. */
-function decodeContent(version: number, content: unknown): MessagePart[] {
+export function decodeContent(version: number, content: unknown): MessagePart[] {
   if (version !== MESSAGE_FORMAT_VERSION && version !== MESSAGE_FORMAT_FILES) throw new Error(`чат: неизвестная версия формата сообщения ${version}`);
   const parts = isObject(content) ? parseParts(content['parts']) : null;
   if (parts === null) throw new Error(`чат: содержимое сообщения не в формате версии ${version}`);
