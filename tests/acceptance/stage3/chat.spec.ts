@@ -6763,10 +6763,10 @@ test('Т04.31, Т04.05: на телефоне 390 px по-украински п�
 
 // --- Агент и база: предложения, копия личного файла, смена типа (5.10) ---
 // Договор — #272, 7949171831; решение тимлида — 7949186165; объём — #252, 7949186584. Карточка предложения на экране —
-// другая карточка, здесь запросы к серверу. Просрочка (24 часа) — тест разработчика. Подтипы — в stage5/base.spec.ts.
+// другая карточка, здесь запросы к серверу. Срок предложения (24 часа) проверяет тест 2, отказ после срока — тест разработчика: часов установки отсюда не перевести. Подтипы — в stage5/base.spec.ts.
 // Пометка «5.10».
 
-type Proposal = { id: string; kind: string; state: string; thing?: { id?: string; title?: string }; visibility?: unknown };
+type Proposal = { id: string; kind: string; state: string; thing?: { id?: string; title?: string }; visibility?: unknown; expiresAt: string };
 type BaseThing = { id: string; title?: string; type?: string; subtype?: string | null; visibility?: string; categoryIds?: string[] };
 const proposalApi = (chatId: string, id: string) => `${CHATS_API}/${chatId}/proposals/${id}`;
 const answerProposal = (page: Page, chatId: string, id: string, answer: 'yes' | 'no') => browserFetch(page, proposalApi(chatId, id), { method: 'POST', ...json({ answer }) });
@@ -6864,8 +6864,14 @@ test('Т16.33, Т16.31: на предложение отвечает тольк�
   const category = await newCategoryApi(page);
   const id = await createThingApi(page, `Вещь спора ${rand()}`);
   await setVisibility(page, id, 'hidden');
+  const asked = Date.now();
   await askTool(page, chatId, 'change_thing', { id, add_category_ids: [category] });
   const proposal = await openProposal(page, chatId, id);
+  // Предложение живёт 24 часа от показа; минута — запас на расхождение часов.
+  const [day, minute] = [24 * 60 * 60_000, 60_000];
+  const expires = Date.parse(proposal.expiresAt);
+  expect(expires, 'предложение истекает раньше чем через 24 часа').toBeGreaterThanOrEqual(asked + day - minute);
+  expect(expires, 'предложение истекает позже чем через 24 часа').toBeLessThanOrEqual(Date.now() + day + minute);
 
   await asGrantee(browser, async (other) => {
     const alien = await answerProposal(other, chatId, proposal.id, 'yes');
