@@ -224,6 +224,23 @@ describe('выбор модели ответа (3.7: чат → агент → �
   });
 });
 
+describe('получит ли модель память и инструменты: tools чата (3.24)', () => {
+  it('порядок как у выбора модели: чат → агент → умолчание; неизвестная модель — false, отвечать некому — null', async () => {
+    const list = [connection('main', 'stub-fast', 1, 'main'), connection('second', null, 2, 'secondary')];
+    const tools = await gateway(list).tools(ACTOR);
+    expect(tools(chat(), agent())).toBe(false);
+    expect(tools(chat(), undefined)).toBe(false);
+    expect(tools(chat(), agent({ connectionId: 'second', model: 'gpt-stub' }))).toBe(true);
+    expect(tools(chat({ connectionId: 'second', model: 'stub-fast' }), agent({ connectionId: 'second', model: 'gpt-stub' }))).toBe(false);
+    expect(tools(chat({ connectionId: 'main', model: 'claude-stub' }), agent())).toBe(true);
+    // Подключение выбора удалено или уже не видно, модели нет: к умолчанию Система сама не уходит.
+    expect(tools(chat({ connectionId: null, model: 'gpt-stub' }), agent())).toBeNull();
+    expect(tools(chat({ connectionId: 'gone', model: 'gpt-stub' }), agent())).toBeNull();
+    expect((await gateway([]).tools(ACTOR))(chat(), agent())).toBeNull();
+    expect((await gateway([connection('main', null, 1, 'main')]).tools(ACTOR))(chat(), agent())).toBeNull();
+  });
+});
+
 describe('проверка выбора модели (3.7) через настоящий адаптер 3.2', () => {
   it('своё подключение и модель из списка поставщика — ok; модели нет — unknown-model', async () => {
     const g = gateway([connection('c1', null, 1)]);

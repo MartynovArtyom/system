@@ -74,7 +74,12 @@ export function createNotificationRoutes(options: NotificationRoutesOptions): No
       if (rawLimit !== null && !/^([1-9]\d?|100)$/.test(rawLimit)) badRequest('limit');
       const cursor = params.get('cursor');
       if (cursor !== null && (cursor === '' || cursor.length > 200)) badRequest('cursor');
-      await store.ensure(actor);
+      // Чат уведомлений не создался — список всё равно отдаётся, как список чатов (3.24, #245): в лог только код.
+      try {
+        await store.ensure(actor);
+      } catch (err) {
+        console.error(`уведомления: создание агента не записано (${String((err as { code?: unknown } | null)?.code ?? 'ошибка')})`);
+      }
       const page = await store.list(actor, {
         ...(kind !== undefined ? { kind } : {}),
         unread: unread === '1',

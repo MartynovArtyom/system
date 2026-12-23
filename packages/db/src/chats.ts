@@ -10,6 +10,7 @@ import type pg from 'pg';
 import { isUuid, type JsonValue, type Journal, type JournalActor, type FieldChange } from './journal.js';
 import { KeysUnavailableError, type PersonalKeys } from './personal-key.js';
 import { decodeCursor, encodeCursor } from './cursor.js';
+import { LIMIT_PERIODS, type LimitPeriod } from './llm-spend.js';
 import { advanceRead, NOTIFICATIONS_SYSTEM, UNREAD_SQL, type MessageEvent } from './notifications.js';
 import { MAX_TITLE, opens } from './things.js';
 
@@ -176,8 +177,30 @@ export interface ChatMessage {
   readonly parts: MessagePart[];
   /** Событие (4.1): код и данные вместо текста; у обычных сообщений — null. */
   readonly event: MessageEvent | null;
+  /** Чем закончился ответ, кроме статуса (3.24); null — сказать нечего (и у всех сообщений до 3.24). */
+  readonly outcome: MessageOutcome | null;
   readonly createdAt: Date;
   readonly updatedAt: Date;
+}
+
+/** Почему законченный ответ неполный (3.24): length — предел длины, filter — фильтр поставщика. */
+export const MESSAGE_CUTS = ['length', 'filter'] as const;
+export type MessageCut = (typeof MESSAGE_CUTS)[number];
+
+/** Лимит трат на момент отказа (3.24, Т02.38): снимок, позже не пересчитывается. Суммы — целые µUSD. */
+export interface MessageLimit {
+  readonly scope: 'person' | 'connection';
+  /** null — суммы человеку не видны (общий лимит владельца у получателя, 3.10). */
+  readonly amount: number | null;
+  readonly period: LimitPeriod;
+  readonly spent: number | null;
+  readonly resetsAt: string;
+}
+
+/** Итог ответа сверх статуса (3.24): cut — у законченного, limit — у отказа limit-reached. */
+export interface MessageOutcome {
+  readonly cut?: MessageCut;
+  readonly limit?: MessageLimit;
 }
 
 export interface NewMessage {
@@ -188,6 +211,8 @@ export interface NewMessage {
   readonly errorReason?: unknown;
   readonly responder?: unknown;
   readonly usage?: unknown;
+  /** Итог ответа (3.24), как в правке. */
+  readonly outcome?: unknown;
   /** Законченный ответ (done или error) человек видит сразу: «прочитано» — той же транзакцией (4.1). */
   readonly seen?: boolean;
 }
@@ -199,6 +224,8 @@ export interface MessagePatch {
   readonly errorReason?: unknown;
   readonly responder?: unknown;
   readonly usage?: unknown;
+  /** Итог ответа (3.24): cut — только со статусом done, limit — только с причиной limit-reached. */
+  readonly outcome?: unknown;
   /** Ответ закончился (done или error) на глазах: «прочитано» — той же транзакцией, иначе список чатов мигнёт непрочитанным (4.1). */
   readonly seen?: boolean;
 }
@@ -222,6 +249,7 @@ export type ChatError =
   | 'bad-reason'
   | 'bad-responder'
   | 'bad-usage'
+  | 'bad-outcome'
   | 'bad-cursor'
   | 'too-large'
   | 'bad-model'
@@ -258,7 +286,7 @@ export interface Chats {
   defaultAgent(actor: JournalActor): Promise<Agent>;
   /**
    * Новый агент человека (3.14): подсказка шифруется ключом личного (заперто — ошибки шва 2.4, ничего не пишется),
-   * подключение модели — только своё (unknown-connection). Журнал thing.created; через чат — с via агента и source.
+   * подключение модели — только своё (unknown-connection), via и source — только свои агенты (not-found). Журнал thing.created; через чат — с via агента и source.
    */
   createAgent(actor: JournalActor, input: NewAgent): Promise<ChatResult<Agent>>;
   /** Свои агенты человека; агент уведомлений (4.1) сюда не входит. */
@@ -447,6 +475,34 @@ function parseUsage(v: unknown): Usage | null {
   return { input, output, extra: extra as { [key: string]: JsonValue } | null };
 }
 
+/** Итог ответа: только известные поля; пустой — null в значении, негодный — undefined. */
+function parseOutcome(v: unknown): MessageOutcome | null | undefined {
+  if (!isObject(v) || !onlyKeys(v, ['cut', 'limit'])) return undefined;
+  const { cut, limit } = v;
+  if (cut !== undefined && !has(MESSAGE_CUTS, cut)) return undefined;
+  if (limit !== undefined && !isLimit(limit)) return undefined;
+  return cut === undefined && limit === undefined ? null : { ...(cut !== undefined ? { cut } : {}), ...(limit !== undefined ? { limit } : {}) };
+}
+
+const isSum = (v: unknown): boolean => v === null || (typeof v === 'number' && Number.isFinite(v) && v >= 0);
+
+function isLimit(v: unknown): v is MessageLimit {
+  return (
+    isObject(v) &&
+    onlyKeys(v, ['scope', 'amount', 'period', 'spent', 'resetsAt']) &&
+    has(['person', 'connection'] as const, v['scope']) &&
+    has(LIMIT_PERIODS, v['period']) &&
+    isSum(v['amount']) &&
+    isSum(v['spent']) &&
+    typeof v['resetsAt'] === 'string' &&
+    !Number.isNaN(Date.parse(v['resetsAt']))
+  );
+}
+
+/** Подходит ли итог к окончанию ответа. */
+const outcomeFits = (o: MessageOutcome | null, role: MessageRole, status: MessageStatus, reason: MessageErrorReason | null): boolean =>
+  o === null || (role === 'agent' && (o.cut === undefined || status === 'done') && (o.limit === undefined || reason === 'limit-reached'));
+
 function cleanText(v: unknown, max: number): string | null {
   if (typeof v !== 'string') return null;
   const t = v.trim();
@@ -509,13 +565,14 @@ interface MessageRow {
   sealed: Buffer | null;
   parts: unknown;
   event: MessageEvent | null;
+  outcome: MessageOutcome | null;
   createdAt: Date;
   updatedAt: Date;
 }
 
 const MESSAGE_COLUMNS = `m."id", m."chatId", m."seq", m."role", m."authorId", m."status", m."errorReason", m."connectionId",
   m."provider", m."model", m."inputUnits", m."outputUnits", m."usageExtra", m."formatVersion", m."sealed", m."parts", m."event",
-  m."createdAt", m."updatedAt"`;
+  m."outcome", m."createdAt", m."updatedAt"`;
 
 function toMessage(r: MessageRow, parts: MessagePart[]): ChatMessage {
   return {
@@ -535,6 +592,7 @@ function toMessage(r: MessageRow, parts: MessagePart[]): ChatMessage {
     formatVersion: r.formatVersion,
     parts,
     event: r.event,
+    outcome: r.outcome,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   };
@@ -722,7 +780,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
 
   /** Проверка сообщения до записи: части, роль, состояние, причина, кто ответил, расход. */
   function checkNew(message: NewMessage):
-    | { ok: true; role: MessageRole; parts: MessagePart[]; status: MessageStatus; reason: MessageErrorReason | null; responder: Responder; usage: Usage }
+    | { ok: true; role: MessageRole; parts: MessagePart[]; status: MessageStatus; reason: MessageErrorReason | null; responder: Responder; usage: Usage; outcome: MessageOutcome | null }
     | { ok: false; error: ChatError } {
     if (!has(MESSAGE_ROLES, message.role)) return { ok: false, error: 'bad-role' };
     const parts = parseParts(message.parts);
@@ -736,7 +794,9 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     if (responder === null) return { ok: false, error: 'bad-responder' };
     const usage = parseUsage(message.usage);
     if (usage === null) return { ok: false, error: 'bad-usage' };
-    return { ok: true, role: message.role, parts, status, reason: reason as MessageErrorReason | null, responder, usage };
+    const outcome = message.outcome === undefined ? null : parseOutcome(message.outcome);
+    if (outcome === undefined || !outcomeFits(outcome, message.role, status, reason)) return { ok: false, error: 'bad-outcome' };
+    return { ok: true, role: message.role, parts, status, reason, responder, usage, outcome };
   }
 
   /** Содержимое для записи: у личного — шифротекст, у неличного — JSON. Больше предела — null. */
@@ -793,6 +853,10 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       // Шифрование — до транзакции: при запертом хранилище ничего не пишется.
       const promptSealed = prompt === null ? null : await seal(actor.id, prompt);
       return inTransaction(async (client): Promise<ChatResult<Agent>> => {
+        // Чьи агенты названы в журнале, решает шов, а не вызывающий (3.24, З11): чужой и несуществующий — одинаково.
+        for (const id of [input.viaAgentId, input.sourceAgentId]) {
+          if (id !== undefined && !(await ownAgent(client, actor, id))) return { ok: false, error: 'not-found' };
+        }
         let choice: { connectionId: string; model: string; provider: ModelProvider } | null = null;
         if (checked.choice !== null) {
           const provider = await ownProvider(client, actor.id, checked.choice.connectionId);
@@ -1086,8 +1150,8 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         if (!locked || locked.ownerId !== actor.id) return { ok: false, error: 'not-found' };
         const r = await client.query<{ id: string; seq: string }>(
           `INSERT INTO "chat_message" ("chatId", "seq", "role", "authorId", "status", "errorReason", "connectionId", "provider", "model",
-             "inputUnits", "outputUnits", "usageExtra", "formatVersion", "sealed", "parts")
-           SELECT $1, coalesce(max("seq"), 0) + 1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb
+             "inputUnits", "outputUnits", "usageExtra", "formatVersion", "sealed", "parts", "outcome")
+           SELECT $1, coalesce(max("seq"), 0) + 1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15::jsonb
            FROM "chat_message" WHERE "chatId" = $1
            RETURNING "id", "seq"`,
           [
@@ -1105,6 +1169,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
             versionOf(checked.parts),
             body.sealed,
             body.parts,
+            checked.outcome === null ? null : JSON.stringify(checked.outcome),
           ],
         );
         await client.query('UPDATE "chat" SET "lastMessageAt" = now() WHERE "id" = $1', [chatId]);
@@ -1145,6 +1210,8 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       if (responder === null) return { ok: false, error: 'bad-responder' };
       const usage = patch.usage === undefined ? undefined : parseUsage(patch.usage);
       if (usage === null) return { ok: false, error: 'bad-usage' };
+      const outcome = patch.outcome === undefined ? null : parseOutcome(patch.outcome);
+      if (outcome === undefined) return { ok: false, error: 'bad-outcome' };
       const body = parts === undefined ? undefined : await content(chat, parts);
       if (body === null) return { ok: false, error: 'too-large' };
 
@@ -1157,6 +1224,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         const nextStatus = status ?? row.status;
         const nextReason = reason === undefined ? (nextStatus === 'error' ? row.errorReason : null) : reason;
         if ((nextStatus === 'error') !== (nextReason !== null)) return { ok: false, error: 'bad-reason' };
+        if (!outcomeFits(outcome, row.role, nextStatus, nextReason)) return { ok: false, error: 'bad-outcome' };
         const r = await client.query<MessageRow>(
           `UPDATE "chat_message" m SET
              "status" = $2, "errorReason" = $3,
@@ -1169,6 +1237,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
              "sealed" = CASE WHEN $12 THEN $13::bytea ELSE m."sealed" END,
              "parts" = CASE WHEN $12 THEN $14::jsonb ELSE m."parts" END,
              "formatVersion" = CASE WHEN $12 THEN $15::smallint ELSE m."formatVersion" END,
+             "outcome" = $16::jsonb,
              "updatedAt" = now()
            WHERE m."id" = $1
            RETURNING ${MESSAGE_COLUMNS}`,
@@ -1188,6 +1257,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
             body?.sealed ?? null,
             body?.parts ?? null,
             versionOf(parts ?? []),
+            outcome === null ? null : JSON.stringify(outcome),
           ],
         );
         const saved = r.rows[0] as MessageRow;

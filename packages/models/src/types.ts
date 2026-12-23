@@ -9,6 +9,11 @@ export type Provider = (typeof PROVIDERS)[number];
 export interface TextPart {
   readonly type: 'text';
   readonly text: string;
+  /**
+   * Текст только этого запроса: в следующем его на этом месте не будет (3.24: индекс памяти в конце последнего
+   * сообщения). Читает только адаптер anthropic: метка кэша встаёт перед таким хвостом.
+   */
+  readonly volatile?: true;
 }
 
 export interface ToolCallPart {
@@ -61,7 +66,7 @@ export interface ModelRequest {
   readonly signal?: AbortSignal;
   /**
    * Метка кэша подсказки (3.12). Сейчас её читает только адаптер anthropic: метка на последнем блоке последнего
-   * сообщения, поставщик кэширует весь префикс. Остальные адаптеры поле не читают.
+   * сообщения, не считая хвоста volatile (3.24), поставщик кэширует весь префикс. Остальные адаптеры поле не читают.
    */
   readonly cache?: boolean;
 }
@@ -73,8 +78,11 @@ export interface Usage {
   readonly extra: Readonly<Record<string, unknown>> | null;
 }
 
-/** Почему модель закончила: end — сама, tool-calls — ждёт результатов инструментов, max-units — упёрлась в предел. */
-export type FinishReason = 'end' | 'tool-calls' | 'max-units' | 'other';
+/**
+ * Почему модель закончила: end — сама, tool-calls — ждёт результатов инструментов, max-units — упёрлась в предел длины,
+ * filter — ответ оборвал или не дал фильтр поставщика (3.24).
+ */
+export type FinishReason = 'end' | 'tool-calls' | 'max-units' | 'filter' | 'other';
 
 export type StreamEvent =
   | { readonly type: 'text-delta'; readonly text: string }

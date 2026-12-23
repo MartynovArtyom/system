@@ -505,6 +505,7 @@ describe('подключения: добавить, список, удалить
         baseUrl: null,
         keyLast4: 'x8Qw',
         defaultModel: null,
+        defaultModelTools: null,
         role: 'main',
         // Лимита трат нет (3.9).
         limit: null,
@@ -535,6 +536,8 @@ describe('подключения: добавить, список, удалить
     const id = await addOk('employee:anna');
     const set = await call('employee:anna', 'PUT', `${API}/${id}/default-model`, { model: 'claude-test-a' });
     expect([set.status, ((await set.json()) as { connection: { defaultModel: string } }).connection.defaultModel]).toEqual([200, 'claude-test-a']);
+    const shown = (await (await call('employee:anna', 'GET', API)).json()) as { connections: { defaultModel: string | null; defaultModelTools: boolean | null }[] };
+    expect(shown.connections.find((c) => c.defaultModel === 'claude-test-a')?.defaultModelTools).toBe(true);
     const clear = await call('employee:anna', 'PUT', `${API}/${id}/default-model`, { model: null });
     expect(((await clear.json()) as { connection: { defaultModel: null } }).connection.defaultModel).toBeNull();
     const none = await call('employee:anna', 'PUT', `${API}/${id}/default-model`, {});
@@ -753,7 +756,7 @@ describe('поставщики: google и «совместимый» (карто
     expect(r.status).toBe(201);
     const id = ((await r.json()) as { connection: { id: string } }).connection.id;
     const m = await call('employee:anna', 'GET', `${API}/${id}/models`);
-    expect([m.status, await m.json()]).toEqual([200, { models: [{ id: 'own-model', name: 'own-model' }] }]);
+    expect([m.status, await m.json()]).toEqual([200, { models: [{ id: 'own-model', name: 'own-model', tools: false }] }]);
     expect(publicSeen).toEqual(['https://api.example.com/v1/models']);
     expect(providerSeen).toHaveLength(0);
   });
@@ -909,10 +912,10 @@ describe('проверка ключа и список моделей', () => {
     expect(providerSeen[0]?.headers.get('x-api-key')).toBe(KEY);
   });
 
-  it('список моделей: id и имя', async () => {
+  it('список моделей: id, имя и признак tools (3.24)', async () => {
     const id = await addOk('employee:anna');
     const r = await call('employee:anna', 'GET', `${API}/${id}/models`);
-    expect([r.status, await r.json()]).toEqual([200, { models: [{ id: 'claude-test-a', name: 'Claude Test A' }] }]);
+    expect([r.status, await r.json()]).toEqual([200, { models: [{ id: 'claude-test-a', name: 'Claude Test A', tools: true }] }]);
   });
 
   it('отказ поставщика — 502 с причиной; ни ключа, ни текста поставщика в ответе и логе', async () => {

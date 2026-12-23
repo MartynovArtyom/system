@@ -614,8 +614,60 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
       // Место записи — чат и сообщение, где попросили (3.16).
       place: askedIn,
     });
+    // Чужой, несуществующий и негодный номер агента в via и source — одинаково not-found, ничего не записано (3.24, З11).
+    journal.records.length = 0;
+    const own = (await chats.listAgents(alice)).length;
+    const bobs = (await chats.defaultAgent(bob)).id;
+    journal.records.length = 0;
+    for (const id of [bobs, '66666666-6666-4666-8666-666666666666', 'not-a-uuid']) {
+      expect(await chats.createAgent(alice, { name: 'Подлог', viaAgentId: via, sourceAgentId: id })).toEqual({ ok: false, error: 'not-found' });
+      expect(await chats.createAgent(alice, { name: 'Подлог', viaAgentId: id })).toEqual({ ok: false, error: 'not-found' });
+    }
+    expect(journal.records).toEqual([]);
+    expect(await chats.listAgents(alice)).toHaveLength(own);
     const thing = await admin.query<{ visibility: string; personalOrigin: boolean }>('SELECT "visibility", "personalOrigin" FROM "thing" WHERE "id" = $1', [copy.value.id]);
     expect(thing.rows[0]).toEqual({ visibility: 'hidden', personalOrigin: true });
+  });
+
+  it('итог ответа (3.24): cut пишется вместе с окончанием и читается; у прочих сообщений — null', async () => {
+    const LIMIT = { scope: 'connection', amount: 5_000_000, period: 'month', spent: 5_000_100, resetsAt: '2027-01-01T00:00:00.000Z' };
+    const chat = await chats.createChat(alice);
+    if (!chat.ok) throw new Error(chat.error);
+    const start = async (): Promise<string> => {
+      const m = await chats.appendMessage(alice, chat.value.id, { role: 'agent', status: 'streaming', parts: [] });
+      if (!m.ok) throw new Error(m.error);
+      return m.value.id;
+    };
+    const cut = await start();
+    // Без done и с чужими полями — отказ, сообщение ещё идёт.
+    for (const patch of [
+      { outcome: { cut: 'length' } },
+      { status: 'stopped', outcome: { cut: 'length' } },
+      { status: 'done', outcome: { cut: 'other' } },
+      { status: 'done', outcome: { text: 'x' } },
+      { status: 'done', outcome: 'length' },
+      // Снимок лимита — только у отказа limit-reached и только целиком.
+      { status: 'done', outcome: { limit: LIMIT } },
+      { status: 'error', errorReason: 'other', outcome: { limit: LIMIT } },
+      { status: 'error', errorReason: 'limit-reached', outcome: { limit: { ...LIMIT, email: 'x' } } },
+      { status: 'error', errorReason: 'limit-reached', outcome: { limit: { ...LIMIT, spent: -1 } } },
+    ]) {
+      expect(await chats.updateMessage(alice, cut, patch)).toEqual({ ok: false, error: 'bad-outcome' });
+    }
+    expect(await chats.updateMessage(alice, cut, { status: 'done', outcome: { cut: 'length' } })).toMatchObject({ ok: true, value: { status: 'done', outcome: { cut: 'length' } } });
+    const whole = await start();
+    expect(await chats.updateMessage(alice, whole, { status: 'done' })).toMatchObject({ ok: true, value: { outcome: null } });
+    const page = await chats.readMessages(alice, chat.value.id);
+    expect(page.ok && page.value.messages.map((m) => m.outcome)).toEqual([null, { cut: 'length' }]);
+    expect(await chats.getMessage(alice, chat.value.id, cut)).toMatchObject({ ok: true, value: { outcome: { cut: 'length' } } });
+    // Отказ по лимиту: сразу новым сообщением и правкой идущего.
+    const refused = await chats.appendMessage(alice, chat.value.id, { role: 'agent', status: 'error', errorReason: 'limit-reached', parts: [], outcome: { limit: LIMIT } });
+    if (!refused.ok) throw new Error(refused.error);
+    expect(await chats.getMessage(alice, chat.value.id, refused.value.id)).toMatchObject({ ok: true, value: { outcome: { limit: LIMIT } } });
+    const midway = await start();
+    const hidden = { ...LIMIT, amount: null, spent: null };
+    expect(await chats.updateMessage(alice, midway, { status: 'error', errorReason: 'limit-reached', outcome: { limit: hidden } })).toMatchObject({ ok: true, value: { outcome: { limit: hidden } } });
+    expect(await chats.appendMessage(alice, chat.value.id, { role: 'person', parts: [{ type: 'text', text: 'x' }], outcome: { cut: 'length' } })).toEqual({ ok: false, error: 'bad-outcome' });
   });
 
   it('агенты 3.14: хранилище заперто — агента с подсказкой не создать (ничего не записано), подсказку не прочитать; список работает', async () => {

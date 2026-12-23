@@ -78,6 +78,15 @@ describe('адреса /api/notifications', () => {
     ]);
   });
 
+  it('чат уведомлений не создался — список всё равно отдаётся; сбой самого списка — 5xx (3.24, #245)', async () => {
+    const broken = { ...fake(), ensure: () => Promise.reject(Object.assign(new Error('личное'), { code: '40001' })) } as Notifications;
+    await start(broken);
+    expect(await call('GET', '')).toEqual([200, { notifications: [{ ...ROW, createdAt: '2026-12-22T10:00:00.000Z' }], nextCursor: 'next' }]);
+    await stop();
+    await start({ ...fake(), list: () => Promise.reject(new Error('нет базы')) } as Notifications);
+    expect((await call('GET', ''))[0]).toBeGreaterThanOrEqual(500);
+  });
+
   it.each([
     ['?kind=push', 'kind'],
     ['?unread=yes', 'unread'],
