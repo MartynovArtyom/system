@@ -50,6 +50,8 @@ export interface UploadCheckOptions {
   readonly memoryDir?: string;
   readonly now?: () => number;
   readonly log?: (message: string) => void;
+  /** Файл чист: пора достать из него текст (5.6). */
+  readonly onReady?: () => void;
 }
 
 export interface UploadCheck {
@@ -240,6 +242,7 @@ export function createUploadCheck(options: UploadCheckOptions): UploadCheck {
         else if (r.signature !== null) await caught(id, 'virus', r.signature);
         else {
           await files.pass(id);
+          options.onReady?.();
           retry.delete(id);
         }
       }

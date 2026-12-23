@@ -3,7 +3,7 @@
 // Право, запись и журнал — шов files.ts (@system/db), байты — FileStore; здесь HTTP, порядок записи и пределы.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { setTimeout as pause } from 'node:timers/promises';
-import { FILE_LIMITS, type FileError, type FilePart, type Files, type JobQueue, type JournalActor, type FileState, type Memory, type MemoryReader, type ModelProvider, type StoredFile } from '@system/db';
+import { FILE_LIMITS, type FileError, type FilePart, type Files, type JobQueue, type JournalActor, type FileState, type Memory, type MemoryReader, type ModelProvider, type StoredFile, type UploadPlace } from '@system/db';
 import { attachable } from '@system/models';
 import { ATTACH_LIMITS, fitsAlone, neutralName, type AttachmentPart } from './attachments.js';
 import type { WhoAmI } from './auth.js';
@@ -65,6 +65,8 @@ function fail(error: FileError): never {
   // Чат уведомлений (4.1) файлов не принимает: решение #250 7947105688.
   if (error === 'files-not-here') throw new HttpError(409, { error: 'files-not-here' });
   if (error === 'no-space') throw new HttpError(507, { error: 'no-space' });
+  if (error === 'upload-forbidden') throw new HttpError(403, { error });
+  if (error === 'bad-visibility' || error === 'bad-category') throw new HttpError(400, { error });
   throw new HttpError(400, { error: 'bad-request', field: 'name' });
 }
 
@@ -107,6 +109,13 @@ function refuseEarly(req: IncomingMessage): void {
   req.resume();
 }
 
+/** Видимость и категории загрузки в базу: ?visibility=…&categoryId=…&categoryId=…; не названы — решает роль. */
+function placeOf(params: URLSearchParams): UploadPlace {
+  const visibility = params.get('visibility');
+  const categoryIds = params.getAll('categoryId');
+  return { ...(visibility !== null ? { visibility } : {}), ...(categoryIds.length > 0 ? { categoryIds } : {}) };
+}
+
 export function createFileRoutes(options: FileRoutesOptions): FileRoutes {
   const limit = new RateLimiter(RULES.fileUpload);
   const uploading = new Map<string, number>();
@@ -122,7 +131,7 @@ export function createFileRoutes(options: FileRoutesOptions): FileRoutes {
     return { files: options.files, store: options.store };
   }
 
-  async function upload(req: IncomingMessage, res: ServerResponse, actor: JournalActor, chatId: string): Promise<void> {
+  async function upload(req: IncomingMessage, res: ServerResponse, actor: JournalActor, chatId: string | null): Promise<void> {
     const { files, store } = seam();
     if ((req.headers['content-type'] ?? '').split(';')[0]?.trim().toLowerCase() !== 'application/octet-stream') {
       throw new HttpError(415, { error: 'bytes-only' });
@@ -134,7 +143,8 @@ export function createFileRoutes(options: FileRoutesOptions): FileRoutes {
       const declared = req.headers['content-length'] === undefined ? null : Number(req.headers['content-length']);
       if (declared !== null && declared > FILE_LIMITS.fileMax) throw new HttpError(413, { error: 'too-large' });
       if (declared === 0) throw new HttpError(400, { error: 'empty-file' });
-      const begun = await files.beginUpload(actor, chatId, new URL(req.url ?? '/', 'http://localhost').searchParams.get('name'));
+      const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
+      const begun = chatId === null ? await files.beginBaseUpload(actor, params.get('name'), placeOf(params)) : await files.beginUpload(actor, chatId, params.get('name'));
       if (!begun.ok) fail(begun.error);
       const ticket = begun.value;
       // Размер не заявлен (тело кусками) — считаем по наибольшему.
@@ -241,6 +251,11 @@ export function createFileRoutes(options: FileRoutesOptions): FileRoutes {
       allow(method, ['POST']);
       return upload(req, res, await signedIn(req), up[1] ?? '');
     }
+    if (path === FILES_API) {
+      // Прямо в базу (Т16.09, карточка 5.6): право роли на загрузку, а не чат.
+      allow(method, ['POST']);
+      return upload(req, res, await signedIn(req), null);
+    }
     const bytes = CONTENT_RE.exec(path);
     if (bytes) {
       allow(method, ['GET']);
@@ -274,7 +289,7 @@ export function createFileRoutes(options: FileRoutesOptions): FileRoutes {
     } catch (err) {
       // Человек закрыл вкладку посреди загрузки: отвечать некому, следов на диске уже нет.
       if (req.errored || res.destroyed) return;
-      if (UPLOAD_RE.test(path)) refuseEarly(req);
+      if (UPLOAD_RE.test(path) || path === FILES_API) refuseEarly(req);
       seamThrown(err);
     }
   };
@@ -434,13 +449,15 @@ export async function cleanupFiles(files: Files, store: FileStore, quarantine?: 
   return { orphans, unfinished: await store.dropUnfinished(DAY_MS) };
 }
 
-export function defineFileCleanup(queue: JobQueue, files: Files, store: FileStore, quarantine?: Quarantine): void {
+export function defineFileCleanup(queue: JobQueue, files: Files, store: FileStore, quarantine?: Quarantine, after?: () => Promise<void>): void {
   queue.define({
     name: CLEANUP_JOB,
     retryLimit: 1,
     handler: async (run) => {
       const r = await cleanupFiles(files, store, quarantine, run.signal);
       if (r.orphans + r.unfinished > 0) console.log(`файлы: убрано без записи ${r.orphans}, недописанных ${r.unfinished}`);
+      // Дозревшие здесь файлы и те, чьи байты вернулись из копии, разбираются следом (5.6).
+      await after?.();
     },
   });
 }

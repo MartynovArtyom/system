@@ -15,6 +15,7 @@ import {
 import { answerRequest, lockOpenRequest } from './access-answer.js';
 import { createCategories, type Categories } from './categories.js';
 import { isUuid as isUuidText, likePattern, type FieldChange, type Journal, type JournalActor } from './journal.js';
+import { searchWords } from './search-words.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
 
 export const THING_KINDS = ['record', 'file', 'chat', 'project', 'process', 'skill', 'artifact', 'agent'] as const;
@@ -149,7 +150,7 @@ function cleanText(v: unknown, max: number): string | null {
 }
 
 /** Список id категорий: массив UUID без повторов; иначе null. */
-function cleanIds(v: unknown): string[] | null {
+export function cleanIds(v: unknown): string[] | null {
   if (!Array.isArray(v) || v.length > 50 || !v.every(isUuid)) return null;
   return [...new Set(v.map((x) => x.toLowerCase()))];
 }
@@ -256,6 +257,58 @@ const toThing = (r: ThingRow, tree: CategoryTree): Thing => ({
 });
 
 
+/**
+ * Можно ли присвоить эти категории: нет такой или не видна — bad-category; видна, но права нет — forbidden. Личную
+ * категорию (саму или под личной) ставят только на свою вещь: иначе своим «Личным» можно закрыть чужую вещь от коллег.
+ */
+function assignable(tree: CategoryTree, ids: readonly string[], ownThing: boolean): ThingError | null {
+  if (!ids.every((id) => tree.visible(id))) return 'bad-category';
+  if (!ids.every((id) => tree.canAssign(id))) return 'forbidden';
+  if (!ownThing && ids.some((id) => tree.effectiveVisibility(id) === 'personal')) return 'forbidden';
+  return null;
+}
+
+async function uploadCategories(q: pg.Pool | pg.PoolClient, access: Access): Promise<string[]> {
+  if (access.roleId === null) return [];
+  const r = await q.query<{ id: string }>('SELECT "categoryId" AS "id" FROM "role_upload_category" WHERE "roleId" = $1 ORDER BY 1', [access.roleId]);
+  return r.rows.map((x) => x.id);
+}
+
+export interface Placement {
+  readonly visibility: ThingVisibility;
+  readonly categoryIds: string[];
+  readonly tree: CategoryTree;
+}
+
+/**
+ * Куда ложится новая вещь: право роли на загрузку (Т11.17), категории — названные человеком и заданные роли (Т11.18),
+ * видимость — названная, иначе от категорий (Т16.40, Т16.41), иначе по умолчанию. Одно место для вещи без байтов
+ * (create) и для файла, загруженного прямо в базу (5.6). Зовётся внутри транзакции вставки.
+ */
+export async function placeThing(
+  client: pg.PoolClient,
+  actorId: string,
+  kind: ThingKind,
+  input: { readonly visibility?: unknown; readonly categoryIds?: unknown },
+  personalOrigin = false,
+): Promise<ThingResult<Placement>> {
+  const named = input.visibility;
+  if (named !== undefined && !isVisibility(named)) return { ok: false, error: 'bad-visibility' };
+  const categoryIds = input.categoryIds === undefined ? [] : cleanIds(input.categoryIds);
+  if (categoryIds === null) return { ok: false, error: 'bad-category' };
+  await lockAccess(client, 'use');
+  const access = await loadAccess(client, actorId);
+  const tree = await loadTree(client, access);
+  const upload = isUploadKind(kind) && !personalOrigin;
+  if (upload && !access.upload.includes(kind)) return { ok: false, error: 'upload-forbidden' };
+  const refused = assignable(tree, categoryIds, true);
+  if (refused !== null) return { ok: false, error: refused };
+  // Кому видно загруженное, задаёт роль (Т11.18): её категории Система ставит сама, права присваивать для них не нужно.
+  const all = [...new Set([...categoryIds, ...(upload ? await uploadCategories(client, access) : [])])];
+  const fromCategories = personalOrigin ? null : strictest(all.map((id) => tree.effectiveVisibility(id)));
+  return { ok: true, value: { visibility: named ?? fromCategories ?? DEFAULT_VISIBILITY, categoryIds: all, tree } };
+}
+
 export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKeys): Things {
   async function inTransaction<T>(work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
     const client = await pool.connect();
@@ -297,23 +350,6 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
   }
 
   const journalNames = (tree: CategoryTree, ids: readonly string[]): string[] => ids.map((id) => tree.journalName(id)).sort();
-
-  /**
-   * Можно ли присвоить эти категории: нет такой или не видна — bad-category; видна, но права нет — forbidden. Личную
-   * категорию (саму или под личной) ставят только на свою вещь: иначе своим «Личным» можно закрыть чужую вещь от коллег.
-   */
-  function assignable(tree: CategoryTree, ids: readonly string[], ownThing: boolean): ThingError | null {
-    if (!ids.every((id) => tree.visible(id))) return 'bad-category';
-    if (!ids.every((id) => tree.canAssign(id))) return 'forbidden';
-    if (!ownThing && ids.some((id) => tree.effectiveVisibility(id) === 'personal')) return 'forbidden';
-    return null;
-  }
-
-  async function uploadCategories(q: pg.Pool | pg.PoolClient, access: Access): Promise<string[]> {
-    if (access.roleId === null) return [];
-    const r = await q.query<{ id: string }>('SELECT "categoryId" AS "id" FROM "role_upload_category" WHERE "roleId" = $1 ORDER BY 1', [access.roleId]);
-    return r.rows.map((x) => x.id);
-  }
 
   async function setCategories(q: pg.PoolClient, thingId: string, ids: string[]): Promise<void> {
     await q.query('DELETE FROM "thing_category" WHERE "thingId" = $1', [thingId]);
@@ -364,25 +400,13 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       if (!isThingKind(input.kind)) return { ok: false, error: 'bad-kind' };
       const title = cleanText(input.title, MAX_TITLE);
       if (title === null) return { ok: false, error: 'bad-title' };
-      const named = input.visibility;
-      if (named !== undefined && !isVisibility(named)) return { ok: false, error: 'bad-visibility' };
-      const categoryIds = input.categoryIds === undefined ? [] : cleanIds(input.categoryIds);
-      if (categoryIds === null) return { ok: false, error: 'bad-category' };
       const kind = input.kind;
       const { type, subtype } = typeOfKind(kind);
       return inTransaction(async (client): Promise<ThingResult<Thing>> => {
-        await lockAccess(client, 'use');
-        const { access, tree } = await eyes(client, actor.id);
         const personalOrigin = marks.personalOrigin === true;
-        const upload = isUploadKind(kind) && !personalOrigin;
-        if (upload && !access.upload.includes(kind)) return { ok: false, error: 'upload-forbidden' };
-        const refused = assignable(tree, categoryIds, true);
-        if (refused !== null) return { ok: false, error: refused };
-        // Кому видно загруженное, задаёт роль (Т11.18): её категории Система ставит сама, права присваивать для них не нужно.
-        const all = [...new Set([...categoryIds, ...(upload ? await uploadCategories(client, access) : [])])];
-        // Видимость — названная человеком, иначе полученная от категорий (Т16.40, Т16.41), иначе по умолчанию.
-        const fromCategories = personalOrigin ? null : strictest(all.map((id) => tree.effectiveVisibility(id)));
-        const visibility = named ?? fromCategories ?? DEFAULT_VISIBILITY;
+        const placed = await placeThing(client, actor.id, kind, input, personalOrigin);
+        if (!placed.ok) return placed;
+        const { visibility, categoryIds: all, tree } = placed.value;
         const r = await client.query<{ id: string }>(
           `INSERT INTO "thing" ("kind", "title", "authorId", "type", "subtype", "visibility", "personalOrigin")
            VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING "id"`,
@@ -513,6 +537,8 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
           change['title'] = { after: 'replaced' };
         } else if (title !== undefined && title !== before.title) {
           await client.query('UPDATE "thing" SET "title" = $2 WHERE "id" = $1', [before.id, title]);
+          // Слова файла — название вместе с текстом (5.6): новое имя находится сразу, прежнее больше не находится.
+          await client.query(`UPDATE "file_text" SET "words" = ${searchWords(`$2::text || ' ' || "text"`)} WHERE "id" = $1 AND "words" IS NOT NULL`, [before.id, title]);
           change['title'] = { before: before.title, after: title };
         }
         if (nextVisibility !== before.visibility) {
