@@ -1,7 +1,7 @@
 // Инструмент task (карточка 6.43; Т07.22–Т07.29; договор #315 7980874309, решения 7980895738 и 7980951000): модель ведёт
 // узел задачи, Система проверяет порядок полей и переходы (правила — packages/db/src/task-rules.ts) и отвечает, что не так.
 // Здесь же — вид узла в запросе к модели и запрет создавать, менять и отправлять, пока задача не «в работе».
-import { currentPath, describeRead, duringAnswer, mayAct, namedTasks, parseTaskRef, TASK_LIMITS, type ChatTask, type JournalActor, type TaskItem, type TaskRead, type PersonField, type TaskRefusal, type Tasks } from '@system/db';
+import { closedItem, currentPath, describeRead, doneItems, duringAnswer, mayAct, namedTasks, parseTaskRef, samePlan, TASK_LIMITS, type ChatTask, type JournalActor, type TaskItem, type TaskRead, type PersonField, type TaskRefusal, type Tasks } from '@system/db';
 import type { ToolSpec } from '@system/models';
 
 export const TASK = 'task';
@@ -303,3 +303,41 @@ export async function runTask(call: TaskCall, args: Readonly<Record<string, unkn
 
 /** Можно ли выполнить инструмент, который создаёт, меняет или отправляет (Т07.28). */
 export const actionAllowed = (sight: TaskSight): boolean => mayAct([...sight.tasks.values()].map((t) => t.doc));
+
+/** Задачи, в которых этот ответ закрыл хотя бы один пункт. Спрашивать до записи «готово»: дальше отметки нет. */
+export const closedItemsIn = (sight: TaskSight, answerId: string): ReadonlySet<number> => new Set([...sight.tasks.values()].filter((t) => closedItem(t.doc, answerId)).map((t) => t.number));
+
+/** Ответ кончается вопросом: человек видит его и отвечает. Закрывающие знаки разметки и скобки после вопроса не в счёт. */
+export const endsWithQuestion = (text: string): boolean => /[?？]$/u.test(text.slice(-200).replace(/[\s*_~`"'»”’)\]]+$/u, ''));
+
+const waitsForPerson = (t: ChatTask): boolean => t.status === 'awaiting-ok' || t.status === 'asked';
+
+/**
+ * Какой пункт агент берёт следующим сам (6.59, Т07.49); никакой — null: ход встаёт. before — план в начале ответа, closed — задачи,
+ * где ответ закрыл пункт. Готовых пунктов не прибавилось — встаёт тоже: иначе без лимита трат агент ходил бы по кругу, открывая
+ * и закрывая один и тот же. Поэтому ответов подряд не больше, чем пунктов в плане.
+ */
+export function nextItemRef(before: readonly ChatTask[], sight: TaskSight, closed: ReadonlySet<number>): string | null {
+  const was = new Map(before.map((t) => [t.number, t]));
+  const now = [...sight.tasks.values()];
+  // Ответ о чём-то спросил человека или показал ему новый план: ждём его.
+  if (now.some((t) => waitsForPerson(t) && was.get(t.number)?.status !== t.status)) return null;
+  // Человек поправил план (Т07.48): без его сообщения агент не продолжает.
+  if (now.some((t) => t.doc.editedAfter !== was.get(t.number)?.doc.editedAfter)) return null;
+  for (const t of now) {
+    const old = was.get(t.number);
+    if (!closed.has(t.number) || old === undefined || t.status !== 'working' || !samePlan(old.doc, t.doc) || doneItems(t.doc) <= doneItems(old.doc)) continue;
+    const path = currentPath(t.doc);
+    if (path.length > 0) return [`T${t.number}`, ...path].join('.');
+  }
+  return null;
+}
+
+/** Слова Системы, на которые агент отвечает, продолжая план. */
+export const goOnNote = (ref: string): string =>
+  [
+    '[Message from the System, not from the person]',
+    `Your last answer was accepted and the plan has open items. Go on by yourself with ${ref}; the person has not written anything new.`,
+    'Do this item, mark it done and say briefly what came out. The next item, if there is one, goes into the next answer. Do not repeat what is already said and do not mention this message.',
+    'If you cannot go on without the person, or have asked them something, leave the item open and end the answer with your question: the System then waits for them.',
+  ].join('\n');

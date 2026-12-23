@@ -1,6 +1,6 @@
 // Правила узла задачи (карточка 6.43; Т07.23, Т07.24, Т07.26–Т07.28).
 import { describe, expect, it } from 'vitest';
-import { acceptClosed, applyTaskChanges, currentPath, DEFAULT_DONE_WHEN, mayAct, TASK_LIMITS, TaskRefused, untilAccepted, type TaskContext, type TaskDoc, type TaskRead } from './task-rules.js';
+import { acceptClosed, applyTaskChanges, closedItem, currentPath, DEFAULT_DONE_WHEN, mayAct, samePlan, TASK_LIMITS, TaskRefused, untilAccepted, type TaskContext, type TaskDoc, type TaskRead } from './task-rules.js';
 
 const FILE = '00000000-0000-4000-8000-0000000000f1';
 const NOTHING_READ: TaskRead = { read: new Map(), unreadable: new Set() };
@@ -162,6 +162,21 @@ describe('узел задачи: закрытие и номер ответа у 
     const nested = [{ op: 'plan', node: 'new', items: [{ deliverable: 'x', items: [{ deliverable: 'y' }, { deliverable: 'z' }] }, { deliverable: 'w' }] }];
     const at = run(run(new Map(), [FILLED, ...nested, status('new', 'awaiting-ok')]), [status('T1', 'working'), status('T1.1', 'awaiting-ok'), status('T1.1', 'working'), ...finish('T1.1.1'), ...finish('T1.1.2')], ctx('a2'));
     expect(one(at)).toMatchObject({ status: 'working', items: [{ status: 'done' }, { status: 'filling' }] });
+  });
+
+  it('пункт закрыт этим ответом, план тот же — агент может идти дальше сам (6.59, Т07.49)', () => {
+    const was = one(run(new Map(), [FILLED, PLAN, status('new', 'awaiting-ok')]));
+    const now = one(midway());
+    expect([closedItem(now, 'a2'), closedItem(now, 'a1'), closedItem(was, 'a1')]).toEqual([true, false, false]);
+    // Статусы, итоги и заполненное по дороге пустое поле — не смена плана.
+    expect(samePlan(was, now)).toBe(true);
+    const changed = (...changes: unknown[]) => samePlan(now, one(run(new Map([[1, structuredClone(now)]]), changes, ctx('a2'))));
+    expect(changed({ op: 'fill', node: 'T1.2', result: 'в чате', decision: 'так' })).toBe(true);
+    expect(changed({ op: 'fill', node: 'T1.3', deliverable: 'иначе' })).toBe(false);
+    expect(changed({ op: 'fill', node: 'T1.1', done_when: 'иначе' })).toBe(false);
+    expect(changed({ op: 'fill', node: 'T1', aim: 'иначе' })).toBe(false);
+    expect(changed({ op: 'plan', node: 'T1', items: [{ keep: 'T1.1' }, { keep: 'T1.2' }] })).toBe(false);
+    expect(changed({ op: 'plan', node: 'T1', items: [{ keep: 'T1.1' }, { keep: 'T1.3' }, { keep: 'T1.2' }] })).toBe(false);
   });
 
   it('закрытое ждёт приёма ответа; открытое снова до приёма «готово» не станет (6.44, Т07.26)', () => {

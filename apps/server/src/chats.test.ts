@@ -65,6 +65,7 @@ import {
   type MemoryRecord,
   type MemoryResult,
   type Responder as SummaryResponder,
+  TASK_LIMITS,
 } from '@system/db';
 import {
   CHAT_LIMITS,
@@ -267,6 +268,7 @@ class FakeStore implements Chats {
       event: null,
       outcome: (m.outcome ?? null) as ChatMessage['outcome'],
       edited: null,
+      continued: m.continued === true,
       createdAt: new Date(),
       updatedAt: new Date(),
     };
@@ -278,8 +280,10 @@ class FakeStore implements Chats {
   replaced = new Map<string, string>();
   async replaceLast(actor: ChatActor, chatId: string, input: Replacement): Promise<ChatResult<{ person: MessageRef; agent: MessageRef }>> {
     const mine = this.messages.filter((m) => m.chatId === chatId && !this.replaced.has(m.id)).sort((a, b) => b.seq - a.seq);
-    const old = mine.slice(0, mine.findIndex((m) => m.role !== 'agent') + 1);
-    const asked = old[old.length - 1];
+    const turn = mine.slice(0, mine.findIndex((m) => m.role !== 'agent') + 1);
+    const asked = turn[turn.length - 1];
+    // Агент шёл по пунктам сам (6.59): заменяется только последний ответ.
+    const old = turn.length > 2 ? turn.slice(0, 1) : turn;
     if (old[0]?.id !== input.answerId || asked?.role !== 'person') return fail('not-last');
     const person = await this.appendMessage(actor, chatId, input.person);
     if (!person.ok) return person;
@@ -968,6 +972,23 @@ describe('отправка сразу после конца ответа: про
     expect(must(store.messages.find((m) => m.role === 'agent')).status).toBe('streaming');
     await readAll(chatId, (await send(chatId, 'второй')).agent.id);
     expect(said(must(models.requests[1]))).toEqual(['первый', 'Привет!', 'второй']);
+  });
+
+  it('answersSaved (5.11): ждёт записи ответов этого человека, чужих не ждёт; не записались в срок — не отказ', async () => {
+    const chatId = await newChat();
+    slowSave(150);
+    await readAll(chatId, (await send(chatId, 'первый')).agent.id);
+    const stored = () => must(store.messages.find((m) => m.role === 'agent')).status;
+    await chats.answersSaved('bob');
+    expect(stored()).toBe('streaming');
+    await chats.answersSaved('alice');
+    expect(stored()).toBe('done');
+    await restart(80);
+    slowSave(Infinity);
+    await readAll(chatId, (await send(chatId, 'второй')).agent.id);
+    await expect(chats.answersSaved('alice')).resolves.toBeUndefined();
+    // Этот ответ не закончится никогда: следующий тест берёт свежий экземпляр.
+    chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models });
   });
 
   it('первая запись не прошла — отправка пишет ответ ещё раз и идёт с полной историей', async () => {
@@ -3742,7 +3763,7 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
       caught: async (parts) => new Set(parts.map((p) => p.fileId).filter((id) => blocked.has(id))),
       checked: async () => undefined,
     };
-    async function start(extra: { answerChecks?: AnswerCheck[]; showDrafts?: boolean } = {}): Promise<void> {
+    async function start(extra: { answerChecks?: AnswerCheck[]; showDrafts?: boolean; notifications?: Notifications; now?: () => number } = {}): Promise<void> {
       await new Promise<void>((r) => server.close(() => r()));
       chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, tasks, files, pollWaitMs: POLL_MS, flushMs: FLUSH_MS, ...extra });
       server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
@@ -4210,6 +4231,204 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
         const sign = (n: number) => ({ rule: 'skill-sign', skillId: F, version: 2, sign: n, tell: 'x' });
         const { chatId } = await refused([() => [sign(0), sign(1), { rule: 'no-foo', tell: 'y' }]]);
         expect((await feed(chatId)).at(-1)?.[3]).toEqual([{ rule: 'no-foo' }, { rule: 'hidden' }]);
+      });
+    });
+
+    describe('агент идёт по пунктам сам (карточка 6.59; Т07.49)', () => {
+      const all = (node: string): JsonValue[] => ['awaiting-ok', 'working', 'done'].map((x) => to(node, x));
+      const PLANNED = use(taskCall(OPEN, { op: 'plan', node: 'new', items: ['раз', 'два', 'три'].map((deliverable) => ({ deliverable })) }, to('new', 'awaiting-ok')));
+      const FIRST = use(taskCall(to('T1', 'working'), ...all('T1.1')));
+      const item = (n: number) => use(taskCall(...all(`T1.${n}`)));
+      type Going = ListedMessage & { continued: boolean; canRetry: boolean; errorReason: string | null; limit: unknown };
+      const agentSaid = async (chatId: string) => ((await listed(chatId)) as Going[]).filter((m) => m.role === 'agent').reverse();
+      const feed = async (chatId: string) => (await agentSaid(chatId)).slice(1).map((m) => [textOf(m.parts), m.status, m.continued]);
+      const updatesOf = async (chatId: string, id: string) => (await (await get(ALICE, `/api/chats/${chatId}/messages/${id}/updates?after=999999`)).json()) as { nextMessageId: string | null; canRetry: boolean };
+      /** Чат с показанным планом из трёх пунктов: следующее слово человека — «ок». */
+      async function planned(extra: Parameters<typeof start>[0] = {}): Promise<string> {
+        await start(extra);
+        const chatId = await claudeChat();
+        models.scripts = [PLANNED, answer('Вот план.')];
+        await put(chatId, 'сделай', []);
+        expect((await agentSaid(chatId)).map((m) => m.continued)).toEqual([false]);
+        return chatId;
+      }
+      const ok = async (chatId: string) => (await put(chatId, 'ок', [])).id;
+
+      it('после «ок» пункты идут подряд, каждый своим ответом на то же сообщение; кончились — ход встаёт', async () => {
+        const chatId = await planned();
+        const from = models.requests.length;
+        models.scripts = [FIRST, answer('Раз готово.'), item(2), answer('Два готово.'), item(3), answer('Всё.')];
+        const id = await ok(chatId);
+        expect(await feed(chatId)).toEqual([['Раз готово.', 'done', false], ['Два готово.', 'done', true], ['Всё.', 'done', true]]);
+        expect(kept.get(chatId)?.get(1)?.doc.status).toBe('done');
+        const ids = (await agentSaid(chatId)).slice(1).map((m) => m.id);
+        expect(ids[0]).toBe(id);
+        // Экран находит следующий ответ по прежнему; у последнего следующего нет.
+        expect((await Promise.all(ids.map((x) => updatesOf(chatId, x)))).map((u) => [u.nextMessageId, u.canRetry])).toEqual([[ids[1], false], [ids[2], false], [null, false]]);
+        // Запрос второго пункта: слова человека и принятый ответ — в истории, последним — слова Системы; план свежий.
+        const second = must(models.requests[from + 2]);
+        const said = second.messages.map((m) => [m.role, textOf(m.parts)]);
+        expect(said.slice(-3, -1)).toEqual([['person', 'ок'], ['agent', 'Раз готово.']]);
+        expect(note(second)).toContain('[Message from the System, not from the person]\nYour last answer was accepted and the plan has open items. Go on by yourself with T1.2;');
+        expect(allText(second)).toContain('T1.1 [done]');
+        expect(note(must(models.requests[from + 4]))).toContain('with T1.3;');
+        expect(models.requests).toHaveLength(from + 6);
+        // Чат свободен, место в счёте ответов вернулось.
+        for (let i = 0; i < CHAT_LIMITS.runningPerPerson; i += 1) {
+          models.scripts = [answer('да')];
+          await put(chatId, 'ещё', []);
+        }
+      });
+
+      it('между пунктами чат не освобождается; «Стоп» останавливает сразу', async () => {
+        const chatId = await planned();
+        let stopped: Promise<Response> | undefined;
+        const running: (string | null)[] = [];
+        models.scripts = [
+          FIRST,
+          answer('Раз готово.'),
+          async () => {
+            running.push(((await (await get(ALICE, `/api/chats/${chatId}`)).json()) as { chat: { runningMessageId: string | null } }).chat.runningMessageId);
+            stopped = post(ALICE, `/api/chats/${chatId}/stop`);
+            await stopped;
+            return { chunks: ['нет'], end: DONE };
+          },
+        ];
+        await ok(chatId);
+        const said = await agentSaid(chatId);
+        expect(running).toEqual([said[2]?.id]);
+        expect(((await must(stopped).then((r) => r.json())) as { messageId: string }).messageId).toBe(said[2]?.id);
+        expect(await feed(chatId)).toEqual([['Раз готово.', 'done', false], ['', 'stopped', true]]);
+      });
+
+      it('человек пробует написать — 409 busy, агент кончает этот пункт и ждёт', async () => {
+        const chatId = await planned();
+        const codes: number[] = [];
+        models.scripts = [FIRST, async () => (codes.push((await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'подожди' })).status), { chunks: ['Раз готово.'], end: DONE })];
+        await ok(chatId);
+        expect(codes).toEqual([409]);
+        expect(await feed(chatId)).toEqual([['Раз готово.', 'done', false]]);
+        // Следующее слово человека — и ход снова идёт.
+        models.scripts = [item(2), answer('Два готово.'), item(3), answer('Всё.')];
+        await put(chatId, 'дальше', []);
+        expect(await feed(chatId)).toHaveLength(3);
+      });
+
+      it.each<[string, () => (() => Script | Promise<Script>)[], string]>([
+        ['пункт не закрыт', () => [use(taskCall(to('T1', 'working'))), answer('Начал.')], 'done'],
+        ['кончил вопросом', () => [FIRST, answer('Раз готово. Какой цвет **взять?**')], 'done'],
+        ['показал новый план', () => [FIRST, use(taskCall({ op: 'plan', node: 'T1', items: [{ keep: 'T1.1' }, { deliverable: 'иначе' }] })), answer('План другой.')], 'done'],
+        ['поменял следующий пункт', () => [FIRST, use(taskCall({ op: 'fill', node: 'T1.2', deliverable: 'иначе' })), answer('Пункт другой.')], 'done'],
+        ['завёл другую задачу с планом', () => [FIRST, PLANNED, answer('И ещё план.')], 'done'],
+        ['оборвался по длине', () => [FIRST, answer('Раз гот', { ...DONE, finish: 'max-units' } as ModelEvent)], 'done'],
+        ['отказ поставщика', () => [FIRST, answer('Раз', { type: 'error', reason: 'rate-limited' } as ModelEvent)], 'error'],
+        ['не принят', () => [FIRST, answer('foo'), answer('foo'), answer('foo')], 'done'],
+      ])('встаёт: %s', async (_name, scripts, status) => {
+        const chatId = await planned({ answerChecks: [once('no-foo', 'foo')] });
+        models.scripts = scripts();
+        await ok(chatId);
+        expect((await feed(chatId)).map((x) => [x[1], x[2]])).toEqual([[status, false]]);
+        expect(models.scripts).toEqual([]);
+      });
+
+      it('открыл готовый пункт и закрыл его снова: готовых не прибавилось — ход встаёт, а не идёт по кругу', async () => {
+        const chatId = await planned();
+        const again = use(taskCall(to('T1.1', 'filling'), ...all('T1.1')));
+        models.scripts = [FIRST, answer('Раз готово.'), again, answer('Раз ещё раз.')];
+        await ok(chatId);
+        expect(await feed(chatId)).toEqual([['Раз готово.', 'done', false], ['Раз ещё раз.', 'done', true]]);
+        expect(models.scripts).toEqual([]);
+      });
+
+      it('план в тридцать пунктов: ответов подряд ровно столько, сколько пунктов', async () => {
+        await start();
+        const chatId = await claudeChat();
+        const items = Array.from({ length: TASK_LIMITS.items }, (_, i) => ({ deliverable: `шаг ${i + 1}` }));
+        models.scripts = [use(taskCall(OPEN, { op: 'plan', node: 'new', items }, to('new', 'awaiting-ok'))), answer('Вот план.')];
+        await put(chatId, 'сделай', []);
+        const from = models.requests.length;
+        models.scripts = [FIRST, answer('1'), ...items.slice(1).flatMap((_, i) => [item(i + 2), answer(String(i + 2))])];
+        await ok(chatId);
+        expect((await agentSaid(chatId)).slice(1).map((m) => textOf(m.parts))).toEqual(items.map((_, i) => String(i + 1)));
+        expect(models.requests).toHaveLength(from + 2 * items.length);
+        expect(kept.get(chatId)?.get(1)?.doc.status).toBe('done');
+      });
+
+      it('встаёт: план поправил человек, хотя пункт закрыт', async () => {
+        const chatId = await planned();
+        models.scripts = [
+          FIRST,
+          async () => {
+            const t = must(kept.get(chatId)?.get(1));
+            const r = await fetch(`${base}/api/chats/${chatId}/tasks/1`, { method: 'PATCH', body: JSON.stringify({ version: t.version, changes: [{ op: 'set', path: '3', deliverable: 'три иначе' }] }), headers: { ...cookie(ALICE), origin: base, 'Content-Type': 'application/json' } });
+            expect(r.status).toBe(200);
+            return { chunks: ['Раз готово.'], end: DONE };
+          },
+        ];
+        await ok(chatId);
+        expect(await feed(chatId)).toEqual([['Раз готово.', 'done', false]]);
+        expect(kept.get(chatId)?.get(1)?.doc.items[0]?.status).toBe('done');
+      });
+
+      it('лимит проверяется перед каждым пунктом, с расходом прежнего: кончился — в чате видно почему, к модели запроса нет', async () => {
+        const chatId = await planned();
+        const from = models.requests.length;
+        models.scripts = [FIRST, () => ((models.limit = { amount: models.recorded.length + 1, period: 'day' }), { chunks: ['Раз готово.'], end: DONE })];
+        await ok(chatId);
+        const last = must((await agentSaid(chatId)).at(-1));
+        expect([last.status, last.errorReason, last.continued]).toEqual(['error', 'limit-reached', true]);
+        expect(last.limit).toMatchObject({ scope: 'connection', amount: models.limit?.amount });
+        expect(models.requests).toHaveLength(from + 2);
+      });
+
+      it('модели или ключа больше нет — прежний ответ цел, нового не появляется', async () => {
+        const breaks = [
+          async (chatId: string) => {
+            await store.setChatModel(ALICE_ACTOR, chatId, null);
+            models.pickError = 'no-model';
+          },
+          async () => {
+            models.locked = true;
+          },
+        ];
+        for (const breakIt of breaks) {
+          const chatId = await planned();
+          models.scripts = [FIRST, async () => (await breakIt(chatId), { chunks: ['Раз готово.'], end: DONE })];
+          await ok(chatId);
+          expect(await feed(chatId)).toEqual([['Раз готово.', 'done', false]]);
+          models.pickError = null;
+          models.locked = false;
+        }
+      });
+
+      it('уведомление «ответ готов» одно — о последнем ответе хода', async () => {
+        const told: string[] = [];
+        let clock = Date.now();
+        const notifications = { answerFinished: async (_a: unknown, _c: unknown, id: string) => void told.push(id), limitReached: async () => undefined, keyTrouble: async () => undefined } as unknown as Notifications;
+        const chatId = await planned({ notifications, now: () => clock });
+        models.scripts = [FIRST, () => ((clock += WATCH_GRACE_MS + 1), { chunks: ['Раз готово.'], end: DONE }), item(2), answer('Два готово. Дальше?')];
+        await send(chatId, 'ок');
+        await chats.idle();
+        const said = await agentSaid(chatId);
+        expect(said.map((m) => m.status)).toEqual(['done', 'done', 'done']);
+        expect(told).toEqual([said[2]?.id]);
+      });
+
+      it('не принят посреди хода: заменяется только он, прежнее сообщение и принятые ответы остаются', async () => {
+        const chatId = await planned({ answerChecks: [once('no-foo', 'foo')] });
+        models.scripts = [FIRST, answer('Раз готово.'), item(2), answer('foo'), answer('foo'), answer('foo')];
+        await ok(chatId);
+        const bad = must((await agentSaid(chatId)).at(-1));
+        expect([textOf(bad.parts), bad.canRetry]).toEqual(['foo', true]);
+        const from = models.requests.length;
+        // Пункт остался «в работе»: ответ, который его закрыл, не принят.
+        models.scripts = [use(taskCall(to('T1.2', 'done'))), answer('Два готово.'), item(3), answer('Всё.')];
+        expect((await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'сделай второй иначе', replaces: bad.id })).status).toBe(202);
+        await chats.idle();
+        expect((await listed(chatId)).reverse().slice(2).map((m) => textOf(m.parts))).toEqual(['ок', 'Раз готово.', 'сделай второй иначе', 'Два готово.', 'Всё.']);
+        const r = must(models.requests[from]);
+        expect(r.messages.slice(-3, -1).map((m) => textOf(m.parts))).toEqual(['ок', 'Раз готово.']);
+        expect(r.messages.map((m) => textOf(m.parts))).not.toContain('foo');
       });
     });
 

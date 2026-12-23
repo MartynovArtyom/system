@@ -2,7 +2,7 @@
 // Т16.35, Т16.37, Т16.38; договор #268 7947819782). Что человек видит, решает шов base.ts (@system/db); здесь — вход,
 // разбор запроса, пределы и JSON. Слова запроса не пишутся ни в журнал, ни в лог.
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { Base, BaseCard, BaseClosedItem, BaseItem, BaseQuery, BaseResult, Files, JournalActor } from '@system/db';
+import type { Base, BaseCard, BaseClosedItem, BaseItem, BaseMessageItem, BaseQuery, BaseResult, Files, JournalActor } from '@system/db';
 import type { WhoAmI } from './auth.js';
 import { HttpError, seamThrown, sendJson } from './http.js';
 import { RateLimiter, RULES } from './rate-limit.js';
@@ -22,6 +22,8 @@ export interface BaseRoutesOptions {
   readonly base?: Base | undefined;
   /** Текст документа отдаёт шов файлов: там право, ключ личного и журнал выдачи содержимого. */
   readonly files?: Pick<Files, 'text'> | undefined;
+  /** Поиск по словам ждёт записи ответов, уже показанных законченными: иначе только что пришедший ответ не найдётся (5.11). */
+  readonly answersSaved?: ((personId: string) => Promise<void>) | undefined;
 }
 
 export type BaseRoutes = (req: IncomingMessage, res: ServerResponse, path: string, method: string) => Promise<void>;
@@ -80,9 +82,24 @@ const openJson = (i: Omit<BaseItem, 'match' | 'snippet'>) => ({
   file: i.file,
 });
 
+/** Сообщение своего чата (5.11): открыть его — GET /api/chats/<chatId>/messages?around=<messageId>. */
+const messageJson = (m: BaseMessageItem) => ({
+  access: true,
+  kind: m.kind,
+  chatId: m.chatId,
+  messageId: m.messageId,
+  title: m.title,
+  role: m.role,
+  createdAt: m.createdAt.toISOString(),
+  match: m.match,
+  snippet: m.snippet,
+});
+
 /** Закрытое — только эти поля (Т11.23). */
-const itemJson = (i: BaseItem | BaseClosedItem) =>
-  i.access ? { ...openJson(i), match: i.match, snippet: i.snippet } : { access: false, id: i.id, kind: i.kind, type: i.type, subtype: i.subtype, title: i.title };
+const itemJson = (i: BaseItem | BaseClosedItem | BaseMessageItem) => {
+  if (!i.access) return { access: false, id: i.id, kind: i.kind, type: i.type, subtype: i.subtype, title: i.title };
+  return i.kind === 'message' ? messageJson(i) : { ...openJson(i), match: i.match, snippet: i.snippet };
+};
 
 const cardJson = (c: BaseCard) => ({ ...openJson(c), chatId: c.chatId, text: c.text });
 
@@ -120,7 +137,10 @@ export function createBaseRoutes(options: BaseRoutesOptions): BaseRoutes {
 
   async function search(base: Base, personId: string, params: URLSearchParams) {
     const query = parseBaseQuery(params);
-    const page = await limited(personId, async () => value(await base.search(personId, query)));
+    const page = await limited(personId, async () => {
+      if (query.q !== undefined) await options.answersSaved?.(personId);
+      return value(await base.search(personId, query));
+    });
     return { items: page.items.map(itemJson), next: page.next, personal: page.personal };
   }
 
