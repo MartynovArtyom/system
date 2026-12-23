@@ -29,6 +29,7 @@ import {
   type AnswerCut,
   type Chat,
   type ChatMessage,
+  type FileUnread,
   type ModelSource,
   type LlmConnection,
   type ChatLimit,
@@ -38,6 +39,7 @@ import {
 } from "./api";
 import { AgentsBlock, agentPath } from "./agents";
 import { useApp } from "./app-context";
+import { FilesUnread, helpsAnotherModel } from "./files-unread";
 import type { Key } from "./i18n";
 import { Link, Page } from "./layout";
 import { MODELS_PATH } from "./models-path";
@@ -151,6 +153,9 @@ interface Msg {
   /** Событие Системы вместо текста (4.2) и когда оно случилось. */
   event?: SystemEvent;
   createdAt?: string;
+  /** Файлы сообщения: имена для строк о непрочитанных. */
+  files?: { fileId: string; name: string }[];
+  filesUnread?: FileUnread[];
 }
 
 const toMsg = (m: ChatMessage): Msg => ({
@@ -168,6 +173,8 @@ const toMsg = (m: ChatMessage): Msg => ({
   ...(m.event ? { event: m.event } : {}),
   ...(m.limit ? { limit: m.limit } : {}),
   ...(m.cut ? { cut: m.cut } : {}),
+  files: m.parts.flatMap(({ fileId, name }) => (fileId && name ? [{ fileId, name }] : [])),
+  ...(m.filesUnread ? { filesUnread: m.filesUnread } : {}),
   createdAt: m.createdAt,
 });
 
@@ -732,6 +739,7 @@ function ChatPane({
               model: u.model ?? m.model,
               ...(u.cut ? { cut: u.cut } : {}),
               ...(u.limit ? { limit: u.limit } : {}),
+              ...(u.filesUnread ? { filesUnread: u.filesUnread } : {}),
             }));
             if (u.status !== "streaming") break;
           } catch (err) {
@@ -1039,6 +1047,8 @@ function ChatPane({
     }
   };
 
+  const fileNames = new Map(msgs.flatMap((m) => (m.files ?? []).map((f) => [f.fileId, f.name] as const)));
+
   const back = narrow && (
     <Link to={COMP_PATH} className="chat-back" testId="chat-back-to-list">
       {tr("chatBackToList")}
@@ -1142,6 +1152,7 @@ function ChatPane({
             }
             canRaise={m.id === lastAgentId && canRaiseLimit(m, chat, conns)}
             focus={m.id === focusId}
+            fileNames={fileNames}
           />
         ))}
         {nextAfter !== null && (
@@ -1286,6 +1297,7 @@ function MessageView({
   onSwitch,
   canRaise,
   focus = false,
+  fileNames,
 }: {
   m: Msg;
   /** Только у последнего ответа агента: открыть выбор модели. */
@@ -1294,12 +1306,19 @@ function MessageView({
   canRaise: boolean;
   /** Сообщение, к которому перешли из журнала (3.16): подсвечено. */
   focus?: boolean;
+  /** Имена файлов показанной переписки: сервер называет непрочитанные файлы по id. */
+  fileNames: ReadonlyMap<string, string>;
 }): ReactNode {
   const { tr, lang } = useApp();
   const agent = m.role === "agent";
   const system = m.role === "system";
   const link = m.event ? eventLink(m.event.code) : null;
   const reason = m.status === "error" ? chatReason(m.error) : null;
+  // Другая модель поможет и при её отказе, и когда нынешняя не читает приложенный файл (5.17).
+  const canSwitch =
+    onSwitch !== undefined &&
+    m.status !== "streaming" &&
+    ((reason !== null && SWITCH_REASONS.includes(reason)) || helpsAnotherModel(m.filesUnread ?? []));
   return (
     <article
       className={`chat-message ${m.role}${focus ? " focus" : ""}`}
@@ -1342,6 +1361,7 @@ function MessageView({
           {tr(m.cut === "filter" ? "chatCutFilter" : "chatCutLength")}
         </p>
       )}
+      {agent && m.filesUnread && <FilesUnread files={m.filesUnread} names={fileNames} />}
       {agent && m.status === "stopped" && (
         <p className="hint">{tr("chatStopped")}</p>
       )}
@@ -1356,15 +1376,14 @@ function MessageView({
         </p>
       )}
       {reason === "limit-reached" && m.limit && <ChatLimitLine limit={m.limit} />}
-      {((reason === "limit-reached" && canRaise) ||
-        (reason && onSwitch && SWITCH_REASONS.includes(reason))) && (
+      {((reason === "limit-reached" && canRaise) || canSwitch) && (
         <div className="chat-message-actions">
           {reason === "limit-reached" && canRaise && (
             <Link to={MODELS_PATH} testId="chat-message-raise-limit">
               {tr("chatRaiseLimit")}
             </Link>
           )}
-          {reason && onSwitch && SWITCH_REASONS.includes(reason) && (
+          {canSwitch && (
             <button
               type="button"
               className="chat-switch"

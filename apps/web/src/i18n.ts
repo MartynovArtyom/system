@@ -1132,6 +1132,15 @@ const dict = {
     en: 'Someone signed in with the recovery code. The code was replaced, the old one no longer works.',
     uk: 'Виконано вхід за запасним кодом. Код замінено, старий більше не діє.',
   },
+  // Карточка 5.17 (#325): агент ответил, не видя содержимого файла.
+  filesUnread: { en: 'The agent did not see the contents: {list}.', uk: 'Агент не бачив вмісту: {list}.' },
+  filesUnreadUnnamed: { en: 'The agent did not see the contents of some files.', uk: 'Агент не бачив вмісту деяких файлів.' },
+  fileUnread_kind: { en: 'This model does not read such files.', uk: 'Ця модель не читає таких файлів.' },
+  'fileUnread_kind-any': { en: 'No model reads such files.', uk: 'Таких файлів не читає жодна модель.' },
+  'fileUnread_too-large': { en: 'Models do not take files this large.', uk: 'Моделі не приймають таких великих файлів.' },
+  'fileUnread_no-room': { en: 'There was no room next to the other files: send it separately.', uk: 'Разом з іншими файлами не вмістилося: надішліть окремо.' },
+  'fileUnread_no-tools': { en: 'This model does not read long texts in parts.', uk: 'Ця модель не читає довгих текстів частинами.' },
+  fileUnread_unavailable: { en: 'The System could not open it: attach it again.', uk: 'Системі не вдалося відкрити: додайте ще раз.' },
 } as const satisfies Record<string, Record<Lang, string>>;
 
 export type Key = keyof typeof dict;
