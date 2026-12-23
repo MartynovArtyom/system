@@ -29,7 +29,7 @@ import { sendMail } from '@system/mail';
 import { DEFAULT_BACKUP_DIR } from './backup-store.js';
 import { defineBackupJob, handleBackups, isBackupsPath, scheduleBackups, type BackupDeps } from './backups.js';
 import { refuseForeignOrigin, setSecurityHeaders } from './security.js';
-import { createChatRoutes, createModelGateway, interruptLeftovers, isChatsPath, type ChatRoutes } from './chats.js';
+import { createChatRoutes, createModelGateway, definePreviousChatsJob, interruptLeftovers, isChatsPath, PREVIOUS_CHATS_JOB, type ChatRoutes } from './chats.js';
 import { createNotificationRoutes, isNotificationsPath, signInLimitReporter, type NotificationRoutes } from './notifications.js';
 import { createChatFiles, createFileRoutes, defineFileCleanup, isFilesPath, scheduleFileCleanup, type FileRoutes } from './files.js';
 import { DEFAULT_FILES_DIR, folderFileStore } from './file-store.js';
@@ -602,7 +602,8 @@ export async function startServer(
     files: { ids: () => fileSeam.allIds(), store: fileStore },
   };
   defineBackupJob(jobs, backups);
-  await jobs.start();
+  // Пересказ прежних чатов (карточка 3.25): чат собирается ниже, поэтому задания берутся после него.
+  definePreviousChatsJob(jobs, async () => chats);
   if (personalKeys) {
     const people = db.openPeople(journal);
     const languages = dbUserLanguageStore(db);
@@ -616,8 +617,6 @@ export async function startServer(
       send: sendMail,
     }).catch(() => console.error('ключ личного: проверка после старта оборвалась, письма не будет'));
   }
-  await scheduleBackups(jobs);
-  await scheduleFileCleanup(jobs);
   // Чат с агентом (карточка 3.4): ответы, оборванные прошлым перезапуском, — interrupted до приёма запросов.
   const llmConnections = db.openLlmConnections(journal, personalKeys);
   const llmPrices = db.openLlmPrices(journal);
@@ -638,7 +637,13 @@ export async function startServer(
     notifications,
     notificationsLimit,
     files: createChatFiles(fileSeam, fileStore, memory),
+    queuePrevious: async (actor) => {
+      await jobs.enqueue(PREVIOUS_CHATS_JOB, {}, { kind: 'person', id: actor.id, email: actor.email });
+    },
   });
+  await jobs.start();
+  await scheduleBackups(jobs);
+  await scheduleFileCleanup(jobs);
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
     createHandler(version, async () => (await db.isReady()) && (await journal.isReady()), routes, {

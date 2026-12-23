@@ -297,6 +297,7 @@ export {
   type MemoryRef,
   type MemoryResult,
 } from './memory.js';
+export type { AnswerSource, SourceVia } from './answer-sources.js';
 export {
   createPersonalKeys,
   PersonalClosedError,
