@@ -7,7 +7,7 @@ import { invitedPerson, masterPage, signInAsInvitedUser } from '../stage1/suppor
 import { JOURNAL_API, THINGS_API } from '../stage2/support/paths';
 import { createChatApi, ensurePersonalKey, json, parse } from '../stage3/support/llm';
 import { NOTIFICATIONS_API } from '../stage3/support/paths';
-import { fileApi, fileContentApi, readContent, uploadFile, uploadOk, type FileCard } from './support/files';
+import { fileApi, fileContentApi, readContent, uploadFile, uploadOk, uploadToBase, type FileCard, type Uploaded } from './support/files';
 import { cleanDocx, disguisedProgram, eicar, macroDocx } from './support/threats';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
@@ -336,6 +336,30 @@ test('Т17.14, Т17.22: чистый файл проходит обработк�
     }
     const about = (await systemNotices(master.page)).filter((n) => !seen.has(n.id) && n.code === 'security.file-blocked' && n.params?.['personId'] === author);
     expect(about, 'о чистом файле пришло уведомление').toEqual([]);
+  } finally {
+    await master.context.close();
+  }
+});
+
+// Обычный (не личный) файл до 5.6 получить нельзя: любой чат личный. Поэтому этот вид уведомления — под пометкой «5.6».
+test('Т17.22, Т17.19: пойманный файл, загруженный прямо в базу, не личный — Мастер видит в уведомлении и в журнале его имя; в базе его не находят', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  const master = await people(browser, page);
+  try {
+    const name = `Обычный ${rand()}.txt`;
+    const author = await myId(master.page);
+    const file = parse<Uploaded>(await uploadToBase(master.page, name, eicar()));
+    await settled(master.page, file.id, 'failed');
+    let notice: Notice | undefined;
+    await expect
+      .poll(async () => (notice = (await systemNotices(master.page)).find((n) => n.code === 'security.file-blocked' && n.params?.['name'] === name)), { message: 'нет уведомления с именем файла', timeout: 15_000 })
+      .toBeTruthy();
+    expect(notice?.params, 'в уведомлении не те сведения').toMatchObject({ personId: author, threat: 'virus', personal: false, name, sizeBytes: eicar().length });
+    const entries = await entriesOf(master.page, 'file.blocked', file.id);
+    expect(entries.length, 'в журнале не одна запись о случае').toBe(1);
+    expect(JSON.stringify(entries[0]).includes(name), 'в журнале нет имени обычного файла').toBe(true);
+    await expectNoFile(page, file, 'другой человек');
+    expect((await found(page, name)).items, 'пойманный файл находит другой человек').toEqual([]);
   } finally {
     await master.context.close();
   }

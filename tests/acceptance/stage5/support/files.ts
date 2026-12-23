@@ -23,14 +23,19 @@ export type Uploaded = { id: string; name: string; sizeBytes: number; mime: stri
 export type FileCard = Uploaded & { authorId?: string; source?: string; chatId?: string | null };
 
 /** Загрузить байты в чат; ответ как есть. Заявленный тип всегда application/octet-stream: тип определяет сервер. */
-export function uploadFile(page: Page, chatId: string, name: string, bytes: Buffer): Promise<BrowserResponse> {
+export const uploadFile = (page: Page, chatId: string, name: string, bytes: Buffer): Promise<BrowserResponse> => postBytes(page, chatFilesApi(chatId, name), bytes);
+
+/** Загрузить байты прямо в базу (5.6: #268, 7947819782, решение 7947833253, п. 1); ответ как есть. */
+export const uploadToBase = (page: Page, name: string, bytes: Buffer): Promise<BrowserResponse> => postBytes(page, `/api/files?name=${encodeURIComponent(name)}`, bytes);
+
+function postBytes(page: Page, path: string, bytes: Buffer): Promise<BrowserResponse> {
   return page.evaluate(
     async ({ path, base64 }) => {
       const body = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
       const res = await fetch(path, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/octet-stream' }, body });
       return { status: res.status, text: await res.text() };
     },
-    { path: chatFilesApi(chatId, name), base64: bytes.toString('base64') },
+    { path, base64: bytes.toString('base64') },
   );
 }
 
