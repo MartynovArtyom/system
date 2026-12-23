@@ -182,6 +182,8 @@ export interface ChatMessage {
   readonly outcome: MessageOutcome | null;
   /** Сообщение человека взамен прежнего (6.48, Т07.50): изменены ли текст или файлы; у прочих — null. */
   readonly edited: boolean | null;
+  /** Ответ, который агент начал сам, продолжая план (6.59, Т07.49). */
+  readonly continued: boolean;
   readonly createdAt: Date;
   readonly updatedAt: Date;
 }
@@ -250,6 +252,8 @@ export interface NewMessage {
   readonly outcome?: unknown;
   /** Законченный ответ (done или error) человек видит сразу: «прочитано» — той же транзакцией (4.1). */
   readonly seen?: boolean;
+  /** Агент продолжает план сам (6.59); только у ответа агента. */
+  readonly continued?: boolean;
 }
 
 /** Отправка взамен непринятого (6.48): последний ответ чата, новое сообщение человека и начатый ответ на него. */
@@ -372,7 +376,7 @@ export interface Chats {
   /** Добавить сообщение (пишет владелец чата). */
   appendMessage(actor: JournalActor, chatId: string, message: NewMessage): Promise<ChatResult<MessageRef>>;
   /**
-   * Заменить последнее сообщение человека и ответы на него новой парой, одной транзакцией (6.48). Прежние больше не читаются страницами;
+   * Заменить последнее сообщение человека и ответ на него новой парой, одной транзакцией (6.48); ответов несколько (6.59) — только последний. Прежние больше не читаются страницами;
    * пересказ, который их захватил, удаляется. answerId — не последний ответ чата — not-last.
    */
   replaceLast(actor: JournalActor, chatId: string, input: Replacement): Promise<ChatResult<{ readonly person: MessageRef; readonly agent: MessageRef }>>;
@@ -658,6 +662,7 @@ interface MessageRow {
   event: MessageEvent | null;
   outcome: MessageOutcome | null;
   edited: boolean | null;
+  continued: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -667,7 +672,7 @@ const SHOWN = 'm."replacedBy" IS NULL';
 
 const MESSAGE_COLUMNS = `m."id", m."chatId", m."seq", m."role", m."authorId", m."status", m."errorReason", m."connectionId",
   m."provider", m."model", m."inputUnits", m."outputUnits", m."usageExtra", m."formatVersion", m."sealed", m."parts", m."event",
-  m."outcome", m."edited", m."createdAt", m."updatedAt"`;
+  m."outcome", m."edited", m."continued", m."createdAt", m."updatedAt"`;
 
 function toMessage(r: MessageRow, parts: MessagePart[]): ChatMessage {
   return {
@@ -689,6 +694,7 @@ function toMessage(r: MessageRow, parts: MessagePart[]): ChatMessage {
     event: r.event,
     outcome: r.outcome,
     edited: r.edited,
+    continued: r.continued,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   };
@@ -909,8 +915,8 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
   ): Promise<MessageRef> {
     const r = await client.query<{ id: string; seq: string }>(
       `INSERT INTO "chat_message" ("chatId", "seq", "role", "authorId", "status", "errorReason", "connectionId", "provider", "model",
-         "inputUnits", "outputUnits", "usageExtra", "formatVersion", "sealed", "parts", "outcome", "edited")
-       SELECT $1, coalesce(max("seq"), 0) + 1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15::jsonb, $16::boolean
+         "inputUnits", "outputUnits", "usageExtra", "formatVersion", "sealed", "parts", "outcome", "edited", "continued")
+       SELECT $1, coalesce(max("seq"), 0) + 1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15::jsonb, $16::boolean, $17::boolean
        FROM "chat_message" WHERE "chatId" = $1
        RETURNING "id", "seq"`,
       [
@@ -930,6 +936,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         body.parts,
         checked.outcome === null ? null : JSON.stringify(checked.outcome),
         edited,
+        checked.role === 'agent' && message.continued === true,
       ],
     );
     await client.query('UPDATE "chat" SET "lastMessageAt" = now() WHERE "id" = $1', [chatId]);
@@ -1315,12 +1322,15 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         );
         const [last, asked] = [tail.rows[0], tail.rows[tail.rows.length - 1]];
         if (!last || last.id !== input.answerId || last.role !== 'agent' || asked?.role !== 'person') return { ok: false, error: 'not-last' };
+        // Агент шёл по пунктам сам (6.59): сообщение человека и принятые ответы остаются, заменяется только последний.
+        const old = tail.rows.length > 2 ? [last] : tail.rows;
+        const from = old[old.length - 1] as { id: string; seq: string };
         const next = await insertNew(client, actor, chatId, input.person, person, said, input.edited);
         // Уже заменённое этим сообщением теперь указывает на новое: от прежнего до нынешнего всегда один шаг.
-        await client.query('UPDATE "chat_message" SET "replacedBy" = $1 WHERE "chatId" = $2 AND ("id" = ANY($3::uuid[]) OR "replacedBy" = $4)', [next.id, chatId, tail.rows.map((x) => x.id), asked.id]);
-        await client.query('DELETE FROM "chat_summary" WHERE "chatId" = $1 AND "uptoSeq" >= $2', [chatId, asked.seq]);
+        await client.query('UPDATE "chat_message" SET "replacedBy" = $1 WHERE "chatId" = $2 AND ("id" = ANY($3::uuid[]) OR "replacedBy" = $4)', [next.id, chatId, old.map((x) => x.id), from.id]);
+        await client.query('DELETE FROM "chat_summary" WHERE "chatId" = $1 AND "uptoSeq" >= $2', [chatId, from.seq]);
         // Карточки прежнего ответа человеку больше не видны: неотвеченное предложение (5.10) закрывается, принятое остаётся принятым.
-        await client.query(`UPDATE "agent_proposal" SET "expiresAt" = now() WHERE "messageId" = ANY($1::uuid[]) AND "state" = 'open' AND "expiresAt" > now()`, [tail.rows.map((x) => x.id)]);
+        await client.query(`UPDATE "agent_proposal" SET "expiresAt" = now() WHERE "messageId" = ANY($1::uuid[]) AND "state" = 'open' AND "expiresAt" > now()`, [old.map((x) => x.id)]);
         return { ok: true, value: { person: next, agent: await insertNew(client, actor, chatId, input.agent, agent, answer) } };
       });
     },

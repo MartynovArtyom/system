@@ -208,6 +208,20 @@ export function acceptClosed(doc: TaskDoc, answerId: string): TaskDoc | null {
   return changed ? next : null;
 }
 
+/** Закрыла ли модель в этом ответе хотя бы один пункт плана (6.59). */
+export const closedItem = (doc: TaskDoc, answerId: string): boolean => [...below(doc)].some((n) => n.closingIn === answerId && n.status === 'done');
+
+/** Сколько пунктов плана готово (6.59). */
+export const doneItems = (doc: NodeFields): number => [...below(doc)].filter((n) => n.status === 'done').length;
+
+type Planned = Pick<NodeFields, 'deliverable' | 'doneWhen'> & { readonly aim?: string | null; readonly items: readonly Planned[] };
+
+/** План тот же (6.59, Т07.48): пункты и записанное в них прежние. Пустое поле, которое агент заполнил по дороге, — не смена плана. */
+export function samePlan(was: Planned, is: Planned): boolean {
+  const kept = (a: string | null | undefined, b: string | null | undefined): boolean => a === null || a === undefined || a === b;
+  return kept(was.aim, is.aim) && kept(was.deliverable, is.deliverable) && kept(was.doneWhen, is.doneWhen) && was.items.length === is.items.length && was.items.every((x, i) => samePlan(x, is.items[i] as Planned));
+}
+
 /** Номер задачи и путь к пункту: T3, T3.2, T3.2.1. */
 export function parseTaskRef(v: unknown): { number: number; path: number[] } | null {
   if (typeof v !== 'string') return null;
