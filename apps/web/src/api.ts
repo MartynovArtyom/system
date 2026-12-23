@@ -392,7 +392,8 @@ export interface ChatMessage {
   role: 'person' | 'agent' | 'system';
   status: MessageStatus;
   errorReason: string | null;
-  parts: { type: string; text?: string }[];
+  /** У файла вместо текста — fileId и имя (5.2). */
+  parts: { type: string; text?: string; fileId?: string; name?: string }[];
   /** Непрозрачная позиция для «что нового»: браузер только возвращает её серверу. */
   position: number;
   provider: string | null;
@@ -407,7 +408,14 @@ export interface ChatMessage {
   cut?: AnswerCut | null;
   /** Лимит на момент отказа limit-reached (3.24); null — сообщение старше этого поля. */
   limit?: ChatLimit | null;
+  /** Файлы, содержимого которых модель не получила и прочитать не может (5.17). */
+  filesUnread?: FileUnread[];
   createdAt: string;
+}
+/** reason — код из договора #326 7983768417; незнакомый показывается без объяснения. */
+export interface FileUnread {
+  fileId: string;
+  reason: string;
 }
 export interface MessageUpdate {
   position: number;
@@ -419,6 +427,8 @@ export interface MessageUpdate {
   reset: boolean;
   cut?: AnswerCut | null;
   limit?: ChatLimit | null;
+  /** Файлы, содержимого которых модель не получила и прочитать не может (5.17). */
+  filesUnread?: FileUnread[];
 }
 export const CHATS_API = '/api/chats';
 const chatOne = (id: string): string => `${CHATS_API}/${encodeURIComponent(id)}`;
