@@ -3475,6 +3475,8 @@ test('Т14.01, Т14.02, Т04.25: ответ, законченный без че�
   await expect.poll(() => unreadOf(page, chatId), { message: 'у чата с новым ответом нет непрочитанного' }).toBe(1);
   expect(await unreadOf(page, quiet), 'непрочитанное появилось у другого чата').toBe(0);
   expect((await countersOf(page)).answers, 'счётчик ответов не 1').toBe(1);
+  // Уведомление записывается сразу после ответа отдельным шагом, поэтому ждём и его.
+  await expect.poll(async () => (await noticesOf(page, '?kind=answer&unread=1')).length, { message: 'нет уведомления об ответе' }).toBeGreaterThan(0);
   const fresh = await noticesOf(page, '?kind=answer&unread=1');
   expect(fresh.length, 'непрочитанное уведомление об ответе не одно').toBe(1);
   const notice = fresh[0]!;
@@ -3533,7 +3535,10 @@ test('Т14.02: ответ, законченный на глазах, уведо�
     ({ position: after, status } = parse<{ position: number; status: string }>(res));
   }
   await expect.poll(() => unreadOf(page, hidden), { message: 'ответ при скрытой вкладке не стал непрочитанным' }).toBe(1);
-  expect((await noticesOf(page, '?kind=answer&unread=1')).map((n) => n.messageId), 'нет уведомления об ответе при скрытой вкладке').toEqual([messageId]);
+  // Уведомление записывается сразу после ответа отдельным шагом, поэтому ждём и его.
+  await expect
+    .poll(async () => (await noticesOf(page, '?kind=answer&unread=1')).map((n) => n.messageId), { message: 'нет уведомления об ответе при скрытой вкладке' })
+    .toEqual([messageId]);
 });
 
 test('Т14.02, Т14.03: открытое гаснет везде — отметка чата, уведомления или «отметить всё»; список листается курсором, чужое уведомление — 404', async ({ browser, page }) => {
@@ -3550,6 +3555,8 @@ test('Т14.02, Т14.03: открытое гаснет везде — отмет�
   await expect.poll(async () => (await countersOf(page)).answers, { message: 'три ответа не посчитаны' }).toBe(3);
 
   // От новых к старым, страницами без повторов и пропусков.
+  // Уведомление записывается сразу после ответа отдельным шагом, поэтому ждём и последнее.
+  await expect.poll(async () => (await noticesOf(page, '?kind=answer&unread=1')).length, { message: 'нет уведомлений о трёх ответах' }).toBe(3);
   const seen: Array<string | undefined> = [];
   let cursor: string | null | undefined;
   for (let i = 0; i < 3; i++) {
