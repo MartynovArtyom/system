@@ -476,6 +476,9 @@ no_sandbox 'папки обмена у system без песочницы' 'del(.s
 no_sandbox 'тома песочницы без песочницы' 'del(.services.sandbox) | .services.system.volumes |= .[0:1]'
 no_sandbox 'system со средой runsc' '.services.system.runtime = "runsc"'
 no_sandbox 'пятый сервис' '.services.two = .services.sandbox'
+# Копия system проходит все остальные правила: отказать может только список разрешённых сервисов.
+no_sandbox 'пятый сервис, во всём как system' '.services.two = .services.system'
+grep -q 'разрешены только сервисы system, db, keys и sandbox' "$T/out" || fail 'пятый сервис: отказ не от списка сервисов'
 
 with_db; printf '%s' "$SANDBOX" > "$T/compose-edit"; run; check 'sandbox в docker-compose.yml: отказ, его место в отдельном файле' 1 "$A"
 grep -q 'место в docker-compose.sandbox.yml' "$T/out" || fail 'sandbox в общем файле: непонятная ошибка'
