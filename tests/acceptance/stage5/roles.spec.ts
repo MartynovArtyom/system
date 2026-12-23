@@ -1695,7 +1695,7 @@ test('Т05.29: «публичное» не открывает историю ч�
     const [shut, open] = [await createRole(master, `без категории ${rand()}`), await createRole(master, `с категорией ${rand()}`, { categoryIds: [category.id] })];
     await assignRole(master, personId, shut.id);
     const chatId = await createChatApi(author);
-    const history = async () => (await browserFetch(person, `${chatMessagesApi(chatId)}?limit=50`)).status;
+    const history = () => browserFetch(person, `${chatMessagesApi(chatId)}?limit=50`);
     const show = async (body: Record<string, unknown>) => {
       const asked = await send(author, `${THINGS_API}/${chatId}`, 'PATCH', body);
       expectError(asked, 409, 'confirm-required', `«${String(body['visibility'])}» без подтверждения`);
@@ -1707,12 +1707,12 @@ test('Т05.29: «публичное» не открывает историю ч�
     await show({ visibility: 'public', history: 'all' });
     expect(parse<Thing>(await browserFetch(master, `${THINGS_API}/${chatId}`)), 'у чата не те видимость и категория').toMatchObject({ visibility: 'public', categoryIds: [category.id] });
 
-    expect([403, 404], 'роль с закрытой категорией читает историю публичного чата').toContain(await history());
+    expectError(await history(), 404, 'not-found', 'история публичного чата для роли с закрытой категорией');
     await assignRole(master, personId, open.id);
-    expect(await history(), 'роль с открытой категорией не читает историю').toBe(200);
+    expect((await history()).status, 'роль с открытой категорией не читает историю').toBe(200);
     await assignRole(master, personId, shut.id);
-    expect([403, 404], 'роль сменили обратно, а история открыта').toContain(await history());
+    expectError(await history(), 404, 'not-found', 'история после возврата прежней роли');
     await shareWith(author, { id: chatId } as Thing, personId);
-    expect(await history(), 'с человеком поделились, а категория роли закрыла историю').toBe(200);
+    expect((await history()).status, 'с человеком поделились, а категория роли закрыла историю').toBe(200);
   });
 });

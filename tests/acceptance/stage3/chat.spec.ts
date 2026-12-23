@@ -7425,7 +7425,7 @@ test('Т16.26, Т16.45, Т16.24: о файлах сообщения в личн�
       expect(await askedNow(f.id), 'после ответа спрашивают снова').toBe(false);
       expect(await statusFor(master, f.id), 'рабочий файл закрыт от Мастера').toBe(200);
       expect((await readContent(master, f.id)).status, 'рабочий файл Мастеру не скачать').toBe(200);
-      expect(await statusFor(peer, f.id), 'рабочий файл открыт коллеге без доступа').not.toBe(200);
+      expect(await refusal(browserFetch(peer, fileApi(f.id))), 'рабочий файл открыт коллеге без доступа').toEqual({ status: 404, error: 'not-found' });
     }
     expect(await askedNow(own.id), 'после «личное» спрашивают снова').toBe(false);
     expect(await askedNow(silent.id), 'вопрос без ответа пропал').toBe(true);
@@ -7600,13 +7600,7 @@ test('Т05.39, Т05.43, Т05.40: при открытии личного чата
     expect(await hideOf(author, chatId), 'автору не показан стоящий способ').toBe('read');
     expect((await hideOf(peer, chatId)) ?? null, 'способ виден коллеге').toBeNull();
 
-    // Ответ, написанный после открытия, судится по правилу общего чата (решение 23.12 18:35Z, #393 8004264276): его
-    // проверяют тесты 5.27. Здесь он не должен ни открыть прежние ответы, ни отдать текст закрытого.
-    const later = `Ещё вопрос zq${rand()}`;
-    await sendForId(author, chatId, later);
-    const before = async (what: string) => (await closedFor(peer, chatId, what)).slice(0, 3);
-    expect(await before('коллега'), 'новый ответ открыл прежние закрытые').toEqual([false, true, true]);
-    expect((await messagesPage(peer, chatId, 'limit=50')).text.includes(secret), 'с новым ответом коллеге ушёл текст закрытого').toBe(false);
+    // Ответы, написанные после открытия, судит правило общего чата (#393, 8004264276): здесь их нет, проверяют их тесты 5.25 и 5.27.
 
     // Поиск: слова человека коллега находит, закрытый ответ — нет (Т05.40).
     const found = async (who: Page, q: string) => {
@@ -7614,20 +7608,20 @@ test('Т05.39, Т05.43, Т05.40: при открытии личного чата
       expect(res.status, `поиск не ответил (${res.text.slice(0, 200)})`).toBe(200);
       return parse<{ items: Array<{ chatId?: string; role?: string }> }>(res).items.filter((i) => i.chatId === chatId).map((i) => i.role);
     };
-    expect(await found(peer, later.split(' ').at(-1)!), 'коллега не находит открытые ему слова человека').toContain('person');
+    expect(await found(peer, asked[2]!.split(' ').at(-1)!), 'коллега не находит открытые ему слова человека').toEqual(['person']);
     expect(await found(author, secret), 'автор не находит свой ответ').toContain('agent');
     expect(await found(peer, secret), 'поиск отдал коллеге закрытый ответ').toEqual([]);
 
     // Сменить способ: строже — сразу, мягче — снова с предупреждением.
     const harder = await setHide(author, chatId, 'any');
     expect(harder.status, `«строго» не поставлено сразу (${harder.text.slice(0, 200)})`).toBe(200);
-    expect(await before('коллега'), '«строго»: первый ответ со строкой о личном чате открыт').toEqual([true, true, true]);
+    expect(await closedFor(peer, chatId, 'коллега'), '«строго»: первый ответ со строкой о личном чате открыт').toEqual([true, true, true]);
     expect(await refusal(setHide(peer, chatId, 'read')), 'способ сменил не автор').toEqual({ status: 403, error: 'forbidden' });
     const softer = await setHide(author, chatId, 'read');
     expect(softer.status, 'возврат к «обычно» прошёл без предупреждения').toBe(409);
     expect(await hideOf(author, chatId), 'без подтверждения способ сменился').toBe('any');
     expect((await setHide(author, chatId, 'read', { confirm: parse<NeedsConfirm>(softer).confirm })).status, 'с подтверждением «обычно» не поставлено').toBe(200);
-    expect(await before('коллега'), 'после возврата к «обычно»').toEqual([false, true, true]);
+    expect(await closedFor(peer, chatId, 'коллега'), 'после возврата к «обычно»').toEqual([false, true, true]);
   });
 });
 
@@ -7651,10 +7645,9 @@ test('Т05.39, Т05.43: закрытое считается для каждог�
     expect(await closedFor(peer, chatId, 'коллега'), 'коллеге источник закрыт, а ответы открыты').toEqual([false, true, true]);
     expect(await closedFor(master, chatId, 'Мастер'), 'из-за нового человека ответы закрылись Мастеру').toEqual([false, false, false]);
 
-    // Источник открыли и коллеге — закрывать от него больше нечего.
+    // Источник уже открытый и закрывать в нём от коллеги нечего — подтверждения не нужно; ответы становятся видны и ему.
     const given = await giveAccess(author, otherId, peerId);
-    const accepted = given.status === 409 ? await giveAccess(author, otherId, peerId, { confirm: parse<NeedsConfirm>(given).confirm }) : given;
-    expect(accepted.status, `источник коллеге не открыт (${accepted.text.slice(0, 200)})`).toBe(204);
+    expect(given.status, `источник коллеге не открыт (${given.text.slice(0, 200)})`).toBe(204);
     expect(await closedFor(peer, chatId, 'коллега'), 'источник открыт и коллеге, а ответы закрыты').toEqual([false, false, false]);
   });
 });
