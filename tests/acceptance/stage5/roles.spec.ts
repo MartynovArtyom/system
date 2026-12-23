@@ -4,8 +4,9 @@ import { browserFetch, type BrowserResponse } from '../stage1/support/browser-ap
 import { ensureInstalled } from '../stage1/support/install';
 import { HOME } from '../stage1/support/paths';
 import { masterPage, signInAsInvitedUser } from '../stage1/support/people';
-import { BACKUPS_API, CATEGORIES_API, JOBS_API, PERSONAL_KEY_API, THINGS_API } from '../stage2/support/paths';
+import { BACKUPS_API, CATEGORIES_API, JOBS_API, JOURNAL_API, PERSONAL_KEY_API, THINGS_API } from '../stage2/support/paths';
 import { createChatApi, ensurePersonalKey, json, parse } from '../stage3/support/llm';
+import { NOTIFICATIONS_API } from '../stage3/support/paths';
 import {
   PEOPLE_API,
   ROLES_API,
@@ -380,5 +381,222 @@ test('Т16.42, Т11.20: «личное» на категорию ставит т
     const absent = await browserFetch(master, `${THINGS_API}/00000000-0000-4000-8000-000000000000`);
     const chat = await browserFetch(master, `${THINGS_API}/${chatId}`);
     expect({ status: chat.status, text: chat.text }, 'Мастер отличает чужой личный чат от несуществующей вещи').toEqual({ status: 404, text: absent.text });
+  });
+});
+
+// --- Запрос доступа к вещи (карточка 5.5, #253) ---
+// Договор — 7945444432, решение тимлида — 7945596812, объём — #252, 7945592000. Тесты стоят в этом файле, потому что тоже
+// меняют роль человеку. Просит «коллега» (peer), отвечают Мастер, автор и человек с ролью, которая открывает категорию
+// вещи и вправе присваивать категории. Пределы (20 запросов в час, 24 часа после отказа) — исполнителя; первый здесь не
+// выбирается: на прогон у коллеги меньше десяти запросов. Чаты сейчас все личные, поэтому Т11.27 проверена только отказом:
+// чужой чат неотличим от несуществующего. Экраны — свои карточки. Пометки — «5.5».
+
+const ACCESS_REQUESTS_API = '/api/access-requests';
+const requestApi = (id: string) => `${ACCESS_REQUESTS_API}/${id}`;
+const askApi = (thingId: string) => `${THINGS_API}/${thingId}/access-requests`;
+const accessApi = (thingId: string) => `${THINGS_API}/${thingId}/access`;
+
+type AccessRequest = {
+  id: string;
+  thing: { id: string; kind: string; title: string };
+  requester: { id: string; email: string };
+  state: 'open' | 'granted' | 'denied';
+  createdAt: string;
+  decidedAt: string | null;
+  decidedBy: { id: string; email: string } | null;
+};
+type SystemNotice = { id: string; code: string; params: { requestId?: string; thing?: { id: string; title: string }; person?: { id: string }; by?: { id: string } } };
+
+/** Попросить доступ; вернуть новый запрос. */
+async function ask(page: Page, thing: Thing): Promise<AccessRequest> {
+  const res = await send(page, askApi(thing.id), 'POST');
+  expect(res.status, `запрос доступа не создан (${res.text.slice(0, 200)})`).toBe(201);
+  return parse<{ request: AccessRequest }>(res).request;
+}
+
+/** Системные уведомления человека по этому запросу с кодом code. */
+async function noticesAbout(page: Page, code: string, requestId: string): Promise<SystemNotice[]> {
+  const res = await browserFetch(page, `${NOTIFICATIONS_API}?kind=system&limit=100`);
+  expect(res.status, 'уведомления не читаются').toBe(200);
+  return parse<{ notifications: SystemNotice[] }>(res).notifications.filter((n) => n.code === code && n.params?.requestId === requestId);
+}
+
+async function expectOneNotice(page: Page, code: string, requestId: string, who: string): Promise<SystemNotice> {
+  await expect.poll(async () => (await noticesAbout(page, code, requestId)).length, { message: `${who}: уведомление ${code} не одно` }).toBe(1);
+  return (await noticesAbout(page, code, requestId))[0]!;
+}
+
+/** Записи журнала action об этой вещи (Мастер). */
+async function journalAbout(master: Page, action: string, thingId: string): Promise<unknown[]> {
+  const res = await browserFetch(master, `${JOURNAL_API}?action=${encodeURIComponent(action)}&pageSize=100`);
+  expect(res.status, 'журнал не читается').toBe(200);
+  return parse<{ entries: Array<{ action: string }> }>(res).entries.filter((e) => e.action === action && JSON.stringify(e).includes(thingId));
+}
+
+async function requestsOf(page: Page, query: string): Promise<string[]> {
+  const res = await browserFetch(page, `${ACCESS_REQUESTS_API}?${query}`);
+  expect(res.status, `список запросов ?${query} не читается (${res.text.slice(0, 200)})`).toBe(200);
+  const body = parse<{ items?: AccessRequest[]; requests?: AccessRequest[] }>(res);
+  return (body.items ?? body.requests ?? []).map((r) => r.id);
+}
+
+const statusOf = async (page: Page, thing: Thing) => (await browserFetch(page, `${THINGS_API}/${thing.id}`)).status;
+
+/** Категория Мастера и роль человека, которая её открывает и вправе присваивать категории. */
+async function withResponder(cast: Cast): Promise<{ category: Category; role: Role }> {
+  const category = await newCategory(cast.master, 'Договоры');
+  const role = await createRole(cast.master, `отвечает ${rand()}`, { categoryIds: [category.id] }, { assignCategories: true });
+  await assignRole(cast.master, cast.personId, role.id);
+  return { category, role };
+}
+
+test('Т11.23, Т11.24, Т11.29, Т11.30, Т11.31, Т11.34: публичную вещь без доступа видно названием, доступ к ней просят один раз; уведомление получают все, кто вправе дать; ответили двое сразу — засчитан один, доступ открыт и его можно забрать', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person, personId, peer } = cast;
+    const { category } = await withResponder(cast);
+    const thing = await putInto(master, await newThing(master, 'Договор'), [category.id], { visibility: 'public' });
+    const peerId = await idOf(peer);
+    const masterId = await idOf(master);
+
+    const closed = await browserFetch(peer, `${THINGS_API}/${thing.id}`);
+    expectError(closed, 403, 'forbidden', 'вещь без доступа');
+    expect(parse(closed), 'без доступа не названа вещь или есть лишний запрос').toMatchObject({ thing: { id: thing.id, kind: 'artifact', title: thing.title }, request: null });
+
+    const request = await ask(peer, thing);
+    expect(request, 'запрос не о той вещи или не открыт').toMatchObject({ thing: { id: thing.id, title: thing.title }, requester: { id: peerId }, state: 'open', decidedAt: null, decidedBy: null });
+    const again = await send(peer, askApi(thing.id), 'POST');
+    expect({ status: again.status, id: parse<{ request: AccessRequest }>(again).request?.id }, 'повторный запрос не вернул прежний').toEqual({ status: 200, id: request.id });
+    expect(parse<{ request: AccessRequest | null }>(await browserFetch(peer, `${THINGS_API}/${thing.id}`)).request?.id, 'у вещи не видно моего запроса').toBe(request.id);
+    for (const [who, p] of [['Мастер', master], ['человек с правом на категорию', person]] as const) {
+      const notice = await expectOneNotice(p, 'access.requested', request.id, who);
+      expect(notice.params, `${who}: в уведомлении не та вещь или не тот человек`).toMatchObject({ thing: { id: thing.id, title: thing.title }, person: { id: peerId } });
+      expect(await requestsOf(p, 'state=open'), `${who}: запроса нет среди ждущих ответа`).toContain(request.id);
+    }
+    expect(await requestsOf(peer, 'mine=1'), 'просивший не видит своего запроса').toContain(request.id);
+    expect(await requestsOf(peer, 'state=open'), 'просивший видит свой запрос среди тех, на которые вправе ответить').not.toContain(request.id);
+    expect(await statusOf(peer, thing), 'доступ открылся до ответа').toBe(403);
+
+    const answers = await Promise.all([master, person].map((p) => send(p, `${requestApi(request.id)}/grant`, 'POST')));
+    expect(answers.map((r) => r.status).sort(), 'из двух ответов сразу засчитан не один').toEqual([200, 409]);
+    const won = parse<{ request: AccessRequest }>(answers.find((r) => r.status === 200)!).request;
+    const late = answers.find((r) => r.status === 409)!;
+    expect(won, 'запрос не выдан').toMatchObject({ id: request.id, state: 'granted' });
+    expect([masterId, personId], 'решил не тот, кто отвечал').toContain(won.decidedBy?.id);
+    expectError(late, 409, 'already-decided', 'второй ответ');
+    expect(parse<{ request: AccessRequest }>(late).request, 'опоздавшему не сказано, кто уже ответил').toMatchObject({ state: 'granted', decidedBy: { id: won.decidedBy!.id } });
+    const told = await expectOneNotice(peer, 'access.granted', request.id, 'просивший');
+    expect(told.params, 'просившему не сказано, что и кто открыл').toMatchObject({ thing: { id: thing.id }, by: { id: won.decidedBy!.id } });
+    expect(await statusOf(peer, thing), 'после выдачи вещь не открывается').toBe(200);
+    expectError(await send(peer, askApi(thing.id), 'POST'), 409, 'already-open', 'запрос к открытой вещи');
+
+    // Выданное видно тем, кто вправе давать, и забирается любым из них.
+    const list = await browserFetch(person, accessApi(thing.id));
+    expect(list.status, `выданные доступы не читаются (${list.text.slice(0, 200)})`).toBe(200);
+    expect(list.text, 'в выданных доступах нет просившего').toContain(peerId);
+    expectError(await browserFetch(peer, accessApi(thing.id)), 403, 'forbidden', 'выданные доступы читает тот, кто их не даёт');
+    expect((await browserFetch(person, `${accessApi(thing.id)}/${peerId}`, { method: 'DELETE' })).status, 'доступ по запросу не забран человеком с правом на категорию').toBe(204);
+    expect(await statusOf(peer, thing), 'после возврата вещь открывается').toBe(403);
+    for (const action of ['access.requested', 'thing.access-granted', 'thing.access-revoked']) {
+      expect((await journalAbout(master, action, thing.id)).length, `в журнале не одна запись ${action}`).toBe(1);
+    }
+  });
+});
+
+test('Т11.33: автор отказал — просивший узнаёт об этом, вещь закрыта, сразу просить снова нельзя; другая вещь того же автора от этого не зависит', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, person, personId, peer }) => {
+    const thing = await newThing(person, 'Черновик', { visibility: 'public' });
+    const other = await newThing(person, 'Другой черновик', { visibility: 'public' });
+    const request = await ask(peer, thing);
+    await expectOneNotice(person, 'access.requested', request.id, 'автор');
+    await expectOneNotice(master, 'access.requested', request.id, 'Мастер');
+    const denied = await send(person, `${requestApi(request.id)}/deny`, 'POST');
+    expect(denied.status, `отказ не принят (${denied.text.slice(0, 200)})`).toBe(200);
+    expect(parse<{ request: AccessRequest }>(denied).request).toMatchObject({ state: 'denied', decidedBy: { id: personId } });
+    expect((await expectOneNotice(peer, 'access.denied', request.id, 'просивший')).params).toMatchObject({ thing: { id: thing.id }, by: { id: personId } });
+    expect(await noticesAbout(peer, 'access.granted', request.id), 'после отказа пришла выдача').toEqual([]);
+    expect(await statusOf(peer, thing), 'после отказа вещь открывается').toBe(403);
+    expectError(await send(master, `${requestApi(request.id)}/grant`, 'POST'), 409, 'already-decided', 'выдать после отказа');
+
+    const soon = await send(peer, askApi(thing.id), 'POST');
+    expectError(soon, 409, 'recently-denied', 'запрос сразу после отказа');
+    expect(Date.parse(parse<{ retryAt: string }>(soon).retryAt), 'не сказано, когда можно просить снова').toBeGreaterThan(Date.now());
+    const second = await ask(peer, other);
+    expect(second.id, 'отказ по одной вещи закрыл другую').not.toBe(request.id);
+    expect((await journalAbout(master, 'access.denied', thing.id)).length, 'в журнале не одна запись об отказе').toBe(1);
+    expect((await send(person, `${requestApi(second.id)}/deny`, 'POST')).status).toBe(200);
+  });
+});
+
+test('Т11.23, Т11.27, Т11.34: скрытую, чужую личную вещь и чужой чат запросить нельзя — ответ как на несуществующую; чужой запрос не прочитать, а ответить может только тот, кто вправе в момент ответа', async ({ browser, page }) => {
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await withCast(browser, page, async (cast) => {
+    const { master, person, personId, peer } = cast;
+    const ghost = await send(peer, askApi('00000000-0000-4000-8000-000000000000'), 'POST');
+    expectError(ghost, 404, 'not-found', 'несуществующая вещь');
+    const hidden = await newThing(master, 'Скрытое', { visibility: 'hidden' });
+    const personal = await newThing(person, 'Личное', { visibility: 'personal' });
+    for (const [what, id] of [['скрытая', hidden.id], ['чужая личная', personal.id], ['чужой чат', await createChatApi(person)]] as const) {
+      const res = await send(peer, askApi(id), 'POST');
+      expect({ status: res.status, text: res.text }, `${what}: ответ отличается от ответа на несуществующую`).toEqual({ status: 404, text: ghost.text });
+    }
+
+    // Роль открывает категорию, но присваивать категории не вправе: ответить нельзя, запроса не видно.
+    const category = await newCategory(master, 'Отчёты');
+    const role = await createRole(master, `читает ${rand()}`, { categoryIds: [category.id] });
+    await assignRole(master, personId, role.id);
+    const thing = await putInto(master, await newThing(master, 'Отчёт'), [category.id], { visibility: 'public' });
+    const request = await ask(peer, thing);
+    await expectOneNotice(master, 'access.requested', request.id, 'Мастер');
+    const missing = await browserFetch(person, requestApi('00000000-0000-4000-8000-000000000000'));
+    const expectNoSay = async (what: string) => {
+      const res = await browserFetch(person, requestApi(request.id));
+      expect({ status: res.status, text: res.text }, `${what}: запрос виден`).toEqual({ status: 404, text: missing.text });
+      expect((await send(person, `${requestApi(request.id)}/grant`, 'POST')).status < 300, `${what}: ответ принят`).toBe(false);
+      expect(parse<{ request: AccessRequest }>(await browserFetch(master, requestApi(request.id))).request.state, `${what}: запрос решён`).toBe('open');
+    };
+    expect(await noticesAbout(person, 'access.requested', request.id), 'уведомление ушло тому, кто не вправе дать доступ').toEqual([]);
+    await expectNoSay('роль без права присваивать');
+    expect((await send(peer, `${requestApi(request.id)}/grant`, 'POST')).status < 300, 'просивший выдал доступ сам себе').toBe(false);
+
+    // Право появилось — запрос виден; забрали — ответить уже нельзя.
+    const rights = (assignCategories: boolean) => send(master, roleApi(role.id), 'PATCH', { rights: { assignCategories } });
+    expect((await rights(true)).status).toBe(200);
+    expect((await browserFetch(person, requestApi(request.id))).status, 'с правом на категорию запрос не виден').toBe(200);
+    expect((await rights(false)).status).toBe(200);
+    await expectNoSay('право забрали');
+    expect((await send(master, `${requestApi(request.id)}/deny`, 'POST')).status).toBe(200);
+  });
+});
+
+test('Т11.32, Т11.35: автор поделился вещью, пока запрос ждал, — запрос считается выданным; доступ только к этой вещи; категория и видимость сменились — выданный по запросу доступ остался и виден у вещи', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, person, personId, peer }) => {
+    const category = await newCategory(master, 'Общее');
+    const role = await createRole(master, `общее ${rand()}`, { categoryIds: [category.id] });
+    await assignRole(master, personId, role.id);
+    const make = async (title: string) => putInto(master, await newThing(master, title), [category.id], { visibility: 'public' });
+    const thing = await make('Регламент');
+    const neighbour = await make('Соседний регламент');
+    const peerId = await idOf(peer);
+    const request = await ask(peer, thing);
+    expect((await browserFetch(master, `${accessApi(thing.id)}/${peerId}`, { method: 'PUT' })).status, 'вещью не поделились').toBe(204);
+    expect(parse<{ request: AccessRequest }>(await browserFetch(peer, requestApi(request.id))).request.state, 'запрос не закрыт выдачей').toBe('granted');
+    await expectOneNotice(peer, 'access.granted', request.id, 'просивший');
+    expect(await statusOf(peer, thing), 'вещь не открылась').toBe(200);
+    expect(await statusOf(peer, neighbour), 'доступ к одной вещи открыл соседнюю из той же категории').toBe(403);
+
+    expect(await statusOf(person, thing), 'роль с категорией вещи её не открывает').toBe(200);
+
+    const closed = await newCategory(master, 'Закрытое', { visibility: 'hidden' });
+    expect((await putInto(master, thing, [closed.id])).visibility, 'вещь не стала скрытой').toBe('hidden');
+    expect(await statusOf(peer, thing), 'после смены категории и видимости выданный доступ пропал').toBe(200);
+    expect(await statusOf(person, thing), 'роль с прежней категорией всё ещё открывает вещь').toBe(404);
+    await setAccess(master, role.id, { categoryIds: [closed.id] });
+    expect(await statusOf(person, thing), 'роль с новой категорией вещь не открывает').toBe(200);
+    const list = await browserFetch(master, accessApi(thing.id));
+    const rows = parse<unknown>(list);
+    const items = (Array.isArray(rows) ? rows : ((rows as { items?: unknown[] }).items ?? [])) as Array<{ person: { id: string }; byRequest: boolean; grantedBy?: unknown; grantedAt?: string }>;
+    expect(items.map((r) => [r.person.id, r.byRequest]), 'выданный по запросу доступ не виден у вещи').toEqual([[peerId, true]]);
+    expect(Number.isNaN(Date.parse(items[0]?.grantedAt ?? '')), 'не сказано, когда выдан доступ').toBe(false);
   });
 });
