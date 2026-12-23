@@ -13,7 +13,7 @@ import { CHECK_JOB, CHECK_LIMITS, createUploadCheck, SIGNATURES_JOB, type Upload
 import { folderQuarantine } from './upload-quarantine.js';
 import { clamScanner, parseScan, type Scanner } from './upload-scanner.js';
 import { eicar, keepsPattern, readBase } from './upload-signatures.js';
-import { contentThreat, hasMacros, isProgram, namedAsProgram } from './upload-threat.js';
+import { checkContent, contentThreat, isProgram, namedAsProgram, ZIP_LIMITS } from './upload-threat.js';
 
 // ---- Образцы ----
 
@@ -124,7 +124,6 @@ describe('документ с макросом (Т17.22)', () => {
     ['PPT', ole(['PowerPoint Document'], Buffer.from('1f00ff031400000002000004' + '0c000000' + '01000000' + '01000000' + '02000000', 'hex'))],
     ['чужие байты перед ZIP', Buffer.concat([Buffer.from('мусор'), zip({ 'word/vbaProject.bin': 'x' })])],
   ])('%s — пойман', (_n, bytes) => {
-    expect(hasMacros(bytes)).toBe(true);
     expect(contentThreat(bytes, 'отчёт.docx')).toBe('macro');
   });
 
@@ -139,7 +138,69 @@ describe('документ с макросом (Т17.22)', () => {
     ['оборванный ZIP', zip({ 'word/document.xml': 'x' }).subarray(0, 40)],
     ['оборванный OLE', ole(['Workbook']).subarray(0, 700)],
   ])('%s — чист', (_n, bytes) => {
-    expect(hasMacros(bytes)).toBe(false);
+    expect(contentThreat(bytes, 'отчёт.docx')).toBeNull();
+  });
+
+  /** Записи оглавления, которые все указывают на заголовок по смещению at. */
+  const pointers = (count: number, at: number, size = 0, method = 8): Buffer => {
+    const n = Buffer.from('[Content_Types].xml');
+    const c = Buffer.alloc(46);
+    c.writeUInt32LE(0x02014b50, 0);
+    c.writeUInt16LE(method, 10);
+    c.writeUInt32LE(size, 20);
+    c.writeUInt16LE(n.length, 28);
+    c.writeUInt32LE(at, 42);
+    const one = Buffer.concat([c, n]);
+    return Buffer.alloc(one.length * count, one);
+  };
+  const timed = (bytes: Buffer): { threat: string | null; ms: number } => {
+    const from = performance.now();
+    const threat = contentThreat(bytes, 'отчёт.docx');
+    return { threat, ms: performance.now() - from };
+  };
+
+  it('архив из 100 тысяч записей на один заголовок: список типов распакован один раз, доли секунды', () => {
+    const heavy = zip({ '[Content_Types].xml': types(DOCX) + ' '.repeat(3_900_000) });
+    const { threat, ms } = timed(Buffer.concat([heavy, pointers(100_000, 0)]));
+    expect(threat).toBeNull();
+    expect(ms).toBeLessThan(1_000);
+    // Макрос в том же списке такая куча не прячет.
+    expect(contentThreat(Buffer.concat([zip({ '[Content_Types].xml': types('application/vnd.ms-office.vbaProject') }), pointers(100_000, 0)]), 'a.docx')).toBe('macro');
+  });
+
+  it('пустая первая запись не прячет настоящий список типов', () => {
+    const decoy = zip({ '[Content_Types].xml': types(DOCX) });
+    const real = zip({ '[Content_Types].xml': types('application/vnd.ms-office.vbaProject') });
+    expect(contentThreat(Buffer.concat([decoy, real]), 'a.docx')).toBe('macro');
+    // Оглавление врёт о размере сжатых данных.
+    expect(contentThreat(Buffer.concat([pointers(1, 65, 1), real]), 'a.docx')).toBe('macro');
+  });
+
+  it('сверх предела — закрыт, а не чист: записей, одного списка типов, всех списков вместе', () => {
+    const plain = zip({ 'a.txt': 'x' });
+    expect(timed(Buffer.concat([plain, pointers(ZIP_LIMITS.records, 0)])).threat).toBe('archive');
+    expect(contentThreat(zip({ '[Content_Types].xml': ' '.repeat(ZIP_LIMITS.typesBytes + 1) }), 'a.docx')).toBe('archive');
+    const many = Buffer.concat(Array.from({ length: 5 }, () => zip({ '[Content_Types].xml': ' '.repeat(3_900_000) })));
+    expect(timed(many)).toMatchObject({ threat: 'archive' });
+    // Обычный архив с сотней документов внутри до предела не доходит.
+    const docs = Buffer.concat(Array.from({ length: 100 }, () => zip({ '[Content_Types].xml': types(DOCX), 'word/document.xml': 'x' })));
+    expect(contentThreat(docs, 'a.zip')).toBeNull();
+  });
+
+  it('длинные имена не умножают работу: признак в начале и в конце имени виден', () => {
+    const long = 'a/'.repeat(20_000);
+    expect(contentThreat(zip({ [`${long}vbaProject.bin`]: 'x' }), 'a.docx')).toBe('macro');
+    expect(contentThreat(zip({ [`xl/macrosheets/${long}`]: 'x' }), 'a.xlsx')).toBe('macro');
+    expect(contentThreat(zip({ [long]: 'x' }), 'a.zip')).toBeNull();
+  });
+
+  it('разбор идёт в отдельном потоке: ответ тот же; срок и остановка — ошибка, а не «чисто»', async () => {
+    const on = new AbortController().signal;
+    expect(await checkContent(exe, 'отчёт.pdf', on)).toBe('program');
+    expect(await checkContent(zip({ 'word/vbaProject.bin': 'x' }), 'a.docx', on)).toBe('macro');
+    expect(await checkContent(Buffer.from('текст'), 'a.txt', on)).toBeNull();
+    await expect(checkContent(exe, 'a.pdf', on, 1)).rejects.toThrow('не уложился в срок');
+    await expect(checkContent(exe, 'a', AbortSignal.abort())).rejects.toThrow();
   });
 
   it('случайные байты не роняют разбор', () => {

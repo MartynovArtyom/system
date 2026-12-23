@@ -17,7 +17,7 @@ export const FILE_SOURCES = ['chat-upload', 'agent', 'connector'] as const;
 export type FileSource = (typeof FILE_SOURCES)[number];
 
 /** За что файл закрыт (Т17.22): программа под видом документа, документ с макросом, известный вирус. */
-export const FILE_THREATS = ['program', 'macro', 'virus'] as const;
+export const FILE_THREATS = ['program', 'macro', 'archive', 'virus'] as const;
 export type FileThreat = (typeof FILE_THREATS)[number];
 
 /** Как записаны байты: неличное — как есть, личное — кусками AES-256-GCM (формат — file-cipher.ts сервера). */

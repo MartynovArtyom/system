@@ -6,7 +6,7 @@ ALTER TABLE "file"
   -- Когда проверен; пусто — ещё нет (на проверке) или загружен до 5.8: такие проверяются один раз фоном.
   ADD COLUMN "checkedAt" timestamptz,
   -- За что закрыт (state = 'quarantined'). Карточка случая и три действия над файлом — этап 12 (Т17.20).
-  ADD COLUMN "threat" text CHECK ("threat" IN ('program', 'macro', 'virus')),
+  ADD COLUMN "threat" text CHECK ("threat" IN ('program', 'macro', 'archive', 'virus')),
   -- Название сигнатуры; у личного файла не хранится: хеш-сигнатура указывает на конкретный файл (Т17.02).
   ADD COLUMN "threatName" text CHECK (length("threatName") <= 200);
 CREATE INDEX "file_unchecked_idx" ON "file" ("id") WHERE "checkedAt" IS NULL;

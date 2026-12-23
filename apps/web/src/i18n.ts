@@ -418,6 +418,7 @@ const dict = {
   'field.threat-name': { en: 'Signature', uk: 'Сигнатура' },
   'value.program': { en: 'program disguised as a document', uk: 'програма під виглядом документа' },
   'value.macro': { en: 'document with macros', uk: 'документ із макросами' },
+  'value.archive': { en: 'archive that cannot be checked', uk: 'архів, який неможливо перевірити' },
   'value.virus': { en: 'known virus', uk: 'відомий вірус' },
   'field.mime': { en: 'File type', uk: 'Тип файлу' },
   'field.sizeBytes': { en: 'Size, bytes', uk: 'Розмір, байтів' },

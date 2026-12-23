@@ -10,7 +10,7 @@ import { plainBytes, type FileStore } from './file-store.js';
 import { SCAN_THRESHOLDS, type Signatures } from './upload-signatures.js';
 import type { Quarantine } from './upload-quarantine.js';
 import type { Scanner } from './upload-scanner.js';
-import { contentThreat } from './upload-threat.js';
+import { checkContent, type ContentThreat } from './upload-threat.js';
 
 export const CHECK_JOB = 'files.check';
 export const SIGNATURES_JOB = 'files.signatures';
@@ -105,7 +105,7 @@ export function createUploadCheck(options: UploadCheckOptions): UploadCheck {
     return Buffer.concat(chunks);
   }
 
-  async function caught(id: string, threat: 'program' | 'macro' | 'virus', signature: string | null): Promise<void> {
+  async function caught(id: string, threat: ContentThreat | 'virus', signature: string | null): Promise<void> {
     // Сначала запись: файл закрыт и без переезда. Не переехавшие байты заберёт ночная уборка.
     if (!(await files.block(id, threat, signature))) return;
     retry.delete(id);
@@ -204,7 +204,7 @@ export function createUploadCheck(options: UploadCheckOptions): UploadCheck {
             log(`проверка загрузок: байтов файла ${file.id} нет на месте`);
             continue;
           }
-          const threat = contentThreat(plain, file.name);
+          const threat = await checkContent(plain, file.name, signal);
           if (threat !== null) await caught(file.id, threat, null);
           else {
             batch.push(file);

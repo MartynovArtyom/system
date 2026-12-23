@@ -224,6 +224,7 @@ export const JOURNAL_VALUES = [
   'role-user',
   'program',
   'macro',
+  'archive',
   'virus',
 ] as const;
 export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection', 'llm-price', 'role'] as const;

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { openDatabase, type Database, type NewThing, type People, type Role, type Roles, type Thing, type ThingPatch, type Things } from './index.js';
+import { loadAccess, securityRecipients } from './access.js';
 import { memoryJournal } from './memory-journal.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
@@ -160,6 +161,29 @@ describe.skipIf(url === '')('роли, категории и доступ на �
         ['role.deleted', { name: { before: 'Кадры' } }],
       ]);
       expect(journal.records[2]).toMatchObject({ person: { id: master.id }, object: { type: 'user', id: ann.id } });
+    });
+
+    it('опция «уведомления безопасности» (5.8, Т14.06): ставится, читается обратно, в журнале — security-notices; у Мастера есть всегда', async () => {
+      const role = await good(roles.createRole(master, { name: 'Охрана' }));
+      expect(role.rights.securityNotices).toBe(false);
+      await good(roles.assignRole(master, ann.id, role.id));
+      const q = admin as unknown as Parameters<typeof loadAccess>[0];
+      const given = async (): Promise<boolean[]> => [(await loadAccess(q, master.id)).securityNotices, (await loadAccess(q, ann.id)).securityNotices, (await loadAccess(q, bob.id)).securityNotices];
+      const listed = async () => (await good(roles.listRoles(master))).map((r) => [r.builtin ?? r.name, r.rights.securityNotices]);
+      expect(await given()).toEqual([true, false, false]);
+      journal.records.length = 0;
+
+      expect((await good(roles.changeRole(master, role.id, { rights: { securityNotices: true } }))).rights).toMatchObject({ securityNotices: true, grantAccess: false });
+      expect(Object.fromEntries(await listed())).toEqual({ master: true, user: false, Охрана: true });
+      expect(await given()).toEqual([true, true, false]);
+      expect((await securityRecipients(q)).map((p) => p.id).sort()).toEqual([master.id, ann.id].sort());
+      // Другое изменение роли опцию не сбрасывает.
+      expect((await good(roles.changeRole(master, role.id, { name: 'Охрана 2' }))).rights.securityNotices).toBe(true);
+      expect((await good(roles.changeRole(master, role.id, { rights: { securityNotices: false } }))).rights.securityNotices).toBe(false);
+      expect(await given()).toEqual([true, false, false]);
+      expect((await securityRecipients(q)).map((p) => p.id)).toEqual([master.id]);
+      expect(journal.records.map((e) => e.change?.['security-notices'])).toEqual([{ before: 'off', after: 'on' }, undefined, { before: 'on', after: 'off' }]);
+      expect(await roles.changeRole(ann, role.id, { rights: { securityNotices: true } })).toEqual(no('forbidden'));
     });
 
     it('без права — отказ; роль с «задавать доступ» видит список и меняет доступ, но не роли и права', async () => {

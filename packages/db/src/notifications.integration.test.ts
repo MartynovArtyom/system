@@ -453,6 +453,39 @@ describe.skipIf(url === '')('уведомления на настоящем Post
       if (redeemed.ok) expect(dump).not.toContain(redeemed.newCode);
     });
 
+    it('роль с опцией «уведомления безопасности» получает то же, что Мастер, роль без неё — нет (5.8, Т14.06)', async () => {
+      const [guard, plain] = [await person(), await person()];
+      for (const [who, on] of [[guard, true], [plain, false]] as const) {
+        const role = await admin.query<{ id: string }>('INSERT INTO "role" ("name", "securityNotices") VALUES ($1, $2) RETURNING "id"', [`Роль ${who.email}`, on]);
+        await admin.query('INSERT INTO "person_role" ("userId", "roleId") VALUES ($1, $2)', [who.id, role.rows[0]?.id]);
+        await notes.ensure(who);
+      }
+      const since = new Date('2026-12-20T10:00:00Z');
+      // Прошлый тест уже занял час Мастера по этому виду.
+      await admin.query('UPDATE "notification" SET "dedupeKey" = NULL WHERE "recipientId" = $1', [master.id]);
+      try {
+        await notes.signInLimit('password', 'who@example.invalid');
+        await notes.signInLimit('password', 'other@example.invalid');
+        await notes.checkUnavailable('check', since);
+        // Тот же день: ни та же причина, ни другая второго уведомления не дают.
+        await notes.checkUnavailable('check', new Date());
+        await notes.checkUnavailable('signatures', since);
+        const expected = [
+          { code: 'security.check-unavailable', params: { reason: 'check', since: since.toISOString() } },
+          { code: 'security.sign-in-limit', params: { kind: 'password', email: 'who@example.invalid' } },
+        ];
+        expect(await events(guard)).toEqual(expected);
+        expect((await events(master)).slice(0, 2)).toEqual(expected);
+        expect(await events(plain)).toEqual([]);
+        // Следующие сутки: вчерашняя отметка новому уведомлению не мешает.
+        await admin.query(`UPDATE "notification" SET "dedupeKey" = 'check-unavailable:2000-01-01' WHERE "dedupeKey" LIKE 'check-unavailable:%'`);
+        await notes.checkUnavailable('signatures', since);
+        expect((await events(guard)).filter((e) => e.code === 'security.check-unavailable')).toHaveLength(2);
+      } finally {
+        await admin.query('DELETE FROM "person_role" WHERE "userId" = ANY($1::uuid[])', [[guard.id, plain.id]]);
+      }
+    });
+
     it('само уведомление и «прочитано» в журнал не пишутся', async () => {
       const anna = await person();
       const boris = await person();
