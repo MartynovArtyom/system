@@ -4,6 +4,7 @@ import { browserFetch, type BrowserResponse } from '../stage1/support/browser-ap
 import { baseUrl, ensureInstalled, readState, withMasterCredentials, writeState, type MasterState } from '../stage1/support/install';
 import { signInAsInvitedUser } from '../stage1/support/people';
 import { allowUpload } from '../stage5/support/roles';
+import { eicar } from '../stage5/support/threats';
 import { fileApi, uploadFile, uploadOk, type Uploaded } from '../stage5/support/files';
 import { CABINET_COMP, CABINET_DESK, HOME, SYSTEM_SERVICES } from '../stage1/support/paths';
 import { signInAsMaster } from '../stage1/support/session';
@@ -5141,7 +5142,47 @@ test('Т16.12, Т16.13: инструментами не прочитать чу�
     .toEqual(['denied', 'denied']);
 
   const image = await uploadOk(page, chatId, `Снимок ${rand()}.png`, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52]));
+  // С 5.8 (#265) файл сначала обрабатывается, и до конца обработки инструмент его не отдаёт.
+  await expect.poll(async () => parse<Uploaded>(await browserFetch(page, fileApi(image.id))).state, { message: 'картинка не обработана', timeout: 60_000 }).toBe('ready');
   expect((await askWithTool(page, chatId, 'read_file', { id: image.id })).result, 'картинка прочитана текстом').toContain('this file has no readable text');
+});
+
+// Договор 5.8 — #265, 7947521175, п. 3: ответ ждёт обработки свежего файла до 15 с.
+test('Т17.22, Т16.12: пойманный проверкой файл модели не уходит — ни в первом запросе, отправленном сразу после загрузки, ни в следующем; чистый в том же сообщении уходит', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  await masterWithStub(page, browser, stubA, FAST_MODEL);
+  const chatId = await createChatApi(page);
+  const clean = `чистое ${rand()}`;
+  const body = eicar();
+  const bad = await uploadOk(page, chatId, `Плохой ${rand()}.txt`, body);
+  const good = await uploadOk(page, chatId, `Хороший ${rand()}.txt`, Buffer.from(clean, 'utf8'));
+  const since = stubA.completions().length;
+  const sent = await sendFiles(page, chatId, marker('что в файлах'), [bad.id, good.id]);
+  expect(sent.status, `сообщение со свежими файлами не принято (${sent.text.slice(0, 200)})`).toBe(202);
+  expect((await waitAgent(page, chatId, parse<Sent>(sent).agent.id, 45_000)).status).toBe('done');
+  await expect.poll(async () => parse<Uploaded>(await browserFetch(page, fileApi(bad.id))).state, { message: 'файл с проверочной строкой не пойман', timeout: 60_000 }).toBe('failed');
+  // Состояние файла — в самой ленте (#252, 7948855809): экрану не нужен запрос на каждый файл.
+  await expect
+    .poll(async () => (await readAllMessages(page, chatId)).find((m) => m.id === parse<Sent>(sent).person.id)?.parts?.filter((p) => p.type === 'file').map((p) => [(p as { fileId?: string }).fileId, (p as { state?: string }).state]), {
+      message: 'в сообщении не те состояния файлов',
+      timeout: 30_000,
+    })
+    .toEqual([
+      [bad.id, 'failed'],
+      [good.id, 'ready'],
+    ]);
+  expect((await sendAndWait(page, chatId, marker('ещё раз'))).status).toBe('done');
+  const calls = answerCalls(stubA, since);
+  expect(calls.length, 'запросов ответа не два').toBe(2);
+  const mark = body.toString('latin1').slice(-20);
+  for (const [i, call] of calls.entries()) {
+    expect(JSON.stringify(call.messages).includes(mark), `запрос ${i + 1}: содержимое пойманного файла ушло модели`).toBe(false);
+    expect(call.raw.includes(clean), `запрос ${i + 1}: чистый файл не ушёл содержимым`).toBe(true);
+  }
+  expect(calls[1]!.raw.includes(bad.id), 'после проверки пойманный файл ещё назван модели').toBe(false);
+  // Загрузившему о таком файле говорят только «не загрузился» (Т17.24): среди «модель не получила» с причиной (5.18) его нет.
+  const replies = (await readAllMessages(page, chatId)).filter((x) => x.role === 'agent') as Array<Message & { filesUnread?: unknown }>;
+  expect(replies.map((x) => JSON.stringify(x.filesUnread ?? []).includes(bad.id)), 'пойманный файл назван среди тех, что модель не получила').toEqual([false, false]);
 });
 
 // Карточка 5.18 (#326), строка Т16.53 (ТЗ ред. 786): под ответом названы файлы, содержимого которых модель не получила, и
