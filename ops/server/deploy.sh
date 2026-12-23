@@ -25,6 +25,7 @@ esac
 SITE_PORT=3000
 CANDIDATE_PORT=3001
 CANDIDATE_NAME=system-candidate
+MIN_RUNSC=20261130 # в более старых версиях gVisor есть известные ошибки безопасности
 PROJECT=system
 MAX_ATTEMPTS=3
 KEEP_BACKUPS=10
@@ -142,12 +143,13 @@ cleanup_old() { # оставить текущую и предыдущую вер
     [[ "$sha" == "$1" || "$sha" == "$2" ]] && continue
     git -C "$REPO" worktree remove --force "$dir" || true
     docker image rm "system:$sha" >/dev/null 2>&1 || true
+    docker image rm "system-sandbox:$sha" >/dev/null 2>&1 || true
   done
   docker builder prune --force --max-used-space 3GB >/dev/null || true
 }
 
 main() {
-  local approved rc=0 current='' actual compose_model
+  local approved rc=0 current='' actual compose_model runsc
 
   mkdir -p "$RELEASES"
   cd "$ROOT" # docker compose требует доступный текущий каталог
@@ -180,6 +182,9 @@ main() {
   fi
 
   log "новая версия: $approved (сейчас: ${current:-нет}, источник: $DEPLOY_SOURCE)"
+  # gVisor обновляется сам, поэтому какая версия стояла при выкатке, видно только отсюда.
+  read -r runsc < <(runsc --version 2>/dev/null) || runsc='не установлен'
+  log "gVisor: $runsc"
   git -C "$REPO" worktree remove --force "$RELEASES/$approved" 2>/dev/null || true
   rm -rf "${RELEASES:?}/$approved"
   git -C "$REPO" worktree prune
@@ -195,6 +200,14 @@ main() {
     || reject "$approved" "docker-compose.yml не читается"
   bash "$HERE/check-compose.sh" "$RELEASES/$approved" "$approved" <<<"$compose_model" \
     || reject "$approved" "docker-compose.yml просит запрещённое"
+
+  # Без годной среды runsc песочницу не поднимаем, а узнать об этом надо до переключения сайта.
+  if jq -e '.services | has("sandbox")' <<<"$compose_model" >/dev/null; then
+    [[ "$runsc" =~ release-([0-9]{8})\. ]] && (( BASH_REMATCH[1] >= MIN_RUNSC )) \
+      || reject "$approved" "для песочницы нужен gVisor не старше $MIN_RUNSC, на сервере: $runsc. Нужен повторный setup.sh, а после трёх попыток ещё и rm $FAILED"
+    docker info --format '{{json .Runtimes}}' | jq -e 'has("runsc")' >/dev/null \
+      || reject "$approved" "Docker не знает среду runsc: на сервере нужен повторный setup.sh, а после трёх попыток ещё и rm $FAILED"
+  fi
 
   compose "$approved" build || reject "$approved" "сборка упала"
   if jq -e '.services | has("db")' <<<"$compose_model" >/dev/null; then
