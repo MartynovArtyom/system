@@ -1,28 +1,35 @@
-import type { Browser, Page } from '@playwright/test';
+import type { Browser, Locator, Page } from '@playwright/test';
 import { expect, test } from '../../support/test';
 import { browserFetch, type BrowserResponse } from '../stage1/support/browser-api';
 import { ensureInstalled } from '../stage1/support/install';
-import { HOME } from '../stage1/support/paths';
+import { HOME, SYSTEM, SYSTEM_PEOPLE } from '../stage1/support/paths';
 import { masterPage, signInAsInvitedUser } from '../stage1/support/people';
 import { BACKUPS_API, CATEGORIES_API, JOBS_API, JOURNAL_API, PERSONAL_KEY_API, THINGS_API } from '../stage2/support/paths';
 import { createChatApi, ensurePersonalKey, json, parse } from '../stage3/support/llm';
-import { NOTIFICATIONS_API } from '../stage3/support/paths';
+import { AGENTS_API, NOTIFICATIONS_API, chatPage } from '../stage3/support/paths';
+import { uploadOk, uploadToBase, type FileCard } from './support/files';
 import {
   PEOPLE_API,
   ROLES_API,
+  SYSTEM_ACCESS,
+  SYSTEM_ACCESS_CATEGORIES,
+  SYSTEM_ROLES,
   TEST_ROLE_PREFIX,
+  allowUpload,
   assignRole,
   createRole,
   idOf,
   personRoleApi,
   roleAccessApi,
   roleApi,
+  rolePage,
   rolePerson,
   rolesOf,
   setAccess,
   withInvitedCategories,
   type Role,
 } from './support/roles';
+import { eicar } from './support/threats';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -31,7 +38,7 @@ test.use({ actionTimeout: 5_000, navigationTimeout: 15_000 });
 // Карточка 5.0 (#252): роли и доступ к категориям, карточка 5.1 (#249), договор 7944385062, решение тимлида 7944417356,
 // формы ответов — 7944775341.
 // Строки ТЗ ревизии 553: Т11.16–Т11.18, Т11.20, Т11.25, Т11.26, Т16.28, Т16.31, Т16.40–Т16.42, Т16.47. «Раздел базы» в
-// Т11.16 — категория. Экранов ещё нет (5.3), всё проверяется запросами к серверу.
+// Т11.16 — категория. До раздела «Экраны» (5.3) всё проверяется запросами к серверу.
 // Люди: Мастер; «человек» — второй приглашённый прогона, ему тесты меняют роль (rolePerson); «коллега» — общий
 // приглашённый прогона, посторонний для вещей. Каждый тест сам ставит человеку роль и начинает со своих категорий.
 // Не проверяются (перенос из п. 8 договора): проекты в примере Т11.25 (этап 9), Персонализатор и личная вики в Т11.20
@@ -86,6 +93,9 @@ async function expectOpens(page: Page, thing: Thing, opens: boolean, what: strin
   expect((await browserFetch(page, `${THINGS_API}/${thing.id}`)).status, `${what}: по адресу`).toBe(opens ? 200 : 404);
   expect(await listed(page, thing), `${what}: в списке`).toBe(opens);
 }
+
+/** Есть ли в списке вещь с таким названием. */
+const titled = async (page: Page, title: string): Promise<boolean> => (await browserFetch(page, `${THINGS_API}?q=${encodeURIComponent(title)}`)).text.includes(title);
 
 type Cast = { master: Page; person: Page; personId: string; peer: Page };
 
@@ -599,4 +609,374 @@ test('Т11.32, Т11.35: автор поделился вещью, пока за�
     expect(items.map((r) => [r.person.id, r.byRequest]), 'выданный по запросу доступ не виден у вещи').toEqual([[peerId, true]]);
     expect(Number.isNaN(Date.parse(items[0]?.grantedAt ?? '')), 'не сказано, когда выдан доступ').toBe(false);
   });
+});
+
+// Карточка 5.6 (#268): загрузка прямо в базу — договор 7947819782, решение тимлида 7947833253, п. 1. Поиск и отбор — в
+// base.spec.ts; здесь то, для чего человеку меняют роль. Пометка «5.6».
+test('Т11.17, Т11.18, Т16.09: файл прямо в базу загружает только роль с правом на файлы — иначе отказ и в базе его нет; загруженный получает категории роли и виден только тем, кому они открыты', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, person, personId, peer }) => {
+    const bytes = Buffer.from(`содержимое ${rand()}`, 'utf8');
+    const refused = `Без права ${rand()}.txt`;
+    expectError(await uploadToBase(person, refused, bytes), 403, 'upload-forbidden', 'роль без загрузки');
+
+    const inbox = await newCategory(master, 'Входящие файлы');
+    const role = await createRole(master, `загрузка файлов ${rand()}`, { upload: ['record'], uploadCategoryIds: [inbox.id] });
+    await assignRole(master, personId, role.id);
+    expectError(await uploadToBase(person, refused, bytes), 403, 'upload-forbidden', 'роль с загрузкой только записей');
+    for (const who of [person, master]) expect(await titled(who, refused), 'файл, в загрузке которого отказано, попал в базу').toBe(false);
+
+    await setAccess(master, role.id, { upload: ['file'] });
+    const made = await uploadToBase(person, `По праву ${rand()}.txt`, bytes);
+    expect(made.status, `роль с правом не загрузила файл (${made.text.slice(0, 200)})`).toBe(201);
+    const file = parse<FileCard>(made);
+    const card = await browserFetch(person, `/api/files/${file.id}`);
+    expect(parse<FileCard>(card), 'источник файла — не загрузка в базу').toMatchObject({ source: 'base-upload', authorId: personId });
+    // Другим файл виден после обработки (5.8): ждём её конца, без неё он готов сразу.
+    await expect.poll(async () => parse<FileCard>(await browserFetch(person, `/api/files/${file.id}`)).state, { message: 'файл не обработан', timeout: 60_000 }).toBe('ready');
+
+    const thing = { id: file.id, title: file.name } as Thing;
+    expect(parse<Thing>(await browserFetch(master, `${THINGS_API}/${file.id}`)).categoryIds, 'файл не получил категорию роли').toEqual([inbox.id]);
+    await expectOpens(person, thing, true, 'автор');
+    await expectOpens(master, thing, true, 'Мастер');
+    await expectOpens(peer, thing, false, 'роль, которой файл не открыт');
+    await withInvitedCategories(master, peer, [inbox.id], () => expectOpens(peer, thing, true, 'роль, которой открыта категория файла'));
+
+    await setAccess(master, role.id, { upload: [] });
+    expectError(await uploadToBase(person, refused, bytes), 403, 'upload-forbidden', 'право загрузки забрано');
+  });
+});
+
+// --- Экраны ролей и категорий (5.3) ---
+// Метки и перечень (а)–(л) — #270, 7948810665; решение тимлида 7948821147; объём — #252, 7948821837. Экран меняет, итог
+// сверяется с сервером и глазами человека, которому роль поставили. Пометка «5.3».
+
+const at = (page: Page, testid: string, attrs: Record<string, string>): Locator =>
+  page.locator(`[data-testid="${testid}"]${Object.entries(attrs).map(([k, v]) => `[data-${k}="${v}"]`).join('')}`);
+
+async function openScreen(page: Page, path: string, testid: string): Promise<void> {
+  await page.goto(path);
+  await expect(page.getByTestId(testid), `экран ${path} не открылся`).toBeVisible({ timeout: 15_000 });
+}
+
+/** Поставить или снять галочку и дождаться, что сервер это записал. */
+async function toggle(page: Page, box: Locator, on: boolean, what: string): Promise<void> {
+  const saved = page.waitForResponse((r) => r.request().method() !== 'GET' && new URL(r.url()).pathname.startsWith('/api/system/roles'), { timeout: 5_000 });
+  await box.setChecked(on);
+  expect((await saved).status(), `${what}: сервер не принял`).toBeLessThan(300);
+  await expect(box, `${what}: галочка вернулась`).toBeChecked({ checked: on });
+}
+
+/** Почта человека из списка людей Мастера. */
+const emailOf = async (master: Page, id: string): Promise<string> => parse<{ people: Array<{ id: string; email: string }> }>(await browserFetch(master, PEOPLE_API)).people.find((p) => p.id === id)!.email;
+
+const newRoleName = () => `${TEST_ROLE_PREFIX}экран ${rand()}`;
+
+test('Т11.26: экран «Роли» — две роли коробки; у Мастера права включены и заперты, роль «пользователь» не переименовать и не удалить', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master }) => {
+    await openScreen(master, SYSTEM, 'system-room-roles');
+    await master.getByTestId('system-room-roles').click();
+    await expect(master.getByTestId('system-roles'), 'комната «Роли» не открыла экран').toBeVisible();
+    const roles = await rolesOf(master);
+    await expect(master.getByTestId('role-row'), 'в списке не все роли').toHaveCount(roles.length);
+    for (const kind of ['master', 'user']) await expect(at(master, 'role-row', { builtin: kind }), `в списке нет роли коробки ${kind}`).toHaveCount(1);
+
+    const screenOf = (kind: string) => rolePage(roles.find((r) => r.builtin === kind)!.id);
+    const RIGHTS = ['createCategories', 'assignCategories', 'grantAccess', 'securityNotices'];
+    await openScreen(master, screenOf('master'), 'role-page');
+    for (const right of RIGHTS) {
+      await expect(master.getByTestId(`role-right-${right}`), `у Мастера не включено право ${right}`).toBeChecked();
+      await expect(master.getByTestId(`role-right-${right}`), `у Мастера право ${right} не заперто`).toBeDisabled();
+    }
+    await openScreen(master, screenOf('user'), 'role-page');
+    for (const right of RIGHTS) await expect(master.getByTestId(`role-right-${right}`), `у пользователя право ${right} заперто`).toBeEnabled();
+    for (const id of ['role-rename', 'role-delete']) await expect(master.getByTestId(id), `у роли «пользователь» есть ${id}`).toHaveCount(0);
+  });
+});
+
+test('Т11.25, Т11.26: Мастер заводит роль на экране и назначает её в «Людях» — после перезагрузки она на месте; занятую роль не удалить, свободную можно', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, person, personId }) => {
+    const user = (await rolesOf(master)).find((r) => r.builtin === 'user')!;
+    const personEmail = await emailOf(master, personId);
+    const name = newRoleName();
+    await openScreen(master, SYSTEM_ROLES, 'system-roles');
+    await master.getByTestId('role-new-name').fill(name);
+    await master.getByTestId('role-create').click();
+    await expect.poll(async () => (await rolesOf(master)).some((r) => r.name === name), { message: 'роль не создана' }).toBe(true);
+    const role = (await rolesOf(master)).find((r) => r.name === name)!;
+
+    const inPeople = () => master.getByTestId('people-person').filter({ hasText: personEmail }).getByTestId('people-role');
+    const give = async (roleId: string) => {
+      await openScreen(master, SYSTEM_PEOPLE, 'people-list');
+      await inPeople().selectOption(roleId);
+      await expect.poll(async () => parse<{ roleId?: string }>(await browserFetch(person, '/api/me')).roleId, { message: 'роль из «Людей» человеку не назначена' }).toBe(roleId);
+    };
+    await give(role.id);
+    await master.reload();
+    await expect(inPeople(), 'после перезагрузки у человека другая роль').toHaveAttribute('data-role', role.id, { timeout: 15_000 });
+    await openScreen(master, SYSTEM_ROLES, 'system-roles');
+    await expect(at(master, 'role-row', { id: role.id }), 'у роли не то число людей').toHaveAttribute('data-people', '1');
+
+    const remove = async () => {
+      await openScreen(master, rolePage(role.id), 'role-page');
+      await master.getByTestId('role-delete').click();
+      await master.getByTestId('role-delete-confirm').click();
+    };
+    await remove();
+    await expect(master.getByTestId('role-error'), 'нет причины, почему занятую роль не удалить').toHaveAttribute('data-error', 'role-in-use');
+    expect((await rolesOf(master)).some((r) => r.id === role.id), 'занятая роль удалена').toBe(true);
+    await give(user.id);
+    await remove();
+    await expect.poll(async () => (await rolesOf(master)).some((r) => r.id === role.id), { message: 'свободная роль не удалена' }).toBe(false);
+  });
+});
+
+test('Т16.31, Т16.47, Т11.16: галочка роли у категории открывает вещь в подкатегории, у подкатегории галочка стоит и заперта; сняли — вещь снова закрыта', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, person, personId }) => {
+    const parent = await newCategory(master, 'Экран: отдел');
+    const child = await newCategory(master, 'Экран: подотдел', { parentId: parent.id });
+    const thing = await putInto(master, await newThing(master, 'В подотделе'), [child.id]);
+    const role = await createRole(master, `доступ на экране ${rand()}`);
+    await assignRole(master, personId, role.id);
+    await expectOpens(person, thing, false, 'до галочки');
+
+    await openScreen(master, SYSTEM_ACCESS, 'access-matrix');
+    const cell = (category: string) => at(master, 'access-cell', { role: role.id, category });
+    await toggle(master, cell(parent.id), true, 'доступ к категории');
+    await expect(cell(child.id), 'у подкатегории нет галочки от родителя').toBeChecked();
+    await expect(cell(child.id), 'галочка от родителя не заперта').toBeDisabled();
+    await expect(cell(child.id), 'не сказано, что доступ — от родителя').toHaveAttribute('data-inherited', /.+/);
+    await expect(cell(child.id)).not.toHaveAttribute('data-inherited', 'false');
+    await expectOpens(person, thing, true, 'роли открыта категория выше');
+    await toggle(master, cell(parent.id), false, 'снять доступ');
+    await expect(cell(child.id), 'галочка от родителя осталась').not.toBeChecked();
+    await expectOpens(person, thing, false, 'доступ снят');
+  });
+});
+
+test('Т11.17, Т11.18: «Загрузка в базу» на экране — без галочки роль запись не создаёт, с галочкой создаёт, и та получает категорию роли', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, person, personId }) => {
+    const inbox = await newCategory(master, 'Экран: входящие');
+    const role = await createRole(master, `загрузка на экране ${rand()}`);
+    await assignRole(master, personId, role.id);
+    const upload = () => send(person, THINGS_API, 'POST', { kind: 'record', title: `С экрана ${rand()}` });
+    expectError(await upload(), 403, 'upload-forbidden', 'до галочки');
+
+    await openScreen(master, SYSTEM_ACCESS, 'access-matrix');
+    const block = at(master, 'access-upload', { role: role.id });
+    await toggle(master, block.getByTestId('access-upload-record'), true, 'загрузка записей');
+    await toggle(master, block.locator(`[data-testid="access-upload-category"][data-category="${inbox.id}"]`), true, 'категория загруженного');
+    const made = await upload();
+    expect(made.status, `с галочкой запись не создана (${made.text.slice(0, 200)})`).toBe(201);
+    expect(parse<Thing>(await browserFetch(master, `${THINGS_API}/${parse<Thing>(made).id}`)).categoryIds, 'запись не получила категорию роли').toEqual([inbox.id]);
+  });
+});
+
+/** Строка категории в дереве; вложенные могут лежать внутри, поэтому кнопка — первая. */
+const branch = (page: Page, id: string, testid: string): Locator => at(page, 'category', { id }).getByTestId(testid).first();
+
+test('Т16.28: Мастер на экране заводит категорию с подкатегорией и даёт человеку право создавать внутри — человек создаёт подкатегорию', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, person, personId }) => {
+    await openScreen(master, SYSTEM_ACCESS_CATEGORIES, 'categories-tree');
+    const named = async (name: string) => {
+      await expect.poll(async () => (await categoriesOf(master)).some((c) => c.name === name), { message: `категория «${name}» не создана` }).toBe(true);
+      return (await categoriesOf(master)).find((c) => c.name === name)!;
+    };
+    const [top, inner] = [`Экран: филиал ${rand()}`, `Экран: склад ${rand()}`];
+    await master.getByTestId('category-new-name').first().fill(top);
+    await master.getByTestId('category-create').first().click();
+    const parent = await named(top);
+    await branch(master, parent.id, 'category-add-sub').click();
+    await master.getByTestId('category-new-name').last().fill(inner);
+    await master.getByTestId('category-create').last().click();
+    const child = await named(inner);
+    expect(child.parentId, 'подкатегория создана не внутри').toBe(parent.id);
+    await expect(at(master, 'category', { id: child.id, parent: parent.id }), 'подкатегории нет в дереве').toBeVisible();
+
+    const sub = () => send(person, CATEGORIES_API, 'POST', { name: `От человека ${rand()}`, parentId: parent.id });
+    expect((await sub()).status, 'человек без права создал подкатегорию').toBeGreaterThanOrEqual(400);
+    // Люди категории — часть её правки (category-edit).
+    await branch(master, parent.id, 'category-edit').click();
+    await expect(master.getByTestId('category-people'), 'нет списка людей категории').toBeVisible();
+    await master.getByTestId('category-person-add').selectOption(personId);
+    const row = at(master, 'category-person', { id: personId });
+    await row.getByTestId('category-person-create').check();
+    await row.getByTestId('category-person-save').click();
+    await expect.poll(async () => (await sub()).status, { message: 'с правом с экрана человек не создаёт подкатегорию' }).toBe(201);
+  });
+});
+
+test('Т16.47: удаление категории с вещами — второй шаг с их числом; вещи остаются без категории', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master }) => {
+    const category = await newCategory(master, 'Экран: удалить');
+    const things = [await newThing(master, 'Первая'), await newThing(master, 'Вторая')];
+    for (const t of things) await putInto(master, t, [category.id]);
+    await openScreen(master, SYSTEM_ACCESS_CATEGORIES, 'categories-tree');
+    await branch(master, category.id, 'category-delete').click();
+    const confirm = master.getByTestId('category-delete-confirm');
+    await confirm.click();
+    await expect(confirm, 'нет второго шага с числом вещей').toHaveAttribute('data-things', '2');
+    expect((await categoriesOf(master)).some((c) => c.id === category.id), 'категория удалена до второго подтверждения').toBe(true);
+    await confirm.click();
+    await expect.poll(async () => (await categoriesOf(master)).some((c) => c.id === category.id), { message: 'категория не удалена' }).toBe(false);
+    for (const t of things) {
+      const left = await browserFetch(master, `${THINGS_API}/${t.id}`);
+      expect(left.status, 'вещь удалена вместе с категорией').toBe(200);
+      expect(parse<Thing>(left).categoryIds, 'у вещи осталась удалённая категория').toEqual([]);
+    }
+  });
+});
+
+test('Т16.40, Т16.42: видимость категории ставится на экране и переходит на вещь; у чужой категории нет выбора «личное»', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, person, personId }) => {
+    const role = await createRole(master, `свои категории ${rand()}`, {}, { createCategories: true });
+    await assignRole(master, personId, role.id);
+    const [own, foreign] = [await newCategory(master, 'Экран: своя'), await newCategory(person, 'Экран: чужая')];
+    await openScreen(master, SYSTEM_ACCESS_CATEGORIES, 'categories-tree');
+    const options = async (id: string) => {
+      await branch(master, id, 'category-edit').click();
+      const select = master.getByTestId('category-visibility');
+      await expect(select, 'у категории нет выбора видимости').toBeVisible();
+      return select.locator('option').evaluateAll((all) => all.map((o) => (o as HTMLOptionElement).value));
+    };
+    expect(await options(foreign.id), 'у чужой категории есть выбор «личное»').not.toContain('personal');
+    await master.reload();
+    expect(await options(own.id), 'у своей категории нет выбора «личное»').toContain('personal');
+    await master.getByTestId('category-visibility').selectOption('hidden');
+    await master.getByTestId('category-save').click();
+    await expect(at(master, 'category', { id: own.id }), 'видимость категории не сменилась').toHaveAttribute('data-visibility', 'hidden');
+    const thing = await newThing(master, 'Публичная до категории', { visibility: 'public' });
+    expect((await putInto(master, thing, [own.id])).visibility, 'вещь в скрытой категории не скрыта').toBe('hidden');
+  });
+});
+
+test('Т11.16, Т11.17: роль с правом давать доступ видит в «Системе» одну комнату «Доступ к базе», свой столбец ей заперт; без права экранов ролей и доступа нет', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, person, personId, peer }) => {
+    const area = await newCategory(master, 'Экран: общий');
+    const own = await createRole(master, `даёт доступ ${rand()}`, {}, { grantAccess: true });
+    const other = await createRole(master, `получает доступ ${rand()}`);
+    await assignRole(master, personId, own.id);
+    await openScreen(person, SYSTEM, 'system-room-baseAccess');
+    await expect(person.locator('[data-testid^="system-room-"]'), 'роли с правом давать доступ открыты другие комнаты').toHaveCount(1);
+    await person.getByTestId('system-room-baseAccess').click();
+    await expect(person.getByTestId('access-matrix'), 'комната «Доступ к базе» не открыла экран').toBeVisible({ timeout: 15_000 });
+    await expect(at(person, 'access-cell', { role: own.id, category: area.id }), 'свой столбец не заперт').toBeDisabled();
+    await toggle(person, at(person, 'access-cell', { role: other.id, category: area.id }), true, 'доступ чужой роли');
+    expect((await rolesOf(master)).find((r) => r.id === other.id)?.categoryIds, 'доступ чужой роли не записан').toEqual([area.id]);
+
+    for (const [who, path, testid] of [
+      [person, SYSTEM_ROLES, 'system-roles'],
+      [peer, SYSTEM_ROLES, 'system-roles'],
+      [peer, SYSTEM_ACCESS, 'system-access'],
+    ] as const) {
+      await who.goto(path);
+      await expect(who, `${path} без права не увёл на главный экран`).toHaveURL(new RegExp(`${HOME}$`), { timeout: 15_000 });
+      await expect(who.getByTestId(testid), `${path} открыт без права`).toHaveCount(0);
+    }
+  });
+});
+
+type Event = { id: string; code?: string; params?: Record<string, unknown> };
+const eventsOf = async (page: Page): Promise<Event[]> => {
+  const res = await browserFetch(page, `${NOTIFICATIONS_API}?kind=system&limit=100`);
+  expect(res.status, 'уведомления не читаются').toBe(200);
+  return parse<{ notifications: Event[] }>(res).notifications;
+};
+
+/** Чат уведомлений человека (4.1). */
+async function noticeChat(page: Page): Promise<string> {
+  const chatId = parse<{ notifications?: { chatId?: string } }>(await browserFetch(page, AGENTS_API)).notifications?.chatId;
+  expect(chatId, 'у человека нет чата уведомлений').toBeTruthy();
+  return chatId!;
+}
+
+test('Т14.06: опция «уведомления безопасности» ставится роли на экране — человек с ней получает событие безопасности, без неё нет', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, person, personId }) => {
+    test.setTimeout(150_000);
+    const role = await createRole(master, `безопасность ${rand()}`);
+    await assignRole(master, personId, role.id);
+    // Событие — файл, пойманный в базе Мастера: у него нет предела «раз в час», как у события о входах, а имя отличает случай.
+    const attack = async (): Promise<string> => {
+      const name = `Сигнатура ${rand()}.txt`;
+      parse<{ id: string }>(await uploadToBase(master, name, eicar()));
+      await expect.poll(() => got(master, name), { message: 'Мастеру не пришло событие безопасности', timeout: 60_000 }).toBe(true);
+      return name;
+    };
+    const got = async (who: Page, name: string) => (await eventsOf(who)).some((e) => e.code === 'security.file-blocked' && e.params?.['name'] === name);
+
+    expect(await got(person, await attack()), 'событие безопасности пришло роли без опции').toBe(false);
+
+    await openScreen(master, rolePage(role.id), 'role-page');
+    await toggle(master, master.getByTestId('role-right-securityNotices'), true, 'уведомления безопасности');
+    await master.reload();
+    await expect(master.getByTestId('role-right-securityNotices'), 'после перезагрузки опция не стоит').toBeChecked({ timeout: 15_000 });
+    const after = await attack();
+    await expect.poll(() => got(person, after), { message: 'роли с опцией событие безопасности не пришло', timeout: 10_000 }).toBe(true);
+  });
+});
+
+test('Т17.19, Т17.04, Т17.08, Т17.24: событие о закрытом файле в чате уведомлений Мастера — обычный файл назван, личный без имени; загрузившему ни события, ни слова о проверке', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  const master = await masterPage(browser);
+  try {
+    await signInAsInvitedUser(page, browser);
+    await allowUpload(master.page, page);
+    const home = await noticeChat(master.page);
+    const uploads: Array<[string, string, (name: string) => Promise<{ id: string }>]> = [
+      ['обычный', `Договор ${rand()}.txt`, async (name) => parse<{ id: string }>(await uploadToBase(page, name, eicar()))],
+      ['личный', `Дневник ${rand()}.txt`, async (name) => uploadOk(page, await createChatApi(page), name, eicar())],
+    ];
+    const blocked = master.page.locator('[data-testid="chat-event"][data-code="security.file-blocked"]');
+    for (const [kind, name, upload] of uploads) {
+      const seen = new Set((await eventsOf(master.page)).map((e) => e.id));
+      const { id } = await upload(name);
+      await expect
+        .poll(async () => (await eventsOf(master.page)).some((e) => !seen.has(e.id) && e.code === 'security.file-blocked'), { message: `${kind} файл: Мастеру нет события`, timeout: 60_000 })
+        .toBe(true);
+      await master.page.goto(chatPage(home));
+      await expect(blocked.last(), `${kind} файл: события нет в чате уведомлений`).toBeVisible({ timeout: 15_000 });
+      const text = () => blocked.last().innerText();
+      if (kind === 'обычный') await expect.poll(text, { message: 'обычный файл в событии не назван' }).toContain(name);
+      else await expect.poll(async () => (await blocked.allInnerTexts()).some((t) => t.includes(name) || t.includes(id)), { message: 'личный файл назван в событии' }).toBe(false);
+      expect(await text(), `${kind} файл: на экране код события или пустое поле вместо слов`).not.toMatch(/security\.|undefined|\bnull\b/);
+    }
+    expect((await eventsOf(page)).filter((e) => e.code?.startsWith('security.')), 'загрузившему пришло событие безопасности').toEqual([]);
+    const mine = await noticeChat(page);
+    await page.goto(chatPage(mine));
+    await expect(page.getByTestId('chat-page'), 'чат уведомлений загрузившего не открылся').toBeVisible({ timeout: 15_000 });
+    await expect(page.locator('[data-testid="chat-event"][data-code^="security."]'), 'загрузившему показано событие безопасности').toHaveCount(0);
+  } finally {
+    await master.context.close();
+  }
+});
+
+test('Т11.01, Т16.40: на телефоне 390 px по-украински роли, доступ и категории — без боковой прокрутки', async ({ browser }) => {
+  test.setTimeout(90_000);
+  await ensureInstalled(browser);
+  const { context, page } = await masterPage(browser);
+  try {
+    const role = await createRole(page, `с телефона ${rand()}`);
+    const parent = await newCategory(page, 'Телефон: очень длинное название категории верхнего уровня');
+    await newCategory(page, 'Телефон: вложенная', { parentId: parent.id });
+    await page.setViewportSize({ width: 390, height: 844 });
+    // Язык Мастера общий для соседних файлов тестов: на сервере не меняем, подменяем в ответе только этой вкладке.
+    await page.route('**/api/me', async (route) => {
+      const res = await route.fetch();
+      await route.fulfill({ response: res, json: { ...((await res.json()) as object), language: 'uk' } });
+    });
+    for (const [path, testid] of [
+      [SYSTEM_ROLES, 'system-roles'],
+      [rolePage(role.id), 'role-page'],
+      [SYSTEM_ACCESS, 'access-role-select'],
+      [SYSTEM_ACCESS_CATEGORIES, 'categories-tree'],
+    ] as const) {
+      await openScreen(page, path, testid);
+      await expect.poll(() => page.evaluate(() => document.documentElement.lang), { message: `${path}: страница не по-украински` }).toBe('uk');
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      expect(overflow, `${path}: страница шире экрана, есть боковая прокрутка`).toBeLessThanOrEqual(1);
+    }
+  } finally {
+    await context.close();
+  }
 });
