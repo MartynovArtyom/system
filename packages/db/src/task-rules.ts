@@ -2,6 +2,8 @@
 // функции: без базы и часов. Порядок полей и переходы статусов проверяет Система, а не модель (Т07.28): набор изменений
 // применяется по порядку и целиком или не применяется вовсе.
 
+import { describeRead, isRead, mergeRead, type FileRead, type ReadNeed } from './task-reading.js';
+
 export const TASK_STATUSES = ['filling', 'asked', 'awaiting-ok', 'working', 'done'] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
 
@@ -35,6 +37,10 @@ export interface TaskMaterial {
   readonly scope: string;
   /** Номер ответа, в котором записано, как writtenIn у полей. */
   readonly writtenIn: number;
+  /** Объём, который Система может проверить (6.44); нет — человек не сказал, сколько читать. */
+  readonly need?: ReadNeed;
+  /** Прочитанное копится от ответа к ответу (Т07.28). */
+  readonly read?: FileRead;
 }
 
 export interface TaskGiven {
@@ -58,6 +64,8 @@ interface NodeFields {
   decision: string | null;
   /** У заполненного поля — номер (seq) ответа агента, в котором оно записано. По нему решают, на что поле могло опереться, — тем же правилом, что у самих ответов (Т07.31, Т05.33). */
   writtenIn: Partial<Record<TaskField, number>>;
+  /** Ответ, в котором модель закрыла узел. В базе он «в работе», пока Система не приняла этот ответ (6.44, Т07.26). */
+  closingIn?: string;
   items: TaskItem[];
 }
 
@@ -86,6 +94,7 @@ export type TaskRefusal =
   | 'too-deep'
   | 'unknown-file'
   | 'forwarded-not-found'
+  | 'not-read'
   | 'too-many';
 
 /** Отказ всему набору: какое изменение (с 0), что не так и где. */
@@ -102,6 +111,25 @@ export class TaskRefused extends Error {
   }
 }
 
+/** Чтение файлов, известное Системе (6.44). */
+export interface TaskRead {
+  /** Файл → прочитанное в этом чате: содержимым в запросе или кусками инструмента. */
+  readonly read: ReadonlyMap<string, FileRead>;
+  /** Файлы, которые этой модели не открыть никак: не текст и содержимым не ушли. Ждать их чтения нельзя. */
+  readonly unreadable: ReadonlySet<string>;
+}
+
+/** Материалы, не прочитанные в записанном объёме. */
+export const unreadMaterials = (doc: TaskDoc, reading: TaskRead): TaskMaterial[] =>
+  withRead(doc.given.materials, reading).filter((m) => !reading.unreadable.has(m.fileId) && !isRead(m.need, m.read));
+
+/** Материалы вместе с прочитанным; новое не добавилось — те же объекты. */
+export const withRead = (materials: readonly TaskMaterial[], reading: TaskRead): TaskMaterial[] =>
+  materials.map((m) => {
+    const read = mergeRead(m.read, reading.read.get(m.fileId));
+    return read === undefined || JSON.stringify(read) === JSON.stringify(m.read) ? m : { ...m, read };
+  });
+
 /** Что известно Системе о вызове: из него модель ничего не придумывает. */
 export interface TaskContext {
   /** Ответ агента, в котором идёт вызов. */
@@ -112,6 +140,7 @@ export interface TaskContext {
   readonly fileIds: ReadonlySet<string>;
   /** Номер этого ответа в чате. */
   readonly answerSeq: number;
+  readonly reading: TaskRead;
 }
 
 const TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> = {
@@ -134,6 +163,39 @@ function* below(node: NodeFields): Generator<TaskItem> {
 
 const depthOf = (node: NodeFields): number => (node.items.length === 0 ? 0 : 1 + Math.max(...node.items.map(depthOf)));
 
+/** Задача, какой её видит сама модель внутри ответа: закрытое в нём уже «готово». */
+export function duringAnswer(doc: TaskDoc, answerId: string): TaskDoc {
+  const seen = structuredClone(doc);
+  for (const node of [seen, ...below(seen)]) if (node.status === 'working' && node.closingIn === answerId) node.status = 'done';
+  return seen;
+}
+
+/** Обратно для записи: закрытое в этом ответе ждёт проверки, у открытого снова отметки нет. */
+export function untilAccepted(doc: TaskDoc, answerId: string): TaskDoc {
+  const held = structuredClone(doc);
+  for (const node of [held, ...below(held)]) {
+    if (node.closingIn === undefined) continue;
+    if (node.status === 'done') node.status = 'working';
+    else if (node.status !== 'working' || node.closingIn === answerId) delete node.closingIn;
+  }
+  return held;
+}
+
+/** Ответ принят: закрытое в нём — «готово». Над незаконченным пунктом «готово» не встаёт. null — закрывать нечего. */
+export function acceptClosed(doc: TaskDoc, answerId: string): TaskDoc | null {
+  const next = structuredClone(doc);
+  let changed = false;
+  const visit = (node: NodeFields): void => {
+    node.items.forEach(visit);
+    if (node.closingIn !== answerId) return;
+    if (node.status === 'working' && node.items.every((i) => i.status === 'done')) node.status = 'done';
+    delete node.closingIn;
+    changed = true;
+  };
+  visit(next);
+  return changed ? next : null;
+}
+
 /** Номер задачи и путь к пункту: T3, T3.2, T3.2.1. */
 export function parseTaskRef(v: unknown): { number: number; path: number[] } | null {
   if (typeof v !== 'string') return null;
@@ -150,6 +212,15 @@ export function namedTasks(changes: unknown): number[] {
     return ref ? [ref.number] : [];
   });
   return [...new Set(refs)];
+}
+
+/** Объём материала из вызова: весь файл, знаки [from, to) или не назван (undefined); негодный — null. */
+function needOf(m: Record<string, unknown>): ReadNeed | undefined | null {
+  const { whole, from, to } = m;
+  if (whole !== undefined && typeof whole !== 'boolean') return null;
+  if (from === undefined && to === undefined) return whole === true ? 'all' : undefined;
+  if (whole === true || !Number.isSafeInteger(from) || !Number.isSafeInteger(to) || (from as number) < 0 || (to as number) <= (from as number)) return null;
+  return { from: from as number, to: to as number };
 }
 
 /** Можно ли агенту создавать, менять и отправлять (Т07.28): задача «в работе», а при плане — и пункт, до которого дошли. */
@@ -202,7 +273,8 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
       const ref = v === 'new' && opened !== null ? { number: opened, path: [] } : parseTaskRef(v);
       const kept = ref === null ? undefined : (work.get(ref.number) ?? tasks.get(ref.number));
       if (ref === null || kept === undefined) return refuse('unknown-node', typeof v === 'string' ? v.slice(0, 40) : '');
-      const doc = work.get(ref.number) ?? structuredClone(kept);
+      const doc = work.get(ref.number) ?? duringAnswer(kept, ctx.answerId);
+      doc.given.materials = withRead(doc.given.materials, ctx.reading);
       work.set(ref.number, doc);
       const chain: NodeFields[] = [doc];
       for (const n of ref.path) {
@@ -244,8 +316,11 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
           if (!isObject(m) || typeof m['file'] !== 'string') return refuse('bad-change', 'materials');
           const fileId = m['file'].toLowerCase();
           if (!ctx.fileIds.has(fileId)) return refuse('unknown-file', m['file'].slice(0, 40));
-          const next = { fileId, scope: text(m['scope'], 'scope'), writtenIn: ctx.answerSeq };
+          const need = needOf(m);
+          if (need === null) return refuse('bad-change', 'materials');
           const i = doc.given.materials.findIndex((x) => x.fileId === fileId);
+          const read = mergeRead(doc.given.materials[i]?.read, ctx.reading.read.get(fileId));
+          const next: TaskMaterial = { fileId, scope: text(m['scope'], 'scope'), writtenIn: ctx.answerSeq, ...(need !== undefined ? { need } : {}), ...(read !== undefined ? { read } : {}) };
           if (i >= 0) doc.given.materials[i] = next;
           else doc.given.materials.push(next);
         }
@@ -428,14 +503,22 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
           if (!isTask && (chain[chain.length - 2] as NodeFields).status !== 'working') return refuse('parent-not-working');
         }
         if (next === 'done' && node.items.some((i) => i.status !== 'done')) return refuse('items-open');
+        // Задача закрывается этим изменением — сама или по последнему пункту: материалы должны быть прочитаны (Т07.28).
+        const closesTask = isTask || (doc.status === 'working' && chain.slice(0, -1).every((up, i) => up.items.every((x) => x === chain[i + 1] || x.status === 'done')));
+        if (next === 'done' && closesTask) {
+          const left = unreadMaterials(doc, ctx.reading);
+          if (left.length > 0) return refuse('not-read', left.map((m) => `file ${m.fileId}: ${describeRead(m.read)}`).join('; '));
+        }
         fill(chain, isTask);
         if (next === 'filling') reopen(chain);
         else node.status = next;
+        if (next === 'done') node.closingIn = ctx.answerId;
         // Готовы все пункты — готово и то, что над ними (Т07.27).
         if (next === 'done') {
           for (const up of chain.slice(0, -1).reverse()) {
             if (up.status !== 'working' || up.items.some((i) => i.status !== 'done')) break;
             up.status = 'done';
+            up.closingIn = ctx.answerId;
           }
         }
         break;

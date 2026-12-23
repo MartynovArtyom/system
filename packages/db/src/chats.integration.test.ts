@@ -654,6 +654,17 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
       { status: 'done', outcome: { filesUnread: [{ fileId: FILE_ID, reason: 'другое' }] } },
       { status: 'done', outcome: { filesUnread: [{ fileId: 'не id', reason: 'kind' }] } },
       { status: 'done', outcome: { filesUnread: [{ fileId: FILE_ID, reason: 'kind', name: 'x' }] } },
+      // Переделки и невыполненные правила (6.44): счёт с единицы, коды — не текст; «не принят» — только законченный ответ.
+      { status: 'done', outcome: { redone: 0 } },
+      { status: 'done', outcome: { notAccepted: [] } },
+      { status: 'done', outcome: { notAccepted: ['not-read'] } },
+      { status: 'done', outcome: { notAccepted: [{ rule: 'Не код' }] } },
+      { status: 'done', outcome: { notAccepted: [{ rule: 'sign', text: 'есть таблица' }] } },
+      { status: 'done', outcome: { notAccepted: [{ rule: 'sign', skillId: FILE_ID }] } },
+      { status: 'done', outcome: { notAccepted: [{ rule: 'sign', version: 1 }] } },
+      { status: 'done', outcome: { notAccepted: [{ rule: 'sign', sign: 0 }] } },
+      { status: 'done', outcome: { notAccepted: [{ rule: 'sign', skillId: FILE_ID, version: 0, sign: 0 }] } },
+      { status: 'stopped', outcome: { notAccepted: [{ rule: 'not-read' }] } },
       // Снимок лимита — только у отказа limit-reached и только целиком.
       { status: 'done', outcome: { limit: LIMIT } },
       { status: 'error', errorReason: 'other', outcome: { limit: LIMIT } },
@@ -684,6 +695,8 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
       [{ status: 'done' }, { filesUnread: [{ fileId: FILE_ID, reason: 'no-room' }] }],
       [{ status: 'error', errorReason: 'other' }, { filesUnread: [{ fileId: FILE_ID, reason: 'kind-any' }] }],
       [{ status: 'error', errorReason: 'other' }, { filesNotSent: [FILE_ID] }],
+      [{ status: 'done' }, { redone: 2, notAccepted: [{ rule: 'not-read' }, { rule: 'sign', skillId: FILE_ID, version: 3, sign: 0 }] }],
+      [{ status: 'stopped' }, { redone: 1 }],
     ] as const) {
       expect(await chats.updateMessage(alice, await start(), { ...patch, outcome })).toMatchObject({ ok: true, value: { outcome } });
     }
