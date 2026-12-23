@@ -458,6 +458,9 @@ interface Run {
   /** Поток закрыт, дальше — запись итога. */
   readonly ended: Promise<void>;
   readonly markEnded: () => void;
+  /** Расход ответа учтён (3.33). */
+  readonly spent: Promise<void>;
+  readonly markSpent: () => void;
   /** Итог для базы и его запись: идёт или прошла. */
   finalPatch: Parameters<Chats['updateMessage']>[2] | undefined;
   saving: Promise<boolean> | undefined;
@@ -805,6 +808,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   const runningOf = new Map<string, number>();
   /** Закончившийся ответ чата, которого ещё нет в базе: следующая отправка его ждёт (3.24). */
   const unsaved = new Map<string, Run>();
+  /** Закончившиеся ответы, расход которых ещё не учтён: проверка лимита их ждёт (3.33). */
+  const unspent = new Set<Run>();
   const waitingOf = new Map<string, number>();
   const active = new Set<Promise<void>>();
   /** Чат → идущий пересказ (3.25, Т05.24): на чат один за раз. Сервер у установки один, после перезапуска запросов нет. */
@@ -993,6 +998,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     run.errorReason = reason;
     run.watched = run.watching > 0 || now() - run.seenAt <= WATCH_GRACE_MS;
     unsaved.set(run.chatId, run);
+    unspent.add(run);
+    void run.spent.then(() => unspent.delete(run));
     if (busyChats.get(run.chatId) === run.messageId) busyChats.delete(run.chatId);
     inc(runningOf, run.owner.id, -1);
     notify(run);
@@ -1056,11 +1063,31 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     }
   }
 
+  /**
+   * Дождаться расхода законченных ответов человека на этом подключении, во всех его чатах (3.33): чат освобождается раньше учёта, и
+   * отправка сразу после ответа прошла бы лимит со старой суммой. Не записался за saveWaitMs — 503: мимо лимита не пропускаем.
+   * false — ждать было нечего.
+   */
+  async function previousSpent(actor: ChatActor, target: ModelTarget): Promise<boolean> {
+    const pending = [...unspent].filter((run) => run.owner.id === actor.id && run.target.connectionId === target.connectionId);
+    if (pending.length === 0) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<false>((r) => {
+      timer = setTimeout(() => r(false), saveWaitMs);
+    });
+    try {
+      if ((await Promise.race([Promise.all(pending.map((run) => run.spent)), late])) === false) throw new HttpError(503, { error: 'unavailable' });
+      return true;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function finish(run: Run): Promise<boolean> {
     run.markEnded();
     const saved = await save(run);
-    await tellFinished(run);
-    await recordSpend(run);
+    // Порознь: следующая отправка ждёт расход (3.33), а уведомление может писаться дольше.
+    await Promise.all([tellFinished(run), recordSpend(run).finally(run.markSpent)]);
     setTimeout(() => {
       if (runs.get(run.messageId) === run) runs.delete(run.messageId);
     }, KEEP_FINISHED_MS).unref();
@@ -1682,6 +1709,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     previousQueued.set(actor.id, latest(chat.createdAt, waiting));
     if (waiting !== undefined) return;
     try {
+      // Ответы, уже показанные законченными, могли ещё не дойти до базы (3.33): без них чат на пороге не посчитается. Не
+      // записались в срок — считается то, что есть.
+      await Promise.allSettled([...unsaved.values()].filter((run) => run.owner.id === actor.id).map((run) => previousSaved(run.chatId)));
       const ids = await options.memory.chatsToSummarize(actor, { exceptChatId: chat.id, minMessages: PREVIOUS_CHATS.minMessages, limit: 1 });
       if (ids.length === 0) previousQueued.delete(actor.id);
       else await options.queuePrevious(actor, chat.createdAt);
@@ -1839,7 +1869,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const picked = await models().pick(actor, chat, agent);
       if (!picked.ok) throw new HttpError(409, { error: picked.error });
       // Лимит трат подключения и цена модели — перед каждым запросом к модели (3.9, договор #214 7919982824, пп. 4–6).
-      const gate = await models().spend(actor, picked.target, new Date(now()));
+      let gate = await models().spend(actor, picked.target, new Date(now()));
+      if (gate.limit !== null && !gate.limit.reached && (await previousSpent(actor, picked.target))) {
+        gate = await models().spend(actor, picked.target, new Date(now()));
+      }
       // Модель без цены на подключении с лимитом: ничего не сохраняется, как no-model (3.4).
       if (gate.limit !== null && !gate.priced) throw new HttpError(409, { error: 'no-price' });
       const responder = { connectionId: picked.target.connectionId, provider: picked.target.provider, model: picked.target.model };
@@ -1880,6 +1913,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       let markEnded = (): void => undefined;
       const ended = new Promise<void>((r) => {
         markEnded = r;
+      });
+      let markSpent = (): void => undefined;
+      const spent = new Promise<void>((r) => {
+        markSpent = r;
       });
       const run: Run = {
         messageId: agentMsg.id,
@@ -1930,6 +1967,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         writing: Promise.resolve(),
         ended,
         markEnded: () => markEnded(),
+        spent,
+        markSpent: () => markSpent(),
         finalPatch: undefined,
         saving: undefined,
       };
@@ -1945,7 +1984,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         if (run.abort.signal.aborted) throw new Error('stopped');
         run.inputChars = charsOf(run.request);
         return run.call(run.request, run.abort.signal);
-      }).finally(() => active.delete(p));
+      }).finally(() => {
+        active.delete(p);
+        run.markSpent();
+      });
       active.add(p);
 
       sendJson(res, 202, {
