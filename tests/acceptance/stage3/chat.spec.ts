@@ -2450,7 +2450,7 @@ test('Т05.06: длинный чат сжимается после ответа 
   expect((await readAllMessages(page, chatId)).length, 'сжатие изменило сообщения чата').toBe(16);
 });
 
-test('Т07.01, Т07.03, Т07.11: у модели с инструментами в подсказке индекс записей со ссылкой; get_record отдаёт запись, у ответа memoryUsed, в журнале memory.read; у неизвестной модели ни индекса, ни инструмента', async ({ browser, page }) => {
+test('Т07.01, Т07.03, Т07.11: у модели с инструментами индекс записей со ссылкой стоит в конце последнего сообщения человека; get_record отдаёт запись, у ответа memoryUsed, в журнале memory.read; у неизвестной модели ни индекса, ни инструмента', async ({ browser, page }) => {
   test.setTimeout(90_000);
   stubA.addModel(GPT_STUB);
   const { a } = await masterWithTwo(page, browser);
@@ -2466,17 +2466,23 @@ test('Т07.01, Т07.03, Т07.11: у модели с инструментами �
   expect((await sendAndWait(page, plain, `Что известно про ${word}?`)).status).toBe('done');
   const g = answerCalls(stubA, since).at(-1);
   expect(g?.tools ?? [], 'у неизвестной модели переданы инструменты').toEqual([]);
-  expect(systemOf(g).includes(ref), 'у неизвестной модели в подсказке индекс записей').toBe(false);
+  expect(g?.raw.includes(ref), 'у неизвестной модели в запросе индекс записей').toBe(false);
 
-  // gpt-…: индекс со ссылкой на запись, инструмент get_record; круг инструмента.
+  // gpt-…: индекс со ссылкой на запись, инструмент get_record; круг инструмента. Индекс — после слов человека, а не в
+  // системной подсказке: иначе начало запроса меняется от вопроса к вопросу (3.24, #256, 7945651940).
   const chatId = await createChatApi(page);
   expect((await putChatModel(page, chatId, a, GPT_STUB)).status).toBe(200);
   stubA.queueToolCall('get_record', { id: ref });
   since = stubA.completions().length;
-  const asked = await sendAndWait(page, chatId, `Что известно про ${word}?`);
+  const question = `Что известно про ${word}?`;
+  const asked = await sendAndWait(page, chatId, question);
   expect(asked.status, 'ответ с инструментом не завершён').toBe('done');
   const [first, second] = answerCalls(stubA, since);
-  expect(systemOf(first).includes(ref), 'в подсказке нет ссылки на запись в индексе').toBe(true);
+  const said = dialogOf(first).at(-1);
+  expect(said?.role, 'последнее сообщение запроса — не человека').toBe('user');
+  expect(said?.text.startsWith(question), 'сообщение человека начинается не с его слов').toBe(true);
+  expect(said?.text.slice(question.length).includes(ref), 'после слов человека нет индекса со ссылкой на запись').toBe(true);
+  expect(systemOf(first).includes(ref), 'индекс записей остался в системной подсказке').toBe(false);
   expect(
     (first?.tools ?? []).some((t) => JSON.stringify(t).includes('get_record')),
     'в запросе нет инструмента get_record',
@@ -2484,8 +2490,10 @@ test('Т07.01, Т07.03, Т07.11: у модели с инструментами �
   const toolResult = (second?.messages ?? []).filter((m) => m.role === 'tool').map((m) => messageText(m.content)).join('\n');
   expect(toolResult.includes(title), 'get_record не отдал запись (нет её названия)').toBe(true);
   expect(asked.text.includes(title), 'ответ после инструмента не опирается на запись').toBe(true);
-  const reply = agentReplies(await readAllMessages(page, chatId)).at(-1) as (Message & { memoryUsed?: Array<{ ref?: string; title?: string }> }) | undefined;
+  const stored = await readAllMessages(page, chatId);
+  const reply = agentReplies(stored).at(-1) as (Message & { memoryUsed?: Array<{ ref?: string; title?: string }> }) | undefined;
   expect(reply?.memoryUsed, 'у ответа нет memoryUsed с этой записью').toEqual([{ ref, title }]);
+  expect(textOf(stored.find((m) => m.role === 'person')!), 'индекс записан в сообщение человека').toBe(question);
   const entry = await oneNewEntryWhere(page, MEMORY_READ, seen, (e) => valueOf(e.change?.ref) === ref, 'чтение записи');
   expect(valueOf(entry.change?.result), 'memory.read: результат не found').toBe('found');
 });
@@ -4201,6 +4209,152 @@ test('Т14.02, Т04.25: на телефоне 390 px по-украински ц�
   } finally {
     await ctx.close();
   }
+});
+
+// --- Обрезанный ответ, одинаковое начало запроса, реже пересказ (3.24) ---
+// Договор — #256, 7945651940; решение тимлида 7945666177: поле cut вместо truncated. Объём — #197, 7945666543. Причины
+// остановки у Anthropic и Google и точное место метки кэша проверяют тесты разработчика на записанных ответах.
+
+test('Т05.24, Т02.12: ответ, оборванный поставщиком, не выдаётся за целый — у сообщения cut: предел длины или фильтр; целый и остановленный человеком — null; после перезагрузки признак на месте', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { conn } = await masterWithKey(page, browser);
+  const chatId = await createChatApi(page);
+  const expected: Array<[string, 'length' | 'filter' | null]> = [];
+  try {
+    for (const [reason, cut] of [[null, null], ['length', 'length'], ['content_filter', 'filter']] as const) {
+      stubA.finishWith(reason);
+      const res = await sendWithinLimit(page, chatId, marker(`конец ${reason ?? 'обычный'}`));
+      expect(res.status, `сообщение не отправлено (${res.text.slice(0, 200)})`).toBe(202);
+      const id = parse<Sent>(res).agent.id;
+      expect((await waitAgent(page, chatId, id)).status, `${reason}: ответ не завершён`).toBe('done');
+      const last = await browserFetch(page, messageUpdatesApi(chatId, id, 0));
+      expect(parse<{ status: string; cut?: unknown }>(last), `${reason}: в последнем ответе «что нового» не тот cut`).toMatchObject({ status: 'done', cut });
+      expected.push([id, cut]);
+    }
+  } finally {
+    stubA.finishWith(null);
+  }
+  expect((await putChatModel(page, chatId, conn.id, SLOW_MODEL)).status, 'модель чата не выбрана').toBe(200);
+  const sent = await sendWithinLimit(page, chatId, marker('остановлю'));
+  const stoppedId = parse<Sent>(sent).agent.id;
+  expect((await browserFetch(page, chatStopApi(chatId), { method: 'POST', ...json({}) })).status).toBe(200);
+  await expect.poll(async () => (await readAllMessages(page, chatId)).find((m) => m.id === stoppedId)?.status).toBe('stopped');
+  expected.push([stoppedId, null]);
+
+  await page.reload();
+  const all = await readAllMessages(page, chatId);
+  expect(agentReplies(all).map((m) => [m.id, m.cut]), 'после перезагрузки признак обрыва не тот').toEqual(expected);
+  expect(all.filter((m) => m.role === 'person').map((m) => m.cut), 'у сообщений человека есть признак обрыва').toEqual([null, null, null, null]);
+});
+
+test('Т02.07: два вопроса подряд дают одинаковое начало запроса — та же подсказка и те же инструменты, хотя к первому нашлась запись, а ко второму нет; индекс первого в переписку не попал', async ({ browser, page }) => {
+  test.setTimeout(60_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const word = `giraffe${rand()}`;
+  const ref = `thing:${await createThingApi(page, `Заметка ${word}`)}`;
+  const chatId = await createChatApi(page);
+  const since = stubA.completions().length;
+  const q1 = `Что известно про ${word}?`;
+  const q2 = `qx${rand()}`;
+  expect((await sendAndWait(page, chatId, q1)).status).toBe('done');
+  expect((await sendAndWait(page, chatId, q2)).status).toBe('done');
+  const [r1, r2] = answerCalls(stubA, since);
+  expect(r1?.raw.includes(ref), 'к первому вопросу запись не нашлась — сравнивать нечего').toBe(true);
+  // Ответ заглушки повторяет сказанное ей вместе с индексом, поэтому смотрим только сообщения человека.
+  expect(dialogOf(r2).filter((m) => m.role === 'user' && m.text.includes(ref)), 'индекс первого вопроса остался в запросе второго').toEqual([]);
+  expect(systemOf(r2), 'подсказка второго запроса отличается от первого').toBe(systemOf(r1));
+  expect((r1?.tools ?? []).some((t) => JSON.stringify(t).includes('get_record')), 'в запросе нет get_record').toBe(true);
+  expect(JSON.stringify(r2?.tools), 'инструменты второго запроса отличаются от первого').toBe(JSON.stringify(r1?.tools));
+  expect(dialogOf(r1).length, 'в первом запросе не одно сообщение').toBe(1);
+  expect(dialogOf(r1)[0]?.text.startsWith(q1), 'первое сообщение начинается не со слов человека').toBe(true);
+  expect(dialogOf(r2)[0], 'первое сообщение во втором запросе — не слова человека без индекса').toEqual({ role: 'user', text: q1 });
+});
+
+test('Т05.06, Т02.07: длинный чат пересказывается не после каждого ответа, а когда после пересказа снова накопилось; между пересказами начало запроса то же, ни одно сообщение не выпадает', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  await masterWithStub(page, browser, stubA, FAST_MODEL);
+  const chatId = await createChatApi(page);
+  const since = stubA.completions().length;
+  // 13 кругов по два сообщения около 4 000 знаков. Порог 60 000 — после 8-го круга; пересказ оставляет окно в 40 000,
+  // и до следующего порога нужно ещё три круга. По прежнему правилу пересказ шёл бы после каждого круга с 8-го.
+  const rounds = 13;
+  for (let i = 1; i <= rounds; i++) {
+    expect((await sendAndWait(page, chatId, `Круг-${i}-. ${'длинный текст для порога сжатия. '.repeat(130)}`.slice(0, 3_950))).status, `ответ круга ${i} не завершён`).toBe('done');
+    // Пересказ идёт после ответа; следующий вопрос — когда он закончен.
+    await expect.poll(() => stubA.completions().slice(since).every((c) => c.finished), { message: `круг ${i}: запрос к модели не закончился`, timeout: 15_000 }).toBe(true);
+  }
+  /** Номер сообщения чата (с 1) по кругу и роли. */
+  const place = (round: string | undefined, agent: boolean) => 2 * Number(round) - (agent ? 0 : 1);
+  let covered = 0;
+  let previous: StubCall | undefined;
+  let summaries = 0;
+  for (const call of stubA.completions().slice(since)) {
+    const dialog = dialogOf(call);
+    if (systemOf(call).startsWith(SUMMARY_SYSTEM_PREFIX)) {
+      summaries++;
+      for (const m of (dialog[0]?.text ?? '').matchAll(/^\[\d+\] (person|agent): .*?Круг-(\d+)-/gm)) covered = Math.max(covered, place(m[2], m[1] === 'agent'));
+      continue;
+    }
+    const places = dialog.map((m) => place(/Круг-(\d+)-/.exec(m.text)?.[1], m.role === 'assistant'));
+    expect(places, 'в запросе пропуск или нарушен порядок').toEqual(places.map((_, i) => places[0]! + i));
+    expect(places[0], 'сообщения между пересказом и перепиской выпали из запроса').toBeLessThanOrEqual(covered + 1);
+    if (previous && systemOf(previous) === systemOf(call)) {
+      const before = dialogOf(previous);
+      expect(dialog.slice(0, before.length), 'пересказ тот же, а начало переписки другое').toEqual(before);
+    }
+    previous = call;
+  }
+  expect(summaries, 'длинный чат ни разу не пересказан').toBeGreaterThanOrEqual(1);
+  expect(summaries, 'пересказ идёт чаще, чем копится порог').toBeLessThanOrEqual(3);
+});
+
+test('Т02.38: у сообщения, остановленного лимитом, в истории лимит на момент отказа — сумма, период, израсходованное; лимит подняли — снимок прежний, у остальных сообщений лимита нет', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { a } = await masterWithTwo(page, browser);
+  await setPrice(page, FAST_MODEL);
+  await setLimit(page, a, 1, 'лимит 1 µUSD');
+  const chatId = await createChatApi(page);
+  const text = marker('до лимита');
+  expect((await sendForLimit(page, chatId, text)).status, 'ответ до лимита не завершён').toBe('done');
+  await expect.poll(async () => (await limitOf(page, a))?.reached, { message: 'лимит не достигнут', timeout: 10_000 }).toBe(true);
+  const at = await limitOf(page, a);
+  const refused = await sendForLimit(page, chatId, marker('после лимита'));
+  expect(refused.status, 'ответ при достигнутом лимите не в состоянии «ошибка»').toBe('error');
+
+  const snapshot = { scope: 'connection', amount: 1, period: 'month', spent: fastCost(text), resetsAt: at?.resetsAt };
+  const limits = async () => (await readAllMessages(page, chatId)).map((m) => [m.role, m.errorReason ?? null, m.limit]);
+  const expected = [
+    ['person', null, null],
+    ['agent', null, null],
+    ['person', null, null],
+    ['agent', 'limit-reached', snapshot],
+  ];
+  expect(await limits(), 'в истории не тот лимит на момент отказа').toEqual(expected);
+  await setLimit(page, a, 1_000_000_000, 'лимит поднят');
+  expect((await limitOf(page, a))?.reached, 'после поднятия лимит всё ещё достигнут').toBe(false);
+  expect(await limits(), 'снимок старого сообщения изменился после поднятия лимита').toEqual(expected);
+});
+
+test('Т07.01, Т05.04: признак tools говорит, даёт ли Система модели память и инструменты, — в списке моделей, у модели по умолчанию и у чата; чат меняет его вместе с моделью', async ({ browser, page }) => {
+  test.setTimeout(60_000);
+  stubA.addModel(CLAUDE_STUB);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterWithKey(page, browser);
+  const models = parse<{ models: Array<{ id: string; tools?: boolean }> }>(await browserFetch(page, llmModelsApi(conn.id))).models;
+  const toolsOf = (id: string) => models.find((m) => m.id === id)?.tools;
+  expect({ claude: toolsOf(CLAUDE_STUB), gpt: toolsOf(GPT_STUB), generic: toolsOf(FAST_MODEL) }, 'в списке моделей не тот признак').toEqual({ claude: true, gpt: true, generic: false });
+
+  const defaultTools = async () => (await listConnections(page)).find((c) => c.id === conn.id) as (Connection & { defaultModelTools?: boolean | null }) | undefined;
+  expect((await defaultTools())?.defaultModelTools, 'модель по умолчанию неизвестного семейства — признак не false').toBe(false);
+  expect((await browserFetch(page, llmDefaultModelApi(conn.id), { method: 'PUT', ...json({ model: GPT_STUB }) })).status).toBe(200);
+  expect((await defaultTools())?.defaultModelTools, 'модель по умолчанию gpt — признак не true').toBe(true);
+
+  const chatId = await createChatApi(page);
+  const chatTools = async () => (parse<{ chats: Array<{ id: string; tools?: boolean | null }> }>(await browserFetch(page, CHATS_API)).chats.find((c) => c.id === chatId) ?? {}).tools;
+  expect(await chatTools(), 'чат отвечает моделью по умолчанию gpt — признак не true').toBe(true);
+  expect((await putChatModel(page, chatId, conn.id, FAST_MODEL)).status).toBe(200);
+  expect(await chatTools(), 'в чате выбрана модель неизвестного семейства — признак не false').toBe(false);
 });
 
 // ---------------------------------------------------------------------------------------------------------------

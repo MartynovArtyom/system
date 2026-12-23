@@ -110,6 +110,10 @@ export type Message = {
   role: string;
   status?: string;
   errorReason?: string | null;
+  /** Ответ оборван поставщиком: пределом длины или фильтром; иначе null (3.24). */
+  cut?: 'length' | 'filter' | null;
+  /** Лимит на момент отказа — только у limit-reached (3.24). */
+  limit?: Record<string, unknown> | null;
   text?: string;
   parts?: { type: string; text?: string }[];
 };
