@@ -536,6 +536,11 @@ function ConnectionRow({ c, status, models: loaded, roleBusy, roleError, onRole,
           <dd data-testid="llm-connection-model">{modelText}</dd>
         </div>
       </dl>
+      {c.defaultModelTools === false && (
+        <p className="hint" data-testid="llm-connection-no-tools">
+          {tr('llmNoTools')}
+        </p>
+      )}
       {status && (
         <p
           className={status.state === 'error' ? 'save-error' : 'hint'}

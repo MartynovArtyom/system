@@ -26,6 +26,7 @@ import {
   sendMessage,
   stopChat,
   type Agent,
+  type AnswerCut,
   type Chat,
   type ChatMessage,
   type ModelSource,
@@ -140,11 +141,13 @@ interface Msg {
   position: number;
   model: string | null;
   provider: string | null;
-  /** Лимит из ответа отправки (3.20): числа на момент отказа; scope — чей (3.21). */
+  /** Лимит на момент отказа: из ответа отправки (3.20) или из истории (3.24); scope — чей (3.21). */
   limit?: ChatLimit;
   /** Записи памяти, использованные в ответе (3.13), и созданные в нём агенты (3.14) — экран 3.23. */
   memoryUsed?: { ref: string; title: string }[];
   agentsCreated?: { id: string; name: string }[];
+  /** Ответ оборван у поставщика (3.27). */
+  cut?: AnswerCut;
   /** Событие Системы вместо текста (4.2) и когда оно случилось. */
   event?: SystemEvent;
   createdAt?: string;
@@ -163,6 +166,8 @@ const toMsg = (m: ChatMessage): Msg => ({
   ...(m.memoryUsed ? { memoryUsed: m.memoryUsed } : {}),
   ...(m.agentsCreated ? { agentsCreated: m.agentsCreated } : {}),
   ...(m.event ? { event: m.event } : {}),
+  ...(m.limit ? { limit: m.limit } : {}),
+  ...(m.cut ? { cut: m.cut } : {}),
   createdAt: m.createdAt,
 });
 
@@ -725,6 +730,8 @@ function ChatPane({
               status: u.status,
               error: u.errorReason,
               model: u.model ?? m.model,
+              ...(u.cut ? { cut: u.cut } : {}),
+              ...(u.limit ? { limit: u.limit } : {}),
             }));
             if (u.status !== "streaming") break;
           } catch (err) {
@@ -1130,14 +1137,10 @@ function ChatPane({
           <MessageView
             key={m.id}
             m={m}
-            last={m.id === lastAgentId}
             onSwitch={
               m.id === lastAgentId ? () => setPickerOpen(true) : undefined
             }
-            historyLimit={
-              m.id === lastAgentId && !m.limit ? limitOf(m, chat, conns) : null
-            }
-            sharedConn={m.id === lastAgentId && chatConnShared(chat, conns)}
+            canRaise={m.id === lastAgentId && canRaiseLimit(m, chat, conns)}
             focus={m.id === focusId}
           />
         ))}
@@ -1254,66 +1257,41 @@ function NotCreatedNotice({ master }: { master: boolean }): ReactNode {
 /** Причины, при которых рядом предлагается сменить модель (#211 7918635107 п. 4; при interrupted — нет). */
 const SWITCH_REASONS: readonly string[] = [...PROVIDER_REASONS, "limit-reached"];
 
+/** Подключение, которым чат отвечает сейчас: своё у чата или основное. Удалено — null (не подставлять основное). */
+function chatConn(chat: Chat, conns: LlmConnection[]): LlmConnection | null {
+  if (chat.connectionMissing) return null;
+  if (chat.connectionId) return conns.find((c) => c.id === chat.connectionId) ?? null;
+  return conns.find((c) => c.role === "main") ?? null;
+}
+
 /**
- * Лимит подключения, которое ответило сообщением из истории (3.20, решение 7923488898 п. 4): у сообщения записаны
- * только поставщик и модель, поэтому подключение — своё у чата или основное, и только если поставщик и модель
- * совпадают. Подключение чата удалено — не подставлять основное: только причина.
+ * «Поднять лимит» у ответа, остановленного лимитом (3.27, решение 7945878196 п. 2): только пока лимит исчерпан и
+ * сейчас, и только у своего подключения — лимит выданного меняет владелец (3.21). Лимит подняли или начался новый
+ * период — кнопки нет. Отвечает модель агента — её подключение в чате не приходит: берутся свои того же поставщика.
  */
-export function limitOf(
-  m: { provider: string | null; model: string | null },
+export function canRaiseLimit(
+  m: { provider: string | null; limit?: ChatLimit | null },
   chat: Chat | null,
   conns: LlmConnection[] | null,
-): ChatLimit | null {
-  const c = chatConn(chat, conns);
-  if (!chat || !c) return null;
-  const model = chat.connectionId ? chat.model : c.defaultModel;
-  if (c.provider !== m.provider || model !== m.model || !c.limit) return null;
-  // Выданное другим (3.21, #224 7926599136 п. 3): в списке — лимит человека; общий лимит получатель в истории не
-  // видит, поэтому строка — только если исчерпан свой.
-  if (c.shared) return c.limit.reached ? { ...c.limit, scope: "person" } : null;
-  return { ...c.limit, scope: "connection" };
-}
-
-/** Подключение чата: своё у чата или основное. Подключение чата удалено — null (не подставлять основное). */
-function chatConn(chat: Chat | null, conns: LlmConnection[] | null): LlmConnection | null {
-  if (!chat || !conns || chat.connectionMissing) return null;
-  const own = chat.connectionId ? conns.find((c) => c.id === chat.connectionId) : null;
-  if (chat.connectionId && !own) return null;
-  return own ?? conns.find((x) => x.role === "main") ?? null;
-}
-
-/**
- * Поднять лимит здесь нечего (3.21): чат идёт через выданное другим подключение (лимит меняет владелец) или своих
- * подключений нет вовсе (например, право на выданное забрали). Список ещё не пришёл — как в 3.20.
- */
-export const chatConnShared = (chat: Chat | null, conns: LlmConnection[] | null): boolean =>
-  conns !== null && (Boolean(chatConn(chat, conns)?.shared) || !conns.some((c) => !c.shared));
-
-/**
- * «Поднять лимит» — только у своего подключения (3.21, решение 7926605817): лимит общий (scope connection) с суммой.
- * Лимита не знаем — по подключению чата: у выданного кнопки нет.
- */
-export function canRaiseLimit(limit: ChatLimit | null | undefined, sharedConn: boolean): boolean {
-  if (limit) return (limit.scope ?? "connection") === "connection" && limit.amount !== null && !sharedConn;
-  return !sharedConn;
+): boolean {
+  if (!chat || !conns) return false;
+  if (m.limit && ((m.limit.scope ?? "connection") !== "connection" || m.limit.amount === null)) return false;
+  const answering =
+    chat.modelSource === "agent" ? conns.filter((c) => c.provider === m.provider) : [chatConn(chat, conns)];
+  return answering.some((c) => c !== null && !c.shared && c.limit?.reached === true);
 }
 
 function MessageView({
   m,
-  last,
   onSwitch,
-  historyLimit,
-  sharedConn = false,
+  canRaise,
   focus = false,
 }: {
   m: Msg;
-  last: boolean;
   /** Только у последнего ответа агента: открыть выбор модели. */
   onSwitch?: (() => void) | undefined;
-  /** Лимит из списка подключений — для сообщения из истории (числа текущие). */
-  historyLimit: ChatLimit | null;
-  /** Подключение чата выдано другим человеком (3.21). */
-  sharedConn?: boolean;
+  /** Последний ответ, и лимит, который его остановил, исчерпан до сих пор: рядом «Поднять лимит». */
+  canRaise: boolean;
   /** Сообщение, к которому перешли из журнала (3.16): подсвечено. */
   focus?: boolean;
 }): ReactNode {
@@ -1359,6 +1337,11 @@ function MessageView({
           {tr("chatTyping")}
         </p>
       )}
+      {agent && m.cut && m.status !== "streaming" && (
+        <p className="hint" data-testid="chat-message-cut" data-cut={m.cut}>
+          {tr(m.cut === "filter" ? "chatCutFilter" : "chatCutLength")}
+        </p>
+      )}
       {agent && m.status === "stopped" && (
         <p className="hint">{tr("chatStopped")}</p>
       )}
@@ -1372,18 +1355,11 @@ function MessageView({
           {tr(`chatError_${reason}`)}
         </p>
       )}
-      {reason === "limit-reached" && last && (m.limit ?? historyLimit) && (
-        <ChatLimitLine
-          limit={(m.limit ?? historyLimit) as ChatLimit}
-          history={!m.limit}
-        />
-      )}
-      {((reason === "limit-reached" && last) ||
+      {reason === "limit-reached" && m.limit && <ChatLimitLine limit={m.limit} />}
+      {((reason === "limit-reached" && canRaise) ||
         (reason && onSwitch && SWITCH_REASONS.includes(reason))) && (
         <div className="chat-message-actions">
-          {reason === "limit-reached" &&
-            last &&
-            canRaiseLimit(m.limit ?? historyLimit, sharedConn) && (
+          {reason === "limit-reached" && canRaise && (
             <Link to={MODELS_PATH} testId="chat-message-raise-limit">
               {tr("chatRaiseLimit")}
             </Link>
@@ -1617,6 +1593,11 @@ function ChatModelBar({
           </button>
         )}
       </div>
+      {chat.tools === false && (
+        <p className="hint" data-testid="chat-model-no-tools">
+          {tr("chatNoTools")}
+        </p>
+      )}
       {missing && (
         <p className="notice" role="alert" data-testid="chat-model-missing">
           {tr("chatModelMissing")}
