@@ -4,7 +4,7 @@ import type { AttachmentPart } from './attachments.js';
 import type { FileCall, FileToolResult } from './file-tools.js';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHandler } from './app.js';
 import { buildRequest, FILE_IS_DATA, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_NOT_UPLOADED, FILE_READABLE, FILE_REFUSED, SUMMARY_MARK, SUMMARY_OUTPUT_UNITS } from './prompt.js';
 import { NO_TASK_AT_WORK, TASK_CALLS_PER_ANSWER, TOO_MANY_TASK_CALLS } from './task.js';
@@ -1514,6 +1514,93 @@ describe('лимит трат на подключение (3.9, договор #
     expect(body.limit).toMatchObject({ spent: 10, amount: 2 });
   });
 
+  describe('расход прошлого ответа ещё пишется (3.33, Т02.16)', () => {
+    async function restart(more: Partial<Parameters<typeof createChatRoutes>[0]>): Promise<void> {
+      await new Promise<void>((r) => server.close(() => r()));
+      chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, pollWaitMs: POLL_MS, flushMs: FLUSH_MS, ...more });
+      server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
+      await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+      base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    }
+
+    /** Учёт, который пишется, только когда отпустят; ответ при этом уже показан законченным. */
+    async function answeredNotRecorded(saveWaitMs: number): Promise<{ chatId: string; release: () => void }> {
+      await restart({ saveWaitMs });
+      let release = (): void => undefined;
+      const gate = new Promise<void>((r) => (release = r));
+      const real = models.record.bind(models);
+      models.record = async (actor, entry) => {
+        await gate;
+        await real(actor, entry);
+      };
+      const chatId = await newChat();
+      const first = await send(chatId, 'Дорогой вопрос');
+      expect((await readAll(chatId, first.agent.id)).last.status).toBe('done');
+      expect(models.recorded).toHaveLength(0);
+      return { chatId, release };
+    }
+
+    it.each(['в тот же чат', 'в другой чат того же человека'])('второе сообщение сразу после дорогого ответа, %s: ждёт учёта и получает limit-reached; к модели не уходит', async (where) => {
+      models.limit = { amount: 2, period: 'month' };
+      models.cost = 5;
+      const { chatId, release } = await answeredNotRecorded(2_000);
+      const to = where === 'в тот же чат' ? chatId : await newChat();
+      setTimeout(release, 150);
+      const second = (await (await post(ALICE, `/api/chats/${to}/messages`, { text: 'Ещё' })).json()) as { agent: { errorReason?: string }; limit?: { spent: number } };
+      expect(second.agent.errorReason).toBe('limit-reached');
+      expect(second.limit).toMatchObject({ spent: 5 });
+      expect(models.requests).toHaveLength(1);
+    });
+
+    it('учёт не записался в срок — 503, сообщение не сохранено и к модели не ушло; записался — чат снова отвечает', async () => {
+      models.limit = { amount: 100, period: 'month' };
+      const { chatId, release } = await answeredNotRecorded(100);
+      const before = store.messages.length;
+      const refused = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'Ещё' });
+      expect([refused.status, await refused.json()]).toEqual([503, { error: 'unavailable' }]);
+      expect(store.messages.length).toBe(before);
+      expect(models.requests).toHaveLength(1);
+      release();
+      await chats.idle();
+      expect((await send(chatId, 'Ещё')).agent.status).toBe('streaming');
+      await chats.idle();
+    });
+
+    it('лимита нет — учёта не ждём', async () => {
+      const { chatId, release } = await answeredNotRecorded(100);
+      expect((await send(chatId, 'Ещё')).agent.status).toBe('streaming');
+      release();
+      await chats.idle();
+    });
+
+    it('другое подключение — другой лимит: учёта не ждём', async () => {
+      models.limit = { amount: 100, period: 'month' };
+      const { release } = await answeredNotRecorded(100);
+      const other = await newChat();
+      Object.assign(must(store.chats.find((c) => c.id === other)), { connectionId: 'conn-a', model: 'model-a' });
+      expect((await send(other, 'Ещё')).agent.status).toBe('streaming');
+      release();
+      await chats.idle();
+    });
+
+    it('уведомление об ответе ещё пишется, а расход уже учтён — ждать нечего', async () => {
+      models.limit = { amount: 100, period: 'month' };
+      models.delayMs = 60;
+      let away = 0;
+      let release = (): void => undefined;
+      const telling = new Promise<void>((r) => (release = r));
+      const answerFinished = vi.fn(() => telling);
+      await restart({ saveWaitMs: 300, now: () => Date.now() + away, notifications: { answerFinished, limitReached: async () => undefined } as unknown as Notifications });
+      const chatId = await newChat();
+      await send(chatId, 'Вопрос');
+      away = WATCH_GRACE_MS + 1;
+      await vi.waitFor(() => expect(answerFinished).toHaveBeenCalled());
+      expect((await send(chatId, 'Ещё')).agent.status).toBe('streaming');
+      release();
+      await chats.idle();
+    });
+  });
+
   it('модель без цены на подключении с лимитом: отправка 409 no-price, ничего не сохраняется; выбор в чате — 400', async () => {
     models.limit = { amount: 100, period: 'month' };
     models.priced = false;
@@ -1643,13 +1730,13 @@ let memory: FakeMemory;
 let ahead = 0;
 
 /** Пересобрать сервер чата с памятью (beforeEach строит без неё). */
-async function withMemory(): Promise<void> {
+async function withMemory(more: { saveWaitMs?: number } = {}): Promise<void> {
   memory = new FakeMemory();
   queued = [];
   sinces = [];
   ahead = 0;
   await new Promise<void>((r) => server.close(() => r()));
-  chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, memory, queuePrevious: async (a, since) => void (queued.push(a.id), sinces.push(since)), now: () => Date.now() + ahead, pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
+  chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, memory, queuePrevious: async (a, since) => void (queued.push(a.id), sinces.push(since)), now: () => Date.now() + ahead, pollWaitMs: POLL_MS, flushMs: FLUSH_MS, ...more });
   server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -1692,7 +1779,7 @@ async function seedLong(chatId: string, count: number, size: number, fact: strin
 }
 
 describe('прежние чаты и один пересказ за раз (3.25; Т05.24, Т07.01)', () => {
-  beforeEach(withMemory);
+  beforeEach(() => withMemory());
   const stop = async (chatId: string) => expect((await post(ALICE, `/api/chats/${chatId}/stop`, {})).status).toBe(200);
   /** since — когда создан новый чат; обычно позже всего, что написано. */
   const runPrevious = (since = new Date(Date.now() + 1_000)) => chats.summarizePrevious(ALICE_ACTOR, since, new AbortController().signal);
@@ -1754,6 +1841,32 @@ describe('прежние чаты и один пересказ за раз (3.25
     expect(models.requests).toEqual([]);
     await run({ since: new Date(Date.now() + 1_000).toISOString() });
     expect(summaryRequests()).toHaveLength(1);
+  });
+
+  it.each([
+    ['дописался — прежний чат на пороге считается', 150, ['alice']],
+    ['не записался в срок — считается то, что есть', Infinity, []],
+  ] as const)('последний ответ показан законченным, а в базу ещё пишется (3.33): %s; создание чата не ждёт', async (_name, ms, expected) => {
+    await withMemory({ saveWaitMs: 400 });
+    const real = store.updateMessage.bind(store);
+    let release = (): void => undefined;
+    const never = new Promise<void>((r) => (release = r));
+    store.updateMessage = async (actor, id, patch) => {
+      if (patch.status !== undefined) await (ms === Infinity ? never : sleep(ms));
+      return real(actor, id, patch);
+    };
+    const chatId = await claudeChat();
+    await seedLong(chatId, PREVIOUS_CHATS.minMessages - 2, 100, 'поставщик — Nordwind');
+    const sent = await send(chatId);
+    await readAll(chatId, sent.agent.id);
+    expect(must(store.messages.find((m) => m.id === sent.agent.id)).status).toBe('streaming');
+    const asked = vi.spyOn(memory, 'chatsToSummarize');
+    await claudeChat();
+    expect(asked).not.toHaveBeenCalled();
+    await until(() => asked.mock.results.length > 0);
+    await sleep(5);
+    expect(queued).toEqual(expected);
+    release();
   });
 
   it('новый чат: задание одно на человека и только если есть что пересказать', async () => {
@@ -2158,7 +2271,7 @@ describe('неполный ответ: cut (3.24, З5; Т05.24, Т02.12)', () =>
 });
 
 describe('память чата: пересказ длинного чата (Т05.06, Т05.26)', () => {
-  beforeEach(withMemory);
+  beforeEach(() => withMemory());
 
   it('пересказа нет — запасной путь до ответа; факт из начала доходит до модели', async () => {
     const chatId = await claudeChat();
