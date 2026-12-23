@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { Browser, Page } from '@playwright/test';
+import type { Browser, Locator, Page } from '@playwright/test';
 import { expect, test } from '../../support/test';
 import { browserFetch, type BrowserResponse } from '../stage1/support/browser-api';
 import { ensureInstalled } from '../stage1/support/install';
@@ -7,8 +7,9 @@ import { invitedPerson, masterPage, signInAsInvitedUser } from '../stage1/suppor
 import { CATEGORIES_API, THINGS_API } from '../stage2/support/paths';
 import { createChatApi, ensurePersonalKey, json, parse } from '../stage3/support/llm';
 import { docx, pdf } from './support/documents';
-import { uploadOk, uploadToBase, type Uploaded } from './support/files';
+import { TELLS, thingPage, uploadOk, uploadToBase, type Uploaded } from './support/files';
 import { allowUpload, idOf } from './support/roles';
+import { eicar } from './support/threats';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -390,5 +391,225 @@ test('Т16.48: в коробке у документа пять подтипов
     expect((await documentSubtypes(page)).find((s) => s.code === code)?.names, 'переименование не видно другому').toEqual({ en: `Memo ${m}`, uk: `Нотатка ${m}` });
     expect(await kindOf(master, file.id), 'после переименования вещь потеряла подтип').toEqual({ type: 'document', subtype: code });
     expect((await browserFetch(master, `${SUBTYPES_API}/${code}`, { method: 'DELETE' })).status, 'подтип можно удалить').toBe(405);
+  });
+});
+
+// --- Экран «База знаний» и читалка (5.12) ---
+// Экраны, метки и перечень (а)–(к) — #279, 7952103763; решение тимлида — 7952121974. Роль без права на загрузку — в
+// roles.spec.ts, сообщение чата — в stage3/chat.spec.ts. Запертое личное сервера проверено в two-installs (5.11), здесь
+// экран получает тот же ответ подменой. Пометка «5.12».
+
+const KNOWLEDGE = '/home/knowledge';
+const READER = `${KNOWLEDGE}/read`;
+const rowOf = (page: Page, id: string): Locator => page.locator(`[data-testid="base-item"][data-id="${id}"]`);
+
+async function openKnowledge(page: Page): Promise<void> {
+  await page.goto(KNOWLEDGE);
+  await expect(page.getByTestId('screen-knowledge'), 'нет экрана «База знаний»').toBeVisible({ timeout: 15_000 });
+}
+
+async function findOnScreen(page: Page, words: string): Promise<void> {
+  await openKnowledge(page);
+  await page.getByTestId('base-search').fill(words);
+  await page.getByTestId('base-search-submit').click();
+}
+
+/** Файл уже в базе и разобран. */
+async function ready(page: Page, name: string, bytes: Buffer | string): Promise<Uploaded> {
+  const file = await put(page, name, bytes);
+  await textReady(page, file);
+  return file;
+}
+
+/** Открыть документ в читалке и вернуть его область. */
+async function read(page: Page, id: string): Promise<Locator> {
+  await page.goto(`${READER}/${id}`);
+  const doc = page.getByTestId('reader-doc');
+  await expect(doc, 'документ в читалке не открылся').toBeVisible({ timeout: 15_000 });
+  return doc;
+}
+
+const noSideScroll = async (page: Page, what: string) =>
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), `${what}: страница шире экрана, есть боковая прокрутка`).toBeLessThanOrEqual(1);
+
+test('Т04.05, Т16.09: файл загружают в базу на экране с категорией и видимостью — он в списке и открывается; пойманный проверкой просто «не загрузился», о проверке ни слова', async ({ browser, page }) => {
+  await withPeople(browser, page, async (master) => {
+    const w = word();
+    const into = await category(master, `Экран: загрузка ${w}`);
+    await openKnowledge(master);
+    await master.getByTestId('base-upload').click();
+    await expect(master.getByTestId('base-upload-form'), 'окно загрузки не открылось').toBeVisible();
+    await master.getByTestId('base-upload-input').setInputFiles({ name: `Договор ${w}.txt`, mimeType: 'text/plain', buffer: Buffer.from('условия') });
+    await master.locator(`[data-testid="base-upload-category"][data-id="${into}"]`).check();
+    await master.getByTestId('base-upload-visibility').selectOption('hidden');
+    await master.getByTestId('base-upload-submit').click();
+    await expect(master.getByTestId('base-upload-done'), 'не сказано, что файл в базе').toBeVisible({ timeout: 60_000 });
+    const [made] = (await search(master, { q: w })).items;
+    expect(made, 'файл лёг в базу не так, как выбрано на экране').toMatchObject({ title: `Договор ${w}.txt`, categoryIds: [into], visibility: 'hidden' });
+    await master.getByTestId('base-upload-open').click();
+    await expect(master, 'загруженное открылось не на своей странице').toHaveURL(new RegExp(`${thingPage(made!.id)}$`));
+    await expect(master.locator('body'), 'на странице вещи нет её названия').toContainText(`Договор ${w}.txt`);
+
+    await openKnowledge(master);
+    await expect(rowOf(master, made!.id), 'загруженного нет в списке без слов').toBeVisible({ timeout: 15_000 });
+
+    // Загружает не Мастер: для него пойманное и обычный сбой неразличимы (Т17.24).
+    await openKnowledge(page);
+    await page.getByTestId('base-upload').click();
+    await page.getByTestId('base-upload-input').setInputFiles({ name: `Пойманный ${w}.txt`, mimeType: 'text/plain', buffer: eicar() });
+    await page.getByTestId('base-upload-submit').click();
+    await expect(page.getByTestId('base-upload-error'), 'пойманный файл: нет «не загрузился»').toBeVisible({ timeout: 60_000 });
+    expect(await page.locator('body').innerText(), 'на экране сказано о проверке').not.toMatch(TELLS);
+  });
+});
+
+test('Т04.03, Т11.23, Т16.38: слово из текста находит файл с отрывком; закрытую вещь видно только названием, с пометкой и просьбой о доступе; скрытой нет даже по точному названию', async ({ browser, page }) => {
+  await withPeople(browser, page, async (master) => {
+    const [w, inside] = [word(), word()];
+    const own = await ready(page, `Смета ${w}.txt`, `Плитка ${inside} по списку`);
+    const closed = await ready(master, `Закрытый ${w}.txt`, `внутри ${inside}`);
+    await patch(master, closed.id, { visibility: 'public' });
+    const hidden = await ready(master, `Скрытый ${w}.txt`, 'внутри');
+    await patch(master, hidden.id, { visibility: 'hidden' });
+
+    await findOnScreen(page, inside);
+    await expect(rowOf(page, own.id).getByTestId('base-item-snippet'), 'в отрывке нет найденного слова').toContainText(inside, { timeout: 15_000 });
+    await expect(page.getByTestId('base-item'), 'по слову из текста найдено и закрытое').toHaveCount(1);
+
+    await findOnScreen(page, w);
+    await expect(rowOf(page, closed.id), 'закрытая вещь не найдена по названию').toHaveAttribute('data-access', 'false', { timeout: 15_000 });
+    await expect(rowOf(page, closed.id).getByTestId('base-item-closed'), 'нет пометки «закрыто»').toBeVisible();
+    await expect(rowOf(page, closed.id).getByTestId('base-item-snippet'), 'у закрытой вещи показан отрывок').toHaveCount(0);
+    await expect(rowOf(page, own.id), 'своя вещь помечена закрытой').toHaveAttribute('data-access', 'true');
+    await expect(rowOf(page, hidden.id), 'найдена скрытая вещь').toHaveCount(0);
+    await rowOf(page, closed.id).getByTestId('base-item-link').click();
+    await expect(page.getByTestId('no-access'), 'закрытая вещь ведёт не на «нет доступа»').toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId('access-ask'), 'нельзя попросить доступ').toBeVisible();
+
+    await findOnScreen(page, hidden.name);
+    await expect(page.getByTestId('base-empty'), 'точное название скрытой вещи: не «ничего не нашлось»').toHaveAttribute('data-reason', 'nothing', { timeout: 15_000 });
+    await expect(page.getByTestId('base-item'), 'точное название скрытой вещи что-то нашло').toHaveCount(0);
+  });
+});
+
+test('Т16.35, Т16.37: отбор на экране по типу, подтипу и категории с подкатегорией; вещь без категории находится по типу; «Назад» возвращает тот же отбор, «Сбросить» — всё', async ({ browser, page }) => {
+  await withPeople(browser, page, async (master) => {
+    const w = word();
+    const top = await category(master, `Экран: отбор ${w}`);
+    const sub = await category(master, `Экран: вложенная ${w}`, top);
+    const report = await ready(master, `Report ${w}.txt`, 'без слов о типе');
+    const plain = await ready(master, `Кошторис ${w}.txt`, 'без слов о типе');
+    await patch(master, plain.id, { categoryIds: [sub] });
+    const other = await artifact(master, `Запись ${w}`, { categoryIds: [top] });
+    const ids = async () => (await master.getByTestId('base-item').evaluateAll((all) => all.map((e) => e.getAttribute('data-id')))).sort();
+    const shown = (expected: string[], what: string) => expect.poll(ids, { message: `${what}: на экране не те вещи`, timeout: 15_000 }).toEqual([...expected].sort());
+    const field = (name: string) => master.getByTestId(`base-filter-${name}`);
+
+    await findOnScreen(master, w);
+    await shown([report.id, plain.id, other], 'без отбора');
+    await field('type').selectOption('document');
+    await shown([report.id, plain.id], 'тип «документ», одна из вещей без категории');
+    await field('subtype').selectOption('report');
+    await shown([report.id], 'подтип «отчёт»');
+    await rowOf(master, report.id).getByTestId('base-item-link').click();
+    await expect(master.getByTestId('screen-knowledge'), 'вещь не открылась').toHaveCount(0, { timeout: 15_000 });
+    await master.goBack();
+    await shown([report.id], 'после «Назад»');
+    await expect(field('type'), 'после «Назад» отбор сброшен').toHaveValue('document');
+    await expect(field('subtype'), 'после «Назад» подтип сброшен').toHaveValue('report');
+
+    await findOnScreen(master, w);
+    await field('category').selectOption(top);
+    await shown([plain.id, other], 'категория с подкатегорией');
+    await field('category').selectOption(sub);
+    await shown([plain.id], 'подкатегория');
+    await field('from').fill(date(2));
+    await expect(master.getByTestId('base-empty'), 'отбор ничего не дал: не сказано').toHaveAttribute('data-reason', 'nothing', { timeout: 15_000 });
+    await master.getByTestId('base-reset').click();
+    await expect(field('category'), '«Сбросить» оставило категорию').toHaveValue('');
+    await expect(field('from'), '«Сбросить» оставило дату').toHaveValue('');
+    await expect(master.getByTestId('base-item').first(), 'после «Сбросить» список пуст').toBeVisible({ timeout: 15_000 });
+  });
+});
+
+test('Т04.04, Т04.34, Т16.03: документ стоит в разделе читалки по своему подтипу, а без подходящего — в «Других документах», и читается — видны источник, дата и автор; PDF на широком экране файлом, на телефоне текстом, а скан — «прочитать не получилось»; DOCX текстом', async ({ browser, page }) => {
+  await withPeople(browser, page, async (master) => {
+    const [w, inside] = [word(), word()];
+    const { email } = await invitedPerson(browser);
+    const rule = await ready(page, `Регламент ${w}.txt`, `Порядок ${inside}`);
+    const report = await ready(page, `Report ${w}.docx`, docx(`Totals ${inside}`));
+    const book = await ready(page, `Sales book ${w}.pdf`, pdf(`Chapter ${inside}`));
+    const scan = await put(page, `Скан ${w}.pdf`, pdf(' '));
+    await expect.poll(async () => parse<Item>(await card(page, scan.id)).text, { message: 'скан не обработан', timeout: 60_000, intervals: [1_000, 3_000] }).not.toBe('pending');
+
+    await page.goto(READER);
+    await expect(page.getByTestId('screen-reader'), 'читалка не открылась').toBeVisible({ timeout: 15_000 });
+    const section = (code: string) => page.locator(`[data-testid="reader-section"][data-code="${code}"]`);
+    const item = (id: string) => page.locator(`[data-testid="reader-item"][data-id="${id}"]`);
+    for (const code of ['regulation', 'procedure', 'book', 'article']) await expect(section(code), `нет раздела ${code}`).toHaveCount(1);
+    await section('procedure').click();
+    await expect(item(rule.id), 'регламент стоит в «Процедурах»').toHaveCount(0);
+    await section('regulation').click();
+    await expect(item(rule.id), 'регламента нет в своём разделе').toBeVisible({ timeout: 15_000 });
+    // «Отчёт» среди четырёх разделов не значится: место — «Другие документы» (Т04.34; #279, 7964692284).
+    await section('other').click();
+    await expect(item(report.id), 'документа без своего раздела нет в «Других документах»').toBeVisible({ timeout: 15_000 });
+    await expect(item(rule.id), 'регламент стоит и в «Других документах»').toHaveCount(0);
+    await section('regulation').click();
+    await item(rule.id).click();
+    const doc = page.getByTestId('reader-doc');
+    await expect(doc.getByTestId('reader-text'), 'документ не читается').toContainText(inside, { timeout: 15_000 });
+    const meta = page.getByTestId('reader-meta');
+    await expect(meta, 'над документом не сказано, откуда он').toContainText(/base|баз/i);
+    await expect(meta, 'над документом нет даты').toContainText(String(new Date().getFullYear()));
+
+    await expect(await read(page, book.id), 'PDF на широком экране').toHaveAttribute('data-view', 'pdf');
+    await expect(page.getByTestId('reader-frame'), 'PDF не показан файлом').toBeVisible();
+    await expect(await read(page, report.id), 'DOCX показан не текстом').toHaveAttribute('data-view', 'text');
+    await expect(page.getByTestId('reader-text'), 'текста DOCX нет').toContainText(inside);
+    // Своё подписано «вы», чужое — автором.
+    await read(master, rule.id);
+    await expect(master.getByTestId('reader-meta'), 'над чужим документом нет автора').toContainText(email);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(await read(page, book.id), 'PDF на телефоне').toHaveAttribute('data-view', 'text');
+    await expect(page.getByTestId('reader-text'), 'текста PDF нет').toContainText(inside);
+    await expect(await read(page, scan.id), 'скан без текста').toHaveAttribute('data-view', 'none');
+    await expect(page.getByTestId('reader-download'), 'скан нельзя скачать').toBeVisible();
+  });
+});
+
+test('Т04.03: личное заперто — на экране сказано, что по нему не искали, а рабочее находится', async ({ browser, page }) => {
+  await withPeople(browser, page, async () => {
+    const w = word();
+    const file = await put(page, `Рабочий ${w}.txt`, 'текст');
+    await openKnowledge(page);
+    await expect(page.getByTestId('base-personal'), 'хранилище открыто, а сказано обратное').toHaveCount(0);
+    await page.route(/\/api\/base\?/, async (route) => {
+      const res = await route.fetch();
+      await route.fulfill({ response: res, json: { ...((await res.json()) as object), personal: 'locked' } });
+    });
+    await findOnScreen(page, w);
+    await expect(page.getByTestId('base-personal'), 'не сказано, что по личному не искали').toHaveAttribute('data-state', 'locked', { timeout: 15_000 });
+    await expect(rowOf(page, file.id), 'рабочий файл не показан').toBeVisible();
+  });
+});
+
+test('Т04.03, Т04.04: на телефоне 390 px по-украински список, загрузка и читалка — без боковой прокрутки', async ({ browser, page }) => {
+  await withPeople(browser, page, async () => {
+    const file = await ready(page, `Регламент ${word()} ${'дуже-довга-назва-без-пробілів-'.repeat(4)}.txt`, `${'довгийрядокбезпробілів'.repeat(20)}`);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.route('**/api/me', async (route) => {
+      const res = await route.fetch();
+      await route.fulfill({ response: res, json: { ...((await res.json()) as object), language: 'uk' } });
+    });
+    await openKnowledge(page);
+    await expect.poll(() => page.evaluate(() => document.documentElement.lang), { message: 'страница не по-украински' }).toBe('uk');
+    await expect(rowOf(page, file.id), 'файла нет в списке').toBeVisible({ timeout: 15_000 });
+    await noSideScroll(page, 'список');
+    await page.getByTestId('base-upload').click();
+    await expect(page.getByTestId('base-upload-form')).toBeVisible();
+    await noSideScroll(page, 'загрузка');
+    await expect(await read(page, file.id)).toHaveAttribute('data-view', 'text');
+    await noSideScroll(page, 'читалка');
   });
 });

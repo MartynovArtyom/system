@@ -1470,3 +1470,20 @@ test('Т10.20: правка и откат скилла стоят в журна�
     for (const text of [one, two]) expect(JSON.stringify(entries).includes(text), 'в журнале текст скилла').toBe(false);
   });
 });
+
+// Экран «База знаний» (5.12, #279, 7952103763 п. 5 (а)); остальное — в base.spec.ts. Пометка «5.12».
+test('Т11.17, Т11.18, Т04.05: кнопка «Загрузить» в «Базе знаний» есть только у роли с правом на файлы', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, person, personId }) => {
+    const role = await createRole(master, `экран загрузки ${rand()}`, { upload: ['record'] });
+    await assignRole(master, personId, role.id);
+    for (const [upload, count] of [
+      [['record'], 0],
+      [['file'], 1],
+    ] as Array<[string[], number]>) {
+      await setAccess(master, role.id, { upload });
+      await openScreen(person, '/home/knowledge', 'screen-knowledge');
+      await expect(person.getByTestId('base-search'), 'поиска нет').toBeVisible();
+      await expect(person.getByTestId('base-upload'), `загрузка роли ${upload.join()}: кнопка «Загрузить»`).toHaveCount(count);
+    }
+  });
+});
