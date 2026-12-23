@@ -6,10 +6,13 @@
 // Карточка 3.20 (#217): лимит трат у строки — llm-limits.tsx.
 // Карточка 3.21 (#224 7926599136): блок «Кому дано» у своих — llm-shares.tsx; выданное другим — в том же списке,
 // только чтение ключа, модели и лимита человека; право забрали — строка уходит с пояснением llm-connection-gone.
+// Карточка 3.32 (#299 7966385383; Т02.45–Т02.48): поставщика узнаёт сервер по ключу или адресу, не узнал — вопрос «чей это
+// ключ»; после ключа сервер сам ставит среднюю модель, человек меняет её тут же или вписывает имя.
 // Ключ поставщика живёт только в поле формы до отправки: после неё поле пустое, на экране — лишь последние 4 знака.
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
   ApiError,
+  autoLlmDefaultModel,
   checkLlmConnection,
   createLlmConnection,
   deleteLlmConnection,
@@ -18,15 +21,17 @@ import {
   NotSignedIn,
   putLlmDefaultModel,
   putLlmRole,
+  type KnownProvider,
+  type AddedLlmConnection,
   type LlmConnection,
   type LlmModel,
-  type LlmProvider,
   type LlmRole,
   type LlmStoreState,
 } from './api';
 import { useApp } from './app-context';
 import { LOGIN_PATH } from './auth/screens';
 import type { Key } from './i18n';
+import { MODEL_NAME_MAX, modelName } from './model-name';
 import { Link } from './layout';
 import { LimitControls } from './llm-limits';
 import { SharesBlock } from './llm-shares';
@@ -58,10 +63,15 @@ export const LLM_ERRORS = [
   'address-refused',
   'address-unresolved',
   'no-price',
+  'provider-unknown',
+  'address-needed',
   'failed',
 ] as const;
 export type LlmError = (typeof LLM_ERRORS)[number];
 const PROVIDER_REASONS: readonly string[] = ['bad-key', 'no-funds', 'model-unavailable', 'rate-limited', 'provider-unavailable', 'other'];
+
+/** Причина, с которой сохранено подключение без списка моделей (3.31). */
+const reasonError = (reason: string): LlmError => (LLM_ERRORS.includes(reason as LlmError) ? (reason as LlmError) : 'failed');
 
 /** Ответ сервера → причина. Всё, чего нет в договоре (сеть, journal-unavailable, 404), — failed. */
 export function llmError(err: unknown): LlmError {
@@ -76,7 +86,12 @@ export function llmError(err: unknown): LlmError {
   if (err.status === 403) return 'forbidden';
   if (
     err.status === 400 &&
-    (err.code === 'bad-request' || err.code === 'provider-not-supported' || err.code === 'address-refused' || err.code === 'address-unresolved')
+    (err.code === 'bad-request' ||
+      err.code === 'provider-not-supported' ||
+      err.code === 'address-refused' ||
+      err.code === 'address-unresolved' ||
+      err.code === 'provider-unknown' ||
+      err.code === 'address-needed')
   )
     return err.code;
   return 'failed';
@@ -110,10 +125,12 @@ function badBaseUrl(raw: string, systemRight: boolean): boolean {
 }
 
 /** Поле формы, которое не принято: то, что видно без сервера (пустое, короткий ключ), сервер проверяет так же сам. */
-export type AddField = 'provider' | 'name' | 'key' | 'baseUrl';
-export function localAddError(input: { provider: LlmProvider; name: string; key: string; baseUrl: string }, systemRight = true): AddField | null {
-  if (input.provider === 'openai-compatible' && badBaseUrl(input.baseUrl, systemRight)) return 'baseUrl';
-  if (input.name.trim() === '') return 'name';
+export type AddField = 'key' | 'baseUrl';
+export function localAddError(input: { key: string; baseUrl: string }, systemRight = true): AddField | null {
+  const address = input.baseUrl.trim() !== '';
+  if (address && badBaseUrl(input.baseUrl, systemRight)) return 'baseUrl';
+  // Модель по своему адресу может работать без ключа (Т02.45).
+  if (input.key === '' && address) return null;
   if (input.key.length < MIN_KEY || /\s/.test(input.key)) return 'key';
   return null;
 }
@@ -139,12 +156,14 @@ export function LlmConnectionsTab(): ReactNode {
   const [load, setLoad] = useState<Load>({ state: 'loading' });
   const [status, setStatus] = useState<Record<string, Status>>({});
   const [saved, setSaved] = useState<string | null>(null);
-  const [modelError, setModelError] = useState<{ id: string; error: LlmError } | null>(null);
+  const [modelError, setModelError] = useState<{ id: string; error: LlmError; list?: true } | null>(null);
   const [confirm, setConfirm] = useState<LlmConnection | null>(null);
   const [models, setModels] = useState<Record<string, Models>>({});
   const [roleBusy, setRoleBusy] = useState<string | null>(null);
   const [roleErr, setRoleErr] = useState<{ id: string; error: RoleError } | null>(null);
   const [gone, setGone] = useState<string[]>([]);
+  /** Модель поставила Система, человек её ещё не менял. */
+  const [auto, setAuto] = useState<string | null>(null);
 
   /**
    * Новый список с сервера. Выданная строка, которой в нём больше нет, — владелец забрал право: пояснение над списком
@@ -221,7 +240,44 @@ export function LlmConnectionsTab(): ReactNode {
     if (store) setLoad((prev) => (prev.state === 'ready' ? { ...prev, store } : prev));
   }, []);
 
-  /** Проверка ключа и список моделей (Т02.29): одна кнопка, тот же путь сразу после добавления. */
+  const replaceRow = (c: LlmConnection): void =>
+    setLoad((prev) => (prev.state === 'ready' ? { ...prev, list: prev.list.map((x) => (x.id === c.id ? c : x)) } : prev));
+
+  /** Список получен, модель поставила Система (Т02.45, Т02.48). */
+  const settledModels = (c: LlmConnection, list: LlmModel[]): void => {
+    setModels((m) => ({ ...m, [c.id]: { state: 'ready', list } }));
+    replaceRow(c);
+    setAuto(c.defaultModel === null ? null : c.id);
+    setStatus((s) => ({ ...s, [c.id]: { state: 'ok' } }));
+  };
+
+  /** «Проверить ключ», пока модели по умолчанию нет: одним запросом проверка, список и средняя модель. */
+  const activate = async (id: string): Promise<void> => {
+    setStatus((s) => ({ ...s, [id]: { state: 'checking' } }));
+    setSaved(null);
+    setModelError(null);
+    try {
+      const r = await autoLlmDefaultModel(id);
+      settledModels(r.connection, r.models);
+    } catch (err) {
+      if (signedOut(err)) return;
+      const error = llmError(err);
+      setStore(error);
+      setStatus((s) => ({ ...s, [id]: { state: 'error', error } }));
+    }
+  };
+
+  /** Подключение сохранено: строка первой, со списком моделей или с причиной, почему его нет. */
+  const added = (r: AddedLlmConnection): void => {
+    const c = r.connection;
+    setLoad((prev) => (prev.state === 'ready' ? { ...prev, list: [c, ...prev.list.filter((x) => x.id !== c.id)] } : prev));
+    setSaved(null);
+    setModelError(null);
+    if (r.models) settledModels(c, r.models);
+    else setStatus((s) => ({ ...s, [c.id]: { state: 'error', error: reasonError(r.reason) } }));
+  };
+
+  /** Проверка ключа и список моделей (Т02.29) кнопкой у строки. */
   const check = useCallback(
     async (id: string): Promise<void> => {
       setStatus((s) => ({ ...s, [id]: { state: 'checking' } }));
@@ -258,7 +314,7 @@ export function LlmConnectionsTab(): ReactNode {
       if (signedOut(err)) return;
       const error = llmError(err);
       setStore(error);
-      setModelError({ id, error });
+      setModelError({ id, error, list: true });
     }
   };
 
@@ -284,15 +340,15 @@ export function LlmConnectionsTab(): ReactNode {
     }
   };
 
-  const replaceRow = (c: LlmConnection): void =>
-    setLoad((prev) => (prev.state === 'ready' ? { ...prev, list: prev.list.map((x) => (x.id === c.id ? c : x)) } : prev));
-
   const chooseModel = async (id: string, model: string | null): Promise<void> => {
     setSaved(null);
     setModelError(null);
     try {
       replaceRow(await putLlmDefaultModel(id, model));
+      setAuto((a) => (a === id ? null : a));
       setSaved(id);
+      // Имя вписано: «списка нет» больше не мешает.
+      setStatus((s) => (s[id]?.state === 'error' && s[id].error === 'model-unavailable' ? Object.fromEntries(Object.entries(s).filter(([k]) => k !== id)) : s));
     } catch (err) {
       if (signedOut(err)) return;
       const error = llmError(err);
@@ -346,8 +402,9 @@ export function LlmConnectionsTab(): ReactNode {
               onRole={(r) => void chooseRole(c.id, r)}
               onOpenModels={() => void loadModels(c.id)}
               saved={saved === c.id}
-              modelError={modelError?.id === c.id ? modelError.error : null}
-              onCheck={() => void check(c.id)}
+              modelError={modelError?.id === c.id ? modelError : null}
+              auto={auto === c.id}
+              onCheck={() => void (c.defaultModel === null ? activate(c.id) : check(c.id))}
               onModel={(m) => void chooseModel(c.id, m)}
               onDelete={() => setConfirm(c)}
               onList={applyList}
@@ -357,10 +414,7 @@ export function LlmConnectionsTab(): ReactNode {
       )}
       {store === 'open' && (
         <AddForm
-          onAdded={(c) => {
-            setLoad((prev) => (prev.state === 'ready' ? { ...prev, list: [c, ...prev.list.filter((x) => x.id !== c.id)] } : prev));
-            void check(c.id);
-          }}
+          onAdded={added}
           onStore={setStore}
         />
       )}
@@ -399,8 +453,23 @@ function StoreStep({ store }: { store: Exclude<LlmStoreState, 'open'> }): ReactN
   );
 }
 
-function providerLabel(p: LlmProvider): Key {
-  return `llmProvider_${p}`;
+/** Поставщики на языке OpenAI, которых сервер узнаёт сам (#298 7963403819): в базе у них только адрес. */
+const COMPATIBLE_NAMES: Readonly<Record<string, string>> = {
+  'openrouter.ai': 'OpenRouter',
+  'api.groq.com': 'Groq',
+  'api.deepseek.com': 'DeepSeek',
+  'api.mistral.ai': 'Mistral',
+};
+
+/** Кого узнала Система: имя поставщика; у своего адреса — его хост. У выданного другим адреса нет — общее слово. */
+export function vendorText(c: Pick<LlmConnection, 'provider' | 'baseUrl'>, tr: (k: Key) => string): string {
+  if (c.provider !== 'openai-compatible' || c.baseUrl === null) return tr(`llmProvider_${c.provider}`);
+  try {
+    const { host, hostname } = new URL(c.baseUrl);
+    return COMPATIBLE_NAMES[hostname] ?? host;
+  } catch {
+    return tr('llmProvider_openai-compatible');
+  }
 }
 
 interface RowProps {
@@ -412,28 +481,33 @@ interface RowProps {
   onRole: (role: LlmRole) => void;
   onOpenModels: () => void;
   saved: boolean;
-  modelError: LlmError | null;
+  modelError: { error: LlmError; list?: true } | null;
+  auto: boolean;
   onCheck: () => void;
   onModel: (model: string | null) => void;
   onDelete: () => void;
   onList: (r: { store: LlmStoreState; connections: LlmConnection[] }) => void;
 }
 
-function ConnectionRow({ c, status, models: loaded, roleBusy, roleError, onRole, onOpenModels, saved, modelError, onCheck, onModel, onDelete, onList }: RowProps): ReactNode {
+function ConnectionRow({ c, status, models: loaded, roleBusy, roleError, onRole, onOpenModels, saved, modelError, auto, onCheck, onModel, onDelete, onList }: RowProps): ReactNode {
   const { tr } = useApp();
   const models = loaded?.state === 'ready' ? loaded.list : null;
   // Выбор виден сразу: до подгрузки в нём одна текущая модель. Модель, которой нет в списке поставщика,
   // остаётся видна как выбранная, а не теряется молча.
   const current = c.defaultModel ? [{ id: c.defaultModel, name: c.defaultModel }] : [];
   const options = models ? (c.defaultModel && !models.some((m) => m.id === c.defaultModel) ? [...current, ...models] : models) : current;
-  const modelName = c.defaultModel ? (models?.find((m) => m.id === c.defaultModel)?.name ?? c.defaultModel) : tr('llmModelNone');
+  const modelText = c.defaultModel ? (models?.find((m) => m.id === c.defaultModel)?.name ?? c.defaultModel) : tr('llmModelNone');
   const role = roleOf(c);
   const shared = Boolean(c.shared);
+  const keyless = c.keyLast4 === null && !shared;
+  const [typing, setTyping] = useState(false);
+  // Списка нет, а модель ещё не выбрана: имя можно вписать сразу (Т02.47).
+  const noList = !c.defaultModel && ((status?.state === 'error' && PROVIDER_REASONS.includes(status.error)) || models?.length === 0);
   return (
     <li className="llm-row" data-testid="llm-connection" data-id={c.id} data-provider={c.provider} data-role={role} data-shared={shared ? 'true' : 'false'}>
       <div className="llm-head">
         <strong data-testid="llm-connection-name">{c.name}</strong>
-        <span data-testid="llm-connection-provider">{tr(providerLabel(c.provider))}</span>
+        <span data-testid="llm-connection-provider">{vendorText(c, tr)}</span>
         {role !== 'none' && (
           <span className={`llm-role ${role}`} data-testid="llm-connection-role" data-role={role}>
             {tr(role === 'main' ? 'llmRoleMain' : 'llmRoleSecondary')}
@@ -454,12 +528,12 @@ function ConnectionRow({ c, status, models: loaded, roleBusy, roleError, onRole,
         {!shared && (
           <div>
             <dt>{tr('llmKeyLabel')}</dt>
-            <dd data-testid="llm-connection-key">••••{c.keyLast4}</dd>
+            <dd data-testid="llm-connection-key">{keyText(c, tr)}</dd>
           </div>
         )}
         <div>
           <dt>{tr('llmModelLabel')}</dt>
-          <dd data-testid="llm-connection-model">{modelName}</dd>
+          <dd data-testid="llm-connection-model">{modelText}</dd>
         </div>
       </dl>
       {status && (
@@ -470,7 +544,7 @@ function ConnectionRow({ c, status, models: loaded, roleBusy, roleError, onRole,
           data-state={status.state}
           data-error={status.state === 'error' ? status.error : undefined}
         >
-          {status.state === 'checking' ? tr('llmChecking') : status.state === 'ok' ? tr('llmOk') : tr(`llmError_${status.error}`)}
+          {status.state === 'checking' ? tr(keyless ? 'llmCheckingNoKey' : 'llmChecking') : status.state === 'ok' ? tr(keyless ? 'llmOkNoKey' : 'llmOk') : tr(listErrorKey(status.error, keyless))}
         </p>
       )}
       {/* Модель выданного меняет владелец: у получателя только текст выше. */}
@@ -494,14 +568,32 @@ function ConnectionRow({ c, status, models: loaded, roleBusy, roleError, onRole,
           {loaded?.state === 'loading' && <span className="hint">{tr('llmModelsLoading')}</span>}
         </label>
       )}
+      {!shared && auto && (
+        <p className="hint" role="status" data-testid="llm-connection-model-auto">
+          {tr('llmModelAuto')}
+        </p>
+      )}
+      {!shared &&
+        (typing || noList ? (
+          <ModelNameForm
+            onSave={(name) => {
+              setTyping(false);
+              onModel(name);
+            }}
+          />
+        ) : (
+          <button type="button" data-testid="llm-connection-model-manual" onClick={() => setTyping(true)}>
+            {tr('modelManual')}
+          </button>
+        ))}
       {saved && (
         <p role="status" className="hint" data-testid="llm-connection-model-saved">
           {tr('llmModelSaved')}
         </p>
       )}
       {modelError && (
-        <p role="alert" className="save-error" data-testid="llm-connection-model-error" data-error={modelError}>
-          {tr(`llmError_${modelError}`)}
+        <p role="alert" className="save-error" data-testid="llm-connection-model-error" data-error={modelError.error}>
+          {tr(modelError.list ? listErrorKey(modelError.error, keyless) : `llmError_${modelError.error}`)}
         </p>
       )}
       {roleError && (
@@ -530,7 +622,7 @@ function ConnectionRow({ c, status, models: loaded, roleBusy, roleError, onRole,
         {!shared && (
           <>
             <button type="button" data-testid="llm-connection-check" disabled={status?.state === 'checking'} onClick={onCheck}>
-              {tr('llmCheck')}
+              {tr(keyless ? 'llmCheckNoKey' : 'llmCheck')}
             </button>
             <button type="button" data-testid="llm-connection-delete" onClick={onDelete}>
               {tr('llmDelete')}
@@ -542,20 +634,62 @@ function ConnectionRow({ c, status, models: loaded, roleBusy, roleError, onRole,
   );
 }
 
-function AddForm({ onAdded, onStore }: { onAdded: (c: LlmConnection) => void; onStore: (e: LlmError) => void }): ReactNode {
+/** Последние знаки ключа; подключение по одному адресу — без ключа (Т02.45). */
+const keyText = (c: LlmConnection, tr: (k: Key) => string): string => (c.keyLast4 === null ? tr('llmKeyNone') : `••••${c.keyLast4}`);
+
+/** Отказ на запросе списка моделей: о модели говорить рано, её ещё не выбирали; без ключа и винить нечего, кроме его отсутствия. */
+const listErrorKey = (error: LlmError, keyless: boolean): Key =>
+  error === 'model-unavailable' ? 'llmNoList' : error === 'bad-key' && keyless ? 'llmNeedsKey' : `llmError_${error}`;
+
+/** Имя модели руками (Т02.47): есть она у поставщика или нет, скажет первый ответ в чате. */
+function ModelNameForm({ onSave }: { onSave: (name: string) => void }): ReactNode {
+  const { tr } = useApp();
+  const [value, setValue] = useState('');
+  const [bad, setBad] = useState(false);
+  const save = (e: FormEvent): void => {
+    e.preventDefault();
+    const name = modelName(value);
+    setBad(name === null);
+    if (name !== null) onSave(name);
+  };
+  return (
+    <form noValidate className="llm-model-name" onSubmit={save}>
+      <label className="field">
+        {tr('modelName')}
+        <input
+          data-testid="llm-connection-model-name"
+          type="text"
+          autoComplete="off"
+          autoCapitalize="none"
+          spellCheck={false}
+          maxLength={MODEL_NAME_MAX}
+          aria-invalid={bad}
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+        />
+        <span className={bad ? 'save-error' : 'hint'}>{tr(bad ? 'modelNameBad' : 'modelNameHint')}</span>
+      </label>
+      <button type="submit" data-testid="llm-connection-model-name-save">
+        {tr('llmModelNameSave')}
+      </button>
+    </form>
+  );
+}
+
+function AddForm({ onAdded, onStore }: { onAdded: (r: AddedLlmConnection) => void; onStore: (e: LlmError) => void }): ReactNode {
   const { tr, me } = useApp();
-  // «Совместимый с OpenAI» у всех: публичный https; частный адрес числом — только с правом «Система» (3.6, 7909152402).
-  const providers: LlmProvider[] = ['anthropic', 'openai', 'google', 'openai-compatible'];
-  const [provider, setProvider] = useState<LlmProvider>('anthropic');
   const [baseUrl, setBaseUrl] = useState('');
   const [name, setName] = useState('');
   const [key, setKey] = useState('');
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<{ error: LlmError; field?: string } | null>(null);
+  const [error, setError] = useState<{ error: LlmError; field?: string; text?: Key } | null>(null);
+  /** Вопрос «чей это ключ»: ключ ещё никуда не ушёл и остаётся в поле. */
+  const [whose, setWhose] = useState<readonly KnownProvider[] | null>(null);
+  const address = useRef<HTMLInputElement>(null);
 
-  const submit = async (e: FormEvent): Promise<void> => {
-    e.preventDefault();
-    const field = localAddError({ provider, name, key, baseUrl }, me.canOpenSystem);
+  const send = async (provider?: string): Promise<void> => {
+    const field = localAddError({ key, baseUrl }, me.canOpenSystem);
+    setWhose(null);
     if (field) {
       setError({ error: 'bad-request', field });
       return;
@@ -563,82 +697,121 @@ function AddForm({ onAdded, onStore }: { onAdded: (c: LlmConnection) => void; on
     setBusy(true);
     setError(null);
     try {
-      const c = await createLlmConnection({
-        provider,
-        name: name.trim(),
-        key,
-        ...(provider === 'openai-compatible' ? { baseUrl: baseUrl.trim() } : {}),
+      const made = await createLlmConnection({
+        ...(key !== '' ? { key } : {}),
+        ...(baseUrl.trim() !== '' ? { baseUrl: baseUrl.trim() } : {}),
+        ...(name.trim() !== '' ? { name: name.trim() } : {}),
+        ...(provider !== undefined ? { provider } : {}),
       });
-      setName('');
       setKey('');
+      setName('');
       setBaseUrl('');
-      onAdded(c);
+      onAdded(made);
     } catch (err) {
       if (signedOut(err)) return;
       const code = llmError(err);
+      if (code === 'provider-unknown') {
+        setWhose((err as ApiError).providers ?? []);
+        return;
+      }
       onStore(code);
-      const field = err instanceof ApiError && err.field ? err.field : code.startsWith('address-') ? 'baseUrl' : undefined;
-      setError(field && (code === 'bad-request' || code.startsWith('address-')) ? { error: code, field } : { error: code });
+      if (code === 'bad-key') {
+        // Ничего не сохранено (3.31): ключ вводят заново, адрес и название на месте.
+        setKey('');
+        setError({ error: code, field: 'key', text: listErrorKey(code, key === '') });
+        return;
+      }
+      const refusedField = err instanceof ApiError && err.field ? err.field : code.startsWith('address-') ? 'baseUrl' : undefined;
+      setError(refusedField && (code === 'bad-request' || code.startsWith('address-')) ? { error: code, field: refusedField } : { error: code });
     } finally {
       setBusy(false);
     }
   };
 
+  /** «Другой»: ключ без адреса отправлять некуда, просим адрес. */
+  const other = (): void => {
+    setWhose(null);
+    setError({ error: 'address-needed', field: 'baseUrl' });
+    address.current?.focus();
+  };
+
   const fieldText = (f: string | undefined): Key | null =>
-    f === 'baseUrl' ? (me.canOpenSystem ? 'llmField_baseUrl' : 'llmField_baseUrlPublic') : f === 'provider' || f === 'name' || f === 'key' ? `llmField_${f}` : null;
-  const errorKey: Key | null = error ? (error.error === 'bad-request' ? (fieldText(error.field) ?? 'llmError_bad-request') : `llmError_${error.error}`) : null;
+    f === 'baseUrl' ? (me.canOpenSystem ? 'llmField_baseUrl' : 'llmField_baseUrlPublic') : f === 'name' || f === 'key' ? `llmField_${f}` : null;
+  const errorKey: Key | null = error ? (error.text ?? (error.error === 'bad-request' ? (fieldText(error.field) ?? 'llmError_bad-request') : `llmError_${error.error}`)) : null;
 
   return (
     <section className="block llm-add" data-testid="llm-add">
       <h2>{tr('llmAddTitle')}</h2>
-      <form noValidate onSubmit={(e) => void submit(e)}>
+      <form
+        noValidate
+        onSubmit={(e) => {
+          e.preventDefault();
+          void send();
+        }}
+      >
         <fieldset disabled={busy}>
           <label className="field">
-            {tr('llmProviderLabel')}
-            <select
-              data-testid="llm-add-provider"
-              value={provider}
-              onChange={(e) => {
-                setProvider(e.target.value as LlmProvider);
-                setError(null);
-              }}
-            >
-              {providers.map((p) => (
-                <option key={p} value={p}>
-                  {tr(providerLabel(p))}
-                </option>
-              ))}
-            </select>
-          </label>
-          {provider === 'openai-compatible' && (
-            <label className="field">
-              {tr('llmBaseUrl')}
-              <input
-                data-testid="llm-add-base-url"
-                type="url"
-                inputMode="url"
-                autoComplete="off"
-                required
-                value={baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
-              />
-              <span className="hint">{tr(me.canOpenSystem ? 'llmBaseUrlHint' : 'llmBaseUrlHintPublic')}</span>
-            </label>
-          )}
-          <label className="field">
-            {tr('llmName')}
-            <input data-testid="llm-add-name" type="text" autoComplete="off" required maxLength={100} value={name} onChange={(e) => setName(e.target.value)} />
-          </label>
-          <label className="field">
             {tr('llmKey')}
-            <input data-testid="llm-add-key" type="password" autoComplete="off" required value={key} onChange={(e) => setKey(e.target.value)} />
+            <input
+              data-testid="llm-add-key"
+              type="password"
+              autoComplete="off"
+              value={key}
+              onChange={(e) => {
+                setKey(e.target.value);
+                setWhose(null);
+              }}
+            />
             <span className="hint">{tr('llmKeyHint')}</span>
+          </label>
+          <label className="field">
+            {tr('llmBaseUrlOptional')}
+            <input
+              ref={address}
+              data-testid="llm-add-base-url"
+              type="url"
+              inputMode="url"
+              autoComplete="off"
+              value={baseUrl}
+              onChange={(e) => {
+                setBaseUrl(e.target.value);
+                setWhose(null);
+              }}
+            />
+            <span className="hint">
+              {tr('llmBaseUrlWhen')} {tr(me.canOpenSystem ? 'llmBaseUrlHint' : 'llmBaseUrlHintPublic')}
+            </span>
+          </label>
+          <label className="field">
+            {tr('llmNameOptional')}
+            <input data-testid="llm-add-name" type="text" autoComplete="off" maxLength={100} value={name} onChange={(e) => setName(e.target.value)} />
           </label>
           <button type="submit" className="primary" data-testid="llm-add-save">
             {tr('llmAdd')}
           </button>
         </fieldset>
       </form>
+      {busy && (
+        <p className="hint" role="status" data-testid="llm-add-checking">
+          {tr(key === '' ? 'llmCheckingNoKey' : 'llmChecking')}
+        </p>
+      )}
+      {whose && (
+        <div className="llm-whose" role="group" aria-labelledby="llm-whose-title" data-testid="llm-add-whose">
+          <h3 id="llm-whose-title">{tr('llmWhose')}</h3>
+          <p className="hint">{tr('llmWhoseText')}</p>
+          <div className="actions">
+            {whose.map((p) => (
+              <button key={p.id} type="button" data-testid={`llm-add-whose-${p.id}`} onClick={() => void send(p.id)}>
+                {p.name}
+              </button>
+            ))}
+            <button type="button" data-testid="llm-add-whose-other" onClick={other}>
+              {tr('llmWhoseOther')}
+            </button>
+          </div>
+        </div>
+      )}
       {error && errorKey && (
         <p role="alert" className="save-error" data-testid="llm-add-error" data-error={error.error} data-field={error.field}>
           {tr(errorKey)}
@@ -689,7 +862,7 @@ function DeleteConfirm({
       <section className="dialog" role="dialog" aria-modal="true" aria-labelledby="llm-delete-title" data-testid="llm-delete-confirm">
         <h2 id="llm-delete-title">{tr('llmDeleteTitle')}</h2>
         <p>
-          <strong>{c.name}</strong> · {tr(providerLabel(c.provider))} · ••••{c.keyLast4}
+          <strong>{c.name}</strong> · {vendorText(c, tr)} · {keyText(c, tr)}
         </p>
         <p className="hint">{tr('llmDeleteText')}</p>
         {error && (

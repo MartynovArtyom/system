@@ -191,6 +191,13 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .llm-facts dt { color: var(--text-muted); }
 .llm-facts dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); }
 .llm-actions { margin-top: 8px; flex-wrap: wrap; }
+.llm-model-name { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: flex-start; margin: 0 0 12px; }
+.llm-model-name .field { margin: 0; flex: 1 1 260px; }
+.llm-model-name button { margin-top: 26px; }
+.llm-whose { max-width: 640px; padding: 16px; margin: 16px 0; background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius-m); }
+.llm-whose h3 { margin: 0; font-size: var(--fs-l); }
+.llm-whose .actions { flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.llm-whose .actions button { min-height: 44px; }
 .llm .field select, .llm .field input { width: 100%; box-sizing: border-box; }
 .llm fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
 /* 3.20: лимит трат у подключения, справка цен, таблица цен Э84 (на телефоне таблица листается внутри себя). */

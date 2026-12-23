@@ -15,8 +15,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 import { ApiError, type LlmConnection, type LlmLimit, type LlmPrice, type LlmShare, type LlmStoreState } from './api';
-import { entry } from './i18n';
-import { LLM_ERRORS, llmError, localAddError, ROLE_ERRORS, roleError } from './llm-connections';
+import { entry, type Key } from './i18n';
+import { LLM_ERRORS, llmError, localAddError, ROLE_ERRORS, roleError, vendorText } from './llm-connections';
+import { modelName } from './model-name';
 import { REVOKE_ERRORS, revokeError, SHARE_ADD_ERRORS, shareAddError, SHARES_ERRORS, sharesError } from './llm-shares';
 import { dollarsText, LIMIT_ERRORS, limitError, parseDollars, PRICE_ERRORS, priceError, priceFromDraft, usd, type PriceDraft } from './llm-limits';
 import { launchWarmBrowser } from './test-browser';
@@ -68,26 +69,47 @@ describe('подключения к моделям: причина отказа'
     expect(roleError(new Error('network'))).toBe('failed');
   });
 
-  it('без сервера видно: нет адреса у «совместимого», пустое название, короткий ключ или ключ с пробелом', () => {
-    const ok = { provider: 'anthropic' as const, name: 'Работа', key: 'sk-12345678', baseUrl: '' };
+  it('без сервера видно: нет ни ключа, ни адреса; короткий ключ или с пробелом; адрес не https (Т02.45)', () => {
+    const ok = { key: 'sk-12345678', baseUrl: '' };
     expect(localAddError(ok)).toBeNull();
-    expect(localAddError({ ...ok, provider: 'openai-compatible' })).toBe('baseUrl');
-    // Адрес «совместимого»: без права «Система» — только https; с правом — ещё http (адрес своей сети числом).
-    const compat = { ...ok, provider: 'openai-compatible' as const };
-    expect(localAddError({ ...compat, baseUrl: 'https://api.example.com/v1' }, false)).toBeNull();
-    expect(localAddError({ ...compat, baseUrl: 'http://api.example.com/v1' }, false)).toBe('baseUrl');
-    expect(localAddError({ ...compat, baseUrl: 'http://10.0.0.5:8000/v1' }, true)).toBeNull();
-    expect(localAddError({ ...compat, baseUrl: 'ftp://example.com' }, true)).toBe('baseUrl');
-    expect(localAddError({ ...compat, baseUrl: 'https://user:pw@example.com/v1' }, true)).toBe('baseUrl');
-    expect(localAddError({ ...compat, baseUrl: 'не адрес' }, true)).toBe('baseUrl');
-    expect(localAddError({ ...ok, name: '  ' })).toBe('name');
-    expect(localAddError({ ...ok, key: 'short' })).toBe('key');
-    expect(localAddError({ ...ok, key: 'sk-1234 5678' })).toBe('key');
+    expect(localAddError({ key: '', baseUrl: '' })).toBe('key');
+    expect(localAddError({ key: 'short', baseUrl: '' })).toBe('key');
+    expect(localAddError({ key: 'sk-1234 5678', baseUrl: '' })).toBe('key');
+    // Модель по своему адресу — и без ключа; но начатый ключ должен быть годным.
+    expect(localAddError({ key: '', baseUrl: 'https://api.example.com/v1' }, false)).toBeNull();
+    expect(localAddError({ key: 'short', baseUrl: 'https://api.example.com/v1' }, false)).toBe('key');
+    // Без права «Система» — только https; с правом — ещё http (адрес своей сети числом).
+    expect(localAddError({ ...ok, baseUrl: 'http://api.example.com/v1' }, false)).toBe('baseUrl');
+    expect(localAddError({ ...ok, baseUrl: 'http://10.0.0.5:8000/v1' }, true)).toBeNull();
+    expect(localAddError({ ...ok, baseUrl: 'ftp://example.com' }, true)).toBe('baseUrl');
+    expect(localAddError({ ...ok, baseUrl: 'https://user:pw@example.com/v1' }, true)).toBe('baseUrl');
+    expect(localAddError({ ...ok, baseUrl: 'не адрес' }, true)).toBe('baseUrl');
+  });
+
+  it('кого узнала Система: имя поставщика, у известных совместимых — по адресу, у своего адреса — хост', () => {
+    const tr = (k: Key): string => entry(k).en;
+    expect(vendorText({ provider: 'google', baseUrl: null }, tr)).toBe('Google Gemini');
+    expect(vendorText({ provider: 'openai-compatible', baseUrl: 'https://openrouter.ai/api/v1' }, tr)).toBe('OpenRouter');
+    expect(vendorText({ provider: 'openai-compatible', baseUrl: 'https://api.deepseek.com' }, tr)).toBe('DeepSeek');
+    expect(vendorText({ provider: 'openai-compatible', baseUrl: 'http://10.0.0.5:8000/v1' }, tr)).toBe('10.0.0.5:8000');
+    expect(vendorText({ provider: 'openai-compatible', baseUrl: null }, tr)).toBe(entry('llmProvider_openai-compatible').en);
+  });
+
+  it('имя модели руками: видимая латиница без пробелов, до 200 знаков; пробелы по краям срезаются', () => {
+    expect(modelName('  vendor/model-1:free ')).toBe('vendor/model-1:free');
+    for (const bad of ['', '  ', 'две модели', 'a b', 'модель', 'x'.repeat(201)]) expect(modelName(bad)).toBeNull();
   });
 });
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 const KEY = 'test-provider-key-Hk3Vx8Qw';
+/** Ключ вида Anthropic (выдуманный): сервер узнаёт его сам. */
+const ANT_KEY = 'sk-ant-test-Hk3Vx8Qw';
+const WHOSE = [
+  { id: 'anthropic', name: 'Anthropic' },
+  { id: 'openai', name: 'OpenAI' },
+  { id: 'deepseek', name: 'DeepSeek' },
+];
 let outDir: string;
 let server: Server;
 let base: string;
@@ -110,7 +132,7 @@ afterAll(async () => {
 
 interface Fail {
   status: number;
-  body: Record<string, string>;
+  body: Record<string, unknown>;
 }
 
 /** Адреса подключений по договору #184: список, добавление, проверка, модели, модель по умолчанию, удаление. */
@@ -120,7 +142,7 @@ class FakeLlm {
   requests: { method: string; path: string; body: unknown }[] = [];
   /** Отказ на следующие запросы данного вида. */
   fail: Partial<
-    Record<'create' | 'check' | 'models' | 'model' | 'delete' | 'role' | 'limit' | 'prices' | 'price' | 'shares' | 'grant' | 'revoke' | 'shareLimit', Fail>
+    Record<'create' | 'auto' | 'check' | 'models' | 'model' | 'delete' | 'role' | 'limit' | 'prices' | 'price' | 'shares' | 'grant' | 'revoke' | 'shareLimit', Fail>
   > = {};
   /** Выдачи по подключениям (3.10) и люди установки по почте. */
   shares: Record<string, LlmShare[]> = {};
@@ -136,6 +158,11 @@ class FakeLlm {
   /** Задержка ответа на проверку, мс: чтобы увидеть «проверяем». */
   checkDelay = 0;
   seq = 0;
+  createDelay = 0;
+  models = [
+    { id: 'stub-fast', name: 'Stub fast' },
+    { id: 'stub-slow', name: 'stub-slow' },
+  ];
 
   async attach(context: BrowserContext): Promise<void> {
     await context.route(/\/api\/me\/llm-connections(\/.*)?$/, (route) => this.handle(route));
@@ -243,21 +270,30 @@ class FakeLlm {
     this.requests.push({ method, path, body });
     if (path === '' && method === 'GET') return this.json(route, 200, { store: this.store, connections: this.list });
     if (path === '' && method === 'POST') {
+      if (this.createDelay) await new Promise((ok) => setTimeout(ok, this.createDelay));
       if (this.fail.create) return this.json(route, this.fail.create.status, this.fail.create.body);
-      const key = String(body?.['key']);
+      // Кого узнаёт сервер (3.31): назван → адрес → вид ключа → вопрос.
+      const key = typeof body?.['key'] === 'string' ? body['key'] : '';
+      const url = typeof body?.['baseUrl'] === 'string' ? body['baseUrl'] : body?.['provider'] === 'deepseek' ? 'https://api.deepseek.com' : null;
+      const named = body?.['provider'] === 'deepseek' ? undefined : body?.['provider'];
+      const provider = named ?? (url ? 'openai-compatible' : key.startsWith('sk-ant-') ? 'anthropic' : key.startsWith('AIza') ? 'google' : null);
+      if (provider === null) return this.json(route, 400, { error: 'provider-unknown', field: 'provider', providers: WHOSE });
       const c: LlmConnection = {
         id: `00000000-0000-4000-8000-${String(++this.seq).padStart(12, '0')}`,
-        provider: body?.['provider'] as LlmConnection['provider'],
-        name: String(body?.['name']),
-        baseUrl: typeof body?.['baseUrl'] === 'string' ? body['baseUrl'] : null,
-        keyLast4: key.slice(-4),
+        provider: provider as LlmConnection['provider'],
+        name: typeof body?.['name'] === 'string' ? body['name'] : url ? new URL(url).hostname : String(provider),
+        baseUrl: url,
+        keyLast4: key === '' ? null : key.slice(-4),
         defaultModel: null,
         // 3.6: первое подключение само становится основным.
         role: this.list.length === 0 ? 'main' : null,
         createdAt: `2026-12-21T08:00:${String(this.seq).padStart(2, '0')}.000Z`,
       };
+      // Экран просит проверить ключ сразу; без auto сервер сохранил бы и негодный.
+      if (body?.['auto'] !== true) return this.json(route, 500, { error: 'auto-expected' });
+      if (!this.fail.auto) c.defaultModel = this.models[0]?.id ?? null;
       this.list = [c, ...this.list];
-      return this.json(route, 201, { connection: c });
+      return this.json(route, 201, this.fail.auto ? { connection: c, models: null, reason: this.fail.auto.body['error'] } : { connection: c, models: this.models });
     }
     const sh = /^\/([^/]+)\/shares(?:\/([^/]+))?(\/limit)?$/.exec(path);
     if (sh) return this.handleShares(route, method, body, sh[1] as string, sh[2], Boolean(sh[3]));
@@ -271,14 +307,16 @@ class FakeLlm {
       if (this.fail.check) return this.json(route, this.fail.check.status, this.fail.check.body);
       return this.json(route, 200, { ok: true });
     }
+    if (m[2] === '/default-model' && body?.['auto'] === true) {
+      if (this.checkDelay) await new Promise((r) => setTimeout(r, this.checkDelay));
+      if (this.fail.auto) return this.json(route, this.fail.auto.status, this.fail.auto.body);
+      const connection = { ...c, defaultModel: c.defaultModel ?? this.models[0]?.id ?? null };
+      this.list = this.list.map((x) => (x.id === c.id ? connection : x));
+      return this.json(route, 200, { connection, models: this.models });
+    }
     if (m[2] === '/models') {
       if (this.fail.models) return this.json(route, this.fail.models.status, this.fail.models.body);
-      return this.json(route, 200, {
-        models: [
-          { id: 'stub-fast', name: 'Stub fast' },
-          { id: 'stub-slow', name: 'stub-slow' },
-        ],
-      });
+      return this.json(route, 200, { models: this.models });
     }
     if (m[2] === '/default-model') {
       if (this.fail.model) return this.json(route, this.fail.model.status, this.fail.model.body);
@@ -359,13 +397,13 @@ async function open(
   return { context, page, errors };
 }
 
-async function add(page: Page, input: { provider?: string; baseUrl?: string; name: string; key: string }): Promise<void> {
-  if (input.provider) await page.getByTestId('llm-add-provider').selectOption(input.provider);
-  if (input.baseUrl !== undefined) await page.getByTestId('llm-add-base-url').fill(input.baseUrl);
-  await page.getByTestId('llm-add-name').fill(input.name);
-  await page.getByTestId('llm-add-key').fill(input.key);
+async function add(page: Page, input: { baseUrl?: string; name?: string; key?: string }): Promise<void> {
+  await page.getByTestId('llm-add-base-url').fill(input.baseUrl ?? '');
+  await page.getByTestId('llm-add-name').fill(input.name ?? '');
+  await page.getByTestId('llm-add-key').fill(input.key ?? '');
   await page.getByTestId('llm-add-save').click();
 }
+const posts = (fake: FakeLlm): unknown[] => fake.requests.filter((r) => r.method === 'POST' && r.path === '').map((r) => r.body);
 
 const noHScroll = (page: Page): Promise<boolean> => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
 
@@ -399,102 +437,242 @@ describe('Э95 «Настройки»: вкладки', () => {
 });
 
 describe('Э95 «Модели»: подключения к моделям', () => {
-  it('пусто: объяснение, что без подключения агент не отвечает (Т02.03); у сотрудника все поставщики, адрес «совместимого» — публичный https', async () => {
+  it('пусто: объяснение (Т02.03); в форме ключ, адрес и название, списка поставщиков нет (Т02.45); у сотрудника адрес — публичный https', async () => {
     const fake = new FakeLlm();
     const { context, page } = await open(fake, 'employee');
     try {
       await page.getByTestId('llm-empty').waitFor();
       expect(await page.getByTestId('llm-empty').textContent()).toBe(entry('llmEmpty').en);
-      const values = await page.getByTestId('llm-add-provider').locator('option').evaluateAll((os) => os.map((o) => (o as HTMLOptionElement).value));
-      expect(values).toEqual(['anthropic', 'openai', 'google', 'openai-compatible']);
-      expect(await page.getByTestId('llm-add-base-url').count()).toBe(0);
-      await page.getByTestId('llm-add-provider').selectOption('openai-compatible');
-      await page.getByTestId('llm-add-base-url').waitFor();
+      expect(await page.getByTestId('llm-add').locator('select').count()).toBe(0);
       expect(await page.getByTestId('llm-add').textContent()).toContain(entry('llmBaseUrlHintPublic').en);
-      // Публичный адрес по http видно без сервера: только https.
-      await add(page, { baseUrl: 'http://api.example.com/v1', name: 'Своя', key: KEY });
-      await expect.poll(() => page.getByTestId('llm-add-error').getAttribute('data-field')).toBe('baseUrl');
-      expect(await page.getByTestId('llm-add-error').textContent()).toBe(entry('llmField_baseUrlPublic').en);
-      expect(fake.requests.filter((r) => r.method === 'POST')).toHaveLength(0);
-      // Смена поставщика убирает прежнюю ошибку формы.
-      await page.getByTestId('llm-add-provider').selectOption('anthropic');
       const key = page.getByTestId('llm-add-key');
       expect(await key.getAttribute('type')).toBe('password');
       expect(await key.getAttribute('autocomplete')).toBe('off');
-      for (const id of ['llm-store-absent', 'llm-store-closed', 'llm-add-error']) expect(await page.getByTestId(id).count()).toBe(0);
+      // Публичный адрес по http видно без сервера: только https.
+      await add(page, { baseUrl: 'http://api.example.com/v1', key: KEY });
+      await expect.poll(() => page.getByTestId('llm-add-error').getAttribute('data-field')).toBe('baseUrl');
+      expect(await page.getByTestId('llm-add-error').textContent()).toBe(entry('llmField_baseUrlPublic').en);
+      expect(posts(fake)).toEqual([]);
+      for (const id of ['llm-store-absent', 'llm-store-closed', 'llm-add-whose']) expect(await page.getByTestId(id).count()).toBe(0);
     } finally {
       await context.close();
     }
   });
 
-  it('Мастер добавляет «совместимого»: ключ проверен, модели подтянулись сами (Т02.29), ключ нигде не виден; выбор модели сохраняется сразу', async () => {
+  it('один ключ: Система узнала поставщика, проверила ключ и сама поставила модель; человек меняет её в том же списке (Т02.45, Т02.48)', async () => {
     const fake = new FakeLlm();
-    fake.checkDelay = 300;
-    const { context, page, errors } = await open(fake, 'master');
+    fake.createDelay = 300;
+    const { context, page, errors } = await open(fake, 'employee');
     try {
-      const values = await page.getByTestId('llm-add-provider').locator('option').evaluateAll((os) => os.map((o) => (o as HTMLOptionElement).value));
-      expect(values).toEqual(['anthropic', 'openai', 'google', 'openai-compatible']);
-      await add(page, { provider: 'openai-compatible', baseUrl: 'http://10.0.0.5:8000/v1', name: 'Своя модель', key: KEY });
-
+      await add(page, { key: ANT_KEY });
       const row = page.getByTestId('llm-connection');
-      await row.waitFor();
-      expect(await row.getAttribute('data-provider')).toBe('openai-compatible');
-      expect(await row.getAttribute('data-id')).toBe(fake.list[0]?.id);
       const status = row.getByTestId('llm-connection-status');
-      await expect.poll(() => status.getAttribute('data-state')).toBe('checking');
+      await page.getByTestId('llm-add-checking').waitFor();
       await expect.poll(() => status.getAttribute('data-state')).toBe('ok');
+      expect(posts(fake)).toEqual([{ key: ANT_KEY, auto: true }]);
+      // Один запрос к поставщику: отдельных «проверить» и «список» нет.
+      const id = fake.list[0]?.id;
+      expect(fake.requests.filter((r) => r.path !== '')).toEqual([]);
+      expect(await row.getByTestId('llm-connection-provider').textContent()).toBe('Anthropic');
       expect(await row.getByTestId('llm-connection-key').textContent()).toBe('••••x8Qw');
-      expect(await row.getByTestId('llm-connection-name').textContent()).toBe('Своя модель');
-      expect(await row.getByTestId('llm-connection-model').textContent()).toBe('not selected');
-      expect(await page.getByTestId('llm-empty').count()).toBe(0);
+      expect(await page.getByTestId('llm-add-key').inputValue()).toBe('');
+      expect(await page.content()).not.toContain(ANT_KEY);
 
       const select = row.getByTestId('llm-connection-model-select');
-      const options = await select.locator('option').evaluateAll((os) => os.map((o) => (o as HTMLOptionElement).value));
-      expect(options).toEqual(['', 'stub-fast', 'stub-slow']);
-      expect(await page.getByTestId('llm-add-key').inputValue()).toBe('');
-      expect(await page.content()).not.toContain(KEY);
-      expect(fake.requests.find((r) => r.method === 'POST' && r.path === '')?.body).toEqual({
-        provider: 'openai-compatible',
-        name: 'Своя модель',
-        key: KEY,
-        baseUrl: 'http://10.0.0.5:8000/v1',
-      });
-
-      await select.selectOption('stub-fast');
-      await row.getByTestId('llm-connection-model-saved').waitFor();
-      expect(fake.requests.at(-1)).toMatchObject({ method: 'PUT', path: `/${fake.list[0]?.id}/default-model`, body: { model: 'stub-fast' } });
+      expect(await select.locator('option').evaluateAll((os) => os.map((o) => (o as HTMLOptionElement).value))).toEqual(['', 'stub-fast', 'stub-slow']);
+      expect(await select.inputValue()).toBe('stub-fast');
       expect(await row.getByTestId('llm-connection-model').textContent()).toBe('Stub fast');
-      await select.selectOption('');
-      await expect.poll(() => fake.requests.at(-1)?.body).toEqual({ model: null });
-      await expect.poll(() => row.getByTestId('llm-connection-model').textContent()).toBe('not selected');
+      expect(await row.getByTestId('llm-connection-model-auto').textContent()).toBe(entry('llmModelAuto').en);
+
+      await select.selectOption('stub-slow');
+      await row.getByTestId('llm-connection-model-saved').waitFor();
+      expect(fake.requests.at(-1)).toMatchObject({ method: 'PUT', path: `/${id}/default-model`, body: { model: 'stub-slow' } });
+      expect(await row.getByTestId('llm-connection-model-auto').count()).toBe(0);
+      // Выбор человека переживает обновление страницы.
+      await page.reload();
+      await expect.poll(() => select.inputValue()).toBe('stub-slow');
       expect(errors).toEqual([]);
     } finally {
       await context.close();
     }
   });
 
-  it('отказы формы: пустые поля — сразу, без запроса; сервер не принял адрес — baseUrl; нет права — forbidden', async () => {
+  it('ключ не узнан: вопрос «чей это ключ», введённое на месте, ничего не сохранено; ответ — одно нажатие (Т02.46)', async () => {
+    const fake = new FakeLlm();
+    const { context, page } = await open(fake, 'employee');
+    try {
+      await add(page, { name: 'Моя', key: KEY });
+      const whose = page.getByTestId('llm-add-whose');
+      await whose.waitFor();
+      expect(await whose.locator('button').allTextContents()).toEqual(['Anthropic', 'OpenAI', 'DeepSeek', entry('llmWhoseOther').en]);
+      expect(await page.getByTestId('llm-connection').count()).toBe(0);
+      expect(fake.requests.filter((r) => r.path !== '')).toEqual([]);
+      expect(await page.getByTestId('llm-add-key').inputValue()).toBe(KEY);
+      expect(await page.getByTestId('llm-add-name').inputValue()).toBe('Моя');
+
+      // «Другой»: просим адрес и ставим в него курсор, запроса нет.
+      await page.getByTestId('llm-add-whose-other').click();
+      const error = page.getByTestId('llm-add-error');
+      expect(await error.getAttribute('data-error')).toBe('address-needed');
+      expect(await error.getAttribute('data-field')).toBe('baseUrl');
+      expect(await page.evaluate(() => document.activeElement?.getAttribute('data-testid'))).toBe('llm-add-base-url');
+      expect(posts(fake)).toHaveLength(1);
+
+      // Вопрос уходит, когда ключ меняют: он был о прежнем ключе.
+      await page.getByTestId('llm-add-save').click();
+      await whose.waitFor();
+      await page.getByTestId('llm-add-key').fill(`${KEY}2`);
+      expect(await whose.count()).toBe(0);
+      await page.getByTestId('llm-add-save').click();
+      await page.getByTestId('llm-add-whose-deepseek').click();
+      const row = page.getByTestId('llm-connection');
+      await expect.poll(() => row.getByTestId('llm-connection-status').getAttribute('data-state')).toBe('ok');
+      expect(posts(fake).at(-1)).toEqual({ key: `${KEY}2`, name: 'Моя', provider: 'deepseek', auto: true });
+      expect(await row.getByTestId('llm-connection-provider').textContent()).toBe('DeepSeek');
+      expect(await row.getByTestId('llm-connection-name').textContent()).toBe('Моя');
+      expect(await whose.count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('один адрес без ключа: подключилось, «без ключа», виден хост (Т02.45)', async () => {
+    const fake = new FakeLlm();
+    const { context, page } = await open(fake, 'master');
+    try {
+      await add(page, { baseUrl: ' http://10.0.0.5:8000/v1 ' });
+      const row = page.getByTestId('llm-connection');
+      await expect.poll(() => row.getByTestId('llm-connection-status').getAttribute('data-state')).toBe('ok');
+      expect(posts(fake)).toEqual([{ baseUrl: 'http://10.0.0.5:8000/v1', auto: true }]);
+      expect(await row.getByTestId('llm-connection-key').textContent()).toBe(entry('llmKeyNone').en);
+      expect(await row.getByTestId('llm-connection-status').textContent()).toBe(entry('llmOkNoKey').en);
+      expect(await row.getByTestId('llm-connection-check').textContent()).toBe(entry('llmCheckNoKey').en);
+      expect(await row.getByTestId('llm-connection-provider').textContent()).toBe('10.0.0.5:8000');
+      await row.getByTestId('llm-connection-delete').click();
+      expect(await page.getByTestId('llm-delete-confirm').textContent()).toContain(entry('llmKeyNone').en);
+      await page.getByTestId('llm-delete-confirm-no').click();
+      // Адрес без ключа не пустил: дело не в «неверном ключе», его просто нет.
+      fake.fail.create = { status: 502, body: { error: 'bad-key' } };
+      await add(page, { baseUrl: 'http://10.0.0.6:8000/v1' });
+      await expect.poll(() => page.getByTestId('llm-add-error').textContent()).toBe(entry('llmNeedsKey').en);
+      expect(await row.count()).toBe(1);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('поставщик не принял новый ключ: причина в форме, строки нет, адрес и название на месте; экран ничего не удаляет и не досылает (#299)', async () => {
+    const fake = new FakeLlm();
+    fake.fail.create = { status: 502, body: { error: 'bad-key' } };
+    fake.createDelay = 300;
+    const { context, page } = await open(fake, 'employee');
+    try {
+      await add(page, { baseUrl: 'https://models.example.com/v1', name: 'Своя', key: KEY });
+      expect(await page.getByTestId('llm-add-checking').textContent()).toBe(entry('llmChecking').en);
+      const error = page.getByTestId('llm-add-error');
+      await expect.poll(() => error.getAttribute('data-error')).toBe('bad-key');
+      expect(await error.getAttribute('data-field')).toBe('key');
+      expect(await error.textContent()).toBe(entry('llmError_bad-key').en);
+      expect(await page.getByTestId('llm-add-checking').count()).toBe(0);
+      expect(await page.getByTestId('llm-connection').count()).toBe(0);
+      expect(fake.requests.filter((r) => r.method !== 'GET').map((r) => r.method)).toEqual(['POST']);
+      expect(await page.getByTestId('llm-add-key').inputValue()).toBe('');
+      expect(await page.getByTestId('llm-add-base-url').inputValue()).toBe('https://models.example.com/v1');
+      expect(await page.getByTestId('llm-add-name').inputValue()).toBe('Своя');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('первая проверка упёрлась в предел: «Проверить ключ» потом ставит среднюю модель, и после обновления страницы тоже (Т02.48)', async () => {
+    const fake = new FakeLlm();
+    fake.fail.auto = { status: 429, body: { error: 'too-many' } };
+    const { context, page } = await open(fake, 'employee');
+    try {
+      await add(page, { key: ANT_KEY });
+      const status = page.getByTestId('llm-connection-status');
+      await expect.poll(() => status.getAttribute('data-error')).toBe('too-many');
+      await page.reload();
+      await page.getByTestId('llm-connection').waitFor();
+      delete fake.fail.auto;
+      await page.getByTestId('llm-connection-check').click();
+      await expect.poll(() => status.getAttribute('data-state')).toBe('ok');
+      expect(await page.getByTestId('llm-connection-model-select').inputValue()).toBe('stub-fast');
+      expect(await page.getByTestId('llm-connection-model-auto').count()).toBe(1);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('поставщик списка не отдаёт: сказано про список, а не про «недоступную модель»; вписали имя — причина ушла (Т02.47)', async () => {
+    const fake = new FakeLlm();
+    fake.fail.auto = { status: 502, body: { error: 'model-unavailable' } };
+    const { context, page } = await open(fake, 'employee');
+    try {
+      await add(page, { key: ANT_KEY });
+      const status = page.getByTestId('llm-connection-status');
+      await expect.poll(() => status.textContent()).toBe(entry('llmNoList').en);
+      await page.getByTestId('llm-connection-model-name').fill('vendor/any');
+      await page.getByTestId('llm-connection-model-name-save').click();
+      await page.getByTestId('llm-connection-model-saved').waitFor();
+      expect(await status.count()).toBe(0);
+      expect(await page.getByTestId('llm-connection-model').textContent()).toBe('vendor/any');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('списка нет: подключение остаётся с причиной, имя модели вписывают сразу; негодное имя не уходит (Т02.47)', async () => {
+    const fake = new FakeLlm();
+    fake.fail.auto = { status: 502, body: { error: 'provider-unavailable' } };
+    const { context, page } = await open(fake, 'employee');
+    try {
+      await add(page, { key: ANT_KEY });
+      const row = page.getByTestId('llm-connection');
+      await expect.poll(() => row.getByTestId('llm-connection-status').getAttribute('data-error')).toBe('provider-unavailable');
+      const field = row.getByTestId('llm-connection-model-name');
+      await field.fill('две модели');
+      await row.getByTestId('llm-connection-model-name-save').click();
+      expect(await field.getAttribute('aria-invalid')).toBe('true');
+      expect(fake.requests.at(-1)?.method).toBe('POST');
+
+      // «Проверить ключ» пробует то же ещё раз: модель ставится сама.
+      delete fake.fail.auto;
+      await row.getByTestId('llm-connection-check').click();
+      await expect.poll(() => row.getByTestId('llm-connection-model-select').inputValue()).toBe('stub-fast');
+      expect(await field.count()).toBe(0);
+
+      // Вписать имя вместо списка: показано так же, как выбранное.
+      await row.getByTestId('llm-connection-model-manual').click();
+      await field.fill(' vendor/new-1 ');
+      await field.press('Enter');
+      await row.getByTestId('llm-connection-model-saved').waitFor();
+      expect(fake.requests.at(-1)?.body).toEqual({ model: 'vendor/new-1' });
+      expect(await row.getByTestId('llm-connection-model').textContent()).toBe('vendor/new-1');
+      expect(await row.getByTestId('llm-connection-model-select').inputValue()).toBe('vendor/new-1');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('отказы формы: пусто — сразу, без запроса; сервер не принял адрес — baseUrl; нет права — forbidden', async () => {
     const fake = new FakeLlm();
     const { context, page } = await open(fake, 'master');
     try {
       const error = page.getByTestId('llm-add-error');
       await page.getByTestId('llm-add-save').click();
-      await expect.poll(() => error.getAttribute('data-field')).toBe('name');
+      await expect.poll(() => error.getAttribute('data-field')).toBe('key');
       expect(await error.getAttribute('data-error')).toBe('bad-request');
       expect(await error.getAttribute('role')).toBe('alert');
-      await page.getByTestId('llm-add-name').fill('Работа');
-      await page.getByTestId('llm-add-save').click();
-      await expect.poll(() => error.getAttribute('data-field')).toBe('key');
-      await page.getByTestId('llm-add-provider').selectOption('openai-compatible');
-      await add(page, { baseUrl: '', name: 'Работа', key: KEY });
-      await expect.poll(() => error.getAttribute('data-field')).toBe('baseUrl');
-      expect(fake.requests.filter((r) => r.method === 'POST')).toHaveLength(0);
+      expect(posts(fake)).toEqual([]);
 
       fake.fail.create = { status: 400, body: { error: 'bad-request', field: 'baseUrl' } };
       await add(page, { baseUrl: 'http://example.com/v1', name: 'Работа', key: KEY });
-      await expect.poll(() => fake.requests.filter((r) => r.method === 'POST').length).toBe(1);
+      await expect.poll(() => posts(fake).length).toBe(1);
       await expect.poll(() => error.getAttribute('data-field')).toBe('baseUrl');
       expect(await error.getAttribute('data-error')).toBe('bad-request');
+      // Отказ ничего не стирает.
+      expect(await page.getByTestId('llm-add-key').inputValue()).toBe(KEY);
 
       fake.fail.create = { status: 403, body: { error: 'forbidden' } };
       await page.getByTestId('llm-add-save').click();
@@ -512,7 +690,7 @@ describe('Э95 «Модели»: подключения к моделям', () =
 
   it('поставщик не принял ключ — причина простыми словами; «Проверить ключ» повторяет проверку; 429 — too-many', async () => {
     const fake = new FakeLlm();
-    fake.list = [connection()];
+    fake.list = [connection({ defaultModel: 'stub-fast' })];
     const { context, page } = await open(fake, 'employee');
     try {
       const row = page.getByTestId('llm-connection');
@@ -527,9 +705,9 @@ describe('Э95 «Модели»: подключения к моделям', () =
       await expect.poll(() => status.getAttribute('data-error')).toBe('bad-key');
       expect(await status.getAttribute('data-state')).toBe('error');
       expect(await status.textContent()).toBe(entry('llmError_bad-key').en);
-      // Выбор модели виден и без проверки, в нём пока только «не выбрана».
+      // Выбор модели виден и без проверки, в нём пока только «не выбрана» и текущая.
       const only = await row.getByTestId('llm-connection-model-select').locator('option').evaluateAll((os) => os.map((o) => (o as HTMLOptionElement).value));
-      expect(only).toEqual(['']);
+      expect(only).toEqual(['', 'stub-fast']);
 
       fake.fail.check = { status: 429, body: { error: 'too-many' } };
       await row.getByTestId('llm-connection-check').click();
@@ -566,8 +744,8 @@ describe('Э95 «Модели»: подключения к моделям', () =
         // Код создали, человек вернулся на вкладку: форма на месте без обновления страницы.
         fake.store = 'open';
         await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-        await page.getByTestId('llm-add-provider').waitFor();
-        expect(await page.getByTestId('llm-add-provider').isEnabled()).toBe(true);
+        await page.getByTestId('llm-add-key').waitFor();
+        expect(await page.getByTestId('llm-add-key').isEnabled()).toBe(true);
         expect(await page.getByTestId('llm-store-absent').count()).toBe(0);
       } finally {
         await context.close();
@@ -615,7 +793,7 @@ describe('Э95 «Модели»: подключения к моделям', () =
 
   it('хранилище заперли, пока вкладка открыта: 423 на проверке — причина у строки и «заперто» вместо формы', async () => {
     const fake = new FakeLlm();
-    fake.list = [connection()];
+    fake.list = [connection({ defaultModel: 'stub-fast' })];
     const { context, page } = await open(fake, 'employee');
     try {
       await page.getByTestId('llm-connection').waitFor();
@@ -664,7 +842,6 @@ describe('Э95 «Модели»: подключения к моделям', () =
     const { context, page } = await open(fake, 'master', { width: 390, height: 844 });
     try {
       await page.getByTestId('llm-connection').waitFor();
-      await page.getByTestId('llm-add-provider').selectOption('openai-compatible');
       await page.getByTestId('llm-connection-check').click();
       await page.getByTestId('llm-connection-model-select').waitFor();
       expect(await noHScroll(page)).toBe(true);
@@ -820,26 +997,26 @@ describe('Э95 «Модели»: основная и вторая, второй 
     const fake = new FakeLlm();
     const { context, page } = await open(fake, 'employee');
     try {
-      await add(page, { provider: 'google', name: 'Gemini', key: KEY });
+      await add(page, { name: 'Gemini', key: 'AIza-test-Hk3Vx8Qw' });
       const row = page.getByTestId('llm-connection');
       await row.waitFor();
       expect(await row.getAttribute('data-provider')).toBe('google');
       expect(await row.getAttribute('data-role')).toBe('main');
-      expect(fake.requests.find((r) => r.method === 'POST')?.body).toEqual({ provider: 'google', name: 'Gemini', key: KEY });
+      expect(fake.requests.find((r) => r.method === 'POST')?.body).toEqual({ name: 'Gemini', key: 'AIza-test-Hk3Vx8Qw', auto: true });
 
       const error = page.getByTestId('llm-add-error');
       for (const code of ['address-refused', 'address-unresolved']) {
         fake.fail.create = { status: 400, body: { error: code, field: 'baseUrl' } };
-        await add(page, { provider: 'openai-compatible', baseUrl: 'https://models.example.com/v1', name: 'Своя', key: KEY });
+        await add(page, { baseUrl: 'https://models.example.com/v1', name: 'Своя', key: KEY });
         await expect.poll(() => error.getAttribute('data-error')).toBe(code);
         expect(await error.getAttribute('data-field')).toBe('baseUrl');
         expect(await error.textContent()).toBe(entry(`llmError_${code}` as 'llmError_address-refused').en);
       }
       expect(fake.requests.filter((r) => r.method === 'POST').at(-1)?.body).toEqual({
-        provider: 'openai-compatible',
         name: 'Своя',
         key: KEY,
         baseUrl: 'https://models.example.com/v1',
+        auto: true,
       });
       expect(await page.getByTestId('llm-connection').count()).toBe(1);
 
