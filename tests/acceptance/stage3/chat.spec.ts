@@ -6968,3 +6968,68 @@ test('Т16.36, Т16.34: тип меняется по просьбе в чате 
   const call = answerCalls(stubA, from).at(-1);
   expect(['list_categories', 'get_thing', 'put_in_base', 'change_thing', 'set_type'].filter((t) => hasTool(call, t)), 'неизвестной модели переданы инструменты базы').toEqual([]);
 });
+
+// --- Поиск по тексту своих чатов (5.11) ---
+// Договор — #274, 7949833051; решение тимлида — 7950040173 (принят целиком); объём — #252, 7950040892. Запертое хранилище —
+// в stage1/two-installs.spec.ts. Пределы (40 000 сообщений, 100 МБ) и общие чаты (Т05.16) — не здесь. Пометка «5.11».
+
+type FoundMessage = { access?: boolean; kind?: string; id?: string; chatId?: string; messageId?: string; role?: string; createdAt?: string; match?: string; snippet?: string | null };
+
+async function findInBase(page: Page, query: Record<string, string>): Promise<{ items: FoundMessage[]; personal: string }> {
+  const res = await browserFetch(page, `/api/base?${new URLSearchParams(query)}`);
+  expect(res.status, `поиск не ответил (${res.text.slice(0, 200)})`).toBe(200);
+  return parse<{ items: FoundMessage[]; personal: string }>(res);
+}
+
+test('Т05.25, Т04.03: слово из своего чата находится сообщением с отрывком — и своим, и ответом агента; переход открывает это сообщение; «только сообщения» отбирает их, без слов сообщений в списке нет', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  await masterWithStub(page, browser, stubA, FAST_MODEL);
+  const chatId = await createChatApi(page);
+  const word = `zq${rand()}`;
+  await sendForId(page, chatId, `Поставщик ${word} привезёт плитку в четверг`);
+  await sendForId(page, chatId, 'сообщение без нужного слова');
+  const said = (await readAllMessages(page, chatId)).find((m) => m.role === 'person' && textOf(m).includes(word))!.id;
+  const thing = await createThingApi(page, `Запись ${word}`);
+
+  const found = await findInBase(page, { q: word, type: 'message' });
+  expect(found.personal, 'личное искали не целиком').toBe('ok');
+  expect(found.items.every((i) => i.kind === 'message'), '«только сообщения» отдаёт и другое').toBe(true);
+  expect(found.items.map((i) => i.role).sort(), 'найдены не вопрос человека и ответ агента').toEqual(['agent', 'person']);
+  const mine = found.items.find((i) => i.role === 'person')!;
+  expect(mine, 'у найденного сообщения не те поля').toMatchObject({ access: true, chatId, messageId: said, match: 'text' });
+  expect(mine.snippet ?? '', 'в отрывке нет найденного слова').toContain(word);
+  expect(Number.isNaN(Date.parse(mine.createdAt ?? '')), 'у сообщения нет даты').toBe(false);
+
+  const window = await pageOf(page, mine.chatId!, `around=${mine.messageId}`, 'переход к найденному');
+  expect(window.focus, 'переход открыл не то сообщение').toBe(said);
+  expect(textOf(window.messages!.find((m) => m.id === said)!), 'в окне нет найденного сообщения').toContain(word);
+
+  const all = (await findInBase(page, { q: word })).items;
+  expect(all.map((i) => (i.kind === 'message' ? i.messageId : i.id)), 'найденное в названии стоит не раньше найденного в тексте').toEqual([thing, ...found.items.map((i) => i.messageId)]);
+  expect((await findInBase(page, { type: 'message' })).items, 'без слов в списке есть сообщения').toEqual([]);
+});
+
+test('Т16.24, Т16.38: чужое личное сообщение не находит никто — ни Мастер, ни другой человек, даже по точной фразе; сообщений чата уведомлений в поиске нет', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  const { conn } = await masterWithKey(page, browser);
+  const own = await createChatApi(page);
+  const [masterPhrase, otherPhrase] = [`тайна Мастера zq${rand()}`, `тайна сотрудника zq${rand()}`];
+  await sendForId(page, own, masterPhrase);
+  await asGrantee(browser, async (other, email) => {
+    await shareWith(page, conn.id, email);
+    await sendForId(other, await createChatApi(other), otherPhrase);
+    for (const [who, reader, mine, foreign] of [
+      ['Мастер', page, masterPhrase, otherPhrase],
+      ['другой человек', other, otherPhrase, masterPhrase],
+    ] as const) {
+      expect((await findInBase(reader, { q: mine })).items.length, `${who}: своё сообщение не находится`).toBeGreaterThan(0);
+      expect((await findInBase(reader, { q: foreign })).items, `${who}: по точной фразе находится чужое личное сообщение`).toEqual([]);
+    }
+  });
+
+  // Человек может писать в свой чат уведомлений, но это системная вещь: в поиске её сообщений нет.
+  const note = `в уведомления zq${rand()}`;
+  const sent = await sendApi(page, (await noticeHome(page)).chatId, note);
+  expect(sent.status, `сообщение в чат уведомлений не принято (${sent.text.slice(0, 200)})`).toBeLessThan(300);
+  expect((await findInBase(page, { q: note })).items, 'сообщение из чата уведомлений находится в поиске').toEqual([]);
+});
