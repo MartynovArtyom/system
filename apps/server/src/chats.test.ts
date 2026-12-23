@@ -33,6 +33,7 @@ import {
   type SpendGate,
   type ChatSummary,
   type FilePart,
+  type FileUnread,
   type IndexCandidate,
   type JobQueue,
   type JobRun,
@@ -666,7 +667,7 @@ describe('Т11.04, Т08.22: чужой чат отвечает как несущ
         { type: 'tool-result', callId: 't1', isError: false, parts: [{ type: 'text', text: 'чужая память' }] },
         { type: 'text', text: 'ответ' },
       ],
-      outcome: { filesNotSent: ['file-alice'] },
+      outcome: { filesNotSent: ['file-alice'], filesUnread: [{ fileId: 'file-alice', reason: 'kind' }] },
     });
     // Шов открыл переписку Бобу (выдача поимённо): читать можно, писать, следить, останавливать и менять модель — нет.
     const real = { get: store.getChat.bind(store), read: store.readMessages.bind(store) };
@@ -684,7 +685,8 @@ describe('Т11.04, Т08.22: чужой чат отвечает как несущ
     expect(JSON.stringify(seen)).not.toMatch(/секрет|память|мысли/);
     // Какие файлы владельца модель не приняла (5.4), знает только владелец.
     expect(seen.messages.map((m) => m['filesNotSent'])).toEqual([[]]);
-    expect(((await page(ALICE)) as typeof seen).messages[0]).toMatchObject({ filesNotSent: ['file-alice'] });
+    expect(seen.messages.map((m) => m['filesUnread'])).toEqual([[]]);
+    expect(((await page(ALICE)) as typeof seen).messages[0]).toMatchObject({ filesNotSent: ['file-alice'], filesUnread: [{ fileId: 'file-alice', reason: 'kind' }] });
     expect(((await page(ALICE)) as typeof seen).messages[0]?.['parts']).toHaveLength(4);
     // Карточка и лента подряд — одно открытие; своё не пишется.
     expect(store.opened).toEqual([`bob ${chatId}`]);
@@ -2858,6 +2860,8 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     for (const word of [F1, F2, 'смета.txt', 'фото.png', 'итого 42']) expect(last).not.toContain(word);
     for (const r of models.requests) expect(JSON.stringify(r)).not.toContain(F2);
     expect(asked.flat()).not.toContain(F2);
+    // О причине под ответом — ни слова: загрузивший знает только «не загрузился» (Т17.24; 5.18).
+    expect(((await listed(chatId)) as unknown as { filesUnread: FileUnread[] }[]).flatMap((m) => m.filesUnread)).toEqual([]);
   });
 
   it('один файл в двух сообщениях содержимым уходит один раз — в новом', async () => {
@@ -2931,7 +2935,7 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
   const image = (fileId: string): AttachmentPart => ({ type: 'file', fileId, mime: 'image/png', name: 'image.png', data: new Uint8Array([1, 2, 3]) });
   const refused: ModelEvent = { type: 'error', reason: 'other', filesRefused: true };
   const typesOf = (r: ModelRequest): string[] => must(r.messages.at(-1)).parts.map((p) => p.type);
-  const messageOf = async (chatId: string) => must((await listed(chatId)).filter((m) => m.role === 'agent').at(-1)) as unknown as { status: string; errorReason: string | null; filesNotSent: string[]; parts: MessagePart[] };
+  const messageOf = async (chatId: string) => must((await listed(chatId)).filter((m) => m.role === 'agent').at(-1)) as unknown as { status: string; errorReason: string | null; filesNotSent: string[]; filesUnread: FileUnread[]; parts: MessagePart[] };
 
   it('картинка идёт содержимым сразу после своей пометки и в следующем вопросе остаётся на месте; в базе байтов нет', async () => {
     const chatId = await claudeChat();
@@ -2983,6 +2987,35 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     expect(must(models.recorded[0]).inputChars).toBeLessThan(19_000);
     expect(must(store.messages.find((m) => m.id === sent.agent.id)).outcome).toEqual({ filesNotSent: [F2] });
     expect((await messageOf(chatId)).filesNotSent).toEqual([F2]);
+  });
+
+  it('чего модель не получила (5.18, Т16.53): причина видна с первым текстом, после конца и в базе; следующий ответ о прежнем файле молчит', async () => {
+    const chatId = await newChat();
+    const unread = [{ fileId: F2, reason: 'kind' }];
+    models.scripts = [answer('Вижу только смету.'), answer('ок')];
+    models.delayMs = 40;
+    const sent = (await (await sendFiles(chatId, { text: 'Что тут?', files: [F2, F1] })).json()) as Sent;
+    const live = (await (await get(ALICE, `/api/chats/${chatId}/messages/${sent.agent.id}/updates?after=0`)).json()) as { status: string; filesUnread: FileUnread[] };
+    expect([live.status, live.filesUnread]).toEqual(['streaming', unread]);
+    models.delayMs = 0;
+    const all = await readAll(chatId, sent.agent.id);
+    await chats.idle();
+    expect(all.last).toMatchObject({ status: 'done', filesUnread: unread, filesNotSent: [] });
+    expect(must(store.messages.find((m) => m.id === sent.agent.id)).outcome).toEqual({ filesUnread: unread });
+    expect((await messageOf(chatId)).filesUnread).toEqual(unread);
+    await finish(chatId, await sendFiles(chatId, { text: 'А ещё?' }));
+    const last = must(store.messages.at(-1));
+    expect([last.role, last.outcome]).toEqual(['agent', null]);
+  });
+
+  it('непринятый поставщиком файл — только в filesNotSent, а тот, что и не уходил, — только в filesUnread', async () => {
+    const chatId = await claudeChat();
+    bytes.set(F2, image(F2));
+    known.set(F1, { ...must(known.get(F1)), mime: 'application/zip' });
+    texts.delete(F1);
+    models.scripts = [() => ({ chunks: [], end: refused }), answer('без файлов')];
+    await finish(chatId, await sendFiles(chatId, { text: 'x', files: [F1, F2] }));
+    expect(await messageOf(chatId)).toMatchObject({ filesNotSent: [F2], filesUnread: [{ fileId: F1, reason: 'kind-any' }] });
   });
 
   it('повтор только один и только из-за файла: второй отказ, запрос без вложений и другие причины — обычная ошибка', async () => {
