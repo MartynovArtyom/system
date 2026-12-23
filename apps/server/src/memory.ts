@@ -84,7 +84,7 @@ export function selectIndex(message: string, candidates: readonly IndexCandidate
 }
 
 
-/** Текст места memoryIndex (3.12 экранирует его по семейству). Пусто — индекса нет. */
+/** Текст индекса в конце сообщения человека (3.12 экранирует его по семейству). Пусто — индекса нет. */
 export function renderIndex(entries: readonly IndexCandidate[]): string {
   if (entries.length === 0) return '';
   return [INDEX_HEAD, ...entries.map(indexLine)].join('\n');
@@ -135,7 +135,12 @@ export const COMPRESS = {
   windowChars: 40_000,
   /** …но не меньше стольких сообщений. */
   windowMin: 10,
-  /** Знаков сообщений в одном запросе пересказа; больше — пересказ кусками по порядку. */
+  /** …и не больше стольких: иначе чат из коротких сообщений пересказывался бы после каждого ответа (3.24). */
+  windowMax: 130,
+  /** Готовый пересказ обновляется, когда из окна вышло не меньше стольких знаков (3.24). */
+  refreshChars: 20_000,
+  /** Знаков сообщений в одном запросе пересказа; больше — пересказ кусками по порядку. Столько же сообщений после
+   *  прежнего пересказа модель получает целиком, пока новый не готов (3.24). */
   inputChars: 120_000,
   /** Кусков пересказа за один раз (догоняет постепенно). */
   maxChunks: 10,
@@ -150,7 +155,7 @@ export interface HistoryItem {
 }
 
 /**
- * Окно истории: от новых к старым набираются сообщения до windowChars, но не меньше windowMin. Возвращает seq первого
+ * Окно истории: от новых к старым набираются сообщения до windowChars, но не меньше windowMin и не больше windowMax. Возвращает seq первого
  * сообщения окна (всё до него — для пересказа). history — от старых к новым.
  */
 export function windowStart(history: readonly HistoryItem[]): number {
@@ -159,7 +164,7 @@ export function windowStart(history: readonly HistoryItem[]): number {
   let start = history.length;
   for (let i = history.length - 1; i >= 0; i -= 1) {
     const len = (history[i] as HistoryItem).text.length;
-    if (count >= COMPRESS.windowMin && chars + len > COMPRESS.windowChars) break;
+    if (count >= COMPRESS.windowMax || (count >= COMPRESS.windowMin && chars + len > COMPRESS.windowChars)) break;
     chars += len;
     count += 1;
     start = i;
@@ -167,10 +172,33 @@ export function windowStart(history: readonly HistoryItem[]): number {
   return start < history.length ? (history[start] as HistoryItem).seq : Number.MAX_SAFE_INTEGER;
 }
 
+const charsIn = (items: readonly HistoryItem[]): number => items.reduce((n, m) => n + m.text.length, 0);
+
 /** Нужно ли сжатие: знаков или сообщений истории больше порога (more — за страницей есть ещё сообщения). */
 export function overThreshold(history: readonly HistoryItem[], more: boolean): boolean {
   if (more || history.length > COMPRESS.thresholdMessages) return true;
-  return history.reduce((n, m) => n + m.text.length, 0) > COMPRESS.thresholdChars;
+  return charsIn(history) > COMPRESS.thresholdChars;
+}
+
+/**
+ * До какого сообщения обновить готовый пересказ; null — рано (3.24, решение #256 7945666177: меняет договор 3.13). after —
+ * сообщения после пересказа, от старых к новым. Порог тот же, но считается только по ним: пересказ и начало истории не
+ * меняются от вопроса к вопросу, и кэш поставщика срабатывает. При очень длинных сообщениях окно само больше порога,
+ * поэтому ещё ждём, пока из него выйдет refreshChars.
+ */
+export function refreshUpto(after: readonly HistoryItem[]): number | null {
+  if (!overThreshold(after, false)) return null;
+  const start = windowStart(after);
+  const passed = after.filter((m) => m.seq < start);
+  if (passed.length === 0) return null;
+  return after.length > COMPRESS.thresholdMessages || charsIn(passed) >= COMPRESS.refreshChars ? start - 1 : null;
+}
+
+/** История после пересказа целиком, пока она не больше inputChars; иначе — только окно. */
+export function historyAfter(after: readonly HistoryItem[]): readonly HistoryItem[] {
+  if (charsIn(after) <= COMPRESS.inputChars) return after;
+  const start = windowStart(after);
+  return after.filter((m) => m.seq >= start);
 }
 
 /** Обрезать ответ модели на пересказ по границе знаков. */

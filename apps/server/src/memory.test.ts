@@ -6,7 +6,9 @@ import {
   clipSummary,
   COMPRESS,
   INDEX_LIMITS,
+  historyAfter,
   overThreshold,
+  refreshUpto,
   recordResult,
   renderIndex,
   selectIndex,
@@ -125,7 +127,25 @@ describe('окно истории и порог сжатия (Т05.06)', () => {
   it(`окно: последние сообщения до ${COMPRESS.windowChars} знаков, но не меньше ${COMPRESS.windowMin}`, () => {
     expect(windowStart(items(30, 3_000))).toBe(30 - 13 + 1);
     expect(windowStart(items(30, 10_000))).toBe(30 - COMPRESS.windowMin + 1);
+    // Короткие сообщения: в окне не больше windowMax (3.24).
+    expect(windowStart(items(230, 100))).toBe(230 - COMPRESS.windowMax + 1);
     expect(windowStart([])).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
+  it('готовый пересказ обновляется, когда после него накопился порог и из окна вышло достаточно (3.24)', () => {
+    expect(refreshUpto(items(20, 3_000))).toBeNull();
+    expect(refreshUpto(items(21, 3_000))).toBe(21 - 13);
+    // 11 сообщений по 7 000: порог пройден, но из окна вышло одно — рано; ещё два — пора.
+    expect(refreshUpto(items(11, 7_000))).toBeNull();
+    expect(refreshUpto(items(13, 7_000))).toBe(3);
+    expect(refreshUpto(items(200, 100))).toBeNull();
+    expect(refreshUpto(items(201, 100))).toBe(201 - COMPRESS.windowMax);
+    expect(refreshUpto([])).toBeNull();
+  });
+
+  it('после пересказа — всё до inputChars, больше — только окно (3.24)', () => {
+    expect(historyAfter(items(40, 3_000))).toHaveLength(40);
+    expect(historyAfter(items(41, 3_000))).toHaveLength(13);
   });
 
   it('пересказ обрезается по границе знаков', () => {

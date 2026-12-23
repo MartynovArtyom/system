@@ -130,26 +130,41 @@ export function toAnthropicMessages(messages: readonly ModelMessage[]): { system
 /**
  * Метка кэша (3.12, #221 решение 7926519272, п. 4): cache_control ephemeral на последнем блоке последнего сообщения —
  * поставщик кэширует весь префикс (system и историю) на 5 минут. Подсказка короче минимума модели не кэшируется, ошибки
- * нет. https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+ * нет. Хвост volatile (3.24) — последние skip блоков: они в следующем запросе не повторятся, метка встаёт перед ними.
+ * https://platform.claude.com/docs/en/build-with-claude/prompt-caching
  */
-export function markCache(messages: MessageParam[]): void {
+export function markCache(messages: MessageParam[], skip = 0): void {
   const last = messages[messages.length - 1];
   if (!last) return;
   if (typeof last.content === 'string') {
     last.content = [{ type: 'text', text: last.content, cache_control: { type: 'ephemeral' } }];
     return;
   }
-  const block = last.content[last.content.length - 1];
+  const block = last.content[last.content.length - 1 - skip];
   if (!block) return;
   // У блоков рассуждения метки нет в API; здесь последний блок — всегда сообщение человека или результат инструмента.
   if (block.type === 'thinking' || block.type === 'redacted_thinking') return;
   (block as { cache_control?: { type: 'ephemeral' } }).cache_control = { type: 'ephemeral' };
 }
 
-function finishOf(reason: StopReason | null): FinishReason {
+/** Блоков volatile в конце последнего сообщения (3.24). */
+function volatileTail(messages: readonly ModelMessage[]): number {
+  const parts = messages[messages.length - 1]?.parts ?? [];
+  let n = 0;
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    const p = parts[i] as Part;
+    if (p.type !== 'text' || p.volatile !== true) break;
+    if (p.text !== '') n += 1;
+  }
+  return n;
+}
+
+/** Причины остановки; model_context_window_exceeded есть в документации, но ещё не в типах SDK. */
+function finishOf(reason: StopReason | 'model_context_window_exceeded' | null): FinishReason {
   if (reason === 'end_turn' || reason === 'stop_sequence') return 'end';
   if (reason === 'tool_use') return 'tool-calls';
-  if (reason === 'max_tokens') return 'max-units';
+  if (reason === 'max_tokens' || reason === 'model_context_window_exceeded') return 'max-units';
+  if (reason === 'refusal') return 'filter';
   return 'other';
 }
 
@@ -219,7 +234,7 @@ export function createAnthropicAdapter(key: string, options: AdapterOptions = {}
 
     async *stream(request: ModelRequest): AsyncGenerator<StreamEvent> {
       const { system, messages } = toAnthropicMessages(request.messages);
-      if (request.cache === true) markCache(messages);
+      if (request.cache === true) markCache(messages, volatileTail(request.messages));
       const tools: Tool[] | undefined = request.tools?.map((t) => ({
         name: t.name,
         description: t.description,

@@ -116,6 +116,7 @@ function finishOf(reason: ChatCompletionChunk.Choice['finish_reason'] | null): F
   if (reason === 'stop') return 'end';
   if (reason === 'tool_calls' || reason === 'function_call') return 'tool-calls';
   if (reason === 'length') return 'max-units';
+  if (reason === 'content_filter') return 'filter';
   return 'other';
 }
 

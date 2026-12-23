@@ -571,11 +571,11 @@ describe('Google', () => {
     ]);
   });
 
-  it('предел ответа → max-units; блокировка запроса → other', async () => {
+  it('предел ответа → max-units; блокировка запроса → filter', async () => {
     const len = await collect(google(['google/stream-length']).adapter.stream({ model: 'gemini-test', messages: ASK }));
     expect(len[len.length - 1]).toMatchObject({ type: 'done', finish: 'max-units', parts: [{ type: 'text', text: 'Очень длинн' }] });
     const blocked = await collect(google(['google/stream-blocked']).adapter.stream({ model: 'gemini-test', messages: ASK }));
-    expect(blocked).toEqual([{ type: 'done', parts: [], usage: { inputUnits: 5, outputUnits: 0, extra: null }, finish: 'other' }]);
+    expect(blocked).toEqual([{ type: 'done', parts: [], usage: { inputUnits: 5, outputUnits: 0, extra: null }, finish: 'filter' }]);
   });
 
   it.each([
@@ -661,6 +661,74 @@ describe('обрыв потока без знака конца (договор #
     expect(events.length).toBeGreaterThan(0);
     expect(events.every((e) => e.type === 'text-delta' || e.type === 'reasoning-delta')).toBe(true);
     expect(seen).toHaveLength(1);
+  });
+});
+
+describe('почему ответ неполный (3.24, З5)', () => {
+  /** Поток из одного слова с данной причиной остановки, в виде каждого поставщика. */
+  const sse = (events: unknown[], named: boolean): typeof fetch => async () =>
+    new Response(events.map((e) => `${named ? `event: ${(e as { type: string }).type}\n` : ''}data: ${typeof e === 'string' ? e : JSON.stringify(e)}\n\n`).join(''), {
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  const bodies = {
+    anthropic: (r: string) =>
+      sse(
+        [
+          { type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', model: 'm', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } } },
+          { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Нача' } },
+          { type: 'content_block_stop', index: 0 },
+          { type: 'message_delta', delta: { stop_reason: r, stop_sequence: null }, usage: { output_tokens: 2 } },
+          { type: 'message_stop' },
+        ],
+        true,
+      ),
+    openai: (r: string) =>
+      sse([{ id: 'c', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [{ index: 0, delta: { content: 'Нача' }, finish_reason: r }] }, '[DONE]'], false),
+    google: (r: string) => sse([{ candidates: [{ content: { parts: [{ text: 'Нача' }] }, finishReason: r }] }], false),
+  };
+
+  it.each([
+    ['anthropic', 'max_tokens', 'max-units'],
+    ['anthropic', 'model_context_window_exceeded', 'max-units'],
+    ['anthropic', 'refusal', 'filter'],
+    ['anthropic', 'pause_turn', 'other'],
+    ['openai', 'length', 'max-units'],
+    ['openai', 'content_filter', 'filter'],
+    ['google', 'MAX_TOKENS', 'max-units'],
+    ['google', 'CONTINUATION', 'max-units'],
+    ['google', 'SAFETY', 'filter'],
+    ['google', 'RECITATION', 'filter'],
+    ['google', 'PROHIBITED_CONTENT', 'filter'],
+    ['google', 'OTHER', 'other'],
+  ] as const)('%s: %s → %s, показанный текст остаётся', async (provider, reason, finish) => {
+    const adapter = createAdapter({ provider, key: KEY }, { fetch: bodies[provider](reason) });
+    expect((await collect(adapter.stream({ model: 'm', messages: ASK }))).at(-1)).toMatchObject({ type: 'done', finish, parts: [{ type: 'text', text: 'Нача' }] });
+  });
+});
+
+describe('начало запроса между вопросами (3.24, З10)', () => {
+  it('Anthropic: метка — на словах человека, перед хвостом volatile; следующий запрос до неё побайтно тот же', async () => {
+    const sent: string[] = [];
+    const adapter = createAdapter({ provider: 'anthropic', key: KEY }, { fetch: async (_u, init) => (sent.push(String(init?.body)), new Response('{}', { status: 400 })) });
+    const ask = async (messages: ModelMessage[]): Promise<string> => {
+      await collect(adapter.stream({ model: 'm', messages, cache: true })).catch(() => {});
+      return sent[sent.length - 1] as string;
+    };
+    const system: ModelMessage = { role: 'system', parts: [{ type: 'text', text: 'S' }] };
+    const q1: ModelMessage = { role: 'person', parts: [{ type: 'text', text: 'Первый' }] };
+    const tail = { type: 'text', text: 'INDEX', volatile: true } as const;
+    const first = await ask([system, { ...q1, parts: [...q1.parts, tail] }]);
+    const second = await ask([system, q1, { role: 'agent', parts: [{ type: 'text', text: 'Ответ' }] }, { role: 'person', parts: [{ type: 'text', text: 'Второй' }] }]);
+    type Block = { text: string; cache_control?: unknown };
+    const blocks = (body: string): Block[][] => (JSON.parse(body) as { messages: { content: Block[] }[] }).messages.map((m) => m.content);
+    expect(blocks(first)).toEqual([[{ type: 'text', text: 'Первый', cache_control: { type: 'ephemeral' } }, { type: 'text', text: 'INDEX' }]]);
+    expect(blocks(second).at(-1)).toEqual([{ type: 'text', text: 'Второй', cache_control: { type: 'ephemeral' } }]);
+    // Всё, что стоит до метки первого запроса, во втором стоит там же.
+    const { cache_control: _mark, ...marked } = blocks(first)[0]?.[0] as Block;
+    void _mark;
+    expect(blocks(second)[0]).toEqual([marked]);
+    expect(first).not.toContain('volatile');
   });
 });
 

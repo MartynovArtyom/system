@@ -170,8 +170,24 @@ export function toGoogleContents(messages: readonly ModelMessage[]): { system: s
   return { system: system.join('\n\n'), contents };
 }
 
+/** Остановки фильтром Gemini (https://ai.google.dev/api/generate-content, FinishReason); BLOCKED — своё: отказ на сам запрос. */
+const FILTERED: ReadonlySet<string> = new Set([
+  'BLOCKED',
+  'SAFETY',
+  'RECITATION',
+  'LANGUAGE',
+  'BLOCKLIST',
+  'PROHIBITED_CONTENT',
+  'SPII',
+  'ESCALATION',
+  'IMAGE_SAFETY',
+  'IMAGE_PROHIBITED_CONTENT',
+  'IMAGE_RECITATION',
+]);
+
 function finishOf(reason: string, calls: number): FinishReason {
-  if (reason === 'MAX_TOKENS') return 'max-units';
+  if (reason === 'MAX_TOKENS' || reason === 'CONTINUATION') return 'max-units';
+  if (FILTERED.has(reason)) return 'filter';
   if (reason === 'STOP') return calls > 0 ? 'tool-calls' : 'end';
   return 'other';
 }

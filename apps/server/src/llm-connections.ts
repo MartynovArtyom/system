@@ -27,6 +27,7 @@ import {
   isProviderKey,
   PRICE_UNIT,
   SPEND_CURRENCY,
+  type ModelProvider,
 } from '@system/db';
 import { createAdapter, isModelError, ModelError, type AdapterOptions, type ModelAdapter, type ModelInfo } from '@system/models';
 import type { WhoAmI } from './auth.js';
@@ -34,6 +35,7 @@ import { isPrivateLiteral } from './backup-store.js';
 import { HttpError, readJson } from './http.js';
 import { detectDestination, freeName, KNOWN_PROVIDERS, middleModel } from './llm-detect.js';
 import { checkPublicUrl, createGuardedFetch, type Resolve } from './model-address.js';
+import { modelHasTools } from './prompt.js';
 import { RateLimiter, RULES } from './rate-limit.js';
 
 export const LLM_CONNECTIONS_API = '/api/me/llm-connections';
@@ -87,6 +89,8 @@ export const connectionJson = (c: LlmConnection, limit?: LimitStatus | null) => 
   baseUrl: c.baseUrl,
   keyLast4: c.keyLast4,
   defaultModel: c.defaultModel,
+  // Получит ли модель по умолчанию память и инструменты (3.24); null — модели нет.
+  defaultModelTools: c.defaultModel === null ? null : modelHasTools(c.provider, c.defaultModel),
   role: c.role,
   limit: c.limitAmount === null ? null : limit ? limitJson(limit) : null,
   // Своё — null; выданное — от кого (3.10, договор #220, п. 3).
@@ -139,8 +143,9 @@ function fail(error: LlmConnectionError): never {
   throw new HttpError(400, { error: 'bad-request', field: FIELD[error] ?? 'body' });
 }
 
-/** Список моделей для экрана: по id. */
-const modelsJson = (models: readonly ModelInfo[]) => [...models].sort((a, b) => a.id.localeCompare(b.id)).map((x) => ({ id: x.id, name: x.name }));
+/** Список моделей для экрана: по id. tools — получит ли модель память и инструменты (3.24). */
+const modelsJson = (provider: ModelProvider, models: readonly ModelInfo[]) =>
+  [...models].sort((a, b) => a.id.localeCompare(b.id)).map((x) => ({ id: x.id, name: x.name, tools: modelHasTools(provider, x.id) }));
 
 /** Поле формы: пустое или не пришло — null; не строка — 400 с полем. */
 function filled(v: unknown, field: string): string | null {
@@ -357,7 +362,7 @@ export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): 
     });
     if (!created.ok) fail(created.error);
     if (models === null) return { connection: connectionJson(created.value), models, reason };
-    return { connection: await setMiddle(actor, created.value.id, models), models: modelsJson(models) };
+    return { connection: await setMiddle(actor, created.value.id, models), models: modelsJson(created.value.provider, models) };
   }
 
   return async (req, res, path, method) => {
@@ -455,8 +460,8 @@ export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): 
       }
       if ((m = MODELS_RE.exec(path))) {
         if (method !== 'GET' && !head) throw new HttpError(405, { error: 'method' }, { Allow: 'GET, HEAD' });
-        const models = await provider(actor, m[1] as string, (a) => a.listModels());
-        return send(res, 200, { models: modelsJson(models) }, head);
+        const { provider: kind, value: models } = await provider(actor, m[1] as string, async (a) => ({ provider: a.provider, value: await a.listModels() }));
+        return send(res, 200, { models: modelsJson(kind, models) }, head);
       }
       if ((m = DEFAULT_RE.exec(path))) {
         if (method !== 'PUT') throw new HttpError(405, { error: 'method' }, { Allow: 'PUT' });
@@ -464,8 +469,8 @@ export function createLlmConnectionRoutes(options: LlmConnectionRoutesOptions): 
         const body = await readJson(req);
         if (body['auto'] !== undefined) {
           if (body['auto'] !== true || body['model'] !== undefined) throw new HttpError(400, { error: 'bad-request', field: 'auto' });
-          const models = await provider(actor, m[1] as string, (a) => a.listModels());
-          return send(res, 200, { connection: await setMiddle(actor, m[1] as string, models), models: modelsJson(models) });
+          const { provider: kind, value: models } = await provider(actor, m[1] as string, async (a) => ({ provider: a.provider, value: await a.listModels() }));
+          return send(res, 200, { connection: await setMiddle(actor, m[1] as string, models), models: modelsJson(kind, models) });
         }
         if (!Object.prototype.hasOwnProperty.call(body, 'model')) throw new HttpError(400, { error: 'bad-request', field: 'model' });
         const updated = await llm.setDefaultModel(actor, m[1] as string, body['model']);
