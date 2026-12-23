@@ -3,7 +3,7 @@
 // Вход: NEEDS = toJSON(needs) — итоги и выходы частей. Любая неясность — красный.
 
 /** Части полной проверки; ci.yml сверяет с этим списком тест ci-gate.test.mjs. */
-export const PARTS = ['checks', 'crawl-1', 'crawl-2', 'chat-1', 'chat-2', 'acceptance', 'installs'];
+export const PARTS = ['checks', 'crawl-1', 'crawl-2', 'chat-1', 'chat-2', 'acceptance', 'installs', 'sandbox'];
 /** Части, между которыми поделён полный список приёмочных тестов: каждый тест — ровно в одной. */
 export const SPLIT = ['chat-1', 'chat-2', 'acceptance'];
 
@@ -33,6 +33,12 @@ export function gate(needs) {
     else bad(`${p}: ${result}, ждём ${want}`);
   }
   if (!ok || full === 'false') return { ok, lines };
+
+  // Песочница проверяется не в каждом PR: зелёная часть обязана сказать, что проверка шла, если scope её потребовал.
+  const box = scope.outputs.sandbox;
+  if (box === 'true' && needs.sandbox.outputs?.ran !== 'true') bad('sandbox: проверка нужна, но не шла');
+  if (box !== 'true' && box !== 'false') bad(`scope не сказал, нужна ли проверка песочницы: ${box ?? 'пусто'}`);
+  if (box === 'false') lines.push('  sandbox: PR её не касается');
 
   // Все части зелёные: сверяем приёмочные тесты с полным списком.
   const all = ids(needs.checks.outputs?.all);

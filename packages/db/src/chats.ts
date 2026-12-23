@@ -180,6 +180,8 @@ export interface ChatMessage {
   readonly event: MessageEvent | null;
   /** Чем закончился ответ, кроме статуса (3.24); null — сказать нечего (и у всех сообщений до 3.24). */
   readonly outcome: MessageOutcome | null;
+  /** Сообщение человека взамен прежнего (6.48, Т07.50): изменены ли текст или файлы; у прочих — null. */
+  readonly edited: boolean | null;
   readonly createdAt: Date;
   readonly updatedAt: Date;
 }
@@ -250,6 +252,19 @@ export interface NewMessage {
   readonly seen?: boolean;
 }
 
+/** Отправка взамен непринятого (6.48): последний ответ чата, новое сообщение человека и начатый ответ на него. */
+export interface Replacement {
+  readonly answerId: string;
+  readonly edited: boolean;
+  readonly person: NewMessage;
+  readonly agent: NewMessage;
+}
+
+export interface MessageRef {
+  readonly id: string;
+  readonly seq: number;
+}
+
 /** Правка сообщения, пока оно идёт (поток, «стоп», ошибка). Что не передано — не меняется. */
 export interface MessagePatch {
   readonly parts?: unknown;
@@ -272,6 +287,7 @@ export type ChatError =
   | 'not-found'
   | 'forbidden'
   | 'finished'
+  | 'not-last'
   | 'bad-name'
   | 'bad-title'
   | 'bad-personal'
@@ -354,7 +370,14 @@ export interface Chats {
   listChats(actor: JournalActor, options?: { readonly cursor?: string; readonly limit?: number }): Promise<ChatResult<ChatPage>>;
   getChat(actor: JournalActor, chatId: string): Promise<ChatResult<Chat>>;
   /** Добавить сообщение (пишет владелец чата). */
-  appendMessage(actor: JournalActor, chatId: string, message: NewMessage): Promise<ChatResult<{ readonly id: string; readonly seq: number }>>;
+  appendMessage(actor: JournalActor, chatId: string, message: NewMessage): Promise<ChatResult<MessageRef>>;
+  /**
+   * Заменить последнее сообщение человека и ответы на него новой парой, одной транзакцией (6.48). Прежние больше не читаются страницами;
+   * пересказ, который их захватил, удаляется. answerId — не последний ответ чата — not-last.
+   */
+  replaceLast(actor: JournalActor, chatId: string, input: Replacement): Promise<ChatResult<{ readonly person: MessageRef; readonly agent: MessageRef }>>;
+  /** Ответы агента, вместо которых пришло это сообщение человека, от старых к новым. */
+  replacedAnswers(actor: { readonly id: string; readonly email: string }, chatId: string, personMessageId: string): Promise<ChatResult<ChatMessage[]>>;
   /** Поправить сообщение, пока оно «идёт»; после завершения — finished. */
   updateMessage(actor: JournalActor, messageId: string, patch: MessagePatch): Promise<ChatResult<ChatMessage>>;
   /** Одно сообщение чата по id; права те же, что у чтения страницы (решение #183, 7904848034). */
@@ -634,13 +657,17 @@ interface MessageRow {
   parts: unknown;
   event: MessageEvent | null;
   outcome: MessageOutcome | null;
+  edited: boolean | null;
   createdAt: Date;
   updatedAt: Date;
 }
 
+/** Не заменённое новой отправкой (6.48): остальное ни в ленту, ни в разговор с моделью не идёт. */
+const SHOWN = 'm."replacedBy" IS NULL';
+
 const MESSAGE_COLUMNS = `m."id", m."chatId", m."seq", m."role", m."authorId", m."status", m."errorReason", m."connectionId",
   m."provider", m."model", m."inputUnits", m."outputUnits", m."usageExtra", m."formatVersion", m."sealed", m."parts", m."event",
-  m."outcome", m."createdAt", m."updatedAt"`;
+  m."outcome", m."edited", m."createdAt", m."updatedAt"`;
 
 function toMessage(r: MessageRow, parts: MessagePart[]): ChatMessage {
   return {
@@ -661,6 +688,7 @@ function toMessage(r: MessageRow, parts: MessagePart[]): ChatMessage {
     parts,
     event: r.event,
     outcome: r.outcome,
+    edited: r.edited,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   };
@@ -867,6 +895,49 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     const outcome = message.outcome === undefined ? null : parseOutcome(message.outcome);
     if (outcome === undefined || !outcomeFits(outcome, message.role, status, reason)) return { ok: false, error: 'bad-outcome' };
     return { ok: true, role: message.role, parts, status, reason, responder, usage, outcome };
+  }
+
+  /** Записать сообщение в чат, замок которого уже взят. edited — только у отправленного взамен (6.48). */
+  async function insertNew(
+    client: pg.PoolClient,
+    actor: JournalActor,
+    chatId: string,
+    message: NewMessage,
+    checked: Extract<ReturnType<typeof checkNew>, { ok: true }>,
+    body: NonNullable<Awaited<ReturnType<typeof content>>>,
+    edited: boolean | null = null,
+  ): Promise<MessageRef> {
+    const r = await client.query<{ id: string; seq: string }>(
+      `INSERT INTO "chat_message" ("chatId", "seq", "role", "authorId", "status", "errorReason", "connectionId", "provider", "model",
+         "inputUnits", "outputUnits", "usageExtra", "formatVersion", "sealed", "parts", "outcome", "edited")
+       SELECT $1, coalesce(max("seq"), 0) + 1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15::jsonb, $16::boolean
+       FROM "chat_message" WHERE "chatId" = $1
+       RETURNING "id", "seq"`,
+      [
+        chatId,
+        checked.role,
+        checked.role === 'person' ? actor.id : null,
+        checked.status,
+        checked.reason,
+        checked.responder.connectionId,
+        checked.responder.provider,
+        checked.responder.model,
+        checked.usage.input,
+        checked.usage.output,
+        checked.usage.extra === null ? null : JSON.stringify(checked.usage.extra),
+        versionOf(checked.parts),
+        body.sealed,
+        body.parts,
+        checked.outcome === null ? null : JSON.stringify(checked.outcome),
+        edited,
+      ],
+    );
+    await client.query('UPDATE "chat" SET "lastMessageAt" = now() WHERE "id" = $1', [chatId]);
+    const row = r.rows[0];
+    if (!row) throw new Error('чат: база не вернула сообщение');
+    // Своё сообщение или ответ на глазах — человек в чате: всё до него прочитано (4.1).
+    if (checked.role === 'person' || (message.seen === true && ended(checked.status))) await advanceRead(client, chatId, actor.id, Number(row.seq));
+    return { id: row.id, seq: Number(row.seq) };
   }
 
   /** Содержимое для записи: у личного — шифротекст, у неличного — JSON. Больше предела — null. */
@@ -1215,40 +1286,51 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       // Шифрование — до транзакции (запертое хранилище — ошибка до записи, соединение базы не держится).
       const body = await content(chat, checked.parts);
       if (body === null) return { ok: false, error: 'too-large' };
-      return inTransaction(async (client): Promise<ChatResult<{ id: string; seq: number }>> => {
+      return inTransaction(async (client): Promise<ChatResult<MessageRef>> => {
         const locked = await lookupChat(client, actor, chatId, true);
         if (!locked || locked.ownerId !== actor.id) return { ok: false, error: 'not-found' };
-        const r = await client.query<{ id: string; seq: string }>(
-          `INSERT INTO "chat_message" ("chatId", "seq", "role", "authorId", "status", "errorReason", "connectionId", "provider", "model",
-             "inputUnits", "outputUnits", "usageExtra", "formatVersion", "sealed", "parts", "outcome")
-           SELECT $1, coalesce(max("seq"), 0) + 1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15::jsonb
-           FROM "chat_message" WHERE "chatId" = $1
-           RETURNING "id", "seq"`,
-          [
-            chatId,
-            checked.role,
-            checked.role === 'person' ? actor.id : null,
-            checked.status,
-            checked.reason,
-            checked.responder.connectionId,
-            checked.responder.provider,
-            checked.responder.model,
-            checked.usage.input,
-            checked.usage.output,
-            checked.usage.extra === null ? null : JSON.stringify(checked.usage.extra),
-            versionOf(checked.parts),
-            body.sealed,
-            body.parts,
-            checked.outcome === null ? null : JSON.stringify(checked.outcome),
-          ],
-        );
-        await client.query('UPDATE "chat" SET "lastMessageAt" = now() WHERE "id" = $1', [chatId]);
-        const row = r.rows[0];
-        if (!row) throw new Error('чат: база не вернула сообщение');
-        // Своё сообщение или ответ на глазах — человек в чате: всё до него прочитано (4.1).
-        if (checked.role === 'person' || (message.seen === true && ended(checked.status))) await advanceRead(client, chatId, actor.id, Number(row.seq));
-        return { ok: true, value: { id: row.id, seq: Number(row.seq) } };
+        return { ok: true, value: await insertNew(client, actor, chatId, message, checked, body) };
       });
+    },
+
+    async replaceLast(actor, chatId, input) {
+      const [person, agent] = [checkNew(input.person), checkNew(input.agent)];
+      if (!person.ok) return person;
+      if (!agent.ok) return agent;
+      if (person.role !== 'person' || agent.role !== 'agent') return { ok: false, error: 'bad-role' };
+      const chat = await lookupChat(pool, actor, chatId);
+      if (!chat) return { ok: false, error: 'not-found' };
+      if (chat.ownerId !== actor.id) return { ok: false, error: 'forbidden' };
+      const [said, answer] = [await content(chat, person.parts), await content(chat, agent.parts)];
+      if (said === null || answer === null) return { ok: false, error: 'too-large' };
+      return inTransaction(async (client): Promise<ChatResult<{ person: MessageRef; agent: MessageRef }>> => {
+        const locked = await lookupChat(client, actor, chatId, true);
+        if (!locked || locked.ownerId !== actor.id) return { ok: false, error: 'not-found' };
+        // Последний ответ чата и сообщение человека, на которое он дан: между ними только ответы агента.
+        const tail = await client.query<{ id: string; seq: string; role: string }>(
+          `SELECT m."id", m."seq", m."role" FROM "chat_message" m WHERE m."chatId" = $1 AND ${SHOWN}
+             AND m."seq" >= coalesce((SELECT max(q."seq") FROM "chat_message" q WHERE q."chatId" = $1 AND q."replacedBy" IS NULL AND q."role" <> 'agent'), 0)
+           ORDER BY m."seq" DESC`,
+          [chatId],
+        );
+        const [last, asked] = [tail.rows[0], tail.rows[tail.rows.length - 1]];
+        if (!last || last.id !== input.answerId || last.role !== 'agent' || asked?.role !== 'person') return { ok: false, error: 'not-last' };
+        const next = await insertNew(client, actor, chatId, input.person, person, said, input.edited);
+        // Уже заменённое этим сообщением теперь указывает на новое: от прежнего до нынешнего всегда один шаг.
+        await client.query('UPDATE "chat_message" SET "replacedBy" = $1 WHERE "chatId" = $2 AND ("id" = ANY($3::uuid[]) OR "replacedBy" = $4)', [next.id, chatId, tail.rows.map((x) => x.id), asked.id]);
+        await client.query('DELETE FROM "chat_summary" WHERE "chatId" = $1 AND "uptoSeq" >= $2', [chatId, asked.seq]);
+        // Карточки прежнего ответа человеку больше не видны: неотвеченное предложение (5.10) закрывается, принятое остаётся принятым.
+        await client.query(`UPDATE "agent_proposal" SET "expiresAt" = now() WHERE "messageId" = ANY($1::uuid[]) AND "state" = 'open' AND "expiresAt" > now()`, [tail.rows.map((x) => x.id)]);
+        return { ok: true, value: { person: next, agent: await insertNew(client, actor, chatId, input.agent, agent, answer) } };
+      });
+    },
+
+    async replacedAnswers(actor, chatId, personMessageId) {
+      if (!isUuid(personMessageId)) return { ok: true, value: [] };
+      const chat = await lookupChat(pool, actor, chatId);
+      if (!chat) return { ok: false, error: 'not-found' };
+      const r = await pool.query<MessageRow>(`SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m WHERE m."chatId" = $1 AND m."replacedBy" = $2 AND m."role" = 'agent' ORDER BY m."seq"`, [chatId, personMessageId]);
+      return { ok: true, value: await messagesOf(chat, r.rows) };
     },
 
     async updateMessage(actor, messageId, patch) {
@@ -1393,14 +1475,14 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       if (!chat) return { ok: false, error: 'not-found' };
       const newer = async (from: number, count: number): Promise<{ rows: MessageRow[]; more: boolean }> => {
         const n = await pool.query<MessageRow>(
-          `SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m WHERE m."chatId" = $1 AND m."seq" > $2 ORDER BY m."seq" ASC LIMIT $3`,
+          `SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m WHERE m."chatId" = $1 AND ${SHOWN} AND m."seq" > $2 ORDER BY m."seq" ASC LIMIT $3`,
           [chatId, from, count + 1],
         );
         return { rows: n.rows.slice(0, count), more: n.rows.length > count };
       };
       const older = async (upto: number, count: number): Promise<{ rows: MessageRow[]; more: boolean }> => {
         const o = await pool.query<MessageRow>(
-          `SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m WHERE m."chatId" = $1 AND m."seq" <= $2 ORDER BY m."seq" DESC LIMIT $3`,
+          `SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m WHERE m."chatId" = $1 AND ${SHOWN} AND m."seq" <= $2 ORDER BY m."seq" DESC LIMIT $3`,
           [chatId, upto, count + 1],
         );
         return { rows: o.rows.slice(0, count), more: o.rows.length > count };
@@ -1421,7 +1503,11 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         };
       }
       if (around !== undefined) {
-        const t = await pool.query<{ seq: string }>('SELECT "seq" FROM "chat_message" WHERE "id" = $1 AND "chatId" = $2', [around, chatId]);
+        // Ссылка на заменённое (6.48) ведёт к сообщению, которое пришло взамен.
+        const t = await pool.query<{ id: string; seq: string }>(
+          'SELECT m."id", m."seq" FROM "chat_message" m WHERE m."chatId" = $2 AND m."id" = (SELECT coalesce(x."replacedBy", x."id") FROM "chat_message" x WHERE x."id" = $1 AND x."chatId" = $2)',
+          [around, chatId],
+        );
         const target = t.rows[0];
         if (!target) return { ok: false, error: 'not-found' };
         const seq = Number(target.seq);
@@ -1437,13 +1523,13 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
             messages: await messagesOf(chat, rows),
             nextBefore: o.more && bottom ? Number(bottom.seq) : null,
             nextAfter: n.more ? Number(top?.seq ?? seq) : null,
-            focus: around,
+            focus: target.id,
           },
         };
       }
       const r = await pool.query<MessageRow>(
         `SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m
-         WHERE m."chatId" = $1 AND ($2::bigint IS NULL OR m."seq" < $2)
+         WHERE m."chatId" = $1 AND ${SHOWN} AND ($2::bigint IS NULL OR m."seq" < $2)
          ORDER BY m."seq" DESC LIMIT $3`,
         [chatId, before ?? null, limit + 1],
       );

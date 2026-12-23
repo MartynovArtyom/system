@@ -8,6 +8,7 @@ import { noteSources, type SourceVia } from './answer-sources.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
 import type { ModelProvider, Responder } from './chats.js';
+import { withPersonalSubtypes } from './types.js';
 import { opens } from './things.js';
 
 export const MEMORY_FORMAT_VERSION = 1;
@@ -65,7 +66,7 @@ export interface MemoryRecord {
   readonly text: string;
 }
 
-export type MemoryError = 'not-found' | 'forbidden' | 'bad-summary';
+export type MemoryError = 'not-found' | 'forbidden' | 'bad-summary' | 'replaced';
 export type MemoryResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: MemoryError };
 
 /** Кто читает запись через инструмент: человек чата и агент, от чьего имени идёт вызов (для журнала). */
@@ -146,6 +147,12 @@ function messageText(content: unknown): string {
   if (!Array.isArray(parts)) return '';
   return (parts as { type?: unknown; text?: unknown }[]).map((p) => (p?.type === 'text' && typeof p.text === 'string' ? p.text : '')).join('');
 }
+
+/** Вещь для агента: не личная — или личная, но своя и обращение из своего личного чата (personal). */
+export const thingAllowed = (t: string, viewer: string, personal: boolean): string =>
+  personal
+    ? `((${t}."visibility" <> 'personal' AND NOT ${t}."personalOrigin") OR ${t}."authorId" = ${viewer})`
+    : `(${t}."visibility" <> 'personal' AND NOT ${t}."personalOrigin")`;
 
 export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKeys): Memory {
   const person = (actor: JournalActor) => ({ id: actor.id, label: actor.email });
@@ -243,7 +250,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     while (left > 0) {
       const page: pg.QueryResult<{ seq: string; role: string; sealed: Buffer | null; parts: unknown }> = await pool.query(
         `SELECT m."seq", m."role", m."sealed", m."parts" FROM "chat_message" m
-          WHERE m."chatId" = $1 AND m."role" IN ('person', 'agent') AND m."status" <> 'streaming' AND ($2::bigint IS NULL OR m."seq" < $2::bigint)
+          WHERE m."chatId" = $1 AND m."replacedBy" IS NULL AND m."role" IN ('person', 'agent') AND m."status" <> 'streaming' AND ($2::bigint IS NULL OR m."seq" < $2::bigint)
           ORDER BY m."seq" DESC LIMIT $3`,
         [chat.id, before, MEMORY_LIMITS.recordPage],
       );
@@ -275,11 +282,6 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     return r.rows[0]?.personal === true;
   }
 
-  /** Вещь не личная — или личная, но своя и обращение из своего личного чата. */
-  const thingAllowed = (t: string, viewer: string, personal: boolean): string =>
-    personal
-      ? `((${t}."visibility" <> 'personal' AND NOT ${t}."personalOrigin") OR ${t}."authorId" = ${viewer})`
-      : `(${t}."visibility" <> 'personal' AND NOT ${t}."personalOrigin")`;
 
   async function journalRead(reader: MemoryReader, ref: string, objectId: string | null, found: boolean): Promise<void> {
     await journal.record({
@@ -317,6 +319,12 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         if (!chat || chat.ownerId !== actor.id) {
           await client.query('ROLLBACK');
           return { ok: false, error: 'not-found' };
+        }
+        // Пока пересказывали, последнюю пару заменили новой отправкой (6.48): такой пересказ захватил то, чего в чате уже нет.
+        const gone = await client.query('SELECT 1 FROM "chat_message" WHERE "chatId" = $1 AND "seq" = $2 AND "replacedBy" IS NOT NULL', [chat.id, input.uptoSeq]);
+        if (gone.rows.length > 0) {
+          await client.query('ROLLBACK');
+          return { ok: false, error: 'replaced' };
         }
         // Пересказ не уходит назад: более старый (гонка двух пересказов) не заменяет новый.
         await client.query(
@@ -364,9 +372,10 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       );
       // Имена своих личных файлов (5.2); хранилище заперто — эти файлы пропускаются молча, как личные пересказы.
       const names = await fileNames(actor.id, things.rows);
-      const out: IndexCandidate[] = things.rows.filter((r) => r.nameSealed === null || names.has(r.id)).map((r) => ({
+      const named = things.rows.filter((r) => r.nameSealed === null || names.has(r.id)).map((r) => ({ ...r, title: names.get(r.id) ?? r.title }));
+      const out: IndexCandidate[] = (await withPersonalSubtypes(pool, named, new Set(names.keys()))).map((r) => ({
         ref: `thing:${r.id}`,
-        title: oneLine(names.get(r.id) ?? r.title, 300),
+        title: oneLine(r.title, 300),
         line: oneLine([r.kind, r.type, r.subtype].filter((x): x is string => typeof x === 'string' && x !== '').join(' / '), MEMORY_LIMITS.lineMax),
         at: r.createdAt.toISOString(),
       }));
@@ -392,7 +401,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
            LEFT JOIN "chat_summary" s ON s."chatId" = c."id"
            LEFT JOIN LATERAL (
              SELECT m."sealed", m."parts" FROM "chat_message" m
-              WHERE s."chatId" IS NULL AND m."chatId" = c."id" AND m."role" = 'person' ORDER BY m."seq" LIMIT 1
+              WHERE s."chatId" IS NULL AND m."chatId" = c."id" AND m."role" = 'person' AND m."replacedBy" IS NULL ORDER BY m."seq" LIMIT 1
            ) f ON true
           WHERE c."ownerId" = $1 AND ($2::uuid IS NULL OR c."id" <> $2::uuid) AND ($4::boolean OR NOT c."personal")
             AND NOT t."system" AND (s."chatId" IS NOT NULL OR f."sealed" IS NOT NULL OR f."parts" IS NOT NULL)
@@ -458,7 +467,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
           WHERE c."ownerId" = $1 AND ($2::uuid IS NULL OR c."id" <> $2::uuid) AND NOT t."system"
             AND (SELECT count(*) FROM (
                   SELECT 1 FROM "chat_message" m
-                   WHERE m."chatId" = c."id" AND m."seq" > coalesce(s."uptoSeq", 0) AND (m."role" = 'person' OR (m."role" = 'agent' AND m."status" = 'done'))
+                   WHERE m."chatId" = c."id" AND m."replacedBy" IS NULL AND m."seq" > coalesce(s."uptoSeq", 0) AND (m."role" = 'person' OR (m."role" = 'agent' AND m."status" = 'done'))
                    LIMIT $3) n) >= $3
           ORDER BY coalesce(c."lastMessageAt", c."createdAt") DESC, c."id" LIMIT $4`,
         [actor.id, except, options.minMessages, options.limit],
@@ -484,7 +493,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         );
         const row = r.rows[0];
         const names = await fileNames(reader.actor.id, r.rows);
-        const t = row === undefined || (row.nameSealed !== null && !names.has(row.id)) ? undefined : { ...row, title: names.get(row.id) ?? row.title };
+        const [t] = row === undefined || (row.nameSealed !== null && !names.has(row.id)) ? [] : await withPersonalSubtypes(pool, [{ ...row, title: names.get(row.id) ?? row.title }], new Set(names.keys()));
         await journalRead(reader, shown, t ? parsed.id : null, t !== undefined);
         if (!t) return null;
         const text = [

@@ -1,7 +1,7 @@
 // ci-scope.mjs: когда ci идёт коротким путём (карточка 0.8).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { needles, scope, SHORT_DIRS } from './ci-scope.mjs';
+import { needles, scope, SHORT_DIRS, touchesSandbox } from './ci-scope.mjs';
 
 const never = () => false;
 
@@ -36,4 +36,12 @@ test('ищется и полный путь, и голое имя: тесты с
 
 test('пустой список → полностью', () => {
   assert.equal(scope([], never).full, true);
+});
+
+test('песочница проверяется, когда PR трогает её, сервер, compose или робота; неясно — тоже', () => {
+  for (const f of ['sandbox/runner.py', 'ops/server/deploy.sh', '.github/workflows/ci.yml', 'docker-compose.yml', 'docker-compose.sandbox.yml', 'Dockerfile', 'apps/server/src/sandbox.ts']) {
+    assert.equal(touchesSandbox(['README.md', f]), true, f);
+  }
+  assert.equal(touchesSandbox([]), true);
+  assert.equal(touchesSandbox(['apps/server/src/app.ts', 'docs/sandbox/a.md', 'ops/watcher/a.ts']), false);
 });

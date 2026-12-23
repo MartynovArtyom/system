@@ -160,13 +160,37 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     const sealed = rows.filter((r) => r.sealed !== null);
     const opened = await unsealMany(chat.ownerId, sealed.map((r) => r.sealed as Buffer));
     const plain = new Map(sealed.map((r, i) => [r.id, opened[i]]));
-    return new Map(
-      rows.map((row) => {
-        if (row.formatVersion !== TASK_FORMAT_VERSION) throw new Error(`задача: неизвестная версия формата ${row.formatVersion}`);
-        return [row.number, { row, doc: (row.sealed !== null ? plain.get(row.id) : row.content) as TaskDoc }];
-      }),
-    );
+    const docs = rows.map((row) => {
+      if (row.formatVersion !== TASK_FORMAT_VERSION) throw new Error(`задача: неизвестная версия формата ${row.formatVersion}`);
+      return { row, doc: (row.sealed !== null ? plain.get(row.id) : row.content) as TaskDoc };
+    });
+    const now = await replacedIn(chat, docs.flatMap(({ doc }) => doc.given.messages));
+    return new Map(docs.map(({ row, doc }) => [row.number, { row, doc: now.size === 0 ? doc : withReplaced(doc, now) }]));
   }
+
+  /** Сообщения из «дано», которые человек отправил заново (6.48): прежнее → новое и тот же ли в нём текст. */
+  async function replacedIn(chat: OwnChat, ids: readonly string[]): Promise<Map<string, { readonly id: string; readonly same: boolean }>> {
+    if (ids.length === 0) return new Map();
+    const r = await pool.query<{ id: string; replacedBy: string }>(
+      'SELECT "id", "replacedBy" FROM "chat_message" WHERE "chatId" = $1 AND "id" = ANY($2::uuid[]) AND "replacedBy" IS NOT NULL',
+      [chat.id, [...new Set(ids)]],
+    );
+    const said = await texts(chat, r.rows.flatMap((x) => [x.id, x.replacedBy]));
+    return new Map(r.rows.map((x) => [x.id, { id: x.replacedBy, same: said.get(x.id)?.text === said.get(x.replacedBy)?.text }]));
+  }
+
+  /** Узел, где вместо заменённых сообщений стоят новые. Место пересланного в изменённом тексте уже не то: его агент отметит заново. */
+  const withReplaced = (doc: TaskDoc, now: Awaited<ReturnType<typeof replacedIn>>): TaskDoc => ({
+    ...doc,
+    given: {
+      ...doc.given,
+      messages: [...new Set(doc.given.messages.map((id) => now.get(id)?.id ?? id))],
+      forwarded: doc.given.forwarded.flatMap((f) => {
+        const next = now.get(f.messageId);
+        return next === undefined ? [f] : next.same ? [{ ...f, messageId: next.id }] : [];
+      }),
+    },
+  });
 
   /** Тексты сообщений этого чата: слова человека, как он их написал. */
   async function texts(chat: OwnChat, ids: readonly string[]): Promise<Map<string, { id: string; seq: number; text: string }>> {

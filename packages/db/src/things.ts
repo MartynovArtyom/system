@@ -14,9 +14,10 @@ import {
 } from './access.js';
 import { answerRequest, lockOpenRequest } from './access-answer.js';
 import { createCategories, type Categories } from './categories.js';
-import { isUuid as isUuidText, likePattern, type FieldChange, type Journal, type JournalActor } from './journal.js';
+import { isUuid as isUuidText, likePattern, type FieldChange, type Journal, type JournalActor, type JournalRecord } from './journal.js';
 import { searchWords } from './search-words.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
+import { withPersonalSubtypes } from './types.js';
 
 export const THING_KINDS = ['record', 'file', 'chat', 'project', 'process', 'skill', 'artifact', 'agent'] as const;
 export type ThingKind = (typeof THING_KINDS)[number];
@@ -71,10 +72,41 @@ export interface ThingPatch {
   readonly categoryIds?: unknown;
 }
 
+/** Каким станет действие: категории и видимость до и после, с деревом глазами человека. */
+export interface ThingPlan {
+  readonly thingId: string | null;
+  readonly personalOrigin: boolean;
+  /** null — вещь создаётся. */
+  readonly before: { readonly categoryIds: readonly string[]; readonly visibility: ThingVisibility } | null;
+  readonly after: { readonly categoryIds: readonly string[]; readonly visibility: ThingVisibility };
+  readonly tree: CategoryTree;
+}
+
+/**
+ * Действие по предложению агента (карточка 5.10). gate зовётся, когда права проверены, а вещь ещё не тронута: вернул код —
+ * вещь остаётся прежней, а записанное самим gate сохраняется (так создаётся предложение). done — после записи вещи, той же
+ * транзакцией, до журнала. entry — чем дополнить запись журнала (через кого, где).
+ */
+export interface ThingStep<E extends string = never> {
+  readonly gate?: (client: pg.PoolClient, plan: ThingPlan) => Promise<E | null>;
+  readonly done?: (client: pg.PoolClient, thingId: string) => Promise<void>;
+  readonly entry?: Partial<Pick<JournalRecord, 'action' | 'via' | 'place' | 'change'>>;
+}
+
+/** Те же create и update с шагом: зовёт только шов предложений (agent-base.ts), наружу пакета не выходит. */
+export interface SteppedThings {
+  createStep<E extends string>(actor: JournalActor, input: NewThing, marks: SystemMarks, step: ThingStep<E>): Promise<ThingStepResult<Thing, E>>;
+  updateStep<E extends string>(actor: JournalActor, id: string, patch: ThingPatch, step: ThingStep<E>): Promise<ThingStepResult<Thing, E>>;
+}
+
 /** Что Система ставит сама, не из запроса человека. */
 export interface SystemMarks {
   /** «Личное по происхождению» (Т16.24): родилось в личном месте. Из запроса не принимается. */
   readonly personalOrigin?: boolean;
+  /** Готовый id (файл: его байты уже лежат под этим id) и тип с подтипом (5.10). */
+  readonly id?: string;
+  readonly type?: string;
+  readonly subtype?: string | null;
 }
 
 /**
@@ -95,6 +127,8 @@ export type ThingError =
   | 'widens-access';
 
 export type ThingResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: ThingError };
+
+export type ThingStepResult<T, E extends string> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: ThingError | E };
 
 export interface Things extends Categories {
   /**
@@ -309,7 +343,7 @@ export async function placeThing(
   return { ok: true, value: { visibility: named ?? fromCategories ?? DEFAULT_VISIBILITY, categoryIds: all, tree } };
 }
 
-export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKeys): Things {
+export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKeys): Things & SteppedThings {
   async function inTransaction<T>(work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
     const client = await pool.connect();
     try {
@@ -387,50 +421,146 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       if (!vaultShut(err)) throw err;
       return rows;
     }
-    return rows.map((r) => (names.has(r.id) ? { ...r, title: names.get(r.id) as string, nameSealed: null } : r));
+    const named = rows.map((r) => (names.has(r.id) ? { ...r, title: names.get(r.id) as string, nameSealed: null } : r));
+    return withPersonalSubtypes(pool, named, new Set(names.keys()));
   }
 
-  const thingOf = async (viewerId: string, row: ThingRow, tree: CategoryTree): Promise<Thing> =>
-    toThing((await withNames(viewerId, [row]))[0] as ThingRow, tree);
+  const thingOf = async (viewerId: string, row: ThingRow, tree: CategoryTree): Promise<Thing> => toThing((await withNames(viewerId, [row]))[0] as ThingRow, tree);
+
+  async function createStep<E extends string>(actor: JournalActor, input: NewThing, marks: SystemMarks, step: ThingStep<E>): Promise<ThingStepResult<Thing, E>> {
+    if (!isThingKind(input.kind)) return { ok: false, error: 'bad-kind' };
+    const title = cleanText(input.title, MAX_TITLE);
+    if (title === null) return { ok: false, error: 'bad-title' };
+    const kind = input.kind;
+    const type = marks.type ?? typeOfKind(kind).type;
+    const subtype = marks.subtype ?? null;
+    return inTransaction(async (client): Promise<ThingStepResult<Thing, E>> => {
+      const personalOrigin = marks.personalOrigin === true;
+      const placed = await placeThing(client, actor.id, kind, input, personalOrigin);
+      if (!placed.ok) return placed;
+      const { visibility, categoryIds: all, tree } = placed.value;
+      const stopped = await step.gate?.(client, { thingId: null, personalOrigin, before: null, after: { categoryIds: all, visibility }, tree });
+      if (stopped != null) return { ok: false, error: stopped };
+      const r = await client.query<{ id: string }>(
+        `INSERT INTO "thing" ("id", "kind", "title", "authorId", "type", "subtype", "visibility", "personalOrigin")
+         VALUES (coalesce($8::uuid, gen_random_uuid()), $1, $2, $3, $4, $5, $6, $7) RETURNING "id"`,
+        [kind, title, actor.id, type, subtype, visibility, personalOrigin, marks.id ?? null],
+      );
+      const id = r.rows[0]?.id;
+      if (id === undefined) throw new Error('вещь: база не вернула id');
+      await setCategories(client, id, all);
+      await step.done?.(client, id);
+      await journal.record({
+        action: 'thing.created',
+        person: person(actor),
+        object: { type: 'thing', id },
+        ...step.entry,
+        change: {
+          kind: { after: kind },
+          title: { after: title },
+          visibility: { after: visibility },
+          categories: { after: journalNames(tree, all) },
+          ...step.entry?.change,
+        },
+      });
+      const row = await client.query<ThingRow>(`SELECT ${THING_COLUMNS} FROM "thing" t WHERE t."id" = $1`, [id]);
+      return { ok: true, value: toThing(row.rows[0] as ThingRow, tree) };
+    });
+  }
+
+  async function updateStep<E extends string>(actor: JournalActor, id: string, patch: ThingPatch, step: ThingStep<E>): Promise<ThingStepResult<Thing, E>> {
+    const title = patch.title === undefined ? undefined : cleanText(patch.title, MAX_TITLE);
+    if (title === null) return { ok: false, error: 'bad-title' };
+    const visibility = patch.visibility;
+    if (visibility !== undefined && !isVisibility(visibility)) return { ok: false, error: 'bad-visibility' };
+    const categoryIds = patch.categoryIds === undefined ? undefined : cleanIds(patch.categoryIds);
+    if (categoryIds === null) return { ok: false, error: 'bad-category' };
+    // Новое имя личного файла шифруется до транзакции: заперто — ничего не меняется (как название личного чата).
+    let nameSealed: Buffer | null = null;
+    if (title !== undefined) {
+      const now = await lookup(pool, actor.id, id);
+      if (now?.open === true && now.nameSealed !== null && now.authorId === actor.id) {
+        if (!keys) throw new KeysUnavailableError('не подключено');
+        nameSealed = Buffer.from(await keys.encryptPersonal(actor.id, new Uint8Array(Buffer.from(JSON.stringify(title), 'utf8'))));
+      }
+    }
+    return inTransaction(async (client): Promise<ThingStepResult<Thing, E>> => {
+      await lockAccess(client, 'use');
+      const before = await lookup(client, actor.id, id, true);
+      if (before === null) return { ok: false, error: 'not-found' };
+      if (!before.open) return { ok: false, error: 'forbidden' };
+      const { access, tree } = await eyes(client, actor.id);
+      const owner = before.authorId === actor.id || access.master;
+      if (!owner && (title !== undefined || visibility !== undefined || categoryIds === undefined)) return { ok: false, error: 'forbidden' };
+      const change: Record<string, FieldChange> = {};
+      let nextVisibility = visibility ?? before.visibility;
+
+      const was = before.categoryIds ?? [];
+      let now = was;
+      if (categoryIds !== undefined) {
+        if (!categoryIds.every((c) => tree.visible(c))) return { ok: false, error: 'bad-category' };
+        // Невидимые человеку категории он не снимает: они остаются.
+        now = [...new Set([...was.filter((c) => !tree.visible(c)), ...categoryIds])].sort();
+        const added = now.filter((c) => !was.includes(c));
+        const removed = was.filter((c) => !now.includes(c));
+        const refused = assignable(tree, added, before.authorId === actor.id);
+        if (refused !== null) return { ok: false, error: refused };
+        // Видимость вещь получает в момент попадания в категорию; снятие категории её не меняет (Т16.41).
+        if (visibility === undefined && !before.personalOrigin && added.some((c) => tree.effectiveVisibility(c) !== null)) {
+          nextVisibility = strictest(now.map((c) => tree.effectiveVisibility(c))) ?? before.visibility;
+        }
+        if (!owner) {
+          // Вправе делиться вещью и роль с правом присваивать, которой открыта одна из её категорий (Т16.32).
+          const sharer =
+            access.assignCategories && access.roleId !== null && before.visibility !== 'personal' && tree.rolesOpening(was).has(access.roleId);
+          if (!sharer) {
+            if (removed.length > 0) return { ok: false, error: 'forbidden' };
+            const opened = before.visibility === 'personal' ? new Set<string>() : tree.rolesOpening(was);
+            const opens = nextVisibility === 'personal' ? new Set<string>() : tree.rolesOpening(now);
+            if (isLooser(before.visibility, nextVisibility) || [...opens].some((r) => !opened.has(r))) {
+              return { ok: false, error: 'widens-access' };
+            }
+          }
+        }
+        if (added.length > 0 || removed.length > 0) change['categories'] = { before: journalNames(tree, was), after: journalNames(tree, now) };
+      }
+      const stopped = await step.gate?.(client, {
+        thingId: before.id,
+        personalOrigin: before.personalOrigin,
+        before: { categoryIds: was, visibility: before.visibility },
+        after: { categoryIds: now, visibility: nextVisibility },
+        tree,
+      });
+      if (stopped != null) return { ok: false, error: stopped };
+      if (change['categories'] !== undefined) await setCategories(client, before.id, now);
+      if (nameSealed !== null) {
+        // Имя личного файла — ни в базе открытым текстом, ни в журнале: только отметка, что оно сменилось.
+        await client.query('UPDATE "file" SET "nameSealed" = $2 WHERE "id" = $1', [before.id, nameSealed]);
+        change['title'] = { after: 'replaced' };
+      } else if (title !== undefined && title !== before.title) {
+        await client.query('UPDATE "thing" SET "title" = $2 WHERE "id" = $1', [before.id, title]);
+        // Слова файла — название вместе с текстом (5.6): новое имя находится сразу, прежнее больше не находится.
+        await client.query(`UPDATE "file_text" SET "words" = ${searchWords(`$2::text || ' ' || "text"`)} WHERE "id" = $1 AND "words" IS NOT NULL`, [before.id, title]);
+        change['title'] = { before: before.title, after: title };
+      }
+      if (nextVisibility !== before.visibility) {
+        await client.query('UPDATE "thing" SET "visibility" = $2 WHERE "id" = $1', [before.id, nextVisibility]);
+        change['visibility'] = { before: before.visibility, after: nextVisibility };
+      }
+      await step.done?.(client, before.id);
+      if (Object.keys(change).length > 0 || step.entry !== undefined) {
+        await journal.record({ action: 'thing.changed', person: person(actor), object: { type: 'thing', id: before.id }, ...step.entry, change: { ...change, ...step.entry?.change } });
+      }
+      const row = await client.query<ThingRow>(`SELECT ${THING_COLUMNS} FROM "thing" t WHERE t."id" = $1`, [before.id]);
+      return { ok: true, value: await thingOf(actor.id, row.rows[0] as ThingRow, tree) };
+    });
+  }
 
   return {
     ...createCategories(pool, journal),
 
-    async create(actor, input, marks = {}) {
-      if (!isThingKind(input.kind)) return { ok: false, error: 'bad-kind' };
-      const title = cleanText(input.title, MAX_TITLE);
-      if (title === null) return { ok: false, error: 'bad-title' };
-      const kind = input.kind;
-      const { type, subtype } = typeOfKind(kind);
-      return inTransaction(async (client): Promise<ThingResult<Thing>> => {
-        const personalOrigin = marks.personalOrigin === true;
-        const placed = await placeThing(client, actor.id, kind, input, personalOrigin);
-        if (!placed.ok) return placed;
-        const { visibility, categoryIds: all, tree } = placed.value;
-        const r = await client.query<{ id: string }>(
-          `INSERT INTO "thing" ("kind", "title", "authorId", "type", "subtype", "visibility", "personalOrigin")
-           VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING "id"`,
-          [kind, title, actor.id, type, subtype, visibility, personalOrigin],
-        );
-        const id = r.rows[0]?.id;
-        if (id === undefined) throw new Error('вещь: база не вернула id');
-        await setCategories(client, id, all);
-        await journal.record({
-          action: 'thing.created',
-          person: person(actor),
-          object: { type: 'thing', id },
-          change: {
-            kind: { after: kind },
-            title: { after: title },
-            visibility: { after: visibility },
-            categories: { after: journalNames(tree, all) },
-          },
-        });
-        const row = await client.query<ThingRow>(`SELECT ${THING_COLUMNS} FROM "thing" t WHERE t."id" = $1`, [id]);
-        return { ok: true, value: toThing(row.rows[0] as ThingRow, tree) };
-      });
-    },
-
+    create: (actor, input, marks = {}) => createStep(actor, input, marks, {}),
+    createStep,
     async get(actor, id) {
       const row = await lookup(pool, actor.id, id);
       if (row === null) return { ok: false, error: 'not-found' };
@@ -472,87 +602,8 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       );
     },
 
-    async update(actor, id, patch) {
-      const title = patch.title === undefined ? undefined : cleanText(patch.title, MAX_TITLE);
-      if (title === null) return { ok: false, error: 'bad-title' };
-      const visibility = patch.visibility;
-      if (visibility !== undefined && !isVisibility(visibility)) return { ok: false, error: 'bad-visibility' };
-      const categoryIds = patch.categoryIds === undefined ? undefined : cleanIds(patch.categoryIds);
-      if (categoryIds === null) return { ok: false, error: 'bad-category' };
-      // Новое имя личного файла шифруется до транзакции: заперто — ничего не меняется (как название личного чата).
-      let nameSealed: Buffer | null = null;
-      if (title !== undefined) {
-        const now = await lookup(pool, actor.id, id);
-        if (now?.open === true && now.nameSealed !== null && now.authorId === actor.id) {
-          if (!keys) throw new KeysUnavailableError('не подключено');
-          nameSealed = Buffer.from(await keys.encryptPersonal(actor.id, new Uint8Array(Buffer.from(JSON.stringify(title), 'utf8'))));
-        }
-      }
-      return inTransaction(async (client): Promise<ThingResult<Thing>> => {
-        await lockAccess(client, 'use');
-        const before = await lookup(client, actor.id, id, true);
-        if (before === null) return { ok: false, error: 'not-found' };
-        if (!before.open) return { ok: false, error: 'forbidden' };
-        const { access, tree } = await eyes(client, actor.id);
-        const owner = before.authorId === actor.id || access.master;
-        if (!owner && (title !== undefined || visibility !== undefined || categoryIds === undefined)) return { ok: false, error: 'forbidden' };
-        const change: Record<string, FieldChange> = {};
-        let nextVisibility = visibility ?? before.visibility;
-
-        const was = before.categoryIds ?? [];
-        let now = was;
-        if (categoryIds !== undefined) {
-          if (!categoryIds.every((c) => tree.visible(c))) return { ok: false, error: 'bad-category' };
-          // Невидимые человеку категории он не снимает: они остаются.
-          now = [...new Set([...was.filter((c) => !tree.visible(c)), ...categoryIds])].sort();
-          const added = now.filter((c) => !was.includes(c));
-          const removed = was.filter((c) => !now.includes(c));
-          const refused = assignable(tree, added, before.authorId === actor.id);
-          if (refused !== null) return { ok: false, error: refused };
-          // Видимость вещь получает в момент попадания в категорию; снятие категории её не меняет (Т16.41).
-          if (visibility === undefined && !before.personalOrigin && added.some((c) => tree.effectiveVisibility(c) !== null)) {
-            nextVisibility = strictest(now.map((c) => tree.effectiveVisibility(c))) ?? before.visibility;
-          }
-          if (!owner) {
-            // Вправе делиться вещью и роль с правом присваивать, которой открыта одна из её категорий (Т16.32).
-            const sharer =
-              access.assignCategories && access.roleId !== null && before.visibility !== 'personal' && tree.rolesOpening(was).has(access.roleId);
-            if (!sharer) {
-              if (removed.length > 0) return { ok: false, error: 'forbidden' };
-              const opened = before.visibility === 'personal' ? new Set<string>() : tree.rolesOpening(was);
-              const opensNow = nextVisibility === 'personal' ? new Set<string>() : tree.rolesOpening(now);
-              if (isLooser(before.visibility, nextVisibility) || [...opensNow].some((r) => !opened.has(r))) {
-                return { ok: false, error: 'widens-access' };
-              }
-            }
-          }
-          if (added.length > 0 || removed.length > 0) {
-            await setCategories(client, before.id, now);
-            change['categories'] = { before: journalNames(tree, was), after: journalNames(tree, now) };
-          }
-        }
-        if (nameSealed !== null) {
-          // Имя личного файла — ни в базе открытым текстом, ни в журнале: только отметка, что оно сменилось.
-          await client.query('UPDATE "file" SET "nameSealed" = $2 WHERE "id" = $1', [before.id, nameSealed]);
-          change['title'] = { after: 'replaced' };
-        } else if (title !== undefined && title !== before.title) {
-          await client.query('UPDATE "thing" SET "title" = $2 WHERE "id" = $1', [before.id, title]);
-          // Слова файла — название вместе с текстом (5.6): новое имя находится сразу, прежнее больше не находится.
-          await client.query(`UPDATE "file_text" SET "words" = ${searchWords(`$2::text || ' ' || "text"`)} WHERE "id" = $1 AND "words" IS NOT NULL`, [before.id, title]);
-          change['title'] = { before: before.title, after: title };
-        }
-        if (nextVisibility !== before.visibility) {
-          await client.query('UPDATE "thing" SET "visibility" = $2 WHERE "id" = $1', [before.id, nextVisibility]);
-          change['visibility'] = { before: before.visibility, after: nextVisibility };
-        }
-        if (Object.keys(change).length > 0) {
-          await journal.record({ action: 'thing.changed', person: person(actor), object: { type: 'thing', id: before.id }, change });
-        }
-        const row = await client.query<ThingRow>(`SELECT ${THING_COLUMNS} FROM "thing" t WHERE t."id" = $1`, [before.id]);
-        return { ok: true, value: await thingOf(actor.id, row.rows[0] as ThingRow, tree) };
-      });
-    },
-
+    update: (actor, id, patch) => updateStep(actor, id, patch, {}),
+    updateStep,
     async share(actor, id, personId) {
       return inTransaction(async (client): Promise<ThingResult<void>> => {
         const found = await editable(client, actor, id);

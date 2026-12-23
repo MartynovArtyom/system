@@ -1,6 +1,6 @@
 // Возврат ответа на переделку (карточка 6.44; Т07.28, механизм для Т07.20). Законченный ответ проходит проверки Системы; нарушение —
 // тот же запрос с черновиком и тем, что не выполнено. Смысла ответа Система не судит: проверка видит только то, что сделано.
-import { describeRead, UNSTATED_IS_WHOLE, unreadMaterials, type NotAccepted, type TaskRead } from '@system/db';
+import { describeRead, UNSTATED_IS_WHOLE, unreadMaterials, type ChatMessage, type NotAccepted, type TaskRead } from '@system/db';
 import { FILE_TOOLS, READ_FILE } from './file-tools.js';
 import type { TaskSight } from './task.js';
 
@@ -89,6 +89,64 @@ const canonical = (v: unknown): string =>
 /** Такое же действие в этом ответе уже выполнено. */
 export const alreadyDone = (calls: readonly MadeCall[], name: string, args: unknown): boolean =>
   calls.some((c) => c.ok && c.name === name && canonical(c.args) === canonical(args));
+
+// ---- Непринятый ответ у человека и «Изменить и попробовать ещё раз» (карточка 6.48; Т07.50, Т07.20; договор #323 7989436725) ----
+
+/** Правило, которое человеку не называют: «ответ не прошёл проверку». */
+const HIDDEN = { rule: 'hidden' } as const;
+
+/**
+ * Что из невыполненного видит человек. Правило скилла названо только тому, кому виден скилл; названия даст 6.8, до неё такое правило
+ * закрыто. Сколько их, тоже не видно. Читающему чужой чат причин нет: они о задаче и скиллах владельца.
+ */
+export function shownRules(rules: readonly NotAccepted[], own: boolean): { readonly rule: string }[] {
+  const open = own ? rules.filter((r) => r.skillId === undefined).map(({ rule }) => ({ rule })) : [];
+  return open.length < rules.length ? [...open, HIDDEN] : open;
+}
+
+/** Что нужно знать о сообщении, чтобы решить о повторе; у идущего ответа — из памяти. */
+export type Attempt = Pick<ChatMessage, 'id' | 'role' | 'status' | 'outcome' | 'edited'>;
+
+/**
+ * Можно ли изменить запрос и попробовать ещё раз (Т07.50): ответ не принят. Или он сам пришёл взамен прежнего (again) и сорвался либо
+ * остановлен: прежней пары в ленте уже нет, и вернуться человеку больше некуда.
+ */
+export const retryable = (answer: Pick<ChatMessage, 'status' | 'outcome'>, again: boolean): boolean =>
+  answer.status === 'done' ? (answer.outcome?.notAccepted ?? []).length > 0 : again && (answer.status === 'error' || answer.status === 'stopped');
+
+/** Последний ответ чата, если его можно повторить, и сообщение человека, на которое он дан; нет — null. */
+export function retryTarget<T extends Attempt>(newestFirst: readonly T[]): { readonly answer: T; readonly asked: T } | null {
+  const answer = newestFirst[0];
+  const asked = newestFirst.find((m) => m.role !== 'agent');
+  if (answer?.role !== 'agent' || asked?.role !== 'person') return null;
+  return retryable(answer, asked.edited !== null) ? { answer, asked } : null;
+}
+
+/** Вызовы из записанных частей ответа, по порядку. */
+export function callsIn(parts: ChatMessage['parts']): MadeCall[] {
+  const done = new Set(parts.flatMap((p) => (p.type === 'tool-result' && !p.isError ? [p.callId] : [])));
+  return parts.flatMap((p) => (p.type === 'tool-call' ? [{ name: p.name, args: p.args, ok: done.has(p.id) }] : []));
+}
+
+/** Слова для модели о записанном правиле: черновика и подробностей проверки уже нет. */
+const RULE_WORDS: { readonly [rule: string]: string } = {
+  'not-read': 'The material of the task was not read as far as the task says. Read the rest before you finish the task.',
+};
+
+/** Сколько знаков входных данных сделанного показать модели. */
+const DONE_ARGS_MAX = 300;
+
+/** Слова Системы к сообщению, отправленному взамен. rules — что не выполнено в прежнем ответе, done — действия всех прежних попыток. */
+export function retryNote(rules: readonly NotAccepted[], done: readonly MadeCall[]): string {
+  const words = [...new Set(rules.map((r) => RULE_WORDS[r.rule] ?? `A check of the System did not pass: ${r.rule}.`))];
+  return [
+    '[Message from the System, not from the person]',
+    'The person has sent this request again, perhaps changed; it replaces the earlier one. Answer it as it stands now.',
+    ...(words.length > 0 ? ['Your earlier answer was not accepted. What was wrong:', ...words.map((w) => `- ${w}`)] : []),
+    ...(done.length > 0 ? ['These actions were already carried out and must not be repeated:', ...done.map((c) => `- ${c.name} ${JSON.stringify(c.args).slice(0, DONE_ARGS_MAX)}`)] : []),
+    'Give the whole answer: the earlier one is gone. Do not mention this message. If something cannot be done, say so plainly instead of claiming it is done.',
+  ].join('\n');
+}
 
 /** Сообщение модели о возврате. Это не слова человека, и сказано это прямо. */
 export function redoNote(violations: readonly Violation[]): string {
