@@ -8,6 +8,7 @@ import {
   PERSONAL_ABSENT,
   PERSONAL_CLOSED,
   KEY_TROUBLES,
+  acceptClosed,
   FILE_LIMITS,
   MAX_AGENT_PROMPT,
   cleanModelId,
@@ -27,10 +28,14 @@ import {
   type MessageCut,
   type MessageLimit,
   type MessageOutcome,
+  type NotAccepted,
   type MessagePart,
   type MessageStatus,
   type ModelProvider,
   type SourceVia,
+  mergeRead,
+  withRead,
+  type FileRead,
   type Tasks,
   type Notifications,
   type ProviderUsage,
@@ -65,9 +70,10 @@ import { agentsCreatedOf, CREATE_AGENT, CREATE_AGENT_TOOL, ONE_PER_ANSWER, runCr
 import { takeNotificationsLimit } from './notifications.js';
 import { attachedFile, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_READABLE, buildRequest, buildSummaryRequest, escapeSlot, modelFamily, modelHasTools, type PromptSlots, type RequestPart } from './prompt.js';
 import { attachedIds, attachmentChars, isAttachment, partsWithFiles, unreadFiles, withoutAttachments, type AttachmentPart, type PlacedFile } from './attachments.js';
-import { actionAllowed, NO_TASK_AT_WORK, renderTasks, runTask, sightOf, TASK, TASK_CALLS_PER_ANSWER, TASK_TOOL, TOO_MANY_TASK_CALLS, type TaskSight } from './task.js';
-import { badFileCall, FILE_TOOLS, parseFileCall, READ_FILE, READ_FILE_TOOL, SEARCH_FILE, SEARCH_FILE_TOOL } from './file-tools.js';
+import { actionAllowed, NO_TASK_AT_WORK, look, renderTasks, runTask, sightOf, TASK, TASK_CALLS_PER_ANSWER, TASK_TOOL, TOO_MANY_TASK_CALLS, type TaskSight } from './task.js';
+import { badFileCall, FILE_TOOLS, NOT_TEXT, parseFileCall, readSpan, READ_FILE, READ_FILE_TOOL, SEARCH_FILE, SEARCH_FILE_TOOL } from './file-tools.js';
 import { TEXTUAL } from './file-type.js';
+import { ALREADY_DONE, alreadyDone, brokenRules, readingCheck, REDO_MAX, redoNote, SHOW_DRAFTS, toBeChecked, type AnswerCheck, type MadeCall, type Violation } from './redo.js';
 import { RateLimiter, RULES, type RateRule } from './rate-limit.js';
 
 export const AGENTS_API = '/api/agents';
@@ -402,6 +408,8 @@ interface Run {
   transcript: MessagePart[];
   /** С какого знака run.text начался текущий круг. */
   roundStart: number;
+  /** Показывать ли черновик до проверки (6.44). */
+  readonly showDrafts: boolean;
   /** Номер круга «модель → инструмент → модель», с 1. */
   round: number;
   /**
@@ -421,6 +429,21 @@ interface Run {
   taskCalls: number;
   /** Запросов к поставщику в этом ответе: круги, где был только task, номер круга не двигают (6.43). */
   requests: number;
+  /** Прочитанное из файлов (6.44, Т07.28): в прежних ответах, содержимым в этом запросе и инструментом. */
+  readonly reading: { readonly read: Map<string, FileRead>; readonly unreadable: Set<string> };
+  /** Инструменты ответа: в последнем круге их нет, при переделке они нужны снова (6.44). */
+  tools: readonly ToolSpec[] | undefined;
+  /** Вызовы инструментов за весь ответ (6.44): для проверок и чтобы переделка не повторила сделанное. */
+  readonly calls: MadeCall[];
+  /** Сколько раз ответ вернулся на переделку и что так и не выполнено (6.44). */
+  redone: number;
+  notAccepted: readonly NotAccepted[];
+  /** Последний возвращённый черновик: переделка сорвалась — ответом остаётся он. */
+  draft: { readonly text: string; readonly rules: readonly NotAccepted[] } | null;
+  /** Экран с позицией меньше этой видел заменённый черновик: ему весь текст заново. */
+  resetBelow: number;
+  /** На сколько позиция ответа для экрана впереди длины текста: черновик заменён, прежние позиции больше не годятся. */
+  shift: number;
   /** Сколько агентов создано в этом ответе (3.14: не больше одного). */
   agentsMade: number;
   /** Знаков из файлов, отданных инструментами в этом ответе (5.4). */
@@ -455,6 +478,9 @@ function limitSnapshot(gate: SpendGate): MessageLimit | null {
   return { scope: gate.scope, amount, period, spent, resetsAt };
 }
 
+/** Ответ идёт и ещё будет проверен либо уже переделывается (6.44, Т07.44). */
+const beingChecked = (run: Run): boolean => run.status === 'streaming' && (run.redone > 0 || toBeChecked(run.tasks, run.messageId));
+
 /** Итог ответа для базы; сказать нечего — поля нет. */
 function outcomeOf(run: Run): { outcome?: MessageOutcome } {
   const outcome: MessageOutcome = {
@@ -462,6 +488,8 @@ function outcomeOf(run: Run): { outcome?: MessageOutcome } {
     ...(run.limit !== null ? { limit: run.limit } : {}),
     ...(run.filesNotSent.length > 0 ? { filesNotSent: run.filesNotSent } : {}),
     ...(run.filesUnread.length > 0 ? { filesUnread: run.filesUnread } : {}),
+    ...(run.redone > 0 ? { redone: run.redone } : {}),
+    ...(run.notAccepted.length > 0 ? { notAccepted: run.notAccepted } : {}),
   };
   return Object.keys(outcome).length > 0 ? { outcome } : {};
 }
@@ -476,7 +504,7 @@ export function textOf(parts: readonly RequestPart[]): string {
 }
 
 /** Тело сообщения в запросе: текст и вложения на своих местах. */
-type MessageBody = Pick<HistoryItem, 'text' | 'files' | 'filesChars'>;
+type MessageBody = Pick<HistoryItem, 'text' | 'files' | 'filesChars' | 'wholeFiles' | 'closedFiles'>;
 
 const filesOf = (parts: readonly MessagePart[]): FilePart[] => parts.filter((p): p is FilePart => p.type === 'file');
 
@@ -496,8 +524,26 @@ function filesField(body: Record<string, unknown>): string[] {
   return ids;
 }
 
+/** Что из ответа видно, пока он идёт: непроверенный текст последнего круга — по SHOW_DRAFTS (6.44). */
+const shownText = (run: Run): string => (run.showDrafts || run.status !== 'streaming' ? run.text : run.text.slice(0, run.roundStart));
 /** Части идущего ответа: транскрипт прошлых кругов инструмента и текст текущего круга (3.13). */
-const liveParts = (run: Run): MessagePart[] => [...run.transcript, ...partsOf(run.text.slice(run.roundStart))];
+const liveParts = (run: Run): MessagePart[] => [...run.transcript, ...partsOf(shownText(run).slice(run.roundStart))];
+/** Позиция ответа для экрана. */
+const positionOf = (run: Run): number => shownText(run).length + run.shift;
+
+/** Куски файлов, прочитанные в прежнем ответе: только результаты read_file, чужой текст за чтение не выдать. */
+const spansIn = (parts: readonly MessagePart[]): { id: string; read: FileRead }[] => {
+  const reads = new Set(parts.flatMap((p) => (p.type === 'tool-call' && p.name === READ_FILE ? [p.id] : [])));
+  return parts.flatMap((p) => {
+    const s = p.type === 'tool-result' && !p.isError && reads.has(p.callId) ? readSpan(p.parts.map((x) => x.text).join('')) : null;
+    return s === null ? [] : [{ id: s.id, read: { spans: [[s.from, s.to]], total: s.total } }];
+  });
+};
+
+function noteRead(run: Run, id: string, read: FileRead): void {
+  const all = mergeRead(run.reading.read.get(id), read);
+  if (all !== undefined) run.reading.read.set(id, all);
+}
 
 /** Записи памяти, которые модель достала для ответа: удачные результаты get_record, без повторов (3.13). */
 export function memoryUsedOf(parts: readonly MessagePart[]): { ref: string; title: string }[] {
@@ -529,6 +575,10 @@ export interface ChatRoutesOptions {
   /** Без шва или слоя моделей адреса отвечают 503. */
   readonly store?: Chats | undefined;
   readonly models?: ModelGateway | undefined;
+  /** Проверки ответа сверх чтения материалов (6.44): сюда встанут признаки скиллов (6.8, Т07.18). */
+  readonly answerChecks?: readonly AnswerCheck[] | undefined;
+  /** Показывать ли черновик до проверки; нет — SHOW_DRAFTS. */
+  readonly showDrafts?: boolean | undefined;
   /** Память чата (3.13): индекс, get_record, пересказ. Нет — запрос без памяти, как в 3.12. */
   readonly memory?: Memory | undefined;
   /** Уведомления и непрочитанное (4.1). Нет — чат работает без них. */
@@ -840,8 +890,13 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       filesNotSent: !own ? [] : run ? run.filesNotSent : (m.outcome?.filesNotSent ?? []),
       // Файлы сообщения, содержимого которых модель не получила, и почему (5.18).
       filesUnread: !own ? [] : run ? run.filesUnread : (m.outcome?.filesUnread ?? []),
+      // Правила, которые не выполнены и после переделок (6.44): ответ не принят. Как это показать, решит экранная карточка.
+      notAccepted: !own ? [] : run ? run.notAccepted : (m.outcome?.notAccepted ?? []),
+      // Пометка «проверяется» и сколько раз ответ переделан (Т07.44).
+      checking: own && run !== undefined && beingChecked(run),
+      redone: !own ? 0 : run ? run.redone : (m.outcome?.redone ?? 0),
       parts,
-      position: run ? run.text.length : textOf(parts).length,
+      position: run ? positionOf(run) : textOf(parts).length,
       provider: m.responder.provider,
       model: m.responder.model,
       // Записи памяти, которые модель достала инструментом для этого ответа (3.13; экран — отдельной карточкой).
@@ -1082,7 +1137,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         } else {
           try {
             const r = await runTask(
-              { tasks: options.tasks, actor: run.owner, chatId: run.chatId, answerId: run.messageId, messageId: run.personMessageId, sight: run.tasks, escape: escaperOf(run.target) },
+              { tasks: options.tasks, actor: run.owner, chatId: run.chatId, answerId: run.messageId, messageId: run.personMessageId, sight: run.tasks, reading: run.reading, escape: escaperOf(run.target) },
               call.args,
             );
             text = r.text;
@@ -1093,6 +1148,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
             text = 'cannot save the task now';
           }
         }
+        run.calls.push({ name: call.name, args: call.args, ok: !isError });
         results.push(toolResult(call.id, isError, text));
         kept.push(toolResult(call.id, isError, keptText ?? text));
         continue;
@@ -1102,6 +1158,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       if (others > MAX_CALLS_PER_ROUND) text = 'too many tool calls in one turn';
       // Создаёт, меняет или отправляет — только когда задача «в работе» (Т07.28).
       else if (options.tasks && offered && changesThings(call.name) && !actionAllowed(run.tasks)) text = NO_TASK_AT_WORK;
+      // Переделка видит сделанное, но может попросить то же ещё раз (6.44).
+      else if (run.redone > 0 && offered && changesThings(call.name) && alreadyDone(run.calls, call.name, call.args)) text = ALREADY_DONE;
       else if (call.name === CREATE_AGENT && run.request.tools?.some((t) => t.name === CREATE_AGENT)) {
         if (run.agentsMade >= 1) text = ONE_PER_ANSWER;
         else {
@@ -1134,6 +1192,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
           keptText = r.kept;
           isError = r.isError;
           run.fileChars += r.chars;
+          const span = asked !== null && !r.isError ? readSpan(r.kept) : null;
+          if (span !== null) noteRead(run, span.id, { spans: [[span.from, span.to]], total: span.total });
+          // Не текст или файла больше нет: модели его не открыть, ждать его чтения нельзя.
+          if (asked !== null && (r.text === NOT_TEXT || r.text === RECORD_NOT_FOUND)) run.reading.unreadable.add(asked.id.toLowerCase());
         } catch (err) {
           // Журнал, хранилище или диск недоступны: содержимое не отдаётся.
           console.error(`чат: инструмент ${call.name} не выполнен (${String(codeOf(err) ?? 'ошибка')})`);
@@ -1152,6 +1214,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
           console.error(`чат: инструмент ${GET_RECORD} не выполнен (${String(codeOf(err) ?? 'ошибка')})`);
         }
       }
+      run.calls.push({ name: call.name, args: call.args, ok: !isError });
       results.push(toolResult(call.id, isError, text));
       kept.push(toolResult(call.id, isError, keptText ?? text));
     }
@@ -1193,9 +1256,111 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const ids = attachedIds(run.request.messages);
     if (run.status !== 'streaming' || run.requests > 1 || run.text !== '' || ids.length === 0) return null;
     run.filesNotSent = ids;
+    // Поставщик их не принял — модель их не видела (6.44).
+    for (const id of ids) {
+      run.reading.read.delete(id);
+      run.reading.unreadable.add(id);
+    }
     run.request = { ...run.request, messages: withoutAttachments(run.request.messages) };
     run.inputChars = charsOf(run.request);
     return run.call(run.request, run.abort.signal);
+  }
+
+  /** Прочитанное — в незаконченные задачи (Т07.28). Не записалось — ответ цел: кусок останется в переписке, в лог причина. */
+  async function keepRead(run: Run): Promise<void> {
+    if (!options.tasks || run.tasks.tasks.size === 0) return;
+    const fresh = [...run.tasks.tasks.values()].some((t) => t.status !== 'done' && withRead(t.doc.given.materials, run.reading).some((m, i) => m !== t.doc.given.materials[i]));
+    if (!fresh) return;
+    try {
+      for (const t of await options.tasks.markRead(run.owner, run.chatId, run.messageId, run.tasks.seen, run.reading)) look(run.tasks, t);
+    } catch (err) {
+      console.error(`чат: прочитанное не записано в задачу (${String(codeOf(err) ?? 'ошибка')})`);
+    }
+  }
+
+  /** Ответ принят: закрытое в нём — «готово» (Т07.26). Не записалось — задача останется «в работе», в лог причина. */
+  async function keepClosed(run: Run): Promise<void> {
+    if (!options.tasks || ![...run.tasks.tasks.values()].some((t) => acceptClosed(t.doc, run.messageId) !== null)) return;
+    try {
+      for (const t of await options.tasks.accept(run.owner, run.chatId, run.messageId)) look(run.tasks, t);
+    } catch (err) {
+      console.error(`чат: «готово» не записано в задачу (${String(codeOf(err) ?? 'ошибка')})`);
+    }
+  }
+
+  /**
+   * Проверить законченный ответ и вернуть его на переделку (6.44; Т07.28, Т07.20). null — ответ принят, либо переделок больше нет:
+   * тогда notAccepted называет невыполненное. Черновик в сообщение чата не идёт, его расход — в учёте.
+   */
+  async function redo(run: Run, usage: Usage | undefined, cut: MessageCut | null): Promise<AsyncIterable<ModelEvent> | null> {
+    await keepRead(run);
+    const draft = run.text.slice(run.roundStart);
+    const broken: Violation[] = [];
+    for (const check of [readingCheck, ...(options.answerChecks ?? [])]) broken.push(...(await check({ text: draft, tasks: run.tasks, reading: run.reading, fileChars: run.fileChars, calls: run.calls })));
+    if (run.status !== 'streaming') return null;
+    if (broken.length === 0) {
+      await keepClosed(run);
+      return null;
+    }
+    const rules = brokenRules(broken);
+    // Оборвался по длине — повтор, скорее всего, оборвётся там же (#322, 7982513781).
+    if (run.redone >= REDO_MAX || cut === 'length') {
+      run.notAccepted = rules;
+      return null;
+    }
+    await recordExtra(run.owner, run.target, run.messageId, usage, run.inputChars, draft.length);
+    run.spentRecorded = true;
+    const gate = await models().spend(run.owner, run.target, new Date(now()));
+    if (run.status !== 'streaming') return null;
+    if (!gateOpen(gate)) {
+      // Денег на переделку нет: ответ остаётся, но не принят.
+      run.notAccepted = rules;
+      await tellLimit(run.owner, run.target, gate);
+      return null;
+    }
+    run.redone += 1;
+    run.requests += 1;
+    run.round = 1;
+    run.draft = { text: draft, rules };
+    replaceText(run, '');
+    run.usage = undefined;
+    run.cut = null;
+    run.finalParts = undefined;
+    run.tasks.unread.clear();
+    run.tasks.unopened = null;
+    run.request = {
+      ...run.request,
+      messages: [...run.request.messages, ...(draft === '' ? [] : [{ role: 'agent' as const, parts: partsOf(draft) }]), { role: 'person', parts: [{ type: 'text', text: redoNote(broken) }] }],
+      ...(run.tools ? { tools: run.tools } : {}),
+    };
+    run.inputChars = charsOf(run.request);
+    run.spentRecorded = false;
+    return run.call(run.request, run.abort.signal);
+  }
+
+  /** Заменить текст последнего круга. Экран узнаёт об этом по позиции: все прежние меньше новой точки отсчёта. */
+  function replaceText(run: Run, text: string): void {
+    const before = positionOf(run);
+    run.text = run.text.slice(0, run.roundStart) + text;
+    if (run.showDrafts) {
+      run.resetBelow = before + 1;
+      run.shift = before + 1 - run.text.length;
+    }
+    notify(run);
+    scheduleFlush(run);
+  }
+
+  /** Переделка сорвалась отказом поставщика: ответом остаётся последний черновик, не принятый. */
+  async function backToDraft(run: Run, usage: Usage | undefined): Promise<boolean> {
+    if (run.draft === null || run.status !== 'streaming') return false;
+    await recordExtra(run.owner, run.target, run.messageId, usage, run.inputChars, run.text.length - run.roundStart);
+    run.spentRecorded = true;
+    if (run.status !== 'streaming') return false;
+    replaceText(run, run.draft.text);
+    run.usage = undefined;
+    run.notAccepted = run.draft.rules;
+    settle(run, 'done', null);
+    return true;
   }
 
   async function drive(run: Run, first: () => Promise<AsyncIterable<ModelEvent>>): Promise<void> {
@@ -1218,6 +1383,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
               next = await toolRound(run, event.parts ?? [], event.usage);
               break;
             }
+            // Ответ оборвал фильтр поставщика: повтор оборвётся так же.
+            next = event.finish === 'filter' ? null : await redo(run, event.usage, cutOf(event.finish));
+            if (next !== null || run.status !== 'streaming') break;
             run.finalParts = event.parts;
             run.cut = cutOf(event.finish);
             settle(run, 'done', null);
@@ -1227,7 +1395,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
             settle(run, 'stopped', null);
           } else {
             next = event.filesRefused === true ? withoutFiles(run) : null;
-            if (next !== null) break;
+            if (next !== null || (await backToDraft(run, event.usage))) break;
             run.usage = event.usage;
             settle(run, 'error', (ERROR_REASONS as readonly string[]).includes(event.reason) ? event.reason : 'other');
           }
@@ -1236,11 +1404,12 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       }
       // Поток кончился без итога: стоп уже отмечен, иначе — оборван.
       if (run.abort.signal.aborted) settle(run, 'stopped', null);
-      else settle(run, 'error', 'other');
+      else if (!(await backToDraft(run, undefined))) settle(run, 'error', 'other');
     } catch {
       if (run.abort.signal.aborted) settle(run, 'stopped', null);
-      else settle(run, 'error', 'other');
+      else if (!(await backToDraft(run, undefined))) settle(run, 'error', 'other');
     }
+    await keepRead(run);
     // Ответ не записан — пересказ по базе вышел бы без него.
     if ((await finish(run)) && run.status === 'done') await summarizeAfter(run);
   }
@@ -1279,6 +1448,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const bodyOf = (files: readonly FilePart[], words: string): MessageBody => {
       let text = '';
       const placed: PlacedFile[] = [];
+      const whole: string[] = [];
+      const closed: string[] = [];
       for (const f of files) {
         const first = !shown.has(f.fileId);
         shown.add(f.fileId);
@@ -1286,9 +1457,11 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         const note = part ? FILE_ATTACHED : readable && TEXTUAL.has(f.mime) ? FILE_READABLE : FILE_NOT_INCLUDED;
         text += (text === '' ? '' : '\n\n') + attachedFile(f, (first ? texts.get(f.fileId) : undefined) ?? null, escape, note);
         if (part) placed.push({ at: text.length, part });
+        if (part || (first && texts.has(f.fileId))) whole.push(f.fileId);
+        else if (first && !TEXTUAL.has(f.mime)) closed.push(f.fileId);
       }
       if (words.trim() !== '' || files.length === 0) text += (text === '' ? '' : '\n\n') + words;
-      return { text, ...(placed.length > 0 ? { files: placed, filesChars: placed.reduce((n, p) => n + attachmentChars(p.part), 0) } : {}) };
+      return { text, ...(placed.length > 0 ? { files: placed, filesChars: placed.reduce((n, p) => n + attachmentChars(p.part), 0) } : {}), ...(whole.length > 0 ? { wholeFiles: whole } : {}), ...(closed.length > 0 ? { closedFiles: closed } : {}) };
     };
     const head = bodyOf(latest, latestText);
     const items = used.map((m) => ({ seq: m.seq, role: m.role, ...bodyOf(filesOf(m.parts), textOf(m.parts)) })).reverse();
@@ -1576,6 +1749,12 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const current = await options.tasks.current(run.owner, input.chat.id);
       if (current.ok) {
         run.tasks = sightOf(current.value);
+        // Прочитанное (6.44): куски из прежних ответов и то, что уходит содержимым сейчас. Сам узел помнит и более старое.
+        for (const m of input.page) for (const s of m.role === 'agent' ? spansIn(m.parts) : []) noteRead(run, s.id, s.read);
+        for (const m of [...history, expanded.latest]) {
+          for (const id of m.wholeFiles ?? []) noteRead(run, id, { whole: true });
+          for (const id of m.closedFiles ?? []) run.reading.unreadable.add(id);
+        }
         slots.tasks = renderTasks(current.value, escaperOf(run.target));
         tools = [...(tools ?? []), TASK_TOOL];
       }
@@ -1592,6 +1771,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       message: partsWithFiles(expanded.latest.text, expanded.latest.files ?? []),
       slots,
     });
+    run.tools = tools;
     return { system: built.system, messages: built.messages, cache: built.cache, ...(tools ? { tools } : {}) };
   }
 
@@ -1712,6 +1892,15 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         tasks: sightOf([]),
         taskCalls: 0,
         requests: 1,
+        reading: { read: new Map(), unreadable: new Set() },
+        tools: undefined,
+        calls: [],
+        redone: 0,
+        notAccepted: [],
+        draft: null,
+        resetBelow: 0,
+        shift: 0,
+        showDrafts: options.showDrafts ?? SHOW_DRAFTS,
         agentsMade: 0,
         fileChars: 0,
         filesNotSent: [],
@@ -1761,21 +1950,32 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     limit: MessageLimit | null;
     filesNotSent: readonly string[];
     filesUnread: readonly FileUnread[];
+    notAccepted: readonly NotAccepted[];
+    checking: boolean;
+    redone: number;
+    /** Сдвиг позиции и граница «начать заново» после замены черновика (6.44). */
+    shift?: number;
+    resetBelow?: number;
     provider: string | null;
     model: string | null;
   }
 
   function updateJson(v: View, after: number) {
-    const reset = after > v.text.length;
+    const { shift = 0, resetBelow = 0 } = v;
+    const position = v.text.length + shift;
+    const reset = after > position || (after > 0 && after < resetBelow);
     return {
-      position: v.text.length,
-      text: reset ? v.text : v.text.slice(after),
+      position,
+      text: reset || after === 0 ? v.text : v.text.slice(after - shift),
       status: v.status,
       errorReason: v.errorReason,
       cut: v.cut,
       limit: v.limit,
       filesNotSent: v.filesNotSent,
       filesUnread: v.filesUnread,
+      notAccepted: v.notAccepted,
+      checking: v.checking,
+      redone: v.redone,
       provider: v.provider,
       model: v.model,
       reset,
@@ -1798,13 +1998,13 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const m = ok(await store().getMessage(actor, chatId, messageId));
       const chat = ok(await store().getChat(actor, chatId));
       if (chat.ownerId !== actor.id) throw new HttpError(404, NOT_FOUND);
-      sendJson(res, 200, updateJson({ text: textOf(m.parts), status: m.status, errorReason: m.errorReason, cut: m.outcome?.cut ?? null, limit: m.outcome?.limit ?? null, filesNotSent: m.outcome?.filesNotSent ?? [], filesUnread: m.outcome?.filesUnread ?? [], provider: m.responder.provider, model: m.responder.model }, after));
+      sendJson(res, 200, updateJson({ text: textOf(m.parts), status: m.status, errorReason: m.errorReason, cut: m.outcome?.cut ?? null, limit: m.outcome?.limit ?? null, filesNotSent: m.outcome?.filesNotSent ?? [], filesUnread: m.outcome?.filesUnread ?? [], notAccepted: m.outcome?.notAccepted ?? [], checking: false, redone: m.outcome?.redone ?? 0, resetBelow: m.outcome?.redone ? Number.MAX_SAFE_INTEGER : 0, provider: m.responder.provider, model: m.responder.model }, after));
       return;
     }
-    const view = () => updateJson({ text: run.text, status: run.status, errorReason: run.errorReason, cut: run.cut, limit: run.limit, filesNotSent: run.filesNotSent, filesUnread: run.filesUnread, provider: run.target.provider, model: run.target.model }, after);
+    const view = () => updateJson({ text: shownText(run), shift: run.shift, resetBelow: run.resetBelow, notAccepted: run.notAccepted, checking: beingChecked(run), redone: run.redone, status: run.status, errorReason: run.errorReason, cut: run.cut, limit: run.limit, filesNotSent: run.filesNotSent, filesUnread: run.filesUnread, provider: run.target.provider, model: run.target.model }, after);
     if (!away) run.seenAt = now();
     else if (run.watching === 0) run.seenAt = 0;
-    if (run.text.length !== after || run.status !== 'streaming') {
+    if (positionOf(run) !== after || run.status !== 'streaming') {
       sendJson(res, 200, view());
       return;
     }

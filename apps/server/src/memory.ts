@@ -224,6 +224,9 @@ export interface HistoryItem {
   /** Картинки и PDF сообщения (5.4) и сколько знаков они стоят по оценке. */
   readonly files?: readonly PlacedFile[];
   readonly filesChars?: number;
+  /** Файлы, чьё содержимое здесь целиком, и те, что модель не откроет никак (6.44, Т07.28). */
+  readonly wholeFiles?: readonly string[];
+  readonly closedFiles?: readonly string[];
 }
 
 const sizeOf = (m: HistoryItem): number => m.text.length + (m.filesChars ?? 0);
