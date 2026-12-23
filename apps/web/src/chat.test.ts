@@ -16,7 +16,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 import { ERROR_REASONS } from '../../server/src/chats';
-import { ApiError, type Agent, type Chat, type ChatLimit, type ChatMessage, type LlmConnection, type LlmLimit, type MessageStatus } from './api';
+import { ApiError, type Agent, type AnswerCut, type Chat, type ChatLimit, type ChatMessage, type LlmConnection, type LlmLimit, type MessageStatus } from './api';
 import { canRaiseLimit, CHAT_ERRORS, chatReason, chatRequestError, createError } from './chat';
 import { CHOICE_ERRORS, choiceError, choiceText, PROVIDER_REASONS } from './chat-model';
 import { agentFail, agentFailText } from './agents';
@@ -135,6 +135,9 @@ interface FakeMsg {
   /** Записи памяти и созданные агенты (3.13, 3.14) — только в истории, не в «что нового». */
   memoryUsed?: { ref: string; title: string }[];
   agentsCreated?: { id: string; name: string }[];
+  /** Лимит на момент отказа и обрыв у поставщика (3.24). */
+  limit?: ChatLimit;
+  cut?: AnswerCut;
 }
 
 const pos = (text: string): number => text.length * 7 + 3;
@@ -150,6 +153,8 @@ class FakeChats {
     error?: string;
     memoryUsed?: { ref: string; title: string }[];
     agentsCreated?: { id: string; name: string }[];
+    cut?: AnswerCut;
+    limit?: ChatLimit;
   } = { chunks: ['Ответ ', 'агента.'], stepMs: 50 };
   /** Агенты (3.23): чья модель отвечает — modelSource по модели агента чата. */
   agents: FakeAgents | null = null;
@@ -220,6 +225,8 @@ class FakeChats {
       model: m.model,
       memoryUsed: m.memoryUsed ?? [],
       agentsCreated: m.agentsCreated ?? [],
+      limit: m.limit ?? null,
+      cut: m.status === 'done' ? (m.cut ?? null) : null,
       createdAt: '2026-12-21T08:00:00.000Z',
     };
   }
@@ -304,6 +311,8 @@ class FakeChats {
             errorReason: msg.errorReason,
             provider: 'openai-compatible',
             model: msg.model,
+            cut: msg.status === 'done' ? (msg.cut ?? null) : null,
+            limit: msg.limit ?? null,
             reset,
           });
         }
@@ -329,6 +338,8 @@ class FakeChats {
         stoppedAt: null,
         error: this.next.error ?? null,
       });
+      if (this.next.cut) agent.cut = this.next.cut;
+      if (this.next.limit) agent.limit = this.next.limit;
       if (this.next.memoryUsed) agent.memoryUsed = this.next.memoryUsed;
       if (this.next.agentsCreated) agent.agentsCreated = this.next.agentsCreated;
       chat.lastMessageAt = new Date().toISOString();
@@ -1202,7 +1213,9 @@ describe('Э24 чат: лимит трат и модель без цены (3.20
     const fake = new FakeChats();
     const chat = fake.addChat();
     fake.limitSend = LIMIT;
-    const { context, page, errors } = await open(fake, `/cabinet/comp/chats/${chat.id}`);
+    const llm = new FakeLlm();
+    llm.connections = llm.connections.map((c) => (c.id === 'conn-main' ? { ...c, limit: LIMIT } : c));
+    const { context, page, errors } = await open(fake, `/cabinet/comp/chats/${chat.id}`, 'master', undefined, llm);
     try {
       await page.getByTestId('chat-input').fill('привет');
       await page.getByTestId('chat-send').click();
@@ -1214,8 +1227,8 @@ describe('Э24 чат: лимит трат и модель без цены (3.20
       expect(text).toContain('$5.00');
       expect(text).toContain('$5.12');
       expect(text).toContain(entry('llmLimitPerMonth').en);
-      expect(text).not.toContain(entry('chatLimitSpentNow').en);
-      expect(await line.getAttribute('data-history')).toBeNull();
+      expect(text).toContain(entry('chatLimitUsed').en);
+      expect(await line.getAttribute('data-at')).toBe('then');
       expect(await last.getByTestId('chat-message-switch').count()).toBe(1);
       expect(fake.requests.some((r) => r.path.includes('/updates'))).toBe(false);
       await last.getByTestId('chat-message-raise-limit').click();
@@ -1226,49 +1239,126 @@ describe('Э24 чат: лимит трат и модель без цены (3.20
     }
   });
 
-  it('из истории: числа — текущие («сейчас потрачено»), подключение — основное при том же поставщике и модели', async () => {
-    const fake = new FakeChats();
-    fake.agentProvider = 'anthropic';
-    const chat = fake.addChat();
-    fake.addMsg(chat.id, 'person', 'вопрос');
-    const a = fake.addMsg(chat.id, 'agent', '', 'error');
-    a.errorReason = 'limit-reached';
-    const llm = new FakeLlm();
-    llm.connections = llm.connections.map((c) => (c.id === 'conn-main' ? { ...c, limit: LIMIT } : c));
-    const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`, 'master', undefined, llm);
-    try {
-      const line = agentMsgs(page).last().getByTestId('chat-message-limit');
-      await expect.poll(() => line.getAttribute('data-history')).toBe('true');
-      expect(await line.innerText()).toContain(entry('chatLimitSpentNow').en);
-      expect(await line.innerText()).toContain('$5.12');
-    } finally {
-      await context.close();
+  it('старое сообщение (З6): числа на момент отказа, нынешние не подставляются; лимит подняли — кнопки нет, исчерпан — есть', async () => {
+    for (const reached of [true, false]) {
+      const fake = new FakeChats();
+      const chat = fake.addChat();
+      for (const spent of [5_000_001, 5_120_000]) {
+        fake.addMsg(chat.id, 'person', 'вопрос');
+        const a = fake.addMsg(chat.id, 'agent', '', 'error');
+        a.errorReason = 'limit-reached';
+        a.limit = { scope: 'connection', amount: 5_000_000, period: 'month', spent, resetsAt: LIMIT.resetsAt };
+      }
+      const llm = new FakeLlm();
+      const now = reached ? { ...LIMIT, spent: 5_990_000 } : { ...LIMIT, amount: 90_000_000, spent: 70_000, reached: false };
+      llm.connections = llm.connections.map((c) => (c.id === 'conn-main' ? { ...c, limit: now } : c));
+      const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`, 'master', undefined, llm);
+      try {
+        const lines = page.getByTestId('chat-message-limit');
+        await expect.poll(() => lines.count()).toBe(2);
+        const text = (await lines.allInnerTexts()).join(' ');
+        expect(text).toContain('$5.00');
+        expect(text).toContain('$5.12');
+        expect(text).not.toMatch(/\$90|\$0\.07|\$5\.99/);
+        await agentMsgs(page).last().getByTestId('chat-message-switch').waitFor();
+        // Кнопка — только у последнего ответа.
+        await expect.poll(() => page.getByTestId('chat-message-raise-limit').count()).toBe(reached ? 1 : 0);
+      } finally {
+        await context.close();
+      }
     }
   });
 
-  it('из истории: подключение чата удалено — только причина, основное не подставляется; поставщик другой — тоже', async () => {
-    for (const setup of ['missing', 'other-provider'] as const) {
+  it('сообщение без снимка лимита: только причина, без чисел; подключение чата удалено — и без кнопки', async () => {
+    for (const missing of [true, false]) {
       const fake = new FakeChats();
-      fake.agentProvider = setup === 'missing' ? 'anthropic' : 'openai';
       const chat = fake.addChat();
-      if (setup === 'missing') {
+      if (missing) {
         chat.model = 'm-main';
         chat.connectionMissing = true;
       }
       fake.addMsg(chat.id, 'person', 'вопрос');
-      const a = fake.addMsg(chat.id, 'agent', '', 'error');
-      a.errorReason = 'limit-reached';
+      fake.addMsg(chat.id, 'agent', '', 'error').errorReason = 'limit-reached';
       const llm = new FakeLlm();
       llm.connections = llm.connections.map((c) => ({ ...c, limit: LIMIT }));
       const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`, 'master', undefined, llm);
       try {
         const last = agentMsgs(page).last();
-        await expect.poll(() => last.getByTestId('chat-message-error').getAttribute('data-error')).toBe('limit-reached');
-        await last.getByTestId('chat-message-raise-limit').waitFor();
+        await last.getByTestId('chat-message-switch').waitFor();
+        await expect.poll(() => last.getByTestId('chat-message-raise-limit').count()).toBe(missing ? 0 : 1);
         expect(await last.getByTestId('chat-message-limit').count()).toBe(0);
       } finally {
         await context.close();
       }
+    }
+  });
+
+  it('лимит кончился посреди ответа: снимок приходит с последним куском, строка есть без перечитывания', async () => {
+    const fake = new FakeChats();
+    const chat = fake.addChat();
+    fake.next = { chunks: ['Начало'], stepMs: 50, error: 'limit-reached', limit: LIMIT };
+    const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`);
+    try {
+      await page.getByTestId('chat-input').fill('привет');
+      await page.getByTestId('chat-send').click();
+      expect(await agentMsgs(page).last().getByTestId('chat-message-limit').innerText()).toContain('$5.12');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('модель без памяти и инструментов (З7): пояснение в строке модели, после смены модели уходит; без поля его нет', async () => {
+    const fake = new FakeChats();
+    const chat = fake.addChat();
+    chat.tools = false;
+    const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`);
+    try {
+      const note = page.getByTestId('chat-model-no-tools');
+      await note.waitFor();
+      expect(await note.innerText()).toBe(entry('chatNoTools').en);
+      for (const tools of [true, null, undefined]) {
+        if (tools === undefined) delete chat.tools;
+        else chat.tools = tools;
+        await page.reload();
+        await page.getByTestId('chat-model-current').waitFor();
+        expect(await note.count()).toBe(0);
+      }
+      chat.tools = false;
+      await page.reload();
+      await note.waitFor();
+      chat.tools = true;
+      await page.getByTestId('chat-model-change').click();
+      await page.getByTestId('chat-model-connection').selectOption('conn-main');
+      await expect.poll(() => page.getByTestId('chat-model-select').inputValue()).toBe('m-main');
+      await page.getByTestId('chat-model-save').click();
+      await expect.poll(() => note.count()).toBe(0);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('оборванный ответ (З5): строка сразу после потока и после перезагрузки, своя у предела длины и у фильтра; у целого её нет', async () => {
+    const fake = new FakeChats();
+    const chat = fake.addChat();
+    fake.addMsg(chat.id, 'person', 'вопрос');
+    fake.addMsg(chat.id, 'agent', 'Целый ответ.');
+    const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`);
+    try {
+      await agentMsgs(page).last().waitFor();
+      expect(await page.getByTestId('chat-message-cut').count()).toBe(0);
+      for (const [cut, key] of [['length', 'chatCutLength'], ['filter', 'chatCutFilter']] as const) {
+        fake.next = { chunks: ['Начало ', 'и обрыв'], stepMs: 50, cut };
+        await page.getByTestId('chat-input').fill('ещё');
+        await page.getByTestId('chat-send').click();
+        const line = page.locator(`[data-testid="chat-message-cut"][data-cut="${cut}"]`);
+        await line.waitFor();
+        expect(await line.innerText()).toBe(entry(key).en);
+        await page.reload();
+        await line.waitFor();
+      }
+      expect(await page.getByTestId('chat-message-cut').count()).toBe(2);
+    } finally {
+      await context.close();
     }
   });
 
@@ -1323,14 +1413,25 @@ describe('Э24 чат: чей лимит на выданном подключе�
     createdAt: '2026-12-21T08:00:00.000Z',
   };
 
-  it('«Поднять лимит» — только у своего: лимит общий с суммой; у получателя — ни при каком scope', () => {
-    expect(canRaiseLimit({ ...LIMIT, scope: 'connection' }, false)).toBe(true);
-    expect(canRaiseLimit(LIMIT, false)).toBe(true);
-    expect(canRaiseLimit({ ...LIMIT, scope: 'person' }, false)).toBe(false);
-    expect(canRaiseLimit({ ...LIMIT, amount: null, spent: null, scope: 'connection' }, false)).toBe(false);
-    expect(canRaiseLimit({ ...LIMIT, scope: 'connection' }, true)).toBe(false);
-    expect(canRaiseLimit(null, false)).toBe(true);
-    expect(canRaiseLimit(null, true)).toBe(false);
+  it('«Поднять лимит» — только пока лимит исчерпан и только у своего подключения', () => {
+    const chat = new FakeChats().addChat();
+    const own = { ...(new FakeLlm().connections[0] as LlmConnection), limit: LIMIT };
+    const at = (scope: 'person' | 'connection', amount: number | null = 5_000_000): ChatLimit => ({ ...LIMIT, scope, amount });
+    const can = (limit: ChatLimit | null, conns: LlmConnection[] | null, c: Partial<Chat> = {}): boolean =>
+      canRaiseLimit({ provider: 'anthropic', limit }, { ...chat, ...c }, conns);
+    expect(can(at('connection'), [own])).toBe(true);
+    expect(can(null, [own])).toBe(true);
+    expect(can(at('person'), [own])).toBe(false);
+    expect(can(at('connection', null), [own])).toBe(false);
+    // Подняли, сняли, список ещё не пришёл, подключение чужое или удалено.
+    expect(can(at('connection'), [{ ...own, limit: { ...LIMIT, reached: false } }])).toBe(false);
+    expect(can(at('connection'), [{ ...own, limit: null }])).toBe(false);
+    expect(can(at('connection'), null)).toBe(false);
+    expect(can(at('connection'), [SHARED])).toBe(false);
+    expect(can(at('connection'), [own], { connectionMissing: true })).toBe(false);
+    // Своё подключение чата важнее основного; отвечает модель агента — своё того же поставщика.
+    expect(can(at('connection'), [own, { ...own, id: 'x', role: null, limit: null }], { connectionId: 'x' })).toBe(false);
+    expect(can(at('connection'), [{ ...own, role: null }], { modelSource: 'agent' })).toBe(true);
   });
 
   it('получатель дошёл до своего лимита: «Ваш лимит на этом подключении» с суммами, data-scope person, кнопки нет', async () => {
@@ -1380,30 +1481,6 @@ describe('Э24 чат: чей лимит на выданном подключе�
       expect(errors).toEqual([]);
     } finally {
       await context.close();
-    }
-  });
-
-  it('из истории на выданном: свой лимит исчерпан — строка person; не исчерпан — только причина; кнопки нет', async () => {
-    for (const reached of [true, false]) {
-      const fake = new FakeChats();
-      fake.agentProvider = 'anthropic';
-      const chat = fake.addChat();
-      fake.addMsg(chat.id, 'person', 'вопрос');
-      const a = fake.addMsg(chat.id, 'agent', '', 'error');
-      a.errorReason = 'limit-reached';
-      const llm = new FakeLlm();
-      llm.connections = [{ ...SHARED, limit: { ...LIMIT, reached } }];
-      const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`, 'employee', undefined, llm);
-      try {
-        const last = agentMsgs(page).last();
-        await expect.poll(() => last.getByTestId('chat-message-error').getAttribute('data-error')).toBe('limit-reached');
-        await last.getByTestId('chat-message-switch').waitFor();
-        if (reached) await expect.poll(() => last.getByTestId('chat-message-limit').getAttribute('data-scope')).toBe('person');
-        else expect(await last.getByTestId('chat-message-limit').count()).toBe(0);
-        expect(await last.getByTestId('chat-message-raise-limit').count()).toBe(0);
-      } finally {
-        await context.close();
-      }
     }
   });
 
@@ -1923,6 +2000,48 @@ describe('3.23 на телефоне 390 px, UK', () => {
       await page.goto(`${base}/cabinet/comp/chats/${chat.id}?message=${ids[3]}`);
       await page.locator('[data-focus="true"]').waitFor();
       expect(await noHScroll(page)).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
+});
+
+describe('телефон: поле сообщения над нижней полосой (З3, 3.27)', () => {
+  it.each([
+    [390, 844],
+    [360, 640],
+  ])('%i×%i: поле и «Отправить» видны без прокрутки — длинная переписка, пустой чат, открытый выбор модели, ошибка отправки', async (width, height) => {
+    const fake = new FakeChats();
+    const long = fake.addChat('Длинный');
+    for (let i = 0; i < 20; i++) fake.addMsg(long.id, i % 2 ? 'agent' : 'person', `Сообщение ${i} `.repeat(12));
+    const empty = fake.addChat('Пустой');
+    const { context, page } = await open(fake, `/cabinet/comp/chats/${long.id}`, 'master', { width, height });
+    const clear = async (what: string): Promise<void> => {
+      const [input, send, nav] = await Promise.all(['chat-input', 'chat-send', 'mobile-nav'].map((id) => page.getByTestId(id).boundingBox()));
+      if (!input || !send || !nav) throw new Error(`${what}: нет поля, кнопки или полосы`);
+      expect(await page.evaluate(() => window.scrollY), what).toBe(0);
+      expect(input.y, what).toBeGreaterThan(0);
+      expect(input.y + input.height, what).toBeLessThanOrEqual(nav.y);
+      expect(send.y + send.height, what).toBeLessThanOrEqual(nav.y);
+      expect(await noHScroll(page), what).toBe(true);
+    };
+    try {
+      await page.evaluate(() => fetch('/api/me/language', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: '{"language":"uk"}' }));
+      await page.reload();
+      await agentMsgs(page).last().waitFor();
+      await clear('длинная переписка');
+      expect(await page.getByTestId('chat-history').evaluate((e) => e.scrollHeight - e.scrollTop - e.clientHeight), 'история не у конца').toBeLessThan(5);
+      fake.failSend = { status: 500, error: 'x' };
+      await page.getByTestId('chat-input').fill('привет');
+      await page.getByTestId('chat-send').click();
+      await page.getByTestId('chat-send-error').waitFor();
+      await clear('ошибка отправки');
+      await page.getByTestId('chat-model-change').click();
+      await page.getByTestId('chat-model-connection').waitFor();
+      await clear('открытый выбор модели');
+      await page.goto(`${base}/cabinet/comp/chats/${empty.id}`);
+      await page.getByTestId('chat-empty').waitFor();
+      await clear('пустой чат');
     } finally {
       await context.close();
     }

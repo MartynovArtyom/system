@@ -874,14 +874,21 @@ const dict = {
     en: 'This model has no price, and the connection has a spending limit. The Master adds the price.',
     uk: 'Ця модель не має ціни, а на підключенні стоїть ліміт. Ціну додає Майстер.',
   },
+  chatLimitUsed: { en: 'was used up at that moment: spent', uk: 'на той момент було вичерпано: витрачено' },
+  chatLimitCommon: { en: 'The shared limit of this connection was used up at that moment.', uk: 'Спільний ліміт цього підключення на той момент було вичерпано.' },
+  // Карточка 3.27: оборванный ответ (З5) и модели в «Сторонних сервисах» (З12)
+  chatCutLength: { en: 'The answer is cut off: the model reached its length limit.', uk: 'Відповідь обрізано: модель дійшла до межі довжини.' },
+  chatCutFilter: { en: 'The answer is cut off: the provider’s filter stopped it.', uk: 'Відповідь обірвано: її зупинив фільтр постачальника.' },
+  // З7: модель неизвестного семейства — без памяти и инструментов
+  chatNoTools: { en: 'With this model the System does not use memory and tools: the model sees only this chat.', uk: 'З цією моделлю Система не використовує пам’ять та інструменти: модель бачить лише цей чат.' },
+  llmNoTools: { en: 'With this model the System does not use memory and tools: the model sees only the current chat.', uk: 'З цією моделлю Система не використовує пам’ять та інструменти: модель бачить лише поточний чат.' },
+  servicesLlm: { en: 'Models', uk: 'Моделі' },
+  servicesLlmNone: { en: 'No model connected', uk: 'Модель не підключено' },
+  servicesLlmOwn: { en: 'Your connections', uk: 'Ваші підключення' },
   chatLimitOf: { en: 'Limit', uk: 'Ліміт' },
-  chatLimitUsed: { en: 'used up:', uk: 'вичерпано:' },
-  chatLimitSpent: { en: 'spent', uk: 'витрачено' },
-  chatLimitSpentNow: { en: 'spent now', uk: 'зараз витрачено' },
   chatRaiseLimit: { en: 'Raise the limit', uk: 'Підняти ліміт' },
   // Карточка 3.21 (#224 7926599136 п. 3): чей лимит в чате, выданное в выборе модели.
   chatLimitPerson: { en: 'Your limit on this connection', uk: 'Ваш ліміт на цьому підключенні' },
-  chatLimitCommon: { en: 'The shared limit of this connection is used up.', uk: 'Спільний ліміт цього підключення вичерпано.' },
   chatSharedFrom: { en: 'from', uk: 'від' },
 
   // Агенты, чья модель, использованные записи, переход из журнала (карточка 3.23, #238 7938002822)

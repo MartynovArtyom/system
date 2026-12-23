@@ -355,3 +355,16 @@ p.comp-chats { margin-bottom: 12px; }
   .mobile-nav .nav-notifications { flex-wrap: wrap; }
   .list a.answer, a.answer { display: grid; align-items: start; }
 }
+
+/* Карточка 3.27. З3: на телефоне чат занимает высоту окна над нижней полосой — сжимается история, а не поле ввода. */
+a.service-head { color: var(--text); text-decoration: none; box-sizing: border-box; flex-wrap: wrap; gap: 4px 12px; }
+@media (max-width: 640px) {
+  :root { --bottom-bar: calc(57px + env(safe-area-inset-bottom)); }
+  .page:has(.chat) { display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; height: 100vh; height: 100dvh; box-sizing: border-box; padding-bottom: calc(var(--bottom-bar) + 8px); }
+  .page:has(.chat) > .comp { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: stretch; }
+  .page .chat { flex: 1; min-height: 0; }
+  .page .chat > * { flex: none; }
+  .page .chat > .chat-history { flex: 1 1 0; height: auto; min-height: 120px; }
+  /* Не поместилось всё (низкий экран, открытый выбор модели): поле остаётся над полосой, остальное прокручивается под ним. */
+  .page .chat > .chat-compose { position: sticky; bottom: var(--bottom-bar); background: var(--bg); padding-bottom: 8px; }
+}
