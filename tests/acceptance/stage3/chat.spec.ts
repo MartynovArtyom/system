@@ -853,7 +853,8 @@ async function masterWithTwo(page: Page, browser: Browser, modelA = FAST_MODEL):
 }
 
 /** Мастер прогона, у которого всё прежнее уже пересказано — за счёт отдельного подключения, оно тут же удалено. Для
- *  тестов с точным расходом, лимитом и пересказом: фоновый пересказ прежних чатов (3.25) в них не вмешается. */
+ *  тестов с точным расходом, лимитом и пересказом: фоновый пересказ прежних чатов (3.25) в них не вмешается. Чат такого
+ *  теста — createQuietChat: задание пересказа от его создания иначе догнало бы его самого и добавило бы расход. */
 async function quietMaster(page: Page, browser: Browser): Promise<void> {
   await masterWithStub(page, browser, stubA, FAST_MODEL);
   await drainPreviousChats(page, stubA);
@@ -1542,7 +1543,7 @@ test('Т02.34, Т02.37, Т02.38: лимит достигнут — ответ о
   await setPrice(page, FAST_MODEL);
   await setRole(page, b, 'secondary', 'вторая на B');
   await setLimit(page, a, 1, 'лимит 1 µUSD');
-  const chatId = await createChatApi(page);
+  const chatId = await createQuietChat(page);
 
   // Первый ответ идёт: израсходовано 0 < 1. Его сумма записывается целиком, даже сверх лимита.
   const t1 = marker('до лимита');
@@ -1712,7 +1713,7 @@ test('Т02.37: ответ, оборванный «стопом» до итога
   const { a } = await masterWithTwo(page, browser, SLOW_MODEL);
   await setPrice(page, SLOW_MODEL);
   await setLimit(page, a, 1, 'лимит 1 µUSD');
-  const chatId = await createChatApi(page);
+  const chatId = await createQuietChat(page);
   const sent = await sendWithinLimit(page, chatId, marker('долгий ответ'));
   expect(sent.status, `сообщение не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
   const agentId = parse<Sent>(sent).agent.id;
@@ -1738,13 +1739,13 @@ test('Т02.34: два ответа сразу при израсходованн�
   await quietMaster(page, browser);
   const { a } = await masterWithTwo(page, browser);
   await setPrice(page, FAST_MODEL);
-  const chatId = await createChatApi(page);
+  const chatId = await createQuietChat(page);
   const t1 = marker('первый');
   expect((await sendForLimit(page, chatId, t1)).status).toBe('done');
   await setLimit(page, a, fastCost(t1) + 1, 'лимит = израсходовано + 1');
   await expect.poll(async () => (await limitOf(page, a))?.spent, { message: 'израсходованное не равно сумме первого ответа', timeout: 10_000 }).toBe(fastCost(t1));
 
-  const [c1, c2] = [await createChatApi(page), await createChatApi(page)];
+  const [c1, c2] = [await createQuietChat(page), await createQuietChat(page)];
   const [s1, s2] = await Promise.all([sendWithinLimit(page, c1, marker('сразу 1')), sendWithinLimit(page, c2, marker('сразу 2'))]);
   for (const s of [s1, s2]) expect(s.status, `одновременная отправка не принята (${s.text.slice(0, 200)})`).toBe(202);
   const results = await Promise.all([waitAgent(page, c1, parse<Sent>(s1).agent.id), waitAgent(page, c2, parse<Sent>(s2).agent.id)]);
@@ -2059,7 +2060,7 @@ async function chatBeforeShare(master: Page, grantee: Page): Promise<string> {
 /** Выдать подключение приглашённому человеку прогона; вернуть выдачу из ответа. */
 async function shareWith(page: Page, id: string, email: string): Promise<ShareView> {
   const res = await shareTo(page, id, email);
-  expect(res.status, `подключение не выдано (${res.text.slice(0, 200)})`).toBe(201);
+  expect(res.status, `подключение не выдано (${res.text.slice(0, 200)}); 429 — предел 30 выдач в час на Мастера`).toBe(201);
   return parse<{ share: ShareView }>(res).share;
 }
 
@@ -2531,36 +2532,6 @@ test('Т07.01, Т07.03, Т07.11: у модели с инструментами �
   expect(textOf(stored.find((m) => m.role === 'person')!), 'индекс записан в сообщение человека').toBe(question);
   const entry = await oneNewEntryWhere(page, MEMORY_READ, seen, (e) => valueOf(e.change?.ref) === ref, 'чтение записи');
   expect(valueOf(entry.change?.result), 'memory.read: результат не found').toBe('found');
-});
-
-test('Т05.26, Т07.03: чужая и невидимая запись через get_record отвечает так же, как несуществующая; в журнале memory.read denied', async ({ browser, page }) => {
-  test.setTimeout(90_000);
-  stubA.addModel(GPT_STUB);
-  const { conn } = await masterWithKey(page, browser, GPT_STUB);
-  const masterThing = await createThingApi(page, `Скрытая заметка Мастера ${rand()}`);
-  const masterChat = await createChatApi(page);
-  const seen = await seenOf(page, MEMORY_READ);
-
-  await asGrantee(browser, async (other, email) => {
-    await shareWith(page, conn.id, email);
-    const word = `walrus${rand()}`;
-    await allowUpload(page, other);
-    await createThingApi(other, `Своя заметка ${word}`);
-    const results: string[] = [];
-    for (const ref of [`thing:${masterThing}`, `chat:${masterChat}`, `thing:${MISSING_ID}`]) {
-      const chatId = await createChatApi(other);
-      stubA.queueToolCall('get_record', { id: ref });
-      const since = stubA.completions().length;
-      expect((await sendAndWait(other, chatId, `Расскажи про ${word}`)).status, `ответ на ${ref} не завершён`).toBe('done');
-      const [, second] = answerCalls(stubA, since);
-      results.push((second?.messages ?? []).filter((m) => m.role === 'tool').map((m) => messageText(m.content)).join('\n'));
-    }
-    expect(results[0], 'чужая запись: ответ инструмента не «record not found»').toContain('record not found');
-    expect(results[0], 'ответ на чужую вещь отличается от ответа на несуществующую').toBe(results[2]);
-    expect(results[1], 'ответ на чужой чат отличается от ответа на несуществующую запись').toBe(results[2]);
-    const denied = await oneNewEntryWhere(page, MEMORY_READ, seen, (e) => valueOf(e.change?.ref) === `thing:${masterThing}`, 'чтение чужой записи');
-    expect(valueOf(denied.change?.result), 'memory.read: результат не denied').toBe('denied');
-  });
 });
 
 /** Новая запись журнала action, подходящая под where; ждём ровно одну. */
@@ -3082,48 +3053,6 @@ test('Т13.05: у записи журнала из своего чата мес�
   expect(wrong.text, 'around: ответ на сообщение другого чата отличается от несуществующего').toBe(missing.text);
 });
 
-test('Т13.06: запись из чужого личного чата Мастер видит целиком, но место закрыто — {open:false} без идентификаторов; адрес чата, его сообщений и окна отвечают 404 как несуществующему', async ({ browser, page }) => {
-  test.setTimeout(120_000);
-  stubA.addModel(GPT_STUB);
-  const { conn } = await masterWithKey(page, browser, GPT_STUB);
-  const seenRead = await seenOf(page, MEMORY_READ);
-  const seenCreated = await seenOf(page, THING_CREATED);
-
-  const { chatId, messageId, ref, email } = await asGrantee(browser, async (other, email) => {
-    await shareWith(page, conn.id, email);
-    const word = `zebra${rand()}`;
-    await allowUpload(page, other);
-    const ref = `thing:${await createThingApi(other, `Своя заметка ${word}`)}`;
-    const chatId = await createChatApi(other);
-    stubA.queueToolCall('get_record', { id: ref });
-    const messageId = await sendForId(other, chatId, `Что известно про ${word}?`);
-    return { chatId, messageId, ref, email };
-  });
-
-  const read = await oneNewEntryWhere(page, MEMORY_READ, seenRead, (e) => valueOf(e.change?.ref) === ref, 'чтение записи в чужом чате');
-  expect(read.place, 'memory.read из чужого чата: место не закрыто').toEqual({ open: false });
-  expect(JSON.stringify(read).includes(email) || JSON.stringify(read).includes(ref), 'запись из чужого чата видна не целиком (нет кто или что)').toBe(true);
-  const created = await oneNewEntry(page, THING_CREATED, chatId, seenCreated, 'создание чужого чата');
-  expect(created.place, 'thing.created чужого чата: место не закрыто').toEqual({ open: false });
-  for (const [what, entry] of [['memory.read', read], ['thing.created', created]] as const) {
-    expect(JSON.stringify(entry.place).includes(chatId), `${what}: в месте id чужого чата`).toBe(false);
-    expect(JSON.stringify(entry).includes(messageId), `${what}: в записи id сообщения чужого чата`).toBe(false);
-  }
-
-  // Переход Мастера в чужой личный чат — как в несуществующий.
-  const pairs: Array<[string, string, string]> = [
-    ['чат', `${CHATS_API}/${chatId}`, `${CHATS_API}/${MISSING_ID}`],
-    ['сообщения', chatMessagesApi(chatId), chatMessagesApi(MISSING_ID)],
-    ['окно around', `${chatMessagesApi(chatId)}?around=${messageId}`, `${chatMessagesApi(MISSING_ID)}?around=${messageId}`],
-  ];
-  for (const [what, foreignUrl, missingUrl] of pairs) {
-    const foreign = await browserFetch(page, foreignUrl);
-    const missing = await browserFetch(page, missingUrl);
-    expect(foreign.status, `${what} чужого личного чата: не 404 (${foreign.text.slice(0, 200)})`).toBe(404);
-    expect(foreign.text, `${what}: ответ Мастеру на чужой личный чат отличается от несуществующего`).toBe(missing.text);
-  }
-});
-
 // --- Экран: агенты в «Комп», созданный агент и записи в сообщении, переход из журнала к месту (3.23) ---
 // Метки и вид состояний — #238, комментарий 7938002822; решение тимлида 7938010821 (принято целиком: адрес перехода
 // /cabinet/comp/chats/:id?message=:messageId, страница агента /cabinet/comp/agents/:id). Объём — #197, 7938011101.
@@ -3363,126 +3292,6 @@ test('Т05.04, Т07.03: в сообщении агента видно созда
   await expect(page.getByTestId('agent-page'), 'ссылка не открыла страницу агента').toBeVisible({ timeout: 15_000 });
   expect(pathOf(page), 'ссылка ведёт не на страницу созданного агента').toBe(agentPage(fresh!.id));
   await expect(page.getByTestId('agent-name'), 'открыта страница не того агента').toHaveValue(name);
-});
-
-test('Т13.05, Т13.06: из своей записи журнала ссылка ведёт к месту — сообщение подсвечено, «Раньше» и «Позже» догружают всю переписку без повторов; на записи из чужого личного чата Мастер видит «место закрыто» без ссылки и id; у записи без места ничего', async ({ browser, page }) => {
-  test.setTimeout(240_000);
-  stubA.addModel(GPT_STUB);
-  const { conn } = await masterWithKey(page, browser, GPT_STUB);
-  const seenRead = await seenOf(page, MEMORY_READ);
-
-  // Свой чат: 26 кругов (52 сообщения — больше страницы истории в 50), в 13-м модель читает запись.
-  const word = `zebra${rand()}`;
-  const ref = `thing:${await createThingApi(page, `Протокол ${word}`)}`;
-  const chatId = await createChatApi(page);
-  let target = '';
-  for (let i = 1; i <= 26; i++) {
-    if (i === 13) stubA.queueToolCall('get_record', { id: ref });
-    const id = await sendForId(page, chatId, i === 13 ? `Что известно про ${word}?` : marker(`круг ${i}`));
-    if (i === 13) target = id;
-  }
-  const all = (await readAllMessages(page, chatId)).map((x) => x.id);
-  const read = await oneNewEntryWhere(page, MEMORY_READ, seenRead, (e) => valueOf(e.change?.ref) === ref, 'чтение записи в своём чате');
-
-  const row = await journalRow(page, read, 'чтение записи в своём чате');
-  const link = row.getByTestId('journal-entry-place');
-  await expect(link, 'у записи из своего чата нет ссылки «К месту в переписке»').toBeVisible();
-  await expect(link, 'ссылка не на тот чат').toHaveAttribute('data-chat', chatId);
-  await expect(link, 'ссылка не на то сообщение').toHaveAttribute('data-message', target);
-  await expect(row.getByTestId('journal-entry-place-closed'), 'у открытого места есть «место закрыто»').toHaveCount(0);
-  await link.click();
-  await expect(page.getByTestId('chat-page'), 'ссылка не открыла чат').toHaveAttribute('data-chat-id', chatId, { timeout: 15_000 });
-  expect(pathOf(page), 'переход не на экран чата').toBe(chatPage(chatId));
-  expect(new URL(page.url()).searchParams.get('message'), 'в адресе нет ?message= с сообщением').toBe(target);
-  await expect(messageById(page, target), 'нужное сообщение не подсвечено').toHaveAttribute('data-focus', 'true', { timeout: 15_000 });
-  await expect(page.locator('[data-testid="chat-message"][data-focus="true"]'), 'подсвечено не одно сообщение').toHaveCount(1);
-
-  // «Раньше» до начала, «Позже» до конца; на экране вся переписка, без повторов.
-  const start = page.getByTestId('chat-history-start');
-  for (let i = 0; i < 20 && (await start.count()) === 0; i++) {
-    await page.getByTestId('chat-history-more').click();
-    await page.waitForTimeout(300);
-  }
-  await expect(start, '«Раньше» не догружает до начала чата').toBeVisible();
-  const newer = page.getByTestId('chat-history-newer');
-  for (let i = 0; i < 20 && (await newer.count()) > 0; i++) {
-    await newer.click();
-    await page.waitForTimeout(300);
-  }
-  const shown = await page.getByTestId('chat-message').evaluateAll((els) => els.map((e) => e.getAttribute('data-id') ?? ''));
-  expect(shown.length, 'на экране повторы сообщений').toBe(new Set(shown).size);
-  expect([...shown].sort(), 'после «Раньше» и «Позже» на экране не вся переписка').toEqual([...all].sort());
-
-  // Запись из чужого личного чата: «место закрыто», без ссылки и без id чата и сообщения в строке.
-  const seenForeign = await seenOf(page, MEMORY_READ);
-  const foreign = await asGrantee(browser, async (other, email) => {
-    await shareWith(page, conn.id, email);
-    const w = `zebra${rand()}`;
-    await allowUpload(page, other);
-    const fref = `thing:${await createThingApi(other, `Своя заметка ${w}`)}`;
-    const fchat = await createChatApi(other);
-    stubA.queueToolCall('get_record', { id: fref });
-    const fmsg = await sendForId(other, fchat, `Что известно про ${w}?`);
-    return { ref: fref, chatId: fchat, messageId: fmsg };
-  });
-  const closedEntry = await oneNewEntryWhere(page, MEMORY_READ, seenForeign, (e) => valueOf(e.change?.ref) === foreign.ref, 'чтение записи в чужом чате');
-  const closedRow = await journalRow(page, closedEntry, 'чтение записи в чужом чате');
-  await expect(closedRow.getByTestId('journal-entry-place-closed'), 'у записи из чужого чата нет «Место в переписке закрыто»').toBeVisible();
-  await expect(closedRow.getByTestId('journal-entry-place'), 'у записи из чужого чата есть ссылка к месту').toHaveCount(0);
-  const html = await closedRow.evaluate((el) => el.outerHTML);
-  expect(html.includes(foreign.chatId), 'в разметке строки id чужого чата').toBe(false);
-  expect(html.includes(foreign.messageId), 'в разметке строки id сообщения чужого чата').toBe(false);
-
-  // Запись без места (вход) — ни ссылки, ни «место закрыто».
-  const signIn = (await journalOf(page, 'auth.sign-in')).entries[0];
-  expect(signIn, 'в журнале нет записи входа').toBeTruthy();
-  const plainRow = await journalRow(page, signIn!, 'вход');
-  await expect(plainRow.getByTestId('journal-entry-place'), 'у записи без места есть ссылка к месту').toHaveCount(0);
-  await expect(plainRow.getByTestId('journal-entry-place-closed'), 'у записи без места есть «место закрыто»').toHaveCount(0);
-});
-
-test('Т05.04, Т13.05: на телефоне 390 px по-украински страница агента, окно создания агента и чат с подсвеченным сообщением без боковой прокрутки', async ({ browser }) => {
-  test.setTimeout(90_000);
-  await ensureInstalled(browser);
-  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
-  try {
-    const other = await ctx.newPage();
-    await signInAsInvitedUser(other, browser);
-    const me = parse<{ language?: string }>(await browserFetch(other, '/api/me'));
-    const was = me.language ?? 'en';
-    const setLanguage = async (language: string) => {
-      const res = await browserFetch(other, '/api/me/language', { method: 'PUT', ...json({ language }) });
-      expect(res.status, `язык ${language} не записан (${res.text.slice(0, 200)})`).toBe(200);
-    };
-    await setLanguage('uk');
-    try {
-      const uk = async (where: string) => {
-        await expect.poll(() => other.evaluate(() => document.documentElement.lang), { message: `${where}: страница не по-украински` }).toBe('uk');
-        await expectNoSideScroll(other, where);
-      };
-      await other.goto(CABINET_COMP);
-      const own = other.locator('[data-testid="comp-agent"][data-default="true"]');
-      await expect(own, 'в списке «Комп» нет агента по умолчанию').toHaveCount(1, { timeout: 15_000 });
-      await other.getByTestId('comp-new-agent').click();
-      await expect(other.getByTestId('agent-create'), 'окно создания агента не открылось').toBeVisible();
-      await uk('окно создания агента');
-
-      await openAgentPage(other, (await own.getAttribute('data-id')) ?? '');
-      await uk('страница агента');
-
-      const chatId = await createChatApi(other);
-      const sent = await sendWithinLimit(other, chatId, marker('с телефона'));
-      expect(sent.status, `сообщение не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
-      const personMsg = parse<Sent>(sent).person.id;
-      await other.goto(`${chatPage(chatId)}?message=${personMsg}`);
-      await expect(messageById(other, personMsg), 'сообщение из адреса не подсвечено').toHaveAttribute('data-focus', 'true', { timeout: 15_000 });
-      await uk('чат с подсвеченным сообщением');
-    } finally {
-      await setLanguage(was);
-    }
-  } finally {
-    await ctx.close();
-  }
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -4352,7 +4161,7 @@ test('Т02.38: у сообщения, остановленного лимито�
   const { a } = await masterWithTwo(page, browser);
   await setPrice(page, FAST_MODEL);
   await setLimit(page, a, 1, 'лимит 1 µUSD');
-  const chatId = await createChatApi(page);
+  const chatId = await createQuietChat(page);
   const text = marker('до лимита');
   expect((await sendForLimit(page, chatId, text)).status, 'ответ до лимита не завершён').toBe('done');
   await expect.poll(async () => (await limitOf(page, a))?.reached, { message: 'лимит не достигнут', timeout: 10_000 }).toBe(true);
@@ -4514,81 +4323,47 @@ test('Т07.02, Т02.34: прежний чат пересказывается о�
   await summarized(w3, 'после поднятия лимита новый чат не дал пересказа');
 });
 
-test('Т05.26, Т08.22: чужой чат в память нового чата не попадает — ни в три последних, ни по точному слову; свой по тому же слову находится', async ({ browser, page }) => {
-  test.setTimeout(120_000);
-  stubA.addModel(GPT_STUB);
-  const { conn } = await masterWithKey(page, browser, GPT_STUB);
-  const word = `фламинго${rand()}`;
-  const mine = await createChatApi(page);
-  expect((await sendAndWait(page, mine, `Моя заметка про ${word}`)).status).toBe('done');
+// Карточка 3.29 (#343). Задания пересказа всех людей идут по одному: медленный пересказ у коллеги держит очередь, и задание
+// от нового чата Мастера выполняется, когда в этом чате уже четыре сообщения. Расход прежнего чата — на B, нового — на A.
+test('Т07.01: в только что созданном чате фоновый пересказ прежних не трогает сам этот чат и не добавляет ему расход, даже если задание запоздало', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await quietMaster(page, browser);
+  const { a, b } = await masterWithTwo(page, browser);
+  await setPrice(page, FAST_MODEL);
+  await setLimit(page, a, 1_000_000_000, 'большой лимит, чтобы видеть расход');
+  const [before, mine, busy] = [`кулик${rand()}`, `чибис${rand()}`, `филин${rand()}`];
+
+  const created = await createChatWith(page, { connectionId: b, model: FAST_MODEL });
+  expect(created.status, `прежний чат не создан (${created.text.slice(0, 200)})`).toBe(201);
+  await previousSummariesDone(page);
+  for (const n of [1, 2]) expect((await sendForLimit(page, chatOf(created).id, `${before} ${n}`)).status, 'прежний чат: ответ не завершён').toBe('done');
+
   await asGrantee(browser, async (other, email) => {
-    await shareWith(page, conn.id, email);
-    const secret = `тайна${rand()}`;
-    const foreign = await createChatApi(other);
-    expect((await sendAndWait(other, foreign, `${secret} про ${word}`)).status).toBe('done');
-    const { call } = await askInNewChat(page, `Что известно про ${word}?`);
-    expect(indexLine(call, `chat:${mine}`), 'свой прежний чат по слову не найден').toBeTruthy();
-    for (const trace of [foreign, secret]) expect(call?.raw.includes(trace), 'чужой чат попал в запрос').toBe(false);
-    const theirs = await askInNewChat(other, `Что известно про ${word}?`);
-    expect(indexLine(theirs.call, `chat:${foreign}`), 'у человека не найден его же чат').toBeTruthy();
-    expect(theirs.call?.raw.includes(mine), 'чат Мастера попал в запрос другого человека').toBe(false);
+    const otherChat = await chatBeforeShare(page, other);
+    await shareWith(page, b, email);
+    for (const n of [1, 2]) expect((await sendForLimit(other, otherChat, `${busy} ${n}. ${'долгий пересказ. '.repeat(200)}`)).status, 'чат коллеги: ответ не завершён').toBe('done');
+    const texts = [`${mine} 1`, `${mine} 2`];
+    try {
+      stubB.slowSummaries(200); // тысячи знаков по 8 — больше минуты
+      await createChatApi(other);
+      await expect.poll(() => summariesOf(stubB, busy).length, { message: 'пересказ чата коллеги не начался', timeout: 30_000 }).toBe(1);
+
+      const chatId = await createChatApi(page);
+      for (const text of texts) expect((await sendForLimit(page, chatId, text)).status, 'новый чат: ответ не завершён').toBe('done');
+      expect(summariesOf(stubB, busy)[0]!.finished, 'пересказ коллеги кончился раньше — задание Мастера не запоздало, проверять нечего').toBe(false);
+      expect(summariesOf(stubB, before).length, 'задание Мастера выполнено, не дождавшись очереди, — проверять нечего').toBe(0);
+    } finally {
+      stubB.slowSummaries(0);
+    }
+    await expect.poll(() => summariesOf(stubB, before).filter((c) => c.finished).length, { message: 'запоздавшее задание не пересказало прежний чат', timeout: 30_000 }).toBe(1);
+    await previousSummariesDone(page);
+    expect([...summariesOf(stubA, mine), ...summariesOf(stubB, mine)].length, 'фоновое задание пересказало чат, от создания которого оно поставлено').toBe(0);
+    expect((await limitOf(page, a))?.spent, 'расход нового чата больше суммы его ответов').toBe(texts.reduce((sum, text) => sum + fastCost(text), 0));
   });
 });
 
 // --- Экраны чата и «Моделей» после сверки этапа 3 (3.27) ---
 // Метки — #259, 7945640965; решение тимлида 7945878196; поля сервера — #256, 7945997831. Объём — #197, 7945879746.
-
-test('Т05.01: на телефоне 390×844 по-украински поле ввода и «Отправить» стоят выше нижнего меню — в чате с моделью, при открытом выборе модели и в чате уведомлений', async ({ browser, page }) => {
-  test.setTimeout(120_000);
-  const { conn } = await masterWithKey(page, browser);
-  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
-  try {
-    const phone = await ctx.newPage();
-    const person = await signInAsInvitedUser(phone, browser);
-    await shareWith(page, conn.id, person.email);
-    const was = parse<{ language?: string }>(await browserFetch(phone, '/api/me')).language ?? 'en';
-    const setLanguage = async (language: string) =>
-      expect((await browserFetch(phone, '/api/me/language', { method: 'PUT', ...json({ language }) })).status, `язык ${language} не записан`).toBe(200);
-    /** Нижний край поля и кнопки не ниже верхнего края меню, страница не прокручена. */
-    const aboveNav = async (where: string) => {
-      const box = async (id: string) => {
-        const b = await phone.getByTestId(id).boundingBox();
-        expect(b, `${where}: нет ${id}`).toBeTruthy();
-        return b!;
-      };
-      await expect(phone.getByTestId('mobile-nav'), `${where}: нет нижнего меню`).toBeVisible();
-      await expect(phone.getByTestId('chat-input'), `${where}: нет поля ввода`).toBeVisible();
-      await expect.poll(() => phone.evaluate(() => document.documentElement.lang), { message: `${where}: страница не по-украински` }).toBe('uk');
-      expect(await phone.evaluate(() => window.scrollY), `${where}: страница прокручена`).toBe(0);
-      const top = (await box('mobile-nav')).y;
-      for (const id of ['chat-input', 'chat-send']) {
-        const b = await box(id);
-        expect(b.y + b.height, `${where}: ${id} под нижним меню`).toBeLessThanOrEqual(top);
-        expect(b.y, `${where}: ${id} выше экрана`).toBeGreaterThanOrEqual(0);
-      }
-    };
-    await setLanguage('uk');
-    try {
-      const chatId = await createChatApi(phone);
-      for (let i = 1; i <= 3; i++) expect((await sendAndWait(phone, chatId, `${marker(`строка ${i}`)} ${'длинный текст. '.repeat(30)}`)).status).toBe('done');
-      await phone.goto(chatPage(chatId));
-      await expect(messages(phone, 'agent').last(), 'переписка не открылась').toBeVisible({ timeout: 15_000 });
-      await expect(phone.getByTestId('chat-model-current'), 'у чата нет строки модели').toContainText(modelRe(FAST_MODEL));
-      await aboveNav('чат с моделью');
-      await phone.getByTestId('chat-model-change').click();
-      await expect(phone.getByTestId('chat-model-connection'), 'выбор модели не открылся').toBeVisible();
-      await aboveNav('открыт выбор модели');
-      const { chatId: notices } = await noticeHome(phone);
-      await phone.goto(chatPage(notices));
-      await expect(phone.getByTestId('chat-page'), 'чат уведомлений не открылся').toBeVisible({ timeout: 15_000 });
-      await aboveNav('чат уведомлений');
-    } finally {
-      await setLanguage(was);
-    }
-  } finally {
-    await ctx.close();
-  }
-});
 
 test('Т02.34, Т02.38: старое сообщение о лимите хранит свои числа — лимит подняли, а сумма прежняя и «Поднять лимит» пропала', async ({ browser, page }) => {
   test.setTimeout(120_000);
@@ -5358,4 +5133,436 @@ test('Т16.12, Т16.13: инструментами не прочитать чу�
 
   const image = await uploadOk(page, chatId, `Снимок ${rand()}.png`, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52]));
   expect((await askWithTool(page, chatId, 'read_file', { id: image.id })).result, 'картинка прочитана текстом').toContain('this file has no readable text');
+});
+
+// Карточка 5.18 (#326), строка Т16.53 (ТЗ ред. 786): под ответом названы файлы, содержимого которых модель не получила, и
+// причина. Договор поля filesUnread — #326, 7983768417, шесть причин приняты в 7983911042; экран 5.17 — #325, 7983791512.
+// Здесь три причины. too-large и no-room бывают только у поставщика, который берёт картинки и PDF, а заглушка —
+// «совместимый», unavailable снаружи не вызвать: это модульные тесты разработчика. Читающему чужой чат поле приходит
+// пустым; проверяется с 5.15, до неё личный чат другому не открыть. Отказ поставщика (filesNotSent) — экран 5.7.
+
+type NotSeen = Array<{ fileId: string; reason: string }>;
+type WithUnread = Message & { filesUnread?: NotSeen; filesNotSent?: string[] };
+
+const PNG_HEAD = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+const ZIP_HEAD = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+/** Файлы для этих тестов: малый текст, картинка, архив и текст больше предела на файл (100 000 знаков). */
+const SAMPLES = {
+  note: (m: string) => ({ name: `Записка ${m}.txt`, bytes: Buffer.from(`суть записки ${m}`, 'utf8') }),
+  image: (m: string) => ({ name: `Снимок ${m}.png`, bytes: PNG_HEAD }),
+  archive: (m: string) => ({ name: `Архив ${m}.zip`, bytes: ZIP_HEAD }),
+  big: (m: string) => ({ name: `Книга ${m}.txt`, bytes: Buffer.from(`длинный текст ${m}. `.repeat(6_000), 'utf8') }),
+};
+
+/** Загрузить в чат файлы этих видов по порядку; предел загрузок в минуту пережидается. */
+async function uploadSamples(page: Page, chatId: string, m: string, kinds: ReadonlyArray<keyof typeof SAMPLES>): Promise<Uploaded[]> {
+  const out: Uploaded[] = [];
+  for (const kind of kinds) {
+    const { name, bytes } = SAMPLES[kind](m);
+    const res = await withProviderBudget(page, () => uploadFile(page, chatId, name, bytes));
+    expect(res.status, `файл «${name}» не загружен в чат (${res.text.slice(0, 200)})`).toBe(201);
+    out.push(parse<Uploaded>(res));
+  }
+  return out;
+}
+
+async function sendWithFiles(page: Page, chatId: string, text: string, files: string[]): Promise<string> {
+  const res = await sendFiles(page, chatId, text, files);
+  expect(res.status, `сообщение с файлами не отправлено (${res.text.slice(0, 200)})`).toBe(202);
+  return parse<Sent>(res).agent.id;
+}
+const savedReply = async (page: Page, chatId: string, id: string) => (await readAllMessages(page, chatId)).find((x) => x.id === id) as WithUnread | undefined;
+const updatesOf = async (page: Page, chatId: string, id: string) => parse<{ text: string; status: string; filesUnread?: NotSeen }>(await browserFetch(page, messageUpdatesApi(chatId, id, 0)));
+
+test('Т16.53: у ответа названы файлы, содержимого которых модель не получила, по порядку и с причиной — картинка, архив, большой текст у модели без инструментов; вошедшего текста в списке нет; у следующего ответа список пуст', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  await masterWithKey(page, browser, FAST_MODEL);
+  const m = rand();
+  const chatId = await createChatApi(page);
+  const files = await uploadSamples(page, chatId, m, ['note', 'image', 'archive', 'big']);
+  const since = stubA.completions().length;
+  const id = await sendWithFiles(page, chatId, `Что в файлах ${m}?`, files.map((f) => f.id));
+  expect((await waitAgent(page, chatId, id)).status, 'ответ не завершён').toBe('done');
+  const call = answerCalls(stubA, since)[0]!;
+  expect([call.raw.includes(`суть записки ${m}`), call.raw.includes(`длинный текст ${m}`)], 'модели ушёл не один малый текст').toEqual([true, false]);
+
+  const unread = [
+    { fileId: files[1]!.id, reason: 'kind' },
+    { fileId: files[2]!.id, reason: 'kind-any' },
+    { fileId: files[3]!.id, reason: 'no-tools' },
+  ];
+  const saved = await savedReply(page, chatId, id);
+  expect(saved?.filesUnread, 'не те файлы, порядок или причины').toEqual(unread);
+  expect(saved?.filesNotSent, 'файл назван ещё и отклонённым поставщиком').toEqual([]);
+  expect((await updatesOf(page, chatId, id)).filesUnread, 'в «что нового» список другой').toEqual(unread);
+
+  const next = await sendWithFiles(page, chatId, `А ещё? ${m}`, []);
+  expect((await waitAgent(page, chatId, next)).status, 'второй ответ не завершён').toBe('done');
+  expect((await savedReply(page, chatId, next))?.filesUnread, 'файлы прежнего сообщения названы под новым ответом').toEqual([]);
+  expect((await savedReply(page, chatId, id))?.filesUnread, 'у прежнего ответа список пропал').toEqual(unread);
+});
+
+test('Т16.53: большой текст у модели с инструментами в списке не назван — она может его прочитать; архив назван и у неё', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const chatId = await createChatApi(page);
+  const files = await uploadSamples(page, chatId, m, ['big', 'archive']);
+  const id = await sendWithFiles(page, chatId, `Что в файлах ${m}?`, files.map((f) => f.id));
+  expect((await waitAgent(page, chatId, id)).status, 'ответ не завершён').toBe('done');
+  expect((await savedReply(page, chatId, id))?.filesUnread, 'назван не один архив').toEqual([{ fileId: files[1]!.id, reason: 'kind-any' }]);
+});
+
+test('Т16.53: человек узнаёт о файле уже с первыми словами ответа; список остаётся у остановленного ответа и у ответа с ошибкой', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  await masterWithKey(page, browser, SLOW_MODEL);
+  const m = rand();
+  const chatId = await createChatApi(page);
+  const ids = (await uploadSamples(page, chatId, m, ['archive'])).map((f) => f.id);
+  const unread = [{ fileId: ids[0]!, reason: 'kind-any' }];
+  const slow = await sendWithFiles(page, chatId, `Что в архиве ${m}?`, ids);
+  let now = await updatesOf(page, chatId, slow);
+  await expect.poll(async () => (now = await updatesOf(page, chatId, slow)).text, { message: 'первые слова ответа не пришли', timeout: 15_000 }).not.toBe('');
+  expect({ status: now.status, filesUnread: now.filesUnread }, 'с первыми словами ответа файл не назван').toEqual({ status: 'streaming', filesUnread: unread });
+  expect((await browserFetch(page, chatStopApi(chatId), { method: 'POST', ...json({}) })).status, 'ответ не остановлен').toBeLessThan(300);
+  expect((await waitAgent(page, chatId, slow)).status, 'ответ не в состоянии «остановлен»').toBe('stopped');
+  expect((await savedReply(page, chatId, slow))?.filesUnread, 'у остановленного ответа список пропал').toEqual(unread);
+
+  stubA.failCompletions('server-error');
+  try {
+    const failed = await sendWithFiles(page, chatId, `Ещё раз ${m}`, ids);
+    expect((await waitAgent(page, chatId, failed)).status, 'ответ не в состоянии «ошибка»').toBe('error');
+    expect((await savedReply(page, chatId, failed))?.filesUnread, 'у ответа с ошибкой список пропал').toEqual(unread);
+  } finally {
+    stubA.failCompletions(null);
+  }
+});
+
+test('Т16.53: под ответом на экране по строке на причину — имена файлов, и другая модель предложена, только когда она поможет; после перезагрузки то же', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  await masterWithKey(page, browser, FAST_MODEL);
+  const m = rand();
+  const answered = async (kinds: ReadonlyArray<keyof typeof SAMPLES>) => {
+    const chatId = await createChatApi(page);
+    const files = await uploadSamples(page, chatId, m, kinds);
+    const id = await sendWithFiles(page, chatId, `Что в файлах ${m}?`, files.map((f) => f.id));
+    expect((await waitAgent(page, chatId, id)).status, 'ответ не завершён').toBe('done');
+    return { chatId, files };
+  };
+  const { chatId, files } = await answered(['note', 'image', 'archive', 'big']);
+  const lines = page.getByTestId('chat-message-files-unread');
+  const seen = () => lines.evaluateAll((all) => all.map((x) => [x.getAttribute('data-reason'), x.getAttribute('data-ids')]));
+  const switchModel = page.getByTestId('chat-message-switch');
+  await page.goto(chatPage(chatId));
+  for (const when of ['сразу', 'после перезагрузки']) {
+    await expect(lines, `${when}: под ответом не три строки о файлах`).toHaveCount(3);
+    expect(await seen(), `${when}: причины или файлы не те`).toEqual([
+      ['kind', files[1]!.id],
+      ['kind-any', files[2]!.id],
+      ['no-tools', files[3]!.id],
+    ]);
+    for (const [i, f] of files.slice(1).entries()) await expect(lines.nth(i), `${when}: файл не назван по имени`).toContainText(f.name);
+    await expect(switchModel, `${when}: другая модель не предложена`).toHaveCount(1);
+    await page.reload();
+  }
+
+  const only = await answered(['archive']);
+  await page.goto(chatPage(only.chatId));
+  await expect(lines, 'об архиве под ответом нет строки').toHaveCount(1);
+  await expect(switchModel, 'для архива предложена другая модель, хотя его не читает ни одна').toHaveCount(0);
+});
+
+// --- Коллега, которому нужна просто рабочая модель ---
+// Выдать подключение можно 30 раз в час на человека, а заглушку подключает только Мастер, поэтому выдачи всего файла идут
+// от него одного. Тесты ниже выдачу не проверяют: они стоят подряд и делят одно подключение с одной выдачей. Новый такой
+// тест — сюда же. Тест, который проверяет саму выдачу, расход или лимит, берёт своё подключение (masterWithKey, shareWith).
+
+let sharing: Connection | undefined;
+
+/** Как masterWithKey, но подключение прошлого теста этой группы остаётся, если у Мастера есть только оно. */
+async function masterSharing(page: Page, browser: Browser, model = FAST_MODEL): Promise<{ conn: Connection }> {
+  if (sharing) {
+    await signInAsMaster(page, browser);
+    const all = await listConnections(page);
+    if (all.length === 1 && all[0]!.id === sharing.id) {
+      const set = await browserFetch(page, llmDefaultModelApi(sharing.id), { method: 'PUT', ...json({ model }) });
+      expect(set.status, `модель по умолчанию не поставлена (${set.text.slice(0, 200)})`).toBe(200);
+      return { conn: sharing };
+    }
+  }
+  sharing = (await masterWithKey(page, browser, model)).conn;
+  return { conn: sharing };
+}
+
+/** Выдать подключение, если этому человеку оно ещё не выдано. */
+async function shareOnce(page: Page, id: string, email: string): Promise<void> {
+  if (!(await sharesOf(page, id)).some((x) => x.person?.email === email)) await shareWith(page, id, email);
+}
+
+test('Т05.26, Т07.03: чужая и невидимая запись через get_record отвечает так же, как несуществующая; в журнале memory.read denied', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterSharing(page, browser, GPT_STUB);
+  const masterThing = await createThingApi(page, `Скрытая заметка Мастера ${rand()}`);
+  const masterChat = await createChatApi(page);
+  const seen = await seenOf(page, MEMORY_READ);
+
+  await asGrantee(browser, async (other, email) => {
+    await shareOnce(page, conn.id, email);
+    const word = `walrus${rand()}`;
+    await allowUpload(page, other);
+    await createThingApi(other, `Своя заметка ${word}`);
+    const results: string[] = [];
+    for (const ref of [`thing:${masterThing}`, `chat:${masterChat}`, `thing:${MISSING_ID}`]) {
+      const chatId = await createChatApi(other);
+      stubA.queueToolCall('get_record', { id: ref });
+      const since = stubA.completions().length;
+      expect((await sendAndWait(other, chatId, `Расскажи про ${word}`)).status, `ответ на ${ref} не завершён`).toBe('done');
+      const [, second] = answerCalls(stubA, since);
+      results.push((second?.messages ?? []).filter((m) => m.role === 'tool').map((m) => messageText(m.content)).join('\n'));
+    }
+    expect(results[0], 'чужая запись: ответ инструмента не «record not found»').toContain('record not found');
+    expect(results[0], 'ответ на чужую вещь отличается от ответа на несуществующую').toBe(results[2]);
+    expect(results[1], 'ответ на чужой чат отличается от ответа на несуществующую запись').toBe(results[2]);
+    const denied = await oneNewEntryWhere(page, MEMORY_READ, seen, (e) => valueOf(e.change?.ref) === `thing:${masterThing}`, 'чтение чужой записи');
+    expect(valueOf(denied.change?.result), 'memory.read: результат не denied').toBe('denied');
+  });
+});
+
+test('Т13.06: запись из чужого личного чата Мастер видит целиком, но место закрыто — {open:false} без идентификаторов; адрес чата, его сообщений и окна отвечают 404 как несуществующему', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterSharing(page, browser, GPT_STUB);
+  const seenRead = await seenOf(page, MEMORY_READ);
+  const seenCreated = await seenOf(page, THING_CREATED);
+
+  const { chatId, messageId, ref, email } = await asGrantee(browser, async (other, email) => {
+    await shareOnce(page, conn.id, email);
+    const word = `zebra${rand()}`;
+    await allowUpload(page, other);
+    const ref = `thing:${await createThingApi(other, `Своя заметка ${word}`)}`;
+    const chatId = await createChatApi(other);
+    stubA.queueToolCall('get_record', { id: ref });
+    const messageId = await sendForId(other, chatId, `Что известно про ${word}?`);
+    return { chatId, messageId, ref, email };
+  });
+
+  const read = await oneNewEntryWhere(page, MEMORY_READ, seenRead, (e) => valueOf(e.change?.ref) === ref, 'чтение записи в чужом чате');
+  expect(read.place, 'memory.read из чужого чата: место не закрыто').toEqual({ open: false });
+  expect(JSON.stringify(read).includes(email) || JSON.stringify(read).includes(ref), 'запись из чужого чата видна не целиком (нет кто или что)').toBe(true);
+  const created = await oneNewEntry(page, THING_CREATED, chatId, seenCreated, 'создание чужого чата');
+  expect(created.place, 'thing.created чужого чата: место не закрыто').toEqual({ open: false });
+  for (const [what, entry] of [['memory.read', read], ['thing.created', created]] as const) {
+    expect(JSON.stringify(entry.place).includes(chatId), `${what}: в месте id чужого чата`).toBe(false);
+    expect(JSON.stringify(entry).includes(messageId), `${what}: в записи id сообщения чужого чата`).toBe(false);
+  }
+
+  // Переход Мастера в чужой личный чат — как в несуществующий.
+  const pairs: Array<[string, string, string]> = [
+    ['чат', `${CHATS_API}/${chatId}`, `${CHATS_API}/${MISSING_ID}`],
+    ['сообщения', chatMessagesApi(chatId), chatMessagesApi(MISSING_ID)],
+    ['окно around', `${chatMessagesApi(chatId)}?around=${messageId}`, `${chatMessagesApi(MISSING_ID)}?around=${messageId}`],
+  ];
+  for (const [what, foreignUrl, missingUrl] of pairs) {
+    const foreign = await browserFetch(page, foreignUrl);
+    const missing = await browserFetch(page, missingUrl);
+    expect(foreign.status, `${what} чужого личного чата: не 404 (${foreign.text.slice(0, 200)})`).toBe(404);
+    expect(foreign.text, `${what}: ответ Мастеру на чужой личный чат отличается от несуществующего`).toBe(missing.text);
+  }
+});
+
+test('Т13.05, Т13.06: из своей записи журнала ссылка ведёт к месту — сообщение подсвечено, «Раньше» и «Позже» догружают всю переписку без повторов; на записи из чужого личного чата Мастер видит «место закрыто» без ссылки и id; у записи без места ничего', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterSharing(page, browser, GPT_STUB);
+  const seenRead = await seenOf(page, MEMORY_READ);
+
+  // Свой чат: 26 кругов (52 сообщения — больше страницы истории в 50), в 13-м модель читает запись.
+  const word = `zebra${rand()}`;
+  const ref = `thing:${await createThingApi(page, `Протокол ${word}`)}`;
+  const chatId = await createChatApi(page);
+  let target = '';
+  for (let i = 1; i <= 26; i++) {
+    if (i === 13) stubA.queueToolCall('get_record', { id: ref });
+    const id = await sendForId(page, chatId, i === 13 ? `Что известно про ${word}?` : marker(`круг ${i}`));
+    if (i === 13) target = id;
+  }
+  const all = (await readAllMessages(page, chatId)).map((x) => x.id);
+  const read = await oneNewEntryWhere(page, MEMORY_READ, seenRead, (e) => valueOf(e.change?.ref) === ref, 'чтение записи в своём чате');
+
+  const row = await journalRow(page, read, 'чтение записи в своём чате');
+  const link = row.getByTestId('journal-entry-place');
+  await expect(link, 'у записи из своего чата нет ссылки «К месту в переписке»').toBeVisible();
+  await expect(link, 'ссылка не на тот чат').toHaveAttribute('data-chat', chatId);
+  await expect(link, 'ссылка не на то сообщение').toHaveAttribute('data-message', target);
+  await expect(row.getByTestId('journal-entry-place-closed'), 'у открытого места есть «место закрыто»').toHaveCount(0);
+  await link.click();
+  await expect(page.getByTestId('chat-page'), 'ссылка не открыла чат').toHaveAttribute('data-chat-id', chatId, { timeout: 15_000 });
+  expect(pathOf(page), 'переход не на экран чата').toBe(chatPage(chatId));
+  expect(new URL(page.url()).searchParams.get('message'), 'в адресе нет ?message= с сообщением').toBe(target);
+  await expect(messageById(page, target), 'нужное сообщение не подсвечено').toHaveAttribute('data-focus', 'true', { timeout: 15_000 });
+  await expect(page.locator('[data-testid="chat-message"][data-focus="true"]'), 'подсвечено не одно сообщение').toHaveCount(1);
+
+  // «Раньше» до начала, «Позже» до конца; на экране вся переписка, без повторов.
+  const start = page.getByTestId('chat-history-start');
+  for (let i = 0; i < 20 && (await start.count()) === 0; i++) {
+    await page.getByTestId('chat-history-more').click();
+    await page.waitForTimeout(300);
+  }
+  await expect(start, '«Раньше» не догружает до начала чата').toBeVisible();
+  const newer = page.getByTestId('chat-history-newer');
+  for (let i = 0; i < 20 && (await newer.count()) > 0; i++) {
+    await newer.click();
+    await page.waitForTimeout(300);
+  }
+  const shown = await page.getByTestId('chat-message').evaluateAll((els) => els.map((e) => e.getAttribute('data-id') ?? ''));
+  expect(shown.length, 'на экране повторы сообщений').toBe(new Set(shown).size);
+  expect([...shown].sort(), 'после «Раньше» и «Позже» на экране не вся переписка').toEqual([...all].sort());
+
+  // Запись из чужого личного чата: «место закрыто», без ссылки и без id чата и сообщения в строке.
+  const seenForeign = await seenOf(page, MEMORY_READ);
+  const foreign = await asGrantee(browser, async (other, email) => {
+    await shareOnce(page, conn.id, email);
+    const w = `zebra${rand()}`;
+    await allowUpload(page, other);
+    const fref = `thing:${await createThingApi(other, `Своя заметка ${w}`)}`;
+    const fchat = await createChatApi(other);
+    stubA.queueToolCall('get_record', { id: fref });
+    const fmsg = await sendForId(other, fchat, `Что известно про ${w}?`);
+    return { ref: fref, chatId: fchat, messageId: fmsg };
+  });
+  const closedEntry = await oneNewEntryWhere(page, MEMORY_READ, seenForeign, (e) => valueOf(e.change?.ref) === foreign.ref, 'чтение записи в чужом чате');
+  const closedRow = await journalRow(page, closedEntry, 'чтение записи в чужом чате');
+  await expect(closedRow.getByTestId('journal-entry-place-closed'), 'у записи из чужого чата нет «Место в переписке закрыто»').toBeVisible();
+  await expect(closedRow.getByTestId('journal-entry-place'), 'у записи из чужого чата есть ссылка к месту').toHaveCount(0);
+  const html = await closedRow.evaluate((el) => el.outerHTML);
+  expect(html.includes(foreign.chatId), 'в разметке строки id чужого чата').toBe(false);
+  expect(html.includes(foreign.messageId), 'в разметке строки id сообщения чужого чата').toBe(false);
+
+  // Запись без места (вход) — ни ссылки, ни «место закрыто».
+  const signIn = (await journalOf(page, 'auth.sign-in')).entries[0];
+  expect(signIn, 'в журнале нет записи входа').toBeTruthy();
+  const plainRow = await journalRow(page, signIn!, 'вход');
+  await expect(plainRow.getByTestId('journal-entry-place'), 'у записи без места есть ссылка к месту').toHaveCount(0);
+  await expect(plainRow.getByTestId('journal-entry-place-closed'), 'у записи без места есть «место закрыто»').toHaveCount(0);
+});
+
+test('Т05.26, Т08.22: чужой чат в память нового чата не попадает — ни в три последних, ни по точному слову; свой по тому же слову находится', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterSharing(page, browser, GPT_STUB);
+  const word = `фламинго${rand()}`;
+  const mine = await createChatApi(page);
+  expect((await sendAndWait(page, mine, `Моя заметка про ${word}`)).status).toBe('done');
+  await asGrantee(browser, async (other, email) => {
+    await shareOnce(page, conn.id, email);
+    const secret = `тайна${rand()}`;
+    const foreign = await createChatApi(other);
+    expect((await sendAndWait(other, foreign, `${secret} про ${word}`)).status).toBe('done');
+    const { call } = await askInNewChat(page, `Что известно про ${word}?`);
+    expect(indexLine(call, `chat:${mine}`), 'свой прежний чат по слову не найден').toBeTruthy();
+    for (const trace of [foreign, secret]) expect(call?.raw.includes(trace), 'чужой чат попал в запрос').toBe(false);
+    const theirs = await askInNewChat(other, `Что известно про ${word}?`);
+    expect(indexLine(theirs.call, `chat:${foreign}`), 'у человека не найден его же чат').toBeTruthy();
+    expect(theirs.call?.raw.includes(mine), 'чат Мастера попал в запрос другого человека').toBe(false);
+  });
+});
+
+test('Т05.04, Т13.05: на телефоне 390 px по-украински страница агента, окно создания агента и чат с подсвеченным сообщением без боковой прокрутки', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  const { conn } = await masterSharing(page, browser);
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  try {
+    const other = await ctx.newPage();
+    const { email } = await signInAsInvitedUser(other, browser);
+    await shareOnce(page, conn.id, email); // раньше тест жил на выдаче, оставшейся от соседнего
+    const me = parse<{ language?: string }>(await browserFetch(other, '/api/me'));
+    const was = me.language ?? 'en';
+    const setLanguage = async (language: string) => {
+      const res = await browserFetch(other, '/api/me/language', { method: 'PUT', ...json({ language }) });
+      expect(res.status, `язык ${language} не записан (${res.text.slice(0, 200)})`).toBe(200);
+    };
+    await setLanguage('uk');
+    try {
+      const uk = async (where: string) => {
+        await expect.poll(() => other.evaluate(() => document.documentElement.lang), { message: `${where}: страница не по-украински` }).toBe('uk');
+        await expectNoSideScroll(other, where);
+      };
+      await other.goto(CABINET_COMP);
+      const own = other.locator('[data-testid="comp-agent"][data-default="true"]');
+      await expect(own, 'в списке «Комп» нет агента по умолчанию').toHaveCount(1, { timeout: 15_000 });
+      await other.getByTestId('comp-new-agent').click();
+      await expect(other.getByTestId('agent-create'), 'окно создания агента не открылось').toBeVisible();
+      await uk('окно создания агента');
+
+      await openAgentPage(other, (await own.getAttribute('data-id')) ?? '');
+      await uk('страница агента');
+
+      const chatId = await createChatApi(other);
+      const sent = await sendWithinLimit(other, chatId, marker('с телефона'));
+      expect(sent.status, `сообщение не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
+      const personMsg = parse<Sent>(sent).person.id;
+      await other.goto(`${chatPage(chatId)}?message=${personMsg}`);
+      await expect(messageById(other, personMsg), 'сообщение из адреса не подсвечено').toHaveAttribute('data-focus', 'true', { timeout: 15_000 });
+      await uk('чат с подсвеченным сообщением');
+    } finally {
+      await setLanguage(was);
+    }
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('Т05.01: на телефоне 390×844 по-украински поле ввода и «Отправить» стоят выше нижнего меню — в чате с моделью, при открытом выборе модели и в чате уведомлений', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  const { conn } = await masterSharing(page, browser);
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  try {
+    const phone = await ctx.newPage();
+    const person = await signInAsInvitedUser(phone, browser);
+    await shareOnce(page, conn.id, person.email);
+    const was = parse<{ language?: string }>(await browserFetch(phone, '/api/me')).language ?? 'en';
+    const setLanguage = async (language: string) =>
+      expect((await browserFetch(phone, '/api/me/language', { method: 'PUT', ...json({ language }) })).status, `язык ${language} не записан`).toBe(200);
+    /** Нижний край поля и кнопки не ниже верхнего края меню, страница не прокручена. */
+    const aboveNav = async (where: string) => {
+      const box = async (id: string) => {
+        const b = await phone.getByTestId(id).boundingBox();
+        expect(b, `${where}: нет ${id}`).toBeTruthy();
+        return b!;
+      };
+      await expect(phone.getByTestId('mobile-nav'), `${where}: нет нижнего меню`).toBeVisible();
+      await expect(phone.getByTestId('chat-input'), `${where}: нет поля ввода`).toBeVisible();
+      await expect.poll(() => phone.evaluate(() => document.documentElement.lang), { message: `${where}: страница не по-украински` }).toBe('uk');
+      expect(await phone.evaluate(() => window.scrollY), `${where}: страница прокручена`).toBe(0);
+      const top = (await box('mobile-nav')).y;
+      for (const id of ['chat-input', 'chat-send']) {
+        const b = await box(id);
+        expect(b.y + b.height, `${where}: ${id} под нижним меню`).toBeLessThanOrEqual(top);
+        expect(b.y, `${where}: ${id} выше экрана`).toBeGreaterThanOrEqual(0);
+      }
+    };
+    await setLanguage('uk');
+    try {
+      const chatId = await createChatApi(phone);
+      for (let i = 1; i <= 3; i++) expect((await sendAndWait(phone, chatId, `${marker(`строка ${i}`)} ${'длинный текст. '.repeat(30)}`)).status).toBe('done');
+      await phone.goto(chatPage(chatId));
+      await expect(messages(phone, 'agent').last(), 'переписка не открылась').toBeVisible({ timeout: 15_000 });
+      await expect(phone.getByTestId('chat-model-current'), 'у чата нет строки модели').toContainText(modelRe(FAST_MODEL));
+      await aboveNav('чат с моделью');
+      await phone.getByTestId('chat-model-change').click();
+      await expect(phone.getByTestId('chat-model-connection'), 'выбор модели не открылся').toBeVisible();
+      await aboveNav('открыт выбор модели');
+      const { chatId: notices } = await noticeHome(phone);
+      await phone.goto(chatPage(notices));
+      await expect(phone.getByTestId('chat-page'), 'чат уведомлений не открылся').toBeVisible({ timeout: 15_000 });
+      await aboveNav('чат уведомлений');
+    } finally {
+      await setLanguage(was);
+    }
+  } finally {
+    await ctx.close();
+  }
 });
