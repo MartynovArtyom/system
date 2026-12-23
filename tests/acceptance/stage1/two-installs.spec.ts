@@ -75,6 +75,8 @@ const J: Install = { name: `system-j-${suffix}`, port: 3111, base: 'http://127.0
 const K: Install = { name: `system-k-${suffix}`, port: 3112, base: 'http://127.0.0.1:3112', envDir: '' };
 // Двенадцатая — только для теста вкладки «Модели» до кода личного (карточка 3.30): код создаёт сам тест.
 const L: Install = { name: `system-l-${suffix}`, port: 3113, base: 'http://127.0.0.1:3113', envDir: '' };
+// Тринадцатая — только для теста поиска по чатам при запертом хранилище (карточка 5.11): тест перезапускает её хранилище ключей.
+const M: Install = { name: `system-m-${suffix}`, port: 3114, base: 'http://127.0.0.1:3114', envDir: '' };
 /** Узел задачи после перезапуска Системы (Т07.29, карточка 6.43). */
 const N: Install = { name: `system-n-${suffix}`, port: 3115, base: 'http://127.0.0.1:3115', envDir: '' };
 
@@ -159,7 +161,7 @@ function bothInstalls(browser: Browser): Promise<void> {
 }
 
 test.afterAll(() => {
-  for (const inst of [A, B, C, D, E, F, G, H, I, J, K, L, N]) {
+  for (const inst of [A, B, C, D, E, F, G, H, I, J, K, L, M, N]) {
     try {
       down(inst);
     } catch (e) {
@@ -1176,6 +1178,48 @@ test('Т07.29: после перезапуска Системы задача ч�
     for (const part of [words, 'Aim: для встречи', 'Deliverable: справка на страницу']) expect(said, 'после перезапуска узел не целиком').toContain(part);
     expect(said, 'готовый пункт после перезапуска не готов').toMatch(/T1\.1 \[done\].*найденные числа/);
     expect(said, 'текущий пункт после перезапуска не второй').toMatch(/T1\.2 \[filling\] \(current\).*написанные выводы/);
+  } finally {
+    await ctx.close();
+    await stub.close();
+  }
+});
+
+// Карточка 5.11 (#274), договор 7949833051, объём #252 7950040892: личные сообщения лежат шифротекстом, при запертом хранилище
+// поиск по ним не идёт и говорит об этом. На своей установке M. Остальное — stage3/chat.spec.ts. Пометка «5.11».
+test('Т05.25, Т08.22: при запертом хранилище поиск говорит, что личное заперто, и сообщений не отдаёт; после ввода кода сообщение находится', async ({ browser }) => {
+  test.setTimeout(400_000);
+  expect(SHA, 'EXPECTED_SHA должен быть полным хешем образа system:<хеш>').toMatch(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
+  up(M);
+  const master = await runInstaller(browser, M.base);
+  const stub = await startLlmStub();
+  const ctx = await context(browser, M);
+  try {
+    const page = await ctx.newPage();
+    await submitLogin(page, master.email, master.password);
+    await expectSignedIn(page);
+    const created = await browserFetch(page, PERSONAL_KEY_API, { method: 'POST', ...json({}) });
+    expect(created.status, `код личного не создан (${created.text.slice(0, 200)})`).toBe(201);
+    const code = parse<{ code: string }>(created).code;
+    await connectStub(page, stub, FAST_MODEL);
+    const word = `zq${randomBytes(5).toString('hex')}`;
+    expect((await sendAndWait(page, await createChatApi(page), `Договор с ${word}`)).status, 'чат не ответил').toBe('done');
+    const find = async () => {
+      const res = await browserFetch(page, `/api/base?q=${word}`);
+      expect(res.status, `поиск не ответил (${res.text.slice(0, 200)})`).toBe(200);
+      const found = parse<{ personal: string; items: Array<{ kind: string; role?: string }> }>(res);
+      return { personal: found.personal, found: found.items.map((i) => `${i.kind}:${i.role}`).sort() };
+    };
+    const both = { personal: 'ok', found: ['message:agent', 'message:person'] };
+    expect(await find(), 'до перезапуска сообщения не находятся').toEqual(both);
+
+    compose(M, ['restart', 'keys']);
+    const state = async (): Promise<string> => parse<{ state?: string }>(await browserFetch(page, PERSONAL_KEY_API)).state ?? '';
+    await expect.poll(state, { message: 'после перезапуска хранилища ключей личное не закрылось за 60 с', timeout: 60_000, intervals: [500, 1_000] }).toBe('closed');
+    expect(await find(), 'при запертом хранилище поиск не сказал «заперто» или отдал личное').toEqual({ personal: 'locked', found: [] });
+
+    const opened = await browserFetch(page, PERSONAL_KEY_OPEN_API, { method: 'POST', ...json({ code }) });
+    expect(opened.status, `код Мастера не открыл хранилище (${opened.text.slice(0, 200)})`).toBe(200);
+    expect(await find(), 'после ввода кода сообщения не находятся').toEqual(both);
   } finally {
     await ctx.close();
     await stub.close();
