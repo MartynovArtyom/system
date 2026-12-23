@@ -3250,6 +3250,8 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
   let caught: Set<string>;
   /** Файлы, закрытые для Боба: ему открыт сам чат, а не всё, что в нём (5.8). */
   let closedToBob: Set<string>;
+  /** Файлы, доступ к которым у самой спросившей забрали (5.27). */
+  let closedToAlice: Set<string>;
   /** Байты картинок и PDF по id; поставщик, для которого спросили; вызовы инструментов чтения. */
   let bytes: Map<string, AttachmentPart>;
   let providers: string[];
@@ -3264,6 +3266,7 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     checkedBefore = -1;
     caught = new Set();
     closedToBob = new Set();
+    closedToAlice = new Set();
     bytes = new Map();
     providers = [];
     calls = [];
@@ -3283,9 +3286,9 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
         checkedBefore = asked.length;
         waited.push(parts.map((p) => p.fileId));
       },
-      attachments: async (_a, _c, provider, parts) => {
+      attachments: async (a, _c, provider, parts) => {
         providers.push(provider);
-        return new Map([...bytes].filter(([id]) => known.has(id) && parts.some((p) => p.fileId === id)));
+        return new Map([...bytes].filter(([id]) => known.has(id) && !(a.id === 'alice' && closedToAlice.has(id)) && parts.some((p) => p.fileId === id)));
       },
       run: async (reader, call, allowed) => {
         calls.push({ reader, call, allowed });
@@ -3681,6 +3684,29 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     bytes.delete(F2);
     models.scripts = [open('r2'), answer('нет')];
     await refusedNow();
+  });
+
+  it('картинка, доступ к которой у спросившего забрали, не открывается: отказ без содержимого и без опоры; доступ вернули — открылась (5.27)', async () => {
+    const chatId = await claudeChat();
+    bytes.set(F2, image(F2));
+    await finish(chatId, await sendFiles(chatId, { text: 'Что тут?', files: [F2] }));
+    memory.closed = { sources: [{ kind: 'file', id: F2, title: null }], answers: [], opened: [] };
+    const noted: string[] = [];
+    const note = memory.noteSources.bind(memory);
+    memory.noteSources = async (...a) => (noted.push(...a[4]), note(...a));
+    const askAgain = async (): Promise<ModelRequest> => {
+      models.scripts = [() => ({ chunks: [], end: toolsDone([fileCall('r1', 'recall_closed', { id: F2 })]) }), answer('готово')];
+      await finish(chatId, await sendFiles(chatId, { text: 'А ещё?' }));
+      return must(models.requests.at(-1));
+    };
+    closedToAlice.add(F2);
+    const refused = await askAgain();
+    expect(must(refused.messages.at(-1))).toMatchObject({ role: 'tool', parts: [{ isError: true, parts: [{ text: RECALL_REFUSED }] }] });
+    expect(refused.messages.flatMap((m) => m.parts).filter((p) => p.type === 'file')).toEqual([]);
+    expect(noted).not.toContain(`file:${F2}`);
+    closedToAlice.clear();
+    expect((await askAgain()).messages.at(-1)).toEqual({ role: 'person', parts: [image(F2)] });
+    expect(noted).toContain(`file:${F2}`);
   });
 
   it('запрос пересказа вложений не несёт', async () => {
