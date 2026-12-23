@@ -1487,3 +1487,198 @@ test('Т11.17, Т11.18, Т04.05: кнопка «Загрузить» в «Баз
     }
   });
 });
+
+// --- Свойства вещи и предложение категории (карточка 5.14, #281) ---
+// Договор — 7952026876, решение тимлида — 7952042671. Экран свойств (Э66) — своя карточка. Предложение от Системы и ревизора
+// (Т16.43) снаружи не вызвать: его проверяют тесты разработчика. «Личное» на чужую категорию (Т16.42) — выше, в тестах 5.1.
+// Пометка «5.14».
+
+const propertiesApi = (thingId: string) => `${THINGS_API}/${thingId}/properties`;
+const proposalsApi = (thingId: string, proposalId?: string) => `${THINGS_API}/${thingId}/proposals${proposalId ? `/${proposalId}` : ''}`;
+
+type Seen = { author: { id: string }; roles: Array<{ id: string; name: string; people: number }>; people: number; title: boolean };
+type Properties = {
+  categories: Array<{ id: string }>;
+  visibility: { value: string; from: 'own' | 'category' | 'origin'; category: { id: string } | null };
+  seen: Seen;
+  can: Record<string, unknown>;
+  proposals: Array<{ id: string }>;
+};
+type CategoryProposal = { id: string; source: string; by: { id: string } | null; state: string; categories: Array<{ id: string }>; canAnswer: boolean };
+
+async function propertiesOf(page: Page, thing: Thing): Promise<Properties & { raw: string }> {
+  const res = await browserFetch(page, propertiesApi(thing.id));
+  expect(res.status, `свойства вещи не читаются (${res.text.slice(0, 200)})`).toBe(200);
+  return { ...parse<Properties>(res), raw: res.text };
+}
+
+/** Поставить категории и вернуть, как изменился круг видящих. */
+async function circleAfter(page: Page, thing: Thing, categoryIds: string[]): Promise<{ change: string; before: string[]; after: string[] }> {
+  const res = await send(page, `${THINGS_API}/${thing.id}`, 'PATCH', { categoryIds });
+  expect(res.status, `категории вещи не поставлены (${res.text.slice(0, 200)})`).toBe(200);
+  const { circle } = parse<{ circle?: { change: string; before: Seen; after: Seen } }>(res);
+  expect(circle, 'в ответе не сказано, как изменился круг видящих').toBeTruthy();
+  return { change: circle!.change, before: circle!.before.roles.map((r) => r.id), after: circle!.after.roles.map((r) => r.id) };
+}
+
+async function propose(page: Page, thing: Thing, categoryIds: string[]): Promise<CategoryProposal> {
+  const res = await send(page, proposalsApi(thing.id), 'POST', { categoryIds });
+  expect(res.status, `предложение категории не создано (${res.text.slice(0, 200)})`).toBe(201);
+  return parse<{ proposal: CategoryProposal }>(res).proposal;
+}
+
+const answerCategory = (page: Page, thing: Thing, proposalId: string, answer: 'yes' | 'no') => send(page, proposalsApi(thing.id, proposalId), 'POST', { answer });
+
+/** Уведомления человека о предложении категории. */
+async function proposalNotices(page: Page, proposalId: string): Promise<SystemNotice[]> {
+  const res = await browserFetch(page, `${NOTIFICATIONS_API}?kind=system&limit=100`);
+  expect(res.status, 'уведомления не читаются').toBe(200);
+  return parse<{ notifications: Array<SystemNotice & { params: { proposalId?: string } }> }>(res).notifications.filter((n) => n.code === 'category.proposed' && n.params?.proposalId === proposalId);
+}
+
+test('Т16.32: человек с правом присваивать ставит чужой вещи категорию из доступных и снимает её — круг видящих тот же; недоступную не поставить и не снять, и в свойствах её не видно', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, person, personId }) => {
+    const common = await newCategory(master, 'Общая');
+    const extra = await newCategory(master, 'Ещё доступная');
+    const secret = await newCategory(master, 'Недоступная');
+    const role = await createRole(master, `свойства ${rand()}`, { categoryIds: [common.id, extra.id] }, { assignCategories: true });
+    await assignRole(master, personId, role.id);
+    const thing = await putInto(master, await newThing(master, 'Чужая вещь'), [common.id, secret.id], { visibility: 'hidden' });
+    const categoriesNow = async () => (await propertiesOf(master, thing)).categories.map((c) => c.id).sort();
+
+    const seen = await propertiesOf(person, thing);
+    expect(seen.categories.map((c) => c.id), 'в свойствах не те категории').toEqual([common.id]);
+    expect([secret.id, secret.name].filter((s) => seen.raw.includes(s)), 'свойства сообщают о недоступной категории').toEqual([]);
+    expect(seen.seen.roles, 'не сказано, какая роль видит вещь').toEqual([expect.objectContaining({ id: role.id, name: role.name, people: 1 })]);
+
+    expect(await circleAfter(person, thing, [common.id, extra.id]), 'круг видящих не прежний').toEqual({ change: 'same', before: [role.id], after: [role.id] });
+    expect(await categoriesNow(), 'категория не присвоена или пропала недоступная').toEqual([common.id, extra.id, secret.id].sort());
+    expect((await circleAfter(person, thing, [common.id])).change, 'после снятия круг не прежний').toBe('same');
+    expect(await categoriesNow(), 'снята не та категория').toEqual([common.id, secret.id].sort());
+
+    const closed = await newCategory(master, 'Тоже недоступная');
+    expectError(await send(person, `${THINGS_API}/${thing.id}`, 'PATCH', { categoryIds: [common.id, closed.id] }), 400, 'bad-category', 'недоступная категория');
+    expect(await categoriesNow(), 'отказ изменил категории').toEqual([common.id, secret.id].sort());
+  });
+});
+
+test('Т16.31, Т16.32: ответ на смену категорий говорит, как изменился круг видящих, — шире, уже или одним открыто, другим закрыто; роли названы до и после', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, person, personId }) => {
+    const sales = await newCategory(master, 'Продажи');
+    const hr = await newCategory(master, 'Кадры');
+    const seller = await createRole(master, `продавцы ${rand()}`, { categoryIds: [sales.id] });
+    const recruiter = await createRole(master, `кадры ${rand()}`, { categoryIds: [hr.id] });
+    await assignRole(master, personId, seller.id);
+    const thing = await newThing(master, 'Вещь', { visibility: 'hidden' });
+    for (const [what, ids, change, before, after] of [
+      ['добавлена первая', [sales.id], 'wider', [], [seller.id]],
+      ['заменена другой', [hr.id], 'both', [seller.id], [recruiter.id]],
+      ['снята', [], 'narrower', [recruiter.id], []],
+    ] as Array<[string, string[], string, string[], string[]]>) {
+      expect(await circleAfter(master, thing, ids), `категория ${what}: круг видящих не тот`).toEqual({ change, before, after });
+      // Сказанное о круге — правда: человек с ролью «продавцы» открывает вещь ровно тогда, когда роль названа.
+      expect(await statusOf(person, thing), `категория ${what}: вещь открыта не тем`).toBe(after.includes(seller.id) ? 200 : 404);
+    }
+  });
+});
+
+test('Т16.32: категорию, которая расширила бы круг видящих, человек без права делиться не ставит, а предлагает — автор получает одно уведомление; «нет» ничего не меняет, «да» ставит категорию и открывает вещь роли', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, person, personId, peer }) => {
+    const wide = await newCategory(master, 'Широкая');
+    const role = await createRole(master, `предлагает ${rand()}`, { categoryIds: [wide.id] }, { assignCategories: true });
+    await assignRole(master, personId, role.id);
+    for (const answer of ['no', 'yes'] as const) {
+      const thing = await newThing(peer, `Вещь автора, ответ ${answer}`, { visibility: 'hidden' });
+      await shareWith(peer, thing, personId);
+      expect((await propertiesOf(person, thing)).can, 'не сказано, что категорию можно только предложить').toMatchObject({ addCategories: 'not-widening', propose: true });
+      expectError(await send(person, `${THINGS_API}/${thing.id}`, 'PATCH', { categoryIds: [wide.id] }), 403, 'widens-access', 'расширить круг самому');
+      expect((await propertiesOf(peer, thing)).categories, 'отказ изменил категории').toEqual([]);
+
+      const made = await propose(person, thing, [wide.id]);
+      expect(made, 'предложение не о том').toMatchObject({ source: 'person', by: { id: personId }, state: 'open', categories: [{ id: wide.id }], canAnswer: false });
+      const again = await send(person, proposalsApi(thing.id), 'POST', { categoryIds: [wide.id] });
+      expect({ status: again.status, id: parse<{ proposal?: { id: string } }>(again).proposal?.id }, 'повтор не вернул открытое предложение').toEqual({ status: 200, id: made.id });
+      await expect.poll(async () => (await proposalNotices(peer, made.id)).length, { message: 'у автора не одно уведомление о предложении' }).toBe(1);
+      expect((await proposalNotices(peer, made.id))[0]!.params, 'в уведомлении не та вещь или не тот человек').toMatchObject({ thing: { id: thing.id }, by: { id: personId } });
+      expect((await propertiesOf(peer, thing)).proposals.map((p) => p.id), 'в свойствах у автора нет предложения').toEqual([made.id]);
+      expect((await propertiesOf(peer, thing)).categories, 'предложение поставило категорию без ответа').toEqual([]);
+
+      const done = await answerCategory(peer, thing, made.id, answer);
+      expect(done.status, `ответ «${answer}» не принят (${done.text.slice(0, 200)})`).toBe(200);
+      expect(parse<{ proposal: CategoryProposal }>(done).proposal.state).toBe(answer === 'yes' ? 'accepted' : 'declined');
+      expectError(await answerCategory(peer, thing, made.id, 'yes'), 409, 'answered', 'второй ответ');
+      expect(parse<Thing>(await browserFetch(master, `${THINGS_API}/${thing.id}`)).categoryIds, `после «${answer}» не те категории`).toEqual(answer === 'yes' ? [wide.id] : []);
+      // Личный доступ забрали: вещь открывает только роль — и только если автор согласился.
+      expect((await browserFetch(peer, `${accessApi(thing.id)}/${personId}`, { method: 'DELETE' })).status, 'личный доступ не забран').toBe(204);
+      expect(await statusOf(person, thing), `после «${answer}» роль видит вещь не так`).toBe(answer === 'yes' ? 200 : 404);
+    }
+  });
+});
+
+test('Т16.32: предложить категорию может и человек без права присваивать, но не принять — ни сам, ни посторонний; кому вещь закрыта, не узнаёт ни о ней, ни о предложении', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, person, personId, peer }) => {
+    const target = await newCategory(master, 'Предложенная');
+    const role = await createRole(master, `без присвоения ${rand()}`, { categoryIds: [target.id] });
+    await assignRole(master, personId, role.id);
+    const thing = await newThing(master, 'Вещь Мастера', { visibility: 'hidden' });
+    const peerId = await idOf(peer);
+    await shareWith(master, thing, personId);
+    await shareWith(master, thing, peerId);
+    const made = await propose(person, thing, [target.id]);
+    expect(parse<{ proposal: CategoryProposal }>(await browserFetch(person, proposalsApi(thing.id, made.id))).proposal, 'предложивший не видит своего предложения').toMatchObject({ id: made.id, canAnswer: false });
+
+    const stands = async (what: string) => {
+      const now = await propertiesOf(master, thing);
+      expect({ proposals: now.proposals.map((p) => p.id), categories: now.categories }, `${what}: предложение решено или вещь изменена`).toEqual({ proposals: [made.id], categories: [] });
+    };
+    // Предложившему его предложение видно, поэтому 403; остальным предложения нет (#281, 7952026876, раздел 4) — 404.
+    expectError(await answerCategory(person, thing, made.id, 'yes'), 403, 'forbidden', 'предложивший принимает сам');
+    await stands('ответ предложившего');
+
+    // Посторонний открывает вещь, но не вправе ответить: предложения для него нет.
+    expect((await propertiesOf(peer, thing)).proposals, 'предложение видно постороннему').toEqual([]);
+    expectError(await browserFetch(peer, proposalsApi(thing.id, made.id)), 404, 'not-found', 'чужое предложение');
+    expectError(await answerCategory(peer, thing, made.id, 'yes'), 404, 'not-found', 'посторонний принимает предложение');
+    await stands('ответ постороннего');
+
+    // Вещь закрыли: свойства, предложение и ответ — как у несуществующей.
+    expect((await browserFetch(master, `${accessApi(thing.id)}/${peerId}`, { method: 'DELETE' })).status).toBe(204);
+    const ghost = { id: randomUUID() } as Thing;
+    for (const [what, call] of [
+      ['свойства', (t: Thing) => browserFetch(peer, propertiesApi(t.id))],
+      ['предложение', (t: Thing) => browserFetch(peer, proposalsApi(t.id, made.id))],
+      ['предложить', (t: Thing) => send(peer, proposalsApi(t.id), 'POST', { categoryIds: [target.id] })],
+      ['ответить', (t: Thing) => answerCategory(peer, t, made.id, 'yes')],
+    ] as const) {
+      const [closed, none] = [await call(thing), await call(ghost)];
+      expect({ status: closed.status, text: closed.text }, `${what}: закрытая вещь отличается от несуществующей`).toEqual({ status: 404, text: none.text });
+    }
+    await stands('ответ того, кому вещь закрыта');
+    expect((await answerCategory(master, thing, made.id, 'no')).status, 'автор не отклонил предложение').toBe(200);
+  });
+});
+
+test('Т16.40, Т16.41: в свойствах сказано, что видимость пришла от категории, и от какой — тому, кто её видит; снятие категории видимость не меняет, меняет её вручную только тот, кто вправе', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, person, personId, peer }) => {
+    const hidden = await newCategory(master, 'Скрывает', { visibility: 'hidden' });
+    const role = await createRole(master, `видимость ${rand()}`, { categoryIds: [hidden.id] }, { assignCategories: true });
+    await assignRole(master, personId, role.id);
+    const thing = await newThing(person, 'Вещь автора', { visibility: 'public' });
+    expect((await propertiesOf(person, thing)).visibility, 'своя видимость названа чужой').toEqual({ value: 'public', from: 'own', category: null });
+    await shareWith(person, thing, await idOf(peer));
+
+    await putInto(person, thing, [hidden.id]);
+    expect((await propertiesOf(person, thing)).visibility, 'не сказано, что видимость от категории').toMatchObject({ value: 'hidden', from: 'category', category: { id: hidden.id } });
+    // Коллега открывает вещь лично, а категория ему закрыта: источник назван без неё.
+    const stranger = await propertiesOf(peer, thing);
+    expect(stranger.visibility, 'источник видимости для того, кому категория закрыта').toEqual({ value: 'hidden', from: 'category', category: null });
+    expect([hidden.id, hidden.name].filter((s) => stranger.raw.includes(s)), 'свойства сообщают о закрытой категории').toEqual([]);
+
+    await putInto(person, thing, []);
+    expect((await propertiesOf(person, thing)).visibility.value, 'снятие категории изменило видимость').toBe('hidden');
+    expectError(await send(peer, `${THINGS_API}/${thing.id}`, 'PATCH', { visibility: 'public' }), 403, 'forbidden', 'видимость меняет тот, кто не вправе');
+    expect((await propertiesOf(person, thing)).visibility.value, 'отказ изменил видимость').toBe('hidden');
+    expect((await send(person, `${THINGS_API}/${thing.id}`, 'PATCH', { visibility: 'public' })).status, 'автор не сменил видимость').toBe(200);
+    expect((await propertiesOf(person, thing)).visibility, 'поставленная вручную видимость не своя').toEqual({ value: 'public', from: 'own', category: null });
+  });
+});
