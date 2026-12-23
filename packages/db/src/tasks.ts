@@ -221,8 +221,9 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     const ids = [...new Set(tasks.flatMap((t) => t.doc.given.materials.map((m) => m.fileId)))];
     if (ids.length === 0) return new Map();
     const r = await pool.query<{ id: string; title: string; personal: boolean; nameSealed: Buffer | null }>(
-      'SELECT f."id", t."title", t."personalOrigin" AS "personal", f."nameSealed" FROM "file" f JOIN "thing" t ON t."id" = f."id" WHERE f."id" = ANY($1::uuid[]) AND f."chatId" = $2 AND t."deletedAt" IS NULL',
-      [ids, chat.id],
+      'SELECT f."id", t."title", t."personalOrigin" AS "personal", f."nameSealed" FROM "file" f JOIN "thing" t ON t."id" = f."id" WHERE f."id" = ANY($1::uuid[]) AND f."chatId" = $2 AND t."deletedAt" IS NULL AND ($3 OR f."state" = \'ready\')',
+      // Не проверенный и пойманный файл другому не виден и в плане (5.8, Т17.24): у него это закрытый материал.
+      [ids, chat.id, reader.owner],
     );
     const names = reader.owner ? await openSealedNames(keys, chat.ownerId, r.rows.flatMap((x) => (x.nameSealed !== null ? [{ id: x.id, sealed: x.nameSealed }] : []))) : new Map<string, string>();
     return new Map(r.rows.map((x) => [x.id, { name: names.get(x.id) ?? (x.nameSealed === null ? x.title : ''), personal: x.personal }]));

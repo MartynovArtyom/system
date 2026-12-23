@@ -33,6 +33,9 @@ import { createChatRoutes, createModelGateway, definePreviousChatsJob, interrupt
 import { createNotificationRoutes, isNotificationsPath, signInLimitReporter, type NotificationRoutes } from './notifications.js';
 import { createChatFiles, createFileRoutes, defineFileCleanup, isFilesPath, scheduleFileCleanup, type FileRoutes } from './files.js';
 import { DEFAULT_FILES_DIR, folderFileStore } from './file-store.js';
+import { createUploadCheck } from './upload-check.js';
+import { DEFAULT_QUARANTINE_DIR, folderQuarantine } from './upload-quarantine.js';
+import { createSignatures, DEFAULT_SCAN_BASE_DIR, DEFAULT_SCAN_DIR } from './upload-signatures.js';
 import { HttpError } from './http.js';
 import { RateLimiter, RULES } from './rate-limit.js';
 
@@ -591,7 +594,22 @@ export async function startServer(
   // Файлы (карточка 5.2): байты — в папке тома backups; папка создаётся при первой загрузке, не при старте.
   const fileStore = folderFileStore(env['SYSTEM_FILES_DIR']?.trim() || DEFAULT_FILES_DIR);
   const fileSeam = db.openFiles(journal, personalKeys);
-  defineFileCleanup(jobs, fileSeam, fileStore);
+  // Проверка загруженного (карточка 5.8): карантин и сигнатуры — рядом с файлами, в том же томе.
+  const quarantine = folderQuarantine(env['SYSTEM_QUARANTINE_DIR']?.trim() || DEFAULT_QUARANTINE_DIR, fileStore);
+  defineFileCleanup(jobs, fileSeam, fileStore, quarantine);
+  const uploadCheck = createUploadCheck({
+    files: fileSeam,
+    store: fileStore,
+    quarantine,
+    signatures: createSignatures({
+      dir: env['SYSTEM_SCAN_DIR']?.trim() || DEFAULT_SCAN_DIR,
+      baseDir: env['SYSTEM_SCAN_BASE_DIR']?.trim() || DEFAULT_SCAN_BASE_DIR,
+    }),
+    queue: jobs,
+    notifications: events,
+    keys: personalKeys,
+  });
+  uploadCheck.define();
   // Резервные копии (карточка 2.5): задание очереди и расписание раз в сутки; папка места server — том backups.
   // Снимок хранилища ключей — рядом с копией (карточка 2.13).
   const backups: BackupDeps = {
@@ -599,7 +617,7 @@ export async function startServer(
     version,
     dir: env['SYSTEM_BACKUP_DIR']?.trim() || DEFAULT_BACKUP_DIR,
     ...(personalKeys ? { keys: personalKeys } : {}),
-    files: { ids: () => fileSeam.allIds(), store: fileStore },
+    files: { ids: () => fileSeam.backupIds(), store: fileStore },
   };
   defineBackupJob(jobs, backups);
   // Пересказ прежних чатов (карточка 3.25): чат собирается ниже, поэтому задания берутся после него.
@@ -645,6 +663,7 @@ export async function startServer(
   await jobs.start();
   await scheduleBackups(jobs);
   await scheduleFileCleanup(jobs);
+  await uploadCheck.start();
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
     createHandler(version, async () => (await db.isReady()) && (await journal.isReady()), routes, {
@@ -662,7 +681,7 @@ export async function startServer(
       providerLimit,
       chats,
       notifications: createNotificationRoutes({ whoAmI: whoAmIFromSession(auth), notifications, limit: notificationsLimit }),
-      files: createFileRoutes({ whoAmI: whoAmIFromSession(auth), files: fileSeam, store: fileStore }),
+      files: createFileRoutes({ whoAmI: whoAmIFromSession(auth), files: fileSeam, store: fileStore, onUploaded: uploadCheck.kick }),
       installed: () => auth.hasMaster(),
       rightsOf: (personId) => roles.rightsOf(personId),
     }),

@@ -233,7 +233,7 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
     if (!ticket.ok) throw new Error(ticket.error);
     const f = await files.register(alice, ticket.value, { sizeBytes: 5, mime: 'text/plain' });
     if (!f.ok) throw new Error(f.error);
-    await files.settle(f.value.id, 'ready');
+    await files.pass(f.value.id);
     return f.value.id;
   }
   it('материал — только живой файл этого чата', async () => {
@@ -370,6 +370,25 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
     } finally {
       log.mockRestore();
       await admin.query('ALTER TABLE "chat_source_off" RENAME TO "chat_source"');
+    }
+  });
+
+  it('пойманный или ещё не проверенный файл в плане виден только хозяину: другому ни имени, ни номера (5.8, Т17.24)', async () => {
+    const chatId = await newChat(false);
+    const file = await upload(chatId, 'смета.txt');
+    const t = await turn(chatId, 'раз');
+    expect(await tasks.change(alice, chatId, { ...t, seen: new Map(), reading, changes: [{ op: 'open', aim: 'a', deliverable: 'b', materials: [{ file, scope: 'весь' }] }] })).toMatchObject({ ok: true });
+    await admin.query('INSERT INTO "thing_access" ("thingId", "userId") VALUES ($1, $2)', [chatId, bob.id]);
+    const seen = async (who: Person) => {
+      const r = await tasks.view(who, chatId);
+      return r.ok ? r.value.tasks[0]?.given.materials[0] : r.error;
+    };
+    const open = { closed: false, fileId: file, name: 'смета.txt' };
+    for (const state of ['checking', 'quarantined', 'ready']) {
+      await admin.query('UPDATE "file" SET "state" = $2 WHERE "id" = $1', [file, state]);
+      expect(await seen(alice)).toMatchObject(open);
+      if (state === 'ready') expect(await seen(bob)).toMatchObject(open);
+      else expect(await seen(bob)).toEqual({ closed: true });
     }
   });
 

@@ -101,7 +101,7 @@ describe.skipIf(url === '')('файлы на настоящих PostgreSQL и Op
     if (!t.ok) throw new Error(t.error);
     const r = await files.register(who, t.value, { sizeBytes, mime: 'text/plain' });
     if (!r.ok) throw new Error(r.error);
-    if (settled) await files.settle(r.value.id, 'ready');
+    if (settled) await files.pass(r.value.id);
     return r.value;
   }
   const seen = async (who: Person, id: string): Promise<string> => {
@@ -240,18 +240,92 @@ describe.skipIf(url === '')('файлы на настоящих PostgreSQL и Op
     expect(journal.records).toHaveLength(before);
   });
 
-  it('до проверки файл видит только автор, карантин — никто; в сообщение не идёт', async () => {
+  it('до проверки файл видит только автор, пойманный — никто, у автора остаётся карточка; в сообщение на проверке — только автору', async () => {
     const f = await upload(alice, shared, 'x.txt', 1, false);
     expect(await seen(alice, f.id)).toBe('open');
     expect(await seen(master, f.id)).toBe('not-found');
+    // Для запроса к модели — только проверенные; приложить свой можно и до проверки.
     expect((await files.ofChat(alice, shared, [f.id])).size).toBe(0);
-    expect(await files.stuck(3_600_000)).not.toContain(f.id);
-    expect(await files.stuck(-1000)).toContain(f.id);
-    await files.settle(f.id, 'quarantined');
-    expect(await seen(alice, f.id)).toBe('not-found');
-    // Итог проверки один раз: из карантина обратно не выходит.
-    await files.settle(f.id, 'ready');
-    expect(await seen(alice, f.id)).toBe('not-found');
+    expect((await files.ofChat(alice, shared, [f.id], true)).size).toBe(1);
+    expect((await files.ofChat(master, shared, [f.id], true)).size).toBe(0);
+    expect(await files.unchecked(1000)).toContainEqual(expect.objectContaining({ id: f.id, fresh: true, personal: false }));
+    expect((await files.unchecked(1000, [f.id])).map((x) => x.id)).not.toContain(f.id);
+    expect(await files.toCheck(f.id)).toEqual({ id: f.id, name: 'x.txt', personal: false, sizeBytes: 1, key: null });
+    expect(await files.backupIds()).not.toContain(f.id);
+    const before = await files.usedBytes();
+    expect(await files.block(f.id, 'virus', 'Eicar-Test-Signature')).toBe(true);
+    expect(await files.usedBytes()).toBe(before - 1);
+    expect(await files.statesOf([f.id])).toEqual(new Map([[f.id, 'quarantined']]));
+    expect(await files.quarantinedIds()).toContain(f.id);
+    expect(await files.backupIds()).not.toContain(f.id);
+    expect(await files.allIds()).toContain(f.id);
+    expect(await files.toCheck(f.id)).toBeNull();
+    const closed = async (): Promise<void> => {
+      // Лента чата: состояние — тому, кому открыта карточка.
+      expect(await files.statesFor(alice, [f.id, f.id, 'мусор'])).toEqual(new Map([[f.id, 'quarantined']]));
+      expect((await files.statesFor(master, [f.id])).size).toBe(0);
+      expect(await files.get(alice, f.id)).toMatchObject({ ok: true, value: { state: 'quarantined' } });
+      expect(await files.access(alice, f.id)).toEqual({ ok: false, error: 'not-found' });
+      expect((await files.ofChat(alice, shared, [f.id], true)).size).toBe(0);
+      expect((await things.list(alice)).some((t) => t.id === f.id)).toBe(false);
+      for (const who of [bob, master]) expect(await seen(who, f.id)).toBe('not-found');
+    };
+    await closed();
+    // Итог проверки один раз: из карантина обратно не выходит, второй раз не ловится.
+    await files.pass(f.id);
+    await files.lost(f.id);
+    expect(await files.block(f.id, 'macro', null)).toBe(false);
+    await closed();
+  });
+
+  it('пойманный: уведомление Мастеру и роли с опцией, запись file.blocked; у личного — ни имени, ни чата, ни сигнатуры', async () => {
+    const role = await admin.query<{ id: string }>(`INSERT INTO "role" ("name", "securityNotices") VALUES ('Безопасность 5.8', true) RETURNING "id"`);
+    await admin.query('INSERT INTO "person_role" ("roleId", "userId") VALUES ($1, $2)', [role.rows[0]?.id, bob.id]);
+    const events = async (): Promise<{ to: string; params: Record<string, unknown> }[]> =>
+      (
+        await admin.query<{ to: string; params: Record<string, unknown> }>(
+          `SELECT c."ownerId" AS "to", m."event"->'params' AS "params" FROM "chat_message" m JOIN "chat" c ON c."id" = m."chatId" WHERE m."event"->>'code' = 'security.file-blocked'`,
+        )
+      ).rows;
+    const before = (await events()).length;
+    const open = await upload(alice, shared, 'счёт.docm', 7, false);
+    const secret = await upload(alice, personal, `${SECRET}.exe`, 9, false);
+    expect(await files.toCheck(secret.id)).toMatchObject({ name: `${SECRET}.exe`, personal: true, key: expect.any(Buffer) as Buffer });
+    // Журнал не записал — файл остаётся на проверке, уведомлений нет.
+    journal.down = true;
+    await expect(files.block(open.id, 'macro', null)).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+    journal.down = false;
+    expect((await files.statesOf([open.id])).get(open.id)).toBe('checking');
+    expect(await events()).toHaveLength(before);
+
+    expect(await files.block(open.id, 'macro', null)).toBe(true);
+    expect(await files.block(secret.id, 'virus', `Имя.${SECRET}`)).toBe(true);
+    const made = (await events()).slice(before);
+    expect(made.map((e) => e.to).sort()).toEqual([master.id, master.id, bob.id, bob.id].sort());
+    expect(made.filter((e) => e.params['personal'] === false).every((e) => e.params['name'] === 'счёт.docm' && e.params['threat'] === 'macro' && e.params['personId'] === alice.id)).toBe(true);
+    expect(JSON.stringify(made)).not.toContain(SECRET);
+    const written = journal.records.filter((r) => r.action === 'file.blocked');
+    expect(written).toHaveLength(2);
+    expect(written[0]).toMatchObject({ person: { id: alice.id }, object: { id: open.id }, change: { threat: { after: 'macro' }, title: { after: 'счёт.docm' } }, place: { chatId: shared } });
+    expect(JSON.stringify(written[1])).not.toContain(SECRET);
+    expect(written[1]?.place).toBeUndefined();
+    expect((await admin.query('SELECT "threatName" FROM "file" WHERE "id" = $1', [secret.id])).rows[0]).toEqual({ threatName: null });
+    await admin.query('DELETE FROM "person_role" WHERE "userId" = $1', [bob.id]);
+  });
+
+  it('загруженное до проверки: открыто как прежде, проверяется один раз; потерянный файл не держит проверку', async () => {
+    const f = await upload(alice, shared, 'старый.txt', 1, false);
+    await admin.query(`UPDATE "file" SET "state" = 'ready' WHERE "id" = $1`, [f.id]);
+    expect(await files.unchecked(1000)).toContainEqual(expect.objectContaining({ id: f.id, fresh: false }));
+    expect(await seen(master, f.id)).toBe('open');
+    await files.pass(f.id);
+    expect((await files.unchecked(1000)).map((x) => x.id)).not.toContain(f.id);
+    const g = await upload(alice, shared, 'без байтов.txt', 1, false);
+    await files.lost(g.id);
+    expect((await files.statesOf([g.id])).get(g.id)).toBe('ready');
+    const removed = await upload(alice, shared, 'удалён.txt', 1, false);
+    await files.remove(alice, removed.id);
+    expect((await files.unchecked(1000)).map((x) => x.id)).not.toContain(removed.id);
   });
 
   it('файлы сообщения: только этого чата, готовые и не удалённые', async () => {
@@ -324,7 +398,7 @@ describe.skipIf(url === '')('файлы на настоящих PostgreSQL и Op
     expect(await files.remove(alice, f.id)).toEqual({ ok: false, error: 'not-found' });
     expect(await files.usedBytes()).toBe(before);
     expect(await files.allIds()).toContain(f.id);
-    expect(await db.fileIds()).toEqual(await files.allIds());
+    expect(await db.fileIds()).toEqual(await files.backupIds());
   });
 
   it('журнал недоступен: загрузка, удаление и скачивание не проходят, записи не остаётся', async () => {

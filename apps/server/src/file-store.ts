@@ -6,6 +6,7 @@ import { createReadStream } from 'node:fs';
 import { access, mkdir, open, readdir, rename, rm, stat, statfs } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { openBytes, sealedSize } from './file-cipher.js';
 
 export const DEFAULT_FILES_DIR = '/var/lib/system/backups/files';
 
@@ -147,4 +148,10 @@ export function folderFileStore(dir: string): FileStore {
     },
     pathOf: (id) => blobPath(dir, id),
   };
+}
+
+/** Байты файла открытым текстом; файла нет или размер не тот — null. */
+export async function plainBytes(store: FileStore, file: { readonly id: string; readonly sizeBytes: number }, key: Buffer | null): Promise<AsyncIterable<Uint8Array> | null> {
+  if ((await store.size(file.id)) !== (key === null ? file.sizeBytes : sealedSize(file.sizeBytes))) return null;
+  return key === null ? store.read(file.id) : openBytes(store.read(file.id), key, file.id);
 }

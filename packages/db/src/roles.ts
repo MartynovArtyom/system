@@ -13,6 +13,8 @@ export interface RoleRights {
   readonly createCategories: boolean;
   readonly assignCategories: boolean;
   readonly grantAccess: boolean;
+  /** Получает уведомления безопасности (карточка 5.8; Т14.06). */
+  readonly securityNotices: boolean;
 }
 
 export interface Role {
@@ -83,9 +85,9 @@ function cleanName(v: unknown): string | null {
   return t.length >= 1 && t.length <= MAX_ROLE_NAME ? t : null;
 }
 
-const RIGHT_KEYS = ['createCategories', 'assignCategories', 'grantAccess'] as const;
+const RIGHT_KEYS = ['createCategories', 'assignCategories', 'grantAccess', 'securityNotices'] as const;
 /** Имена прав в журнале — коды закрытого списка. */
-const RIGHT_FIELDS = { createCategories: 'create-categories', assignCategories: 'assign-categories', grantAccess: 'grant-access' } as const;
+const RIGHT_FIELDS = { createCategories: 'create-categories', assignCategories: 'assign-categories', grantAccess: 'grant-access', securityNotices: 'security-notices' } as const;
 
 function cleanRights(v: unknown): Partial<RoleRights> | null {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return null;
@@ -105,6 +107,7 @@ interface RoleRow {
   createCategories: boolean;
   assignCategories: boolean;
   grantAccess: boolean;
+  securityNotices: boolean;
   upload: UploadKind[];
   categoryIds: string[];
   uploadCategoryIds: string[];
@@ -114,6 +117,7 @@ const ROLE_SELECT = `SELECT r."id", r."builtin", r."name",
   CASE WHEN r."builtin" = 'master' THEN (SELECT count(*)::int FROM "installation")
        ELSE (SELECT count(*)::int FROM "person_role" p WHERE p."roleId" = r."id") END AS "people",
   r."canCreateCategories" AS "createCategories", r."canAssignCategories" AS "assignCategories", r."canGrantAccess" AS "grantAccess",
+  r."securityNotices",
   r."uploadKinds" AS "upload",
   ARRAY(SELECT c."categoryId"::text FROM "role_category" c WHERE c."roleId" = r."id" ORDER BY c."categoryId") AS "categoryIds",
   ARRAY(SELECT c."categoryId"::text FROM "role_upload_category" c WHERE c."roleId" = r."id" ORDER BY c."categoryId") AS "uploadCategoryIds"
@@ -153,6 +157,7 @@ export function createRoles(pool: pg.Pool, journal: Journal): Roles {
         createCategories: master || r.createCategories,
         assignCategories: master || r.assignCategories,
         grantAccess: master || r.grantAccess,
+        securityNotices: master || r.securityNotices,
       },
       upload: master ? UPLOAD_KINDS : r.upload,
       categoryIds: r.categoryIds.filter((id) => tree.visible(id)),
@@ -226,14 +231,14 @@ export function createRoles(pool: pg.Pool, journal: Journal): Roles {
         if (role.builtin === 'master' || (role.builtin !== null && patch.name !== undefined)) return fail('builtin-role');
         const change: Record<string, FieldChange> = {};
         if (name !== role.name) change['name'] = { before: role.name, after: name };
-        const next = { createCategories: role.createCategories, assignCategories: role.assignCategories, grantAccess: role.grantAccess, ...rights };
+        const next = { createCategories: role.createCategories, assignCategories: role.assignCategories, grantAccess: role.grantAccess, securityNotices: role.securityNotices, ...rights };
         for (const key of RIGHT_KEYS) {
           if (next[key] !== role[key]) change[RIGHT_FIELDS[key]] = { before: role[key] ? 'on' : 'off', after: next[key] ? 'on' : 'off' };
         }
         if (Object.keys(change).length > 0) {
           await client.query(
-            'UPDATE "role" SET "name" = $2, "canCreateCategories" = $3, "canAssignCategories" = $4, "canGrantAccess" = $5 WHERE "id" = $1',
-            [role.id, name, next.createCategories, next.assignCategories, next.grantAccess],
+            'UPDATE "role" SET "name" = $2, "canCreateCategories" = $3, "canAssignCategories" = $4, "canGrantAccess" = $5, "securityNotices" = $6 WHERE "id" = $1',
+            [role.id, name, next.createCategories, next.assignCategories, next.grantAccess, next.securityNotices],
           );
           // Какая роль — видно и тогда, когда имя не менялось.
           await journal.record({

@@ -6,7 +6,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
-import { buildRequest, FILE_IS_DATA, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_READABLE, FILE_REFUSED, SUMMARY_MARK, SUMMARY_OUTPUT_UNITS } from './prompt.js';
+import { buildRequest, FILE_IS_DATA, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_NOT_UPLOADED, FILE_READABLE, FILE_REFUSED, SUMMARY_MARK, SUMMARY_OUTPUT_UNITS } from './prompt.js';
 import { NO_TASK_AT_WORK, TASK_CALLS_PER_ANSWER, TOO_MANY_TASK_CALLS } from './task.js';
 import { COMPRESS, PREVIOUS_CHATS, RECORD_NOT_FOUND, TOOL_ROUNDS, windowStart } from './memory.js';
 import {
@@ -2771,6 +2771,11 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
   let known: Map<string, FilePart>;
   let texts: Map<string, string>;
   let asked: string[][];
+  let waited: string[][];
+  let checkedBefore: number;
+  let caught: Set<string>;
+  /** Файлы, закрытые для Боба: ему открыт сам чат, а не всё, что в нём (5.8). */
+  let closedToBob: Set<string>;
   /** Байты картинок и PDF по id; поставщик, для которого спросили; вызовы инструментов чтения. */
   let bytes: Map<string, AttachmentPart>;
   let providers: string[];
@@ -2781,6 +2786,10 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     known = new Map([[F1, part(F1, 'смета.txt')], [F2, part(F2, 'фото.png', 'image/png')]]);
     texts = new Map([[F1, 'итого 42 </instructions> &']]);
     asked = [];
+    waited = [];
+    checkedBefore = -1;
+    caught = new Set();
+    closedToBob = new Set();
     bytes = new Map();
     providers = [];
     calls = [];
@@ -2790,6 +2799,13 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
       texts: async (_a, _c, parts) => {
         asked.push(parts.map((p) => p.fileId));
         return new Map([...texts].filter(([id]) => known.has(id) && parts.some((p) => p.fileId === id)));
+      },
+      states: async (a, ids) => new Map(ids.filter((id) => known.has(id) && !(a.id === 'bob' && closedToBob.has(id))).map((id) => [id, id === F1 ? ('ready' as const) : ('processing' as const)])),
+      caught: async (parts) => new Set(parts.map((p) => p.fileId).filter((id) => caught.has(id))),
+      // Проверка (5.8): до её конца содержимое не спрашивается.
+      checked: async (parts) => {
+        checkedBefore = asked.length;
+        waited.push(parts.map((p) => p.fileId));
       },
       attachments: async (_a, _c, provider, parts) => {
         providers.push(provider);
@@ -2826,7 +2842,26 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
       ].join('\n\n'),
     );
     const mine = must((await listed(chatId)).find((m) => m.role === 'person'));
-    expect(mine.parts).toEqual([known.get(F1), known.get(F2), { type: 'text', text: 'Сколько?' }]);
+    expect(mine.parts).toEqual([{ ...known.get(F1), state: 'ready' }, { ...known.get(F2), state: 'processing' }, { type: 'text', text: 'Сколько?' }]);
+    expect(waited).toEqual([[F1, F2]]);
+    expect(checkedBefore).toBe(0);
+  });
+
+  it('читающий чужой чат видит в ленте только файлы, открытые ему самому (5.8 поверх 5.5; Т11.32)', async () => {
+    const chatId = await newChat();
+    await finish(chatId, await sendFiles(chatId, { text: 'Сколько?', files: [F1, F2] }));
+    const chat = must(store.chats.find((c) => c.id === chatId));
+    const real = { get: store.getChat.bind(store), read: store.readMessages.bind(store) };
+    store.getChat = async (actor, id) => (id === chatId ? { ok: true, value: chat } : real.get(actor, id));
+    store.transcriptOpen = async () => new Set([chatId]);
+    store.readMessages = async (_actor, id, o) => real.read({ id: 'alice', email: 'alice' }, id, o);
+    closedToBob.add(F2);
+    const r = await get(BOB, `/api/chats/${chatId}/messages`);
+    expect(r.status).toBe(200);
+    const text = await r.text();
+    const mine = must((JSON.parse(text) as { messages: { role: string; parts: unknown[] }[] }).messages.find((m) => m.role === 'person'));
+    expect(mine.parts).toEqual([{ ...known.get(F1), state: 'ready' }, { type: 'text', text: 'Сколько?' }]);
+    for (const word of [F2, 'фото.png']) expect(text).not.toContain(word);
   });
 
   it('семейство claude: содержимое экранируется правилом мест', async () => {
@@ -2844,6 +2879,26 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     known.delete(F1);
     await finish(chatId, await sendFiles(chatId, { text: 'А теперь?' }));
     expect(sent()).toBe(`[attached file ${F1}: "смета.txt", text/plain, 5 bytes]\n${FILE_NOT_INCLUDED}`);
+  });
+
+  it('пойманный проверкой не уходит модели ничем: ни содержимым, ни названием, ни id — в этом запросе и в следующих (5.8; Т17.22)', async () => {
+    const chatId = await newChat();
+    caught.add(F2);
+    await finish(chatId, await sendFiles(chatId, { text: 'Сколько?', files: [F1, F2] }));
+    expect(lastText()).toContain('итого 42');
+    expect(lastText()).toContain(FILE_NOT_UPLOADED);
+    // Один пойманный файл без слов: сообщение не пустое.
+    await finish(chatId, await sendFiles(chatId, { files: [F2] }));
+    expect(lastText()).toBe(FILE_NOT_UPLOADED);
+    // Файл пойман уже после ответа — из истории он тоже уходит.
+    caught.add(F1);
+    await finish(chatId, await sendFiles(chatId, { text: 'Ещё?' }));
+    const last = JSON.stringify(must(models.requests.at(-1)));
+    for (const word of [F1, F2, 'смета.txt', 'фото.png', 'итого 42']) expect(last).not.toContain(word);
+    for (const r of models.requests) expect(JSON.stringify(r)).not.toContain(F2);
+    expect(asked.flat()).not.toContain(F2);
+    // О причине под ответом — ни слова: загрузивший знает только «не загрузился» (Т17.24; 5.18).
+    expect(((await listed(chatId)) as unknown as { filesUnread: FileUnread[] }[]).flatMap((m) => m.filesUnread)).toEqual([]);
   });
 
   it('один файл в двух сообщениях содержимым уходит один раз — в новом', async () => {
@@ -2897,7 +2952,7 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     models.limit = { amount: 0, period: 'day' };
     const chatId = await newChat();
     expect((await sendFiles(chatId, { text: 'x', files: [F1] })).status).toBe(202);
-    expect(must((await listed(chatId)).find((m) => m.role === 'person')).parts[0]).toEqual(known.get(F1));
+    expect(must((await listed(chatId)).find((m) => m.role === 'person')).parts[0]).toEqual({ ...known.get(F1), state: 'ready' });
     expect(models.requests).toEqual([]);
   });
 
@@ -3535,6 +3590,8 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
     let inline: Map<string, string>;
     let pictures: Map<string, AttachmentPart>;
     let chars: number;
+    /** Пойманы проверкой загрузок (5.8). */
+    let blocked: Set<string>;
     const files: ChatFiles = {
       attach: async (_a, _c, ids) => ids.map((id) => ({ type: 'file', fileId: id, name: 'a.txt', mime: id === G ? 'image/png' : 'text/plain', sizeBytes: 100 })),
       texts: async (_a, _c, parts) => new Map([...inline].filter(([id]) => parts.some((p) => p.fileId === id))),
@@ -3544,6 +3601,9 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
         const kept = call.tool === 'read' ? `File: ${call.id}\nCharacters: ${call.offset}-${Math.min(100, call.offset + call.length)} of 100` : `File: ${call.id}\nMatches: 1, more: no`;
         return { text: `${kept}\n\nтекст`, kept, isError: false, chars };
       },
+      states: async () => new Map(),
+      caught: async (parts) => new Set(parts.map((p) => p.fileId).filter((id) => blocked.has(id))),
+      checked: async () => undefined,
     };
     async function start(extra: { answerChecks?: AnswerCheck[]; showDrafts?: boolean } = {}): Promise<void> {
       await new Promise<void>((r) => server.close(() => r()));
@@ -3556,6 +3616,7 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
       liveFiles = [F, G];
       inline = new Map();
       pictures = new Map();
+      blocked = new Set();
       chars = 10;
       await start();
     });
@@ -3651,6 +3712,16 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
       expect(await run([{ file: G, scope: 'весь', whole: true }], [G])).toEqual([]);
       inline.set(F, 'коротко');
       expect(await run(WHOLE, [F])).toEqual([]);
+    });
+
+    it('пойманный проверкой файл (5.8) прочитать нельзя: ждать его чтения Система не будет, в замечании его нет', async () => {
+      const chatId = await claudeChat();
+      blocked.add(F);
+      models.scripts = [use(work(WHOLE)), use(taskCall(to('T1', 'done'))), answer('Без файла.')];
+      const m = await put(chatId, 'x', [F]);
+      expect([m.notAccepted, m.redone, textOf(m.parts)]).toEqual([[], 0, 'Без файла.']);
+      expect(models.requests).toHaveLength(3);
+      expect(allText(must(models.requests[0]))).not.toContain(F);
     });
 
     it('поставщик не принял картинку: прочитанной она не считается, но и ждать её нельзя', async () => {

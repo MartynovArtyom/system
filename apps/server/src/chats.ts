@@ -44,7 +44,7 @@ import {
 } from '@system/db';
 import { attachmentsRefused, isModelError, type FinishReason, type ModelMessage, type ToolSpec, type Usage as ModelUsage } from '@system/models';
 import type { WhoAmI } from './auth.js';
-import { UPLOAD_LIMITS, type ChatFiles } from './files.js';
+import { UPLOAD_LIMITS, type ChatFiles, type OutwardState } from './files.js';
 import { HttpError, readJson, seamThrown, sendJson } from './http.js';
 import { limitJson, type LlmService } from './llm-connections.js';
 import {
@@ -68,7 +68,7 @@ import {
 } from './memory.js';
 import { agentsCreatedOf, CREATE_AGENT, CREATE_AGENT_TOOL, ONE_PER_ANSWER, runCreateAgent, toolsText } from './agents.js';
 import { takeNotificationsLimit } from './notifications.js';
-import { attachedFile, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_READABLE, buildRequest, buildSummaryRequest, escapeSlot, modelFamily, modelHasTools, type PromptSlots, type RequestPart } from './prompt.js';
+import { attachedFile, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_NOT_UPLOADED, FILE_READABLE, buildRequest, buildSummaryRequest, escapeSlot, modelFamily, modelHasTools, type PromptSlots, type RequestPart } from './prompt.js';
 import { attachedIds, attachmentChars, isAttachment, partsWithFiles, unreadFiles, withoutAttachments, type AttachmentPart, type PlacedFile } from './attachments.js';
 import { actionAllowed, NO_TASK_AT_WORK, editedByPerson, look, renderTasks, runTask, sightOf, TASK, TASK_CALLS_PER_ANSWER, TASK_TOOL, TOO_MANY_TASK_CALLS, type TaskSight } from './task.js';
 import { badFileCall, FILE_TOOLS, NOT_TEXT, parseFileCall, readSpan, READ_FILE, READ_FILE_TOOL, SEARCH_FILE, SEARCH_FILE_TOOL } from './file-tools.js';
@@ -874,12 +874,12 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   });
 
   /** Сообщение для истории: у идущего ответа — свежий текст из памяти, а не из базы. */
-  function messageJson(m: ChatMessage, own: boolean) {
+  function messageJson(m: ChatMessage, states: ReadonlyMap<string, OutwardState>, own: boolean) {
     const run = runs.get(m.id);
     const all = run ? (run.finalParts ?? liveParts(run)) : m.parts;
-    // Читающий по доступу видит сказанное. Работа инструментов и рассуждения могут нести память и вещи владельца,
-    // которые ему не выданы (Т11.32: доступ — к одной вещи), поэтому дальше сервера они не идут.
-    const parts = own ? all : all.filter((p) => p.type === 'text');
+    // Читающий по доступу видит сказанное и файлы, открытые ему самому. Работа инструментов и рассуждения могут нести
+    // память и вещи владельца, которые ему не выданы (Т11.32: доступ — к одной вещи), поэтому дальше сервера не идут.
+    const parts = own ? all : all.filter((p) => p.type === 'text' || (p.type === 'file' && states.has(p.fileId)));
     return {
       id: m.id,
       seq: m.seq,
@@ -899,7 +899,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       // Пометка «проверяется» и сколько раз ответ переделан (Т07.44).
       checking: own && run !== undefined && beingChecked(run),
       redone: !own ? 0 : run ? run.redone : (m.outcome?.redone ?? 0),
-      parts,
+      // У файла — состояние для смотрящего (5.8); null — файл ему не открыт или удалён.
+      parts: parts.map((p) => (p.type === 'file' ? { ...p, state: states.get(p.fileId) ?? null } : p)),
       position: run ? positionOf(run) : textOf(parts).length,
       provider: m.responder.provider,
       model: m.responder.model,
@@ -1447,7 +1448,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       (m): m is ChatMessage & { role: 'person' | 'agent' } =>
         (m.role === 'person' || m.role === 'agent') && m.status !== 'streaming' && (textOf(m.parts).trim() !== '' || filesOf(m.parts).length > 0),
     );
-    const all = [...latest, ...used.flatMap((m) => filesOf(m.parts))];
+    const named = [...latest, ...used.flatMap((m) => filesOf(m.parts))];
+    // Пойманный проверкой в запрос не попадает ничем (5.8, #265): на его месте — только что файл не загрузился.
+    const caught = options.files && named.length > 0 ? await options.files.caught(named) : new Set<string>();
+    const all = named.filter((f) => !caught.has(f.fileId));
     const texts = options.files && all.length > 0 ? await options.files.texts(actor, chatId, all) : new Map<string, string>();
     const attached = options.files && target !== null && all.length > 0 ? await options.files.attachments(actor, chatId, target.provider, all) : new Map<string, AttachmentPart>();
     const shown = new Set<string>();
@@ -1458,6 +1462,12 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const whole: string[] = [];
       const closed: string[] = [];
       for (const f of files) {
+        if (caught.has(f.fileId)) {
+          text += (text === '' ? '' : '\n\n') + FILE_NOT_UPLOADED;
+          // Модели его не открыть: ждать, что она его прочтёт, нельзя (6.44).
+          closed.push(f.fileId);
+          continue;
+        }
         const first = !shown.has(f.fileId);
         shown.add(f.fileId);
         const part = first ? attached.get(f.fileId) : undefined;
@@ -1472,7 +1482,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     };
     const head = bodyOf(latest, latestText);
     const items = used.map((m) => ({ seq: m.seq, role: m.role, ...bodyOf(filesOf(m.parts), textOf(m.parts)) })).reverse();
-    const unread = target === null || !options.files ? [] : unreadFiles(latest, target.provider, readable, { texts, attached }, { file: UPLOAD_LIMITS.modelFileChars, total: UPLOAD_LIMITS.modelTotalChars });
+    // О пойманном файле загрузивший знает только «не загрузился» (Т17.24): причины под ответом у него нет.
+    const unread = target === null || !options.files ? [] : unreadFiles(latest.filter((f) => !caught.has(f.fileId)), target.provider, readable, { texts, attached }, { file: UPLOAD_LIMITS.modelFileChars, total: UPLOAD_LIMITS.modelTotalChars });
     return { items, latest: head, unread };
   }
 
@@ -1709,6 +1720,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     input: { chat: Chat; text: string; files: readonly FilePart[]; page: readonly ChatMessage[]; more: boolean },
   ): Promise<ModelRequest> {
     const memory = options.memory;
+    // Только что приложенный файл ещё проверяется (5.8): ответ ждёт его, но недолго — потом файл идёт ссылкой.
+    if (input.files.length > 0) await options.files?.checked(input.files, run.abort.signal);
     const slots: { -readonly [K in keyof PromptSlots]: PromptSlots[K] } = {};
     const expanded = await historyItems(run.owner, input.chat.id, input.page, run.target, input.files, input.text);
     run.filesUnread = expanded.unread;
@@ -2346,8 +2359,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
           ...(around !== undefined ? { around } : {}),
         }),
       );
+      const attachedIds = page.messages.flatMap((m) => filesOf(m.parts).map((p) => p.fileId));
+      const states = attachedIds.length === 0 ? new Map<string, OutwardState>() : ((await options.files?.states(actor, attachedIds)) ?? new Map<string, OutwardState>());
       sendJson(res, 200, {
-        messages: page.messages.map((m) => messageJson(m, canSend)),
+        messages: page.messages.map((m) => messageJson(m, states, canSend)),
         canSend,
         nextBefore: page.nextBefore,
         ...(page.nextAfter !== undefined ? { nextAfter: page.nextAfter } : {}),
