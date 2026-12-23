@@ -87,7 +87,7 @@ import {
   llmShareLimitApi,
   llmSharesApi,
 } from './support/paths';
-import { CATEGORIES_API, JOURNAL_API, THINGS_API } from '../stage2/support/paths';
+import { CATEGORIES_API, JOURNAL_API, SYSTEM_JOURNAL, THINGS_API } from '../stage2/support/paths';
 import { openJournal } from '../stage2/support/journal';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
@@ -7050,4 +7050,169 @@ test('Т04.03, Т05.25: сообщение своего чата находит�
   await expect(found.getByTestId('base-item-snippet'), 'в отрывке нет найденного слова').toContainText(word);
   await found.getByTestId('base-item-link').click();
   await expect(messageById(page, said), 'чат открыт не на найденном сообщении').toHaveAttribute('data-focus', 'true', { timeout: 15_000 });
+});
+
+// --- Предложения агента и просьба сменить тип на экране (5.13) ---
+// Экраны, метки и перечень (а)–(к) — #280, 7952104215; решение тимлида — 7952122407. Подтипы у Мастера — в stage5/base.spec.ts.
+// Пометка «5.13».
+
+/** Открыть чат и вернуть последнюю карточку предложения. */
+async function proposalCard(page: Page, chatId: string): Promise<Locator> {
+  await page.goto(chatPage(chatId));
+  const card = page.getByTestId('proposal').last();
+  await expect(card, 'под ответом агента нет карточки предложения').toBeVisible({ timeout: 15_000 });
+  return card;
+}
+
+/** Копии файла в базе: вещи с его именем, кроме него самого. */
+async function copiesOf(page: Page, file: Uploaded): Promise<string[]> {
+  const res = await browserFetch(page, `${THINGS_API}?q=${encodeURIComponent(file.name)}`);
+  expect(res.status, 'поиск вещей не ответил').toBe(200);
+  return parse<{ items: Array<{ id: string }> }>(res).items.map((i) => i.id).filter((id) => id !== file.id);
+}
+
+/** Запись журнала с этим действием, самая новая; на экране — слова, не код. */
+async function journalWords(page: Page, action: string): Promise<Locator> {
+  await page.goto(SYSTEM_JOURNAL);
+  await page.getByTestId('journal-filter-what').selectOption(action);
+  const entry = page.locator(`[data-testid="journal-entry"][data-action="${action}"]`).first();
+  await expect(entry, `в журнале нет записи ${action}`).toBeVisible({ timeout: 15_000 });
+  expect((await entry.innerText()).includes(action), `вместо подписи — код ${action}`).toBe(false);
+  return entry;
+}
+
+test('Т16.06, Т13.04: предложение положить файл в базу стоит карточкой под ответом — слово «да» в чате его не выполняет; «Нет» не кладёт ничего и после перезагрузки, «Да» кладёт, и ссылка открывает вещь; в журнале — словами', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  const chatId = await chatWithTools(page, browser);
+  const file = await uploadOk(page, chatId, `Смета ${rand()}.txt`, Buffer.from(`смета ${rand()}`));
+  await expect.poll(() => fileState(page, file.id), { message: 'файл не готов', timeout: 60_000 }).toBe('ready');
+
+  await askTool(page, chatId, 'put_in_base', { file_id: file.id });
+  let card = await proposalCard(page, chatId);
+  await expect(card, 'карточка не о загрузке в базу или не ждёт ответа').toHaveAttribute('data-kind', 'put');
+  await expect(card).toHaveAttribute('data-state', 'open');
+  await expect(card.getByTestId('proposal-thing'), 'в карточке не назван файл').toContainText(file.name);
+  for (const seen of ['proposal-seen-now', 'proposal-seen-after']) await expect(card.getByTestId(seen), `в карточке нет ${seen}`).not.toBeEmpty();
+  await sendUiWithinLimit(page, 'да');
+  await expect.poll(async () => (await readAllMessages(page, chatId)).at(-1)?.status, { message: 'ответ на «да» не завершён', timeout: 30_000 }).toBe('done');
+  await expect(page.getByTestId('proposal'), 'слово «да» закрыло предложение').toHaveAttribute('data-state', 'open');
+  expect(await copiesOf(page, file), 'слово «да» положило файл в базу').toEqual([]);
+
+  await page.getByTestId('proposal-no').click();
+  await expect(page.getByTestId('proposal'), 'после «Нет» предложение не отклонено').toHaveAttribute('data-state', 'declined');
+  await page.reload();
+  await expect(page.getByTestId('proposal'), 'после перезагрузки отказ забыт').toHaveAttribute('data-state', 'declined', { timeout: 15_000 });
+  expect(await copiesOf(page, file), '«Нет» положило файл в базу').toEqual([]);
+
+  await askTool(page, chatId, 'put_in_base', { file_id: file.id });
+  card = await proposalCard(page, chatId);
+  await card.getByTestId('proposal-yes').click();
+  await expect(card, 'после «Да» предложение не выполнено').toHaveAttribute('data-state', 'accepted', { timeout: 15_000 });
+  const copies = await copiesOf(page, file);
+  expect(copies.length, 'после «Да» в базе не одна копия').toBe(1);
+  await card.getByTestId('proposal-result').getByRole('link').click();
+  await expect(page, 'ссылка ведёт не на новую вещь').toHaveURL(new RegExp(`${thingPage(copies[0]!)}$`));
+  for (const action of ['agent.proposed', 'agent.declined']) await journalWords(page, action);
+});
+
+test('Т16.33, Т16.31: человек правит в карточке категорию и видимость — выполняется его выбор; круг стал шире показанного — карточка говорит об этом и ничего не делает, второе «Да» выполняет', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  const chatId = await chatWithTools(page, browser);
+  const [proposed, chosen] = [await newCategoryApi(page), await newCategoryApi(page)];
+  const box = (card: Locator, id: string) => card.locator(`[data-testid="proposal-category"][data-id="${id}"]`);
+  const make = async (visibility: string) => {
+    const id = await createThingApi(page, `Вещь на экране ${rand()}`);
+    await setVisibility(page, id, visibility);
+    return id;
+  };
+
+  const edited = await make('hidden');
+  await askTool(page, chatId, 'change_thing', { id: edited, add_category_ids: [proposed], visibility: 'public' });
+  let card = await proposalCard(page, chatId);
+  await expect(card).toHaveAttribute('data-kind', 'change');
+  await expect(box(card, proposed), 'предложенная категория не отмечена').toBeChecked();
+  await box(card, proposed).uncheck();
+  await box(card, chosen).check();
+  await card.getByTestId('proposal-visibility').selectOption('hidden');
+  await card.getByTestId('proposal-yes').click();
+  await expect(card, 'поправленное предложение не выполнено').toHaveAttribute('data-state', 'accepted', { timeout: 15_000 });
+  expect(await placeNow(page, edited), 'у вещи не то, что выбрал человек').toEqual({ visibility: 'hidden', categoryIds: [chosen] });
+
+  const widened = await make('hidden');
+  await askTool(page, chatId, 'change_thing', { id: widened, add_category_ids: [proposed] });
+  card = await proposalCard(page, chatId);
+  await expect(card.getByTestId('proposal-changed'), 'об изменении круга сказано заранее').toHaveCount(0);
+  await setVisibility(page, widened, 'public');
+  await card.getByTestId('proposal-yes').click();
+  await expect(card.getByTestId('proposal-changed'), 'не сказано, что круг видящих стал другим').toBeVisible({ timeout: 15_000 });
+  await expect(card, 'предложение закрыто без согласия с новым кругом').toHaveAttribute('data-state', 'open');
+  expect((await placeNow(page, widened)).categoryIds, 'категория присвоена без согласия с новым кругом').toEqual([]);
+  await card.getByTestId('proposal-yes').click();
+  await expect(card, 'второе «Да» не выполнило предложение').toHaveAttribute('data-state', 'accepted', { timeout: 15_000 });
+  expect((await placeNow(page, widened)).categoryIds, 'после второго «Да» категории нет').toEqual([proposed]);
+});
+
+test('Т16.36: «Попросить сменить тип» открывает новый чат с ответом — модель согласна, тип новый, не согласна — прежний; у модели без инструментов кнопки нет', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterWithKey(page, browser, GPT_STUB);
+  const made = await uploadToBase(page, `Кошторис ${rand()}.txt`, Buffer.from('без слов о типе'));
+  expect(made.status, `файл не загружен в базу (${made.text.slice(0, 200)})`).toBe(201);
+  const { id } = parse<Uploaded>(made);
+  await expect.poll(() => fileState(page, id), { message: 'файл не готов', timeout: 60_000 }).toBe('ready');
+  const subtype = async () => parse<BaseThing>(await browserFetch(page, `/api/base/${id}`)).subtype ?? null;
+
+  for (const [agrees, expected] of [
+    [false, null],
+    [true, 'report'],
+  ] as const) {
+    await page.goto(thingPage(id));
+    await page.getByTestId('thing-type-ask').click({ timeout: 15_000 });
+    await page.getByTestId('type-ask-type').selectOption('document');
+    await page.getByTestId('type-ask-subtype').selectOption('report');
+    await expect(page.getByTestId('type-ask-text'), 'нет готового текста просьбы').not.toHaveValue('');
+    // Тип меняется сразу, поэтому модель сначала открывает задачу (Т07.28).
+    if (agrees) stubA.queueAction('set_type', { id, type: 'document', subtype: 'report' });
+    const since = stubA.completions().length;
+    await page.getByTestId('type-ask-send').click();
+    await expect(page, 'просьба не открыла чат').toHaveURL(/\/cabinet\/comp\/chats\/[^/]+$/, { timeout: 15_000 });
+    const reply = messages(page, 'agent').last();
+    await expect(reply, 'в новом чате нет ответа модели').toHaveAttribute('data-status', 'done', { timeout: 30_000 });
+    await expect(reply.getByTestId('chat-message-text')).not.toBeEmpty();
+    expect(JSON.stringify(answerCalls(stubA, since)[0]?.messages ?? '').includes(id), 'модель не знает, о какой вещи просьба').toBe(true);
+    expect(await subtype(), agrees ? 'модель согласилась, а тип прежний' : 'модель не согласилась, а тип сменился').toBe(expected);
+  }
+
+  const set = await browserFetch(page, llmDefaultModelApi(conn.id), { method: 'PUT', ...json({ model: FAST_MODEL }) });
+  expect(set.status, 'модель по умолчанию не сменилась').toBe(200);
+  await page.goto(thingPage(id));
+  await expect(page.getByTestId('thing-type'), 'на странице вещи нет типа').toBeVisible({ timeout: 15_000 });
+  await page.waitForLoadState('networkidle');
+  await expect(page.getByTestId('thing-type-ask'), 'модель без инструментов, а просить сменить тип можно').toHaveCount(0);
+});
+
+test('Т16.06, Т16.36: на телефоне 390 px по-украински карточка предложения и просьба сменить тип — без боковой прокрутки', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  const chatId = await chatWithTools(page, browser);
+  const chat = parse<{ chats: Array<{ id: string; connectionId?: string }> }>(await browserFetch(page, CHATS_API)).chats.find((c) => c.id === chatId);
+  expect((await browserFetch(page, llmDefaultModelApi(chat!.connectionId!), { method: 'PUT', ...json({ model: GPT_STUB }) })).status, 'модель по умолчанию не поставлена').toBe(200);
+  const made = await uploadToBase(page, `Кошторис ${'дуже-довга-назва-'.repeat(5)}${rand()}.txt`, Buffer.from('без слов о типе'));
+  expect(made.status, `файл не загружен в базу (${made.text.slice(0, 200)})`).toBe(201);
+  const { id } = parse<Uploaded>(made);
+  await expect.poll(() => fileState(page, id), { message: 'файл не готов', timeout: 60_000 }).toBe('ready');
+  await askTool(page, chatId, 'change_thing', { id, add_category_ids: [await newCategoryApi(page)] });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route('**/api/me', async (route) => {
+    const res = await route.fetch();
+    await route.fulfill({ response: res, json: { ...((await res.json()) as object), language: 'uk' } });
+  });
+  const card = await proposalCard(page, chatId);
+  await expect.poll(() => page.evaluate(() => document.documentElement.lang), { message: 'страница не по-украински' }).toBe('uk');
+  await expect(card.getByTestId('proposal-yes'), 'на телефоне нет «Да»').toBeVisible();
+  await expectNoSideScroll(page, 'карточка предложения');
+  await page.goto(thingPage(id));
+  await page.getByTestId('thing-type-ask').click({ timeout: 15_000 });
+  await expect(page.getByTestId('type-ask-form'), 'окно просьбы не открылось').toBeVisible();
+  await expectNoSideScroll(page, 'просьба сменить тип');
 });

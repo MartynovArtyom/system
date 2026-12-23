@@ -613,3 +613,63 @@ test('Т04.03, Т04.04: на телефоне 390 px по-украински с�
     await noSideScroll(page, 'читалка');
   });
 });
+
+// --- Экран «Типы документов» (5.13) ---
+// Метки и перечень (з), (и), (к) — #280, 7952104215; решение тимлида — 7952122407. Пометка «5.13».
+
+test('Т16.48: Мастер на экране добавляет и переименовывает подтип — он есть в отборе базы, у вещи новое название; занятое название не принято, в журнале название, а не код; не Мастеру экран закрыт', async ({ browser, page }) => {
+  await withPeople(browser, page, async (master) => {
+    const SCREEN = '/system/types';
+    const m = word();
+    const open = async () => {
+      await master.goto(SCREEN);
+      await expect(master.getByTestId('screen-types'), 'экран «Типы документов» не открылся').toBeVisible({ timeout: 15_000 });
+    };
+    const add = async (en: string, uk: string) => {
+      await master.getByTestId('subtype-add-en').fill(en);
+      await master.getByTestId('subtype-add-uk').fill(uk);
+      await master.getByTestId('subtype-add').click();
+    };
+    await open();
+    await expect(master.locator('[data-testid="subtype"][data-builtin="true"]'), 'из коробки не пять подтипов').toHaveCount(5);
+    await add(`Memo ${m}`, `Записка ${m}`);
+    await expect.poll(async () => (await documentSubtypes(master)).some((s) => s.names.en === `Memo ${m}`), { message: 'подтип не добавлен' }).toBe(true);
+    const { code } = (await documentSubtypes(master)).find((s) => s.names.en === `Memo ${m}`)!;
+    const row = master.locator(`[data-testid="subtype"][data-code="${code}"]`);
+    await expect(row, 'добавленного подтипа нет в списке').toBeVisible();
+    await add(`Memo ${m}`, `Інша ${m}`);
+    await expect(master.getByTestId('subtype-error'), 'занятое название: нет причины').toHaveAttribute('data-error', 'name-taken');
+
+    const file = await ready(master, `Записка ${m} о ценах.txt`, 'просто строка');
+    await expect.poll(() => kindOf(master, file.id), { message: 'добавленный подтип не узнан', timeout: 30_000 }).toEqual({ type: 'document', subtype: code });
+    await open();
+    await row.getByTestId('subtype-rename').click();
+    await row.getByTestId('subtype-name-en').fill(`Note ${m}`);
+    await row.getByTestId('subtype-name-uk').fill(`Нотатка ${m}`);
+    await row.getByTestId('subtype-save').click();
+    await expect.poll(async () => (await documentSubtypes(master)).find((s) => s.code === code)?.names, { message: 'подтип не переименован' }).toEqual({ en: `Note ${m}`, uk: `Нотатка ${m}` });
+
+    const renamed = new RegExp(`(Note|Нотатка) ${m}`);
+    await master.goto(thingPage(file.id));
+    await expect(master.getByTestId('thing-type'), 'у вещи не новое название подтипа').toContainText(renamed, { timeout: 15_000 });
+    await openKnowledge(master);
+    await master.getByTestId('base-filter-type').selectOption('document');
+    await expect(master.getByTestId('base-filter-subtype').locator(`option[value="${code}"]`), 'подтипа нет в отборе базы').toHaveText(renamed);
+
+    await master.goto('/system/journal');
+    await master.getByTestId('journal-filter-what').selectOption('subtype.changed');
+    const entry = master.locator('[data-testid="journal-entry"][data-action="subtype.changed"]').first();
+    await entry.click({ timeout: 15_000 });
+    const detail = master.getByTestId('journal-detail');
+    await expect(detail, 'в записи журнала нет названия подтипа').toContainText(renamed);
+    expect(`${await entry.innerText()} ${await detail.innerText()}`.includes(code), 'в журнале код подтипа вместо названия').toBe(false);
+
+    await master.setViewportSize({ width: 390, height: 844 });
+    await open();
+    await noSideScroll(master, 'типы документов на телефоне');
+
+    await page.goto(SCREEN);
+    await expect(page, 'не Мастера не увело на главный экран').toHaveURL(/\/home$/, { timeout: 15_000 });
+    await expect(page.getByTestId('screen-types'), 'экран открыт не Мастеру').toHaveCount(0);
+  });
+});
