@@ -7,6 +7,7 @@ import {
   KEY_TROUBLES,
   FILE_LIMITS,
   MAX_AGENT_PROMPT,
+  cleanModelId,
   type Agent,
   type Chat,
   type ChatError,
@@ -137,8 +138,9 @@ export interface ModelGateway {
   /**
    * Выбор при создании и смене: подключение своё и модель есть в его списке у поставщика. Обращение к поставщику идёт
    * под общим пределом 3.2 (429 too-many); отказ поставщика — 502 с причиной; хранилище ключей — ошибки шва 2.4.
+   * manual — имя вписал человек (3.31, Т02.47): список поставщика не спрашивается, цена при лимите нужна как всегда.
    */
-  check(actor: ChatActor, connectionId: string, model: string): Promise<ChoiceCheck>;
+  check(actor: ChatActor, connectionId: string, model: string, manual?: boolean): Promise<ChoiceCheck>;
   /**
    * Готовый к потоку вызов: ключ расшифрован (заперто — ошибки шва 2.4, до сохранения сообщений). Обрыв signal
    * обрывает запрос к поставщику. Текст поставщика об ошибке наружу не отдаётся.
@@ -191,13 +193,14 @@ export function createModelGateway(
         throw err;
       }
     },
-    async check(actor, connectionId, model) {
+    async check(actor, connectionId, model, manual = false) {
       // Своё ли подключение — до обращения к поставщику: чужое и несуществующее предел не тратят и отвечают одинаково.
       if (!(await connections.list(actor)).some((c) => c.id === connectionId)) return 'unknown-connection';
       // На подключении с лимитом модель без цены не выбрать (3.9) — тоже до обращения к поставщику.
       const gate = await connections.spendStatus(actor, connectionId, model, new Date());
       if (!gate.ok) return 'unknown-connection';
       if (gate.value.limit !== null && !gate.value.priced) return 'no-price';
+      if (manual) return 'ok';
       if (!providerLimit.take(actor.id)) {
         throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': String(providerLimit.retryAfterSeconds(actor.id)) });
       }
@@ -528,8 +531,21 @@ function promptField(body: Record<string, unknown>): string | null | undefined {
   return v.trim() === '' ? null : v;
 }
 
+interface Choice {
+  connectionId: string;
+  model: string;
+}
+
+/** Имя модели вписано руками (3.31, Т02.47): manual — true, false или нет. */
+function manualOf(body: Record<string, unknown>): boolean {
+  const v = body['manual'];
+  if (v !== undefined && v !== null && typeof v !== 'boolean') badRequest('manual');
+  if (v === true && typeof cleanModelId(body['model']) !== 'string') badRequest('model');
+  return v === true;
+}
+
 /** Выбор модели в теле: оба поля или ни одного (null — ни одного); одно без другого или не строка — 400 с полем. */
-function choiceOf(body: Record<string, unknown>, required: boolean): { connectionId: string; model: string } | null {
+function choiceOf(body: Record<string, unknown>, required: boolean): Choice | null {
   const conn = body['connectionId'];
   const model = body['model'];
   const noConn = conn === undefined || conn === null;
@@ -1325,9 +1341,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     return chat;
   }
 
-  /** Выбор модели годится: своё подключение и модель из его списка; иначе 400 с полем. */
-  async function checkChoice(actor: ChatActor, choice: { connectionId: string; model: string }): Promise<void> {
-    const verdict = await models().check(actor, choice.connectionId, choice.model);
+  /** Выбор модели годится: своё подключение и модель из его списка (вписанная руками — любая); иначе 400 с полем. */
+  async function checkChoice(actor: ChatActor, choice: Choice, manual: boolean): Promise<void> {
+    const verdict = await models().check(actor, choice.connectionId, choice.model, manual);
     if (verdict === 'unknown-connection') throw new HttpError(400, { error: 'unknown-connection', field: 'connectionId' });
     if (verdict === 'unknown-model') throw new HttpError(400, { error: 'unknown-model', field: 'model' });
     if (verdict === 'no-price') throw new HttpError(400, { error: 'no-price', field: 'model' });
@@ -1344,7 +1360,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         if (typeof name !== 'string' || name.trim() === '' || name.length > 200) badRequest('name');
         const prompt = promptField(body);
         const choice = choiceOf(body, false);
-        if (choice !== null) await checkChoice(actor, choice);
+        if (choice !== null) await checkChoice(actor, choice, manualOf(body));
         if (!agentCreateLimit.take(actor.id)) {
           throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': String(agentCreateLimit.retryAfterSeconds(actor.id)) });
         }
@@ -1398,10 +1414,12 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         sendJson(res, 200, { agent: agentJson(ok(await s.setAgentModel(actor, agentId, null))) });
         return;
       }
-      const choice = choiceOf(await readJson(req), true) as { connectionId: string; model: string };
+      const body = await readJson(req);
+      const choice = choiceOf(body, true) as Choice;
+      const manual = manualOf(body);
       // Чужой агент — 404 до обращения к поставщику.
       ok(await s.getAgent(actor, agentId));
-      await checkChoice(actor, choice);
+      await checkChoice(actor, choice, manual);
       sendJson(res, 200, { agent: agentJson(ok(await s.setAgentModel(actor, agentId, choice))) });
       return;
     }
@@ -1442,7 +1460,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const choice = choiceOf(body, false);
       if (choice !== null) {
         store();
-        await checkChoice(actor, choice);
+        await checkChoice(actor, choice, manualOf(body));
         input.connectionId = choice.connectionId;
         input.model = choice.model;
       }
@@ -1472,10 +1490,12 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         sendJson(res, 200, { chat: chatJson(reset, await store().listAgents(actor)) });
         return;
       }
-      const choice = choiceOf(await readJson(req), true) as { connectionId: string; model: string };
+      const body = await readJson(req);
+      const choice = choiceOf(body, true) as Choice;
+      const manual = manualOf(body);
       // Чужой чат — 404 до обращения к поставщику. Идущий ответ не мешает: новая модель — со следующего ответа.
       await ownChat(actor, chatId);
-      await checkChoice(actor, choice);
+      await checkChoice(actor, choice, manual);
       const changed = ok(await store().setChatModel(actor, chatId, choice));
       sendJson(res, 200, { chat: chatJson(changed, await store().listAgents(actor)) });
       return;

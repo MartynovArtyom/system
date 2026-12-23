@@ -279,7 +279,7 @@ export function createGoogleAdapter(key: string, options: AdapterOptions = {}): 
         token = p.next;
         if (!token) break;
       }
-      return out.sort((a, b) => a.id.localeCompare(b.id));
+      return out;
     },
 
     async *stream(request: ModelRequest): AsyncGenerator<StreamEvent> {

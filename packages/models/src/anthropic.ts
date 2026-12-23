@@ -214,8 +214,7 @@ export function createAnthropicAdapter(key: string, options: AdapterOptions = {}
     },
 
     async listModels() {
-      const models = await listModels(MAX_MODEL_PAGES);
-      return models.sort((a, b) => a.id.localeCompare(b.id));
+      return listModels(MAX_MODEL_PAGES);
     },
 
     async *stream(request: ModelRequest): AsyncGenerator<StreamEvent> {

@@ -94,7 +94,7 @@ export interface ModelAdapter {
   readonly provider: Provider;
   /** Проверить ключ: успех — ничего, отказ — ModelError с причиной. */
   check(): Promise<void>;
-  /** Модели, доступные по ключу, по id. */
+  /** Модели, доступные по ключу, в порядке поставщика (первая нужна Т02.48); для экрана по id раскладывает сервер. */
   listModels(): Promise<readonly ModelInfo[]>;
   /** Потоковый ответ. Отказ поставщика — ModelError (и до первого события, и посреди потока). */
   stream(request: ModelRequest): AsyncIterable<StreamEvent>;
@@ -103,6 +103,7 @@ export interface ModelAdapter {
 /** Подключение для адаптера: ключ уже расшифрован вызывающим и живёт только в памяти. */
 export interface ConnectionSecret {
   readonly provider: Provider;
+  /** Пустая строка — подключение без ключа, только openai-compatible (3.31): заголовка с ключом в запросе нет. */
   readonly key: string;
   readonly baseUrl?: string | null;
 }

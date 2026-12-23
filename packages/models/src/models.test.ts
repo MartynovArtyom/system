@@ -72,11 +72,11 @@ describe('Anthropic', () => {
     expect(seen[0]?.headers.get('authorization')).toBeNull();
   });
 
-  it('список моделей проходит все страницы и сортируется; пустое имя — id', async () => {
+  it('список моделей проходит все страницы, порядок поставщика; пустое имя — id', async () => {
     const { adapter, seen } = anthropic(['anthropic/models-page1', 'anthropic/models-page2']);
     expect(await adapter.listModels()).toEqual([
-      { id: 'claude-test-a', name: 'Claude Test A' },
       { id: 'claude-test-b', name: 'Claude Test B' },
+      { id: 'claude-test-a', name: 'Claude Test A' },
       { id: 'claude-test-c', name: 'claude-test-c' },
     ]);
     expect(seen[1]?.url.searchParams.get('after_id')).toBe('claude-test-a');
@@ -247,8 +247,8 @@ describe('OpenAI', () => {
     const { adapter, seen } = openai(['openai/models', 'openai/models']);
     await adapter.check();
     expect(await adapter.listModels()).toEqual([
-      { id: 'gpt-test-a', name: 'gpt-test-a' },
       { id: 'gpt-test-b', name: 'gpt-test-b' },
+      { id: 'gpt-test-a', name: 'gpt-test-a' },
     ]);
     expect(seen[0]?.url.href).toBe('https://api.openai.com/v1/models');
     expect(seen[0]?.headers.get('authorization')).toBe(`Bearer ${KEY}`);
@@ -384,6 +384,46 @@ describe('OpenAI', () => {
     await adapter.check();
     expect(seen[0]?.url.href).toBe('http://10.0.0.5:8080/v1/models');
   });
+
+  it('«совместимый» без ключа (3.31): заголовка с ключом нет', async () => {
+    const r = replay(['openai/models']);
+    await createAdapter({ provider: 'openai-compatible', key: '', baseUrl: 'http://10.0.0.5:8080/v1' }, { fetch: r.fetch }).check();
+    expect(r.seen[0]?.headers.has('authorization')).toBe(false);
+  });
+
+  it('«такой модели нет» кодом 400 (3.31, Т02.47) — model-unavailable; другой отказ 400 — other', async () => {
+    const cases: [unknown, ModelErrorReason][] = [
+      [{ error: { message: 'Model Not Exist', type: 'invalid_request_error', param: null, code: 'invalid_request_error' } }, 'model-unavailable'],
+      [{ error: { message: 'no/such is not a valid model ID', code: 400 } }, 'model-unavailable'],
+      [{ object: 'error', message: 'Invalid model: no-such', type: 'invalid_model', param: null, code: '1500' }, 'model-unavailable'],
+      [{ error: { message: 'The model `no-such` does not exist', type: 'x' } }, 'model-unavailable'],
+      [{ error: { message: 'This model does not support tools', type: 'x' } }, 'other'],
+      [{ object: 'error', message: 'Bad temperature', type: 'x' }, 'other'],
+    ];
+    for (const [body, reason] of cases) {
+      const f = (async () => new Response(JSON.stringify(body), { status: 400, headers: { 'content-type': 'application/json' } })) as typeof fetch;
+      const a = createAdapter({ provider: 'openai-compatible', key: KEY, baseUrl: 'https://api.example.com/v1' }, { fetch: f });
+      expect(await reasonOf(collect(a.stream({ model: 'no-such', messages: ASK }))), JSON.stringify(body)).toBe(reason);
+    }
+  });
+
+  it('предел ответа: Mistral — max_tokens без stream_options, DeepSeek — max_tokens, остальные — как прежде', async () => {
+    const bodyAt = async (baseUrl: string): Promise<Record<string, unknown>> => {
+      let sent: Record<string, unknown> = {};
+      const f = (async (_: unknown, init?: RequestInit) => {
+        sent = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response('{}', { status: 500 });
+      }) as typeof fetch;
+      await reasonOf(collect(createAdapter({ provider: 'openai-compatible', key: KEY, baseUrl }, { fetch: f }).stream({ model: 'm', messages: ASK, maxOutputUnits: 7 })));
+      return sent;
+    };
+    const mistral = await bodyAt('https://api.mistral.ai/v1');
+    expect(mistral).toMatchObject({ max_tokens: 7 });
+    expect(Object.keys(mistral)).not.toContain('stream_options');
+    expect(Object.keys(mistral)).not.toContain('max_completion_tokens');
+    expect(await bodyAt('https://api.deepseek.com')).toMatchObject({ max_tokens: 7, stream_options: { include_usage: true } });
+    expect(await bodyAt('https://api.example.com/v1')).toMatchObject({ max_completion_tokens: 7, stream_options: { include_usage: true } });
+  });
 });
 
 describe('Google', () => {
@@ -416,8 +456,8 @@ describe('Google', () => {
   it('список моделей: все страницы, только generateContent, без префикса models/, пустое имя — id', async () => {
     const { adapter, seen } = google(['google/models-page1', 'google/models-page2']);
     expect(await adapter.listModels()).toEqual([
-      { id: 'gemini-test-a', name: 'Gemini Test A' },
       { id: 'gemini-test-b', name: 'Gemini Test B' },
+      { id: 'gemini-test-a', name: 'Gemini Test A' },
       { id: 'gemini-test-c', name: 'gemini-test-c' },
     ]);
     expect(seen[1]?.url.searchParams.get('pageToken')).toBe('page-2');

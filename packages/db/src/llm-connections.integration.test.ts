@@ -123,6 +123,28 @@ describe.skipIf(url === '')('подключения к моделям на на�
     vi.restoreAllMocks();
   });
 
+  it('без ключа (3.31): хватает адреса, хранилище ключей не нужно; умолчание Системы не перезаписывает выбор человека', async () => {
+    const input = { provider: 'openai-compatible', name: 'Своя', baseUrl: 'https://models.example.com/v1', privateNetwork: false };
+    const r = await llm.create(ANNA, input);
+    if (!r.ok) throw new Error(r.error);
+    expect(r.value).toMatchObject({ keyLast4: null, baseUrl: input.baseUrl });
+    expect(await llm.secret(ANNA, r.value.id)).toEqual({ ok: true, value: { provider: 'openai-compatible', key: '', baseUrl: input.baseUrl } });
+    expect(await llm.create(ANNA, { provider: 'anthropic', name: 'x' })).toEqual({ ok: false, error: 'bad-key' });
+    // Проверка до записи (3.31): не прошла — ни строки, ни журнала; чужая частная сеть — отказ раньше проверки.
+    const before = [journal.records.length, (await llm.list(ANNA)).length];
+    const refuse = vi.fn(async () => Promise.reject(new Error('ключ не подошёл')));
+    await expect(llm.create(ANNA, { ...input, verify: refuse })).rejects.toThrow('ключ не подошёл');
+    expect(await llm.create(ANNA, { ...input, privateNetwork: true, verify: refuse })).toEqual({ ok: false, error: 'forbidden' });
+    expect(refuse).toHaveBeenCalledTimes(1);
+    expect([journal.records.length, (await llm.list(ANNA)).length]).toEqual(before);
+    expect(await llm.setDefaultModel(ANNA, r.value.id, 'middle', { ifEmpty: true })).toMatchObject({ ok: true, value: { defaultModel: 'middle' } });
+    const n = journal.records.length;
+    expect(await llm.setDefaultModel(ANNA, r.value.id, 'other', { ifEmpty: true })).toMatchObject({ ok: true, value: { defaultModel: 'middle' } });
+    expect(journal.records).toHaveLength(n);
+    expect((await llm.remove(ANNA, r.value.id)).ok).toBe(true);
+    journal.records.length = 0;
+  });
+
   it('код личного не создан: подключение не сохраняется (PersonalAbsentError), в базе пусто', async () => {
     await expect(llm.create(ANNA, { provider: 'anthropic', name: 'Рабочий', key: KEY })).rejects.toBeInstanceOf(PersonalAbsentError);
     expect((await admin.query('SELECT 1 FROM "llm_connection"')).rowCount).toBe(0);
