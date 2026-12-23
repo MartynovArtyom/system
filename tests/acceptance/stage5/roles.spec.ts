@@ -140,8 +140,8 @@ test('Т11.26: в коробке две роли — Мастер и польз�
       upload: [],
       categoryIds: [],
     });
-    // Прав со временем больше (5.8 добавляет «уведомления безопасности») — у пользователя нет ни одного.
-    expect(Object.values(user.rights).filter((v) => v !== false), 'у пользователя есть право, которого не было в 5.1').toEqual([]);
+    // Прав со временем больше (5.8 добавляет «уведомления безопасности») — у пользователя из них только «создавать скиллы» (6.1, Т11.37).
+    expect(Object.entries(user.rights).filter(([k, v]) => v !== false && k !== 'createSkills'), 'у пользователя есть право, которого не было в 5.1').toEqual([]);
 
     const people = await browserFetch(master, PEOPLE_API);
     const row = parse<{ people: Array<{ id: string; isMaster: boolean; role?: { id: string; builtin: string | null } }> }>(people).people;
@@ -1069,5 +1069,215 @@ test('Т11.27, Т16.39: скрытая вещь и вещь, которой не
       expect((await peer.locator('body').innerText()).includes(hidden.title), 'на экране название скрытой вещи').toBe(false);
     }
     expect(texts[0], 'скрытая вещь на экране отличается от несуществующей').toBe(texts[1]);
+  });
+});
+
+// --- Скилл на полке, сервер (карточка 6.1, #292) ---
+// Договор — 7960010007, решение тимлида — 7960025159, уточнение по ТЗ ред. 601 (Т16.49, Т16.50, Т11.37) — 7960090709; поле «когда применять»
+// (Т10.47) — #292, 7987217248; имя права createSkills — 7963018365.
+// Стоят в этом файле, потому что меняют роль человеку. Автор — «человек» без права присваивать категории. Экран «Полка»,
+// применение агентом, версии, загрузка файлов и передача — свои карточки. Гонки и сбой журнала — тесты разработчика.
+// Пометка «6.1».
+
+const shareWith = async (owner: Page, thing: Thing, personId: string) =>
+  expect((await browserFetch(owner, `${accessApi(thing.id)}/${personId}`, { method: 'PUT' })).status, 'вещью не поделились').toBe(204);
+
+const SKILLS_API = '/api/skills';
+const skillApi = (id: string) => `${SKILLS_API}/${id}`;
+
+type Skill = Thing & { kind: string; type: string; text: string; whenToUse?: string | null; revision: number; mine: boolean; canEdit: boolean; author: { id: string; email: string } };
+
+const postSkill = (page: Page, body: Record<string, unknown>) => send(page, SKILLS_API, 'POST', body);
+
+async function newSkill(page: Page, body: Record<string, unknown>): Promise<Skill> {
+  const res = await postSkill(page, { title: `Скилл ${rand()}`, text: 'Отвечай коротко.', visibility: 'hidden', categoryIds: [], ...body });
+  expect(res.status, `скилл не создан (${res.text.slice(0, 200)})`).toBe(201);
+  return parse<Skill>(res);
+}
+
+async function skillOf(page: Page, id: string): Promise<Skill> {
+  const res = await browserFetch(page, skillApi(id));
+  expect(res.status, `скилл не открывается (${res.text.slice(0, 200)})`).toBe(200);
+  return parse<Skill>(res);
+}
+
+async function skillsOf(page: Page, query = ''): Promise<Skill[]> {
+  const res = await browserFetch(page, `${SKILLS_API}?limit=200${query}`);
+  expect(res.status, `список скиллов не читается (${res.text.slice(0, 200)})`).toBe(200);
+  return parse<{ items: Skill[] }>(res).items;
+}
+
+/** Убрать категории, которые человек завёл сам: своя категория автору доступна при любой роли. Подкатегории — раньше. */
+async function dropOwnCategories(person: Page): Promise<void> {
+  for (;;) {
+    const own = (await categoriesOf(person)).filter((c) => c.own);
+    const leaf = own.find((c) => !own.some((x) => x.parentId === c.id));
+    if (!leaf) return;
+    const path = `${CATEGORIES_API}/${leaf.id}`;
+    const res = await browserFetch(person, path, { method: 'DELETE' });
+    const done = res.status === 409 ? await browserFetch(person, `${path}?things=${parse<{ count?: number }>(res).count ?? 0}`, { method: 'DELETE' }) : res;
+    expect(done.status, `подготовка: своя категория не удалена (${done.text.slice(0, 200)})`).toBe(204);
+  }
+}
+
+/** Роль без права присваивать категории, которой открыты новые категории; назначена человеку. */
+async function authorWith(cast: Cast, names: string[]): Promise<{ categories: Category[]; role: Role }> {
+  const categories: Category[] = [];
+  for (const name of names) categories.push(await newCategory(cast.master, name));
+  const role = await createRole(cast.master, `пишет скиллы ${rand()}`, { categoryIds: categories.map((c) => c.id) });
+  await assignRole(cast.master, cast.personId, role.id);
+  return { categories, role };
+}
+
+test('Т10.15, Т10.47, Т16.49: человек без права присваивать категории создаёт свой скилл с текстом, «когда применять», категорией и видимостью, правит текст и сам меняет категорию — но только на доступную его роли; в журнале текста нет', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person, personId } = cast;
+    const { categories: [sales, hr] } = await authorWith(cast, ['Продажи', 'Кадры']);
+    const closed = await newCategory(master, 'Закрытая', { visibility: 'hidden' });
+    const [before, after] = [`прежний текст ${rand()}`, `новый текст ${rand()}`];
+    const skill = await newSkill(person, { text: before, categoryIds: [sales!.id] });
+    expect(skill, 'созданный скилл не тот').toMatchObject({ kind: 'skill', text: before, visibility: 'hidden', categoryIds: [sales!.id], mine: true, canEdit: true, author: { id: personId } });
+
+    expect(skill.whenToUse ?? null, '«когда применять» не названо, а чем-то заполнено').toBeNull();
+    const whenToUse = `Когда просят отчёт ${rand()}`;
+    const edited = await send(person, skillApi(skill.id), 'PATCH', { revision: skill.revision, text: after, whenToUse });
+    expect(edited.status, `текст не исправлен (${edited.text.slice(0, 200)})`).toBe(200);
+    const now = await skillOf(person, skill.id);
+    expect(now, 'после правки открывается не то').toMatchObject({ text: after, title: skill.title, whenToUse });
+    expect((await skillsOf(person, '&mine=true')).find((s) => s.id === skill.id)?.whenToUse, 'в списке нет «когда применять»').toBe(whenToUse);
+    expect(now.revision, 'номер правки не вырос').toBeGreaterThan(skill.revision);
+
+    expect((await putInto(person, skill, [hr!.id])).categoryIds, 'автор не сменил категорию своему скиллу').toEqual([hr!.id]);
+    expect((await send(person, `${THINGS_API}/${skill.id}`, 'PATCH', { categoryIds: [closed.id] })).status, 'скиллу поставлена категория, закрытая от роли автора').toBeGreaterThanOrEqual(400);
+    expect((await postSkill(person, { title: `Скилл ${rand()}`, text: 'x', visibility: 'hidden', categoryIds: [closed.id] })).status, 'скилл создан в категории, закрытой от роли автора').toBe(400);
+    expect((await skillOf(person, skill.id)).categoryIds, 'отказ сменил категорию').toEqual([hr!.id]);
+
+    for (const action of ['thing.created', 'thing.changed']) {
+      const entries = await journalAbout(master, action, skill.id);
+      expect(entries.length, `в журнале нет записи ${action}`).toBeGreaterThan(0);
+      for (const text of [before, after]) expect(JSON.stringify(entries).includes(text), `${action}: в журнале текст скилла`).toBe(false);
+    }
+  });
+});
+
+test('Т19.03, Т16.50: без видимости скилл не создаётся, без категории — только когда роли автора не доступна ни одна; видимость даёт и категория', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person } = cast;
+    const { role } = await authorWith(cast, []);
+    await dropOwnCategories(person);
+    const title = () => `Скилл ${rand()}`;
+    const alone = await newSkill(person, { visibility: 'hidden', categoryIds: [] });
+    expect(alone.categoryIds, 'скилл без доступных категорий получил категорию').toEqual([]);
+    expectError(await postSkill(person, { title: title(), text: 'x', categoryIds: [] }), 400, 'bad-visibility', 'без категорий и без видимости');
+
+    const category = await newCategory(master, 'Общая', { visibility: 'public' });
+    const plain = await newCategory(master, 'Без видимости');
+    await setAccess(master, role.id, { categoryIds: [category.id, plain.id] });
+    const mine = async () => (await skillsOf(person, '&mine=true')).map((s) => s.id).sort();
+    const had = await mine();
+    expectError(await postSkill(person, { title: title(), text: 'x', visibility: 'hidden', categoryIds: [] }), 400, 'bad-category', 'категория есть, но не выбрана');
+    expectError(await postSkill(person, { title: title(), text: 'x', categoryIds: [plain.id] }), 400, 'bad-visibility', 'видимость не названа и не получена');
+    expect(await mine(), 'после отказа в списке появился скилл').toEqual(had);
+
+    const given = await postSkill(person, { title: title(), text: 'x', categoryIds: [category.id] });
+    expect(given.status, `скилл с видимостью от категории не создан (${given.text.slice(0, 200)})`).toBe(201);
+    expect(parse<Skill>(given).visibility, 'видимость не от категории').toBe('public');
+    expect((await putInto(person, alone, [plain.id])).categoryIds, 'автор не поставил категорию скиллу, созданному без неё').toEqual([plain.id]);
+  });
+});
+
+test('Т10.04: в списке скиллов только те, что человек открывает; скилл, которым поделились, стоит с хозяином и только читается', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person, personId } = cast;
+    const masterId = await idOf(master);
+    const category = await newCategory(master, 'Скиллы Мастера');
+    const hidden = await newSkill(master, { categoryIds: [category.id] });
+    const open = await newSkill(master, { categoryIds: [category.id], visibility: 'public' });
+    const listedFor = async (id: string) => (await skillsOf(person)).find((s) => s.id === id);
+    for (const s of [hidden, open]) expect(await listedFor(s.id), `${s.visibility}: чужой скилл без доступа стоит в списке`).toBeUndefined();
+    expect((await browserFetch(person, skillApi(hidden.id))).status, 'чужой скрытый скилл отличим от несуществующего').toBe(404);
+    const named = await browserFetch(person, skillApi(open.id));
+    expectError(named, 403, 'forbidden', 'чужой публичный скилл без доступа');
+    expect(named.text.includes(open.text), 'без доступа отдан текст скилла').toBe(false);
+
+    await shareWith(master, hidden, personId);
+    expect(await listedFor(hidden.id), 'скилл, которым поделились, не в списке или без хозяина').toMatchObject({ title: hidden.title, mine: false, canEdit: false, author: { id: masterId } });
+    expect((await skillsOf(person, '&mine=true')).map((s) => s.id), 'чужой скилл среди своих').not.toContain(hidden.id);
+    const read = await skillOf(person, hidden.id);
+    expect(read.text, 'текст скилла не читается').toBe(hidden.text);
+    expectError(await send(person, skillApi(hidden.id), 'PATCH', { revision: read.revision, text: 'чужая правка' }), 403, 'forbidden', 'правка чужого скилла');
+    expect((await skillOf(master, hidden.id)).text, 'чужая правка записана').toBe(hidden.text);
+  });
+});
+
+test('Т10.28, Т10.32, Т10.33: двух своих скиллов с одним именем не бывает — ни при создании, ни при переименовании, и в другой категории тоже; свободное имя подсказано; у другого человека такое имя может быть', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person } = cast;
+    const { categories: [first, second] } = await authorWith(cast, ['Первая', 'Вторая']);
+    const title = `Отчёт ${rand()}`;
+    const report = await newSkill(person, { title, categoryIds: [first!.id] });
+    const body = (name: string, category = first!) => ({ title: name, text: 'x', visibility: 'hidden', categoryIds: [category.id] });
+    const taken = await postSkill(person, body(`  ${title.toUpperCase()} `));
+    expectError(taken, 409, 'name-taken', 'то же имя другим регистром и с пробелами');
+    const { suggestion } = parse<{ suggestion?: string }>(taken);
+    expect(suggestion, 'свободное имя не подсказано').toBeTruthy();
+    expectError(await postSkill(person, body(title, second!)), 409, 'name-taken', 'то же имя в другой категории');
+    const other = await newSkill(person, body(suggestion!));
+    expect(other.title, 'подсказанное имя не взято').toBe(suggestion);
+    const category = await newCategory(master, 'Мастера');
+    expect((await newSkill(master, { title, categoryIds: [category.id] })).title, 'у другого человека то же имя не принято').toBe(title);
+
+    expectError(await send(person, skillApi(other.id), 'PATCH', { revision: other.revision, title }), 409, 'name-taken', 'переименование скилла в занятое имя');
+    expectError(await send(person, `${THINGS_API}/${other.id}`, 'PATCH', { title }), 409, 'name-taken', 'переименование вещи в занятое имя');
+    expect((await skillOf(person, other.id)).title, 'отказ сменил имя').toBe(suggestion);
+    expect((await skillOf(person, report.id)).title, 'прежний скилл потерял имя').toBe(title);
+  });
+});
+
+test('Т09.72: две правки скилла от одного номера — записана первая, второй сказано, что скилл изменился, и дан нынешний текст', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person } = cast;
+    const { categories: [category] } = await authorWith(cast, ['Правки']);
+    const skill = await newSkill(person, { categoryIds: [category!.id] });
+    const edit = (who: Page, text: string) => send(who, skillApi(skill.id), 'PATCH', { revision: skill.revision, text });
+    expect((await edit(person, 'первая правка')).status, 'первая правка не принята').toBe(200);
+    const late = await edit(master, 'вторая правка');
+    expectError(late, 409, 'changed', 'правка от прежнего номера');
+    expect(parse<{ skill?: Skill }>(late).skill?.text, 'не показан нынешний текст').toBe('первая правка');
+    const now = await skillOf(person, skill.id);
+    expect(now.text, 'вторая правка затёрла первую').toBe('первая правка');
+    expect((await send(master, skillApi(skill.id), 'PATCH', { revision: now.revision, text: 'вторая правка' })).status, 'правка от нового номера не принята').toBe(200);
+  });
+});
+
+test('Т10.03, Т16.34: «плагин» и скилл в обход полки не создаются; тип скиллу ставит Система', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { person } = cast;
+    const { categories: [category] } = await authorWith(cast, ['Типы']);
+    const made = [await newSkill(person, { categoryIds: [category!.id] }), await newSkill(person, { categoryIds: [category!.id] })];
+    expect(made[0]!.type, 'у скилла нет типа').toBeTruthy();
+    expect(made[1]!.type, 'у двух скиллов разный тип').toBe(made[0]!.type);
+    for (const kind of ['plugin', 'skill']) {
+      const title = `В обход ${rand()}`;
+      expect((await send(person, THINGS_API, 'POST', { kind, title })).status, `вещь вида ${kind} создана общим адресом`).toBe(400);
+      expect(await titled(person, title), `вещь вида ${kind} осталась в списке`).toBe(false);
+    }
+  });
+});
+
+test('Т11.37: право создавать скиллы включено у роли «пользователь» и у новых ролей; без него новый скилл не создать, а прежний свой правится', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person } = cast;
+    const { categories: [category], role } = await authorWith(cast, ['Права']);
+    const roles = await rolesOf(master);
+    for (const r of [roles.find((x) => x.builtin === 'user')!, roles.find((x) => x.id === role.id)!]) {
+      expect((r.rights as Role['rights'] & { createSkills?: boolean }).createSkills, `у роли «${r.name}» право создавать скиллы выключено`).toBe(true);
+    }
+    const skill = await newSkill(person, { categoryIds: [category!.id] });
+    expect((await send(master, roleApi(role.id), 'PATCH', { rights: { createSkills: false } })).status, 'право не снято').toBe(200);
+    expectError(await postSkill(person, { title: `Скилл ${rand()}`, text: 'x', visibility: 'hidden', categoryIds: [category!.id] }), 403, 'forbidden', 'создание без права');
+    expect((await send(person, THINGS_API, 'POST', { kind: 'artifact', title: `Артефакт ${rand()}` })).status, 'артефакт создан без того же права').toBe(403);
+    const edited = await send(person, skillApi(skill.id), 'PATCH', { revision: skill.revision, text: 'правка без права создавать' });
+    expect(edited.status, `прежний свой скилл не правится (${edited.text.slice(0, 200)})`).toBe(200);
   });
 });
