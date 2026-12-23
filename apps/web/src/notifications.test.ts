@@ -79,10 +79,38 @@ describe('уведомления: тексты', () => {
   });
 
   it('переход к делу: модели и журнал, у прочих нет', () => {
-    expect(eventLink('llm-access.granted')?.to).toBe('/cabinet/settings/models');
-    expect(eventLink('security.recovery-code')?.to).toBe('/system/journal');
-    expect(eventLink('chat.notifications-only')).toBeNull();
-    expect(eventLink('something.new')).toBeNull();
+    expect(eventLink('llm-access.granted', true)?.to).toBe('/cabinet/settings/models');
+    expect(eventLink('security.recovery-code', true)?.to).toBe('/system/journal');
+    // Уведомления безопасности получает и роль с опцией (5.8), а журнал открыт только Мастеру: ей ссылки нет.
+    expect(eventLink('security.recovery-code', false)).toBeNull();
+    expect(eventLink('llm-access.granted', false)?.to).toBe('/cabinet/settings/models');
+    expect(eventLink('chat.notifications-only', true)).toBeNull();
+    expect(eventLink('something.new', true)).toBeNull();
+  });
+
+  it('файл закрыт проверкой (5.8): обычный — с именем, личный — без имени даже если оно пришло; незнакомая угроза — общей фразой', () => {
+    const params = { personId: 'p1', email: 'anna@example.com', at: '2026-12-22T10:00:00.000Z', threat: 'macro', mime: 'application/pdf', sizeBytes: 1_572_864, personal: false, name: 'звіт.pdf', chatId: 'c1' };
+    for (const text of both({ code: 'security.file-blocked', params })) {
+      expect(text).toContain('звіт.pdf');
+      expect(text).toContain('anna@example.com');
+      expect(text).toMatch(/1[.,]5 (MB|МБ)/);
+      expect(text).toMatch(/macros|макросами/);
+      expect(text).not.toMatch(/[{}]|undefined|—/);
+    }
+    for (const text of both({ code: 'security.file-blocked', params: { ...params, personal: true } })) {
+      expect(text).not.toContain('звіт.pdf');
+      expect(text).toMatch(/personal|особисте/);
+    }
+    for (const text of both({ code: 'security.file-blocked', params: { ...params, name: undefined, threat: 'worm' } })) {
+      expect(text).toMatch(/a dangerous file|небезпечний файл/);
+      expect(text).not.toMatch(/worm|[{}]/);
+    }
+  });
+
+  it('проверка загрузок не работает (5.8): своя фраза у check и signatures, незнакомая причина — общая', () => {
+    const at = (reason: string): string[] => both({ code: 'security.check-unavailable', params: { reason, since: '2026-12-22T10:00:00.000Z' } });
+    expect(new Set([at('check')[0], at('signatures')[0], at('other')[0]]).size).toBe(3);
+    for (const text of [...at('check'), ...at('signatures'), ...at('other')]) expect(text).not.toMatch(/[{}]|—|other/);
   });
 
   it('число до 99, дальше «99+»; строка ответа по коду', () => {
