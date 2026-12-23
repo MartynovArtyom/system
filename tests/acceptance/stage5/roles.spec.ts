@@ -7,7 +7,7 @@ import { HOME, SYSTEM, SYSTEM_PEOPLE } from '../stage1/support/paths';
 import { masterPage, signInAsInvitedUser } from '../stage1/support/people';
 import { BACKUPS_API, CATEGORIES_API, JOBS_API, JOURNAL_API, PERSONAL_KEY_API, THINGS_API } from '../stage2/support/paths';
 import { createChatApi, ensurePersonalKey, json, parse } from '../stage3/support/llm';
-import { AGENTS_API, NOTIFICATIONS_API, chatPage } from '../stage3/support/paths';
+import { AGENTS_API, NOTIFICATIONS_API, chatMessagesApi, chatPage } from '../stage3/support/paths';
 import { thingPage, uploadOk, uploadToBase, type FileCard } from './support/files';
 import {
   PEOPLE_API,
@@ -1680,5 +1680,39 @@ test('Т16.40, Т16.41: в свойствах сказано, что видим�
     expect((await propertiesOf(person, thing)).visibility.value, 'отказ изменил видимость').toBe('hidden');
     expect((await send(person, `${THINGS_API}/${thing.id}`, 'PATCH', { visibility: 'public' })).status, 'автор не сменил видимость').toBe(200);
     expect((await propertiesOf(person, thing)).visibility, 'поставленная вручную видимость не своя').toEqual({ value: 'public', from: 'own', category: null });
+  });
+});
+
+// --- Категория открытого личного чата (5.15) ---
+// Карточка 5.15 (#290), строка ТЗ ред. 668 — 7964692622. Остальные тесты 5.15 — stage3/chat.spec.ts; этот здесь, потому
+// что меняет роль человеку. Модель не нужна: история пуста, проверяется, открывается ли она. Пометка «5.15».
+
+test('Т05.29: «публичное» не открывает историю чата роли, которой закрыта категория чата; роли с этой категорией и тому, с кем поделились, — открывает', async ({ browser, page }) => {
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await withCast(browser, page, async ({ master, person, personId, peer: author }) => {
+    const category = await newCategory(master, 'Закрытая');
+    const [shut, open] = [await createRole(master, `без категории ${rand()}`), await createRole(master, `с категорией ${rand()}`, { categoryIds: [category.id] })];
+    await assignRole(master, personId, shut.id);
+    const chatId = await createChatApi(author);
+    const history = async () => (await browserFetch(person, `${chatMessagesApi(chatId)}?limit=50`)).status;
+    const show = async (body: Record<string, unknown>) => {
+      const asked = await send(author, `${THINGS_API}/${chatId}`, 'PATCH', body);
+      expectError(asked, 409, 'confirm-required', `«${String(body['visibility'])}» без подтверждения`);
+      const done = await send(author, `${THINGS_API}/${chatId}`, 'PATCH', { ...body, confirm: parse<{ confirm: string }>(asked).confirm });
+      expect(done.status, `с подтверждением видимость не сменилась (${done.text.slice(0, 200)})`).toBe(200);
+    };
+    await show({ visibility: 'hidden' });
+    await putInto(master, { id: chatId } as Thing, [category.id]);
+    await show({ visibility: 'public', history: 'all' });
+    expect(parse<Thing>(await browserFetch(master, `${THINGS_API}/${chatId}`)), 'у чата не те видимость и категория').toMatchObject({ visibility: 'public', categoryIds: [category.id] });
+
+    expect([403, 404], 'роль с закрытой категорией читает историю публичного чата').toContain(await history());
+    await assignRole(master, personId, open.id);
+    expect(await history(), 'роль с открытой категорией не читает историю').toBe(200);
+    await assignRole(master, personId, shut.id);
+    expect([403, 404], 'роль сменили обратно, а история открыта').toContain(await history());
+    await shareWith(author, { id: chatId } as Thing, personId);
+    expect(await history(), 'с человеком поделились, а категория роли закрыла историю').toBe(200);
   });
 });

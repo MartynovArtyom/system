@@ -4,7 +4,7 @@ import { expect, test } from '../../support/test';
 import { browserFetch, type BrowserResponse } from '../stage1/support/browser-api';
 import { baseUrl, ensureInstalled, readState, withMasterCredentials, writeState, type MasterState } from '../stage1/support/install';
 import { signInAsInvitedUser } from '../stage1/support/people';
-import { allowUpload } from '../stage5/support/roles';
+import { allowUpload, idOf, rolePerson } from '../stage5/support/roles';
 import { eicar } from '../stage5/support/threats';
 import { CABINET_COMP, CABINET_DESK, HOME, SYSTEM_SERVICES } from '../stage1/support/paths';
 import { TELLS, fileApi, thingPage, uploadFile, uploadOk, type Uploaded, readContent, uploadToBase } from '../stage5/support/files';
@@ -7215,4 +7215,475 @@ test('Т16.06, Т16.36: на телефоне 390 px по-украински к�
   await page.getByTestId('thing-type-ask').click({ timeout: 15_000 });
   await expect(page.getByTestId('type-ask-form'), 'окно просьбы не открылось').toBeVisible();
   await expectNoSideScroll(page, 'просьба сменить тип');
+});
+
+// --- Личный чат: открыть с подтверждением и вернуть «личное»; файл «личное или рабочее» (5.15) ---
+// Договор — #290, 7960013098; решение тимлида — 7961243982 (п. 5: выданное поимённо при возврате остаётся записью, но при
+// новом открытии входит в предупреждение); уточнение о «публичном» — 7961359932; строки ТЗ ред. 678–683 — 7964747887,
+// 7964797126. Автор — приглашённый человек, читают
+// Мастер и второй приглашённый («коллега»). Адреса выбора «вся переписка
+// или только новое», предложения вернуть «личное» и отметки о личном файле — 7965719021. Пересказ агентом закрытой части
+// (Т05.37) проверить нечем: писать в чат может только автор. Закрытые ответы (Т05.33, Т05.39) — в конце раздела. Шифрование, гонки и запертое хранилище — тесты разработчика. Пометка «5.15».
+
+type Circle = { master?: boolean; people?: number; roles?: unknown[] };
+type NeedsConfirm = { error?: string; visibility?: string; history?: string | null; personalFiles?: number; seenAfter?: Circle; messages?: number; files?: number; confirm?: string };
+type ChatCast = { master: Page; author: Page; peer: Page; peerId: string; connId: string };
+
+const sharedThing = (id: string) => `${THINGS_API}/${id}`;
+/** Отказ целиком: статус и код ошибки. */
+const refusal = async (call: Promise<{ status: number; text: string }>) => {
+  const { status, text } = await call;
+  return { status, error: status < 400 ? null : parse<{ error?: string }>({ status, text }).error };
+};
+/** Для «публичного» выбор «что открыть» обязателен (Т05.34): по умолчанию здесь — вся переписка. */
+const putVisibility = (page: Page, id: string, visibility: string, extra: Record<string, unknown> = {}) =>
+  browserFetch(page, sharedThing(id), { method: 'PATCH', ...json({ visibility, ...(visibility === 'public' ? { history: 'all' } : {}), ...extra }) });
+const giveAccess = (page: Page, id: string, personId: string, body: Record<string, unknown> = {}) =>
+  browserFetch(page, `${sharedThing(id)}/access/${personId}`, { method: 'PUT', ...json(body) });
+const historyStatus = async (page: Page, chatId: string) => (await messagesPage(page, chatId, 'limit=50')).status;
+
+/** Мастер, автор с доступом к модели и коллега; у каждого своя сессия. */
+async function withChatCast(page: Page, browser: Browser, fn: (cast: ChatCast) => Promise<void>): Promise<void> {
+  const { conn } = await masterWithKey(page, browser);
+  await asGrantee(browser, async (author, email) => {
+    await shareWith(page, conn.id, email);
+    const peer = await rolePerson(browser);
+    try {
+      await fn({ master: page, author, peer: peer.page, peerId: await idOf(peer.page), connId: conn.id });
+    } finally {
+      await peer.context.close();
+    }
+  });
+}
+
+/** Чат автора с двумя вопросами и ответами: первое слово истории и последнее. */
+async function chatWithHistory(author: Page): Promise<{ chatId: string; first: string; last: string }> {
+  const chatId = await createChatApi(author);
+  const [first, last] = [`начало zq${rand()}`, `конец zq${rand()}`];
+  await sendForId(author, chatId, first);
+  await sendForId(author, chatId, last);
+  return { chatId, first, last };
+}
+
+/** Отказ «нужно подтверждение»; вернуть, что в нём сказано. */
+function needsConfirm(res: BrowserResponse, visibility: string, what: string): NeedsConfirm & { confirm: string } {
+  expect(res.status, `${what}: без подтверждения не остановлено (${res.text.slice(0, 200)})`).toBe(409);
+  const body = parse<NeedsConfirm>(res);
+  expect(body, `${what}: не сказано, что нужно подтвердить`).toMatchObject({ error: 'confirm-required', visibility });
+  expect(body.confirm, `${what}: нет строки подтверждения`).toBeTruthy();
+  return body as NeedsConfirm & { confirm: string };
+}
+
+/** Чат закрыт от читателя: ни переписки, ни вещи, ни названия в списке. */
+async function expectShut(reader: Page, chatId: string, who: string): Promise<void> {
+  expect(await historyStatus(reader, chatId), `${who}: чужая переписка читается`).toBe(404);
+  expect((await browserFetch(reader, sharedThing(chatId))).status, `${who}: чужой чат открывается вещью`).toBe(404);
+  const list = await browserFetch(reader, THINGS_API);
+  expect(list.status, `${who}: список вещей не читается`).toBe(200);
+  expect(list.text.includes(chatId), `${who}: чужой личный чат стоит в списке`).toBe(false);
+}
+
+/** Читатель видит историю целиком — с первого сообщения. */
+async function expectWholeHistory(reader: Page, chat: { chatId: string; first: string; last: string }, who: string): Promise<void> {
+  const res = await messagesPage(reader, chat.chatId, 'limit=50');
+  expect(res.status, `${who}: открытая переписка не читается (${res.text.slice(0, 200)})`).toBe(200);
+  const said = parse<{ messages: Message[] }>(res).messages.reverse().filter((m) => m.role === 'person').map(textOf);
+  expect(said, `${who}: история открыта не целиком`).toEqual([chat.first, chat.last]);
+}
+
+test('Т05.27, Т05.30: личным чатом делятся только с подтверждением — до него ничего не меняется и сказано, что увидит и Мастер; после него коллега и Мастер читают историю с первого сообщения, но коллега не пишет', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId }) => {
+    const chat = await chatWithHistory(author);
+    const said = needsConfirm(await giveAccess(author, chat.chatId, peerId), 'hidden', 'поделиться');
+    expect(said, 'не сказано, сколько откроется').toMatchObject({ messages: 4, files: 0 });
+    expect(said.seenAfter, 'в предупреждении не названы Мастер и один человек').toMatchObject({ master: true, people: 1 });
+    await expectShut(peer, chat.chatId, 'коллега до подтверждения');
+    await expectShut(master, chat.chatId, 'Мастер до подтверждения');
+    needsConfirm(await giveAccess(author, chat.chatId, peerId, { confirm: 'нет такой строки' }), 'hidden', 'чужая строка подтверждения');
+    await expectShut(peer, chat.chatId, 'коллега после чужой строки');
+
+    const given = await giveAccess(author, chat.chatId, peerId, { confirm: said.confirm });
+    expect(given.status, `с подтверждением не поделились (${given.text.slice(0, 200)})`).toBe(204);
+    await expectWholeHistory(peer, chat, 'коллега');
+    await expectWholeHistory(master, chat, 'Мастер');
+    const opened = parse<{ canSend?: boolean }>(await messagesPage(peer, chat.chatId, 'limit=50'));
+    expect(opened.canSend, 'коллеге сказано, что он может писать').toBe(false);
+    expect(await refusal(sendApi(peer, chat.chatId, 'можно?')), 'коллега пишет в чужой чат').toEqual({ status: 404, error: 'not-found' });
+
+    const journal = await browserFetch(master, `${JOURNAL_API}?action=chat.shared&pageSize=100`);
+    expect(journal.status, 'журнал не читается').toBe(200);
+    const about = parse<{ entries: unknown[] }>(journal).entries.map((e) => JSON.stringify(e)).filter((e) => e.includes(chat.chatId));
+    expect(about.length, 'в журнале не одна запись об открытии чата').toBe(1);
+    for (const word of [chat.first, chat.last]) expect(about[0]!.includes(word), 'в журнале текст переписки').toBe(false);
+  });
+});
+
+test('Т05.27, Т05.38: «публичное» личному чату ставится только с подтверждением — после него историю читает любой коллега; возвращает «личное» только автор, и чат снова закрыт от всех', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withChatCast(page, browser, async ({ master, author, peer }) => {
+    const chat = await chatWithHistory(author);
+    const visibilityNow = async () => parse<{ visibility: string }>(await browserFetch(author, sharedThing(chat.chatId))).visibility;
+    const before = await visibilityNow();
+    const said = needsConfirm(await putVisibility(author, chat.chatId, 'public'), 'public', '«публичное»');
+    expect(await visibilityNow(), 'без подтверждения видимость сменилась').toBe(before);
+    await expectShut(peer, chat.chatId, 'коллега до подтверждения');
+    const mixed = await putVisibility(author, chat.chatId, 'public', { confirm: said.confirm, title: `Новое ${rand()}` });
+    expect(mixed.status, 'вместе с видимостью личного чата принято другое поле').toBe(400);
+    expect(await visibilityNow(), 'отказ сменил видимость').toBe(before);
+
+    const done = await putVisibility(author, chat.chatId, 'public', { confirm: said.confirm });
+    expect(done.status, `с подтверждением видимость не сменилась (${done.text.slice(0, 200)})`).toBe(200);
+    expect(await visibilityNow()).toBe('public');
+    await expectWholeHistory(peer, chat, 'коллега');
+    await expectWholeHistory(master, chat, 'Мастер');
+
+    for (const [who, other] of [['Мастер', master], ['коллега', peer]] as const) {
+      expect((await putVisibility(other, chat.chatId, 'personal')).status, `${who} вернул чужому чату «личное»`).toBe(403);
+    }
+    await expectWholeHistory(peer, chat, 'коллега после чужой попытки');
+    const back = await putVisibility(author, chat.chatId, 'personal');
+    expect(back.status, `автор не вернул «личное» (${back.text.slice(0, 200)})`).toBe(200);
+    await expectShut(peer, chat.chatId, 'коллега после возврата');
+    await expectShut(master, chat.chatId, 'Мастер после возврата');
+    await expectWholeHistory(author, chat, 'автор после возврата');
+    needsConfirm(await putVisibility(author, chat.chatId, 'public'), 'public', 'открыть снова после возврата');
+  });
+});
+
+test('Т05.27: «скрытое» открывает личный чат Мастеру, а посторонний не видит ни переписки, ни названия; подтверждение одной видимости не годится для другой', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withChatCast(page, browser, async ({ master, author, peer }) => {
+    const chat = await chatWithHistory(author);
+    const wide = needsConfirm(await putVisibility(author, chat.chatId, 'public'), 'public', '«публичное»');
+    const said = needsConfirm(await putVisibility(author, chat.chatId, 'hidden', { confirm: wide.confirm }), 'hidden', '«скрытое» со строкой от «публичного»');
+    expect(said.seenAfter, 'в предупреждении не назван Мастер или назван кто-то ещё').toMatchObject({ master: true, people: 0 });
+    needsConfirm(await putVisibility(author, chat.chatId, 'public', { confirm: said.confirm }), 'public', '«публичное» со строкой от «скрытого»');
+    await expectShut(master, chat.chatId, 'Мастер до подтверждения');
+
+    const done = await putVisibility(author, chat.chatId, 'hidden', { confirm: said.confirm });
+    expect(done.status, `с подтверждением видимость не сменилась (${done.text.slice(0, 200)})`).toBe(200);
+    await expectWholeHistory(master, chat, 'Мастер');
+    await expectShut(peer, chat.chatId, 'посторонний');
+  });
+});
+
+test('Т05.27: после возврата «личное» прежний доступ коллеги ничего не открывает, а новое открытие предупреждает о нём — прежней строкой подтвердить нельзя', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withChatCast(page, browser, async ({ author, peer, peerId }) => {
+    const chat = await chatWithHistory(author);
+    const alone = needsConfirm(await putVisibility(author, chat.chatId, 'hidden'), 'hidden', '«скрытое» до выдачи');
+    expect(alone.seenAfter?.people, 'до выдачи назван кто-то из людей').toBe(0);
+    const share = needsConfirm(await giveAccess(author, chat.chatId, peerId), 'hidden', 'поделиться');
+    expect((await giveAccess(author, chat.chatId, peerId, { confirm: share.confirm })).status, 'с подтверждением не поделились').toBe(204);
+    await expectWholeHistory(peer, chat, 'коллега');
+    expect((await putVisibility(author, chat.chatId, 'personal')).status, 'автор не вернул «личное»').toBe(200);
+    await expectShut(peer, chat.chatId, 'коллега после возврата');
+
+    const again = needsConfirm(await putVisibility(author, chat.chatId, 'hidden', { confirm: alone.confirm }), 'hidden', 'строка, где коллеги не было');
+    expect(again.seenAfter?.people, 'о прежнем доступе коллеги не предупредили').toBe(1);
+    await expectShut(peer, chat.chatId, 'коллега до нового подтверждения');
+    expect((await putVisibility(author, chat.chatId, 'hidden', { confirm: again.confirm })).status, 'с новой строкой чат не открылся').toBe(200);
+    await expectWholeHistory(peer, chat, 'коллега после нового подтверждения');
+  });
+});
+
+/** Есть ли в ответе сервера вопрос «личное или рабочее» (ask: true) — у самого объекта или у его частей. */
+const asks = (x: unknown): boolean => typeof x === 'object' && x !== null && ((x as { ask?: unknown }).ask === true || Object.values(x).some(asks));
+
+test('Т16.26, Т16.45, Т16.24: о файлах сообщения в личном чате один вопрос «личное или рабочее»; «рабочее» открывает файл Мастеру, но не коллеге; «личное» и молчание — никому', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId }) => {
+    const chatId = await createChatApi(author);
+    const upload = (name: string) => uploadOk(author, chatId, `${name} ${rand()}.txt`, Buffer.from(`содержимое ${rand()}`));
+    const work = [await upload('Смета'), await upload('Счёт')];
+    const [own, silent] = [await upload('Дневник'), await upload('Заметка')];
+    const statusFor = async (reader: Page, id: string) => (await browserFetch(reader, fileApi(id))).status;
+    const askedNow = async (id: string) => asks(parse(await browserFetch(author, fileApi(id))));
+    const answer = (who: Page, ids: string[], value: string) => browserFetch(who, '/api/files/origin', { method: 'POST', ...json({ ids, answer: value }) });
+    for (const f of [...work, own, silent]) {
+      expect(await askedNow(f.id), 'о файле в личном чате не спрашивают').toBe(true);
+      expect(await statusFor(master, f.id), 'до ответа личный файл открыт Мастеру').toBe(404);
+    }
+    const sent = await sendFiles(author, chatId, 'посмотри', work.map((f) => f.id));
+    expect(sent.status, `сообщение с файлами не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
+    expect((await waitAgent(author, chatId, parse<Sent>(sent).agent.id)).status, 'ответ не завершён').toBe('done');
+    const message = async () => (await readAllMessages(author, chatId)).find((m) => m.id === parse<Sent>(sent).person.id);
+    expect(asks(await message()), 'в сообщении с файлами нет вопроса').toBe(true);
+
+    expect(await refusal(answer(peer, [work[0]!.id], 'work')), 'о чужом файле ответил посторонний').toEqual({ status: 404, error: 'not-found' });
+    expect(await askedNow(work[0]!.id), 'чужой ответ засчитан').toBe(true);
+    const share = await giveAccess(author, own.id, peerId);
+    expect(share.status, 'личным файлом поделились в обход вопроса').toBe(403);
+    expect((await putVisibility(author, own.id, 'public')).status, 'личному файлу сменили видимость в обход вопроса').toBe(403);
+
+    const said = await answer(author, work.map((f) => f.id), 'work');
+    expect(said.status, `ответ «рабочее» не принят (${said.text.slice(0, 200)})`).toBeLessThan(300);
+    expect((await answer(author, [own.id], 'personal')).status, 'ответ «личное» не принят').toBeLessThan(300);
+    expect(asks(await message()), 'после ответа вопрос в сообщении остался').toBe(false);
+    for (const f of work) {
+      expect(await askedNow(f.id), 'после ответа спрашивают снова').toBe(false);
+      expect(await statusFor(master, f.id), 'рабочий файл закрыт от Мастера').toBe(200);
+      expect((await readContent(master, f.id)).status, 'рабочий файл Мастеру не скачать').toBe(200);
+      expect(await statusFor(peer, f.id), 'рабочий файл открыт коллеге без доступа').not.toBe(200);
+    }
+    expect(await askedNow(own.id), 'после «личное» спрашивают снова').toBe(false);
+    expect(await askedNow(silent.id), 'вопрос без ответа пропал').toBe(true);
+    for (const f of [own, silent]) for (const [who, reader] of [['Мастеру', master], ['коллеге', peer]] as const) expect(await statusFor(reader, f.id), `личный файл открыт ${who}`).toBe(404);
+
+    const repeat = await answer(author, [work[0]!.id], 'personal');
+    expect(repeat.status, 'ответ «рабочее» отменён').toBe(409);
+    expect(parse<{ error?: string }>(repeat).error, 'не сказано, что ответ уже дан').toBe('answered');
+    expect(await statusFor(master, work[0]!.id), 'повторный ответ закрыл рабочий файл').toBe(200);
+  });
+});
+
+test('Т05.31: автор забрал доступ у последнего коллеги — Система предлагает вернуть «личное», чат закрыт от коллеги, но не от Мастера; личным он становится, только когда автор вернёт «личное»', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId }) => {
+    const chat = await chatWithHistory(author);
+    const said = needsConfirm(await giveAccess(author, chat.chatId, peerId), 'hidden', 'поделиться');
+    expect((await giveAccess(author, chat.chatId, peerId, { confirm: said.confirm })).status, 'с подтверждением не поделились').toBe(204);
+    await expectWholeHistory(peer, chat, 'коллега');
+
+    const taken = await browserFetch(author, `${sharedThing(chat.chatId)}/access/${peerId}`, { method: 'DELETE' });
+    expect(taken.status, `автор не забрал доступ или нет предложения вернуть «личное» (${taken.text.slice(0, 200)})`).toBe(200);
+    expect(parse<{ offer?: string }>(taken).offer, 'доступ забран у последнего, а вернуть «личное» не предложено').toBe('personal');
+    await expectShut(peer, chat.chatId, 'коллега без доступа');
+    await expectWholeHistory(master, chat, 'Мастер после того, как доступ забрали');
+
+    expect((await putVisibility(author, chat.chatId, 'personal')).status, 'автор не вернул «личное»').toBe(200);
+    await expectShut(master, chat.chatId, 'Мастер после возврата');
+    await expectWholeHistory(author, chat, 'автор после возврата');
+  });
+});
+
+test('Т05.32, Т16.51, Т16.52: в чате, которым поделились, файл с ответом «личное» и файл без ответа закрыты от коллеги и Мастера, а на их месте видно, что файл был; рабочий файл Мастеру открыт, автору открыты все', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId }) => {
+    const chatId = await createChatApi(author);
+    const upload = (name: string) => uploadOk(author, chatId, `${name} ${rand()}.txt`, Buffer.from(`содержимое ${rand()}`));
+    const [own, silent, work] = [await upload('Дневник'), await upload('Заметка'), await upload('Смета')];
+    const answer = (id: string, value: string) => browserFetch(author, '/api/files/origin', { method: 'POST', ...json({ ids: [id], answer: value }) });
+    expect((await answer(own.id, 'personal')).status, 'ответ «личное» не принят').toBeLessThan(300);
+    expect((await answer(work.id, 'work')).status, 'ответ «рабочее» не принят').toBeLessThan(300);
+    const sentIds = [];
+    for (const f of [own, silent, work]) {
+      const sent = await sendFiles(author, chatId, 'посмотри', [f.id]);
+      expect(sent.status, `сообщение с файлом не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
+      expect((await waitAgent(author, chatId, parse<Sent>(sent).agent.id)).status, 'ответ не завершён').toBe('done');
+      sentIds.push(parse<Sent>(sent).person.id);
+    }
+    const said = needsConfirm(await giveAccess(author, chatId, peerId), 'hidden', 'поделиться');
+    expect((await giveAccess(author, chatId, peerId, { confirm: said.confirm })).status, 'с подтверждением не поделились').toBe(204);
+
+    for (const [who, reader] of [['коллега', peer], ['Мастер', master]] as const) {
+      const seen = await readAllMessages(reader, chatId);
+      for (const id of sentIds) {
+        const message = seen.find((m) => m.id === id);
+        expect(textOf(message!), `${who}: сообщение с файлом не читается`).toBe('посмотри');
+        const files = (message!.parts ?? []).filter((p) => p.type !== 'text');
+        if (id === sentIds[2]) expect(files.map((p) => p.type), `${who}: рабочий файл показан как личный`).toEqual(['file']);
+        else expect(files, `${who}: на месте личного файла не только отметка о нём`).toEqual([{ type: 'personal-file' }]);
+      }
+      for (const [what, f] of [['с ответом «личное»', own], ['без ответа', silent]] as const) {
+        expect((await browserFetch(reader, fileApi(f.id))).status, `${who}: открылась карточка файла ${what}`).toBe(404);
+        expect((await readContent(reader, f.id)).status, `${who}: скачался файл ${what}`).toBe(404);
+      }
+    }
+    expect((await readContent(master, work.id)).status, 'рабочий файл Мастеру не скачать').toBe(200);
+    // То же, когда чату сменили видимость.
+    const wide = needsConfirm(await putVisibility(author, chatId, 'public'), 'public', '«публичное»');
+    expect(wide.personalFiles, 'не сказано, сколько личных файлов останется закрытыми').toBe(2);
+    expect((await putVisibility(author, chatId, 'public', { confirm: wide.confirm })).status, 'с подтверждением чат не стал публичным').toBe(200);
+    for (const f of [own, silent]) expect((await readContent(peer, f.id)).status, 'в публичном чате личный файл открыт коллеге').toBe(404);
+    for (const f of [own, silent, work]) expect((await readContent(author, f.id)).status, 'автору его файл не открыть').toBe(200);
+  });
+});
+
+test('Т05.34, Т05.35, Т05.36: переводя чат в «публичное», человек сам выбирает, что открыть; «только новое» — прежнего не видят ни коллега, ни Мастер; открыть прежнее можно позже, с новым подтверждением', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withChatCast(page, browser, async ({ master, author, peer }) => {
+    const chat = await chatWithHistory(author);
+    const said = async (reader: Page, who: string) => {
+      const res = await messagesPage(reader, chat.chatId, 'limit=50');
+      expect(res.status, `${who}: публичный чат не читается (${res.text.slice(0, 200)})`).toBe(200);
+      for (const word of [chat.first, chat.last]) expect(res.text.includes(word), `${who}: видно прежнее`).toBe(false);
+      return parse<{ messages: Message[] }>(res).messages.filter((m) => m.role === 'person').map(textOf);
+    };
+    const unchosen = await putVisibility(author, chat.chatId, 'public', { history: undefined });
+    expect(unchosen.status, `без выбора «что открыть» не остановлено (${unchosen.text.slice(0, 200)})`).toBe(409);
+    expect(parse<NeedsConfirm>(unchosen), 'без выбора дана строка подтверждения').toMatchObject({ error: 'confirm-required', history: null, confirm: null });
+    await expectShut(peer, chat.chatId, 'коллега до выбора');
+
+    const all = needsConfirm(await putVisibility(author, chat.chatId, 'public'), 'public', 'вся переписка');
+    const fresh = needsConfirm(await putVisibility(author, chat.chatId, 'public', { history: 'new', confirm: all.confirm }), 'public', '«только новое» со строкой от всей переписки');
+    expect(fresh, 'не сказано, что прежнее не откроется').toMatchObject({ history: 'new', messages: 0 });
+    expect((await putVisibility(author, chat.chatId, 'public', { history: 'new', confirm: fresh.confirm })).status, 'с подтверждением чат не стал публичным').toBe(200);
+    for (const [who, reader] of [['коллега', peer], ['Мастер', master]] as const) expect(await said(reader, who), `${who}: до новых сообщений что-то видно`).toEqual([]);
+
+    const later = `новое zq${rand()}`;
+    await sendForId(author, chat.chatId, later);
+    for (const [who, reader] of [['коллега', peer], ['Мастер', master]] as const) expect(await said(reader, who), `${who}: не видно написанного после`).toEqual([later]);
+
+    const old = needsConfirm(await putVisibility(author, chat.chatId, 'public'), 'public', 'открыть прежнее позже');
+    await said(peer, 'коллега до нового подтверждения');
+    expect((await putVisibility(author, chat.chatId, 'public', { confirm: old.confirm })).status, 'прежнее с подтверждением не открылось').toBe(200);
+    for (const [who, reader] of [['коллега', peer], ['Мастер', master], ['автор', author]] as const) {
+      const res = await messagesPage(reader, chat.chatId, 'limit=50');
+      expect(parse<{ messages: Message[] }>(res).messages.reverse().filter((m) => m.role === 'person').map(textOf), `${who}: переписка открыта не целиком`).toEqual([chat.first, chat.last, later]);
+    }
+  });
+});
+
+// Ответы, закрытые от читающих (Т05.33, Т05.39, Т05.43): выбор «обычно» (read, стоит сам) или «строго» (any). Договор — #290,
+// 7992178103; правила — там же, 7990503198, 7991247544, 7991399388. Закрыт первый ответ с закрытой опорой и все ответы агента
+// после него; слова человека видны; считается для каждого читателя. Запись об опоре снять запросом нельзя, поэтому ответы без
+// неё — тест разработчика; как и коллега, который пишет в чужой чат (Т05.08, этап 9).
+
+type HideNumbers = { hide?: string | null; answers?: { total?: number; hidden?: { read?: number; any?: number }; unknown?: number }; mentioned?: { chats?: number; files?: number } };
+const CLOSED_ANSWER = [{ type: 'closed-answer' }];
+const setHide = (page: Page, id: string, hide: string, extra: Record<string, unknown> = {}) => browserFetch(page, sharedThing(id), { method: 'PATCH', ...json({ hide, ...extra }) });
+const hideOf = async (page: Page, chatId: string) => parse<{ chat: { hide?: string | null } }>(await browserFetch(page, `${CHATS_API}/${chatId}`)).chat.hide;
+
+/** Какие ответы агента закрыты читающему — по порядку; у закрытого ни модели, ни причины, ни сведений о файлах. */
+async function closedFor(reader: Page, chatId: string, who: string): Promise<boolean[]> {
+  return agentReplies(await readAllMessages(reader, chatId)).map((m: Message & { filesUnread?: unknown[] }) => {
+    const shut = JSON.stringify(m.parts) === JSON.stringify(CLOSED_ANSWER);
+    if (!shut) expect(textOf(m), `${who}: незакрытый ответ пуст`).not.toBe('');
+    else expect({ reason: m.errorReason ?? null, unread: m.filesUnread ?? [] }, `${who}: у закрытого ответа видна причина или файлы`).toEqual({ reason: null, unread: [] });
+    return shut;
+  });
+}
+
+/** Два личных чата автора: other — источник; chat — три вопроса, на втором агент открывает other инструментом. */
+async function chatOverChat(author: Page, connId: string): Promise<{ chatId: string; otherId: string; asked: string[]; secret: string }> {
+  const [word, secret] = [`zq${rand()}`, `zq${rand()}`];
+  const otherId = await createChatApi(author);
+  await sendForId(author, otherId, `Разговор про ${word}`);
+  const named = await browserFetch(author, sharedThing(otherId), { method: 'PATCH', ...json({ title: `Личное ${word}` }) });
+  expect(named.status, `подготовка: чат не переименован (${named.text.slice(0, 200)})`).toBe(200);
+  const chatId = await createChatApi(author);
+  expect((await putChatModel(author, chatId, connId, GPT_STUB)).status, 'подготовка: модель с инструментами не выбрана').toBe(200);
+  const asked = [`Что известно про ${word}?`, `Открой запись ${rand()}`, `Спасибо ${rand()}`];
+  const since = stubA.completions().length;
+  await sendForId(author, chatId, asked[0]!);
+  expect(answerCalls(stubA, since)[0]?.raw.includes(`chat:${otherId}`), 'подготовка: строки о другом личном чате нет в первом запросе').toBe(true);
+  stubA.queueToolCalls([{ name: 'get_record', args: { id: `chat:${otherId}` } }], `Там сказано ${secret}`);
+  await sendForId(author, chatId, asked[1]!);
+  await sendForId(author, chatId, asked[2]!);
+  return { chatId, otherId, asked, secret };
+}
+
+test('Т05.39, Т05.43, Т05.40: при открытии личного чата закрыты ответ, для которого агент читал другой личный чат, и все ответы после него, а слова человека видны; «строго» закрывает и ответ со строкой о нём; числа названы до подтверждения, поиск закрытого не находит', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const { chatId, asked, secret } = await chatOverChat(author, connId);
+    expect(await hideOf(author, chatId), 'у личного чата уже стоит выбор').toBeNull();
+    const usual = needsConfirm(await giveAccess(author, chatId, peerId), 'hidden', 'поделиться') as HideNumbers & { confirm: string };
+    expect(usual, 'не названы числа закрытых ответов').toMatchObject({ hide: 'read', answers: { total: 3, hidden: { read: 2, any: 3 }, unknown: 0 } });
+    expect(usual.mentioned?.chats, 'не сказано, о скольких личных чатах останется строка').toBeGreaterThanOrEqual(1);
+    const strict = needsConfirm(await giveAccess(author, chatId, peerId, { hide: 'any', confirm: usual.confirm }), 'hidden', '«строго» со строкой от «обычно»') as HideNumbers;
+    expect(strict.hide, 'предупреждение не о выбранном способе').toBe('any');
+    expect((await giveAccess(author, chatId, peerId, { hide: 'иначе' })).status, 'принят неизвестный способ').toBe(400);
+    await expectShut(peer, chatId, 'коллега до подтверждения');
+
+    expect((await giveAccess(author, chatId, peerId, { confirm: usual.confirm })).status, 'с подтверждением не поделились').toBe(204);
+    for (const [who, reader] of [['коллега', peer], ['Мастер', master]] as const) {
+      expect(await closedFor(reader, chatId, who), `${who}: закрыты не второй и третий ответы`).toEqual([false, true, true]);
+      const all = await messagesPage(reader, chatId, 'limit=50');
+      expect(all.text.includes(secret), `${who}: текст закрытого ответа в ответе сервера`).toBe(false);
+      expect((await readAllMessages(reader, chatId)).filter((m) => m.role === 'person').map(textOf), `${who}: слова человека видны не все`).toEqual(asked);
+    }
+    expect(await closedFor(author, chatId, 'автор'), 'автору закрыт его ответ').toEqual([false, false, false]);
+    expect(await hideOf(author, chatId), 'автору не показан стоящий способ').toBe('read');
+    expect((await hideOf(peer, chatId)) ?? null, 'способ виден коллеге').toBeNull();
+
+    // Ответ, написанный после открытия, судится по правилу общего чата (решение 23.12 18:35Z, #393 8004264276): его
+    // проверяют тесты 5.27. Здесь он не должен ни открыть прежние ответы, ни отдать текст закрытого.
+    const later = `Ещё вопрос zq${rand()}`;
+    await sendForId(author, chatId, later);
+    const before = async (what: string) => (await closedFor(peer, chatId, what)).slice(0, 3);
+    expect(await before('коллега'), 'новый ответ открыл прежние закрытые').toEqual([false, true, true]);
+    expect((await messagesPage(peer, chatId, 'limit=50')).text.includes(secret), 'с новым ответом коллеге ушёл текст закрытого').toBe(false);
+
+    // Поиск: слова человека коллега находит, закрытый ответ — нет (Т05.40).
+    const found = async (who: Page, q: string) => {
+      const res = await browserFetch(who, `/api/base?type=message&q=${encodeURIComponent(q)}`);
+      expect(res.status, `поиск не ответил (${res.text.slice(0, 200)})`).toBe(200);
+      return parse<{ items: Array<{ chatId?: string; role?: string }> }>(res).items.filter((i) => i.chatId === chatId).map((i) => i.role);
+    };
+    expect(await found(peer, later.split(' ').at(-1)!), 'коллега не находит открытые ему слова человека').toContain('person');
+    expect(await found(author, secret), 'автор не находит свой ответ').toContain('agent');
+    expect(await found(peer, secret), 'поиск отдал коллеге закрытый ответ').toEqual([]);
+
+    // Сменить способ: строже — сразу, мягче — снова с предупреждением.
+    const harder = await setHide(author, chatId, 'any');
+    expect(harder.status, `«строго» не поставлено сразу (${harder.text.slice(0, 200)})`).toBe(200);
+    expect(await before('коллега'), '«строго»: первый ответ со строкой о личном чате открыт').toEqual([true, true, true]);
+    expect(await refusal(setHide(peer, chatId, 'read')), 'способ сменил не автор').toEqual({ status: 403, error: 'forbidden' });
+    const softer = await setHide(author, chatId, 'read');
+    expect(softer.status, 'возврат к «обычно» прошёл без предупреждения').toBe(409);
+    expect(await hideOf(author, chatId), 'без подтверждения способ сменился').toBe('any');
+    expect((await setHide(author, chatId, 'read', { confirm: parse<NeedsConfirm>(softer).confirm })).status, 'с подтверждением «обычно» не поставлено').toBe(200);
+    expect(await before('коллега'), 'после возврата к «обычно»').toEqual([false, true, true]);
+  });
+});
+
+test('Т05.39, Т05.43: закрытое считается для каждого читающего — кому открыт и чат-источник, тот видит ответы; новый человек в уже открытом чате снова требует подтверждения с числами для него', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const { chatId, otherId } = await chatOverChat(author, connId);
+    // Оба чата открыты Мастеру: источник для него не закрыт.
+    for (const id of [otherId, chatId]) {
+      const said = needsConfirm(await putVisibility(author, id, 'hidden'), 'hidden', '«скрытое»') as HideNumbers & { confirm: string };
+      if (id === chatId) expect(said.answers, 'источник открыт всем, кому открывают чат, а ответы названы закрытыми').toMatchObject({ total: 3, hidden: { read: 0 }, unknown: 0 });
+      expect((await putVisibility(author, id, 'hidden', { confirm: said.confirm })).status, 'с подтверждением видимость не сменилась').toBe(200);
+    }
+    expect(await closedFor(master, chatId, 'Мастер'), 'Мастеру источник открыт, а ответы закрыты').toEqual([false, false, false]);
+
+    const forPeer = needsConfirm(await giveAccess(author, chatId, peerId), 'hidden', 'новый человек в открытом чате') as HideNumbers & { confirm: string };
+    expect(forPeer.answers, 'числа не для нового человека').toMatchObject({ total: 3, hidden: { read: 2 }, unknown: 0 });
+    await expectShut(peer, chatId, 'коллега до подтверждения');
+    expect((await giveAccess(author, chatId, peerId, { confirm: forPeer.confirm })).status, 'с подтверждением не поделились').toBe(204);
+    expect(await closedFor(peer, chatId, 'коллега'), 'коллеге источник закрыт, а ответы открыты').toEqual([false, true, true]);
+    expect(await closedFor(master, chatId, 'Мастер'), 'из-за нового человека ответы закрылись Мастеру').toEqual([false, false, false]);
+
+    // Источник открыли и коллеге — закрывать от него больше нечего.
+    const given = await giveAccess(author, otherId, peerId);
+    const accepted = given.status === 409 ? await giveAccess(author, otherId, peerId, { confirm: parse<NeedsConfirm>(given).confirm }) : given;
+    expect(accepted.status, `источник коллеге не открыт (${accepted.text.slice(0, 200)})`).toBe(204);
+    expect(await closedFor(peer, chatId, 'коллега'), 'источник открыт и коллеге, а ответы закрыты').toEqual([false, false, false]);
+  });
+});
+
+test('Т05.33, Т05.43: ответ, для которого агент получил личный файл, и все ответы после него закрыты и при «обычно»; ответ до него и слова человека открыты, на месте файла — отметка', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withChatCast(page, browser, async ({ master, author, peer }) => {
+    const chatId = await createChatApi(author);
+    const word = `zq${rand()}`;
+    // Опорой ответа Система считает все файлы, что к нему уже были в чате, поэтому файл появляется после первого ответа.
+    await sendForId(author, chatId, 'До файла');
+    const file = await uploadOk(author, chatId, `Дневник ${rand()}.txt`, Buffer.from(`содержимое ${word}`));
+    await expect.poll(async () => parse<{ state?: string }>(await browserFetch(author, fileApi(file.id))).state, { message: 'подготовка: файл не обработан', timeout: 60_000 }).toBe('ready');
+    const since = stubA.completions().length;
+    const sent = await sendFiles(author, chatId, 'Что в файле?', [file.id]);
+    expect(sent.status, `сообщение с файлом не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
+    expect((await waitAgent(author, chatId, parse<Sent>(sent).agent.id)).status, 'ответ не завершён').toBe('done');
+    expect(answerCalls(stubA, since)[0]?.raw.includes(word), 'подготовка: текст файла модели не ушёл').toBe(true);
+    await sendForId(author, chatId, 'После файла');
+
+    const said = needsConfirm(await putVisibility(author, chatId, 'public'), 'public', '«публичное»') as HideNumbers & { confirm: string };
+    expect(said, 'не названы числа закрытых ответов').toMatchObject({ hide: 'read', personalFiles: 1, answers: { total: 3, hidden: { read: 2 }, unknown: 0 } });
+    expect((await putVisibility(author, chatId, 'public', { confirm: said.confirm })).status, 'с подтверждением чат не стал публичным').toBe(200);
+    for (const [who, reader] of [['коллега', peer], ['Мастер', master]] as const) {
+      expect(await closedFor(reader, chatId, who), `${who}: закрыты не второй и третий ответы`).toEqual([false, true, true]);
+      const people = (await readAllMessages(reader, chatId)).filter((m) => m.role === 'person');
+      expect(people.map(textOf), `${who}: слова человека видны не все`).toEqual(['До файла', 'Что в файле?', 'После файла']);
+      expect((people[1]!.parts ?? []).filter((p) => p.type !== 'text'), `${who}: на месте файла не отметка`).toEqual([{ type: 'personal-file' }]);
+    }
+    expect(await closedFor(author, chatId, 'автор'), 'автору закрыт его ответ').toEqual([false, false, false]);
+  });
 });
