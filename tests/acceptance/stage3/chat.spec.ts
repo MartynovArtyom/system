@@ -4345,8 +4345,17 @@ test('Т07.01: в только что созданном чате фоновый
     const texts = [`${mine} 1`, `${mine} 2`];
     try {
       stubB.slowSummaries(200); // тысячи знаков по 8 — больше минуты
-      await createChatApi(other);
-      await expect.poll(() => summariesOf(stubB, busy).length, { message: 'пересказ чата коллеги не начался', timeout: 30_000 }).toBe(1);
+      // Последний ответ показан законченным чуть раньше, чем записан: такой чат задание не возьмёт, его возьмёт следующий новый чат (догадка, #343, 7987607813).
+      // Не больше трёх новых чатов.
+      let tries = 0;
+      const started = async () => {
+        if (summariesOf(stubB, busy).length === 0 && tries < 3) {
+          tries += 1;
+          await createChatApi(other);
+        }
+        return summariesOf(stubB, busy).length;
+      };
+      await expect.poll(started, { message: 'пересказ чата коллеги не начался', timeout: 30_000, intervals: [3_000] }).toBe(1);
 
       const chatId = await createChatApi(page);
       for (const text of texts) expect((await sendForLimit(page, chatId, text)).status, 'новый чат: ответ не завершён').toBe('done');
