@@ -34,6 +34,8 @@ import {
   type ChatSummary,
   type FilePart,
   type IndexCandidate,
+  type JobQueue,
+  type JobRun,
   type JournalActor,
   type Memory,
   type MemoryReader,
@@ -45,6 +47,7 @@ import {
 import {
   CHAT_LIMITS,
   createChatRoutes,
+  definePreviousChatsJob,
   interruptLeftovers,
   textOf,
   WATCH_GRACE_MS,
@@ -55,6 +58,7 @@ import {
   type ModelGateway,
   type ModelRequest,
   type PickResult,
+  type PreviousChatsData,
   type SpendEntry,
 } from './chats.js';
 import type { ChatFiles } from './files.js';
@@ -1592,6 +1596,8 @@ class FakeMemory implements Memory {
 }
 /** Кому поставлено задание пересказа прежних чатов (3.25). */
 let queued: string[] = [];
+/** Времена новых чатов из этих заданий (3.29). */
+let sinces: Date[] = [];
 
 let memory: FakeMemory;
 /** На сколько часы сервера впереди настоящих (withMemory): длинная переписка не упирается в 30 отправок в минуту. */
@@ -1601,9 +1607,10 @@ let ahead = 0;
 async function withMemory(): Promise<void> {
   memory = new FakeMemory();
   queued = [];
+  sinces = [];
   ahead = 0;
   await new Promise<void>((r) => server.close(() => r()));
-  chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, memory, queuePrevious: async (a) => void queued.push(a.id), now: () => Date.now() + ahead, pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
+  chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, memory, queuePrevious: async (a, since) => void (queued.push(a.id), sinces.push(since)), now: () => Date.now() + ahead, pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
   server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -1648,12 +1655,67 @@ async function seedLong(chatId: string, count: number, size: number, fact: strin
 describe('прежние чаты и один пересказ за раз (3.25; Т05.24, Т07.01)', () => {
   beforeEach(withMemory);
   const stop = async (chatId: string) => expect((await post(ALICE, `/api/chats/${chatId}/stop`, {})).status).toBe(200);
-  const runPrevious = () => chats.summarizePrevious(ALICE_ACTOR, new AbortController().signal);
+  /** since — когда создан новый чат; обычно позже всего, что написано. */
+  const runPrevious = (since = new Date(Date.now() + 1_000)) => chats.summarizePrevious(ALICE_ACTOR, since, new AbortController().signal);
   const summaryRequests = () => models.requests.filter((q) => q.system.includes(SUMMARY_MARK));
   const until = async (ready: () => boolean) => {
     for (let i = 0; i < 200 && !ready(); i++) await sleep(5);
     expect(ready()).toBe(true);
   };
+
+  it('задание опоздало (3.29): новый чат и прежний, который продолжили, не пересказываются — ни до начала, ни посреди задания; нетронутый — да', async () => {
+    const untouched = await claudeChat();
+    await seedLong(untouched, PREVIOUS_CHATS.minMessages, 100, 'нетронутый');
+    const later = await claudeChat();
+    await seedLong(later, PREVIOUS_CHATS.minMessages, 100, 'продолжат посреди задания');
+    const continued = await claudeChat();
+    await seedLong(continued, PREVIOUS_CHATS.minMessages, 100, 'продолжили до задания');
+    await sleep(5);
+    const fresh = await claudeChat();
+    const createdAt = (id: string): Date => must(store.chats.find((c) => c.id === id)).createdAt;
+    // Задание одно на человека: его поставил второй чат — первый, у которого были прежние.
+    expect(sinces).toEqual([createdAt(later)]);
+    const since = createdAt(fresh);
+    await seedLong(fresh, PREVIOUS_CHATS.minMessages, 100, 'новый чат');
+    await seedLong(continued, 1, 100, 'ещё вопрос');
+    // Очередь чатов — от последних: пока идёт первый запрос, человек пишет в следующий.
+    const order = memory.chatsToSummarize.bind(memory);
+    memory.chatsToSummarize = async (...a) => (await order(...a)).sort((x, y) => Number(x === later) - Number(y === later));
+    const put = memory.putSummary.bind(memory);
+    memory.putSummary = async (...a) => {
+      await seedLong(later, 1, 100, 'пишу сюда');
+      return put(...a);
+    };
+    await runPrevious(since);
+    expect(memory.puts.map((x) => x.chatId)).toEqual([untouched]);
+    expect(summaryRequests()).toHaveLength(1);
+    expect(models.recorded).toHaveLength(1);
+  });
+
+  it('задание ещё ждёт, а человек создал следующий чат: прежним становится и тот, что был новым (3.29)', async () => {
+    const first = await claudeChat();
+    await seedLong(first, PREVIOUS_CHATS.minMessages, 100, 'первый');
+    const second = await claudeChat();
+    await seedLong(second, PREVIOUS_CHATS.minMessages, 100, 'второй');
+    await sleep(5);
+    await claudeChat();
+    expect(queued).toEqual(['alice']);
+    await runPrevious(must(sinces[0]));
+    expect(memory.puts.map((x) => x.chatId).sort()).toEqual([first, second].sort());
+  });
+
+  it('задание из очереди несёт время нового чата; без него (поставлено прежней версией) запросов нет (3.29)', async () => {
+    let handler: ((run: JobRun<PreviousChatsData>) => Promise<void>) | undefined;
+    definePreviousChatsJob({ define: (d: { handler: typeof handler }) => void (handler = d.handler) } as unknown as JobQueue, async () => chats);
+    const chatId = await claudeChat();
+    await seedLong(chatId, PREVIOUS_CHATS.minMessages, 100, 'поставщик — Nordwind');
+    const run = (data: PreviousChatsData) => must(handler)({ data, actor: { kind: 'person', ...ALICE_ACTOR }, signal: new AbortController().signal } as unknown as JobRun<PreviousChatsData>);
+    await run({});
+    await run({ since: 'не время' });
+    expect(models.requests).toEqual([]);
+    await run({ since: new Date(Date.now() + 1_000).toISOString() });
+    expect(summaryRequests()).toHaveLength(1);
+  });
 
   it('новый чат: задание одно на человека и только если есть что пересказать', async () => {
     const first = await claudeChat();
