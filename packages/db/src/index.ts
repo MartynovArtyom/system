@@ -263,6 +263,7 @@ export {
   type MessageCut,
   type MessageLimit,
   type MessageOutcome,
+  type NotAccepted,
   type MessageStatus,
   type ModelChoiceInput,
   type ModelProvider,
@@ -306,8 +307,9 @@ export {
   type MemoryResult,
 } from './memory.js';
 export type { AnswerSource, SourceVia } from './answer-sources.js';
+export { describeRead, isRead, mergeRead, UNSTATED_IS_WHOLE, type FileRead, type ReadNeed } from './task-reading.js';
 export { FINISHED_PAGE, TASK_FORMAT_VERSION, type FinishedTasks, type ChatTask, type TaskChange, type TaskChangeResult, type Tasks } from './tasks.js';
-export { applyTaskChanges, currentPath, mayAct, namedTasks, parseTaskRef, TASK_LIMITS, TASK_STATUSES, TaskRefused, type TaskDoc, type TaskItem, type TaskRefusal, type TaskStatus } from './task-rules.js';
+export { acceptClosed, applyTaskChanges, currentPath, duringAnswer, mayAct, namedTasks, parseTaskRef, TASK_LIMITS, TASK_STATUSES, TaskRefused, unreadMaterials, untilAccepted, withRead, type TaskRead, type TaskDoc, type TaskItem, type TaskRefusal, type TaskStatus } from './task-rules.js';
 export {
   createPersonalKeys,
   PersonalClosedError,

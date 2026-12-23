@@ -10,10 +10,14 @@ import { buildRequest, FILE_IS_DATA, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_NOT_
 import { NO_TASK_AT_WORK, TASK_CALLS_PER_ANSWER, TOO_MANY_TASK_CALLS } from './task.js';
 import { COMPRESS, PREVIOUS_CHATS, RECORD_NOT_FOUND, TOOL_ROUNDS, windowStart } from './memory.js';
 import {
+  acceptClosed,
   applyTaskChanges,
+  duringAnswer,
   namedTasks,
   PersonalClosedError,
   TaskRefused,
+  untilAccepted,
+  withRead,
   type ChatTask,
   type TaskChange,
   type TaskDoc,
@@ -23,6 +27,7 @@ import {
   type AgentPatch,
   type JsonValue,
   type NewAgent,
+  type NotAccepted,
   type Chat,
   type ChatError,
   type ChatMessage,
@@ -71,6 +76,7 @@ import {
   type SpendEntry,
 } from './chats.js';
 import type { ChatFiles } from './files.js';
+import { REDO_MAX, type AnswerCheck } from './redo.js';
 import { stubWhoAmI } from './whoami-stub.test.js';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
@@ -332,6 +338,12 @@ class FakeStore implements Chats {
   }
 }
 
+/** Что ответит модель на один запрос. */
+interface Script {
+  chunks: string[];
+  end: ModelEvent | null;
+}
+
 /** Поставщик-сценарий: куски с паузой; слушает signal; записывает запросы и обрывы. */
 class FakeModels implements ModelGateway {
   pickError: 'no-connection' | 'no-model' | null = null;
@@ -414,11 +426,11 @@ class FakeModels implements ModelGateway {
     this.recorded.push(entry);
   }
   /** Сценарий по запросам (3.13): каждый запрос берёт следующий; кончились — chunks и end. */
-  scripts: ((request: ModelRequest) => { chunks: string[]; end: ModelEvent | null })[] = [];
+  scripts: ((request: ModelRequest) => Script | Promise<Script>)[] = [];
   private async *stream(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent> {
     this.requests.push(request);
     signal.addEventListener('abort', () => this.aborted++);
-    const script = this.scripts.shift()?.(request);
+    const script = await this.scripts.shift()?.(request);
     const chunks = script ? script.chunks : this.chunks;
     const end = script ? script.end : this.end;
     try {
@@ -687,7 +699,7 @@ describe('Т11.04, Т08.22: чужой чат отвечает как несущ
         { type: 'tool-result', callId: 't1', isError: false, parts: [{ type: 'text', text: 'чужая память' }] },
         { type: 'text', text: 'ответ' },
       ],
-      outcome: { filesNotSent: ['file-alice'], filesUnread: [{ fileId: 'file-alice', reason: 'kind' }] },
+      outcome: { filesNotSent: ['file-alice'], filesUnread: [{ fileId: 'file-alice', reason: 'kind' }], redone: 1 },
     });
     // Шов открыл переписку Бобу (выдача поимённо): читать можно, писать, следить, останавливать и менять модель — нет.
     const real = { get: store.getChat.bind(store), read: store.readMessages.bind(store) };
@@ -706,7 +718,9 @@ describe('Т11.04, Т08.22: чужой чат отвечает как несущ
     // Какие файлы владельца модель не приняла (5.4), знает только владелец.
     expect(seen.messages.map((m) => m['filesNotSent'])).toEqual([[]]);
     expect(seen.messages.map((m) => m['filesUnread'])).toEqual([[]]);
-    expect(((await page(ALICE)) as typeof seen).messages[0]).toMatchObject({ filesNotSent: ['file-alice'], filesUnread: [{ fileId: 'file-alice', reason: 'kind' }] });
+    // Сколько раз ответ переделан (6.44) — тоже.
+    expect(seen.messages[0]).toMatchObject({ checking: false, redone: 0 });
+    expect(((await page(ALICE)) as typeof seen).messages[0]).toMatchObject({ filesNotSent: ['file-alice'], filesUnread: [{ fileId: 'file-alice', reason: 'kind' }], redone: 1 });
     expect(((await page(ALICE)) as typeof seen).messages[0]?.['parts']).toHaveLength(4);
     // Карточка и лента подряд — одно открытие; своё не пишется.
     expect(store.opened).toEqual([`bob ${chatId}`]);
@@ -3136,11 +3150,14 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
   let before: (() => void) | null;
   let broken: Error | null;
   const changed: TaskChange[] = [];
+  /** Файлы, которые можно назвать материалом. */
+  let liveFiles: string[] = [];
 
-  const view = (chatId: string, numbers?: readonly number[]): ChatTask[] =>
+  const view = (chatId: string, numbers?: readonly number[], answerId = ''): ChatTask[] =>
     [...(kept.get(chatId) ?? new Map<number, { version: number; doc: TaskDoc }>())]
       .filter(([n]) => numbers === undefined || numbers.includes(n))
-      .map(([number, { version, doc }]) => ({
+      .map(([number, t]) => ({ number, version: t.version, doc: duringAnswer(t.doc, answerId) }))
+      .map(({ number, version, doc }) => ({
         number,
         version,
         status: doc.status,
@@ -3156,14 +3173,29 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
       const done = view(chatId).filter((t) => t.status === 'done' && (below === undefined || t.number < below)).reverse();
       return { ok: true, value: { tasks: done.slice(0, 1).map((t) => ({ number: t.number, deliverable: t.doc.deliverable ?? '' })), more: done.length > 1 } };
     },
-    async one(_actor, chatId, number) {
-      return { ok: true, value: view(chatId, [number])[0] ?? null };
+    async one(_actor, chatId, number, answerId) {
+      return { ok: true, value: view(chatId, [number], answerId)[0] ?? null };
     },
     async current(_actor, chatId) {
       if (broken) throw broken;
       const all = view(chatId);
       const last = all.filter((t) => t.status === 'done').at(-1);
       return { ok: true, value: all.filter((t) => t.status !== 'done' || t === last) };
+    },
+    async markRead(_actor, chatId, answerId, seen, reading) {
+      const own = kept.get(chatId) ?? new Map<number, { version: number; doc: TaskDoc }>();
+      const touched = [...own].filter(([n, t]) => t.doc.status !== 'done' && seen.get(n) === t.version && withRead(t.doc.given.materials, reading).some((m, i) => m !== t.doc.given.materials[i]));
+      for (const [n, t] of touched) own.set(n, { version: t.version + 1, doc: { ...t.doc, given: { ...t.doc.given, materials: withRead(t.doc.given.materials, reading) } } });
+      return view(chatId, touched.map(([n]) => n), answerId);
+    },
+    async accept(_actor, chatId, answerId) {
+      const own = kept.get(chatId) ?? new Map<number, { version: number; doc: TaskDoc }>();
+      const done = [...own].flatMap(([n, t]) => {
+        const doc = acceptClosed(t.doc, answerId);
+        return doc === null ? [] : [[n, { version: t.version + 1, doc }] as const];
+      });
+      for (const [n, t] of done) own.set(n, t);
+      return view(chatId, done.map(([n]) => n));
     },
     async change(_actor, chatId, input) {
       if (broken) throw broken;
@@ -3172,18 +3204,19 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
       changed.push(input);
       const own = kept.get(chatId) ?? new Map<number, { version: number; doc: TaskDoc }>();
       const stale = namedTasks(input.changes).filter((n) => own.has(n) && own.get(n)?.version !== input.seen.get(n));
-      if (stale.length > 0) return { ok: false, error: 'changed', value: view(chatId, stale) };
+      if (stale.length > 0) return { ok: false, error: 'changed', value: view(chatId, stale, input.answerId) };
       const m = must(store.messages.find((x) => x.id === input.messageId));
       try {
         const next = applyTaskChanges(new Map([...own].map(([n, t]) => [n, t.doc])), own.size + 1, input.changes, {
           answerId: input.answerId,
           message: { id: m.id, text: textOf(m.parts) },
-          fileIds: new Set(),
+          fileIds: new Set(liveFiles),
+          reading: input.reading,
           answerSeq: must(store.messages.find((x) => x.id === input.answerId)).seq,
         });
-        for (const [n, doc] of next) own.set(n, { version: (own.get(n)?.version ?? 0) + 1, doc });
+        for (const [n, doc] of next) own.set(n, { version: (own.get(n)?.version ?? 0) + 1, doc: untilAccepted(doc, input.answerId) });
         kept.set(chatId, own);
-        return { ok: true, value: view(chatId, [...next.keys()]) };
+        return { ok: true, value: view(chatId, [...next.keys()], input.answerId) };
       } catch (err) {
         if (err instanceof TaskRefused) return { ok: false, error: 'refused', at: err.at, code: err.code, detail: err.detail };
         throw err;
@@ -3196,6 +3229,7 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
     before = null;
     broken = null;
     changed.length = 0;
+    liveFiles = [];
     await new Promise<void>((r) => server.close(() => r()));
     chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, tasks, pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
     server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
@@ -3397,5 +3431,345 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
     await ask(chatId, 'Сделай отчёт');
     expect(must(models.requests[0]).tools).toBeUndefined();
     expect(lastPerson(must(models.requests[0]))).toBe('Сделай отчёт');
+  });
+
+  describe('возврат на переделку и чтение материалов (карточка 6.44; Т07.28, Т07.20)', () => {
+    const F = '33333333-3333-4333-8333-333333333333';
+    const G = '44444444-4444-4444-8444-444444444444';
+    /** Что отдаёт инструмент чтения: файл F — 100 знаков, G не текст. */
+    let inline: Map<string, string>;
+    let pictures: Map<string, AttachmentPart>;
+    let chars: number;
+    /** Пойманы проверкой загрузок (5.8). */
+    let blocked: Set<string>;
+    const files: ChatFiles = {
+      attach: async (_a, _c, ids) => ids.map((id) => ({ type: 'file', fileId: id, name: 'a.txt', mime: id === G ? 'image/png' : 'text/plain', sizeBytes: 100 })),
+      texts: async (_a, _c, parts) => new Map([...inline].filter(([id]) => parts.some((p) => p.fileId === id))),
+      attachments: async (_a, _c, _p, parts) => new Map([...pictures].filter(([id]) => parts.some((p) => p.fileId === id))),
+      run: async (_r, call) => {
+        if (call.id === G) return { text: 'this file has no readable text', kept: 'this file has no readable text', isError: true, chars: 0 };
+        const kept = call.tool === 'read' ? `File: ${call.id}\nCharacters: ${call.offset}-${Math.min(100, call.offset + call.length)} of 100` : `File: ${call.id}\nMatches: 1, more: no`;
+        return { text: `${kept}\n\nтекст`, kept, isError: false, chars };
+      },
+      states: async () => new Map(),
+      caught: async (parts) => new Set(parts.map((p) => p.fileId).filter((id) => blocked.has(id))),
+      checked: async () => undefined,
+    };
+    async function start(extra: { answerChecks?: AnswerCheck[]; showDrafts?: boolean } = {}): Promise<void> {
+      await new Promise<void>((r) => server.close(() => r()));
+      chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, tasks, files, pollWaitMs: POLL_MS, flushMs: FLUSH_MS, ...extra });
+      server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
+      await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+      base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    }
+    beforeEach(async () => {
+      liveFiles = [F, G];
+      inline = new Map();
+      pictures = new Map();
+      blocked = new Set();
+      chars = 10;
+      await start();
+    });
+
+    const readCall = (offset: number, length: number, id = F): MessagePart => ({ type: 'tool-call', id: `r${(calls += 1)}`, name: 'read_file', args: { id, offset, length } });
+    const work = (materials: JsonValue, ...more: string[]) => taskCall({ op: 'open', materials, aim: 'a', deliverable: 'b' }, ...['awaiting-ok', 'working', ...more].map((x) => to('new', x)));
+    const WHOLE: JsonValue = [{ file: F, scope: 'весь', whole: true }];
+    type CheckedMessage = ListedMessage & { notAccepted: NotAccepted[]; checking: boolean; redone: number };
+    async function put(chatId: string, text: string, ids: string[]): Promise<CheckedMessage> {
+      const r = await post(ALICE, `/api/chats/${chatId}/messages`, { text, ...(ids.length > 0 ? { files: ids } : {}) });
+      expect(r.status).toBe(202);
+      const sent = (await r.json()) as Sent;
+      const all = await readAll(chatId, sent.agent.id);
+      await chats.idle();
+      const m = must((await listed(chatId)).find((x) => x.id === sent.agent.id));
+      // Экран, который следил за ответом, видит то же, что записано.
+      expect(all.text).toBe(textOf(m.parts));
+      return m as CheckedMessage;
+    }
+    const stored = (m: { id: string }) => must(store.messages.find((x) => x.id === m.id));
+    const note = (r: ModelRequest): string => textOf(must(r.messages.at(-1)).parts);
+
+    it('не дочитал и отвечает «готово» — вернули с объяснением; дочитал — принято, черновика в ответе нет', async () => {
+      const chatId = await claudeChat();
+      models.scripts = [
+        use(work(WHOLE), readCall(0, 40)),
+        use(taskCall(to('T1', 'done'))),
+        answer('Прочёл, всё хорошо.'),
+        use(readCall(40, 60)),
+        use(taskCall(to('T1', 'done'))),
+        answer('Вот итог.'),
+      ];
+      const m = await put(chatId, 'Прочитай весь', [F]);
+      expect(results(must(models.requests[2]))[0]).toEqual([true, expect.stringContaining('the materials were not read')]);
+      const back = must(models.requests[3]);
+      expect(back.messages.slice(-2).map((x) => x.role)).toEqual(['agent', 'person']);
+      expect(textOf(must(back.messages.at(-2)).parts)).toBe('Прочёл, всё хорошо.');
+      expect(note(back)).toContain('[Message from the System, not from the person]');
+      expect(note(back)).toContain(`Task T1 is not finished: its material was not read as far as the task says (file ${F}: read 0-40 of 100)`);
+      expect(back.tools?.map((t) => t.name)).toContain('read_file');
+      expect(textOf(m.parts)).toBe('Вот итог.');
+      expect([m.status, m.notAccepted, stored(m).outcome]).toEqual(['done', [], { redone: 1 }]);
+      expect(JSON.stringify(stored(m).parts)).not.toMatch(/Прочёл|from the System/);
+      expect(kept.get(chatId)?.get(1)?.doc.status).toBe('done');
+      // Каждый запрос — в расходе, и относится к этому же ответу.
+      expect(models.recorded).toHaveLength(6);
+      expect(new Set(models.recorded.map((e) => e.messageId))).toEqual(new Set([m.id]));
+    });
+
+    it(`не выполнил и после ${REDO_MAX} переделок — ответ остаётся, помечен непринятым`, async () => {
+      const chatId = await claudeChat();
+      models.scripts = [use(work(WHOLE)), answer('раз'), answer('два'), answer('три')];
+      const m = await put(chatId, 'Прочитай весь', [F]);
+      expect(models.requests).toHaveLength(2 + REDO_MAX);
+      expect([textOf(m.parts), m.status, m.notAccepted]).toEqual(['три', 'done', [{ rule: 'not-read' }]]);
+      expect(stored(m).outcome).toEqual({ redone: 2, notAccepted: [{ rule: 'not-read' }] });
+      expect(models.recorded).toHaveLength(4);
+    });
+
+    it('открыл и закрыл одним вызовом, не прочитав: задачи нет, но ответ тоже возвращён', async () => {
+      const chatId = await claudeChat();
+      models.scripts = [use(work(WHOLE, 'done')), answer('Готово.'), use(work(WHOLE), readCall(0, 100)), use(taskCall(to('T1', 'done'))), answer('Теперь готово.')];
+      const m = await put(chatId, 'Прочитай весь', [F]);
+      expect(note(must(models.requests[2]))).toContain('The task you tried to record is not finished');
+      expect([textOf(m.parts), m.notAccepted]).toEqual(['Теперь готово.', []]);
+    });
+
+    it('чтение складывается из ответов; исчерпан предел чтения за ответ — не нарушение', async () => {
+      const chatId = await claudeChat();
+      chars = 100_000;
+      models.scripts = [use(work(WHOLE), readCall(0, 60)), answer('Прочёл часть, продолжу.')];
+      const first = await put(chatId, 'Прочитай весь', [F]);
+      expect(stored(first).outcome ?? null).toBeNull();
+      expect(kept.get(chatId)?.get(1)?.doc.given.materials[0]?.read).toEqual({ spans: [[0, 60]], total: 100 });
+      models.scripts = [use(readCall(60, 40)), use(taskCall(to('T1', 'done'))), answer('Готово.')];
+      const from = models.requests.length;
+      await put(chatId, 'дальше', []);
+      expect(lastPerson(must(models.requests[from]))).toContain('(the whole file); read 0-60 of 100');
+      expect(kept.get(chatId)?.get(1)?.doc.status).toBe('done');
+      expect(models.requests).toHaveLength(from + 3);
+    });
+
+    it('содержимым в запросе — прочитано; поиск — не чтение; файл не открыть или объём не назван — не проверяется', async () => {
+      const run = async (materials: JsonValue, ids: string[], ...parts: MessagePart[]): Promise<string[]> => {
+        const chatId = await claudeChat();
+        models.scripts = [use(...parts, work(materials)), use(taskCall(to('T1', 'done'))), answer('1'), answer('2'), answer('3')];
+        const m = await put(chatId, 'x', ids);
+        models.scripts = [];
+        return m.notAccepted.map((x) => x.rule);
+      };
+      expect(await run(WHOLE, [F], { type: 'tool-call', id: 's1', name: 'search_file', args: { id: F, query: 'x' } })).toEqual(['not-read']);
+      expect(await run([{ file: F, scope: 'сам решай' }], [F])).toEqual([]);
+      expect(await run([{ file: G, scope: 'весь', whole: true }], [G])).toEqual([]);
+      inline.set(F, 'коротко');
+      expect(await run(WHOLE, [F])).toEqual([]);
+    });
+
+    it('пойманный проверкой файл (5.8) прочитать нельзя: ждать его чтения Система не будет, в замечании его нет', async () => {
+      const chatId = await claudeChat();
+      blocked.add(F);
+      models.scripts = [use(work(WHOLE)), use(taskCall(to('T1', 'done'))), answer('Без файла.')];
+      const m = await put(chatId, 'x', [F]);
+      expect([m.notAccepted, m.redone, textOf(m.parts)]).toEqual([[], 0, 'Без файла.']);
+      expect(models.requests).toHaveLength(3);
+      expect(allText(must(models.requests[0]))).not.toContain(F);
+    });
+
+    it('поставщик не принял картинку: прочитанной она не считается, но и ждать её нельзя', async () => {
+      const chatId = await claudeChat();
+      pictures.set(G, { type: 'file', fileId: G, mime: 'image/png', name: 'image.png', data: new Uint8Array([1]) });
+      models.scripts = [() => ({ chunks: [], end: { type: 'error', reason: 'other', filesRefused: true } }), use(work([{ file: G, scope: 'весь', whole: true }], 'done')), answer('Без картинки.')];
+      const m = await put(chatId, 'x', [G]);
+      expect(stored(m).outcome).toEqual({ filesNotSent: [G] });
+      expect(kept.get(chatId)?.get(1)?.doc.given.materials[0]?.read).toBeUndefined();
+    });
+
+    const once = (rule: string, bad: string): AnswerCheck => ({ text }) => (text.includes(bad) ? [{ rule, tell: `Do not write ${bad}.` }] : []);
+
+    it('другая проверка встаёт в тот же возврат (6.8); без нарушений лишних запросов нет', async () => {
+      await start({ answerChecks: [once('no-foo', 'foo')] });
+      const chatId = await claudeChat();
+      models.scripts = [answer('foo'), answer('хорошо')];
+      const m = await put(chatId, 'x', []);
+      expect(note(must(models.requests[1]))).toContain('- Do not write foo.');
+      expect([textOf(m.parts), stored(m).outcome]).toEqual(['хорошо', { redone: 1 }]);
+      expect(models.requests).toHaveLength(2);
+      await put(chatId, 'y', []);
+      expect(models.requests).toHaveLength(3);
+    });
+
+    it('«готово» — только у принятого ответа: на переделке и у непринятого задача и пункт «в работе» (Т07.26)', async () => {
+      await start({ answerChecks: [once('no-foo', 'foo')] });
+      const now = (chatId: string) => must(kept.get(chatId)?.get(1)).doc;
+      const chatId = await claudeChat();
+      const during: string[] = [];
+      models.scripts = [use(work([], 'done')), answer('foo'), () => (during.push(now(chatId).status), { chunks: ['хорошо'], end: DONE })];
+      await put(chatId, 'x', []);
+      // Модель внутри ответа видит закрытое закрытым, а второй раз закрывать не обязана.
+      expect(results(must(models.requests[1]))[0]).toEqual([false, expect.stringContaining('saved: T1 [done]')]);
+      expect([during, now(chatId).status, now(chatId).closingIn]).toEqual([['working'], 'done', undefined]);
+
+      const other = await claudeChat();
+      const from = models.requests.length;
+      models.scripts = [use(work([], 'done')), answer('foo'), answer('foo'), answer('foo')];
+      expect((await put(other, 'x', [])).notAccepted).toEqual([{ rule: 'no-foo' }]);
+      expect(now(other).status).toBe('working');
+      models.scripts = [use(taskCall(to('T1', 'done'))), answer('теперь хорошо')];
+      await put(other, 'ещё раз', []);
+      expect(lastPerson(must(models.requests[from + 4]))).toContain('Task T1 [working]');
+      expect(now(other).status).toBe('done');
+    });
+
+    it.each([
+      ['оборван фильтром', { ...DONE, finish: 'filter' } as ModelEvent],
+      ['отказ поставщика', { type: 'error', reason: 'rate-limited' } as ModelEvent],
+    ])('ответ не проверен (%s) — задача остаётся «в работе»', async (_name, end) => {
+      const chatId = await claudeChat();
+      models.scripts = [use(work([], 'done')), answer('нач', end)];
+      await put(chatId, 'x', []);
+      expect(kept.get(chatId)?.get(1)?.doc.status).toBe('working');
+    });
+
+    it('проверка видит вызовы за весь ответ; нарушение скилла записано со скиллом, версией и признаком, без слов', async () => {
+      const seen: string[][] = [];
+      const skill = { rule: 'skill-sign', skillId: F, version: 2, sign: 0 };
+      await start({
+        answerChecks: [
+          ({ calls }) => {
+            seen.push(calls.map((c) => `${c.name}:${c.ok}`));
+            return [{ ...skill, tell: 'Add a table.' }, { ...skill, tell: 'Add a table.' }];
+          },
+        ],
+      });
+      const chatId = await claudeChat();
+      models.scripts = [use(readCall(0, 10)), answer('1'), use(readCall(0, 10, G)), answer('2'), answer('3')];
+      const m = await put(chatId, 'x', [F]);
+      expect(seen).toEqual([['read_file:true'], ['read_file:true', 'read_file:false'], ['read_file:true', 'read_file:false']]);
+      expect(m.notAccepted).toEqual([skill]);
+      expect(stored(m).outcome).toEqual({ redone: 2, notAccepted: [skill] });
+    });
+
+    it('сделанное не повторяется: в переделке то же действие с теми же данными отклонено', async () => {
+      await start({ answerChecks: [once('no-foo', 'foo')] });
+      const chatId = await claudeChat();
+      const make = (args: { [key: string]: JsonValue }): MessagePart => ({ type: 'tool-call', id: `m${(calls += 1)}`, name: 'create_agent', args });
+      models.scripts = [
+        use(work([]), make({ name: 'Помощник', prompt: 'Помогай.' })),
+        answer('foo'),
+        use(make({ prompt: 'Помогай.', name: 'Помощник' })),
+        answer('Агент создан.'),
+      ];
+      const m = await put(chatId, 'x', []);
+      expect(results(must(models.requests[1]))[1]?.[0]).toBe(false);
+      expect(results(must(models.requests[3])).at(-1)).toEqual([true, expect.stringContaining('already done earlier in this answer')]);
+      expect([textOf(m.parts), m.notAccepted]).toEqual(['Агент создан.', []]);
+    });
+
+    it('оборван по длине: не возвращается, но с нарушением не принят; без нарушения — обычный обрезанный', async () => {
+      await start({ answerChecks: [once('no-foo', 'foo')] });
+      const chatId = await claudeChat();
+      const cut: ModelEvent = { ...DONE, finish: 'max-units' } as ModelEvent;
+      models.scripts = [answer('foo', cut), answer('хорошо', cut)];
+      expect(stored(await put(chatId, 'x', [])).outcome).toEqual({ cut: 'length', notAccepted: [{ rule: 'no-foo' }] });
+      expect(stored(await put(chatId, 'y', [])).outcome).toEqual({ cut: 'length' });
+      expect(models.requests).toHaveLength(2);
+    });
+
+    it('лимит трат кончился — переделки нет: ответ остаётся непринятым', async () => {
+      await start({ answerChecks: [once('no-foo', 'foo')] });
+      const chatId = await claudeChat();
+      models.limit = { amount: 1, period: 'day' };
+      models.scripts = [answer('foo'), answer('хорошо')];
+      const m = await put(chatId, 'x', []);
+      expect([textOf(m.parts), m.status, m.notAccepted]).toEqual(['foo', 'done', [{ rule: 'no-foo' }]]);
+      expect(models.requests).toHaveLength(1);
+      expect(models.recorded).toHaveLength(1);
+    });
+
+    it.each([
+      ['отказ поставщика', { type: 'error', reason: 'rate-limited' } as ModelEvent],
+      ['поток оборвался', null],
+    ])('переделка сорвалась (%s): остаётся черновик, непринятый', async (_name, end) => {
+      await start({ answerChecks: [once('no-foo', 'foo')] });
+      const chatId = await claudeChat();
+      models.scripts = [answer('foo длинный черновик'), answer('нач', end)];
+      const m = await put(chatId, 'x', []);
+      expect([textOf(m.parts), m.status, m.notAccepted]).toEqual(['foo длинный черновик', 'done', [{ rule: 'no-foo' }]]);
+      expect(models.recorded).toHaveLength(2);
+    });
+
+    it('«проверяется» — только пока ответ идёт и есть что проверять; число переделок видно у ответа (Т07.44)', async () => {
+      const chatId = await claudeChat();
+      const marks: unknown[] = [];
+      const look = async () => {
+        const m = must((await listed(chatId)).find((x) => x.status === 'streaming')) as CheckedMessage;
+        // Позиция мимо текущей: ответ приходит сразу, ждать нечего.
+        const u = (await poll(chatId, m.id, 1)) as unknown as { checking: boolean; redone: number };
+        expect([u.checking, u.redone]).toEqual([m.checking, m.redone]);
+        marks.push([m.checking, m.redone]);
+      };
+      /** Поток, посреди которого смотрит экран. */
+      const watched = (text: string) => async () => {
+        await look();
+        return { chunks: [text], end: DONE };
+      };
+      // «Привет»: проверять нечего.
+      models.scripts = [watched('Привет!')];
+      await put(chatId, 'Привет', []);
+      expect(marks).toEqual([[false, 0]]);
+      // Задача с материалом: помечена, когда заведена, и на переделке; закрыта этим же ответом — тоже ещё проверяется.
+      marks.length = 0;
+      models.scripts = [use(work(WHOLE)), watched('Готово.'), use(readCall(0, 100)), use(taskCall(to('T1', 'done'))), watched('Вот итог.')];
+      const m = await put(chatId, 'Прочитай весь', [F]);
+      expect(marks).toEqual([[true, 0], [true, 1]]);
+      expect([m.checking, m.redone]).toEqual([false, 1]);
+      // Сколько читать, не сказано: чтение не проверяется, пометки нет.
+      const loose = await claudeChat();
+      marks.length = 0;
+      models.scripts = [use(work([{ file: F, scope: 'посмотри' }])), answer('Готово.')];
+      expect(await put(loose, 'Посмотри', [F])).toMatchObject({ checking: false, redone: 0 });
+    });
+
+    it('стоп во время переделки — остановлен, больше запросов нет', async () => {
+      await start({ answerChecks: [once('no-foo', 'foo')] });
+      const chatId = await claudeChat();
+      models.scripts = [answer('foo'), () => ({ chunks: ['a', 'b', 'c', 'd', 'e', 'f'], end: DONE })];
+      models.delayMs = 60;
+      const sent = await send(chatId, 'x');
+      while (models.requests.length < 2) await sleep(5);
+      expect((await post(ALICE, `/api/chats/${chatId}/stop`)).status).toBeLessThan(300);
+      await chats.idle();
+      expect(stored(sent.agent)).toMatchObject({ status: 'stopped' });
+      expect(textOf(stored(sent.agent).parts)).not.toContain('foo');
+      expect(models.requests).toHaveLength(2);
+      models.delayMs = 0;
+    });
+
+    it('черновик на экране: виден сразу и заменяется целиком; либо не виден, пока ответ не принят', async () => {
+      for (const showDrafts of [true, false]) {
+        await start({ answerChecks: [once('no-foo', 'foo')], showDrafts });
+        const chatId = await claudeChat();
+        models.requests = [];
+        models.delayMs = 40;
+        models.scripts = [() => ({ chunks: ['foo ', 'раз ', 'два'], end: DONE }), () => ({ chunks: ['хо', 'ро', 'шо'], end: DONE })];
+        const sent = await send(chatId, 'x');
+        const seen: string[] = [];
+        let [text, position] = ['', 0];
+        for (;;) {
+          const u = await poll(chatId, sent.agent.id, position);
+          text = u.reset ? u.text : text + u.text;
+          position = u.position;
+          seen.push(text);
+          if (u.status !== 'streaming') break;
+        }
+        await chats.idle();
+        expect(text).toBe('хорошо');
+        expect(seen.some((x) => x.includes('foo'))).toBe(showDrafts);
+        expect(seen.some((x) => x.includes('foo') && x.includes('хо'))).toBe(false);
+        // Экран отстал и пришёл с позицией показанного черновика — весь текст заново.
+        const late = await poll(chatId, sent.agent.id, 5);
+        if (showDrafts) expect([late.reset, late.text]).toEqual([true, 'хорошо']);
+        models.delayMs = 0;
+      }
+    });
   });
 });

@@ -211,6 +211,17 @@ export interface FileUnread {
   readonly reason: FileUnreadReason;
 }
 
+/**
+ * Что в ответе не выполнено и после переделок (6.44). rule — код правила; у правила скилла (6.8) ещё скилл, его версия и номер
+ * признака в ней. Слов признака здесь нет: итог лежит открыто, а название видно не всем, кто читает ответ.
+ */
+export interface NotAccepted {
+  readonly rule: string;
+  readonly skillId?: string;
+  readonly version?: number;
+  readonly sign?: number;
+}
+
 /** Итог ответа сверх статуса (3.24): cut — у законченного, limit — у отказа limit-reached, filesNotSent и filesUnread — у любого закончившегося. */
 export interface MessageOutcome {
   readonly cut?: MessageCut;
@@ -219,6 +230,10 @@ export interface MessageOutcome {
   readonly filesNotSent?: readonly string[];
   /** Файлы сообщения человека, содержимого которых модель не получила (5.18). */
   readonly filesUnread?: readonly FileUnread[];
+  /** Сколько раз Система вернула ответ на переделку (6.44, Т07.28, Т07.20). */
+  readonly redone?: number;
+  /** Что не выполнено: ответ не принят. */
+  readonly notAccepted?: readonly NotAccepted[];
 }
 
 export interface NewMessage {
@@ -510,16 +525,29 @@ function parseUsage(v: unknown): Usage | null {
 /** Файлов в filesNotSent и в filesUnread: с запасом к пределу вложений одного запроса. */
 const NOT_SENT_MAX = 50;
 
+const whole = (v: unknown, min: number): boolean => Number.isSafeInteger(v) && (v as number) >= min;
+
+/** Версия — только у скилла, признак — только у версии. */
+const isNotAccepted = (v: unknown): v is NotAccepted =>
+  isObject(v) &&
+  onlyKeys(v, ['rule', 'skillId', 'version', 'sign']) &&
+  typeof v['rule'] === 'string' &&
+  /^[a-z][a-z0-9-]{0,63}$/.test(v['rule']) &&
+  (v['skillId'] === undefined ? v['version'] === undefined : typeof v['skillId'] === 'string' && isUuid(v['skillId']) && whole(v['version'], 1)) &&
+  (v['sign'] === undefined || (v['version'] !== undefined && whole(v['sign'], 0)));
+
 /** Итог ответа: только известные поля; пустой — null в значении, негодный — undefined. */
 function parseOutcome(v: unknown): MessageOutcome | null | undefined {
-  if (!isObject(v) || !onlyKeys(v, ['cut', 'limit', 'filesNotSent', 'filesUnread'])) return undefined;
-  const { cut, limit, filesNotSent, filesUnread } = v;
+  if (!isObject(v) || !onlyKeys(v, ['cut', 'limit', 'filesNotSent', 'filesUnread', 'redone', 'notAccepted'])) return undefined;
+  const { cut, limit, filesNotSent, filesUnread, redone, notAccepted } = v;
   if (cut !== undefined && !has(MESSAGE_CUTS, cut)) return undefined;
   if (limit !== undefined && !isLimit(limit)) return undefined;
   if (filesNotSent !== undefined && !(Array.isArray(filesNotSent) && filesNotSent.length >= 1 && filesNotSent.length <= NOT_SENT_MAX && filesNotSent.every((x) => typeof x === 'string' && isUuid(x)))) return undefined;
   if (filesUnread !== undefined && !(Array.isArray(filesUnread) && filesUnread.length >= 1 && filesUnread.length <= NOT_SENT_MAX && filesUnread.every(isFileUnread))) return undefined;
-  if (cut === undefined && limit === undefined && filesNotSent === undefined && filesUnread === undefined) return null;
-  return { ...(cut !== undefined ? { cut } : {}), ...(limit !== undefined ? { limit } : {}), ...(filesNotSent !== undefined ? { filesNotSent: filesNotSent as string[] } : {}), ...(filesUnread !== undefined ? { filesUnread: filesUnread as FileUnread[] } : {}) };
+  if (redone !== undefined && !(Number.isSafeInteger(redone) && (redone as number) >= 1 && (redone as number) <= 10)) return undefined;
+  if (notAccepted !== undefined && !(Array.isArray(notAccepted) && notAccepted.length >= 1 && notAccepted.length <= 50 && notAccepted.every(isNotAccepted))) return undefined;
+  if ([cut, limit, filesNotSent, filesUnread, redone, notAccepted].every((x) => x === undefined)) return null;
+  return { ...(cut !== undefined ? { cut } : {}), ...(limit !== undefined ? { limit } : {}), ...(filesNotSent !== undefined ? { filesNotSent: filesNotSent as string[] } : {}), ...(filesUnread !== undefined ? { filesUnread: filesUnread as FileUnread[] } : {}), ...(redone !== undefined ? { redone: redone as number } : {}), ...(notAccepted !== undefined ? { notAccepted: notAccepted as NotAccepted[] } : {}) };
 }
 
 const isFileUnread = (v: unknown): v is FileUnread => isObject(v) && onlyKeys(v, ['fileId', 'reason']) && typeof v['fileId'] === 'string' && isUuid(v['fileId']) && has(FILE_UNREAD_REASONS, v['reason']);
@@ -541,7 +569,7 @@ function isLimit(v: unknown): v is MessageLimit {
 
 /** Подходит ли итог к окончанию ответа. */
 const outcomeFits = (o: MessageOutcome | null, role: MessageRole, status: MessageStatus, reason: MessageErrorReason | null): boolean =>
-  o === null || (role === 'agent' && status !== 'streaming' && (o.cut === undefined || status === 'done') && (o.limit === undefined || reason === 'limit-reached'));
+  o === null || (role === 'agent' && status !== 'streaming' && (o.cut === undefined || status === 'done') && (o.limit === undefined || reason === 'limit-reached') && (o.notAccepted === undefined || status === 'done'));
 
 function cleanText(v: unknown, max: number): string | null {
   if (typeof v !== 'string') return null;

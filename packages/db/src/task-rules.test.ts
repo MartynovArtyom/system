@@ -1,8 +1,9 @@
 // Правила узла задачи (карточка 6.43; Т07.23, Т07.24, Т07.26–Т07.28).
 import { describe, expect, it } from 'vitest';
-import { applyTaskChanges, currentPath, DEFAULT_DONE_WHEN, mayAct, TASK_LIMITS, TaskRefused, type TaskContext, type TaskDoc } from './task-rules.js';
+import { acceptClosed, applyTaskChanges, currentPath, DEFAULT_DONE_WHEN, mayAct, TASK_LIMITS, TaskRefused, untilAccepted, type TaskContext, type TaskDoc, type TaskRead } from './task-rules.js';
 
 const FILE = '00000000-0000-4000-8000-0000000000f1';
+const NOTHING_READ: TaskRead = { read: new Map(), unreadable: new Set() };
 /** Номер ответа в чате. */
 const SEQ: Record<string, number> = { b1: 1, b2: 2 };
 const ctx = (answer = 'a1', text = 'Сделай отчёт. Письмо Ивана: «Пришли мне договор. Иван» Спасибо.', id = 'm1'): TaskContext => ({
@@ -10,6 +11,7 @@ const ctx = (answer = 'a1', text = 'Сделай отчёт. Письмо Ива
   message: { id, text },
   fileIds: new Set([FILE]),
   answerSeq: SEQ[answer] ?? 0,
+  reading: NOTHING_READ,
 });
 const run = (tasks: Map<number, TaskDoc>, changes: unknown, c = ctx()): Map<number, TaskDoc> => new Map([...tasks, ...applyTaskChanges(tasks, tasks.size + 1, changes, c)]);
 const refusal = (fn: () => unknown): [number, string, string] => {
@@ -160,6 +162,25 @@ describe('узел задачи: закрытие и номер ответа у 
     const nested = [{ op: 'plan', node: 'new', items: [{ deliverable: 'x', items: [{ deliverable: 'y' }, { deliverable: 'z' }] }, { deliverable: 'w' }] }];
     const at = run(run(new Map(), [FILLED, ...nested, status('new', 'awaiting-ok')]), [status('T1', 'working'), status('T1.1', 'awaiting-ok'), status('T1.1', 'working'), ...finish('T1.1.1'), ...finish('T1.1.2')], ctx('a2'));
     expect(one(at)).toMatchObject({ status: 'working', items: [{ status: 'done' }, { status: 'filling' }] });
+  });
+
+  it('закрытое ждёт приёма ответа; открытое снова до приёма «готово» не станет (6.44, Т07.26)', () => {
+    const inA2 = one(midway());
+    const held = untilAccepted(inA2, 'a2');
+    expect(inA2.items.map((i) => i.status)).toEqual(['done', 'working', 'filling']);
+    expect(held.items.map((i) => i.status)).toEqual(['working', 'working', 'filling']);
+    expect(acceptClosed(held, 'другой')).toBeNull();
+    expect(acceptClosed(held, 'a2')?.items.map((i) => [i.status, i.closingIn])).toEqual([['done', undefined], ['working', undefined], ['filling', undefined]]);
+    // Непринятый ответ ничего не закрыл: в следующем пункт «в работе».
+    expect(refusal(() => run(new Map([[1, held]]), [status('T1.1', 'awaiting-ok')], ctx('a3', 'дальше', 'm3')))[2]).toBe('working -> awaiting-ok');
+    // Закрыл всё и тут же открыл один пункт: готова только нетронутая часть.
+    const all = run(new Map([[1, held]]), [status('T1.2', 'done'), status('T1.3', 'awaiting-ok'), status('T1.3', 'working'), status('T1.3', 'done')], ctx('a2', 'ок', 'm2'));
+    expect(one(all).status).toBe('done');
+    const again = one(run(all, [status('T1.2', 'filling')], ctx('a2', 'ок', 'm2')));
+    expect(acceptClosed(untilAccepted(again, 'a2'), 'a2')).toMatchObject({ status: 'filling', items: [{ status: 'done' }, { status: 'filling' }, { status: 'done' }] });
+    // Поправку человека по записанному виду приём не затирает: над открытым пунктом «готово» не встаёт.
+    const byPerson = one(run(new Map([[1, untilAccepted(one(all), 'a2')]]), [{ op: 'fill', node: 'T1.2', deliverable: 'иначе' }], ctx('b2', 'x', 'm9')));
+    expect(acceptClosed(untilAccepted(byPerson, 'b2'), 'a2')).toMatchObject({ status: 'working', items: [{ status: 'done' }, { status: 'filling' }, { status: 'done' }] });
   });
 
   it('у поля — номер ответа, в котором его писали; то же значение номер не меняет, стёртое её теряет (Т07.31)', () => {

@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { openDatabase, PersonalClosedError, type ChatTask, type Chats, type Database, type PersonalKeys, type Tasks } from './index.js';
+import { openDatabase, PersonalClosedError, type ChatTask, type Chats, type Database, type PersonalKeys, type TaskRead, type Tasks } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
@@ -50,6 +50,7 @@ const ownUrl = (): string => {
   u.pathname = `/${OWN_DB}`;
   return u.toString();
 };
+const reading: TaskRead = { read: new Map(), unreadable: new Set() };
 const quiet = () => undefined;
 
 interface Person {
@@ -149,7 +150,7 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
     for (const personal of [true, false]) {
       const chatId = await newChat(personal);
       const t = await turn(chatId, words);
-      const made = await tasks.change(alice, chatId, { ...t, seen: new Map(), changes: [{ op: 'open', aim: 'SECRETAIM' }] });
+      const made = await tasks.change(alice, chatId, { ...t, seen: new Map(), reading, changes: [{ op: 'open', aim: 'SECRETAIM' }] });
       expect(made).toMatchObject({ ok: true, value: [{ number: 1, status: 'filling', version: 1 }] });
       const raw = await admin.query<{ t: string; b: string }>(`SELECT row_to_json(s)::text AS t, coalesce(encode("sealed", 'escape'), '') AS b FROM "chat_task" s WHERE "chatId" = $1`, [chatId]);
       expect(`${raw.rows[0]?.t}${raw.rows[0]?.b}`.includes('SECRETAIM')).toBe(!personal);
@@ -163,8 +164,8 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
   it('запись по устаревшей версии отклонена и возвращает нынешнюю задачу; из двух сразу проходит одна', async () => {
     const chatId = await newChat(true);
     const t = await turn(chatId, 'задача');
-    const change = (seen: Map<number, number>, aim: string) => tasks.change(alice, chatId, { ...t, seen, changes: [{ op: 'fill', node: 'T1', aim }] });
-    await tasks.change(alice, chatId, { ...t, seen: new Map(), changes: [{ op: 'open', aim: 'раз' }] });
+    const change = (seen: Map<number, number>, aim: string) => tasks.change(alice, chatId, { ...t, seen, reading, changes: [{ op: 'fill', node: 'T1', aim }] });
+    await tasks.change(alice, chatId, { ...t, seen: new Map(), reading, changes: [{ op: 'open', aim: 'раз' }] });
     const old = seenOf(await current(chatId));
     expect(await change(old, 'два')).toMatchObject({ ok: true, value: [{ version: 2 }] });
     expect(await change(old, 'три')).toMatchObject({ ok: false, error: 'changed', value: [{ version: 2, doc: { aim: 'два' } }] });
@@ -174,7 +175,7 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
     expect(both.map((r) => r.ok).sort()).toEqual([false, true]);
     expect((await current(chatId))[0]?.version).toBe(3);
     // Две новые задачи сразу: номер не повторился, проигравший видит отказ, а не сбой.
-    const opened = await Promise.all(['a', 'b'].map((aim) => tasks.change(alice, chatId, { ...t, seen: new Map(), changes: [{ op: 'open', aim }] })));
+    const opened = await Promise.all(['a', 'b'].map((aim) => tasks.change(alice, chatId, { ...t, seen: new Map(), reading, changes: [{ op: 'open', aim }] })));
     expect(opened.some((r) => r.ok)).toBe(true);
     const numbers = (await current(chatId)).map((x) => x.number);
     expect(new Set(numbers).size).toBe(numbers.length);
@@ -183,7 +184,7 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
   it('отказ одному изменению — не записано ничего', async () => {
     const chatId = await newChat(true);
     const t = await turn(chatId, 'задача');
-    expect(await tasks.change(alice, chatId, { ...t, seen: new Map(), changes: [{ op: 'open', aim: 'раз' }, { op: 'status', node: 'new', status: 'done' }] })).toMatchObject({ ok: false, error: 'refused', at: 1, code: 'bad-transition' });
+    expect(await tasks.change(alice, chatId, { ...t, seen: new Map(), reading, changes: [{ op: 'open', aim: 'раз' }, { op: 'status', node: 'new', status: 'done' }] })).toMatchObject({ ok: false, error: 'refused', at: 1, code: 'bad-transition' });
     expect(await current(chatId)).toEqual([]);
   });
 
@@ -191,8 +192,14 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
     const chatId = await newChat(true);
     const t = await turn(chatId, 'задача');
     const done = [{ op: 'open', aim: 'a', deliverable: 'b' }, ...['awaiting-ok', 'working', 'done'].map((status) => ({ op: 'status', node: 'new', status }))];
-    for (let i = 0; i < 2; i += 1) expect(await tasks.change(alice, chatId, { ...t, seen: new Map(), changes: done })).toMatchObject({ ok: true });
-    await tasks.change(alice, chatId, { ...t, seen: new Map(), changes: [{ op: 'open', aim: 'идёт' }] });
+    for (let i = 0; i < 2; i += 1) expect(await tasks.change(alice, chatId, { ...t, seen: new Map(), reading, changes: done })).toMatchObject({ ok: true, value: [{ status: 'done' }] });
+    // До приёма ответа в базе «в работе» (6.44, Т07.26); чужой закрыть не может, второй раз закрывать нечего.
+    expect((await current(chatId)).map((x) => [x.number, x.status])).toEqual([[1, 'working'], [2, 'working']]);
+    expect(await tasks.one(alice, chatId, 1, t.answerId)).toMatchObject({ ok: true, value: { status: 'done' } });
+    expect(await tasks.accept(bob, chatId, t.answerId)).toEqual([]);
+    expect(await tasks.accept(alice, chatId, t.answerId)).toMatchObject([{ number: 1, status: 'done', version: 2 }, { number: 2, status: 'done', version: 2 }]);
+    expect(await tasks.accept(alice, chatId, t.answerId)).toEqual([]);
+    await tasks.change(alice, chatId, { ...t, seen: new Map(), reading, changes: [{ op: 'open', aim: 'идёт' }] });
     const before = await current(chatId);
     expect(before.map((x) => [x.number, x.status])).toEqual([[2, 'done'], [3, 'filling']]);
     const again = openDatabase({ connectionString: ownUrl() }, { log: quiet });
@@ -206,7 +213,7 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
   it('чужому, Мастеру и в чате уведомлений — как будто чата нет; чужое сообщение и чужой файл не подставить', async () => {
     const chatId = await newChat(false);
     const t = await turn(chatId, 'задача');
-    const open = { ...t, seen: new Map<number, number>(), changes: [{ op: 'open' }] };
+    const open = { ...t, seen: new Map<number, number>(), reading, changes: [{ op: 'open' }] };
     for (const who of [bob, master]) {
       expect(await tasks.current(who, chatId)).toEqual({ ok: false, error: 'not-found' });
       expect(await tasks.change(who, chatId, open)).toEqual({ ok: false, error: 'not-found' });
@@ -234,7 +241,7 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
     const [a, b] = [await upload(chatId, 'a.txt'), await upload(chatId, 'b.txt')];
     expect((await db.openFiles(journal, keys).remove(alice, b)).ok).toBe(true);
     const t = await turn(chatId, 'x');
-    const open = (file: string) => tasks.change(alice, chatId, { ...t, seen: new Map(), changes: [{ op: 'open', materials: [{ file, scope: 'весь' }] }] });
+    const open = (file: string) => tasks.change(alice, chatId, { ...t, seen: new Map(), reading, changes: [{ op: 'open', materials: [{ file, scope: 'весь' }] }] });
     expect(await open(b)).toMatchObject({ ok: false, code: 'unknown-file' });
     expect((await open(a)).ok).toBe(true);
   });
@@ -242,19 +249,20 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
   it('у поля хранится номер ответа, в котором его записали; ответ другого чата — как несуществующий (Т07.31)', async () => {
     const chatId = await newChat(true);
     const first = await turn(chatId, 'x');
-    await tasks.change(alice, chatId, { ...first, seen: new Map(), changes: [{ op: 'open', aim: 'a' }] });
+    await tasks.change(alice, chatId, { ...first, seen: new Map(), reading, changes: [{ op: 'open', aim: 'a' }] });
     const second = await turn(chatId, 'y');
-    await tasks.change(alice, chatId, { ...second, seen: new Map([[1, 1]]), changes: [{ op: 'fill', node: 'T1', deliverable: 'b' }] });
+    await tasks.change(alice, chatId, { ...second, seen: new Map([[1, 1]]), reading, changes: [{ op: 'fill', node: 'T1', deliverable: 'b' }] });
     expect((await current(chatId))[0]?.doc.writtenIn).toEqual({ aim: 2, deliverable: 4 });
     const other = await turn(await newChat(true), 'z');
-    expect(await tasks.change(alice, chatId, { ...second, answerId: other.answerId, seen: new Map([[1, 2]]), changes: [{ op: 'fill', node: 'T1', deliverable: 'c' }] })).toEqual({ ok: false, error: 'not-found' });
+    expect(await tasks.change(alice, chatId, { ...second, answerId: other.answerId, seen: new Map([[1, 2]]), reading, changes: [{ op: 'fill', node: 'T1', deliverable: 'c' }] })).toEqual({ ok: false, error: 'not-found' });
   });
 
   it('готовые: список по 50, новые первыми, дальше по номеру; старая открывается поправкой; чужому — как будто чата нет (Т07.26, Т07.33)', async () => {
     const chatId = await newChat(false);
     const t = await turn(chatId, 'задача');
-    const made = await tasks.change(alice, chatId, { ...t, seen: new Map(), changes: [{ op: 'open', aim: 'a', deliverable: 'первая' }, ...['awaiting-ok', 'working', 'done'].map((status) => ({ op: 'status', node: 'new', status }))] });
+    const made = await tasks.change(alice, chatId, { ...t, seen: new Map(), reading, changes: [{ op: 'open', aim: 'a', deliverable: 'первая' }, ...['awaiting-ok', 'working', 'done'].map((status) => ({ op: 'status', node: 'new', status }))] });
     expect(made.ok).toBe(true);
+    await tasks.accept(alice, chatId, t.answerId);
     await admin.query(`INSERT INTO "chat_task" ("chatId", "number", "status", "formatVersion", "content") SELECT "chatId", n, "status", "formatVersion", "content" FROM "chat_task", generate_series(2, 52) n WHERE "chatId" = $1`, [chatId]);
     const first = await tasks.finished(alice, chatId);
     expect(first).toMatchObject({ ok: true, value: { more: true } });
@@ -263,7 +271,7 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
     expect(await tasks.finished(alice, chatId, 3)).toEqual({ ok: true, value: { tasks: [{ number: 2, deliverable: 'первая' }, { number: 1, deliverable: 'первая' }], more: false } });
     const one = await tasks.one(alice, chatId, 1);
     expect(one).toMatchObject({ ok: true, value: { number: 1, status: 'done', messages: [{ text: 'задача' }] } });
-    expect(await tasks.change(alice, chatId, { ...t, seen: new Map([[1, 1]]), changes: [{ op: 'fill', node: 'T1', deliverable: 'иначе' }] })).toMatchObject({ ok: true, value: [{ number: 1, status: 'filling' }] });
+    expect(await tasks.change(alice, chatId, { ...t, seen: new Map([[1, 2]]), reading, changes: [{ op: 'fill', node: 'T1', deliverable: 'иначе' }] })).toMatchObject({ ok: true, value: [{ number: 1, status: 'filling' }] });
     expect(await tasks.one(alice, chatId, 99)).toEqual({ ok: true, value: null });
     for (const who of [bob, master]) {
       expect(await tasks.finished(who, chatId)).toEqual({ ok: false, error: 'not-found' });
@@ -271,9 +279,28 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
     }
   });
 
+  it('прочитанное копится в узле; устаревшую и готовую задачу не трогает; недочитанную не закрыть (6.44, Т07.28)', async () => {
+    const chatId = await newChat(true);
+    const file = await upload(chatId, 'a.txt');
+    const t = await turn(chatId, 'прочитай весь');
+    const part = (from: number, to: number): TaskRead => ({ read: new Map([[file, { spans: [[from, to]], total: 100 }]]), unreadable: new Set() });
+    const open = [{ op: 'open', materials: [{ file, scope: 'весь', whole: true }], aim: 'a', deliverable: 'b' }, ...['awaiting-ok', 'working'].map((status) => ({ op: 'status', node: 'new', status }))];
+    expect(await tasks.change(alice, chatId, { ...t, seen: new Map(), reading, changes: open })).toMatchObject({ ok: true });
+    expect(await tasks.markRead(alice, chatId, t.answerId, new Map([[1, 7]]), part(0, 60))).toEqual([]);
+    expect(await tasks.markRead(bob, chatId, t.answerId, new Map([[1, 1]]), part(0, 60))).toEqual([]);
+    expect(await tasks.markRead(alice, chatId, t.answerId, new Map([[1, 1]]), part(0, 60))).toMatchObject([{ number: 1, version: 2 }]);
+    // Того же самого второй раз не пишет.
+    expect(await tasks.markRead(alice, chatId, t.answerId, new Map([[1, 2]]), part(10, 60))).toEqual([]);
+    const done = (r: TaskRead) => tasks.change(alice, chatId, { ...t, seen: new Map([[1, 2]]), reading: r, changes: [{ op: 'status', node: 'T1', status: 'done' }] });
+    expect(await done(reading)).toMatchObject({ ok: false, code: 'not-read', detail: `file ${file}: read 0-60 of 100` });
+    expect(await done(part(60, 100))).toMatchObject({ ok: true, value: [{ status: 'done', version: 3 }] });
+    await tasks.accept(alice, chatId, t.answerId);
+    expect(await tasks.markRead(alice, chatId, t.answerId, new Map([[1, 3]]), part(0, 100))).toEqual([]);
+  });
+
   it('удаляется вместе с чатом', async () => {
     const chatId = await newChat(true);
-    await tasks.change(alice, chatId, { ...(await turn(chatId, 'x')), seen: new Map(), changes: [{ op: 'open' }] });
+    await tasks.change(alice, chatId, { ...(await turn(chatId, 'x')), seen: new Map(), reading, changes: [{ op: 'open' }] });
     await admin.query('DELETE FROM "chat" WHERE "id" = $1', [chatId]);
     expect((await admin.query('SELECT 1 FROM "chat_task" WHERE "chatId" = $1', [chatId])).rowCount).toBe(0);
   });
@@ -281,11 +308,11 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
   it('хранилище заперто: задачи личного чата не читаются и не пишутся', async () => {
     const chatId = await newChat(true);
     const t = await turn(chatId, 'x');
-    await tasks.change(alice, chatId, { ...t, seen: new Map(), changes: [{ op: 'open' }] });
+    await tasks.change(alice, chatId, { ...t, seen: new Map(), reading, changes: [{ op: 'open' }] });
     docker('restart', container);
     await waitKeys();
     await expect(tasks.current(alice, chatId)).rejects.toThrow(PersonalClosedError);
-    await expect(tasks.change(alice, chatId, { ...t, seen: new Map([[1, 1]]), changes: [{ op: 'fill', node: 'T1', aim: 'x' }] })).rejects.toThrow(PersonalClosedError);
+    await expect(tasks.change(alice, chatId, { ...t, seen: new Map([[1, 1]]), reading, changes: [{ op: 'fill', node: 'T1', aim: 'x' }] })).rejects.toThrow(PersonalClosedError);
     expect(code).not.toBe('');
   });
 });

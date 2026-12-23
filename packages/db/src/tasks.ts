@@ -5,7 +5,7 @@ import type pg from 'pg';
 import { isUuid } from './journal.js';
 import { decodeContent } from './chats.js';
 import { KeysUnavailableError, type PersonalKeys } from './personal-key.js';
-import { applyTaskChanges, namedTasks, TaskRefused, type TaskDoc, type TaskRefusal, type TaskStatus } from './task-rules.js';
+import { acceptClosed, applyTaskChanges, duringAnswer, namedTasks, TaskRefused, untilAccepted, withRead, type TaskRead, type TaskDoc, type TaskRefusal, type TaskStatus } from './task-rules.js';
 
 export const TASK_FORMAT_VERSION = 1;
 
@@ -41,6 +41,8 @@ export interface TaskChange {
   readonly messageId: string;
   /** Номер задачи → версия, которую видел вызывающий. */
   readonly seen: ReadonlyMap<number, number>;
+  /** Что из файлов прочитано (6.44): без этого «готово» не засчитать. */
+  readonly reading: TaskRead;
   readonly changes: unknown;
 }
 
@@ -52,9 +54,16 @@ export interface Tasks {
   current(actor: { readonly id: string }, chatId: string): Promise<{ readonly ok: true; readonly value: readonly ChatTask[] } | { readonly ok: false; readonly error: 'not-found' }>;
   /** Готовые задачи своего чата (Т07.26): по списку находят ту, к которой вернулся человек. before — только с меньшим номером. */
   finished(actor: { readonly id: string }, chatId: string, before?: number): Promise<{ readonly ok: true; readonly value: FinishedTasks } | { readonly ok: false; readonly error: 'not-found' }>;
-  /** Одна задача своего чата целиком, в любом статусе; нет — null. */
-  one(actor: { readonly id: string }, chatId: string, number: number): Promise<{ readonly ok: true; readonly value: ChatTask | null } | { readonly ok: false; readonly error: 'not-found' }>;
-  /** Применить набор изменений целиком или никак. Возвращает задетые задачи. */
+  /** Одна задача своего чата целиком, в любом статусе; нет — null. answerId — глазами этого ответа: закрытое в нём «готово». */
+  one(actor: { readonly id: string }, chatId: string, number: number, answerId?: string): Promise<{ readonly ok: true; readonly value: ChatTask | null } | { readonly ok: false; readonly error: 'not-found' }>;
+  /**
+   * Записать прочитанное в незаконченные задачи (Т07.28). seen — как у change: задачу, изменённую в другом месте, не трогает.
+   * Возвращает изменившиеся.
+   */
+  markRead(actor: { readonly id: string }, chatId: string, answerId: string, seen: ReadonlyMap<number, number>, reading: TaskRead): Promise<readonly ChatTask[]>;
+  /** Ответ прошёл проверку: закрытое в нём становится «готово» (Т07.26). Возвращает изменившиеся. */
+  accept(actor: { readonly id: string }, chatId: string, answerId: string): Promise<readonly ChatTask[]>;
+  /** Применить набор изменений целиком или никак. Закрытое ждёт accept; возвращает задетые задачи глазами этого ответа. */
   change(actor: { readonly id: string }, chatId: string, input: TaskChange): Promise<TaskChangeResult>;
 }
 
@@ -73,6 +82,22 @@ interface OwnChat {
   ownerId: string;
   personal: boolean;
 }
+
+interface TaskWrite {
+  readonly number: number;
+  readonly doc: TaskDoc;
+  readonly row: TaskRow | undefined;
+  readonly sealed: Buffer | null;
+  readonly content: string | null;
+}
+
+/** Задача, какой она стала после записи. */
+const written = (w: TaskWrite): { number: number; version: number; doc: TaskDoc } => ({ number: w.number, version: (w.row?.version ?? 0) + 1, doc: w.doc });
+
+const seenIn = <T extends { doc: TaskDoc }>(t: T, answerId: string): T => ({ ...t, doc: duringAnswer(t.doc, answerId) });
+
+/** Попыток поставить «готово», если задачу в тот же миг пишет кто-то ещё. */
+const ACCEPT_TRIES = 3;
 
 const COLUMNS = '"id", "number", "status", "version", "formatVersion", "sealed", "content"';
 
@@ -166,13 +191,49 @@ export function createTasks(pool: pg.Pool, keys?: PersonalKeys): Tasks {
       return { ok: true, value: { tasks: [...docs].map(([number, { doc }]) => ({ number, deliverable: doc.deliverable ?? '' })), more: r.rows.length > FINISHED_PAGE } };
     },
 
-    async one(actor, chatId, number) {
+    async one(actor, chatId, number, answerId) {
       const chat = await ownChat(pool, actor.id, chatId);
       if (!chat) return { ok: false, error: 'not-found' };
       const r = await pool.query<TaskRow>(`SELECT ${COLUMNS} FROM "chat_task" WHERE "chatId" = $1 AND "number" = $2::int`, [chat.id, number]);
       const docs = await docsOf(chat, r.rows);
-      const [task] = await toTasks(chat, [...docs].map(([n, { row, doc }]) => ({ number: n, version: row.version, doc })));
+      const [task] = await toTasks(chat, [...docs].map(([n, { row, doc }]) => ({ number: n, version: row.version, doc: answerId === undefined ? doc : duringAnswer(doc, answerId) })));
       return { ok: true, value: task ?? null };
+    },
+
+    async markRead(actor, chatId, answerId, seen, reading) {
+      const chat = await ownChat(pool, actor.id, chatId);
+      if (!chat) return [];
+      const r = await pool.query<TaskRow>(`SELECT ${COLUMNS} FROM "chat_task" WHERE "chatId" = $1 AND "status" <> 'done'`, [chat.id]);
+      const docs = await docsOf(chat, r.rows.filter((row) => seen.get(row.number) === row.version));
+      const touched = new Map<number, TaskDoc>();
+      for (const [number, { doc }] of docs) {
+        const materials = withRead(doc.given.materials, reading);
+        if (materials.some((m, i) => m !== doc.given.materials[i])) touched.set(number, { ...doc, given: { ...doc.given, materials } });
+      }
+      if (touched.size === 0) return [];
+      const writes = await sealed(chat, touched, docs);
+      return (await save(chat, writes)) === false ? toTasks(chat, writes.map((w) => seenIn(written(w), answerId))) : [];
+    },
+
+    async accept(actor, chatId, answerId) {
+      const chat = await ownChat(pool, actor.id, chatId);
+      if (!chat) return [];
+      // Версию берём свежую: пока ответ проверялся, задачу мог поправить человек. Занято — ещё раз.
+      for (let turn = 0; turn < ACCEPT_TRIES; turn += 1) {
+        const r = await pool.query<TaskRow>(`SELECT ${COLUMNS} FROM "chat_task" WHERE "chatId" = $1 AND "status" <> 'done'`, [chat.id]);
+        const docs = await docsOf(chat, r.rows);
+        const touched = new Map<number, TaskDoc>();
+        for (const [number, { doc }] of docs) {
+          const next = acceptClosed(doc, answerId);
+          if (next !== null) touched.set(number, next);
+        }
+        if (touched.size === 0) return [];
+        const writes = await sealed(chat, touched, docs);
+        const conflict = await save(chat, writes);
+        if (conflict === null) return [];
+        if (!conflict) return toTasks(chat, writes.map(written));
+      }
+      throw new Error('задача занята другой записью');
     },
 
     async change(actor, chatId, input) {
@@ -186,7 +247,7 @@ export function createTasks(pool: pg.Pool, keys?: PersonalKeys): Tasks {
       const named = await pool.query<TaskRow>(`SELECT ${COLUMNS} FROM "chat_task" WHERE "chatId" = $1 AND "number" = ANY($2::int[])`, [chat.id, namedTasks(input.changes)]);
       const docs = await docsOf(chat, named.rows);
       const stale = [...docs].filter(([number, { row }]) => input.seen.get(number) !== row.version);
-      if (stale.length > 0) return { ok: false, error: 'changed', value: await toTasks(chat, stale.map(([number, { row, doc }]) => ({ number, version: row.version, doc }))) };
+      if (stale.length > 0) return { ok: false, error: 'changed', value: await toTasks(chat, stale.map(([number, { row, doc }]) => seenIn({ number, version: row.version, doc }, input.answerId))) };
       const files = await pool.query<{ id: string }>(
         `SELECT f."id" FROM "file" f JOIN "thing" t ON t."id" = f."id" WHERE f."chatId" = $1 AND f."state" = 'ready' AND t."deletedAt" IS NULL AND t."authorId" = $2`,
         [chat.id, chat.ownerId],
@@ -200,31 +261,39 @@ export function createTasks(pool: pg.Pool, keys?: PersonalKeys): Tasks {
           message: { id: message.id, text: message.text },
           fileIds: new Set(files.rows.map((f) => f.id)),
           answerSeq: Number(answerSeq),
+          reading: input.reading,
         });
       } catch (err) {
         if (err instanceof TaskRefused) return { ok: false, error: 'refused', at: err.at, code: err.code, detail: err.detail };
         throw err;
       }
       // Шифр личного — до транзакции: при запертом хранилище ничего не пишется.
-      const writes: { number: number; doc: TaskDoc; row: TaskRow | undefined; sealed: Buffer | null; content: string | null }[] = [];
-      for (const [number, doc] of touched) {
-        const json = JSON.stringify(doc);
-        const sealed = chat.personal ? Buffer.from(await vault().encryptPersonal(chat.ownerId, new Uint8Array(Buffer.from(json, 'utf8')))) : null;
-        writes.push({ number, doc, row: docs.get(number)?.row, sealed, content: sealed === null ? json : null });
-      }
+      const held = new Map([...touched].map(([n, doc]) => [n, untilAccepted(doc, input.answerId)]));
+      const writes = await sealed(chat, held, docs);
       const conflict = await save(chat, writes);
       if (conflict === null) return { ok: false, error: 'not-found' };
       if (conflict) {
         const again = await pool.query<TaskRow>(`SELECT ${COLUMNS} FROM "chat_task" WHERE "chatId" = $1 AND "number" = ANY($2::int[])`, [chat.id, [...touched.keys()]]);
         const now = await docsOf(chat, again.rows);
-        return { ok: false, error: 'changed', value: await toTasks(chat, [...now].map(([number, { row, doc }]) => ({ number, version: row.version, doc }))) };
+        return { ok: false, error: 'changed', value: await toTasks(chat, [...now].map(([number, { row, doc }]) => seenIn({ number, version: row.version, doc }, input.answerId))) };
       }
-      return { ok: true, value: await toTasks(chat, writes.map((w) => ({ number: w.number, version: (w.row?.version ?? 0) + 1, doc: w.doc }))) };
+      return { ok: true, value: await toTasks(chat, writes.map((w) => seenIn(written(w), input.answerId))) };
     },
   };
 
+  /** Строки к записи; у личного чата — шифротекст. */
+  async function sealed(chat: OwnChat, touched: ReadonlyMap<number, TaskDoc>, docs: ReadonlyMap<number, { row: TaskRow }>): Promise<TaskWrite[]> {
+    const writes: TaskWrite[] = [];
+    for (const [number, doc] of touched) {
+      const json = JSON.stringify(doc);
+      const bytes = chat.personal ? Buffer.from(await vault().encryptPersonal(chat.ownerId, new Uint8Array(Buffer.from(json, 'utf8')))) : null;
+      writes.push({ number, doc, row: docs.get(number)?.row, sealed: bytes, content: bytes === null ? json : null });
+    }
+    return writes;
+  }
+
   /** Записать все задачи разом. true — кто-то успел раньше, ничего не записано; null — чата уже нет. */
-  async function save(chat: OwnChat, writes: readonly { number: number; doc: TaskDoc; row: TaskRow | undefined; sealed: Buffer | null; content: string | null }[]): Promise<boolean | null> {
+  async function save(chat: OwnChat, writes: readonly TaskWrite[]): Promise<boolean | null> {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');

@@ -89,6 +89,12 @@ export interface FileToolResult {
   readonly chars: number;
 }
 
+/** Какой кусок файла прочитан — из результата read_file (обратное read); не он — null. */
+export function readSpan(kept: string): { id: string; from: number; to: number; total: number } | null {
+  const m = /^File: (\S+)\nCharacters: (\d+)-(\d+) of (\d+)/.exec(kept);
+  return m ? { id: (m[1] as string).toLowerCase(), from: Number(m[2]), to: Number(m[3]), total: Number(m[4]) } : null;
+}
+
 export const fileToolError = (text: string): FileToolResult => ({ text, kept: text, isError: true, chars: 0 });
 export const badFileCall = (): FileToolResult => fileToolError(BAD_ARGS);
 
