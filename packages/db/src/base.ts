@@ -1,0 +1,571 @@
+// База знаний: список, отбор, поиск по словам, карточка и текст файлов (карточка 5.6; Т04.03, Т04.05, Т11.16, Т11.23,
+// Т16.03, Т16.09, Т16.15, Т16.35, Т16.37, Т16.38, Н.12; договор #268 7947819782, решение 7947833253).
+// Кто что видит, решает правило things.ts (opens, titleVisible): своего здесь нет. Закрытая вещь находится только по
+// названию (Т11.23) и только без отбора по автору, дате и категории: само попадание в отбор раскрыло бы это поле.
+// Личное по происхождению находит только автор: его имена и тексты расшифровываются и сравниваются в памяти.
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
+import { setImmediate as breathe } from 'node:timers/promises';
+import type pg from 'pg';
+import { loadAccess, loadTree, type CategoryTree } from './access.js';
+import type { FileSource } from './files.js';
+import { isUuid, likePattern } from './journal.js';
+import { KeysUnavailableError, vaultShut, type PersonalKeys } from './personal-key.js';
+import { QUERY_LIMITS, queryWords, searchWords, snippetAt, textMatcher, type QueryWord } from './search-words.js';
+import { isThingKind, opens, titleVisible, type ThingKind, type ThingVisibility } from './things.js';
+
+/** Пределы (выбор разработчика, приняты в #268 7947833253; не строки ТЗ). */
+export const BASE_LIMITS = {
+  page: 50,
+  pageMax: 100,
+  /** Сколько ждём базу на один запрос, мс. */
+  queryMs: 5000,
+  /** Знаков извлечённого текста у одного файла. */
+  fileChars: 1_000_000,
+  /** Знаков извлечённого текста во всей установке: он лежит в базе и входит в каждый её дамп. */
+  totalChars: 300_000_000,
+  /** Своих личных вещей и знаков их текста на один запрос, новые первыми. */
+  personalThings: 1000,
+  personalChars: 20_000_000,
+} as const;
+
+export const FILE_TEXT_STATES = ['ready', 'truncated', 'none'] as const;
+export type FileTextState = (typeof FILE_TEXT_STATES)[number];
+
+export interface BaseQuery {
+  readonly q?: string;
+  readonly types?: readonly string[];
+  readonly subtypes?: readonly string[];
+  readonly category?: string;
+  /** id автора или me. */
+  readonly author?: string;
+  /** Создана не раньше from и раньше to. */
+  readonly from?: Date;
+  readonly to?: Date;
+  readonly limit?: number;
+  readonly cursor?: string;
+}
+
+export interface BaseItem {
+  readonly access: true;
+  readonly id: string;
+  readonly kind: ThingKind;
+  readonly type: string;
+  readonly subtype: string | null;
+  /** null — название личного сейчас не раскрыть (хранилище заперто) или у личного чата его нет. */
+  readonly title: string | null;
+  readonly author: { readonly id: string; readonly email: string };
+  readonly createdAt: Date;
+  readonly categoryIds: string[];
+  readonly visibility: ThingVisibility;
+  readonly file: { readonly mime: string; readonly sizeBytes: number; readonly source: FileSource } | null;
+  /** Где нашлись слова; без слов — null. */
+  readonly match: 'title' | 'text' | null;
+  readonly snippet: string | null;
+}
+
+/** Закрытая вещь: только название (Т11.23). */
+export interface BaseClosedItem {
+  readonly access: false;
+  readonly id: string;
+  readonly kind: ThingKind;
+  readonly type: string;
+  readonly subtype: string | null;
+  readonly title: string;
+}
+
+export interface BaseCard extends Omit<BaseItem, 'match' | 'snippet'> {
+  /** Чат рождения файла; null — его нет или смотрящий его не открывает. */
+  readonly chatId: string | null;
+  /** Ищется ли файл по содержимому; pending — ещё не разобран; null — это не файл. */
+  readonly text: FileTextState | 'pending' | null;
+}
+
+/** ok — личное просмотрено; locked — хранилище ключей заперто; partial — просмотрено не всё (пределы). */
+export type PersonalScan = 'ok' | 'locked' | 'partial';
+
+export interface BasePage {
+  readonly items: (BaseItem | BaseClosedItem)[];
+  readonly next: string | null;
+  readonly personal: PersonalScan;
+}
+
+export type BaseResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly error: 'bad-category' | 'busy' | 'not-found' | 'forbidden' }
+  | { readonly ok: false; readonly error: 'bad-request'; readonly field: string };
+
+/** Файл, из которого пора извлечь текст. */
+export interface TextSource {
+  readonly id: string;
+  readonly mime: string;
+  readonly sizeBytes: number;
+  /** Ключ байтов личного файла; null — байты лежат как есть. */
+  readonly key: Buffer | null;
+}
+
+export interface Base {
+  search(viewerId: string, query: BaseQuery): Promise<BaseResult<BasePage>>;
+  /** Не видит — not-found, видит только названием — forbidden: как у вещей. */
+  card(viewerId: string, id: string): Promise<BaseResult<BaseCard>>;
+  /** Есть ли неразобранные файлы (для задания очереди). */
+  hasPendingText(): Promise<boolean>;
+  /**
+   * Следующий файл без текста, id после after. sealed: false — личные не нужны. Личный при запертом хранилище —
+   * locked: он ждёт отпирания.
+   * Пишет сама Система, от её имени; содержимого отсюда человек не получает.
+   */
+  nextPendingText(after: string | null, sealed: boolean): Promise<{ readonly id: string; readonly source: TextSource | 'locked' } | null>;
+  /** Записать извлечённое (null — текста нет). Сверх пределов — начало текста или none. */
+  saveText(id: string, text: string | null, truncated: boolean, key: Buffer | null): Promise<FileTextState>;
+}
+
+const MICROS = (t: string): string => `(extract(epoch FROM ${t}."createdAt") * 1000000)::bigint`;
+const IV = 12;
+const TAG = 16;
+
+/** Ключ текста — свой, выведенный из ключа файла: байты файла зашифрованы тем же ключом с nonce по номеру куска. */
+const textKey = (fileKey: Buffer): Buffer => Buffer.from(hkdfSync('sha256', fileKey, Buffer.alloc(0), 'system file text v1', 32));
+
+export function sealText(text: string, fileKey: Buffer, id: string): Buffer {
+  const iv = randomBytes(IV);
+  const c = createCipheriv('aes-256-gcm', textKey(fileKey), iv);
+  c.setAAD(Buffer.from(id, 'utf8'));
+  return Buffer.concat([iv, c.update(text, 'utf8'), c.final(), c.getAuthTag()]);
+}
+
+export function openText(sealed: Buffer, fileKey: Buffer, id: string): string {
+  if (sealed.length < IV + TAG) throw new Error('текст файла: шифротекст обрезан');
+  const d = createDecipheriv('aes-256-gcm', textKey(fileKey), sealed.subarray(0, IV), { authTagLength: TAG });
+  d.setAAD(Buffer.from(id, 'utf8'));
+  d.setAuthTag(sealed.subarray(sealed.length - TAG));
+  return Buffer.concat([d.update(sealed.subarray(IV, sealed.length - TAG)), d.final()]).toString('utf8');
+}
+
+interface Row {
+  id: string;
+  kind: ThingKind;
+  title: string;
+  authorId: string;
+  email: string;
+  type: string;
+  subtype: string | null;
+  visibility: ThingVisibility;
+  createdAt: Date;
+  /** createdAt в микросекундах: порядок и страницы — по нему, Date хранит только миллисекунды. */
+  at: string;
+  categoryIds: string[];
+  mime: string | null;
+  sizeBytes: string | null;
+  source: FileSource | null;
+  open: boolean;
+  /** Название шифротекстом: личный файл или личный чат. */
+  sealed: Buffer | null;
+  /** Личное: название в базе открыто не лежит, в title — код вида. */
+  hidden: boolean;
+  rank: number;
+}
+
+/** Название этой вещи в базе не лежит открыто. */
+const HIDDEN_TITLE = `(f."nameSealed" IS NOT NULL OR coalesce(ch."personal", false))`;
+const COLUMNS = `t."id", t."kind", t."title", t."authorId", au."email", t."type", t."subtype", t."visibility", t."createdAt",
+  ${MICROS('t')}::text AS "at",
+  ARRAY(SELECT tc."categoryId"::text FROM "thing_category" tc WHERE tc."thingId" = t."id" ORDER BY tc."categoryId") AS "categoryIds",
+  f."mime", f."sizeBytes"::text AS "sizeBytes", f."source",
+  coalesce(f."nameSealed", ch."titleSealed") AS "sealed",
+  ${HIDDEN_TITLE} AS "hidden"`;
+const JOINS = `JOIN "user" au ON au."id" = t."authorId" LEFT JOIN "file" f ON f."id" = t."id" LEFT JOIN "chat" ch ON ch."id" = t."id"`;
+
+const isTimeout = (err: unknown): boolean => (err as { code?: unknown } | null)?.code === '57014';
+
+export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
+  /** Чтение одним снимком и со сроком: тяжёлый запрос не держит базу. */
+  async function reading<T>(work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      await client.query(`SET LOCAL statement_timeout = ${BASE_LIMITS.queryMs}`);
+      const out = await work(client);
+      await client.query('COMMIT');
+      return out;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  const item = (r: Row, title: string | null, tree: CategoryTree): Omit<BaseItem, 'match' | 'snippet'> => ({
+    access: true,
+    id: r.id,
+    kind: r.kind,
+    type: r.type,
+    subtype: r.subtype,
+    title,
+    author: { id: r.authorId, email: r.email },
+    createdAt: r.createdAt,
+    categoryIds: r.categoryIds.filter((id) => tree.visible(id)),
+    visibility: r.visibility,
+    file: r.mime !== null && r.sizeBytes !== null && r.source !== null ? { mime: r.mime, sizeBytes: Number(r.sizeBytes), source: r.source } : null,
+  });
+
+  /** Личные названия одним обращением к хранилищу; заперто — null. Открывает их только автор, ключ — смотрящего. */
+  async function titles(viewerId: string, rows: readonly Row[]): Promise<Map<string, string> | null> {
+    const list = rows.filter((r) => r.sealed !== null && r.authorId === viewerId);
+    if (list.length === 0) return new Map();
+    try {
+      if (!keys) throw new KeysUnavailableError('не подключено');
+      const plain = await keys.decryptPersonalMany(viewerId, list.map((r) => new Uint8Array(r.sealed as Buffer)));
+      return new Map(list.map((r, i) => [r.id, String(JSON.parse(Buffer.from(plain[i] as Uint8Array).toString('utf8')))]));
+    } catch (err) {
+      if (!vaultShut(err)) throw err;
+      return null;
+    }
+  }
+
+  /** Основы английских слов запроса из словаря PostgreSQL; служебное слово — пустая строка. */
+  async function stemsOf(q: pg.PoolClient, words: readonly QueryWord[]): Promise<Map<string, string>> {
+    const english = words.filter((w) => w.rule === 'english').map((w) => w.word);
+    if (english.length === 0) return new Map();
+    const r = await q.query<{ word: string; stem: string }>(
+      `SELECT w AS "word", coalesce((ts_lexize('english_stem', w))[1], '') AS "stem" FROM unnest($1::text[]) w`,
+      [english],
+    );
+    return new Map(r.rows.map((x) => [x.word, x.stem]));
+  }
+
+  /**
+   * Просмотр личного в памяти: имена до 1000 новых вещей и тексты, пока не выбран предел знаков. Тексты читаются
+   * порциями с передышкой: сервер в это время отвечает другим.
+   */
+  async function scanPersonal(viewerId: string, rows: readonly Row[], q: string, words: readonly QueryWord[], stems: ReadonlyMap<string, string>) {
+    const found: { row: Row; title: string | null; rank: number; snippet: string | null }[] = [];
+    const names = await titles(viewerId, rows);
+    if (names === null) return { found, state: 'locked' as PersonalScan };
+    const matcher = textMatcher(words, stems);
+    const part = q.normalize('NFC').toLowerCase();
+    const left: { row: Row; name: string }[] = [];
+    for (const row of rows) {
+      const name = names.get(row.id);
+      if (name === undefined) continue;
+      if (name.normalize('NFC').toLowerCase().includes(part) || matcher.all(name.normalize('NFC'))) found.push({ row, title: name, rank: 1, snippet: null });
+      else if (row.kind === 'file') left.push({ row, name });
+    }
+    let state: PersonalScan = rows.length >= BASE_LIMITS.personalThings ? 'partial' : 'ok';
+    const sizes = new Map(
+      (
+        await pool.query<{ id: string; chars: number }>(
+          `SELECT "id", "chars" FROM "file_text" WHERE "id" = ANY($1::uuid[]) AND "textSealed" IS NOT NULL`,
+          [left.map((x) => x.row.id)],
+        )
+      ).rows.map((x) => [x.id, x.chars]),
+    );
+    let chars = 0;
+    const take = left.filter(({ row }) => {
+      const n = sizes.get(row.id);
+      if (n === undefined) return false;
+      if (chars + n > BASE_LIMITS.personalChars) {
+        state = 'partial';
+        return false;
+      }
+      chars += n;
+      return true;
+    });
+    for (let i = 0; i < take.length; i += 10) {
+      const batch = take.slice(i, i + 10);
+      const r = await pool.query<{ id: string; textSealed: Buffer; sealedKey: Buffer }>(
+        `SELECT x."id", x."textSealed", f."sealedKey" FROM "file_text" x JOIN "file" f ON f."id" = x."id"
+          WHERE x."id" = ANY($1::uuid[]) AND x."textSealed" IS NOT NULL AND f."sealedKey" IS NOT NULL`,
+        [batch.map((x) => x.row.id)],
+      );
+      let opened: Uint8Array[];
+      try {
+        if (!keys) throw new KeysUnavailableError('не подключено');
+        opened = await keys.decryptPersonalMany(viewerId, r.rows.map((x) => new Uint8Array(x.sealedKey)));
+      } catch (err) {
+        if (!vaultShut(err)) throw err;
+        // Хранилище заперли посреди просмотра: найденное до этого остаётся.
+        return { found, state: 'locked' as PersonalScan };
+      }
+      for (const [n, x] of r.rows.entries()) {
+        const one = batch.find((b) => b.row.id === x.id);
+        if (!one) continue;
+        const text = openText(x.textSealed, Buffer.from(opened[n] as Uint8Array), x.id);
+        if (matcher.all(`${one.name.normalize('NFC')} ${text}`)) {
+          const at = matcher.first(text);
+          found.push({ row: one.row, title: one.name, rank: 2, snippet: at < 0 ? null : snippetAt(text, at) });
+        }
+        await breathe();
+      }
+    }
+    return { found, state };
+  }
+
+  /** Отрывок вокруг слова: текст читается кусками, до первого совпадения. */
+  async function snippetOf(id: string, matcher: ReturnType<typeof textMatcher>): Promise<string | null> {
+    const step = 100_000;
+    for (let from = 1; from <= BASE_LIMITS.fileChars; from += step) {
+      const r = await pool.query<{ part: string | null }>('SELECT substr("text", $2, $3) AS "part" FROM "file_text" WHERE "id" = $1', [id, from, step]);
+      const part = r.rows[0]?.part ?? '';
+      const at = part === '' ? -1 : matcher.first(part);
+      if (at >= 0) return snippetAt(part, at);
+      if (part.length < step) return null;
+    }
+    return null;
+  }
+
+  async function search(viewerId: string, input: BaseQuery): Promise<BaseResult<BasePage>> {
+    const bad = (field: string): BaseResult<BasePage> => ({ ok: false, error: 'bad-request', field });
+    const q = (input.q ?? '').trim();
+    if (q.length > QUERY_LIMITS.chars || q.includes('\0')) return bad('q');
+    const words = queryWords(q);
+    if (words.length > QUERY_LIMITS.words) return bad('q');
+    const limit = input.limit ?? BASE_LIMITS.page;
+    if (!Number.isInteger(limit) || limit < 1 || limit > BASE_LIMITS.pageMax) return bad('limit');
+    if (input.types?.some((t) => !isThingKind(t))) return bad('type');
+    if (input.subtypes?.some((s) => s.length < 1 || s.length > 100 || s.includes('\0'))) return bad('subtype');
+    if (input.author !== undefined && input.author !== 'me' && !isUuid(input.author)) return bad('author');
+    const cursor = input.cursor === undefined ? null : /^([012])\.([0-9a-f-]{36})$/.exec(input.cursor);
+    if (input.cursor !== undefined && (cursor === null || !isUuid(cursor[2] as string))) return bad('cursor');
+    if (!isUuid(viewerId)) return { ok: true, value: { items: [], next: null, personal: 'ok' } };
+
+    const read = await reading(async (client) => {
+      const access = await loadAccess(client, viewerId);
+      const tree = await loadTree(client, access);
+      if (input.category !== undefined && (!isUuid(input.category) || !tree.visible(input.category.toLowerCase()))) return 'bad-category' as const;
+      const stems = await stemsOf(client, words);
+
+      const params: unknown[] = [viewerId, access.master];
+      const p = (v: unknown): string => `$${params.push(v)}`;
+      const where: string[] = ['NOT t."system"'];
+      if (input.types && input.types.length > 0) where.push(`t."type" = ANY(${p(input.types)}::text[])`);
+      if (input.subtypes && input.subtypes.length > 0) where.push(`t."subtype" = ANY(${p(input.subtypes)}::text[])`);
+      if (input.category !== undefined) {
+        where.push(`EXISTS (
+          WITH RECURSIVE down(id) AS (
+            SELECT ${p(input.category)}::uuid UNION SELECT c."id" FROM "category" c JOIN down ON c."parentId" = down.id
+          )
+          SELECT 1 FROM "thing_category" tc JOIN down ON tc."categoryId" = down.id WHERE tc."thingId" = t."id")`);
+      }
+      if (input.author !== undefined) where.push(`t."authorId" = ${p(input.author === 'me' ? viewerId : input.author)}::uuid`);
+      if (input.from !== undefined) where.push(`t."createdAt" >= ${p(input.from)}`);
+      if (input.to !== undefined) where.push(`t."createdAt" < ${p(input.to)}`);
+      // Поля закрытой вещи отбором не раскрываются.
+      const closedToo = q !== '' && input.category === undefined && input.author === undefined && input.from === undefined && input.to === undefined;
+      const filters = where.join(' AND ');
+      const open = opens('t', '$1', '$2');
+
+      let from = `"thing" t`;
+      let rank = '0';
+      let seen = open;
+      if (q !== '') {
+        const parts: string[] = [];
+        const english = words.filter((w) => w.rule === 'english').map((w) => w.word);
+        const simple = words.filter((w) => w.rule !== 'english').map((w) => (w.rule === 'prefix' ? `${w.start}:*` : w.start));
+        if (english.length > 0) parts.push(`to_tsquery('english', ${p(english.join(' & '))})`);
+        if (simple.length > 0) parts.push(`to_tsquery('simple', ${p(simple.join(' & '))})`);
+        const query = parts.join(' && ');
+        // Кандидаты — из двух индексов и по части названия; право и отбор — ниже, в этом же запросе.
+        from = `(SELECT h."id", min(h."rank") AS "rank" FROM (
+            SELECT n."id", 1 AS "rank" FROM "thing" n WHERE normalize(n."title", NFC) ILIKE ${p(likePattern(q.normalize('NFC')))}
+            ${query === '' ? '' : `UNION ALL SELECT n."id", 1 FROM "thing" n WHERE ${searchWords('n."title"')} @@ (${query})
+            UNION ALL SELECT x."id", 2 FROM "file_text" x WHERE x."words" @@ (${query})`}
+          ) h GROUP BY h."id") hit JOIN "thing" t ON t."id" = hit."id"`;
+        rank = 'hit."rank"';
+        // Личные названия в базе — код вида, а не имя: их смотрит scanPersonal.
+        seen = `NOT ${HIDDEN_TITLE} AND (${open}${closedToo ? ` OR (hit."rank" = 1 AND ${titleVisible('t')})` : ''})`;
+      }
+      let after = '';
+      let start: { rank: number; at: bigint; id: string } | null = null;
+      if (cursor !== null) {
+        // Место прошлой страницы — по id: дата закрытой вещи в курсоре не видна.
+        const c = await client.query<{ at: string }>(
+          `SELECT ${MICROS('t')}::text AS "at" FROM "thing" t WHERE t."id" = $3 AND NOT t."system" AND (${open} OR ${titleVisible('t')})`,
+          [viewerId, access.master, cursor[2]],
+        );
+        if (c.rows[0] === undefined) return 'bad-cursor' as const;
+        start = { rank: Number(cursor[1]), at: BigInt(c.rows[0].at), id: cursor[2] as string };
+        const [r, a, i] = [p(start.rank), p(c.rows[0].at), p(start.id)];
+        after = `AND (${rank} > ${r}::int OR (${rank} = ${r}::int AND (${MICROS('t')} < ${a}::bigint OR (${MICROS('t')} = ${a}::bigint AND t."id" > ${i}::uuid))))`;
+      }
+      const rows = (
+        await client.query<Row>(
+          `SELECT ${COLUMNS}, ${open} AS "open", ${rank}::int AS "rank" FROM ${from} ${JOINS}
+            WHERE ${filters} AND (${seen}) ${after}
+            ORDER BY ${q === '' ? '' : `${rank}, `}${MICROS('t')} DESC, t."id" LIMIT ${limit + 1}`,
+          params,
+        )
+      ).rows;
+      let own: Row[] = [];
+      if (q !== '') {
+        const mine: unknown[] = params.slice(0, 2);
+        const again = where.map((w) => w.replace(/\$(\d+)/g, (_, n: string) => (Number(n) <= 2 ? `$${n}` : `$${mine.push(params[Number(n) - 1])}`)));
+        own = (
+          await client.query<Row>(
+            `SELECT ${COLUMNS}, true AS "open", 0 AS "rank" FROM "thing" t ${JOINS}
+              WHERE ${again.join(' AND ')} AND t."authorId" = $1 AND ${HIDDEN_TITLE} AND coalesce(f."nameSealed", ch."titleSealed") IS NOT NULL
+                AND ${opens('t', '$1', '$2')}
+              ORDER BY t."createdAt" DESC, t."id" LIMIT ${BASE_LIMITS.personalThings}`,
+            mine,
+          )
+        ).rows;
+      }
+      return { tree, stems, rows, own, start };
+    }).catch((err: unknown) => {
+      if (isTimeout(err)) return 'busy' as const;
+      throw err;
+    });
+    if (read === 'bad-cursor') return bad('cursor');
+    if (typeof read === 'string') return { ok: false, error: read };
+    const { tree, stems, rows, own, start } = read;
+
+    interface Hit {
+      readonly row: Row;
+      readonly rank: number;
+      readonly title: string | null;
+      readonly snippet: string | null;
+      readonly personal: boolean;
+    }
+    let personal: PersonalScan = 'ok';
+    let hits: Hit[];
+    if (q === '') {
+      const names = await titles(viewerId, rows);
+      if (names === null) personal = 'locked';
+      hits = rows.map((row) => ({ row, rank: 0, title: !row.hidden ? row.title : (names?.get(row.id) ?? null), snippet: null, personal: false }));
+    } else {
+      const scan = await scanPersonal(viewerId, own, q, words, stems);
+      personal = scan.state;
+      const later = (h: { row: Row; rank: number }): boolean => {
+        if (start === null) return true;
+        if (h.rank !== start.rank) return h.rank > start.rank;
+        const at = BigInt(h.row.at);
+        return at !== start.at ? at < start.at : h.row.id > start.id;
+      };
+      hits = [
+        ...rows.map((row) => ({ row, rank: row.rank, title: row.title, snippet: null, personal: false })),
+        ...scan.found.filter(later).map((f) => ({ ...f, personal: true })),
+      ].sort((a, b) => {
+        if (a.rank !== b.rank) return a.rank - b.rank;
+        const [x, y] = [BigInt(a.row.at), BigInt(b.row.at)];
+        if (x !== y) return x > y ? -1 : 1;
+        return a.row.id < b.row.id ? -1 : 1;
+      });
+    }
+    const page = hits.slice(0, limit);
+    const matcher = textMatcher(words, stems);
+    const items: (BaseItem | BaseClosedItem)[] = [];
+    for (const h of page) {
+      if (!h.row.open) {
+        items.push({ access: false, id: h.row.id, kind: h.row.kind, type: h.row.type, subtype: h.row.subtype, title: h.row.title });
+        continue;
+      }
+      const snippet = h.rank === 2 && !h.personal ? await snippetOf(h.row.id, matcher) : h.snippet;
+      items.push({ ...item(h.row, h.title, tree), match: h.rank === 1 ? 'title' : h.rank === 2 ? 'text' : null, snippet });
+    }
+    const last = page.at(-1);
+    return { ok: true, value: { items, next: hits.length > limit && last ? `${last.rank}.${last.row.id}` : null, personal } };
+  }
+
+  return {
+    search,
+
+    async card(viewerId, id) {
+      if (!isUuid(viewerId) || !isUuid(id)) return { ok: false, error: 'not-found' };
+      const got = await reading(async (client) => {
+        const access = await loadAccess(client, viewerId);
+        const r = await client.query<Row & { chatId: string | null; text: FileTextState | null }>(
+          `SELECT ${COLUMNS}, ${opens('t', '$1', '$2')} AS "open", 0 AS "rank", x."state" AS "text",
+                  (SELECT ct."id" FROM "thing" ct WHERE ct."id" = f."chatId" AND ${opens('ct', '$1', '$2')}) AS "chatId"
+             FROM "thing" t ${JOINS} LEFT JOIN "file_text" x ON x."id" = t."id"
+            WHERE t."id" = $3 AND NOT t."system" AND (${opens('t', '$1', '$2')} OR ${titleVisible('t')})`,
+          [viewerId, access.master, id],
+        );
+        return { row: r.rows[0], tree: await loadTree(client, access) };
+      });
+      const { row, tree } = got;
+      if (row === undefined) return { ok: false, error: 'not-found' };
+      if (!row.open) return { ok: false, error: 'forbidden' };
+      const title = !row.hidden ? row.title : ((await titles(viewerId, [row]))?.get(row.id) ?? null);
+      return { ok: true, value: { ...item(row, title, tree), chatId: row.chatId, text: row.mime === null ? null : (row.text ?? 'pending') } };
+    },
+
+    async hasPendingText() {
+      const r = await pool.query(
+        `SELECT 1 FROM "file" f JOIN "thing" t ON t."id" = f."id"
+          WHERE f."state" = 'ready' AND t."deletedAt" IS NULL AND NOT EXISTS (SELECT 1 FROM "file_text" x WHERE x."id" = f."id") LIMIT 1`,
+      );
+      return r.rows.length > 0;
+    },
+
+    async nextPendingText(after, sealed) {
+      const r = await pool.query<{ id: string; mime: string; sizeBytes: string; sealedKey: Buffer | null; authorId: string }>(
+        `SELECT f."id", f."mime", f."sizeBytes"::text AS "sizeBytes", f."sealedKey", t."authorId" FROM "file" f JOIN "thing" t ON t."id" = f."id"
+          WHERE f."state" = 'ready' AND t."deletedAt" IS NULL AND NOT EXISTS (SELECT 1 FROM "file_text" x WHERE x."id" = f."id")
+            AND ($1::uuid IS NULL OR f."id" > $1::uuid) AND ($2::boolean OR f."sealedKey" IS NULL)
+          ORDER BY f."id" LIMIT 1`,
+        [after, sealed],
+      );
+      const row = r.rows[0];
+      if (row === undefined) return null;
+      const source = { id: row.id, mime: row.mime, sizeBytes: Number(row.sizeBytes) };
+      if (row.sealedKey === null) return { id: row.id, source: { ...source, key: null } };
+      try {
+        if (!keys) throw new KeysUnavailableError('не подключено');
+        return { id: row.id, source: { ...source, key: Buffer.from(await keys.decryptPersonal(row.authorId, new Uint8Array(row.sealedKey))) } };
+      } catch (err) {
+        if (!vaultShut(err)) throw err;
+        return { id: row.id, source: 'locked' };
+      }
+    },
+
+    async saveText(id, raw, truncated, key) {
+      const clean = (raw ?? '').replaceAll('\0', ' ').replaceAll('\u00ad', '').toWellFormed().normalize('NFC').trim();
+      let text = clean.length > BASE_LIMITS.fileChars ? clean.slice(0, BASE_LIMITS.fileChars).toWellFormed() : clean;
+      let cut = truncated || text.length < clean.length;
+      const used = await pool.query<{ n: string }>('SELECT coalesce(sum("chars"), 0)::text AS "n" FROM "file_text"');
+      if (Number(used.rows[0]?.n ?? 0) + text.length > BASE_LIMITS.totalChars) text = '';
+      const none = async (): Promise<FileTextState> => {
+        await pool.query(`INSERT INTO "file_text" ("id", "state", "chars") VALUES ($1, 'none', 0) ON CONFLICT ("id") DO NOTHING`, [id]);
+        return 'none';
+      };
+      if (text === '') return none();
+      if (key !== null) {
+        const state = cut ? 'truncated' : 'ready';
+        await pool.query(
+          `INSERT INTO "file_text" ("id", "state", "chars", "textSealed") VALUES ($1, $2, $3, $4) ON CONFLICT ("id") DO NOTHING`,
+          [id, state, text.length, sealText(text, key, id)],
+        );
+        return state;
+      }
+      // Список слов у PostgreSQL — до 1 МБ. Не поместился — берём начало текста вдвое короче.
+      for (;;) {
+        const state = cut ? 'truncated' : 'ready';
+        const client = await pool.connect();
+        try {
+          await client.query('BEGIN');
+          // Замок названия: переименование в это время подождёт и пересчитает слова само.
+          await client.query('SELECT 1 FROM "thing" WHERE "id" = $1 FOR SHARE', [id]);
+          await client.query(`SELECT length(${searchWords('$1::text')})`, [`${ROOM} ${text}`]);
+          await client.query(
+            `INSERT INTO "file_text" ("id", "state", "chars", "text", "words")
+             SELECT t."id", $2, $3, $4, ${searchWords(`t."title" || ' ' || $4::text`)} FROM "thing" t WHERE t."id" = $1
+             ON CONFLICT ("id") DO NOTHING`,
+            [id, state, text.length, text],
+          );
+          await client.query('COMMIT');
+          return state;
+        } catch (err) {
+          await client.query('ROLLBACK').catch(() => undefined);
+          if ((err as { code?: unknown } | null)?.code !== '54000' || text.length < 1000) throw err;
+          text = text.slice(0, Math.floor(text.length / 2)).toWellFormed();
+          cut = true;
+        } finally {
+          client.release();
+        }
+      }
+    },
+  };
+}
+
+/** Запас в списке слов под новое название: 300 разных знаков словами по одному — больше любого названия. */
+const ROOM = Array.from({ length: 300 }, (_, i) => `${String.fromCodePoint(0x4e00 + i)}${String.fromCodePoint(0x4e00 + i)}`).join(' ');

@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { AccessRequests, Auth, Chats, Database, Files, Journal, Memory, Notifications, People, Roles, Tasks, Things } from '@system/db';
+import type { AccessRequests, Auth, Base, Chats, Database, Files, Journal, Memory, Notifications, People, Roles, Tasks, Things } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler, migrateWithRetry, resolveVersion, startServer } from './app.js';
 
@@ -138,6 +138,8 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     openNotifications: () => ({}) as unknown as Notifications,
     // Файлы (5.2): то же.
     openFiles: () => ({ unchecked: async () => [] }) as unknown as Files,
+    // База знаний (5.6): при старте спрашивает, что не разобрано.
+    openBase: () => ({ hasPendingText: async () => false }) as unknown as Base,
     fileIds: async () => [],
     async close() {},
   };

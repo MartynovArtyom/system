@@ -47,6 +47,8 @@ export const RULES = {
   taskEdit: { max: 60, windowMs: 60_000 },
   /** Загрузка файлов: 30 в минуту на человека (карточка 5.2, #250 7944321067). */
   fileUpload: { max: 30, windowMs: 60_000 },
+  /** Поиск и список базы: 60 в минуту на человека (карточка 5.6, #268 7947833253). */
+  baseSearch: { max: 60, windowMs: 60_000 },
 } as const satisfies Record<string, RateRule>;
 
 /** Предел числа ключей в учёте одного ограничителя. */

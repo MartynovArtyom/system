@@ -17,6 +17,7 @@ import { createMemory, type Memory } from './memory.js';
 import { createTasks, type Tasks } from './tasks.js';
 import { createNotifications, type Notifications } from './notifications.js';
 import { createFiles, listFileIds, type Files } from './files.js';
+import { createBase, type Base } from './base.js';
 import { createPersonalKeys, type PersonalKeys, type PersonalKeysOptions } from './personal-key.js';
 export {
   KEY_TROUBLES,
@@ -285,13 +286,29 @@ export {
   type FileResult,
   type FileSource,
   type FileState,
+  type FileText,
   type FileThreat,
   type FileToCheck,
   type Files,
   type StoredFile,
   type UncheckedFile,
+  type UploadPlace,
   type UploadTicket,
 } from './files.js';
+export {
+  BASE_LIMITS,
+  FILE_TEXT_STATES,
+  type Base,
+  type BaseCard,
+  type BaseClosedItem,
+  type BaseItem,
+  type BasePage,
+  type BaseQuery,
+  type BaseResult,
+  type FileTextState,
+  type PersonalScan,
+  type TextSource,
+} from './base.js';
 export {
   MEMORY_FORMAT_VERSION,
   MEMORY_LIMITS,
@@ -462,6 +479,8 @@ export interface Database {
   openNotifications(journal: Journal, keys?: PersonalKeys): Notifications;
   /** Файлы (карточка 5.2): запись, право, ключ байтов, журнал. Байты — у сервера. */
   openFiles(journal: Journal, keys?: PersonalKeys): Files;
+  /** База знаний (карточка 5.6): список, поиск по словам, карточка, текст файлов. keys — для своего личного. */
+  openBase(keys?: PersonalKeys): Base;
   /** id всех файлов без журнала и ключей: команде restore, чтобы донести недостающие байты. */
   fileIds(): Promise<string[]>;
   /**
@@ -649,6 +668,10 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
     },
     openFiles(journal, keys) {
       return createFiles(pool, journal, keys);
+    },
+
+    openBase(keys) {
+      return createBase(pool, keys);
     },
     fileIds() {
       return listFileIds(pool);
