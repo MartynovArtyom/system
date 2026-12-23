@@ -229,6 +229,26 @@
     {
       "path": "docs/dockerfile-notes.md",
       "protected": false
+    },
+    {
+      "path": "sandbox/runner.py",
+      "protected": true
+    },
+    {
+      "path": "sandbox/test/run.sh",
+      "protected": true
+    },
+    {
+      "path": "sandboxes/runner.py",
+      "protected": false
+    },
+    {
+      "path": "apps/server/src/sandbox.ts",
+      "protected": false
+    },
+    {
+      "path": "apps/server/sandbox/x.py",
+      "protected": false
     }
   ]
 }
