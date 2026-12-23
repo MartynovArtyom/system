@@ -7,24 +7,14 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT=/srv/system
 DOCKER_KEY_FPR=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
 CLOUDFLARE_KEY_FPR=CC94B39C77AE7342A68B89628A682D308D4E5E73
-GVISOR_KEY_FPR=6F1DF85E3A71C24918E727D56FC6D554E32BD943
+
+. "$here/apt-lib.sh" # die, install_key, gvisor_repo
 
 step() { printf '\n== %s\n' "$*"; }
-die() { printf 'ОШИБКА: %s\n' "$*" >&2; exit 1; }
 
 [[ $EUID -eq 0 ]] || die "нужен root"
 . /etc/os-release
 [[ "$ID" == ubuntu ]] || die "скрипт проверен только на Ubuntu"
-
-# Ключ в файле обязан быть ровно один: apt поверил бы каждому ключу из файла, а не только закреплённому.
-install_key() { # install_key <url> <отпечаток> <файл>
-  local tmp found; tmp="$(mktemp)"
-  curl --fail --silent --show-error --location --proto '=https' "$1" -o "$tmp"
-  found="$(gpg --show-keys --with-colons "$tmp" 2>/dev/null | awk -F: '$1 == "pub" {pub = 1} $1 == "fpr" && pub {print $10; pub = 0}')" || found=''
-  [[ "$found" == "$2" ]] || die "в $1 не ровно один ключ с записанным отпечатком $2"
-  install -m 0644 "$tmp" "$3"
-  rm -f "$tmp"
-}
 
 step "своп 2 ГБ"
 if ! swapon --show=NAME --noheadings | grep -qx /swapfile; then
@@ -43,22 +33,12 @@ step "Docker, cloudflared и gVisor из официальных хранилищ
 install -d -m 0755 /etc/apt/keyrings
 install_key https://download.docker.com/linux/ubuntu/gpg "$DOCKER_KEY_FPR" /etc/apt/keyrings/docker.asc
 install_key https://pkg.cloudflare.com/cloudflare-main.gpg "$CLOUDFLARE_KEY_FPR" /etc/apt/keyrings/cloudflare-main.gpg
-install_key https://gvisor.dev/archive.key "$GVISOR_KEY_FPR" /etc/apt/keyrings/gvisor.asc
 arch="$(dpkg --print-architecture)"
 echo "deb [arch=$arch signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" \
   > /etc/apt/sources.list.d/docker.list
 echo "deb [arch=$arch signed-by=/etc/apt/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main" \
   > /etc/apt/sources.list.d/cloudflared.list
-echo "deb [arch=$arch signed-by=/etc/apt/keyrings/gvisor.asc] https://storage.googleapis.com/gvisor/releases release main" \
-  > /etc/apt/sources.list.d/gvisor.list
-# gVisor (runsc) — граница среды, где выполняется код: исправления нужны сразу, поэтому он обновляется сам вместе
-# с системными пакетами. Из его хранилища берём только пакет runsc, чтобы остальные не пришли оттуда по ошибке.
-# В хранилище Ubuntu лежит свой runsc 2024 года, он запрещён: иначе при сбое сети молча встала бы старая версия.
-printf '%s\n' 'Package: *' 'Pin: origin storage.googleapis.com' 'Pin-Priority: -1' '' \
-  'Package: runsc' 'Pin: origin storage.googleapis.com' 'Pin-Priority: 500' '' \
-  'Package: runsc' 'Pin: release o=Ubuntu' 'Pin-Priority: -1' > /etc/apt/preferences.d/system-gvisor
-echo 'Unattended-Upgrade::Origins-Pattern { "origin=Google,archive=release,site=storage.googleapis.com"; };' \
-  > /etc/apt/apt.conf.d/52system-gvisor
+gvisor_repo
 
 # Настройки Docker кладём до установки: опубликованные порты по умолчанию видны только самому серверу,
 # потому что Docker открывает порты в обход ufw. Если Docker уже стоит, а настройки изменились,
@@ -69,8 +49,11 @@ bash "$here/docker-config.sh" "$here/daemon.json"
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
-  cloudflared runsc unattended-upgrades git curl jq ufw >/dev/null
+# --no-upgrade: стоящие Docker, containerd и cloudflared не трогаем, их перезапуск уронил бы сайт или сменил
+# адрес временного туннеля. gVisor сайт не держит и нужен свежий, поэтому он отдельно, с обновлением.
+apt-get install -y -qq --no-upgrade docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
+  cloudflared unattended-upgrades git curl jq ufw >/dev/null
+apt-get install -y -qq runsc >/dev/null
 systemctl enable --now docker.service >/dev/null
 
 step "пользователь deploy"
@@ -92,7 +75,7 @@ bash "$here/db-env.sh" /etc/system/db.env
 step "скрипты и службы"
 install -d -m 0755 /usr/local/lib/system
 install -m 0644 "$here/github_known_hosts" /etc/system/github_known_hosts
-install -m 0755 "$here/deploy.sh" "$here/check-compose.sh" "$here/public-url.sh" /usr/local/lib/system/
+install -m 0755 "$here/deploy.sh" "$here/check-compose.sh" "$here/runsc-check.sh" "$here/public-url.sh" /usr/local/lib/system/
 install -m 0644 "$here/system-deploy.service" "$here/system-deploy.timer" "$here/system-tunnel.service" \
   "$here/system-quick-tunnel.service" /etc/systemd/system/
 systemctl daemon-reload
@@ -120,3 +103,7 @@ ufw status verbose
 ss -tlnp
 echo "Открытая часть ключа развёртывания (добавить в репозиторий с правом только чтения):"
 cat "$ROOT/.ssh/id_ed25519.pub"
+
+# Последним: вывод отсюда и до конца пересылают в карточку. Сбой замера установку не портит.
+step "песочница"
+bash "$here/sandbox-check.sh" || true
