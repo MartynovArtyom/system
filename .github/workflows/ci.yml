@@ -389,6 +389,14 @@ jobs:
             install -D -m 0644 ops/server/daemon.json /etc/docker/daemon.json
             systemctl restart docker'
           bash ops/server/runsc-check.sh
+      # На машине GitHub Compose 2.38: он раскрывает env_file, и check-compose.sh видит не то, что на сервере.
+      - name: Docker Compose той же линии, что на сервере
+        if: ${{ needs.scope.outputs.sandbox == 'true' }}
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/compose" https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-x86_64
+          echo "cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359  $RUNNER_TEMP/compose" | sha256sum --check
+          install -D -m 0755 "$RUNNER_TEMP/compose" "$HOME/.docker/cli-plugins/docker-compose"
+          [[ "$(docker compose version --short)" == 5.8.1 ]]
       - name: Образ Системы и файл пароля базы
         if: ${{ needs.scope.outputs.sandbox == 'true' }}
         run: |
@@ -409,7 +417,7 @@ jobs:
           echo ran=true >> "$GITHUB_OUTPUT"
       - name: Журнал замера при сбое
         if: ${{ failure() }}
-        run: tail -n 300 "$RUNNER_TEMP/sandbox.log"
+        run: if [[ -f "$RUNNER_TEMP/sandbox.log" ]]; then tail -n 300 "$RUNNER_TEMP/sandbox.log"; fi
 
   # Итог. always(): задача идёт и после сбоя, отмены или пропуска частей и сама решает, зелёная ли проверка.
   ci:
