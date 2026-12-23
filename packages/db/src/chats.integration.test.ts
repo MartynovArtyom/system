@@ -706,6 +706,79 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
     expect(await chats.appendMessage(alice, chat.value.id, { role: 'person', parts: [{ type: 'text', text: 'x' }], outcome: { cut: 'length' } })).toEqual({ ok: false, error: 'bad-outcome' });
   });
 
+  it('отправка взамен непринятого (6.48, Т07.50): прежняя пара не читается, но остаётся; ссылка на неё ведёт к новой; пересказ с ней удалён', async () => {
+    const memory = db.openMemory(journal, keys);
+    const make = async (): Promise<string> => {
+      const c = await chats.createChat(alice);
+      if (!c.ok) throw new Error(c.error);
+      return c.value.id;
+    };
+    const say = (text: string) => ({ role: 'person', parts: [{ type: 'text', text }] });
+    const refusedAnswer = (text: string) => ({ role: 'agent', parts: [{ type: 'text', text }], outcome: { notAccepted: [{ rule: 'not-read' }] } });
+    const stream = { role: 'agent', status: 'streaming', parts: [] };
+    const add = async (chatId: string, message: Parameters<typeof chats.appendMessage>[2]): Promise<string> => {
+      const r = await chats.appendMessage(alice, chatId, message);
+      if (!r.ok) throw new Error(r.error);
+      return r.value.id;
+    };
+    const replace = async (chatId: string, answerId: string, text: string, edited: boolean, agent: Parameters<typeof chats.appendMessage>[2] = stream) => {
+      const r = await chats.replaceLast(alice, chatId, { answerId, edited, person: say(text), agent });
+      if (!r.ok) throw new Error(r.error);
+      return r.value;
+    };
+    const texts = async (chatId: string, options = {}) => {
+      const r = await chats.readMessages(alice, chatId, options);
+      if (!r.ok) throw new Error(r.error);
+      return { list: r.value.messages.map((m) => [m.role, m.parts.map((p) => (p.type === 'text' ? p.text : p.type)).join(''), m.edited]), focus: r.value.focus };
+    };
+    const responder = { connectionId: null, provider: null, model: null };
+    const summary = async (chatId: string, uptoSeq: number) => memory.putSummary(alice, chatId, { uptoSeq, text: `до ${uptoSeq}`, responder });
+
+    const chatId = await make();
+    await add(chatId, say('начало'));
+    await add(chatId, { role: 'agent', parts: [{ type: 'text', text: 'ответ' }] });
+    const asked = await add(chatId, say('раз'));
+    const first = await add(chatId, refusedAnswer('плохо'));
+    expect(await summary(chatId, 4)).toMatchObject({ ok: true });
+
+    const second = await replace(chatId, first, 'два', true, refusedAnswer('опять плохо'));
+    expect([second.person.seq, second.agent.seq]).toEqual([5, 6]);
+    expect(await memory.getSummary(alice, chatId)).toEqual({ ok: true, value: null });
+    expect((await texts(chatId)).list).toEqual([['agent', 'опять плохо', null], ['person', 'два', true], ['agent', 'ответ', null], ['person', 'начало', null]]);
+    // Пересказ, начатый до замены, прежнюю пару не вернёт; сделанный после — на месте.
+    expect(await summary(chatId, 4)).toEqual({ ok: false, error: 'replaced' });
+    expect(await summary(chatId, 2)).toMatchObject({ ok: true });
+
+    // Заменили и вторую: обе прежние указывают на последнюю, пересказ без них остаётся.
+    const third = await replace(chatId, second.agent.id, 'два', false);
+    expect(await memory.getSummary(alice, chatId)).toMatchObject({ ok: true, value: { uptoSeq: 2 } });
+    for (const id of [asked, first, second.person.id, second.agent.id, third.person.id]) expect((await texts(chatId, { around: id })).focus).toBe(third.person.id);
+    expect((await texts(chatId, { after: 2 })).list).toEqual([['agent', '', null], ['person', 'два', false]]);
+    expect((await texts(chatId, { before: 7 })).list).toHaveLength(2);
+    const prior = await chats.replacedAnswers(alice, chatId, third.person.id);
+    expect(prior.ok ? prior.value.map((m) => m.id) : prior.error).toEqual([first, second.agent.id]);
+    // Сообщения остаются, и остановка сервера связи не теряет.
+    await chats.interruptStreaming();
+    expect(await chats.getMessage(alice, chatId, first)).toMatchObject({ ok: true, value: { parts: [{ text: 'плохо' }] } });
+    expect((await texts(chatId)).list[0]).toEqual(['agent', '', null]);
+    // Запись о чате для других чатов — тоже без заменённого.
+    await admin.query('DELETE FROM "chat_summary" WHERE "chatId" = $1', [chatId]);
+    const record = await memory.readRecord({ actor: alice, agentId: null, chatId } as unknown as Parameters<typeof memory.readRecord>[0], `chat:${chatId}`);
+    expect(record?.text).toContain('Person: два');
+    expect(record?.text).not.toMatch(/раз|плохо/);
+
+    // Заменить можно только последний ответ своего чата, и только парой «человек — агент». Отказ ничего не пишет.
+    const other = await make();
+    const bobs = { answerId: third.agent.id, edited: false, person: say('x'), agent: stream };
+    expect(await chats.replaceLast(alice, chatId, { ...bobs, answerId: first })).toEqual({ ok: false, error: 'not-last' });
+    expect(await chats.replaceLast(alice, chatId, { ...bobs, answerId: third.person.id })).toEqual({ ok: false, error: 'not-last' });
+    expect(await chats.replaceLast(alice, other, bobs)).toEqual({ ok: false, error: 'not-last' });
+    expect(await chats.replaceLast(alice, chatId, { ...bobs, agent: say('x') })).toEqual({ ok: false, error: 'bad-role' });
+    expect(await chats.replaceLast(bob, chatId, bobs)).toMatchObject({ ok: false });
+    expect((await texts(chatId)).list).toHaveLength(4);
+    expect((await texts(other)).list).toHaveLength(0);
+  });
+
   it('агенты 3.14: хранилище заперто — агента с подсказкой не создать (ничего не записано), подсказку не прочитать; список работает', async () => {
     const before = (await chats.listAgents(alice)).length;
     const withPrompt = (await chats.listAgents(alice)).find((x) => x.hasPrompt);

@@ -278,6 +278,22 @@ describe.skipIf(url === '')('агент и база на настоящих Post
     expect(await categoriesOf(f)).toEqual([]);
   });
 
+  it('ответ заменён (6.48): неотвеченное предложение под ним истекает, отвеченное остаётся как было, новое — предлагается', async () => {
+    const chat = (await good(chats.createChat(bob, { title: 'заміна', personal: false }))).id;
+    const say = { role: 'person', parts: [{ type: 'text', text: 'в базу' }] };
+    const [f1, g1] = [await file(bob, chat, 'a.txt'), await file(bob, chat, 'b.txt')];
+    await good(chats.appendMessage(bob, chat, say));
+    const old = await place(bob, chat);
+    const [open, done] = [await good(agent.change(old, f1, { add: [sales] })), await good(agent.change(old, g1, { add: [sales] }))];
+    expect(await yes(bob, done, chat)).toMatchObject({ ok: true });
+    const next = await good(chats.replaceLast(bob, chat, { answerId: old.messageId, edited: false, person: say, agent: { role: 'agent', status: 'streaming', parts: [] } }));
+    expect(await yes(bob, open, chat)).toMatchObject({ ok: false, error: 'expired' });
+    expect(await yes(bob, done, chat)).toMatchObject({ ok: false, error: 'answered' });
+    expect(await categoriesOf(f1)).toEqual([]);
+    const again = await good(agent.change({ ...old, messageId: next.agent.id }, f1, { add: [sales] }));
+    expect(await yes(bob, again, chat)).toMatchObject({ ok: true });
+  });
+
   it('отвечает только тот, для кого работал агент, и только в своём чате: остальным предложения нет', async () => {
     const f = await file(bob, work, 'a.txt');
     const p = await good(agent.change(await place(bob, work), f, { add: [sales] }));
