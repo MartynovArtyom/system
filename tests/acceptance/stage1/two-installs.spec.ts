@@ -25,7 +25,7 @@ import {
 } from '../stage2/support/paths';
 import { startS3Stub } from '../stage2/support/s3stub';
 import { connectStub, createChatApi, json, messages, parse, sendAndWait, sendApi } from '../stage3/support/llm';
-import { FAST_MODEL, fastAnswer, startLlmStub } from '../stage3/support/llm-stub';
+import { FAST_MODEL, fastAnswer, messageText, startLlmStub } from '../stage3/support/llm-stub';
 import { AGENTS_API, SETTINGS_MODELS, agentPage, chatMessagesApi, chatPage } from '../stage3/support/paths';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
@@ -75,6 +75,8 @@ const J: Install = { name: `system-j-${suffix}`, port: 3111, base: 'http://127.0
 const K: Install = { name: `system-k-${suffix}`, port: 3112, base: 'http://127.0.0.1:3112', envDir: '' };
 // Двенадцатая — только для теста вкладки «Модели» до кода личного (карточка 3.30): код создаёт сам тест.
 const L: Install = { name: `system-l-${suffix}`, port: 3113, base: 'http://127.0.0.1:3113', envDir: '' };
+/** Узел задачи после перезапуска Системы (Т07.29, карточка 6.43). */
+const N: Install = { name: `system-n-${suffix}`, port: 3115, base: 'http://127.0.0.1:3115', envDir: '' };
 
 // Идентификатор записи: UUID или длинный шестнадцатеричный/числовой код. В пути — только сегмент целиком.
 const ID_IN_PATH = /\/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\d+)(?:\/|$)/i;
@@ -157,7 +159,7 @@ function bothInstalls(browser: Browser): Promise<void> {
 }
 
 test.afterAll(() => {
-  for (const inst of [A, B, C, D, E, F, G, H, I, J, K, L]) {
+  for (const inst of [A, B, C, D, E, F, G, H, I, J, K, L, N]) {
     try {
       down(inst);
     } catch (e) {
@@ -1120,5 +1122,62 @@ test('Т02.01, Т08.29: пока код личного не создан или 
   } finally {
     await guest?.close();
     await ctx.close();
+  }
+});
+
+// Карточка 6.43 (#316): узел задачи хранит Система (Т07.29). Остальные тесты узла — stage3/chat.spec.ts; здесь только
+// перезапуск, на своей установке N. Хранилище ключей не перезапускается: личное остаётся открытым.
+test('Т07.29: после перезапуска Системы задача чата с планом и текущим пунктом целиком идёт в следующий запрос к модели', async ({ browser }) => {
+  test.setTimeout(400_000);
+  expect(SHA, 'EXPECTED_SHA должен быть полным хешем образа system:<хеш>').toMatch(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
+  up(N);
+  const master = await runInstaller(browser, N.base);
+  const stub = await startLlmStub();
+  const ctx = await context(browser, N);
+  try {
+    const page = await ctx.newPage();
+    await submitLogin(page, master.email, master.password);
+    await expectSignedIn(page);
+    const created = await browserFetch(page, PERSONAL_KEY_API, { method: 'POST', ...json({}) });
+    expect(created.status, `код личного не создан (${created.text.slice(0, 200)})`).toBe(201);
+    const model = 'gpt-stub'; // инструменты Система даёт только известным семействам
+    stub.addModel(model);
+    await connectStub(page, stub, model);
+    const chatId = await createChatApi(page);
+
+    const words = 'Собери справку: найди числа, потом напиши выводы.';
+    const node = (change: Record<string, unknown>) => ({ name: 'task', args: { changes: [change] } });
+    stub.queueToolCalls([
+      node({ op: 'open', aim: 'для встречи', deliverable: 'справка на страницу' }),
+      node({ op: 'plan', node: 'T1', items: [{ deliverable: 'найденные числа' }, { deliverable: 'написанные выводы' }] }),
+      node({ op: 'status', node: 'T1', status: 'awaiting-ok' }),
+    ]);
+    expect((await sendAndWait(page, chatId, words)).status, 'ответ с задачей не завершён').toBe('done');
+    stub.queueToolCalls([
+      node({ op: 'status', node: 'T1', status: 'working' }),
+      node({ op: 'status', node: 'T1.1', status: 'awaiting-ok' }),
+      node({ op: 'status', node: 'T1.1', status: 'working' }),
+      node({ op: 'status', node: 'T1.1', status: 'done' }),
+    ]);
+    expect((await sendAndWait(page, chatId, 'ок')).status, 'ответ после «ок» не завершён').toBe('done');
+
+    compose(N, ['restart', 'system']);
+    compose(N, ['up', '-d', '--no-build', '--wait', '--wait-timeout', '120']);
+    await page.goto('/');
+    if ((await browserFetch(page, '/api/me')).status !== 200) {
+      await submitLogin(page, master.email, master.password);
+      await expectSignedIn(page);
+    }
+
+    const since = stub.completions().length;
+    expect((await sendAndWait(page, chatId, 'продолжай')).status, 'после перезапуска чат не ответил').toBe('done');
+    const said = messageText(stub.completions()[since]?.messages.filter((m) => m.role === 'user').at(-1)?.content);
+    expect(said, 'после перезапуска задачи нет в запросе').toContain('Task T1 [working]');
+    for (const part of [words, 'Aim: для встречи', 'Deliverable: справка на страницу']) expect(said, 'после перезапуска узел не целиком').toContain(part);
+    expect(said, 'готовый пункт после перезапуска не готов').toMatch(/T1\.1 \[done\].*найденные числа/);
+    expect(said, 'текущий пункт после перезапуска не второй').toMatch(/T1\.2 \[filling\] \(current\).*написанные выводы/);
+  } finally {
+    await ctx.close();
+    await stub.close();
   }
 });
