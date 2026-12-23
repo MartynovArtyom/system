@@ -70,7 +70,7 @@ import { agentsCreatedOf, CREATE_AGENT, CREATE_AGENT_TOOL, ONE_PER_ANSWER, runCr
 import { takeNotificationsLimit } from './notifications.js';
 import { attachedFile, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_READABLE, buildRequest, buildSummaryRequest, escapeSlot, modelFamily, modelHasTools, type PromptSlots, type RequestPart } from './prompt.js';
 import { attachedIds, attachmentChars, isAttachment, partsWithFiles, unreadFiles, withoutAttachments, type AttachmentPart, type PlacedFile } from './attachments.js';
-import { actionAllowed, NO_TASK_AT_WORK, look, renderTasks, runTask, sightOf, TASK, TASK_CALLS_PER_ANSWER, TASK_TOOL, TOO_MANY_TASK_CALLS, type TaskSight } from './task.js';
+import { actionAllowed, NO_TASK_AT_WORK, editedByPerson, look, renderTasks, runTask, sightOf, TASK, TASK_CALLS_PER_ANSWER, TASK_TOOL, TOO_MANY_TASK_CALLS, type TaskSight } from './task.js';
 import { badFileCall, FILE_TOOLS, NOT_TEXT, parseFileCall, readSpan, READ_FILE, READ_FILE_TOOL, SEARCH_FILE, SEARCH_FILE_TOOL } from './file-tools.js';
 import { TEXTUAL } from './file-type.js';
 import { ALREADY_DONE, alreadyDone, brokenRules, readingCheck, REDO_MAX, redoNote, SHOW_DRAFTS, toBeChecked, type AnswerCheck, type MadeCall, type Violation } from './redo.js';
@@ -637,6 +637,8 @@ const MESSAGES_RE = new RegExp(`^${CHATS_API}/${ID}/messages$`);
 const UPDATES_RE = new RegExp(`^${CHATS_API}/${ID}/messages/${ID}/updates$`);
 const STOP_RE = new RegExp(`^${CHATS_API}/${ID}/stop$`);
 const MODEL_RE = new RegExp(`^${CHATS_API}/${ID}/model$`);
+const TASKS_RE = new RegExp(`^${CHATS_API}/${ID}/tasks$`);
+const TASK_RE = new RegExp(`^${CHATS_API}/${ID}/tasks/([1-9]\\d{0,8})$`);
 const READ_RE = new RegExp(`^${CHATS_API}/${ID}/read$`);
 const AGENT_RE = new RegExp(`^${AGENTS_API}/${ID}$`);
 const AGENT_MODEL_RE = new RegExp(`^${AGENTS_API}/${ID}/model$`);
@@ -787,6 +789,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   const saveWaitMs = options.saveWaitMs ?? SAVE_WAIT_MS;
   const sendLimit = new RateLimiter(CHAT_LIMITS.send, now);
   // Новые агенты (3.14): 10 в час на человека — и инструментом в чате, и адресом.
+  const taskEditLimit = new RateLimiter(RULES.taskEdit, now);
   const agentCreateLimit = new RateLimiter(RULES.agentCreate, now);
   const updatesLimit = new RateLimiter(CHAT_LIMITS.updates, now);
   const readLimit = options.notificationsLimit ?? new RateLimiter(RULES.notifications, now);
@@ -1141,6 +1144,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
               call.args,
             );
             text = r.text;
+            notify(run);
             keptText = r.kept;
             isError = r.isError;
           } catch (err) {
@@ -1273,6 +1277,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (!fresh) return;
     try {
       for (const t of await options.tasks.markRead(run.owner, run.chatId, run.messageId, run.tasks.seen, run.reading)) look(run.tasks, t);
+      notify(run);
     } catch (err) {
       console.error(`чат: прочитанное не записано в задачу (${String(codeOf(err) ?? 'ошибка')})`);
     }
@@ -1283,6 +1288,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (!options.tasks || ![...run.tasks.tasks.values()].some((t) => acceptClosed(t.doc, run.messageId) !== null)) return;
     try {
       for (const t of await options.tasks.accept(run.owner, run.chatId, run.messageId)) look(run.tasks, t);
+      notify(run);
     } catch (err) {
       console.error(`чат: «готово» не записано в задачу (${String(codeOf(err) ?? 'ошибка')})`);
     }
@@ -1953,6 +1959,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     notAccepted: readonly NotAccepted[];
     checking: boolean;
     redone: number;
+    /** Растёт, когда план задачи изменился (6.45); ответ уже не идёт — 0. */
+    tasksRevision?: number;
     /** Сдвиг позиции и граница «начать заново» после замены черновика (6.44). */
     shift?: number;
     resetBelow?: number;
@@ -1976,6 +1984,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       notAccepted: v.notAccepted,
       checking: v.checking,
       redone: v.redone,
+      tasksRevision: v.tasksRevision ?? 0,
       provider: v.provider,
       model: v.model,
       reset,
@@ -1991,6 +2000,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
 
     // away=1 — вкладка скрыта (4.1): ждёт текст, но в чат человек не смотрит.
     const away = params.get('away') === '1';
+    // tasks — какой план экран уже видел: изменился — ответ сразу.
+    const plan = intParam(params, 'tasks', 0, Number.MAX_SAFE_INTEGER);
 
     const run = runs.get(messageId);
     if (!run || run.owner.id !== actor.id || run.chatId !== chatId) {
@@ -2001,10 +2012,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       sendJson(res, 200, updateJson({ text: textOf(m.parts), status: m.status, errorReason: m.errorReason, cut: m.outcome?.cut ?? null, limit: m.outcome?.limit ?? null, filesNotSent: m.outcome?.filesNotSent ?? [], filesUnread: m.outcome?.filesUnread ?? [], notAccepted: m.outcome?.notAccepted ?? [], checking: false, redone: m.outcome?.redone ?? 0, resetBelow: m.outcome?.redone ? Number.MAX_SAFE_INTEGER : 0, provider: m.responder.provider, model: m.responder.model }, after));
       return;
     }
-    const view = () => updateJson({ text: shownText(run), shift: run.shift, resetBelow: run.resetBelow, notAccepted: run.notAccepted, checking: beingChecked(run), redone: run.redone, status: run.status, errorReason: run.errorReason, cut: run.cut, limit: run.limit, filesNotSent: run.filesNotSent, filesUnread: run.filesUnread, provider: run.target.provider, model: run.target.model }, after);
+    const view = () => updateJson({ text: shownText(run), shift: run.shift, resetBelow: run.resetBelow, tasksRevision: run.tasks.revision, notAccepted: run.notAccepted, checking: beingChecked(run), redone: run.redone, status: run.status, errorReason: run.errorReason, cut: run.cut, limit: run.limit, filesNotSent: run.filesNotSent, filesUnread: run.filesUnread, provider: run.target.provider, model: run.target.model }, after);
     if (!away) run.seenAt = now();
     else if (run.watching === 0) run.seenAt = 0;
-    if (positionOf(run) !== after || run.status !== 'streaming') {
+    if (positionOf(run) !== after || (plan !== undefined && plan !== run.tasks.revision) || run.status !== 'streaming') {
       sendJson(res, 200, view());
       return;
     }
@@ -2032,6 +2043,37 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     });
     inc(waitingOf, actor.id, -1);
     if (!res.writableEnded && !res.destroyed) sendJson(res, 200, view());
+  }
+
+  function taskStore(): Tasks {
+    if (!options.tasks) throw new HttpError(503, { error: 'unavailable' });
+    return options.tasks;
+  }
+
+  /** Человек правит план (6.45; Т07.27, Т07.31). Правит тот, кто пишет в чат; прочим чат отвечает как несуществующий. */
+  async function editTask(req: IncomingMessage, res: ServerResponse, actor: ChatActor, chatId: string, number: number): Promise<void> {
+    const body = await readJson(req);
+    const version = body['version'];
+    if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1) return badRequest('version');
+    for (const k of Object.keys(body)) if (k !== 'version' && k !== 'changes') badRequest(k);
+    if (!mayWrite(actor, ok(await store().getChat(actor, chatId)))) throw new HttpError(404, NOT_FOUND);
+    if (!taskEditLimit.take(actor.id)) throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': String(taskEditLimit.retryAfterSeconds(actor.id)) });
+    const r = await taskStore().edit(actor, chatId, number, version, body['changes']);
+    if (r.ok) {
+      const id = busyChats.get(chatId);
+      const run = id === undefined ? undefined : runs.get(id);
+      // Версия прежняя — правка ничего не изменила.
+      if (run && r.value.version !== version) {
+        editedByPerson(run.tasks, r.task, run.messageId);
+        notify(run);
+      }
+      // Сам агент после правки не продолжает: ждёт следующего сообщения и увидит правку в нём (Т07.48; #320 7987693143).
+      sendJson(res, 200, { task: r.value });
+      return;
+    }
+    if (r.error === 'not-found') throw new HttpError(404, NOT_FOUND);
+    if (r.error === 'changed') throw new HttpError(409, { error: 'task-changed', task: r.value });
+    throw new HttpError(400, { error: 'bad-change', change: r.at, reason: r.reason, field: r.field, ...(r.item === undefined ? {} : { item: r.item }) });
   }
 
   async function stop(res: ServerResponse, actor: ChatActor, chatId: string): Promise<void> {
@@ -2233,6 +2275,36 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       await checkChoice(actor, choice, manual);
       const changed = ok(await store().setChatModel(actor, chatId, choice));
       sendJson(res, 200, { chat: (await chatView(actor))(changed) });
+      return;
+    }
+
+    const list = TASKS_RE.exec(path);
+    if (list) {
+      allow(method, ['GET']);
+      const actor = await signedIn(req);
+      const before = intParam(new URL(req.url ?? '/', 'http://localhost').searchParams, 'before', 1, 999_999_999);
+      const chatId = list[1] ?? '';
+      const chat = await readableChat(actor, chatId);
+      // Число снимается до чтения: план изменился между ними — экран перечитает его лишний раз, но не пропустит.
+      const running = mayWrite(actor, chat) ? runningIdOf(chatId) : null;
+      const tasksRevision = running === null ? 0 : (runs.get(running)?.tasks.revision ?? 0);
+      const r = await taskStore().view(actor, chatId, before);
+      if (!r.ok) throw new HttpError(404, NOT_FOUND);
+      sendJson(res, 200, { ...r.value, tasksRevision });
+      return;
+    }
+
+    const single = TASK_RE.exec(path);
+    if (single) {
+      allow(method, ['GET', 'PATCH']);
+      const actor = await signedIn(req);
+      const chatId = single[1] ?? '';
+      const number = Number(single[2]);
+      if (method === 'PATCH') return editTask(req, res, actor, chatId, number);
+      await readableChat(actor, chatId);
+      const r = await taskStore().viewOne(actor, chatId, number);
+      if (!r.ok || r.value === null) throw new HttpError(404, NOT_FOUND);
+      sendJson(res, 200, { task: r.value, canEdit: r.canEdit });
       return;
     }
 

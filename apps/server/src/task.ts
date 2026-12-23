@@ -1,7 +1,7 @@
 // Инструмент task (карточка 6.43; Т07.22–Т07.29; договор #315 7980874309, решения 7980895738 и 7980951000): модель ведёт
 // узел задачи, Система проверяет порядок полей и переходы (правила — packages/db/src/task-rules.ts) и отвечает, что не так.
 // Здесь же — вид узла в запросе к модели и запрет создавать, менять и отправлять, пока задача не «в работе».
-import { currentPath, describeRead, mayAct, namedTasks, parseTaskRef, TASK_LIMITS, type ChatTask, type JournalActor, type TaskItem, type TaskRead, type TaskRefusal, type Tasks } from '@system/db';
+import { currentPath, describeRead, duringAnswer, mayAct, namedTasks, parseTaskRef, TASK_LIMITS, type ChatTask, type JournalActor, type TaskItem, type TaskRead, type PersonField, type TaskRefusal, type Tasks } from '@system/db';
 import type { ToolSpec } from '@system/models';
 
 export const TASK = 'task';
@@ -149,16 +149,19 @@ function given(task: ChatTask, escape: Escape): string[] {
   ];
 }
 
+/** Пометка у того, что поправил человек: его правка действует как поправка словами (Т07.27, Т07.31). */
+const set = (node: TaskItem, field: PersonField): string => ((node.byPerson ?? []).includes(field) ? ' (changed by the person)' : '');
+
 function plan(items: readonly TaskItem[], ref: string, current: string, escape: Escape, pad = ''): string[] {
   return items.flatMap((item, i) => {
     const at = `${ref}.${i + 1}`;
     const more = [
-      item.doneWhen !== null ? `done when: ${escape(item.doneWhen)}` : null,
+      item.doneWhen !== null ? `done when${set(item, 'doneWhen')}: ${escape(item.doneWhen)}` : null,
       item.result !== null ? `result: ${escape(item.result)}` : null,
       item.decision !== null ? `decision: ${escape(item.decision)}` : null,
     ].filter((x): x is string => x !== null);
     return [
-      `${pad}- ${at} [${item.status}]${at === current ? ' (current)' : ''} ${escape(item.deliverable ?? '')}`,
+      `${pad}- ${at} [${item.status}]${at === current ? ' (current)' : ''}${set(item, 'deliverable')}${item.items.length > 0 ? set(item, 'plan').replace('changed', 'steps changed') : ''} ${escape(item.deliverable ?? '')}`,
       ...more.map((x) => `${pad}  ${x}`),
       ...plan(item.items, at, current, escape, `${pad}  `),
     ];
@@ -169,14 +172,14 @@ function plan(items: readonly TaskItem[], ref: string, current: string, escape: 
 export function renderTask(task: ChatTask, escape: Escape): string {
   const ref = `T${task.number}`;
   const path = currentPath(task.doc);
-  const field = (name: string, v: string | null): string => `${name}: ${v === null ? '(empty)' : escape(v)}`;
+  const field = (name: string, v: string | null, f?: PersonField): string => `${name}${f === undefined ? '' : set(task.doc, f)}: ${v === null ? '(empty)' : escape(v)}`;
   return [
     `Task ${ref} [${task.status}]`,
     ...given(task, escape),
-    field('Aim', task.doc.aim),
-    field('Deliverable', task.doc.deliverable),
-    field('Done when', task.doc.doneWhen),
-    ...(task.doc.items.length > 0 ? ['Plan:', ...plan(task.doc.items, ref, path.length > 0 ? [ref, ...path].join('.') : '', escape)] : []),
+    field('Aim', task.doc.aim, 'aim'),
+    field('Deliverable', task.doc.deliverable, 'deliverable'),
+    field('Done when', task.doc.doneWhen, 'doneWhen'),
+    ...(task.doc.items.length > 0 ? [`Plan${set(task.doc, 'plan')}:`, ...plan(task.doc.items, ref, path.length > 0 ? [ref, ...path].join('.') : '', escape)] : []),
     ...(task.doc.result !== null ? [field('Result', task.doc.result)] : []),
     ...(task.doc.decision !== null ? [field('Decision', task.doc.decision)] : []),
   ].join('\n');
@@ -197,19 +200,33 @@ export interface TaskSight {
   readonly tasks: Map<number, ChatTask>;
   /** Задачи, которые модель пыталась закрыть, не дочитав материалы (6.44). */
   readonly unread: Set<number>;
+  /** Растёт, когда план изменился: экран узнаёт, что его пора перечитать (6.45). */
+  revision: number;
   /** То же, когда задачу открывали и закрывали одним вызовом: отказ целиком, задачи нет. Что не дочитано — словами. */
   unopened: string | null;
 }
 
 export function sightOf(tasks: readonly ChatTask[]): TaskSight {
-  const sight: TaskSight = { seen: new Map(), tasks: new Map(), unread: new Set(), unopened: null };
+  const sight: TaskSight = { seen: new Map(), tasks: new Map(), unread: new Set(), unopened: null, revision: 0 };
   for (const t of tasks) look(sight, t);
+  sight.revision = 0;
   return sight;
 }
 
 export function look(sight: TaskSight, task: ChatTask): void {
   sight.seen.set(task.number, task.version);
   sight.tasks.set(task.number, task);
+  sight.revision += 1;
+}
+
+/**
+ * Человек поправил задачу, пока агент отвечает (6.45). Виденная версия остаётся прежней: запись агента отклонится, и он
+ * перечитает узел. А действия по старому плану закрываются сразу.
+ */
+export function editedByPerson(sight: TaskSight, task: ChatTask, answerId: string): void {
+  // Закрытое в этом ответе в базе ещё «в работе» (6.44): работать на нём нельзя.
+  sight.tasks.set(task.number, { ...task, doc: duringAnswer(task.doc, answerId) });
+  sight.revision += 1;
 }
 
 export interface TaskCall {

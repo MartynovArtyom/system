@@ -53,6 +53,9 @@ export interface TaskGiven {
 /** Поля, которые пишет модель. */
 export type TaskField = 'aim' | 'deliverable' | 'doneWhen' | 'result' | 'decision';
 
+/** Что в узле мог поправить человек: поле или план. */
+export type PersonField = TaskField | 'plan';
+
 /** Общее у задачи и пункта. У пункта «дано» и «зачем» — от родителя (Т07.26). */
 interface NodeFields {
   status: TaskStatus;
@@ -66,6 +69,8 @@ interface NodeFields {
   writtenIn: Partial<Record<TaskField, number>>;
   /** Ответ, в котором модель закрыла узел. В базе он «в работе», пока Система не приняла этот ответ (6.44, Т07.26). */
   closingIn?: string;
+  /** Что человек поправил руками (6.45, Т07.31); агент переписал поле — его здесь больше нет. */
+  byPerson?: PersonField[];
   items: TaskItem[];
 }
 
@@ -76,6 +81,8 @@ export interface TaskDoc extends NodeFields {
   aim: string | null;
   /** Ответ агента, в котором задача последний раз встала в «ждёт «ок»»: работа по плану — только после ответа человека (Т07.25). */
   awaitingIn: string | null;
+  /** Номер последнего сообщения чата в миг последней правки человеком (6.45): пока он не написал новое, агент ждёт (Т07.48). */
+  editedAfter?: number;
 }
 
 export type TaskRefusal =
@@ -102,12 +109,15 @@ export class TaskRefused extends Error {
   readonly at: number;
   readonly code: TaskRefusal;
   readonly detail: string;
-  constructor(at: number, code: TaskRefusal, detail = '') {
+  /** Место пункта в присланных items (с 0 на каждом уровне): какой именно не подошёл. */
+  readonly item: readonly number[] | undefined;
+  constructor(at: number, code: TaskRefusal, detail = '', item?: readonly number[]) {
     super(`изменение ${at}: ${code}${detail === '' ? '' : ` (${detail})`}`);
     this.name = 'TaskRefused';
     this.at = at;
     this.code = code;
     this.detail = detail;
+    this.item = item;
   }
 }
 
@@ -141,6 +151,8 @@ export interface TaskContext {
   /** Номер этого ответа в чате. */
   readonly answerSeq: number;
   readonly reading: TaskRead;
+  /** Правит человек, а не модель (6.45). */
+  readonly byPerson?: boolean;
 }
 
 const TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> = {
@@ -254,8 +266,9 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
   let opened: number | null = null;
 
   for (const [at, change] of raw.entries()) {
+    let place: readonly number[] | undefined;
     const refuse = (code: TaskRefusal, detail = ''): never => {
-      throw new TaskRefused(at, code, detail);
+      throw new TaskRefused(at, code, detail, place);
     };
     if (!isObject(change)) return refuse('bad-change');
     const only = (keys: readonly string[]): void => {
@@ -328,14 +341,26 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
       }
     };
 
-    /** Записать поле модели вместе с номером ответа; то же значение номер не меняет. */
+    /** Отметить, что поле или план — правка человека; модель переписала — отметки нет. */
+    const mark = (node: NodeFields, field: PersonField): void => {
+      const rest = (node.byPerson ?? []).filter((f) => f !== field);
+      if (ctx.byPerson === true) node.byPerson = [...rest, field];
+      else if (node.byPerson !== undefined) node.byPerson = rest;
+    };
+
+    /**
+     * Записать поле вместе с номером ответа; то же значение номер не меняет. Правка человека оставляет прежний номер: в поле
+     * мог остаться пересказ закрытого, и правка одного слова не должна его открыть (Т07.31).
+     */
     const put = (node: NodeFields, field: TaskField, value: string | null): boolean => {
       const target = node as NodeFields & { aim?: string | null };
       if ((target[field] ?? null) === value) return false;
       target[field] = value;
       const { [field]: _was, ...rest } = node.writtenIn;
       void _was;
-      node.writtenIn = value === null ? rest : { ...rest, [field]: ctx.answerSeq };
+      if (value === null) node.writtenIn = rest;
+      else if (ctx.byPerson !== true) node.writtenIn = { ...rest, [field]: ctx.answerSeq };
+      mark(node, field);
       return true;
     };
 
@@ -436,11 +461,14 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
           });
         index(node.items, base);
         let count = 0;
-        const build = (v: unknown): TaskItem[] => {
+        const build = (v: unknown, inside: readonly number[]): TaskItem[] => {
           if (!Array.isArray(v)) return refuse('bad-change', 'items');
           // План нужен, только если шагов больше одного (Т07.23).
-          if (v.length === 1) return refuse('one-item-plan');
-          return (v as unknown[]).map((x) => {
+          // Человек мог убрать предпоследний пункт: один оставшийся принимается (#320 7982138962).
+          if (v.length === 1 && ctx.byPerson !== true) return refuse('one-item-plan');
+          return (v as unknown[]).map((x, i) => {
+            const here = [...inside, i];
+            place = here;
             count += 1;
             if (count > TASK_LIMITS.items) return refuse('too-many-items');
             if (!isObject(x) || Object.keys(x).some((k) => !['keep', 'deliverable', 'items'].includes(k))) return refuse('bad-change', 'items');
@@ -463,16 +491,20 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
             }
             if (x['items'] !== undefined) {
               const was = JSON.stringify(item.items);
-              item.items = build(x['items']);
+              item.items = build(x['items'], here);
               if (JSON.stringify(item.items) !== was) item.status = 'filling';
             }
             return item;
           });
         };
-        node.items = build(change['items']);
+        node.items = build(change['items'], []);
+        place = undefined;
         if ([...below(doc)].length > TASK_LIMITS.items) return refuse('too-many-items');
         if (depthOf(doc) > TASK_LIMITS.depth) return refuse('too-deep');
-        if (JSON.stringify(node.items) !== before) reopen(chain);
+        if (JSON.stringify(node.items) !== before) {
+          mark(node, 'plan');
+          reopen(chain);
+        }
         break;
       }
       case 'status': {
@@ -498,6 +530,7 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
           if (isTask) doc.awaitingIn = ctx.answerId;
         }
         if (next === 'working') {
+          // После смены плана посреди работы тоже ждём человека (Т07.48; #320 7987693143): условие одно, здесь.
           // Задача с планом ждёт человека (Т07.25); в один шаг — проходит без остановки, в том же ответе (Т07.26).
           if (isTask && node.items.length > 0 && doc.awaitingIn === ctx.answerId) return refuse('wait-for-person');
           if (!isTask && (chain[chain.length - 2] as NodeFields).status !== 'working') return refuse('parent-not-working');
