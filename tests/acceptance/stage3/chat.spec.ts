@@ -6948,7 +6948,8 @@ test('Т16.36, Т16.34: тип меняется по просьбе в чате 
 
   const title = (await thingNow(page, id)).title ?? '';
   const since = stubA.completions().length;
-  stubA.queueToolCall('set_type', { id, type: 'document', subtype: 'report' });
+  // Тип меняется сразу, поэтому до «в работе» закрыт (Т07.28): модель сначала открывает задачу. Дальше в этом чате работа уже идёт.
+  stubA.queueAction('set_type', { id, type: 'document', subtype: 'report' });
   const sent = await withProviderBudget(page, () => browserFetch(page, chatMessagesApi(chatId), { method: 'POST', ...json({ text: marker('смени тип на отчёт'), about: id }) }));
   expect(sent.status, `просьба сменить тип не отправлена (${sent.text.slice(0, 200)})`).toBe(202);
   expect((await waitAgent(page, chatId, parse<Sent>(sent).agent.id)).status).toBe('done');
