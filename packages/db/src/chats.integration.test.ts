@@ -650,6 +650,10 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
       { status: 'done', outcome: { filesNotSent: [] } },
       { status: 'done', outcome: { filesNotSent: ['не id'] } },
       { outcome: { filesNotSent: [FILE_ID] } },
+      { status: 'done', outcome: { filesUnread: [] } },
+      { status: 'done', outcome: { filesUnread: [{ fileId: FILE_ID, reason: 'другое' }] } },
+      { status: 'done', outcome: { filesUnread: [{ fileId: 'не id', reason: 'kind' }] } },
+      { status: 'done', outcome: { filesUnread: [{ fileId: FILE_ID, reason: 'kind', name: 'x' }] } },
       // Снимок лимита — только у отказа limit-reached и только целиком.
       { status: 'done', outcome: { limit: LIMIT } },
       { status: 'error', errorReason: 'other', outcome: { limit: LIMIT } },
@@ -677,6 +681,8 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
     for (const [patch, outcome] of [
       [{ status: 'done' }, { cut: 'length', filesNotSent: [FILE_ID] }],
       [{ status: 'stopped' }, { filesNotSent: [FILE_ID] }],
+      [{ status: 'done' }, { filesUnread: [{ fileId: FILE_ID, reason: 'no-room' }] }],
+      [{ status: 'error', errorReason: 'other' }, { filesUnread: [{ fileId: FILE_ID, reason: 'kind-any' }] }],
       [{ status: 'error', errorReason: 'other' }, { filesNotSent: [FILE_ID] }],
     ] as const) {
       expect(await chats.updateMessage(alice, await start(), { ...patch, outcome })).toMatchObject({ ok: true, value: { outcome } });

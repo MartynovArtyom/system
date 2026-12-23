@@ -1,6 +1,7 @@
 // Вложения запроса (карточка 5.4; Т16.12): оценка в знаках, место в тексте, запрос без вложений.
 import { describe, expect, it } from 'vitest';
-import { attachedIds, attachmentChars, partsWithFiles, withoutAttachments, type AttachmentPart } from './attachments.js';
+import type { FilePart, ModelProvider } from '@system/db';
+import { attachedIds, attachmentChars, partsWithFiles, unreadFiles, withoutAttachments, type AttachmentPart } from './attachments.js';
 import { historyAfter, overThreshold, windowStart, type HistoryItem } from './memory.js';
 import { FILE_ATTACHED, FILE_REFUSED } from './prompt.js';
 
@@ -61,5 +62,39 @@ describe('вложения и сжатие', () => {
     expect(overThreshold(list.slice(1), false)).toBe(false);
     expect(windowStart(list)).toBe(2);
     expect(historyAfter(list)).toBe(list);
+  });
+});
+
+describe('чего модель не получила и почему (карточка 5.18, Т16.53, договор #326 7983768417)', () => {
+  const MB = 1024 * 1024;
+  const file = (fileId: string, mime: string, sizeBytes = 5): FilePart => ({ type: 'file', fileId, name: fileId, mime, sizeBytes });
+  const sent = (...ids: [string, number][]) => new Map(ids.map(([id, size]) => [id, { type: 'file', fileId: id, mime: 'image/png', name: 'i', data: new Uint8Array(size) } as AttachmentPart]));
+  const why = (parts: FilePart[], { provider = 'anthropic', tools = true, texts = new Map<string, string>(), attached = sent() }: { provider?: ModelProvider; tools?: boolean; texts?: Map<string, string>; attached?: Map<string, AttachmentPart> } = {}) =>
+    unreadFiles(parts, provider, tools, { texts, attached }, { file: 100, total: 200 }).map((x) => `${x.fileId}:${x.reason}`);
+
+  it('тип: не берёт этот поставщик — kind, никакой — kind-any', () => {
+    expect(why([file('g', 'image/gif'), file('p', 'image/png'), file('z', 'application/zip'), file('u', 'application/octet-stream')], { provider: 'google', attached: sent(['p', 5]) })).toEqual(['g:kind', 'z:kind-any', 'u:kind-any']);
+    expect(why([file('p', 'image/png'), file('d', 'application/pdf')], { provider: 'openai-compatible' })).toEqual(['p:kind', 'd:kind']);
+  });
+
+  it('размер: больше предела — too-large, не вошёл из-за соседей — no-room, место было — unavailable', () => {
+    expect(why([file('a', 'image/png', 7 * MB + 1), file('b', 'application/pdf', 14 * MB + 1)])).toEqual(['a:too-large', 'b:too-large']);
+    expect(why([file('a', 'image/png', 7 * MB), file('b', 'application/pdf', 8 * MB)], { attached: sent(['a', 7 * MB]) })).toEqual(['b:no-room']);
+    const many = Array.from({ length: 21 }, (_, i) => file(`n${i}`, 'image/png'));
+    expect(why(many, { attached: sent(...many.slice(0, 20).map((p): [string, number] => [p.fileId, 5])) })).toEqual(['n20:no-room']);
+    // Место занято после него или файлами истории — не причина: он выбирался раньше.
+    expect(why([file('a', 'image/png', 7 * MB), file('b', 'application/pdf', 8 * MB)], { attached: sent(['b', 8 * MB], ['old', 6 * MB]) })).toEqual(['a:unavailable']);
+  });
+
+  it('текст: с инструментами доступен всегда; без них не вошёл — no-tools, вошёл бы — unavailable', () => {
+    const big = file('t', 'text/plain', 101);
+    expect(why([big])).toEqual([]);
+    expect(why([big], { tools: false })).toEqual(['t:no-tools']);
+    expect(why([file('t', 'text/plain', 100)], { tools: false })).toEqual(['t:unavailable']);
+    expect(why([file('a', 'text/plain', 100), file('b', 'text/html', 100), file('c', 'text/plain', 1)], { tools: false, texts: new Map([['a', 'x'.repeat(100)], ['b', 'x'.repeat(100)]]) })).toEqual(['c:no-tools']);
+  });
+
+  it('вошедшие не названы, повтор файла — один раз', () => {
+    expect(why([file('a', 'image/png'), file('z', 'application/zip'), file('z', 'application/zip')], { attached: sent(['a', 5]) })).toEqual(['z:kind-any']);
   });
 });
