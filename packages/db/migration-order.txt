@@ -29,4 +29,5 @@
 1797340000000_access_requests
 1797390000000_answer_sources
 1797395000000_chat_task
+1797396000000_chat_task_planned
 1797400000000_upload_check

@@ -652,7 +652,7 @@ export async function startServer(
     store: chatStore,
     models: createModelGateway(llmConnections, createLlmService(llmConnections), { providerLimit }),
     memory,
-    tasks: db.openTasks(personalKeys),
+    tasks: db.openTasks(journal, personalKeys),
     notifications,
     notificationsLimit,
     files: createChatFiles(fileSeam, fileStore, memory),

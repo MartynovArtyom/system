@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import pg from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { openDatabase, PersonalClosedError, type ChatTask, type Chats, type Database, type PersonalKeys, type TaskRead, type Tasks } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 
@@ -127,7 +127,7 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
     journal = memoryJournal();
     keys = db.openPersonalKeys(journal, { address });
     chats = db.openChats(journal, keys);
-    tasks = db.openTasks(keys);
+    tasks = db.openTasks(journal, keys);
     master = await person('master@example.invalid');
     alice = await person('alice@example.invalid');
     bob = await person('bob@example.invalid');
@@ -204,7 +204,7 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
     expect(before.map((x) => [x.number, x.status])).toEqual([[2, 'done'], [3, 'filling']]);
     const again = openDatabase({ connectionString: ownUrl() }, { log: quiet });
     try {
-      expect(await again.openTasks(again.openPersonalKeys(journal, { address })).current(alice, chatId)).toEqual({ ok: true, value: before });
+      expect(await again.openTasks(journal, again.openPersonalKeys(journal, { address })).current(alice, chatId)).toEqual({ ok: true, value: before });
     } finally {
       await again.close();
     }
@@ -296,6 +296,177 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
     expect(await done(part(60, 100))).toMatchObject({ ok: true, value: [{ status: 'done', version: 3 }] });
     await tasks.accept(alice, chatId, t.answerId);
     expect(await tasks.markRead(alice, chatId, t.answerId, new Map([[1, 3]]), part(0, 100))).toEqual([]);
+  });
+
+  it('правка человека (6.45, Т07.27, Т07.31): версия, журнал без текста, без отличий — ничего; журнал лежит — правки нет', async () => {
+    const chatId = await newChat(true);
+    const t = await turn(chatId, 'задача');
+    const plan = [{ op: 'open', aim: 'a', deliverable: 'b' }, { op: 'plan', node: 'new', items: [{ deliverable: 'раз' }, { deliverable: 'два' }] }];
+    expect(await tasks.change(alice, chatId, { ...t, seen: new Map(), reading, changes: plan })).toMatchObject({ ok: true });
+    const records = () => journal.records.filter((r) => r.action === 'chat.task-edited');
+    const from = records().length;
+    const change = [{ op: 'set', path: '2', deliverable: 'SECRETEDIT' }];
+    expect(await tasks.edit(alice, chatId, 1, 1, change)).toMatchObject({ ok: true, value: { version: 2, items: [{ deliverable: 'раз' }, { deliverable: 'SECRETEDIT', byPerson: ['deliverable'] }] } });
+    expect(records().slice(from)).toEqual([
+      { action: 'chat.task-edited', person: { id: alice.id, label: alice.email }, object: { type: 'thing', id: chatId }, place: { chatId }, change: { task: { after: 1 }, places: { after: 'T1.2 deliverable' } } },
+    ]);
+    const raw = await admin.query<{ t: string }>('SELECT row_to_json(s)::text AS t FROM "chat_task" s WHERE "chatId" = $1', [chatId]);
+    expect(raw.rows[0]?.t).not.toContain('SECRETEDIT');
+    // Второй, видевший прежнюю версию, получает нынешнюю.
+    expect(await tasks.edit(alice, chatId, 1, 1, [{ op: 'set', path: '', aim: 'x' }])).toMatchObject({ ok: false, error: 'changed', value: { version: 2, aim: 'a' } });
+    expect(await tasks.edit(alice, chatId, 1, 2, change)).toMatchObject({ ok: true, value: { version: 2 } });
+    expect(await tasks.edit(alice, chatId, 1, 2, [{ op: 'set', path: '7', deliverable: 'x' }])).toEqual({ ok: false, error: 'refused', at: 0, reason: 'unknown-item', field: 'T1.7' });
+    expect(await tasks.edit(alice, chatId, 1, 2, [{ op: 'plan', path: '', items: [{ keep: '1' }, { keep: '7' }] }])).toMatchObject({ ok: false, reason: 'unknown-item', item: [1] });
+    expect(await tasks.edit(alice, chatId, 9, 1, change)).toEqual({ ok: false, error: 'not-found' });
+    for (const who of [bob, master]) expect(await tasks.edit(who, chatId, 1, 2, change)).toEqual({ ok: false, error: 'not-found' });
+    journal.down = true;
+    try {
+      await expect(tasks.edit(alice, chatId, 1, 2, [{ op: 'set', path: '', aim: 'x' }])).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+    } finally {
+      journal.down = false;
+    }
+    expect((await current(chatId))[0]).toMatchObject({ version: 2, doc: { aim: 'a' } });
+    // Две правки сразу: проходит одна.
+    const both = await Promise.all(['x', 'y'].map((aim) => tasks.edit(alice, chatId, 1, 2, [{ op: 'set', path: '', aim }])));
+    expect(both.map((r) => r.ok).sort()).toEqual([false, true]);
+    // Агент со старой версией правку не затирает.
+    expect(await tasks.change(alice, chatId, { ...t, seen: new Map([[1, 2]]), reading, changes: [{ op: 'fill', node: 'T1', aim: 'z' }] })).toMatchObject({ ok: false, error: 'changed' });
+  });
+
+  it('план читает владелец и тот, кому открыта переписка; ему закрыто то, что могло опереться на личный файл (Т07.31)', async () => {
+    const chatId = await newChat(false);
+    const open = (aim: string) => [{ op: 'open', aim, deliverable: 'b' }];
+    const before = await turn(chatId, 'раз');
+    await tasks.change(alice, chatId, { ...before, seen: new Map(), reading, changes: open('до файла') });
+    const after = await turn(chatId, 'два');
+    await tasks.change(alice, chatId, { ...after, seen: new Map(), reading, changes: open('после файла') });
+    for (const who of [bob, master]) {
+      expect(await tasks.view(who, chatId)).toEqual({ ok: false, error: 'not-found' });
+      expect(await tasks.viewOne(who, chatId, 1)).toEqual({ ok: false, error: 'not-found' });
+    }
+    await admin.query('INSERT INTO "thing_access" ("thingId", "userId") VALUES ($1, $2)', [chatId, bob.id]);
+    const aims = async (who: Person) => {
+      const r = await tasks.view(who, chatId);
+      if (!r.ok) throw new Error(r.error);
+      return [r.value.closed, r.value.canEdit, r.value.tasks.map((x) => [x.aim, x.closed.length > 0])];
+    };
+    expect(await aims(bob)).toEqual([false, false, [['до файла', false], ['после файла', false]]]);
+    // Источник, которого в базе уже нет, считается личным (5.16).
+    const seq = await admin.query<{ seq: string }>('SELECT "seq" FROM "chat_message" WHERE "id" = $1', [after.answerId]);
+    await admin.query(`INSERT INTO "chat_source" ("chatId", "kind", "sourceId", "via", "fromSeq") VALUES ($1, 'file', gen_random_uuid(), 'read', $2)`, [chatId, seq.rows[0]?.seq]);
+    expect(await aims(bob)).toEqual([false, false, [['до файла', false], [null, true]]]);
+    expect(await aims(alice)).toEqual([false, true, [['до файла', false], ['после файла', false]]]);
+    // Правка владельца закрытое не открывает; чужой не правит.
+    expect(await tasks.edit(alice, chatId, 2, 1, [{ op: 'set', path: '', aim: 'после файла, поправлено' }])).toMatchObject({ ok: true });
+    expect((await aims(bob))[2]).toEqual([['до файла', false], [null, true]]);
+    expect(await tasks.edit(bob, chatId, 1, 1, [{ op: 'set', path: '', aim: 'x' }])).toEqual({ ok: false, error: 'not-found' });
+    // Опору не проверить — закрыт весь план, владельцу он виден.
+    await admin.query('ALTER TABLE "chat_source" RENAME TO "chat_source_off"');
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await tasks.view(bob, chatId)).toEqual({ ok: true, value: { tasks: [], finished: [], more: false, canEdit: false, closed: true } });
+      expect(await tasks.viewOne(bob, chatId, 1)).toEqual({ ok: true, value: null, canEdit: false });
+      expect((await aims(alice))[2]).toHaveLength(2);
+    } finally {
+      log.mockRestore();
+      await admin.query('ALTER TABLE "chat_source_off" RENAME TO "chat_source"');
+    }
+  });
+
+  it('пойманный или ещё не проверенный файл в плане виден только хозяину: другому ни имени, ни номера (5.8, Т17.24)', async () => {
+    const chatId = await newChat(false);
+    const file = await upload(chatId, 'смета.txt');
+    const t = await turn(chatId, 'раз');
+    expect(await tasks.change(alice, chatId, { ...t, seen: new Map(), reading, changes: [{ op: 'open', aim: 'a', deliverable: 'b', materials: [{ file, scope: 'весь' }] }] })).toMatchObject({ ok: true });
+    await admin.query('INSERT INTO "thing_access" ("thingId", "userId") VALUES ($1, $2)', [chatId, bob.id]);
+    const seen = async (who: Person) => {
+      const r = await tasks.view(who, chatId);
+      return r.ok ? r.value.tasks[0]?.given.materials[0] : r.error;
+    };
+    const open = { closed: false, fileId: file, name: 'смета.txt' };
+    for (const state of ['checking', 'quarantined', 'ready']) {
+      await admin.query('UPDATE "file" SET "state" = $2 WHERE "id" = $1', [file, state]);
+      expect(await seen(alice)).toMatchObject(open);
+      if (state === 'ready') expect(await seen(bob)).toMatchObject(open);
+      else expect(await seen(bob)).toEqual({ closed: true });
+    }
+  });
+
+  /** Перевести узлы по порядку до «готово». */
+  const finish = (...nodes: string[]) => nodes.flatMap((node) => ['awaiting-ok', 'working', 'done'].map((status) => ({ op: 'status', node, status })));
+
+  it('готовые в плане — страницей, новые первыми, без задач в один шаг (Т07.47); имя личного файла видит владелец', async () => {
+    const chatId = await newChat(true);
+    const file = await upload(chatId, 'личный.txt');
+    const first = await turn(chatId, 'x');
+    const open = (deliverable: string) => [
+      { op: 'open', aim: 'a', deliverable, materials: [{ file, scope: 'весь' }] },
+      { op: 'plan', node: 'new', items: [{ deliverable: 'раз' }, { deliverable: 'два' }] },
+      { op: 'status', node: 'new', status: 'awaiting-ok' },
+    ];
+    for (const d of ['первая', 'вторая']) expect(await tasks.change(alice, chatId, { ...first, seen: new Map(), reading, changes: open(d) })).toMatchObject({ ok: true });
+    const t = await turn(chatId, 'ок');
+    const changes = [1, 2].flatMap((n) => [{ op: 'status', node: `T${n}`, status: 'working' }, ...finish(`T${n}.1`, `T${n}.2`)]);
+    expect(await tasks.change(alice, chatId, { ...t, seen: seenOf(await current(chatId)), reading, changes })).toMatchObject({ ok: true });
+    // Задача в один шаг, самая новая: на экране её нет, модель её находит (Т07.33).
+    expect(await tasks.change(alice, chatId, { ...t, seen: new Map(), reading, changes: [{ op: 'open', aim: 'a', deliverable: 'в один шаг' }, ...finish('new')] })).toMatchObject({ ok: true });
+    // Пока ответ не принят, экран видит их «в работе» (Т07.26).
+    expect(await tasks.view(alice, chatId)).toMatchObject({ ok: true, value: { tasks: [{ number: 1, status: 'working' }, { number: 2, status: 'working' }, { number: 3, status: 'working' }], finished: [] } });
+    await tasks.accept(alice, chatId, t.answerId);
+    const shown = [{ number: 2, deliverable: 'вторая', closed: false }, { number: 1, deliverable: 'первая', closed: false }];
+    expect(await tasks.view(alice, chatId)).toMatchObject({ ok: true, value: { tasks: [], finished: shown, more: false } });
+    expect(await tasks.view(alice, chatId, 2)).toMatchObject({ ok: true, value: { tasks: [], finished: [{ number: 1 }] } });
+    expect(await tasks.finished(alice, chatId)).toMatchObject({ ok: true, value: { tasks: [{ number: 3 }, { number: 2 }, { number: 1 }] } });
+    expect(await tasks.viewOne(alice, chatId, 1)).toMatchObject({ ok: true, canEdit: true, value: { status: 'done', waits: false, given: { messages: [{ text: 'x' }], materials: [{ closed: false, fileId: file, name: 'личный.txt' }] } } });
+    expect(await tasks.viewOne(alice, chatId, 99)).toEqual({ ok: true, value: null, canEdit: true });
+    // Страница полна и «есть ещё» верно, сколько бы задач в один шаг ни стояло между показанными.
+    await admin.query(
+      `INSERT INTO "chat_task" ("chatId", "number", "status", "formatVersion", "sealed", "planned")
+       SELECT "chatId", n, 'done', "formatVersion", "sealed", n % 2 = 0 FROM "chat_task", generate_series(4, 101) n WHERE "chatId" = $1 AND "number" = 1`,
+      [chatId],
+    );
+    const page = async (before?: number) => {
+      const r = await tasks.view(alice, chatId, before);
+      return r.ok ? [r.value.finished.map((x) => x.number), r.value.more] : r.error;
+    };
+    const even = Array.from({ length: 49 }, (_, i) => 100 - 2 * i);
+    expect(await page()).toEqual([[...even, 2], true]);
+    expect(await page(2)).toEqual([[1], false]);
+    // Записано до признака — остаётся в списке.
+    await admin.query('UPDATE "chat_task" SET "planned" = NULL WHERE "chatId" = $1 AND "number" = 3', [chatId]);
+    expect(await page(4)).toEqual([[3, 2, 1], false]);
+  });
+
+  it('агент ждёт человека: после смены плана агентом или правки руками, до нового сообщения (Т07.48)', async () => {
+    const chatId = await newChat(true);
+    const waits = async (who = alice): Promise<unknown> => {
+      const [all, one] = [await tasks.view(who, chatId), await tasks.viewOne(who, chatId, 1)];
+      if (!all.ok || !one.ok) throw new Error('план не открыт');
+      expect(all.value.tasks[0]?.waits).toBe(one.value?.waits);
+      return one.value?.waits;
+    };
+    const t = await turn(chatId, 'сделай');
+    const plan = [{ op: 'plan', node: 'new', items: [{ deliverable: 'раз' }, { deliverable: 'два' }] }];
+    await tasks.change(alice, chatId, { ...t, seen: new Map(), reading, changes: [{ op: 'open', aim: 'a', deliverable: 'b' }, ...plan] });
+    // Ещё заполняется: ждать нечего.
+    expect(await waits()).toBe(false);
+    await tasks.change(alice, chatId, { ...t, seen: seenOf(await current(chatId)), reading, changes: [{ op: 'status', node: 'T1', status: 'awaiting-ok' }] });
+    expect(await waits()).toBe(true);
+    // Ответил — агент больше не ждёт, хотя статус сменит только в своём ответе.
+    const next = await turn(chatId, 'ок');
+    expect(await waits()).toBe(false);
+    await tasks.change(alice, chatId, { ...next, seen: seenOf(await current(chatId)), reading, changes: [{ op: 'status', node: 'T1', status: 'working' }] });
+    expect(await waits()).toBe(false);
+    // Правка посреди ответа; ничего не изменившая правка не в счёт.
+    const version = (await current(chatId))[0]?.version ?? 0;
+    expect(await tasks.edit(alice, chatId, 1, version, [{ op: 'set', path: '', aim: 'a' }])).toMatchObject({ ok: true, value: { version, waits: false } });
+    expect(await tasks.edit(alice, chatId, 1, version, [{ op: 'set', path: '1', deliverable: 'иначе' }])).toMatchObject({ ok: true, value: { version: version + 1, waits: true } });
+    expect(await waits()).toBe(true);
+    // Продолжение того же ответа агента — не слова человека.
+    await chats.appendMessage(alice, chatId, { role: 'agent', status: 'done', parts: [{ type: 'text', text: 'ответ' }] });
+    expect(await waits()).toBe(true);
+    await turn(chatId, 'продолжай');
+    expect(await waits()).toBe(false);
   });
 
   it('удаляется вместе с чатом', async () => {
