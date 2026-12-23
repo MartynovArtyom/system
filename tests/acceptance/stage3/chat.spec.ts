@@ -2681,12 +2681,19 @@ test('Т02.16: получатель дошёл до своего лимита �
   expect(price.status, `цена не поставлена (${price.text.slice(0, 200)})`).toBe(200);
   try {
     await asGrantee(browser, async (other, email) => {
+      // Чат до выдачи: иначе фоновый пересказ прежнего чата мог бы потратить лимит человека раньше первого вопроса.
+      const chatId = await chatBeforeShare(page, other);
       const pid = (await shareWith(page, conn.id, email)).person?.id ?? '';
       const put = await browserFetch(page, llmShareLimitApi(conn.id, pid), { method: 'PUT', ...json({ amount: 100_000 }) });
       expect(put.status, `лимит человеку не поставлен (${put.text.slice(0, 200)})`).toBe(200);
-      await createChatUi(other);
+      await other.goto(chatPage(chatId));
       const t1 = marker('до своего лимита');
-      await askUi(other, t1);
+      await askUi(other, t1).catch(async (e: Error) => {
+        const failed = messages(other, 'agent').last();
+        const status = await failed.getAttribute('data-status', { timeout: 1_000 }).catch(() => null);
+        const reason = await failed.getByTestId('chat-message-error').getAttribute('data-error', { timeout: 1_000 }).catch(() => null);
+        throw new Error(`первый ответ получателю: data-status ${status ?? 'нет'}, причина ${reason ?? 'не названа'}\n${e.message}`);
+      });
       await sendUiWithinLimit(other, marker('после своего лимита'));
       const reply = messages(other, 'agent').last();
       await expect(reply.getByTestId('chat-message-error'), 'у ответа не причина «лимит исчерпан»').toHaveAttribute('data-error', 'limit-reached', { timeout: 15_000 });
