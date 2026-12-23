@@ -242,6 +242,9 @@ class FakeFiles implements Files {
       return r && r.file.chatId === chatId && (r.file.state === 'ready' || (withFresh && r.file.state === 'checking')) && !this.deleted.has(id) ? [[id, r] as const] : [];
     }));
   }
+  async typeOld(): Promise<number> {
+    return 0;
+  }
   async usedBytes(): Promise<number> {
     return this.used;
   }

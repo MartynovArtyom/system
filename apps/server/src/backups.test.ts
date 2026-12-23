@@ -13,6 +13,7 @@ import { BACKUP_JOB, INVALID_REASON_CODES, KEYS_REASON_CODES, defineBackupJob, p
 import { folderFileStore } from './file-store.js';
 import { EXIT, KEYS_STEP, main as restoreMain, parseArgs, resolveSource, restoreFiles, type RestoreSteps } from './restore.js';
 import { stubWhoAmI } from './whoami-stub.test.js';
+import { folderQuarantine } from './upload-quarantine.js';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 
@@ -733,6 +734,22 @@ describe('файлы людей в копии (карточка 5.2)', () => {
     expect((await readFile(store.pathOf(id))).toString()).toBe('байты');
     expect(await readdir(join(dir, 'files', id.slice(0, 2)))).toEqual([id]);
     expect(backups.results.at(-1)?.result.files).toEqual({ state: 'included' });
+  });
+
+  it('карантин и рабочая папка проверки лежат рядом с файлами, но в копию не входят (5.8, Т17.20)', async () => {
+    const store = folderFileStore(join(dir, 'files'));
+    const [good, caught] = [randomUUID(), randomUUID()];
+    for (const id of [good, caught]) await store.put(id, one(id));
+    expect(await folderQuarantine(join(dir, 'quarantine'), store).take(caught)).toBe('kept');
+    await mkdir(join(dir, 'scan'), { recursive: true });
+    await writeFile(join(dir, 'scan', 'daily.cvd'), 'базы');
+    const away = join(dir, 'away');
+    const backups = fakeBackups();
+    await run(backups, { storeFor: () => folderStore(away), files: { ids: async () => [good], store } });
+    expect(backups.results.at(-1)?.result.files).toEqual({ state: 'included' });
+    expect((await readdir(away)).sort()).toEqual([backupName(now, SHA), 'files'].sort());
+    expect(await folderStore(away).listFiles()).toEqual(new Set([good]));
+    expect((await folderStore(dir).list()).map((b) => b.name)).toEqual([]);
   });
 
   it('в другое место досылаются только новые; потерянный — missing, остальные дошли; сбой — write-failed, копия удалась', async () => {

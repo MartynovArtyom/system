@@ -314,8 +314,8 @@ describe.skipIf(url === '')('база знаний на настоящих Postg
     const b = await good(things.create(bob, { kind: 'process', title: 'отборслово б', visibility: 'public' }));
     await admin.query(`UPDATE "thing" SET "createdAt" = '2026-03-05T12:00:00Z', "subtype" = 'регламент' WHERE "id" = $1`, [a]);
     const q = 'отборслово';
-    expect(await ids(master, { q, types: ['file'] })).toEqual([a]);
-    expect(await ids(master, { q, types: ['file', b.type] })).toEqual([b.id, a]);
+    expect(await ids(master, { q, types: ['document'] })).toEqual([a]);
+    expect(await ids(master, { q, types: ['document', b.type] })).toEqual([b.id, a]);
     expect(await ids(master, { q, subtypes: ['регламент'] })).toEqual([a]);
     expect(await ids(master, { q, category: sales })).toEqual([a]);
     expect(await ids(bob, { q, author: 'me' })).toEqual([b.id]);

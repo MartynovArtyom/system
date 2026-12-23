@@ -49,6 +49,8 @@ export const RULES = {
   fileUpload: { max: 30, windowMs: 60_000 },
   /** Поиск и список базы: 60 в минуту на человека (карточка 5.6, #268 7947833253). */
   baseSearch: { max: 60, windowMs: 60_000 },
+  /** Смена типа инструментом агента: 60 в час на человека (карточка 5.10, #272). */
+  setType: { max: 60, windowMs: 60 * 60_000 },
 } as const satisfies Record<string, RateRule>;
 
 /** Предел числа ключей в учёте одного ограничителя. */

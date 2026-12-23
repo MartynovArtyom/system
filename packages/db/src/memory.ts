@@ -8,6 +8,7 @@ import { noteSources, type SourceVia } from './answer-sources.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
 import type { ModelProvider, Responder } from './chats.js';
+import { withPersonalSubtypes } from './types.js';
 import { opens } from './things.js';
 
 export const MEMORY_FORMAT_VERSION = 1;
@@ -147,6 +148,12 @@ function messageText(content: unknown): string {
   return (parts as { type?: unknown; text?: unknown }[]).map((p) => (p?.type === 'text' && typeof p.text === 'string' ? p.text : '')).join('');
 }
 
+/** Вещь для агента: не личная — или личная, но своя и обращение из своего личного чата (personal). */
+export const thingAllowed = (t: string, viewer: string, personal: boolean): string =>
+  personal
+    ? `((${t}."visibility" <> 'personal' AND NOT ${t}."personalOrigin") OR ${t}."authorId" = ${viewer})`
+    : `(${t}."visibility" <> 'personal' AND NOT ${t}."personalOrigin")`;
+
 export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKeys): Memory {
   const person = (actor: JournalActor) => ({ id: actor.id, label: actor.email });
 
@@ -275,11 +282,6 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     return r.rows[0]?.personal === true;
   }
 
-  /** Вещь не личная — или личная, но своя и обращение из своего личного чата. */
-  const thingAllowed = (t: string, viewer: string, personal: boolean): string =>
-    personal
-      ? `((${t}."visibility" <> 'personal' AND NOT ${t}."personalOrigin") OR ${t}."authorId" = ${viewer})`
-      : `(${t}."visibility" <> 'personal' AND NOT ${t}."personalOrigin")`;
 
   async function journalRead(reader: MemoryReader, ref: string, objectId: string | null, found: boolean): Promise<void> {
     await journal.record({
@@ -364,9 +366,10 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       );
       // Имена своих личных файлов (5.2); хранилище заперто — эти файлы пропускаются молча, как личные пересказы.
       const names = await fileNames(actor.id, things.rows);
-      const out: IndexCandidate[] = things.rows.filter((r) => r.nameSealed === null || names.has(r.id)).map((r) => ({
+      const named = things.rows.filter((r) => r.nameSealed === null || names.has(r.id)).map((r) => ({ ...r, title: names.get(r.id) ?? r.title }));
+      const out: IndexCandidate[] = (await withPersonalSubtypes(pool, named, new Set(names.keys()))).map((r) => ({
         ref: `thing:${r.id}`,
-        title: oneLine(names.get(r.id) ?? r.title, 300),
+        title: oneLine(r.title, 300),
         line: oneLine([r.kind, r.type, r.subtype].filter((x): x is string => typeof x === 'string' && x !== '').join(' / '), MEMORY_LIMITS.lineMax),
         at: r.createdAt.toISOString(),
       }));
@@ -484,7 +487,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         );
         const row = r.rows[0];
         const names = await fileNames(reader.actor.id, r.rows);
-        const t = row === undefined || (row.nameSealed !== null && !names.has(row.id)) ? undefined : { ...row, title: names.get(row.id) ?? row.title };
+        const [t] = row === undefined || (row.nameSealed !== null && !names.has(row.id)) ? [] : await withPersonalSubtypes(pool, [{ ...row, title: names.get(row.id) ?? row.title }], new Set(names.keys()));
         await journalRead(reader, shown, t ? parsed.id : null, t !== undefined);
         if (!t) return null;
         const text = [
