@@ -138,6 +138,12 @@ describe('правка человека', () => {
     expect(refused(() => edit(empty, { op: 'set', path: '', deliverable: 'x' }))).toBe('0 order');
   });
 
+  it('изменений в правке не больше 50', () => {
+    const many = (n: number): unknown[] => Array.from({ length: n }, (_, i) => ({ op: 'set', path: '', aim: `зачем ${i + 1}` }));
+    expect(edit(midway(), ...many(50)).aim).toBe('зачем 50');
+    expect(refused(() => edit(midway(), ...many(51)))).toBe('50 malformed');
+  });
+
   it('в журнал — места без текста', () => {
     expect(editedPlaces(editToChanges(3, [{ op: 'set', path: '2', deliverable: 'СЕКРЕТ', doneWhen: 'x' }, { op: 'plan', path: '', items: [] }]))).toBe('T3.2 deliverable, T3.2 doneWhen, T3 plan');
   });

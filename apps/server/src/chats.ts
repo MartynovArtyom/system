@@ -789,8 +789,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   const saveWaitMs = options.saveWaitMs ?? SAVE_WAIT_MS;
   const sendLimit = new RateLimiter(CHAT_LIMITS.send, now);
   // Новые агенты (3.14): 10 в час на человека — и инструментом в чате, и адресом.
-  const taskEditLimit = new RateLimiter(RULES.taskEdit, now);
   const agentCreateLimit = new RateLimiter(RULES.agentCreate, now);
+  // Правка плана задачи человеком (6.45).
+  const taskEditLimit = new RateLimiter(RULES.taskEdit, now);
   const updatesLimit = new RateLimiter(CHAT_LIMITS.updates, now);
   const readLimit = options.notificationsLimit ?? new RateLimiter(RULES.notifications, now);
 
