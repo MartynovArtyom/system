@@ -22,6 +22,10 @@ export const chatMessagesApi = (id: string): string => `${CHATS_API}/${id}/messa
 /** Что нового в сообщении после позиции after (короткий запрос с ожиданием до 20 с; позиция непрозрачна). */
 export const messageUpdatesApi = (chatId: string, messageId: string, after: number): string =>
   `${CHATS_API}/${chatId}/messages/${messageId}/updates?after=${after}`;
+/** Задачи чата: открытые целиком, готовые списком (6.45). */
+export const chatTasksApi = (chatId: string): string => `${CHATS_API}/${chatId}/tasks`;
+/** Одна задача чата по номеру: чтение и правка человеком (GET, PATCH; 6.45). */
+export const chatTaskApi = (chatId: string, number: number): string => `${CHATS_API}/${chatId}/tasks/${number}`;
 /** «Стоп» идущего ответа (POST). */
 export const chatStopApi = (id: string): string => `${CHATS_API}/${id}/stop`;
 

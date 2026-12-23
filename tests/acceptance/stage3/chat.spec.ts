@@ -39,12 +39,14 @@ import {
 } from './support/llm';
 import {
   ALT_MODEL,
+  ANSWER_PREFIX,
   BAD_KEY_PREFIX,
   ERR_KEY_PREFIX,
   FAST_MODEL,
   NO_FINISH_TEXT,
   RAW_PROVIDER_TEXT,
   SLOW_MODEL,
+  STUB_TASK_CALL_ID,
   SUMMARY_SYSTEM_PREFIX,
   fastAnswer,
   messageText,
@@ -66,6 +68,8 @@ import {
   chatModelApi,
   chatPage,
   chatStopApi,
+  chatTaskApi,
+  chatTasksApi,
   LLM_PRICES_API,
   NOTIFICATIONS_API,
   NOTIFICATIONS_READ_ALL_API,
@@ -2746,7 +2750,8 @@ const AGENT_CHANGED = 'agent.changed';
 const agentOf = (res: BrowserResponse): AgentView => parse<{ agent: AgentView }>(res).agent;
 const modelSourceOf = async (page: Page, chatId: string) => ((await getChat(page, chatId)) as ChatView & { modelSource?: string }).modelSource;
 const hasTool = (call: StubCall | undefined, name: string) => (call?.tools ?? []).some((t) => JSON.stringify(t).includes(`"${name}"`));
-const toolText = (call: StubCall | undefined) => (call?.messages ?? []).filter((m) => m.role === 'tool').map((m) => messageText(m.content)).join('\n');
+/** Результаты инструментов; вызов task, который заглушка ставит перед действием сама (6.43), не в счёт. */
+const toolText = (call: StubCall | undefined) => (call?.messages ?? []).filter((m) => m.role === 'tool' && m.tool_call_id !== STUB_TASK_CALL_ID).map((m) => messageText(m.content)).join('\n');
 
 async function createAgentApi(page: Page, body: Record<string, unknown>): Promise<AgentView> {
   const res = await withProviderBudget(page, () => browserFetch(page, AGENTS_API, { method: 'POST', ...json(body) }));
@@ -2894,7 +2899,7 @@ test('Т05.04: по просьбе в чате модель вызывает cre
   // gpt-… (модель агента): create_agent в запросе и в месте tools; круг инструмента создаёт агента.
   const chatId = await chatWithAgent(page, source.id);
   const name = `Бухгалтер 2 ${m}`;
-  stubA.queueToolCall(CREATE_AGENT, { name });
+  stubA.queueAction(CREATE_AGENT, { name });
   since = stubA.completions().length;
   const asked = await sendAndWait(page, chatId, `Сделай мне агента «${name}» и перенеси туда всё, что у тебя есть.`);
   expect(asked.status, 'ответ с create_agent не завершён').toBe('done');
@@ -2946,7 +2951,7 @@ test('Т11.05: create_agent с чужим агентом-источником п
     const chatId = await createChatApi(page);
     const name = `Копия ${what} ${m}`;
     names.push(name);
-    stubA.queueToolCall(CREATE_AGENT, { name, source_agent: sourceAgent });
+    stubA.queueAction(CREATE_AGENT, { name, source_agent: sourceAgent });
     const since = stubA.completions().length;
     expect((await sendAndWait(page, chatId, `Сделай агента «${name}» из агента ${sourceAgent}`)).status, `${what}: ответ не завершён`).toBe('done');
     const [first, second] = answerCalls(stubA, since);
@@ -3264,7 +3269,7 @@ test('Т05.04, Т07.03: в сообщении агента видно созда
   const chatId = await chatWithAgent(page, source.id);
 
   const name = `Кадровик 2 ${m}`;
-  stubA.queueToolCall(CREATE_AGENT, { name });
+  stubA.queueAction(CREATE_AGENT, { name });
   expect((await sendAndWait(page, chatId, `Сделай агента «${name}»`)).status, 'ответ с create_agent не завершён').toBe('done');
   const fresh = (await agentsOf(page)).find((x) => x.name === name);
   expect(fresh, 'create_agent не создал агента').toBeTruthy();
@@ -4242,9 +4247,11 @@ test('Т07.01, Т07.02: сказанное в прежнем чате извес
   expect((await sendAndWait(page, old, marker('договор подписан'))).status).toBe('done');
   for (let i = 0; i < 3; i++) await askInNewChat(page, marker(`прочее ${i}`));
   await expect.poll(() => summariesOf(stubA, supplier).filter((c) => c.finished).length, { message: 'прежний чат не пересказан после нового', timeout: 30_000 }).toBe(1);
+  // Предел отправок (30 в минуту) пережидается 65 с, и ожидание может прийтись сюда. Каждый повтор — новый чат с теми же словами,
+  // а в индексе 12 строк, поэтому повторы редкие.
   let after: { call: StubCall | undefined; answer: string } | undefined;
   await expect
-    .poll(async () => indexLine((after = await askInNewChat(page, 'С какими поставщиками работаем?')).call, ref) ?? '', { message: 'прежний чат не найден по слову в другой форме', timeout: 20_000 })
+    .poll(async () => indexLine((after = await askInNewChat(page, 'С какими поставщиками работаем?')).call, ref) ?? '', { message: 'прежний чат не найден по слову в другой форме', timeout: 90_000, intervals: [1_000, 3_000, 10_000] })
     .toContain(supplier);
   expect(systemOf(after?.call).includes(supplier), 'память прежнего чата в системной подсказке').toBe(false);
 });
@@ -5322,6 +5329,992 @@ test('Т16.53: под ответом на экране по строке на п
   await page.goto(chatPage(only.chatId));
   await expect(lines, 'об архиве под ответом нет строки').toHaveCount(1);
   await expect(switchModel, 'для архива предложена другая модель, хотя его не читает ни одна').toHaveCount(0);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Карточка 6.43 (#316): узел задачи в чате, сервер — Т07.22–Т07.29, Т07.33. Договор — #315, 7980874309; решения тимлида —
+// 7980895738, 7980951000 и #316, 7980972411, 7981475934, 7981482617. Модель здесь — заглушка: проверяется то, что делает
+// Система (порядок полей, переходы, запрет действий, место в запросе), а не то, как модель понимает человека. Адреса у
+// узла пока нет, он виден только в запросе к модели. Признак plan у чата — #316, 7987740546, принят в 7989802795.
+
+const TASKS_HEAD = '# Tasks of this chat';
+type TaskArgs = Record<string, unknown>;
+const taskCall = (...changes: TaskArgs[]) => ({ name: 'task', args: { changes } });
+const toStatus = (node: string, status: string): TaskArgs => ({ op: 'status', node, status });
+/** Пункт плана — тоже узел: в работу он идёт через «ждёт «ок»» (Т07.26), человека при этом не ждут. */
+const startItem = (item: string) => [toStatus(item, 'awaiting-ok'), toStatus(item, 'working')];
+
+/** Место задач в запросе (семейство gpt): после слов человека, до индекса памяти; задач нет — пусто. */
+function tasksIn(call: StubCall | undefined): string {
+  const said = call ? lastUser(call) : '';
+  const at = said.indexOf(`\n\n${TASKS_HEAD}\n`);
+  return at < 0 ? '' : said.slice(at + 2).split('\n\n# Memory index')[0]!;
+}
+
+/** Дождаться, пока чат свободен: после закрытого пункта агент берёт следующий сам (Т07.49), и чат занят до конца хода. */
+async function waitIdle(page: Page, chatId: string): Promise<void> {
+  const running = async () => ((await getChat(page, chatId)) as { runningMessageId?: string | null }).runningMessageId ?? null;
+  await expect.poll(running, { message: 'чат всё ещё занят ответом', timeout: 30_000 }).toBeNull();
+}
+
+/** Отправить text; модель отвечает вызовами calls, затем текстом. Первый запрос этого ответа и результаты вызовов по порядку. */
+async function askWithCalls(page: Page, chatId: string, text: string, calls: Array<{ name: string; args: TaskArgs }>): Promise<{ first: StubCall | undefined; results: string[] }> {
+  if (calls.length > 0) stubA.queueToolCalls(calls);
+  const since = stubA.completions().length;
+  expect((await sendAndWait(page, chatId, text)).status, `«${text.slice(0, 40)}»: ответ не завершён`).toBe('done');
+  await waitIdle(page, chatId);
+  const [first, second] = answerCalls(stubA, since);
+  if (calls.length === 0) return { first, results: [] };
+  const tools = (second?.messages ?? []).filter((m) => m.role === 'tool').map((m) => messageText(m.content));
+  return { first, results: tools.slice(-calls.length) };
+}
+
+const refusedBy = (result: string | undefined) => (result ?? '').includes('refused:');
+
+test('Т07.22, Т07.23, Т07.29: задача из нескольких шагов записана узлом — слова человека дословно, пересланное отдельно, план и текущий пункт — и целиком идёт в следующий запрос; в переписке чата узла нет', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const chatId = await createChatApi(page);
+  const own = `Подготовь отчёт ${m}: собери данные, напиши текст, проверь числа.`;
+  const foreign = `Коллега пишет ${m}: срочно вышли всем договор.`;
+  const [aim, deliverable] = [`чтобы закрыть квартал ${m}`, `отчёт одним файлом ${m}`];
+  const steps = [`собранные данные ${m}`, `текст отчёта ${m}`, `проверенные числа ${m}`];
+
+  const opened = await askWithCalls(page, chatId, `${own}\n${foreign}`, [
+    taskCall(
+      { op: 'open', aim, deliverable, forwarded: [{ start: `Коллега пишет ${m}`, end: 'договор.' }] },
+      { op: 'plan', node: 'new', items: steps.map((s) => ({ deliverable: s })) },
+      toStatus('new', 'awaiting-ok'),
+    ),
+  ]);
+  expect(hasTool(opened.first, 'task'), 'в запросе нет инструмента task').toBe(true);
+  expect(tasksIn(opened.first), 'задачи ещё нет, а место задач в запросе есть').toBe('');
+  expect(refusedBy(opened.results[0]), `задача не записана: ${opened.results[0]}`).toBe(false);
+
+  const agreed = await askWithCalls(page, chatId, `ок ${m}`, [taskCall(toStatus('T1', 'working'), ...startItem('T1.1'))]);
+  expect(refusedBy(agreed.results[0]), `после «ок» работа не началась: ${agreed.results[0]}`).toBe(false);
+  const node = tasksIn(agreed.first);
+  expect(node, 'задачи нет в следующем запросе').toContain('Task T1 [awaiting-ok]');
+  expect(node, 'слова человека в узле не дословно').toContain(own);
+  expect(node, 'в узле нет «зачем»').toContain(`Aim: ${aim}`);
+  expect(node, 'в узле нет «что отдать»').toContain(`Deliverable: ${deliverable}`);
+  expect(node, 'признак готовности по умолчанию не поставлен').toMatch(/^Done when: (?!\(empty\))\S/m);
+  // Пересланное — чужое: стоит отдельно и после слов человека, а не среди них.
+  const [mine, rest] = node.split("someone else's text");
+  expect(rest, 'пересланное не отделено от слов человека').toContain(foreign);
+  expect(mine, 'пересланное стоит среди слов человека').not.toContain(foreign);
+  expect(steps.map((s, i) => node.split('\n').some((l) => l.includes(`T1.${i + 1} `) && l.includes(s))), 'пункты плана не все или не по порядку').toEqual([true, true, true]);
+
+  const third = await askWithCalls(page, chatId, `как дела ${m}`, []);
+  const now = tasksIn(third.first).split('\n');
+  expect(now, 'после «ок» задача не «в работе»').toContain('Task T1 [working]');
+  expect(now.filter((l) => l.includes('(current)')).map((l) => l.includes('T1.1 [working]')), 'текущий пункт не первый').toEqual([true]);
+
+  // Узел хранится отдельно от переписки: ни в одном сообщении чата его нет.
+  const texts = (await readAllMessages(page, chatId)).map((x) => x.text ?? '');
+  expect(texts.filter((t) => t.includes(TASKS_HEAD) || t.includes(aim)), 'узел попал в сообщения чата').toEqual([]);
+});
+
+test('Т07.24, Т07.26, Т07.28: поле ниже пробела и недопустимый переход Система отклоняет и ничего не записывает; вопрос — только по пробелу; задача в один шаг доходит до «готово» в одном ответе', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const chatId = await createChatApi(page);
+  const [aim, deliverable] = [`для встречи ${m}`, `перевод письма ${m}`];
+  const bad: Array<[string, TaskArgs[]]> = [
+    ['«что отдать» без «зачем»', [{ op: 'open', deliverable }]],
+    ['«ждёт ок» с пробелом', [{ op: 'open', aim }, toStatus('new', 'awaiting-ok')]],
+    ['вопрос без пробела', [{ op: 'open', aim, deliverable }, toStatus('new', 'asked')]],
+    ['«заполняется» сразу в «в работе»', [{ op: 'open', aim, deliverable }, toStatus('new', 'working')]],
+    ['«заполняется» сразу в «готово»', [{ op: 'open', aim, deliverable }, toStatus('new', 'done')]],
+  ];
+  for (const [what, changes] of bad) {
+    const r = await askWithCalls(page, chatId, `${what} ${m}`, [taskCall(...changes)]);
+    expect(tasksIn(r.first), `до «${what}» в запросе уже есть задача: прошлый отказ что-то записал`).toBe('');
+    expect(refusedBy(r.results[0]), `${what}: не отклонено — ${r.results[0]}`).toBe(true);
+  }
+
+  const asked = await askWithCalls(page, chatId, `Сделай как обычно ${m}`, [taskCall({ op: 'open', aim }, toStatus('new', 'asked'))]);
+  expect(tasksIn(asked.first), 'отклонённый набор записан').toBe('');
+  expect(refusedBy(asked.results[0]), `вопрос по пробелу отклонён: ${asked.results[0]}`).toBe(false);
+  const done = await askWithCalls(page, chatId, `Переведи письмо ${m}`, [
+    taskCall(toStatus('T1', 'filling'), { op: 'fill', node: 'T1', deliverable }, toStatus('T1', 'awaiting-ok'), toStatus('T1', 'working'), toStatus('T1', 'done')),
+  ]);
+  const node = tasksIn(done.first);
+  expect(node, 'вопрос не записан статусом').toContain('Task T1 [asked]');
+  expect(node, 'незаполненное «что отдать» не видно пробелом').toContain('Deliverable: (empty)');
+  expect(refusedBy(done.results[0]), `задача в один шаг не дошла до «готово»: ${done.results[0]}`).toBe(false);
+  expect(tasksIn((await askWithCalls(page, chatId, `спасибо ${m}`, [])).first), 'задача в один шаг не «готово» после одного ответа').toContain('Task T1 [done]');
+});
+
+test('Т07.25, Т07.28: пока задачи нет или она ждёт «ок», create_agent отклонён и агент не создан; работа по плану начинается только после ответа человека', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterWithKey(page, browser, GPT_STUB);
+  // От имени приглашённого: предел 10 новых агентов в час у Мастера тратят другие тесты.
+  await asGrantee(browser, async (other, email) => {
+    await shareWith(page, conn.id, email);
+    const m = rand();
+    const chatId = await createChatApi(other);
+    const create = (name: string) => ({ name: CREATE_AGENT, args: { name: `${name} ${m}` } });
+    const made = async () => (await agentsOf(other)).map((a) => a.name ?? '').filter((n) => n.endsWith(m));
+
+    const none = await askWithCalls(other, chatId, `Сделай агента без задачи ${m}`, [create('Без задачи')]);
+    expect(refusedBy(none.results[0]), `без задачи не отклонено: ${none.results[0]}`).toBe(true);
+    const plan = taskCall(
+      { op: 'open', aim: `помощники ${m}`, deliverable: `новый агент ${m}` },
+      { op: 'plan', node: 'new', items: [{ deliverable: `агент ${m}` }, { deliverable: `проверка ${m}` }] },
+      toStatus('new', 'awaiting-ok'),
+    );
+    const early = await askWithCalls(other, chatId, `Сделай агента по плану ${m}`, [plan, taskCall(toStatus('T1', 'working'), ...startItem('T1.1')), create('До ответа')]);
+    expect(early.results.map(refusedBy), `до ответа человека работа не остановлена: ${early.results.slice(1).join(' | ')}`).toEqual([false, true, true]);
+    expect(await made(), 'агент создан раньше «ок»').toEqual([]);
+
+    const agreed = await askWithCalls(other, chatId, `ок ${m}`, [taskCall(toStatus('T1', 'working'), ...startItem('T1.1')), create('После ответа')]);
+    expect(tasksIn(agreed.first), 'в запросе после «ок» задача не ждёт «ок»').toContain('Task T1 [awaiting-ok]');
+    expect(agreed.results.map(refusedBy), `после «ок» отклонено: ${agreed.results.join(' | ')}`).toEqual([false, false]);
+    expect(await made(), 'после «ок» агент не создан').toEqual([`После ответа ${m}`]);
+  });
+});
+
+test('Т07.26, Т07.27, Т07.33: все пункты готовы — задача «готово» сама и дальше идёт одной строкой; поправка открывает её же, готовый пункт рядом остаётся; новая задача получает свой узел; из готовых в запросе только последняя', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const chatId = await createChatApi(page);
+  const [aim, deliverable] = [`для отдела ${m}`, `справка ${m}`];
+  const ok = async (text: string, ...changes: TaskArgs[]) => {
+    const r = await askWithCalls(page, chatId, `${text} ${m}`, [taskCall(...changes)]);
+    expect(refusedBy(r.results[0]), `${text}: отклонено — ${r.results[0]}`).toBe(false);
+    return r;
+  };
+  const seen = async (text: string) => tasksIn((await askWithCalls(page, chatId, `${text} ${m}`, [])).first);
+
+  await ok(
+    'Собери справку',
+    { op: 'open', aim, deliverable },
+    { op: 'plan', node: 'new', items: [{ deliverable: `список ${m}` }, { deliverable: `выводы ${m}` }] },
+    toStatus('new', 'awaiting-ok'),
+  );
+  await ok('ок', toStatus('T1', 'working'), ...startItem('T1.1'), toStatus('T1.1', 'done'));
+  const half = await seen('что готово');
+  expect(half, 'задача закрылась раньше последнего пункта').toContain('Task T1 [working]');
+  const pass = (node: string) => [...startItem(node), toStatus(node, 'done')];
+  await ok('дальше', ...pass('T1.2'));
+  const closed = await seen('всё?');
+  expect(closed, 'все пункты готовы, а задача не «готово»').toContain('Task T1 [done]');
+  expect(closed, 'готовая задача идёт не строкой: нет «что отдать»').toContain(deliverable);
+  expect(closed, 'готовая задача идёт целиком, а не строкой').not.toContain(aim);
+
+  // Поправка: открыта та же задача, задетый пункт заполняется заново, готовый рядом остаётся.
+  await ok('Выводы короче', { op: 'fill', node: 'T1.2', deliverable: `короткие выводы ${m}` });
+  const reopened = await seen('поправил?');
+  expect(reopened, 'после поправки задача не открыта снова').toContain('Task T1 [filling]');
+  expect(reopened, 'открытая снова задача идёт не целиком').toContain(`Aim: ${aim}`);
+  expect(reopened, 'готовый пункт рядом с поправленным потерял «готово»').toContain('T1.1 [done]');
+  expect(reopened, 'поправленный пункт не открыт или прежний').toMatch(new RegExp(`T1\\.2 \\[filling\\].*короткие выводы ${m}`));
+  expect(reopened, 'поправка завела новую задачу').not.toContain('Task T2');
+
+  // Новая задача — свой узел рядом; потом две готовые подряд.
+  const single = (word: string): TaskArgs[] => [{ op: 'open', aim: `зачем-${word} ${m}`, deliverable: `итог-${word} ${m}` }, ...pass('new')];
+  await ok('Ещё одно дело', ...single('второе'));
+  const both = await seen('что в работе');
+  expect(both, 'новая задача вытеснила прежнюю').toContain('Task T1 [filling]');
+  expect(both, 'у новой задачи нет своего узла').toContain('Task T2 [done]');
+  await ok('И третье', ...single('третье'));
+  const last = await seen('итоги');
+  expect(last, 'последней готовой задачи нет в запросе').toContain(`итог-третье ${m}`);
+  expect(last, 'в запросе не только последняя готовая задача').not.toContain(`итог-второе ${m}`);
+});
+
+test('Т07.29, Т05.06: чат сжат посреди задачи — в следующем запросе есть и пересказ, и узел без сокращений, хотя самих слов человека в переписке уже нет', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const chatId = await createChatApi(page);
+  const words = `Сделай таблицу ${m}: ${'строка за строкой, '.repeat(150)}конец ${m}.`;
+  const steps = [`черновик ${m}`, `чистовик ${m}`];
+  const opened = await askWithCalls(page, chatId, words, [
+    taskCall({ op: 'open', aim: `зачем ${m}`, deliverable: `таблица ${m}` }, { op: 'plan', node: 'new', items: steps.map((s) => ({ deliverable: s })) }, toStatus('new', 'awaiting-ok')),
+  ]);
+  expect(refusedBy(opened.results[0]), `задача не записана: ${opened.results[0] ?? 'результата нет'}`).toBe(false);
+  expect(opened.results[0], 'вызов task не ответил').toBeTruthy();
+  for (let i = 1; i <= 7; i++) expect((await sendAndWait(page, chatId, longText(`круг ${i} ${m}`))).status, `ответ круга ${i} не завершён`).toBe('done');
+  await expect.poll(() => summariesOf(stubA, `Сделай таблицу ${m}`).some((c) => c.finished), { message: 'чат не пересказан', timeout: 30_000 }).toBe(true);
+
+  const { first } = await askWithCalls(page, chatId, `продолжай ${m}`, []);
+  expect(systemOf(first).includes(`Сделай таблицу ${m}`), 'в запросе нет пересказа начала чата').toBe(true);
+  expect(dialogOf(first).slice(0, -1).some((x) => x.role === 'user' && x.text.startsWith(`Сделай таблицу ${m}`)), 'начало чата всё ещё в переписке запроса').toBe(false);
+  const node = tasksIn(first);
+  expect(node, 'слова человека в узле сокращены').toContain(words);
+  for (const s of [`Aim: зачем ${m}`, `Deliverable: таблица ${m}`, ...steps]) expect(node, 'узел после сжатия не целиком').toContain(s);
+});
+
+test('Т07.43: чат говорит, ведёт ли модель план задачи; перешли на модель без инструментов — план виден и стоит, вернулись — агент продолжает его', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const chatId = await createChatApi(page);
+  const planField = async () => ((await getChat(page, chatId)) as { plan?: string | null }).plan;
+  expect(await planField(), 'модель с инструментами: чат не говорит, что план ведётся').toBe('on');
+  const opened = await askWithCalls(page, chatId, `Собери отчёт ${m}`, [
+    taskCall({ op: 'open', aim: `для встречи ${m}`, deliverable: `отчёт ${m}` }, { op: 'plan', node: 'new', items: [{ deliverable: `числа ${m}` }, { deliverable: `текст ${m}` }] }, toStatus('new', 'awaiting-ok')),
+  ]);
+  expect(refusedBy(opened.results[0]), `задача не записана: ${opened.results[0]}`).toBe(false);
+
+  expect((await putChatModel(page, chatId, conn.id, FAST_MODEL)).status, 'модель чата не сменилась').toBe(200);
+  expect(await planField(), 'модель без инструментов: чат об этом не говорит').toBe('no-tools');
+  const plain = await askWithCalls(page, chatId, `ок ${m}`, []);
+  expect(hasTool(plain.first, 'task'), 'модели без инструментов передан инструмент task').toBe(false);
+
+  expect((await putChatModel(page, chatId, conn.id, GPT_STUB)).status, 'модель чата не вернулась').toBe(200);
+  expect(await planField(), 'вернулись к модели с инструментами, а чат этого не говорит').toBe('on');
+  const back = await askWithCalls(page, chatId, `продолжай ${m}`, [taskCall(toStatus('T1', 'working'), ...startItem('T1.1'))]);
+  expect(tasksIn(back.first), 'план не сохранился или двигался без инструментов').toContain('Task T1 [awaiting-ok]');
+  expect(refusedBy(back.results[0]), `план после возврата не продолжается: ${back.results[0]}`).toBe(false);
+});
+
+// Карточка 6.44 (#319): прочитанное считает Система, ответ с нарушением возвращается на переделку — Т07.28, Т07.20, Т07.26
+// (ТЗ ред. 784). Описание — #319, 7982073471 и 7982833756; решения тимлида — 7982089745, 7982562207, #197, 7983536278.
+// Признаков скиллов (Т07.18) ещё нет, поэтому причина возврата здесь одна: материал задачи не дочитан. Признаки
+// checking и redone — #316, 7987740546, приняты в 7989802795. Документ, для которого объём не назван, — в модульных тестах.
+
+/** Начало слов Системы, с которыми ответ возвращается модели. */
+const FROM_SYSTEM = '[Message from the System, not from the person]';
+const NOT_READ = [{ rule: 'not-read' }];
+/** Файл до 100 000 знаков уходит модели целиком и считается прочитанным; за один ответ читается не больше 100 000. */
+const BOOK_CHARS = 110_000;
+const PIECE = 20_000;
+/** Глава — два куска. */
+const CHAPTER = { from: 0, to: 2 * PIECE };
+type StubCalls = Array<{ name: string; args: TaskArgs }>;
+type CheckedReply = Message & { notAccepted?: unknown; canRetry?: boolean; redone?: number; checking?: boolean };
+
+const readPiece = (file: Uploaded, offset: number, length = PIECE) => ({ name: 'read_file', args: { id: file.id, offset, length } });
+const bookFor = (page: Page, chatId: string, m: string) => uploadOk(page, chatId, `Книга ${m}.txt`, Buffer.from(`строка книги ${m}. `.repeat(7_000).slice(0, BOOK_CHARS), 'utf8'));
+/** Задача в один шаг в работе; материал — весь файл или кусок need. */
+const readingTask = (m: string, file: Uploaded, need: TaskArgs = { whole: true }) =>
+  taskCall({ op: 'open', aim: `понять книгу ${m}`, deliverable: `пересказ ${m}`, materials: [{ file: file.id, scope: 'сколько назвал человек', ...need }] }, ...startItem('new'));
+
+/** Последнее сообщение запроса. */
+const lastOf = (c: StubCall) => c.messages.at(-1);
+/** Запрос, которым агент сам берёт следующий пункт плана (Т07.49). */
+const isGoingOn = (c: StubCall) => lastOf(c)?.role === 'user' && messageText(lastOf(c)?.content).includes('Go on by yourself');
+/** Запросы, с которых начинается переделка или повторная попытка: последними стоят слова Системы. */
+const returnsIn = (calls: StubCall[]) => calls.filter((c) => lastOf(c)?.role === 'user' && messageText(lastOf(c)?.content).startsWith(FROM_SYSTEM));
+/** Результаты инструментов по кругам: столько, сколько вызовов было в круге. */
+function resultsIn(calls: StubCall[], rounds: StubCalls[]): string[][] {
+  const afterTools = calls.filter((c) => lastOf(c)?.role === 'tool');
+  return rounds.map((round, i) => (afterTools[i]?.messages ?? []).filter((x) => x.role === 'tool').map((x) => messageText(x.content)).slice(-round.length));
+}
+
+/** Ответ целиком: первый круг вызовов — на сообщение человека, следующие — по одному на возврат. calls — все запросы ответа. */
+async function answerWith(page: Page, chatId: string, text: string, files: Uploaded[], rounds: StubCalls[]) {
+  for (const calls of rounds) stubA.queueToolCalls(calls);
+  const since = stubA.completions().length;
+  const res = await sendFiles(page, chatId, text, files.map((f) => f.id));
+  expect(res.status, `сообщение не отправлено (${res.text.slice(0, 200)})`).toBe(202);
+  return answered(page, chatId, parse<Sent>(res).agent.id, since, rounds);
+}
+
+async function answered(page: Page, chatId: string, id: string, since: number, rounds: StubCalls[]) {
+  expect((await waitAgent(page, chatId, id)).status, 'ответ не завершён').toBe('done');
+  await waitIdle(page, chatId);
+  // Следующие пункты агент берёт отдельными ответами (Т07.49): их запросы — не этого ответа.
+  const all = answerCalls(stubA, since);
+  const next = all.findIndex(isGoingOn);
+  const calls = next < 0 ? all : all.slice(0, next);
+  return { id, calls, results: resultsIn(calls, rounds), reply: await replyOf(page, chatId, id) };
+}
+
+async function replyOf(page: Page, chatId: string, id: string): Promise<CheckedReply> {
+  const found = (await readAllMessages(page, chatId)).find((x) => x.id === id);
+  expect(found, 'ответа нет в чате').toBeTruthy();
+  return found as CheckedReply;
+}
+
+/** Узел задач, каким его увидит модель в следующем ответе. */
+const nodeNext = async (page: Page, chatId: string, m: string) => tasksIn((await askWithCalls(page, chatId, `что с задачей ${m}`, [])).first);
+
+test('Т07.28, Т07.20, Т07.26: прочитана часть документа, а ответ выдан за весь — Система возвращает его дважды и третьего раза нет: ответ не принят, задача «в работе», «готово» отклонено, расход всех попыток учтён', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterWithKey(page, browser, GPT_STUB);
+  await setPrice(page, GPT_STUB);
+  try {
+    await setLimit(page, conn.id, 1_000_000_000, 'лимит с запасом');
+    const m = rand();
+    const chatId = await createChatApi(page);
+    const book = await bookFor(page, chatId, m);
+    const rounds = [[readingTask(m, book), readPiece(book, 0)], [taskCall(toStatus('T1', 'done'))]];
+    const { calls, results, reply } = await answerWith(page, chatId, `Перескажи всю книгу ${m}`, [book], rounds);
+    expect(refusedBy(results[0]?.[0]), `задача не записана: ${results[0]?.[0]}`).toBe(false);
+    expect(results[0]?.[1], 'первый кусок не прочитан').toContain(`Characters: 0-${PIECE} of ${BOOK_CHARS}`);
+
+    const returned = returnsIn(calls);
+    expect(returned.length, 'возвратов на переделку не два').toBe(2);
+    expect(calls.length, 'запросов не пять: два с вызовами и три варианта ответа').toBe(5);
+    for (const c of returned) {
+      expect(messageText(lastOf(c)?.content), 'модели не сказано, какой файл не дочитан').toContain(book.id);
+      expect(dialogOf(c).at(-2), 'перед словами Системы нет возвращённого варианта').toMatchObject({ role: 'assistant', text: expect.stringContaining(ANSWER_PREFIX) });
+    }
+    expect(refusedBy(results[1]?.[0]), `«готово» при недочитанном документе не отклонено: ${results[1]?.[0]}`).toBe(true);
+    expect(reply.notAccepted, 'ответ не отмечен непринятым').toEqual(NOT_READ);
+    expect(reply.redone, 'не сказано, что ответ переделан дважды (Т07.46)').toBe(2);
+    expect(textOf(reply), 'в чате не последний вариант ответа').toBe(fastAnswer(messageText(lastOf(calls[4]!)?.content)));
+
+    // Круг с вызовами стоит 11 единиц (10 входа и 1 выхода), вариант ответа — как обычный ответ.
+    const cost = calls.reduce((sum, c, i) => sum + (calls[i + 1] && lastOf(calls[i + 1]!)?.role === 'tool' ? 11 : fastCost(messageText(lastOf(c)?.content))), 0);
+    await expect.poll(async () => (await limitOf(page, conn.id))?.spent, { message: 'в расход вошли не все попытки', timeout: 10_000 }).toBe(cost);
+    expect(await nodeNext(page, chatId, m), 'после непринятого ответа задача не «в работе»').toContain('Task T1 [working]');
+  } finally {
+    await deletePrice(page, GPT_STUB);
+  }
+});
+
+test('Т07.28, Т07.20, Т07.26: после возврата агент дочитал названное и закрыл задачу — второго возврата нет, ответ принят, задача «готово»; то, что он уже сделал, в переделке второй раз не выполнено', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterWithKey(page, browser, GPT_STUB);
+  // От имени приглашённого: предел 10 новых агентов в час у Мастера тратят другие тесты.
+  await asGrantee(browser, async (other, email) => {
+    await shareWith(page, conn.id, email);
+    const m = rand();
+    const chatId = await createChatApi(other);
+    const book = await bookFor(other, chatId, m);
+    const create = { name: CREATE_AGENT, args: { name: `Помощник ${m}` } };
+    const { calls, results, reply } = await answerWith(other, chatId, `Перескажи первую главу и заведи помощника ${m}`, [book], [
+      [readingTask(m, book, CHAPTER), readPiece(book, 0), create],
+      [create, readPiece(book, PIECE), taskCall(toStatus('T1', 'done'))],
+    ]);
+    expect(results[0]?.map((r) => r.startsWith('error:')), `первый круг не выполнен: ${results[0]?.map((r) => r.slice(0, 120)).join(' | ')}`).toEqual([false, false, false]);
+    expect(returnsIn(calls).length, 'возврат не один').toBe(1);
+    expect(results[1]?.map((r) => r.startsWith('error:')), `в переделке отклонено не только повторное действие: ${results[1]?.map((r) => r.slice(0, 120)).join(' | ')}`).toEqual([true, false, false]);
+    expect((await agentsOf(other)).filter((a) => (a.name ?? '').endsWith(m)).length, 'помощник не один').toBe(1);
+    expect(reply.notAccepted, 'исправленный ответ отмечен непринятым').toEqual([]);
+    expect(reply.redone, 'не сказано, что ответ переделан один раз (Т07.46)').toBe(1);
+    expect(await nodeNext(other, chatId, m), 'задача с дочитанной главой не «готово»').toContain('Task T1 [done]');
+  });
+});
+
+test('Т07.28: длинный документ прочитан за два ответа — обе части засчитаны, возвратов нет; назван кусок — достаточно прочитать его', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const chatId = await createChatApi(page);
+  const book = await bookFor(page, chatId, m);
+  const plan = taskCall(
+    { op: 'open', aim: `понять книгу ${m}`, deliverable: `конспект ${m}`, materials: [{ file: book.id, scope: 'вся книга', whole: true }] },
+    { op: 'plan', node: 'new', items: [{ deliverable: `начало ${m}` }, { deliverable: `конец ${m}` }] },
+    toStatus('new', 'awaiting-ok'),
+  );
+  const finish = (item: string) => taskCall(...startItem(item), toStatus(item, 'done'));
+  const steps: Array<[string, Uploaded[], StubCalls]> = [
+    ['Законспектируй всю книгу', [book], [plan]],
+    ['ок', [], [taskCall(toStatus('T1', 'working')), ...[0, 1, 2].map((i) => readPiece(book, i * PIECE)), finish('T1.1')]],
+    ['дальше', [], [...[3, 4, 5].map((i) => readPiece(book, i * PIECE)), finish('T1.2')]],
+    ['И отдельно первую главу', [], [readingTask(m, book, { from: 0, to: 5_000 }), readPiece(book, 0, 5_000), taskCall(toStatus('T2', 'done'))]],
+  ];
+  for (const [text, files, calls] of steps) {
+    const r = await answerWith(page, chatId, `${text} ${m}`, files, [calls]);
+    expect(r.results[0]?.filter((x) => x.startsWith('error:')), `«${text}»: вызов отклонён`).toEqual([]);
+    expect(returnsIn(r.calls).length, `«${text}»: ответ возвращён на переделку`).toBe(0);
+    expect(r.reply.notAccepted, `«${text}»: ответ отмечен непринятым`).toEqual([]);
+  }
+  const list = await answerWith(page, chatId, `покажи готовые ${m}`, [], [[taskCall({ op: 'list' })]]);
+  for (const what of ['конспект', 'пересказ']) expect(list.results[0]?.[0], `${what}: задачи нет среди готовых`).toContain(`${what} ${m}`);
+});
+
+test('Т07.44, Т07.46: пока ответ ещё будет проверен, у него пометка «проверяется»; проверять нечего — пометки нет; ответ принят сразу — переделок ноль', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  // Ответ идёт около двух секунд: пометку успевают прочитать.
+  const slow = 'gpt-stub-steps';
+  stubA.addModel(slow, { steps: 8 });
+  await masterWithKey(page, browser, slow);
+  const m = rand();
+  const chatId = await createChatApi(page);
+  /** Пометка у идущего ответа, когда его текст уже пишется: в «что нового» и в сообщениях; потом итог ответа. */
+  const midAnswer = async (text: string, files: Uploaded[], calls: StubCalls) => {
+    if (calls.length > 0) stubA.queueToolCalls(calls);
+    const res = await sendFiles(page, chatId, text, files.map((f) => f.id));
+    expect(res.status, `сообщение не отправлено (${res.text.slice(0, 200)})`).toBe(202);
+    const id = parse<Sent>(res).agent.id;
+    let news: { text?: string; status?: string; checking?: boolean } = {};
+    await expect.poll(async () => (news = parse(await browserFetch(page, messageUpdatesApi(chatId, id, 0)))).text ?? '', { message: 'подготовка: текст ответа не пошёл', timeout: 20_000 }).not.toBe('');
+    const inFeed = await replyOf(page, chatId, id);
+    expect([news.status, inFeed.status], 'подготовка: ответ уже закончился').toEqual(['streaming', 'streaming']);
+    expect((await waitAgent(page, chatId, id)).status, 'ответ не завершён').toBe('done');
+    return { mid: [news.checking, inFeed.checking], end: await replyOf(page, chatId, id) };
+  };
+  const hello = await midAnswer(`Привет ${m}`, [], []);
+  expect(hello.mid, 'проверять нечего, а пометка есть').toEqual([false, false]);
+  const book = await bookFor(page, chatId, m);
+  const read = await midAnswer(`Перескажи начало ${m}`, [book], [readingTask(m, book, { from: 0, to: 5_000 }), readPiece(book, 0, 5_000)]);
+  expect(read.mid, 'ответ будет проверен, а пометки нет').toEqual([true, true]);
+  expect({ checking: read.end.checking, redone: read.end.redone, notAccepted: read.end.notAccepted }, 'после конца ответа пометка осталась, или он переделан, или не принят').toEqual({ checking: false, redone: 0, notAccepted: [] });
+});
+
+// Карточка 6.45 (#320): человек читает и правит узел задачи по адресу сервера — Т07.27, Т07.31. Договор — #320, 7982128999,
+// уточнения 7982361321 и 7982881846, принят 7982138962. Экран — отдельной карточкой (6.46). Признак waits и готовые
+// без задач в один шаг — Т07.47, Т07.48, #316, 7990914599. Предел 2 000 знаков — в модульных тестах.
+// Чужой читатель с закрытыми местами появится с 5.15: сейчас план личного чата открыт только владельцу.
+
+const TASK_EDITED = 'chat.task-edited';
+type PlanItem = { path: string; status: string; deliverable: string | null; byPerson?: string[]; items?: PlanItem[] };
+type TaskView = {
+  number: number;
+  version: number;
+  status: string;
+  current: string | null;
+  given?: { messages?: Array<{ text?: string }> };
+  aim: string | null;
+  deliverable: string | null;
+  byPerson?: string[];
+  waits?: boolean;
+  items: PlanItem[];
+};
+type TaskList = { tasks: TaskView[]; finished: Array<{ number: number; deliverable: string | null }>; canEdit: boolean };
+
+async function readTask(page: Page, chatId: string, number = 1): Promise<TaskView> {
+  const res = await browserFetch(page, chatTaskApi(chatId, number));
+  expect(res.status, `задача не открывается (${res.text.slice(0, 200)})`).toBe(200);
+  return parse<{ task: TaskView }>(res).task;
+}
+const patchTask = (page: Page, chatId: string, version: number, changes: unknown[], number = 1) =>
+  browserFetch(page, chatTaskApi(chatId, number), { method: 'PATCH', ...json({ version, changes }) });
+const planOf = (t: TaskView) => t.items.map((i) => [i.path, i.status, i.deliverable]);
+
+/** Чат с задачей из трёх пунктов в работе: первый готов, второй и третий впереди. */
+async function chatWithPlan(page: Page, m: string): Promise<{ chatId: string; words: string; steps: string[] }> {
+  const chatId = await createChatApi(page);
+  const words = `Собери отчёт ${m}`;
+  const steps = [`числа ${m}`, `текст ${m}`, `проверка ${m}`];
+  const opened = await askWithCalls(page, chatId, words, [
+    taskCall({ op: 'open', aim: `для встречи ${m}`, deliverable: `отчёт ${m}` }, { op: 'plan', node: 'new', items: steps.map((s) => ({ deliverable: s })) }, toStatus('new', 'awaiting-ok')),
+  ]);
+  const begun = await askWithCalls(page, chatId, `ок ${m}`, [taskCall(toStatus('T1', 'working'), ...startItem('T1.1'), toStatus('T1.1', 'done'))]);
+  for (const r of [opened, begun]) expect(refusedBy(r.results[0]), `задача не подготовлена: ${r.results[0]}`).toBe(false);
+  return { chatId, words, steps };
+}
+
+test('Т07.31, Т07.27, Т07.48: человек читает план чата и меняет пункт посреди работы — пункт заполняется заново, готовый остаётся готовым, агент в следующем запросе видит правку с пометкой; в журнале запись без текста', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId, words, steps } = await chatWithPlan(page, m);
+  const seen = await seenOf(page, TASK_EDITED);
+
+  const list = await browserFetch(page, chatTasksApi(chatId));
+  expect(list.status, `план чата не читается (${list.text.slice(0, 200)})`).toBe(200);
+  const { tasks, finished, canEdit } = parse<TaskList>(list);
+  expect({ numbers: tasks.map((t) => t.number), finished, canEdit }, 'в плане чата не одна открытая задача или её нельзя править').toEqual({ numbers: [1], finished: [], canEdit: true });
+  const before = await readTask(page, chatId);
+  expect({ status: before.status, aim: before.aim, deliverable: before.deliverable, words: before.given?.messages?.[0]?.text }, 'поля задачи не те').toEqual({
+    status: 'working',
+    aim: `для встречи ${m}`,
+    deliverable: `отчёт ${m}`,
+    words,
+  });
+  expect(planOf(before), 'план не тот').toEqual([
+    ['1', 'done', steps[0]],
+    ['2', 'filling', steps[1]],
+    ['3', 'filling', steps[2]],
+  ]);
+  expect(before.current, 'текущий пункт не второй').toBe('2');
+  expect(before.waits, 'задача в работе, а сказано, что агент ждёт человека').toBe(false);
+
+  const text = `вывод одной строкой ${m}`;
+  const res = await patchTask(page, chatId, before.version, [{ op: 'set', path: '2', deliverable: text }]);
+  expect(res.status, `правка не принята (${res.text.slice(0, 200)})`).toBe(200);
+  const after = await readTask(page, chatId);
+  expect(parse<{ task: TaskView }>(res).task, 'ответ на правку не нынешняя задача').toEqual(after);
+  expect(after.version, 'версия после правки не выросла').toBeGreaterThan(before.version);
+  expect(planOf(after), 'правка задела не только свой пункт').toEqual([
+    ['1', 'done', steps[0]],
+    ['2', 'filling', text],
+    ['3', 'filling', steps[2]],
+  ]);
+  expect(after.items.map((i) => i.byPerson ?? []), 'поправленное человеком не отмечено').toEqual([[], ['deliverable'], []]);
+  expect(after.waits, 'после правки человеком не сказано, что агент ждёт его сообщения (Т07.48)').toBe(true);
+
+  const { first } = await askWithCalls(page, chatId, `продолжай ${m}`, []);
+  const line = tasksIn(first).split('\n').find((l) => l.includes('T1.2 '));
+  expect(line, 'агент не видит правку человека').toContain(text);
+  expect(line, 'агенту не сказано, что пункт поправил человек').toContain('changed by the person');
+  expect(tasksIn(first), 'в запросе остался прежний текст пункта').not.toContain(steps[1]);
+  expect((await readTask(page, chatId)).waits, 'человек написал, а агент всё ещё его ждёт').toBe(false);
+
+  const entry = await oneNewEntry(page, TASK_EDITED, chatId, seen, 'правка плана');
+  expect(JSON.stringify(entry).includes(m), 'в записи журнала текст плана').toBe(false);
+});
+
+test('Т07.27, Т07.47: человек меняет состав плана — новый порядок и новый пункт приняты, готовый пункт остаётся готовым, задача снова заполняется; готовая задача с планом после правки цели открыта снова, а задачи в один шаг среди готовых нет', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId, steps } = await chatWithPlan(page, m);
+  const added = `перевод ${m}`;
+  const res = await patchTask(page, chatId, (await readTask(page, chatId)).version, [{ op: 'plan', path: '', items: [{ keep: '1' }, { keep: '3' }, { deliverable: added }] }]);
+  expect(res.status, `новый план не принят (${res.text.slice(0, 200)})`).toBe(200);
+  const task = await readTask(page, chatId);
+  expect(planOf(task), 'план не тот, что прислал человек').toEqual([
+    ['1', 'done', steps[0]],
+    ['2', 'filling', steps[2]],
+    ['3', 'filling', added],
+  ]);
+  expect(task.status, 'после смены состава плана задача не заполняется снова').toBe('filling');
+
+  // Готовая задача с планом видна среди готовых, правка цели открывает её же. У задачи в один шаг плана нет (Т07.47).
+  const pass = (item: string) => [...startItem(item), toStatus(item, 'done')];
+  const steps2: Array<[string, TaskArgs[]]> = [
+    ['Подготовь письмо', [{ op: 'open', aim: `понять письмо ${m}`, deliverable: `письмо ${m}` }, { op: 'plan', node: 'new', items: [{ deliverable: `черновик ${m}` }, { deliverable: `чистовик ${m}` }] }, toStatus('new', 'awaiting-ok')]],
+    ['ок', [toStatus('T2', 'working'), ...pass('T2.1'), ...pass('T2.2')]],
+    ['Переведи строку', [{ op: 'open', aim: `понять строку ${m}`, deliverable: `перевод ${m}` }, ...pass('new')]],
+  ];
+  for (const [text, changes] of steps2) {
+    const r = await askWithCalls(page, chatId, `${text} ${m}`, [taskCall(...changes)]);
+    expect(refusedBy(r.results[0]), `«${text}»: задача не записана — ${r.results[0]}`).toBe(false);
+  }
+  const lists = async () => {
+    const l = parse<TaskList>(await browserFetch(page, chatTasksApi(chatId)));
+    return { open: l.tasks.map((t) => t.number), finished: l.finished.map((t) => t.number) };
+  };
+  expect((await lists()).finished, 'среди готовых не одна задача с планом').toEqual([2]);
+  const second = await readTask(page, chatId, 2);
+  const changed = await patchTask(page, chatId, second.version, [{ op: 'set', path: '', aim: `ответить на письмо ${m}` }], 2);
+  expect(changed.status, `правка цели не принята (${changed.text.slice(0, 200)})`).toBe(200);
+  expect((await readTask(page, chatId, 2)).status, 'готовая задача после правки цели не открыта').toBe('filling');
+  const now = await lists();
+  expect({ open: now.open.sort(), finished: now.finished }, 'открытая снова задача не среди открытых').toEqual({ open: [1, 2], finished: [] });
+});
+
+test('Т07.27, Т07.31: правка по устаревшей версии и негодная правка отклонены целиком, задача прежняя; другому человеку чужой план не виден и не правится — 404, как у несуществующего чата', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId } = await chatWithPlan(page, m);
+  const old = await readTask(page, chatId);
+  expect((await patchTask(page, chatId, old.version, [{ op: 'set', path: '3', deliverable: `сверка ${m}` }])).status, 'первая правка не принята').toBe(200);
+  const now = await readTask(page, chatId);
+
+  const stale = await patchTask(page, chatId, old.version, [{ op: 'set', path: '2', deliverable: `поздняя правка ${m}` }]);
+  expect(stale.status, `правка по старой версии не 409 (${stale.text.slice(0, 200)})`).toBe(409);
+  expect(parse<{ error?: string; task?: TaskView }>(stale), 'в отказе нет нынешней задачи').toMatchObject({ error: 'task-changed', task: { version: now.version } });
+
+  const good = { op: 'set', path: '2', deliverable: `годная половина ${m}` };
+  const bad: Array<[string, unknown[], number]> = [
+    ['пункта нет', [good, { op: 'set', path: '9', deliverable: 'x' }], 1],
+    ['пустой текст', [good, { op: 'set', path: '3', deliverable: '' }], 1],
+    ['«зачем» у пункта', [good, { op: 'set', path: '3', aim: 'x' }], 1],
+    ['статус руками', [{ op: 'set', path: '3', status: 'done' }], 0],
+  ];
+  for (const [what, changes, at] of bad) {
+    const res = await patchTask(page, chatId, now.version, changes);
+    expect(res.status, `${what}: не 400 (${res.text.slice(0, 200)})`).toBe(400);
+    expect(parse<{ error?: string; change?: number }>(res), `${what}: не названо негодное изменение`).toMatchObject({ error: 'bad-change', change: at });
+  }
+  expect(await readTask(page, chatId), 'отклонённая правка что-то изменила').toEqual(now);
+
+  await asGrantee(browser, async (other) => {
+    const tries = (id: string) => [
+      browserFetch(other, chatTasksApi(id)),
+      browserFetch(other, chatTaskApi(id, 1)),
+      patchTask(other, id, now.version, [{ op: 'set', path: '2', deliverable: 'чужая правка' }]),
+    ];
+    const foreign = await Promise.all(tries(chatId));
+    const ghost = await Promise.all(tries(MISSING_ID));
+    expect(foreign.map((r) => r.status), 'чужой план открыт или правится').toEqual([404, 404, 404]);
+    expect(foreign.map((r) => r.text), 'ответ на чужой чат отличается от несуществующего').toEqual(ghost.map((r) => r.text));
+  });
+  expect(await readTask(page, chatId), 'чужая правка изменила задачу').toEqual(now);
+});
+
+// Карточка 6.48 (#323): у непринятого ответа «Изменить и попробовать ещё раз», сервер — Т07.50, Т07.20, Т07.26 (ТЗ ред. 892).
+// Договор — #323, 7989436725; условия — 7988869103. Само нажатие запроса к серверу не делает, это экран. Коллега, читающий
+// чужой чат, проверяется с 5.15: до неё личный чат другому не открыть. «Принять» и признаки скилла — с 6.8.
+
+/** Отправить запрос заново вместо непринятого ответа id. Входит в предел отправок (30 в минуту): 429 пережидается. */
+const sendInstead = (page: Page, chatId: string, id: string, text: string, files: Uploaded[] = []) =>
+  withProviderBudget(page, () => browserFetch(page, chatMessagesApi(chatId), { method: 'POST', ...json({ text, files: files.map((f) => f.id), replaces: id }) }));
+
+const firstRequest = (m: string) => `Перескажи первую главу, прежний запрос ${m}`;
+
+/** Чат с непринятым ответом: из главы прочитана половина, после двух возвратов ничего не изменилось. also — что ещё сделал агент. */
+async function notAcceptedIn(page: Page, m: string, also: StubCalls = []) {
+  const chatId = await createChatApi(page);
+  const book = await bookFor(page, chatId, m);
+  const answer = await answerWith(page, chatId, firstRequest(m), [book], [[readingTask(m, book, CHAPTER), readPiece(book, 0), ...also]]);
+  expect(answer.results[0]?.filter((r) => r.startsWith('error:')), 'подготовка: вызов отклонён').toEqual([]);
+  expect(answer.reply.notAccepted, 'подготовка: ответ не отмечен непринятым').toEqual(NOT_READ);
+  expect(answer.reply.canRetry, 'непринятый ответ нельзя попробовать ещё раз').toBe(true);
+  return { chatId, book, answer };
+}
+
+/** Отправить text вместо ответа id; модель отвечает кругом вызовов calls, затем текстом. person — новое сообщение человека. */
+async function answeredInstead(page: Page, chatId: string, id: string, text: string, files: Uploaded[], calls: StubCalls) {
+  stubA.queueToolCalls(calls);
+  const since = stubA.completions().length;
+  const res = await sendInstead(page, chatId, id, text, files);
+  expect(res.status, `запрос вместо непринятого ответа не принят (${res.text.slice(0, 200)})`).toBe(202);
+  const sent = parse<Sent>(res);
+  return { person: sent.person.id, ...(await answered(page, chatId, sent.agent.id, since, [calls])) };
+}
+
+type EditedMessage = CheckedReply & { edited?: boolean };
+const feedOf = async (page: Page, chatId: string) => (await readAllMessages(page, chatId)) as EditedMessage[];
+
+test('Т07.50, Т07.20, Т07.26: изменённый запрос с прежним файлом встаёт вместо прежнего с пометкой «изменено», непринятого ответа в переписке нет; модель видит новый запрос и что не выполнено, а прежний запрос и черновик — нет; принят — задача «готово»', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId, book, answer } = await notAcceptedIn(page, m);
+  expect(parse(await browserFetch(page, messageUpdatesApi(chatId, answer.id, 0))), 'в «что нового» нет отметки').toMatchObject({ notAccepted: NOT_READ, canRetry: true });
+  const before = (await feedOf(page, chatId)).map((x) => x.id);
+
+  const text = `Перескажи главу целиком, новый запрос ${m}`;
+  const again = await answeredInstead(page, chatId, answer.id, text, [book], [readPiece(book, PIECE), taskCall(toStatus('T1', 'done'))]);
+  expect(again.results[0]?.filter((r) => r.startsWith('error:')), 'в новой попытке вызов отклонён').toEqual([]);
+  const asked = again.calls[0]!;
+  expect(asked.raw.includes(text), 'модель не получила новый запрос').toBe(true);
+  expect(asked.raw.includes(`прежний запрос ${m}`), 'модель получила и прежний запрос').toBe(false);
+  expect(dialogOf(asked).filter((x) => x.role === 'assistant'), 'модель получила непринятый ответ').toEqual([]);
+  expect(asked.raw.includes(FROM_SYSTEM), 'модели не сказано, что прошлый ответ не принят').toBe(true);
+
+  const feed = await feedOf(page, chatId);
+  expect(feed.map((x) => x.id), 'в переписке не одна новая пара').toEqual([again.person, again.id]);
+  expect(before.some((id) => feed.some((x) => x.id === id)), 'заменённые сообщения остались в переписке').toBe(false);
+  for (const old of before) {
+    const place = await pageOf(page, chatId, `around=${old}`, 'ссылка на заменённое сообщение');
+    expect([again.person, again.id], 'ссылка на заменённое сообщение не ведёт к новой паре').toContain(place.focus);
+  }
+  expect({ text: textOf(feed[0]!), edited: feed[0]!.edited }, 'сообщение человека не в новом виде или без пометки «изменено»').toEqual({ text, edited: true });
+  expect({ notAccepted: again.reply.notAccepted, canRetry: again.reply.canRetry }, 'новый ответ не принят').toEqual({ notAccepted: [], canRetry: false });
+
+  const { first } = await askWithCalls(page, chatId, `спасибо ${m}`, []);
+  expect(tasksIn(first), 'принятая попытка не закрыла задачу').toContain('Task T1 [done]');
+  const said = dialogOf(first).filter((x) => x.role === 'assistant').map((x) => x.text);
+  expect(said, 'и дальше модель видит не только принятый ответ').toEqual([textOf(again.reply)]);
+  expect(first?.raw.includes(`прежний запрос ${m}`), 'прежний запрос вернулся в следующий запрос к модели').toBe(false);
+});
+
+test('Т07.50: без правки отправить тоже можно, пометки «изменено» тогда нет; снова не принят — его опять можно изменить и попробовать, в переписке всё та же одна пара', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId, book, answer } = await notAcceptedIn(page, m);
+  const second = await answeredInstead(page, chatId, answer.id, firstRequest(m), [book], [readPiece(book, 0, 100)]);
+  expect({ notAccepted: second.reply.notAccepted, canRetry: second.reply.canRetry }, 'недочитанное принято или повторить нельзя').toEqual({ notAccepted: NOT_READ, canRetry: true });
+  expect(returnsIn(second.calls.slice(1)).length, 'у новой попытки не до двух переделок').toBe(2);
+  const feed = await feedOf(page, chatId);
+  expect(feed.map((x) => x.id), 'в переписке не одна пара').toEqual([second.person, second.id]);
+  expect(feed[0]!.edited ?? false, 'неизменённый запрос помечен «изменено»').toBe(false);
+
+  const third = await answeredInstead(page, chatId, second.id, firstRequest(m), [book], [readPiece(book, PIECE), taskCall(toStatus('T1', 'done'))]);
+  expect(third.reply.notAccepted, 'третья попытка не принята').toEqual([]);
+  expect((await feedOf(page, chatId)).map((x) => x.id), 'после третьей попытки в переписке не одна пара').toEqual([third.person, third.id]);
+});
+
+test('Т07.50, Т02.12: новая попытка оборвалась ошибкой поставщика — запрос снова можно изменить и отправить, в переписке одна пара, следующая попытка принята', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId, book, answer } = await notAcceptedIn(page, m);
+  stubA.failCompletions('server-error');
+  let broken: Sent;
+  try {
+    const res = await sendInstead(page, chatId, answer.id, firstRequest(m), [book]);
+    expect(res.status, `запрос вместо непринятого ответа не принят (${res.text.slice(0, 200)})`).toBe(202);
+    broken = parse<Sent>(res);
+    expect((await waitAgent(page, chatId, broken.agent.id)).status, 'подготовка: попытка не оборвалась').toBe('error');
+  } finally {
+    stubA.failCompletions(null);
+  }
+  const feed = await feedOf(page, chatId);
+  expect(feed.map((x) => x.id), 'в переписке не одна пара').toEqual([broken.person.id, broken.agent.id]);
+  expect(feed[1]!.canRetry, 'после обрыва запрос нельзя отправить снова').toBe(true);
+
+  const again = await answeredInstead(page, chatId, broken.agent.id, firstRequest(m), [book], [readPiece(book, PIECE), taskCall(toStatus('T1', 'done'))]);
+  expect(again.reply.notAccepted, 'попытка после обрыва не принята').toEqual([]);
+  expect((await feedOf(page, chatId)).map((x) => x.id), 'после обрыва и новой попытки в переписке не одна пара').toEqual([again.person, again.id]);
+});
+
+test('Т07.50: заменить можно только последний непринятый ответ — выше по чату, принятый и сообщение человека дают 409 без запроса к модели; чужой чат отвечает 404, как несуществующий; переписка прежняя', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId, answer } = await notAcceptedIn(page, m);
+  await asGrantee(browser, async (other) => {
+    const foreign = await sendInstead(other, chatId, answer.id, `чужая правка ${m}`);
+    const ghost = await sendInstead(other, MISSING_ID, answer.id, `чужая правка ${m}`);
+    expect([foreign.status, ghost.status], 'чужой ответ можно заменить').toEqual([404, 404]);
+    expect(foreign.text, 'ответ на чужой чат отличается от несуществующего').toBe(ghost.text);
+  });
+  expect((await replyOf(page, chatId, answer.id)).canRetry, 'чужая попытка отняла право попробовать ещё раз').toBe(true);
+
+  // Задачу человек оставил: следующий ответ её не трогает, но она в один шаг и не дочитана, поэтому агент возвращает её к плану.
+  const next = await answerWith(page, chatId, `Оставь книгу, просто ответь ${m}`, [], [[taskCall({ op: 'fill', node: 'T1', deliverable: `другое ${m}` })]]);
+  expect(next.reply.notAccepted, 'подготовка: следующий ответ не принят').toEqual([]);
+  expect((await replyOf(page, chatId, answer.id)).canRetry, 'после нового ответа прежний ещё можно заменить').toBe(false);
+  const ids = async () => (await feedOf(page, chatId)).map((x) => x.id);
+  const all = await ids();
+  const calls = stubA.completions().length;
+  for (const [what, id] of [['непринятый выше по чату', answer.id], ['принятый', next.id], ['сообщение человека', all[0]!]] as const) {
+    const res = await sendInstead(page, chatId, id, `правка ${m}`);
+    expect({ status: res.status, error: parse<{ error?: string }>(res).error }, `${what}: замена не отклонена`).toEqual({ status: 409, error: 'not-retryable' });
+  }
+  expect(stubA.completions().length, 'отклонённая замена дошла до модели').toBe(calls);
+  expect(await ids(), 'отклонённая замена изменила переписку').toEqual(all);
+});
+
+test('Т07.50, Т02.34, Т02.37: лимит трат достигнут — отправка вместо непринятого ответа отклонена с причиной и суммой, запроса к модели нет, прежние сообщения на месте; лимит поднят — попытка идёт', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterWithKey(page, browser, GPT_STUB);
+  await setPrice(page, GPT_STUB);
+  try {
+    const m = rand();
+    await setLimit(page, conn.id, 1_000_000_000, 'лимит с запасом');
+    const { chatId, book, answer } = await notAcceptedIn(page, m);
+    const before = (await feedOf(page, chatId)).map((x) => [x.id, x.canRetry]);
+    await expect.poll(async () => (await limitOf(page, conn.id))?.spent ?? 0, { message: 'расход ответа не записан', timeout: 10_000 }).toBeGreaterThan(1);
+    await setLimit(page, conn.id, 1, 'лимит 1 µUSD');
+    const calls = stubA.completions().length;
+    const text = `Перескажи главу целиком ${m}`;
+    const res = await sendInstead(page, chatId, answer.id, text, [book]);
+    expect(res.status, `при достигнутом лимите не 409 (${res.text.slice(0, 200)})`).toBe(409);
+    expect(parse(res), 'в отказе нет причины или лимита').toMatchObject({ error: 'limit-reached', limit: { amount: 1, period: 'month', currency: 'USD', reached: true } });
+    expect(stubA.completions().length, 'при достигнутом лимите запрос ушёл к модели').toBe(calls);
+    expect((await feedOf(page, chatId)).map((x) => [x.id, x.canRetry]), 'отказ изменил переписку или отнял право попробовать ещё раз').toEqual(before);
+
+    await setLimit(page, conn.id, 1_000_000_000, 'лимит поднят');
+    const again = await answeredInstead(page, chatId, answer.id, text, [book], [readPiece(book, PIECE), taskCall(toStatus('T1', 'done'))]);
+    expect(again.reply.notAccepted, 'после поднятия лимита попытка не принята').toEqual([]);
+  } finally {
+    await deletePrice(page, GPT_STUB);
+  }
+});
+
+test('Т07.50, Т07.20: сделанное непринятым ответом новая попытка не делает второй раз — то же действие отклонено, другое выполнено; модели сказано, что уже сделано', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterWithKey(page, browser, GPT_STUB);
+  // От имени приглашённого: предел 10 новых агентов в час у Мастера тратят другие тесты.
+  await asGrantee(browser, async (other, email) => {
+    await shareWith(page, conn.id, email);
+    const m = rand();
+    const create = (name: string) => ({ name: CREATE_AGENT, args: { name: `${name} ${m}` } });
+    const { chatId, book, answer } = await notAcceptedIn(other, m, [create('Первый')]);
+    const again = await answeredInstead(other, chatId, answer.id, `Продолжи главу ${m}`, [book], [create('Первый'), create('Второй'), readPiece(book, PIECE), taskCall(toStatus('T1', 'done'))]);
+    expect(again.calls[0]!.raw.includes(`Первый ${m}`), 'модели не сказано, что агент уже создан').toBe(true);
+    expect(again.results[0]?.map((r) => r.startsWith('error:')), `отклонено не только повторное действие: ${again.results[0]?.map((r) => r.slice(0, 120)).join(' | ')}`).toEqual([true, false, false, false]);
+    const made = (await agentsOf(other)).map((a) => a.name ?? '').filter((n) => n.endsWith(m));
+    expect(made.sort(), 'созданы не два разных агента').toEqual([`Второй ${m}`, `Первый ${m}`]);
+    expect(again.reply.notAccepted, 'новая попытка не принята').toEqual([]);
+  });
+});
+
+// Карточка 6.59 (#354): после «ок» на план агент идёт по пунктам сам, сервер — Т07.49, Т07.48, Т07.20, Т07.50 (ТЗ ред. 892).
+// Договор — #316, 7987740546, принят в 7989802795; поля — #354, 7990913983. Перезапуск сервера посреди хода, пропавшие модель
+// и ключ, одно уведомление на ход — в модульных тестах карточки. Экран — отдельной карточкой.
+
+type RunReply = EditedMessage & { continued?: boolean };
+const itemsPlan = (m: string, n: number, more: TaskArgs = {}): TaskArgs[] => [
+  { op: 'open', aim: `для отдела ${m}`, deliverable: `сводка ${m}`, ...more },
+  { op: 'plan', node: 'new', items: Array.from({ length: n }, (_, i) => ({ deliverable: `часть ${i + 1} ${m}` })) },
+  toStatus('new', 'awaiting-ok'),
+];
+const doneItem = (n: number): TaskArgs[] => [...startItem(`T1.${n}`), toStatus(`T1.${n}`, 'done')];
+/** Начало работы после «ок»: первый пункт закрыт тем же ответом. */
+const FIRST_DONE: TaskArgs[] = [toStatus('T1', 'working'), ...doneItem(1)];
+
+/** Чат с планом из n пунктов, который ждёт «ок» человека. */
+async function chatAwaitingOk(page: Page, m: string, n = 3): Promise<string> {
+  const chatId = await createChatApi(page);
+  const r = await askWithCalls(page, chatId, `Собери сводку ${m}`, [taskCall(...itemsPlan(m, n))]);
+  expect(refusedBy(r.results[0]), `подготовка: план не записан — ${r.results[0]}`).toBe(false);
+  return chatId;
+}
+
+/** Отправить text; rounds — круги вызовов по порядку, say — чем кончить ответ после первого из них. Возвращает id первого ответа. */
+async function begin(page: Page, chatId: string, text: string, rounds: StubCalls[], say?: string): Promise<string> {
+  rounds.forEach((calls, i) => stubA.queueToolCalls(calls, i === 0 ? say : undefined));
+  const res = await sendFiles(page, chatId, text, []);
+  expect(res.status, `«${text.slice(0, 40)}»: не отправлено (${res.text.slice(0, 200)})`).toBe(202);
+  return parse<Sent>(res).agent.id;
+}
+
+/** Дождаться конца хода; ответы агента начиная с id. Все круги rounds должны быть взяты моделью. */
+async function runFrom(page: Page, chatId: string, id: string): Promise<RunReply[]> {
+  await waitAgent(page, chatId, id);
+  await waitIdle(page, chatId);
+  expect(stubA.dropQueued(), 'агент не взял следующий пункт сам: остались неначатые шаги').toBe(0);
+  const all = (await readAllMessages(page, chatId)) as RunReply[];
+  const run = all.slice(all.findIndex((x) => x.id === id));
+  expect(run.filter((x) => x.role !== 'agent'), 'в ходе есть сообщение не агента').toEqual([]);
+  return run;
+}
+const went = (run: RunReply[]) => run.map((x) => [x.status, x.continued ?? false]);
+const itemStates = async (page: Page, chatId: string) => (await readTask(page, chatId)).items.map((i) => i.status);
+
+test('Т07.49, Т07.26: после «ок» агент проходит все пункты сам, каждый отдельным ответом и без нового сообщения человека; Система называет ему следующий пункт; задача «готово», ход окончен', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const chatId = await chatAwaitingOk(page, m);
+  const since = stubA.completions().length;
+  const run = await runFrom(page, chatId, await begin(page, chatId, `ок ${m}`, [[taskCall(...FIRST_DONE)], [taskCall(...doneItem(2))], [taskCall(...doneItem(3))]]));
+  expect(went(run), 'ответов не три, или не отмечено, что второй и третий агент начал сам').toEqual([['done', false], ['done', true], ['done', true]]);
+  const calls = answerCalls(stubA, since);
+  expect(calls.length, 'запросов не шесть: по два на пункт').toBe(6);
+  const asked = calls.filter(isGoingOn);
+  expect(asked.map((c) => /T1\.\d/.exec(messageText(lastOf(c)?.content))?.[0]), 'агенту назван не следующий пункт').toEqual(['T1.2', 'T1.3']);
+  expect(asked.every((c) => c.raw.includes(`ок ${m}`)), 'в запросе следующего пункта нет слов человека').toBe(true);
+
+  expect(await itemStates(page, chatId), 'не все пункты готовы').toEqual(['done', 'done', 'done']);
+  expect((await readTask(page, chatId)).status, 'задача не «готово»').toBe('done');
+  for (const [i, x] of run.entries()) {
+    const news = parse<{ nextMessageId?: string | null }>(await browserFetch(page, messageUpdatesApi(chatId, x.id, 0)));
+    expect(news.nextMessageId ?? null, `ответ ${i + 1}: в «что нового» не назван следующий`).toBe(run[i + 1]?.id ?? null);
+  }
+});
+
+test('Т07.49, Т07.48: ход встаёт и ждёт человека — пункт не закрыт, ответ кончился вопросом, агент поменял следующий пункт; человек ответил — агент идёт дальше сам', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const cases: Array<[string, (m: string) => TaskArgs[], string | undefined, string[]]> = [
+    ['пункт не закрыт', () => [toStatus('T1', 'working'), ...startItem('T1.1')], undefined, ['working', 'filling', 'filling']],
+    ['ответ кончился вопросом', () => FIRST_DONE, 'Первая часть готова. Какой **период** взять?', ['done', 'filling', 'filling']],
+    ['следующий пункт изменён', (m) => [...FIRST_DONE, { op: 'fill', node: 'T1.2', deliverable: `иначе ${m}` }], undefined, ['done', 'filling', 'filling']],
+  ];
+  for (const [what, changes, say, states] of cases) {
+    const m = rand();
+    const chatId = await chatAwaitingOk(page, m);
+    const run = await runFrom(page, chatId, await begin(page, chatId, `ок ${m}`, [[taskCall(...changes(m))]], say));
+    expect(went(run), `${what}: агент пошёл дальше сам`).toEqual([['done', false]]);
+    expect(await itemStates(page, chatId), `${what}: пункты не те`).toEqual(states);
+    if (say === undefined) continue;
+    const rest = await runFrom(page, chatId, await begin(page, chatId, `за месяц ${m}`, [[taskCall(...doneItem(2))], [taskCall(...doneItem(3))]]));
+    expect(went(rest), `${what}: после ответа человека агент не пошёл дальше сам`).toEqual([['done', false], ['done', true]]);
+    expect(await itemStates(page, chatId), `${what}: не все пункты готовы`).toEqual(['done', 'done', 'done']);
+  }
+});
+
+test('Т07.49, Т07.48: человек вмешался в ход — попытка написать останавливает его после текущего пункта, правка плана тоже, «Стоп» — сразу', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  // Ответ идёт около двух секунд: человек успевает вмешаться.
+  const slow = 'gpt-stub-steps';
+  stubA.addModel(slow, { steps: 8 });
+  await masterWithKey(page, browser, slow);
+  const running = async (chatId: string) => ((await getChat(page, chatId)) as { runningMessageId?: string | null }).runningMessageId ?? null;
+  /** Модель уже закрыла первый пункт, а ответ ещё идёт. */
+  const midFirst = async (m: string) => {
+    const chatId = await chatAwaitingOk(page, m);
+    const since = stubA.completions().length;
+    const id = await begin(page, chatId, `ок ${m}`, [[taskCall(...FIRST_DONE)]]);
+    // «Готово» записывается вместе с концом ответа (Т07.26); что вызовы приняты, видно по второму запросу к модели.
+    await expect.poll(() => answerCalls(stubA, since).length, { message: 'подготовка: модель не получила результат вызовов', timeout: 10_000 }).toBe(2);
+    expect(await running(chatId), 'подготовка: ответ уже закончился').toBe(id);
+    return { chatId, id };
+  };
+
+  const wrote = await midFirst(rand());
+  const busy = await sendFiles(page, wrote.chatId, 'подожди', []);
+  expect({ status: busy.status, error: parse<{ error?: string }>(busy).error }, 'сообщение во время ответа не отклонено').toEqual({ status: 409, error: 'busy' });
+  expect(went(await runFrom(page, wrote.chatId, wrote.id)), 'человек хотел написать, а агент взял следующий пункт').toEqual([['done', false]]);
+  const rest = await runFrom(page, wrote.chatId, await begin(page, wrote.chatId, 'дальше', [[taskCall(...doneItem(2))], [taskCall(...doneItem(3))]]));
+  expect(went(rest), 'после сообщения человека агент не пошёл дальше сам').toEqual([['done', false], ['done', true]]);
+
+  const m = rand();
+  const edited = await midFirst(m);
+  const patched = await patchTask(page, edited.chatId, (await readTask(page, edited.chatId)).version, [{ op: 'set', path: '3', deliverable: `иначе ${m}` }]);
+  expect(patched.status, `правка плана не принята (${patched.text.slice(0, 200)})`).toBe(200);
+  expect(went(await runFrom(page, edited.chatId, edited.id)), 'человек поправил план, а агент пошёл дальше').toEqual([['done', false]]);
+
+  const chatId = await chatAwaitingOk(page, rand());
+  const since = stubA.completions().length;
+  const first = await begin(page, chatId, 'ок', [[taskCall(...FIRST_DONE)], [taskCall(...doneItem(2))]]);
+  await expect.poll(() => answerCalls(stubA, since).length, { message: 'агент не взялся за второй пункт сам', timeout: 20_000 }).toBe(4);
+  const second = await running(chatId);
+  expect(second === null || second === first, 'второй пункт идёт не отдельным ответом').toBe(false);
+  const stop = await browserFetch(page, chatStopApi(chatId), { method: 'POST', ...json({}) });
+  expect(stop.status, `«Стоп» не принят (${stop.text.slice(0, 200)})`).toBeLessThan(300);
+  const stopped = await runFrom(page, chatId, first);
+  expect(went(stopped), '«Стоп» не остановил ход').toEqual([['done', false], ['stopped', true]]);
+  expect(stopped[1]?.id, 'остановлен не идущий ответ').toBe(second);
+});
+
+test('Т07.49, Т02.34, Т02.37: лимит трат проверяется перед каждым пунктом — кончился после первого, в чате причина и сумма, запроса к модели нет, готовый пункт цел', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterWithKey(page, browser, GPT_STUB);
+  await setPrice(page, GPT_STUB);
+  try {
+    await setLimit(page, conn.id, 1_000_000_000, 'лимит с запасом');
+    const m = rand();
+    const chatId = await chatAwaitingOk(page, m);
+    let spent = 0;
+    await expect.poll(async () => { const was = spent; spent = (await limitOf(page, conn.id))?.spent ?? 0; return spent > 0 && spent === was; }, { message: 'подготовка: расход не записан', timeout: 10_000 }).toBe(true);
+    // Лимит проверяется и между запросами ответа (Т02.34): после круга вызовов (11 µUSD) он ещё не достигнут, после текста — уже.
+    const amount = spent + 12;
+    await setLimit(page, conn.id, amount, 'лимит на один ответ');
+    const since = stubA.completions().length;
+    const run = await runFrom(page, chatId, await begin(page, chatId, `ок ${m}`, [[taskCall(...FIRST_DONE)]]));
+    expect(went(run), 'после первого пункта нет ответа с отказом').toEqual([['done', false], ['error', true]]);
+    expect(run[1]?.errorReason, 'причина не лимит').toBe('limit-reached');
+    expect(run[1]?.limit, 'в отказе нет суммы').toMatchObject({ amount });
+    expect(answerCalls(stubA, since).length, 'при достигнутом лимите запрос ушёл к модели').toBe(2);
+    expect(await itemStates(page, chatId), 'пункты после отказа не те').toEqual(['done', 'filling', 'filling']);
+  } finally {
+    await deletePrice(page, GPT_STUB);
+  }
+});
+
+test('Т07.49, Т07.20, Т07.50: ответ посреди хода не принят — ход встаёт; «Изменить и попробовать ещё раз» заменяет только его, прежнее сообщение человека и принятый ответ на месте', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const chatId = await createChatApi(page);
+  const book = await bookFor(page, chatId, m);
+  const plan = taskCall(...itemsPlan(m, 3, { materials: [{ file: book.id, scope: 'вся книга', whole: true }] }));
+  expect((await answerWith(page, chatId, `Законспектируй книгу ${m}`, [book], [[plan]])).reply.notAccepted, 'подготовка: план не принят').toEqual([]);
+  const read = (pieces: number[]) => pieces.map((i) => readPiece(book, i * PIECE));
+  // Книга не дочитана, а агент в каждой из трёх попыток говорит, что последний пункт готов.
+  const last = taskCall(...doneItem(3));
+  const run = await runFrom(
+    page,
+    chatId,
+    await begin(page, chatId, `ок ${m}`, [[taskCall(toStatus('T1', 'working')), ...read([0, 1, 2]), taskCall(...doneItem(1))], [taskCall(...doneItem(2)), last], [last], [last]]),
+  );
+  expect(run.map((x) => [x.continued ?? false, x.notAccepted, x.canRetry]), 'не принят не второй ответ или ход пошёл дальше').toEqual([[false, [], false], [true, NOT_READ, true]]);
+  expect(await itemStates(page, chatId), 'пункт, закрытый непринятым ответом, «готово» (Т07.26)').toEqual(['done', 'working', 'filling']);
+  const before = (await feedOf(page, chatId)).map((x) => x.id);
+
+  stubA.queueToolCalls([...read([3, 4, 5]), taskCall(toStatus('T1.2', 'done'))]);
+  stubA.queueToolCalls([last]);
+  const res = await sendInstead(page, chatId, run[1]!.id, `Дочитай до конца ${m}`);
+  expect(res.status, `замена не принята (${res.text.slice(0, 200)})`).toBe(202);
+  const sent = parse<Sent>(res);
+  const again = await runFrom(page, chatId, sent.agent.id);
+  expect(again.map((x) => [x.continued ?? false, x.notAccepted]), 'новая попытка не принята или агент не пошёл дальше сам').toEqual([[false, []], [true, []]]);
+  expect((await feedOf(page, chatId)).map((x) => x.id), 'заменён не только непринятый ответ').toEqual([...before.slice(0, -1), sent.person.id, ...again.map((x) => x.id)]);
+  expect((await readTask(page, chatId)).status, 'задача не «готово»').toBe('done');
 });
 
 // --- Коллега, которому нужна просто рабочая модель ---

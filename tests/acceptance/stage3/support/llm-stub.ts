@@ -59,7 +59,7 @@ export const STUB_FAILURES = {
 } as const;
 export type StubFailure = keyof typeof STUB_FAILURES;
 
-export type StubMessage = { role: string; content: unknown };
+export type StubMessage = { role: string; content: unknown; tool_call_id?: string };
 export type StubCall = {
   path: string;
   method: string;
@@ -78,6 +78,8 @@ export type StubCall = {
   /** Заглушка дописала поток до конца. */
   finished: boolean;
 };
+
+export type StubToolCall = { name: string; args: Record<string, unknown> };
 
 export type LlmStub = {
   /** Адрес для поля «адрес» подключения: http://<адрес машины для Системы>:<порт>/v1. */
@@ -114,6 +116,14 @@ export type LlmStub = {
   /** Следующий запрос ответа, в котором есть tools, получит вызов инструмента name с аргументами args (3.13).
    *  Круг с результатом инструмента (последнее сообщение — role 'tool') заглушка отвечает fastAnswer(текст результата). */
   queueToolCall(name: string, args: Record<string, unknown>): void;
+  /** То же, но несколько вызовов в одном ответе модели, по порядку (6.43); say — текст, которым модель ответит на их
+   *  результаты вместо обычного (6.59). */
+  queueToolCalls(calls: readonly StubToolCall[], say?: string): void;
+  /** Убрать вызовы, до которых дело не дошло; сколько их было (6.59). */
+  dropQueued(): number;
+  /** Действие, которое создаёт, меняет или отправляет (6.43, Т07.28): если в запросе есть инструмент task, перед вызовом
+   *  в том же ответе модель открывает задачу в один шаг и доводит её до «в работе»; нет его — вызов идёт один. */
+  queueAction(name: string, args: Record<string, unknown>): void;
   close(): Promise<void>;
 };
 
@@ -135,6 +145,18 @@ export const SUMMARY_CHARS = 4_000;
 
 /** id вызова инструмента в ответе заглушки (поле tool_calls[].id по виду OpenAI). */
 const STUB_TOOL_CALL_ID = 'call_stub_1';
+/** Вызов task, который заглушка сама ставит перед действием (queueAction). */
+export const STUB_TASK_CALL_ID = `${STUB_TOOL_CALL_ID}-task`;
+const TASK_AT_WORK: StubToolCall = {
+  name: 'task',
+  args: {
+    changes: [
+      { op: 'open', aim: 'сделать, что просит человек', deliverable: 'то, что назвал человек' },
+      { op: 'status', node: 'new', status: 'awaiting-ok' },
+      { op: 'status', node: 'new', status: 'working' },
+    ],
+  },
+};
 
 /** Что ответит FAST_MODEL на последнее сообщение человека. */
 export function fastAnswer(lastUserText: string): string {
@@ -188,7 +210,8 @@ export async function startLlmStub(): Promise<LlmStub> {
   let keysRevoked = false;
   let noKeyOk = false;
   const stepsOf = new Map<string, number>([[SLOW_MODEL, SLOW_STEPS]]);
-  const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const toolCalls: Array<{ calls: readonly StubToolCall[]; inTask: boolean; say?: string }> = [];
+  let sayNext: string | undefined;
   const known = (m: string) => (m === FAST_MODEL || m === ALT_MODEL || m === SLOW_MODEL || extra.has(m)) && !dropped.has(m);
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -257,7 +280,10 @@ export async function startLlmStub(): Promise<LlmStub> {
       const last = call.messages.at(-1);
       const queued = call.tools && call.tools.length > 0 && last?.role !== 'tool' ? toolCalls.shift() : undefined;
       if (queued) {
-        const tc = { id: STUB_TOOL_CALL_ID, type: 'function', function: { name: queued.name, arguments: JSON.stringify(queued.args) } };
+        sayNext = queued.say;
+        const callOf = (c: StubToolCall, callId: string) => ({ id: callId, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.args) } });
+        const tcs = queued.calls.map((c, i) => callOf(c, i === 0 ? STUB_TOOL_CALL_ID : `${STUB_TOOL_CALL_ID}-${i + 1}`));
+        if (queued.inTask && JSON.stringify(call.tools).includes('"task"')) tcs.unshift(callOf(TASK_AT_WORK, STUB_TASK_CALL_ID));
         const usage = { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 };
         call.finished = true;
         if (!body.stream) {
@@ -266,7 +292,7 @@ export async function startLlmStub(): Promise<LlmStub> {
             object: 'chat.completion',
             created,
             model,
-            choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [tc] }, finish_reason: 'tool_calls' }],
+            choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: tcs }, finish_reason: 'tool_calls' }],
             usage,
           });
           return;
@@ -274,7 +300,7 @@ export async function startLlmStub(): Promise<LlmStub> {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
         const chunk = (delta: Record<string, unknown>, finish: string | null) =>
           `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
-        res.write(chunk({ role: 'assistant', content: null, tool_calls: [{ index: 0, ...tc }] }, null));
+        res.write(chunk({ role: 'assistant', content: null, tool_calls: tcs.map((tc, index) => ({ index, ...tc })) }, null));
         res.write(chunk({}, 'tool_calls'));
         res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [], usage })}\n\n`);
         res.write('data: [DONE]\n\n');
@@ -283,6 +309,8 @@ export async function startLlmStub(): Promise<LlmStub> {
       }
       const lastUser = last?.role === 'tool' ? last : [...call.messages].reverse().find((m) => m.role === 'user');
       const summary = isSummary(call);
+      const say = last?.role === 'tool' ? sayNext : undefined;
+      if (say !== undefined) sayNext = undefined;
       const cut = failing === 'no-finish';
       const slowSteps = stepsOf.get(model);
       const pieces = cut
@@ -290,7 +318,7 @@ export async function startLlmStub(): Promise<LlmStub> {
         : summary
           ? messageText(lastUser?.content).slice(0, SUMMARY_CHARS).match(/.{1,8}/gsu) ?? ['']
           : slowSteps === undefined
-          ? fastAnswer(messageText(lastUser?.content)).match(/.{1,8}/gsu) ?? ['']
+          ? (say ?? fastAnswer(messageText(lastUser?.content))).match(/.{1,8}/gsu) ?? ['']
           : Array.from({ length: slowSteps }, (_, i) => `слово ${i + 1} `);
       const usage = { prompt_tokens: 10, completion_tokens: pieces.length, total_tokens: 10 + pieces.length };
       if (!body.stream) {
@@ -381,7 +409,14 @@ export async function startLlmStub(): Promise<LlmStub> {
       finishReason = reason ?? 'stop';
     },
     queueToolCall: (name, args) => {
-      toolCalls.push({ name, args });
+      toolCalls.push({ calls: [{ name, args }], inTask: false });
+    },
+    queueToolCalls: (list, say) => {
+      toolCalls.push({ calls: list, inTask: false, ...(say !== undefined ? { say } : {}) });
+    },
+    dropQueued: () => toolCalls.splice(0).length,
+    queueAction: (name, args) => {
+      toolCalls.push({ calls: [{ name, args }], inTask: true });
     },
     close: () =>
       new Promise<void>((resolve) => {
