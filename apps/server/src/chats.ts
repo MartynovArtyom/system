@@ -344,6 +344,9 @@ export const FLUSH_MS = 2_000;
 export const WATCH_GRACE_MS = 5_000;
 /** Сколько закончившийся ответ ещё держится в памяти для запросов «что нового». */
 export const KEEP_FINISHED_MS = 60_000;
+/** Сколько отправка ждёт записи прошлого ответа чата (3.24); из них SAVE_GRACE_MS — пока он сам дойдёт до записи. */
+export const SAVE_WAIT_MS = 10_000;
+const SAVE_GRACE_MS = 1_000;
 
 // ---- Ход ответа в памяти ----
 
@@ -395,7 +398,13 @@ interface Run {
   agentsMade: number;
   lastWrite: number;
   flushTimer: ReturnType<typeof setTimeout> | undefined;
-  writing: Promise<void>;
+  writing: Promise<unknown>;
+  /** Поток закрыт, дальше — запись итога. */
+  readonly ended: Promise<void>;
+  readonly markEnded: () => void;
+  /** Итог для базы и его запись: идёт или прошла. */
+  finalPatch: Parameters<Chats['updateMessage']>[2] | undefined;
+  saving: Promise<boolean> | undefined;
 }
 
 const cutOf = (finish: FinishReason | undefined): MessageCut | null => (finish === 'max-units' ? 'length' : finish === 'filter' ? 'filter' : null);
@@ -478,6 +487,7 @@ export interface ChatRoutesOptions {
   /** Подмена времён ожидания — только модульные тесты. */
   readonly pollWaitMs?: number;
   readonly flushMs?: number;
+  readonly saveWaitMs?: number;
 }
 
 export interface ChatRoutes {
@@ -607,6 +617,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   const now = options.now ?? Date.now;
   const pollWaitMs = options.pollWaitMs ?? POLL_WAIT_MS;
   const flushMs = options.flushMs ?? FLUSH_MS;
+  const saveWaitMs = options.saveWaitMs ?? SAVE_WAIT_MS;
   const sendLimit = new RateLimiter(CHAT_LIMITS.send, now);
   // Новые агенты (3.14): 10 в час на человека — и инструментом в чате, и адресом.
   const agentCreateLimit = new RateLimiter(RULES.agentCreate, now);
@@ -619,6 +630,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   const busyChats = new Map<string, string>();
   /** Человек → число идущих ответов (с учётом резерва). */
   const runningOf = new Map<string, number>();
+  /** Закончившийся ответ чата, которого ещё нет в базе: следующая отправка его ждёт (3.24). */
+  const unsaved = new Map<string, Run>();
   const waitingOf = new Map<string, number>();
   const active = new Set<Promise<void>>();
 
@@ -744,17 +757,23 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
 
   // ---- Запись идущего ответа в базу: не чаще раза в flushMs и один раз в конце ----
 
-  function write(run: Run, patch: Parameters<Chats['updateMessage']>[2]): Promise<void> {
+  /** true — записано (или правки больше некому ждать: сообщение уже закончено либо чат удалён). */
+  function write(run: Run, patch: Parameters<Chats['updateMessage']>[2]): Promise<boolean> {
     run.lastWrite = now();
-    run.writing = run.writing
+    const done = run.writing
       .then(async () => {
         const r = await store().updateMessage(run.owner, run.messageId, patch);
         // Не записалось (например, хранилище заперли на ходу): в памяти ответ цел, после перезапуска сообщение
         // получит interrupted. Текст ответа в лог не пишется.
         if (!r.ok) console.error(`чат: запись ответа не прошла (${r.error})`);
+        return r.ok || r.error === 'finished' || r.error === 'not-found';
       })
-      .catch((err: unknown) => console.error(`чат: запись ответа оборвалась (${String(codeOf(err) ?? 'ошибка')})`));
-    return run.writing;
+      .catch((err: unknown) => {
+        console.error(`чат: запись ответа оборвалась (${String(codeOf(err) ?? 'ошибка')})`);
+        return false;
+      });
+    run.writing = done;
+    return done;
   }
 
   function scheduleFlush(run: Run): void {
@@ -770,41 +789,85 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     for (const w of [...run.waiters]) w();
   }
 
-  /** Конец ответа: состояние в памяти, разбудить ждущих, освободить чат. Запись в базу — finish(). */
+  /** Конец ответа: состояние в памяти, разбудить ждущих, освободить чат. Запись в базу — save(). */
   function settle(run: Run, status: Exclude<MessageStatus, 'streaming'>, reason: ErrorReason | null): void {
     if (run.status !== 'streaming') return;
     run.status = status;
     run.errorReason = reason;
     run.watched = run.watching > 0 || now() - run.seenAt <= WATCH_GRACE_MS;
+    unsaved.set(run.chatId, run);
     if (busyChats.get(run.chatId) === run.messageId) busyChats.delete(run.chatId);
     inc(runningOf, run.owner.id, -1);
     notify(run);
   }
 
-  async function finish(run: Run): Promise<void> {
+  /** Итог ответа в базу. Повторный вызов ждёт ту же запись; не прошла — следующий вызов пишет то же ещё раз. */
+  function save(run: Run): Promise<boolean> {
+    if (run.saving !== undefined) return run.saving;
     if (run.flushTimer !== undefined) {
       clearTimeout(run.flushTimer);
       run.flushTimer = undefined;
     }
-    // Итоговые части поставщика берутся, только если их текст совпадает с показанным в последнем круге (иначе —
-    // показанный текст); впереди — транскрипт прошлых кругов инструмента (3.13).
-    const shown = run.text.slice(run.roundStart);
-    const tail = run.finalParts !== undefined && textOf(run.finalParts) === shown ? run.finalParts : partsOf(shown);
-    const parts = [...run.transcript, ...tail];
-    run.finalParts = parts;
-    await write(run, {
-      parts,
-      status: run.status,
-      seen: run.watched,
-      ...(run.errorReason !== null ? { errorReason: run.errorReason } : {}),
-      ...(run.usage !== undefined ? { usage: run.usage } : {}),
-      ...(run.cut !== null ? { outcome: { cut: run.cut } } : run.limit !== null ? { outcome: { limit: run.limit } } : {}),
+    if (run.finalPatch === undefined) {
+      // Итоговые части поставщика берутся, только если их текст совпадает с показанным в последнем круге (иначе —
+      // показанный текст); впереди — транскрипт прошлых кругов инструмента (3.13).
+      const shown = run.text.slice(run.roundStart);
+      const tail = run.finalParts !== undefined && textOf(run.finalParts) === shown ? run.finalParts : partsOf(shown);
+      const parts = [...run.transcript, ...tail];
+      run.finalParts = parts;
+      run.finalPatch = {
+        parts,
+        status: run.status,
+        seen: run.watched,
+        ...(run.errorReason !== null ? { errorReason: run.errorReason } : {}),
+        ...(run.usage !== undefined ? { usage: run.usage } : {}),
+        ...(run.cut !== null ? { outcome: { cut: run.cut } } : run.limit !== null ? { outcome: { limit: run.limit } } : {}),
+      };
+    }
+    run.saving = write(run, run.finalPatch).then((saved) => {
+      if (!saved) run.saving = undefined;
+      else if (unsaved.get(run.chatId) === run) unsaved.delete(run.chatId);
+      return saved;
     });
+    return run.saving;
+  }
+
+  /**
+   * Дождаться, пока прошлый ответ чата окажется в базе (3.24, #256 7976557609): чат освобождается раньше записи, и
+   * отправка сразу после конца ответа прочитала бы историю без него. Остановленный ответ мог ещё не дойти до записи (его
+   * поток закрывается) — тогда пишем сами. Не записался за saveWaitMs и со второй попытки — 503: запрос к модели с дырой
+   * в истории хуже отказа.
+   */
+  async function previousSaved(chatId: string): Promise<void> {
+    const run = unsaved.get(chatId);
+    if (run === undefined) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<false>((r) => {
+      timer = setTimeout(() => r(false), saveWaitMs);
+    });
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    const started = new Promise<void>((r) => {
+      grace = setTimeout(r, Math.min(SAVE_GRACE_MS, saveWaitMs / 2));
+    });
+    try {
+      if (run.saving === undefined) await Promise.race([run.ended, started]);
+      const saved = await Promise.race([save(run).then((first) => first || save(run)), late]);
+      if (!saved) throw new HttpError(503, { error: 'unavailable' });
+    } finally {
+      clearTimeout(timer);
+      clearTimeout(grace);
+    }
+  }
+
+  async function finish(run: Run): Promise<boolean> {
+    run.markEnded();
+    const saved = await save(run);
     await tellFinished(run);
     await recordSpend(run);
     setTimeout(() => {
       if (runs.get(run.messageId) === run) runs.delete(run.messageId);
     }, KEEP_FINISHED_MS).unref();
+    return saved;
   }
 
   /**
@@ -975,8 +1038,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       if (run.abort.signal.aborted) settle(run, 'stopped', null);
       else settle(run, 'error', 'other');
     }
-    await finish(run);
-    if (run.status === 'done') await summarizeAfter(run);
+    // Ответ не записан — пересказ по базе вышел бы без него.
+    if ((await finish(run)) && run.status === 'done') await summarizeAfter(run);
   }
 
   // ---- Пересказ длинного чата (3.13, Т05.06; правка 1 решения 7926566815: после ответа, запасной путь — перед) ----
@@ -1271,6 +1334,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       // Подсказка агента и ключ расшифровываются до сохранения: при запертом хранилище ничего не пишется (423).
       const agentPrompt = agent?.hasPrompt ? ok(await s.agentPrompt(actor, agent.id)) : null;
       const call = await models().open(actor, picked.target);
+      await previousSaved(chat.id);
       const page = ok(await s.readMessages(actor, chat.id, { limit: CHAT_LIMITS.historyMax }));
       const person = ok(await s.appendMessage(actor, chat.id, { role: 'person', status: 'done', parts: personParts }));
       const agentMsg = ok(
@@ -1282,6 +1346,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         }),
       );
 
+      let markEnded = (): void => undefined;
+      const ended = new Promise<void>((r) => {
+        markEnded = r;
+      });
       const run: Run = {
         messageId: agentMsg.id,
         chatId: chat.id,
@@ -1313,6 +1381,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         lastWrite: now(),
         flushTimer: undefined,
         writing: Promise.resolve(),
+        ended,
+        markEnded: () => markEnded(),
+        finalPatch: undefined,
+        saving: undefined,
       };
       runs.set(run.messageId, run);
       busyChats.set(chat.id, run.messageId);

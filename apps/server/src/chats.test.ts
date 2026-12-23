@@ -806,6 +806,103 @@ describe('Т05.24: стоп', () => {
   });
 });
 
+describe('отправка сразу после конца ответа: прошлый ответ не выпадает из запроса (3.24, #256 7976557609)', () => {
+  /** Запись итога в базу: fails раз отказ, затем пауза ms (бесконечность — не заканчивается). */
+  function slowSave(ms: number, fails = 0): { tries: number } {
+    const state = { tries: 0 };
+    const real = store.updateMessage.bind(store);
+    store.updateMessage = async (actor, id, patch) => {
+      if (patch.status !== undefined) {
+        state.tries += 1;
+        if (state.tries <= fails) throw new Error('нет базы');
+        await (ms === Infinity ? new Promise(() => undefined) : sleep(ms));
+      }
+      return real(actor, id, patch);
+    };
+    return state;
+  }
+  const said = (r: ModelRequest): string[] => r.messages.map((m) => m.parts.map((p) => (p.type === 'text' ? p.text : '')).join(''));
+  const restart = async (saveWaitMs: number): Promise<void> => {
+    await new Promise<void>((r) => server.close(() => r()));
+    chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, pollWaitMs: POLL_MS, flushMs: FLUSH_MS, saveWaitMs });
+    server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  };
+
+  it('база пишет медленно: отправка ждёт запись, модель видит свой последний ответ', async () => {
+    const chatId = await newChat();
+    slowSave(150);
+    await readAll(chatId, (await send(chatId, 'первый')).agent.id);
+    // Человек уже видит ответ, а в базе он ещё идёт.
+    expect(must(store.messages.find((m) => m.role === 'agent')).status).toBe('streaming');
+    await readAll(chatId, (await send(chatId, 'второй')).agent.id);
+    expect(said(must(models.requests[1]))).toEqual(['первый', 'Привет!', 'второй']);
+  });
+
+  it('первая запись не прошла — отправка пишет ответ ещё раз и идёт с полной историей', async () => {
+    const chatId = await newChat();
+    const saves = slowSave(0, 1);
+    await readAll(chatId, (await send(chatId, 'первый')).agent.id);
+    await chats.idle();
+    await readAll(chatId, (await send(chatId, 'второй')).agent.id);
+    expect(saves.tries).toBeGreaterThanOrEqual(2);
+    expect(said(must(models.requests[1]))).toEqual(['первый', 'Привет!', 'второй']);
+  });
+
+  it('запись не проходит вовсе — 503 unavailable: ничего не сохранено, к модели не ушло, чат не занят', async () => {
+    const chatId = await newChat();
+    slowSave(0, Infinity);
+    await readAll(chatId, (await send(chatId, 'первый')).agent.id);
+    await chats.idle();
+    for (let i = 0; i < 2; i += 1) {
+      const r = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'второй' });
+      expect([r.status, await r.json()]).toEqual([503, { error: 'unavailable' }]);
+    }
+    expect(store.messages.filter((m) => m.role === 'person')).toHaveLength(1);
+    expect(models.requests).toHaveLength(1);
+  });
+
+  it('запись не заканчивается — ждём не дольше предела, затем 503', async () => {
+    await restart(80);
+    const chatId = await newChat();
+    slowSave(Infinity);
+    await readAll(chatId, (await send(chatId, 'первый')).agent.id);
+    const t0 = Date.now();
+    const r = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'второй' });
+    expect([r.status, await r.json()]).toEqual([503, { error: 'unavailable' }]);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(70);
+    expect(models.requests).toHaveLength(1);
+    // Эти ответы не закончатся никогда: следующий тест берёт свежий экземпляр.
+    chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models });
+  });
+
+  it('стоп, а поток поставщика ещё не закрыт: сказанное записано отправкой и видно модели', async () => {
+    await restart(400);
+    const chatId = await newChat();
+    let release = (): void => undefined;
+    const held = new Promise<void>((r) => (release = r));
+    const open = models.open.bind(models);
+    models.open = async (...args) => {
+      const call = await open(...args);
+      return async function* (request, signal) {
+        for await (const ev of call(request, signal)) {
+          yield ev;
+          if (ev.type === 'text' && models.requests.length === 1) await held;
+        }
+      };
+    };
+    const first = await send(chatId, 'первый');
+    await poll(chatId, first.agent.id, 0);
+    expect((await post(ALICE, `/api/chats/${chatId}/stop`)).status).toBe(200);
+    await readAll(chatId, (await send(chatId, 'второй')).agent.id);
+    expect(said(must(models.requests[1]))).toEqual(['первый', 'При', 'второй']);
+    release();
+    await chats.idle();
+    expect(must(store.messages.find((m) => m.id === first.agent.id)).status).toBe('stopped');
+  });
+});
+
 describe('Т05.05: «что нового» и продолжение после перезагрузки', () => {
   it('пустой запрос ждёт и отвечает пустым; новый кусок приходит сразу', async () => {
     models.delayMs = POLL_MS * 2;
