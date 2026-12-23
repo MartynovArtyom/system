@@ -6,14 +6,15 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { securityRecipients } from './access.js';
+import { openText, type FileTextState } from './base.js';
 import { isUuid, type FieldChange, type Journal, type JournalActor } from './journal.js';
 import { notifySystem } from './notifications.js';
 import { KeysUnavailableError, openSealedNames, type PersonalKeys } from './personal-key.js';
-import { MAX_TITLE, opens, titleVisible } from './things.js';
+import { MAX_TITLE, opens, placeThing, titleVisible, type ThingError } from './things.js';
 
 export const FILE_STATES = ['checking', 'ready', 'quarantined'] as const;
 export type FileState = (typeof FILE_STATES)[number];
-export const FILE_SOURCES = ['chat-upload', 'agent', 'connector'] as const;
+export const FILE_SOURCES = ['chat-upload', 'base-upload', 'agent', 'connector'] as const;
 export type FileSource = (typeof FILE_SOURCES)[number];
 
 /** За что файл закрыт (Т17.22): программа под видом документа, документ с макросом, известный вирус. */
@@ -50,10 +51,18 @@ export interface StoredFile {
   readonly createdAt: Date;
 }
 
+/** Куда кладут файл, загруженный прямо в базу; не сказано — решают категории роли (Т11.18, Т16.40). */
+export interface UploadPlace {
+  readonly visibility?: unknown;
+  readonly categoryIds?: unknown;
+}
+
 /** Разрешение на загрузку: выдано до приёма байтов. key — ключ байтов личного файла, null — писать как есть. */
 export interface UploadTicket {
   readonly id: string;
-  readonly chatId: string;
+  /** null — прямо в базу (5.6): place — что человек сказал о видимости и категориях. */
+  readonly chatId: string | null;
+  readonly place: UploadPlace | null;
   readonly name: string;
   readonly key: Buffer | null;
   readonly sealedKey: Buffer | null;
@@ -83,7 +92,13 @@ export interface UncheckedFile {
   readonly createdAt: Date;
 }
 
-export type FileError = 'not-found' | 'forbidden' | 'bad-name' | 'no-space' | 'files-not-here';
+/** state — как у карточки базы: truncated — в text только начало; pending — файл ещё не разобран. */
+export interface FileText {
+  readonly state: FileTextState | 'pending';
+  readonly text: string | null;
+}
+
+export type FileError = 'not-found' | 'forbidden' | 'bad-name' | 'no-space' | 'files-not-here' | 'upload-forbidden' | 'bad-visibility' | 'bad-category';
 export type FileResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: FileError };
 
 export interface Files {
@@ -93,6 +108,11 @@ export interface Files {
    * запертом хранилище — ошибки шва 2.4 ещё до приёма байтов.
    */
   beginUpload(actor: JournalActor, chatId: string, name: unknown): Promise<FileResult<UploadTicket>>;
+  /**
+   * Можно ли грузить прямо в базу (Т16.09, карточка 5.6): право роли на загрузку файлов (Т11.17), названные видимость и
+   * категории. То же проверяется ещё раз при записи: за время приёма байтов право могли снять.
+   */
+  beginBaseUpload(actor: JournalActor, name: unknown, place: UploadPlace): Promise<FileResult<UploadTicket>>;
   /**
    * Байты лежат на месте — записать файл в состоянии checking, с журналом file.uploaded одной транзакцией. Неличный
    * получает видимость, категории и доступ чата на этот момент. Больше общего предела — no-space.
@@ -127,6 +147,11 @@ export interface Files {
   get(actor: JournalActor, id: string): Promise<FileResult<StoredFile>>;
   /** Файл и ключ байтов — для отдачи; права как у get. Журнала здесь нет: его пишет recordDownload. */
   access(actor: JournalActor, id: string): Promise<FileResult<FileAccess>>;
+  /**
+   * Извлечённый текст файла (карточка 5.6, для читалки #279). Право и хранилище — как у access, журнал file.downloaded —
+   * до выдачи текста. Текста нет (pending, none) — отдавать нечего, и записи нет.
+   */
+  text(actor: JournalActor, id: string): Promise<FileResult<FileText>>;
   /** Запись «скачан или показан»; не записалось — ошибка, байты не отдаются. */
   recordDownload(actor: JournalActor, file: StoredFile): Promise<void>;
   /** Удалить: автор или Мастер (личный — только автор). Файл пропадает у всех, байты остаются (стирание — этап 10). */
@@ -177,6 +202,12 @@ export function cleanFileName(v: unknown): string | null {
 export async function listFileIds(q: pg.Pool | pg.PoolClient): Promise<string[]> {
   const r = await q.query<{ id: string }>(`SELECT "id" FROM "file" WHERE "state" = 'ready' ORDER BY "id"`);
   return r.rows.map((x) => x.id);
+}
+
+/** Отказ вещи словами файла; прочие причины у загрузки файла не бывают. */
+function placeError(error: ThingError): FileError {
+  if (error === 'upload-forbidden' || error === 'bad-visibility' || error === 'bad-category' || error === 'forbidden') return error;
+  throw new Error(`файл: неожиданный отказ ${error}`);
 }
 
 /** Замок учёта места: две загрузки разом не проходят общий предел обе. */
@@ -276,6 +307,40 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     });
   }
 
+  /** Запись файла, загруженного прямо в базу: место — по тем же правилам, что у вещи без байтов (things.ts). */
+  async function registerInBase(client: pg.PoolClient, actor: JournalActor, ticket: UploadTicket, stored: { readonly sizeBytes: number; readonly mime: string }): Promise<FileResult<StoredFile>> {
+    const placed = await placeThing(client, actor.id, 'file', ticket.place ?? {});
+    if (!placed.ok) return { ok: false, error: placeError(placed.error) };
+    const t = await client.query<{ createdAt: Date }>(
+      `INSERT INTO "thing" ("id", "kind", "title", "authorId", "type", "subtype", "visibility", "personalOrigin")
+       VALUES ($1, 'file', $2, $3, 'file', NULL, $4, false) RETURNING "createdAt"`,
+      [ticket.id, ticket.name, actor.id, placed.value.visibility],
+    );
+    const createdAt = t.rows[0]?.createdAt;
+    if (createdAt === undefined) throw new Error('файл: база не вернула запись');
+    await client.query('INSERT INTO "thing_category" ("thingId", "categoryId") SELECT $1, unnest($2::uuid[])', [ticket.id, placed.value.categoryIds]);
+    await client.query(`INSERT INTO "file" ("id", "source", "sizeBytes", "mime", "formatVersion") VALUES ($1, 'base-upload', $2, $3, $4)`, [
+      ticket.id,
+      stored.sizeBytes,
+      stored.mime,
+      FILE_FORMAT_VERSION,
+    ]);
+    const file: StoredFile = {
+      id: ticket.id,
+      name: ticket.name,
+      authorId: actor.id,
+      source: 'base-upload',
+      chatId: null,
+      sizeBytes: stored.sizeBytes,
+      mime: stored.mime,
+      state: 'checking',
+      personal: false,
+      createdAt,
+    };
+    await record('file.uploaded', actor, file);
+    return { ok: true, value: file };
+  }
+
   return {
     async beginUpload(actor, chatId, rawName) {
       const chat = await ownChat(pool, actor, chatId);
@@ -284,18 +349,28 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       const name = cleanFileName(rawName);
       if (name === null) return { ok: false, error: 'bad-name' };
       const id = randomUUID();
-      if (!chat.personal) return { ok: true, value: { id, chatId: chat.id, name, key: null, sealedKey: null, nameSealed: null } };
+      if (!chat.personal) return { ok: true, value: { id, chatId: chat.id, place: null, name, key: null, sealedKey: null, nameSealed: null } };
       if (!keys) throw new KeysUnavailableError('не подключено');
       const key = randomBytes(32);
       const sealedKey = Buffer.from(await keys.encryptPersonal(actor.id, new Uint8Array(key)));
       const nameSealed = Buffer.from(await keys.encryptPersonal(actor.id, new Uint8Array(Buffer.from(JSON.stringify(name), 'utf8'))));
-      return { ok: true, value: { id, chatId: chat.id, name, key, sealedKey, nameSealed } };
+      return { ok: true, value: { id, chatId: chat.id, place: null, name, key, sealedKey, nameSealed } };
+    },
+
+    async beginBaseUpload(actor, rawName, place) {
+      if (!isUuid(actor.id)) return { ok: false, error: 'not-found' };
+      const name = cleanFileName(rawName);
+      if (name === null) return { ok: false, error: 'bad-name' };
+      const placed = await inTransaction((client) => placeThing(client, actor.id, 'file', place));
+      if (!placed.ok) return { ok: false, error: placeError(placed.error) };
+      return { ok: true, value: { id: randomUUID(), chatId: null, place, name, key: null, sealedKey: null, nameSealed: null } };
     },
 
     async register(actor, ticket, stored) {
       return inTransaction(async (client): Promise<FileResult<StoredFile>> => {
         await client.query('SELECT pg_advisory_xact_lock($1)', [SPACE_LOCK]);
         if ((await usedBytes(client)) + stored.sizeBytes > FILE_LIMITS.totalMax) return { ok: false, error: 'no-space' };
+        if (ticket.chatId === null) return registerInBase(client, actor, ticket, stored);
         const chat = await ownChat(client, actor, ticket.chatId, true);
         // Чат не меняет вида (личный или нет); если разошлось с выданным разрешением, байты записаны не так.
         if (!chat || chat.personal !== (ticket.key !== null)) return { ok: false, error: 'not-found' };
@@ -445,6 +520,29 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       if (row.sealedKey === null) return { ok: true, value: { file, key: null } };
       if (!keys) throw new KeysUnavailableError('не подключено');
       return { ok: true, value: { file, key: Buffer.from(await keys.decryptPersonal(actor.id, new Uint8Array(row.sealedKey))) } };
+    },
+
+    async text(actor, id) {
+      const r = await one(pool, actor, id);
+      if (!r.ok) return r;
+      const row = r.value;
+      // Ключ — до чтения состояния: при запертом хранилище о личном файле не говорится ничего, как у содержимого.
+      let key: Buffer | null = null;
+      if (row.sealedKey !== null) {
+        if (!keys) throw new KeysUnavailableError('не подключено');
+        key = Buffer.from(await keys.decryptPersonal(actor.id, new Uint8Array(row.sealedKey)));
+      }
+      const x = (
+        await pool.query<{ state: FileTextState; text: string | null; textSealed: Buffer | null }>(
+          'SELECT "state", "text", "textSealed" FROM "file_text" WHERE "id" = $1',
+          [row.id],
+        )
+      ).rows[0];
+      if (x === undefined) return { ok: true, value: { state: 'pending', text: null } };
+      const text = x.textSealed !== null && key !== null ? openText(x.textSealed, key, row.id) : x.text;
+      if (text === null) return { ok: true, value: { state: 'none', text: null } };
+      await record('file.downloaded', actor, toFile(row, row.title));
+      return { ok: true, value: { state: x.state, text } };
     },
 
     recordDownload: (actor, file) => record('file.downloaded', actor, file),
