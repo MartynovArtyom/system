@@ -198,12 +198,27 @@ export interface MessageLimit {
   readonly resetsAt: string;
 }
 
-/** Итог ответа сверх статуса (3.24): cut — у законченного, limit — у отказа limit-reached, filesNotSent — у любого закончившегося. */
+/**
+ * Почему модель не получила содержимое файла (5.18, Т16.53, договор #326 7983768417): kind — тип не берёт её поставщик; kind-any — никакой;
+ * too-large — больше предела; no-room — не вошёл вместе с другими; no-tools — большой текст, а инструментов чтения у модели нет;
+ * unavailable — Система не прочитала файл.
+ */
+export const FILE_UNREAD_REASONS = ['kind', 'kind-any', 'too-large', 'no-room', 'no-tools', 'unavailable'] as const;
+export type FileUnreadReason = (typeof FILE_UNREAD_REASONS)[number];
+
+export interface FileUnread {
+  readonly fileId: string;
+  readonly reason: FileUnreadReason;
+}
+
+/** Итог ответа сверх статуса (3.24): cut — у законченного, limit — у отказа limit-reached, filesNotSent и filesUnread — у любого закончившегося. */
 export interface MessageOutcome {
   readonly cut?: MessageCut;
   readonly limit?: MessageLimit;
   /** Файлы, которые поставщик не принял: ответ получен без них (5.4). */
   readonly filesNotSent?: readonly string[];
+  /** Файлы сообщения человека, содержимого которых модель не получила (5.18). */
+  readonly filesUnread?: readonly FileUnread[];
 }
 
 export interface NewMessage {
@@ -492,19 +507,22 @@ function parseUsage(v: unknown): Usage | null {
   return { input, output, extra: extra as { [key: string]: JsonValue } | null };
 }
 
-/** Файлов в filesNotSent: с запасом к пределу вложений одного запроса. */
+/** Файлов в filesNotSent и в filesUnread: с запасом к пределу вложений одного запроса. */
 const NOT_SENT_MAX = 50;
 
 /** Итог ответа: только известные поля; пустой — null в значении, негодный — undefined. */
 function parseOutcome(v: unknown): MessageOutcome | null | undefined {
-  if (!isObject(v) || !onlyKeys(v, ['cut', 'limit', 'filesNotSent'])) return undefined;
-  const { cut, limit, filesNotSent } = v;
+  if (!isObject(v) || !onlyKeys(v, ['cut', 'limit', 'filesNotSent', 'filesUnread'])) return undefined;
+  const { cut, limit, filesNotSent, filesUnread } = v;
   if (cut !== undefined && !has(MESSAGE_CUTS, cut)) return undefined;
   if (limit !== undefined && !isLimit(limit)) return undefined;
   if (filesNotSent !== undefined && !(Array.isArray(filesNotSent) && filesNotSent.length >= 1 && filesNotSent.length <= NOT_SENT_MAX && filesNotSent.every((x) => typeof x === 'string' && isUuid(x)))) return undefined;
-  if (cut === undefined && limit === undefined && filesNotSent === undefined) return null;
-  return { ...(cut !== undefined ? { cut } : {}), ...(limit !== undefined ? { limit } : {}), ...(filesNotSent !== undefined ? { filesNotSent: filesNotSent as string[] } : {}) };
+  if (filesUnread !== undefined && !(Array.isArray(filesUnread) && filesUnread.length >= 1 && filesUnread.length <= NOT_SENT_MAX && filesUnread.every(isFileUnread))) return undefined;
+  if (cut === undefined && limit === undefined && filesNotSent === undefined && filesUnread === undefined) return null;
+  return { ...(cut !== undefined ? { cut } : {}), ...(limit !== undefined ? { limit } : {}), ...(filesNotSent !== undefined ? { filesNotSent: filesNotSent as string[] } : {}), ...(filesUnread !== undefined ? { filesUnread: filesUnread as FileUnread[] } : {}) };
 }
+
+const isFileUnread = (v: unknown): v is FileUnread => isObject(v) && onlyKeys(v, ['fileId', 'reason']) && typeof v['fileId'] === 'string' && isUuid(v['fileId']) && has(FILE_UNREAD_REASONS, v['reason']);
 
 const isSum = (v: unknown): boolean => v === null || (typeof v === 'number' && Number.isFinite(v) && v >= 0);
 

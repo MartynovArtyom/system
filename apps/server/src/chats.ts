@@ -17,6 +17,7 @@ import {
   type ChatMessage,
   type ChatResult,
   type FilePart,
+  type FileUnread,
   type Chats,
   type JournalActor,
   type JobQueue,
@@ -37,7 +38,7 @@ import {
 } from '@system/db';
 import { attachmentsRefused, isModelError, type FinishReason, type ModelMessage, type ToolSpec, type Usage as ModelUsage } from '@system/models';
 import type { WhoAmI } from './auth.js';
-import type { ChatFiles } from './files.js';
+import { UPLOAD_LIMITS, type ChatFiles } from './files.js';
 import { HttpError, readJson, seamThrown, sendJson } from './http.js';
 import { limitJson, type LlmService } from './llm-connections.js';
 import {
@@ -62,7 +63,7 @@ import {
 import { agentsCreatedOf, CREATE_AGENT, CREATE_AGENT_TOOL, ONE_PER_ANSWER, runCreateAgent, toolsText } from './agents.js';
 import { takeNotificationsLimit } from './notifications.js';
 import { attachedFile, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_READABLE, buildRequest, buildSummaryRequest, escapeSlot, modelFamily, modelHasTools, type PromptSlots, type RequestPart } from './prompt.js';
-import { attachedIds, attachmentChars, isAttachment, partsWithFiles, withoutAttachments, type AttachmentPart, type PlacedFile } from './attachments.js';
+import { attachedIds, attachmentChars, isAttachment, partsWithFiles, unreadFiles, withoutAttachments, type AttachmentPart, type PlacedFile } from './attachments.js';
 import { badFileCall, FILE_TOOLS, parseFileCall, READ_FILE, READ_FILE_TOOL, SEARCH_FILE, SEARCH_FILE_TOOL } from './file-tools.js';
 import { TEXTUAL } from './file-type.js';
 import { RateLimiter, RULES, type RateRule } from './rate-limit.js';
@@ -416,6 +417,8 @@ interface Run {
   fileChars: number;
   /** Файлы, которые поставщик не принял: запрос повторён без них (5.4). */
   filesNotSent: readonly string[];
+  /** Файлы сообщения, содержимого которых модель не получила (5.18). */
+  filesUnread: readonly FileUnread[];
   lastWrite: number;
   flushTimer: ReturnType<typeof setTimeout> | undefined;
   writing: Promise<unknown>;
@@ -442,6 +445,7 @@ function outcomeOf(run: Run): { outcome?: MessageOutcome } {
     ...(run.cut !== null ? { cut: run.cut } : {}),
     ...(run.limit !== null ? { limit: run.limit } : {}),
     ...(run.filesNotSent.length > 0 ? { filesNotSent: run.filesNotSent } : {}),
+    ...(run.filesUnread.length > 0 ? { filesUnread: run.filesUnread } : {}),
   };
   return Object.keys(outcome).length > 0 ? { outcome } : {};
 }
@@ -813,6 +817,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       limit: !own ? null : run ? run.limit : (m.outcome?.limit ?? null),
       // Файлы, которые модель не приняла: ответ дан без них (5.4). Файлы владельца читающему не показываем.
       filesNotSent: !own ? [] : run ? run.filesNotSent : (m.outcome?.filesNotSent ?? []),
+      // Файлы сообщения, содержимого которых модель не получила, и почему (5.18).
+      filesUnread: !own ? [] : run ? run.filesUnread : (m.outcome?.filesUnread ?? []),
       parts,
       position: run ? run.text.length : textOf(parts).length,
       provider: m.responder.provider,
@@ -1205,7 +1211,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     target: ModelTarget | null,
     latest: readonly FilePart[] = [],
     latestText = '',
-  ): Promise<{ items: HistoryItem[]; latest: MessageBody }> {
+  ): Promise<{ items: HistoryItem[]; latest: MessageBody; unread: FileUnread[] }> {
     // Запрос пересказа экранирует сам (buildSummaryRequest): здесь текст как есть, иначе знаки удвоились бы.
     const escape = target === null ? (t: string): string => t : escaperOf(target);
     const readable = target !== null && modelHasTools(target.provider, target.model);
@@ -1234,7 +1240,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     };
     const head = bodyOf(latest, latestText);
     const items = used.map((m) => ({ seq: m.seq, role: m.role, ...bodyOf(filesOf(m.parts), textOf(m.parts)) })).reverse();
-    return { items, latest: head };
+    const unread = target === null || !options.files ? [] : unreadFiles(latest, target.provider, readable, { texts, attached }, { file: UPLOAD_LIMITS.modelFileChars, total: UPLOAD_LIMITS.modelTotalChars });
+    return { items, latest: head, unread };
   }
 
   /**
@@ -1472,6 +1479,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const memory = options.memory;
     const slots: { -readonly [K in keyof PromptSlots]: PromptSlots[K] } = {};
     const expanded = await historyItems(run.owner, input.chat.id, input.page, run.target, input.files, input.text);
+    run.filesUnread = expanded.unread;
     const full = expanded.items;
     let history: readonly HistoryItem[] = full;
     let tools: readonly ToolSpec[] | undefined;
@@ -1642,6 +1650,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         agentsMade: 0,
         fileChars: 0,
         filesNotSent: [],
+        filesUnread: [],
         lastWrite: now(),
         flushTimer: undefined,
         writing: Promise.resolve(),
@@ -1686,6 +1695,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     cut: MessageCut | null;
     limit: MessageLimit | null;
     filesNotSent: readonly string[];
+    filesUnread: readonly FileUnread[];
     provider: string | null;
     model: string | null;
   }
@@ -1700,6 +1710,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       cut: v.cut,
       limit: v.limit,
       filesNotSent: v.filesNotSent,
+      filesUnread: v.filesUnread,
       provider: v.provider,
       model: v.model,
       reset,
@@ -1722,10 +1733,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const m = ok(await store().getMessage(actor, chatId, messageId));
       const chat = ok(await store().getChat(actor, chatId));
       if (chat.ownerId !== actor.id) throw new HttpError(404, NOT_FOUND);
-      sendJson(res, 200, updateJson({ text: textOf(m.parts), status: m.status, errorReason: m.errorReason, cut: m.outcome?.cut ?? null, limit: m.outcome?.limit ?? null, filesNotSent: m.outcome?.filesNotSent ?? [], provider: m.responder.provider, model: m.responder.model }, after));
+      sendJson(res, 200, updateJson({ text: textOf(m.parts), status: m.status, errorReason: m.errorReason, cut: m.outcome?.cut ?? null, limit: m.outcome?.limit ?? null, filesNotSent: m.outcome?.filesNotSent ?? [], filesUnread: m.outcome?.filesUnread ?? [], provider: m.responder.provider, model: m.responder.model }, after));
       return;
     }
-    const view = () => updateJson({ text: run.text, status: run.status, errorReason: run.errorReason, cut: run.cut, limit: run.limit, filesNotSent: run.filesNotSent, provider: run.target.provider, model: run.target.model }, after);
+    const view = () => updateJson({ text: run.text, status: run.status, errorReason: run.errorReason, cut: run.cut, limit: run.limit, filesNotSent: run.filesNotSent, filesUnread: run.filesUnread, provider: run.target.provider, model: run.target.model }, after);
     if (!away) run.seenAt = now();
     else if (run.watching === 0) run.seenAt = 0;
     if (run.text.length !== after || run.status !== 'streaming') {

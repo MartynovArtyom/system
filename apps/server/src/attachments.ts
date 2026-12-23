@@ -1,6 +1,8 @@
 // Картинки и PDF в запросе к модели (карточка 5.4; Т16.12; договор #255 7945481294, решение 7945492734): пределы, оценка
 // в знаках и запрос без вложений, когда поставщик их не принял. Что какой поставщик берёт — attachable (@system/models).
-import { isImageMime, type AttachmentMime, type FilePart as ModelFilePart } from '@system/models';
+import { MODEL_PROVIDERS, type FilePart, type FileUnread, type FileUnreadReason, type ModelProvider } from '@system/db';
+import { attachable, isImageMime, type AttachmentMime, type FilePart as ModelFilePart } from '@system/models';
+import { TEXTUAL } from './file-type.js';
 import { FILE_ATTACHED, FILE_REFUSED, type RequestPart } from './prompt.js';
 
 /** Пределы исполнителя, общие для всех поставщиков (договор, п. 2), не строки ТЗ. */
@@ -19,6 +21,50 @@ export interface AttachmentPart extends ModelFilePart {
 }
 
 export const fitsAlone = (mime: string, sizeBytes: number): boolean => sizeBytes <= (isImageMime(mime) ? ATTACH_LIMITS.imageMax : ATTACH_LIMITS.totalMax);
+
+/** Что из файлов сообщения вошло в запрос. */
+export interface Included {
+  readonly texts: ReadonlyMap<string, string>;
+  readonly attached: ReadonlyMap<string, AttachmentPart>;
+}
+
+/**
+ * Файлы сообщения, содержимого которых модель не получила и прочитать не может (5.18, Т16.53). tools — есть ли у неё инструменты
+ * чтения: тогда любой текст ей доступен. Решение уже принято в texts и attachments, здесь только его причина.
+ */
+export function unreadFiles(parts: readonly FilePart[], provider: ModelProvider, tools: boolean, { texts, attached }: Included, textChars: { readonly file: number; readonly total: number }): FileUnread[] {
+  // Счёт — как при отборе: файлы сообщения занимают общий предел по порядку, раньше файлов истории.
+  let bytes = 0;
+  let count = 0;
+  let chars = 0;
+  const reasonOf = (p: FilePart): FileUnreadReason | null => {
+    if (TEXTUAL.has(p.mime)) {
+      if (tools) return null;
+      // Знаков не больше, чем байтов: такой текст точно вошёл бы, значит, он не прочитался.
+      return p.sizeBytes <= Math.min(textChars.file, textChars.total - chars) ? 'unavailable' : 'no-tools';
+    }
+    if (!attachable(provider, p.mime)) return MODEL_PROVIDERS.some((x) => attachable(x, p.mime)) ? 'kind' : 'kind-any';
+    if (!fitsAlone(p.mime, p.sizeBytes)) return 'too-large';
+    return count >= ATTACH_LIMITS.filesMax || bytes + p.sizeBytes > ATTACH_LIMITS.totalMax ? 'no-room' : 'unavailable';
+  };
+  const out: FileUnread[] = [];
+  const met = new Set<string>();
+  for (const p of parts) {
+    if (met.has(p.fileId)) continue;
+    met.add(p.fileId);
+    const text = texts.get(p.fileId);
+    const file = attached.get(p.fileId);
+    if (text !== undefined) chars += text.length;
+    else if (file !== undefined) {
+      bytes += file.data.length;
+      count += 1;
+    } else {
+      const reason = reasonOf(p);
+      if (reason !== null) out.push({ fileId: p.fileId, reason });
+    }
+  }
+  return out;
+}
 
 /** Имя для поставщика: настоящее уже стоит в пометке, экранированное. */
 export const neutralName = (mime: AttachmentMime): string => (isImageMime(mime) ? `image.${mime.slice('image/'.length)}` : 'file.pdf');
