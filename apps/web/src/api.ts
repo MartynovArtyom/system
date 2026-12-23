@@ -225,6 +225,8 @@ export interface LlmConnection {
   /** Ключ наружу не отдаётся — только последние четыре знака; null у своего — без ключа (3.31), у выданного другим (3.10) — всегда. */
   keyLast4: string | null;
   defaultModel: string | null;
+  /** Даёт ли Система модели по умолчанию память и инструменты (3.24, #256 7945997831); null — модели нет. */
+  defaultModelTools?: boolean | null;
   /** Нет в ответах до 3.6 — тогда «без роли». */
   role?: LlmRole;
   /** Лимит трат (3.9, #214 7919982824 п. 4): null — нет лимита; нет поля в ответах до 3.9. Суммы — целые µUSD. */
@@ -246,7 +248,7 @@ export interface LlmLimit {
 /** Чей лимит в отказе чата (3.10, #220 п. 5): person — лимит человеку на выданном, connection — общий лимит подключения. */
 export type LimitScope = 'person' | 'connection';
 /** Лимит в отказе чата: у получателя общий лимит владельца приходит без сумм (amount и spent — null). */
-export type ChatLimit = Omit<LlmLimit, 'amount' | 'spent'> & { amount: number | null; spent: number | null; scope?: LimitScope };
+export type ChatLimit = Pick<LlmLimit, 'period' | 'resetsAt'> & { amount: number | null; spent: number | null; scope?: LimitScope };
 export interface LlmModel {
   id: string;
   name: string;
@@ -360,6 +362,8 @@ export interface Chat {
   connectionMissing?: boolean;
   /** Чья модель действует сейчас (3.14, #227 7927789034): свой выбор чата, модель агента или умолчание. */
   modelSource?: ModelSource;
+  /** Память и инструменты у модели, которая ответит сейчас (3.24); null — отвечать некому или чат уведомлений. */
+  tools?: boolean | null;
   /** Непрочитанные сообщения агента и Системы, не больше 100 (4.1). Нет в ответах до 4.1. */
   unread?: number;
   /** Чат уведомлений (4.1); null — обычный чат. */
@@ -381,6 +385,7 @@ export interface SystemEvent {
   code: string;
   params: Record<string, unknown>;
 }
+export type AnswerCut = 'length' | 'filter';
 export interface ChatMessage {
   id: string;
   seq: number;
@@ -398,6 +403,10 @@ export interface ChatMessage {
   agentsCreated?: { id: string; name: string }[];
   /** Событие вместо текста (4.1); null — обычное сообщение. */
   event?: SystemEvent | null;
+  /** Почему ответ оборван у поставщика: предел длины или фильтр (3.24); null — ответ целый. */
+  cut?: AnswerCut | null;
+  /** Лимит на момент отказа limit-reached (3.24); null — сообщение старше этого поля. */
+  limit?: ChatLimit | null;
   createdAt: string;
 }
 export interface MessageUpdate {
@@ -408,6 +417,8 @@ export interface MessageUpdate {
   provider: string | null;
   model: string | null;
   reset: boolean;
+  cut?: AnswerCut | null;
+  limit?: ChatLimit | null;
 }
 export const CHATS_API = '/api/chats';
 const chatOne = (id: string): string => `${CHATS_API}/${encodeURIComponent(id)}`;

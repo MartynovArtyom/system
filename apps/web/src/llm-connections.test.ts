@@ -1303,6 +1303,26 @@ async function openServices(fake: FakeLlm, role: 'master' | 'employee', path: st
   return { context, page, errors };
 }
 
+describe('модель без памяти и инструментов (З7, 3.27)', () => {
+  it('пояснение — только у подключения, где сервер сказал «нет»; у обычной модели, без модели и без поля его нет', async () => {
+    const fake = new FakeLlm();
+    fake.list = [false, true, null, undefined].map((tools, i) =>
+      connection({ id: `c${i}`, name: `n${i}`, defaultModel: tools === null ? null : 'm', ...(tools === undefined ? {} : { defaultModelTools: tools }) }),
+    );
+    const { context, page } = await open(fake);
+    try {
+      const rows = page.getByTestId('llm-connection');
+      await expect.poll(() => rows.count()).toBe(4);
+      const notes = page.getByTestId('llm-connection-no-tools');
+      expect(await notes.count()).toBe(1);
+      expect(await rows.filter({ has: notes }).getAttribute('data-id')).toBe('c0');
+      expect(await notes.innerText()).toBe(entry('llmNoTools').en);
+    } finally {
+      await context.close();
+    }
+  });
+});
+
 describe('Э84 «Сервисы»: вкладка «Цены моделей» (3.20, Т02.40)', () => {
   it('вкладки «Сервисы» и «Цены моделей»: содержимое меняется, шаг в историю не добавляется', async () => {
     const fake = new FakeLlm();
@@ -1325,6 +1345,31 @@ describe('Э84 «Сервисы»: вкладка «Цены моделей» (3
       expect(errors).toEqual([]);
     } finally {
       await context.close();
+    }
+  });
+
+  it('«Модели» среди сервисов (З12, 3.27): число своих подключений без выданных, пусто — «не подключено», по нажатию — «Модели» в настройках', async () => {
+    const own = connection();
+    const given = connection({ id: 'given', role: null, shared: { from: { id: 'o', email: 'o@example.com' } } });
+    for (const [connections, count, text] of [
+      [[], '0', entry('servicesLlmNone').en],
+      [[own, given], '1', `${entry('servicesLlmOwn').en}: 1`],
+      [[given], '0', `${entry('servicesLlmOwn').en}: 0`],
+    ] as const) {
+      const fake = new FakeLlm();
+      fake.list = [...connections];
+      const { context, page, errors } = await openServices(fake, 'master', '/system/services');
+      try {
+        const link = page.getByTestId('services-llm');
+        await expect.poll(() => link.getAttribute('data-count')).toBe(count);
+        expect(await link.innerText()).toContain(text);
+        await link.click();
+        await page.getByTestId('llm-connections').waitFor();
+        expect(new URL(page.url()).pathname).toBe('/cabinet/settings/models');
+        expect(errors).toEqual([]);
+      } finally {
+        await context.close();
+      }
     }
   });
 

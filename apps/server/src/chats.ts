@@ -518,7 +518,7 @@ export interface ChatRoutesOptions {
   /** Файлы чата (5.2). Нет — сообщение с файлами не принимается, приложенные раньше уходят ссылкой. */
   readonly files?: ChatFiles | undefined;
   /** Поставить задание «пересказать прежние чаты человека» (3.25). Нет — прежние чаты не пересказываются. */
-  readonly queuePrevious?: (actor: ChatActor) => Promise<void>;
+  readonly queuePrevious?: (actor: ChatActor, since: Date) => Promise<void>;
   readonly now?: () => number;
   /** Подмена времён ожидания — только модульные тесты. */
   readonly pollWaitMs?: number;
@@ -530,20 +530,28 @@ export interface ChatRoutes {
   (req: IncomingMessage, res: ServerResponse, path: string, method: string): Promise<void>;
   /** Для тестов и остановки сервера: дождаться окончания всех идущих ответов. */
   idle(): Promise<void>;
-  /** Задание очереди (3.25): пересказать прежние чаты человека. */
-  summarizePrevious(actor: ChatActor, signal: AbortSignal): Promise<void>;
+  /** Задание очереди (3.25): пересказать прежние чаты человека — те, где после since никто не писал (3.29). */
+  summarizePrevious(actor: ChatActor, since: Date, signal: AbortSignal): Promise<void>;
 }
 
 /** Вид задания очереди: пересказ прежних чатов человека (3.25). */
 export const PREVIOUS_CHATS_JOB = 'chats.summaries';
 
+const latest = (a: Date, b: Date | undefined): Date => (b !== undefined && b > a ? b : a);
+
+/** since — когда создан новый чат (часы базы). */
+export type PreviousChatsData = { readonly since?: string };
+
 /** Задание — до start() очереди; сам чат собирается позже, поэтому routes — функция. */
 export function definePreviousChatsJob(queue: JobQueue, routes: () => Promise<ChatRoutes>): void {
-  queue.define({
+  queue.define<PreviousChatsData>({
     name: PREVIOUS_CHATS_JOB,
     handler: async (run) => {
       if (run.actor.kind !== 'person') return;
-      await (await routes()).summarizePrevious({ id: run.actor.id, email: run.actor.email }, run.signal);
+      // Задание от версии без since (3.29): какой чат тогда был новым, не узнать — прежние возьмёт следующий новый чат.
+      const since = new Date(run.data.since ?? NaN);
+      if (Number.isNaN(since.getTime())) return;
+      await (await routes()).summarizePrevious({ id: run.actor.id, email: run.actor.email }, since, run.signal);
     },
     // Отказ модели заданием не считается (не повторяется до следующего нового чата); повтор — только после сбоя сервера.
     retryLimit: 1,
@@ -725,8 +733,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   const active = new Set<Promise<void>>();
   /** Чат → идущий пересказ (3.25, Т05.24): на чат один за раз. Сервер у установки один, после перезапуска запросов нет. */
   const summarizing = new Map<string, Summarizing>();
-  /** Люди, у которых задание «пересказать прежние чаты» поставлено или идёт: второго не ставим. */
-  const previousQueued = new Set<string>();
+  /** Люди, у которых задание «пересказать прежние чаты» поставлено или идёт: второго не ставим. Значение — когда создан последний новый чат (3.29). */
+  const previousQueued = new Map<string, Date>();
 
   const inc = (m: Map<string, number>, k: string, d: number): void => {
     const v = (m.get(k) ?? 0) + d;
@@ -1376,7 +1384,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
    * последние первыми, не больше perRun запросов. Модель — та, что ответила бы в этом чате; расход — на последний его
    * ответ. Лимит трат достигнут — конец. Личное заперто, модели или подключения нет, в чате идёт ответ — чат пропущен.
    */
-  async function summarizePrevious(actor: ChatActor, signal: AbortSignal): Promise<void> {
+  async function summarizePrevious(actor: ChatActor, since: Date, signal: AbortSignal): Promise<void> {
     const memory = options.memory;
     if (!memory) return;
     try {
@@ -1398,6 +1406,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
           const answered = page.messages.find((m) => m.role === 'agent' && m.status === 'done');
           const newest = page.messages[0];
           if (!answered || !newest) continue;
+          // В чате пишут сейчас (3.29): это сам новый чат или прежний, который продолжили. Его пересказ — дело порога после ответа.
+          // Пока задание ждало, человек мог создать ещё чат: считается от последнего.
+          if (newest.createdAt >= latest(since, previousQueued.get(actor.id))) continue;
           const call = await models().open(actor, picked.target);
           const job = startSummary({
             actor,
@@ -1423,13 +1434,15 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   }
 
   /** Человек создал чат: есть что пересказать — задание в очередь, одно на человека. Ответ чата этого не ждёт. */
-  async function queuePrevious(actor: ChatActor, exceptChatId: string): Promise<void> {
-    if (!options.memory || !options.queuePrevious || previousQueued.has(actor.id)) return;
-    previousQueued.add(actor.id);
+  async function queuePrevious(actor: ChatActor, chat: Chat): Promise<void> {
+    if (!options.memory || !options.queuePrevious) return;
+    const waiting = previousQueued.get(actor.id);
+    previousQueued.set(actor.id, latest(chat.createdAt, waiting));
+    if (waiting !== undefined) return;
     try {
-      const ids = await options.memory.chatsToSummarize(actor, { exceptChatId, minMessages: PREVIOUS_CHATS.minMessages, limit: 1 });
+      const ids = await options.memory.chatsToSummarize(actor, { exceptChatId: chat.id, minMessages: PREVIOUS_CHATS.minMessages, limit: 1 });
       if (ids.length === 0) previousQueued.delete(actor.id);
-      else await options.queuePrevious(actor);
+      else await options.queuePrevious(actor, chat.createdAt);
     } catch (err) {
       previousQueued.delete(actor.id);
       console.error(`чат: пересказ прежних чатов не поставлен (${String(codeOf(err) ?? 'ошибка')})`);
@@ -1919,7 +1932,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         input.model = choice.model;
       }
       const chat = ok(await store().createChat(actor, input));
-      const queued = queuePrevious(actor, chat.id).finally(() => active.delete(queued));
+      const queued = queuePrevious(actor, chat).finally(() => active.delete(queued));
       active.add(queued);
       sendJson(res, 201, { chat: (await chatView(actor))(chat) });
       return;

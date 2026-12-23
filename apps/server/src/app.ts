@@ -655,8 +655,8 @@ export async function startServer(
     notifications,
     notificationsLimit,
     files: createChatFiles(fileSeam, fileStore, memory),
-    queuePrevious: async (actor) => {
-      await jobs.enqueue(PREVIOUS_CHATS_JOB, {}, { kind: 'person', id: actor.id, email: actor.email });
+    queuePrevious: async (actor, since) => {
+      await jobs.enqueue(PREVIOUS_CHATS_JOB, { since: since.toISOString() }, { kind: 'person', id: actor.id, email: actor.email });
     },
   });
   await jobs.start();
