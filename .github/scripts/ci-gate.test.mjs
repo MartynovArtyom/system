@@ -9,7 +9,7 @@ import { outputs, testsOf } from './ci-tests.mjs';
 const ALL = ['t-1', 't-2', 't-3', 't-4', 't-5'];
 /** Зелёная полная проверка; over правит отдельные части. */
 function needs(over = {}) {
-  const n = { scope: { result: 'success', outputs: { full: 'true' } } };
+  const n = { scope: { result: 'success', outputs: { full: 'true', sandbox: 'false' } } };
   for (const p of PARTS) n[p] = { result: 'success', outputs: {} };
   n.checks.outputs = { all: ALL.join(' ') };
   n['chat-1'].outputs = { ran: 't-1', skipped: '' };
@@ -73,6 +73,22 @@ test('нет списка или выходов части → красный', 
 
 test('installs: тест не включился (пропущен) → красный', () => {
   red(needs({ installs: { outputs: { ran: 't-4', skipped: 't-5' } } }), /installs: тесты не включились: t-5/);
+});
+
+test('песочница: нужна и шла → зелёный; нужна и промолчала или scope не ответил → красный', () => {
+  const scope = (sandbox) => ({ outputs: { full: 'true', sandbox } });
+  assert.equal(gate(needs({ scope: scope('true'), sandbox: { outputs: { ran: 'true' } } })).ok, true);
+  for (const ran of [undefined, '', 'false']) red(needs({ scope: scope('true'), sandbox: { outputs: { ran } } }), /sandbox: проверка нужна, но не шла/);
+  for (const v of [undefined, '', 'yes']) red(needs({ scope: scope(v) }), /нужна ли проверка песочницы/);
+});
+
+test('ci.yml: gVisor ставится с закреплённым ключом и сверяется с минимальной версией, каждый шаг песочницы — по ответу scope', () => {
+  const box = jobs.get('sandbox');
+  assert.match(box, /\. ops\/server\/apt-lib\.sh\n\s+gvisor_repo\n/);
+  assert.match(box, /\n\s+bash ops\/server\/runsc-check\.sh\n/);
+  assert.match(box, /live\.sh "\$HEAD_SHA"\n\s+echo ran=true >> "\$GITHUB_OUTPUT"\n/);
+  const steps = box.split(/^ {6}- name: /m).slice(1);
+  for (const s of steps) assert.match(s, /^ {8}if: \$\{\{ (needs\.scope\.outputs\.sandbox == 'true'|failure\(\)) \}\}$/m, s.split('\n')[0]);
 });
 
 const spec = (id, status) => ({ id, file: 'a.spec.ts', title: id, tests: [{ status }] });
