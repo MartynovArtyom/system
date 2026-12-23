@@ -83,6 +83,17 @@ export interface Memory {
   indexCandidates(actor: JournalActor, options?: { exceptChatId?: string }): Promise<IndexCandidate[]>;
   /** Полная запись для инструмента get_record; права на каждом вызове, запись в журнал memory.read. Нет — null. */
   readRecord(reader: MemoryReader, ref: string): Promise<MemoryRecord | null>;
+  /**
+   * Файл для инструментов чтения (5.4, Т16.12): права и журнал memory.read — как у readRecord, ref записи — file:<id>. Нет,
+   * чужой, удалён, не прошёл проверку, личный не в личном чате автора, хранилище заперто — null. Байты читает сервер.
+   */
+  openFile(reader: MemoryReader, id: string): Promise<ReadableFile | null>;
+}
+
+/** Что нужно серверу, чтобы прочитать байты файла; key — у личного. */
+export interface ReadableFile {
+  readonly file: { readonly id: string; readonly mime: string; readonly sizeBytes: number };
+  readonly key: Buffer | null;
 }
 
 interface SummaryRow {
@@ -342,6 +353,31 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         }
       }
       return out;
+    },
+
+    async openFile(reader, id) {
+      const ref = `file:${id}`;
+      let found: ReadableFile | null = null;
+      if (isUuid(id) && isUuid(reader.actor.id)) {
+        const personal = await personalHere(reader.actor, reader.chatId);
+        const r = await pool.query<{ id: string; mime: string; sizeBytes: string; sealedKey: Buffer | null }>(
+          `SELECT f."id", f."mime", f."sizeBytes", f."sealedKey" FROM "file" f JOIN "thing" t ON t."id" = f."id"
+            WHERE f."id" = $1 AND f."state" = 'ready' AND ${opens('t', '$2', '$3')} AND ${thingAllowed('t', '$2', personal)}`,
+          [id, reader.actor.id, await isMaster(pool, reader.actor.id)],
+        );
+        const row = r.rows[0];
+        if (row) {
+          try {
+            const key = row.sealedKey === null ? null : Buffer.from(await vault().decryptPersonal(reader.actor.id, new Uint8Array(row.sealedKey)));
+            found = { file: { id: row.id, mime: row.mime, sizeBytes: Number(row.sizeBytes) }, key };
+          } catch (err) {
+            if (!vaultShut(err)) throw err;
+          }
+        }
+      }
+      // Журнал — до байтов: не записалось — содержимое не отдаётся.
+      await journalRead(reader, ref, found?.file.id ?? null, found !== null);
+      return found;
     },
 
     async readRecord(reader, ref) {

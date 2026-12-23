@@ -21,6 +21,7 @@ import {
   type Memory,
   type MessageCut,
   type MessageLimit,
+  type MessageOutcome,
   type MessagePart,
   type MessageStatus,
   type ModelProvider,
@@ -29,7 +30,7 @@ import {
   type SpendGate,
   type Usage,
 } from '@system/db';
-import { isModelError, type FinishReason, type ModelMessage, type ToolSpec, type Usage as ModelUsage } from '@system/models';
+import { attachmentsRefused, isModelError, type FinishReason, type ModelMessage, type ToolSpec, type Usage as ModelUsage } from '@system/models';
 import type { WhoAmI } from './auth.js';
 import type { ChatFiles } from './files.js';
 import { HttpError, readJson, seamThrown, sendJson } from './http.js';
@@ -53,7 +54,10 @@ import {
 } from './memory.js';
 import { agentsCreatedOf, CREATE_AGENT, CREATE_AGENT_TOOL, ONE_PER_ANSWER, runCreateAgent, toolsText } from './agents.js';
 import { takeNotificationsLimit } from './notifications.js';
-import { attachedFile, buildRequest, buildSummaryRequest, escapeSlot, modelFamily, modelHasTools, type PromptSlots, type RequestPart } from './prompt.js';
+import { attachedFile, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_READABLE, buildRequest, buildSummaryRequest, escapeSlot, modelFamily, modelHasTools, type PromptSlots, type RequestPart } from './prompt.js';
+import { attachedIds, attachmentChars, isAttachment, partsWithFiles, withoutAttachments, type AttachmentPart, type PlacedFile } from './attachments.js';
+import { badFileCall, FILE_TOOLS, parseFileCall, READ_FILE, READ_FILE_TOOL, SEARCH_FILE, SEARCH_FILE_TOOL } from './file-tools.js';
+import { TEXTUAL } from './file-type.js';
 import { RateLimiter, RULES, type RateRule } from './rate-limit.js';
 
 export const AGENTS_API = '/api/agents';
@@ -95,7 +99,8 @@ export type ModelEvent =
   /** finish — почему модель закончила (3.13: tool-calls — ждёт результатов инструментов). */
   | { readonly type: 'done'; readonly parts?: readonly MessagePart[]; readonly usage?: Usage; readonly finish?: FinishReason }
   | { readonly type: 'stopped'; readonly parts?: readonly MessagePart[]; readonly usage?: Usage }
-  | { readonly type: 'error'; readonly reason: ErrorReason; readonly usage?: Usage };
+  /** filesRefused — отказ мог вызвать сам файл (5.4): один повтор без вложений. */
+  | { readonly type: 'error'; readonly reason: ErrorReason; readonly usage?: Usage; readonly filesRefused?: boolean };
 
 /** Запрос к модели — собирает сборщик 3.12 (prompt.ts, Т07.05). */
 export interface ModelRequest {
@@ -278,7 +283,11 @@ export function createModelGateway(
           }
         } catch (err) {
           if (isModelError(err)) {
-            yield { type: 'error', reason: (ERROR_REASONS as readonly string[]).includes(err.reason) ? (err.reason as ErrorReason) : 'other' };
+            yield {
+              type: 'error',
+              reason: (ERROR_REASONS as readonly string[]).includes(err.reason) ? (err.reason as ErrorReason) : 'other',
+              ...(attachmentsRefused(err) ? { filesRefused: true } : {}),
+            };
             return;
           }
           throw err;
@@ -396,6 +405,10 @@ interface Run {
   readonly agentPrompt: string | null;
   /** Сколько агентов создано в этом ответе (3.14: не больше одного). */
   agentsMade: number;
+  /** Знаков из файлов, отданных инструментами в этом ответе (5.4). */
+  fileChars: number;
+  /** Файлы, которые поставщик не принял: запрос повторён без них (5.4). */
+  filesNotSent: readonly string[];
   lastWrite: number;
   flushTimer: ReturnType<typeof setTimeout> | undefined;
   writing: Promise<unknown>;
@@ -416,14 +429,27 @@ function limitSnapshot(gate: SpendGate): MessageLimit | null {
   return { scope: gate.scope, amount, period, spent, resetsAt };
 }
 
+/** Итог ответа для базы; сказать нечего — поля нет. */
+function outcomeOf(run: Run): { outcome?: MessageOutcome } {
+  const outcome: MessageOutcome = {
+    ...(run.cut !== null ? { cut: run.cut } : {}),
+    ...(run.limit !== null ? { limit: run.limit } : {}),
+    ...(run.filesNotSent.length > 0 ? { filesNotSent: run.filesNotSent } : {}),
+  };
+  return Object.keys(outcome).length > 0 ? { outcome } : {};
+}
+
 const partsOf = (text: string): MessagePart[] => (text === '' ? [] : [{ type: 'text', text }]);
 
 /** Текст сообщения: все части text по порядку. */
-export function textOf(parts: readonly MessagePart[]): string {
+export function textOf(parts: readonly RequestPart[]): string {
   let out = '';
   for (const p of parts) if (p.type === 'text') out += p.text;
   return out;
 }
+
+/** Тело сообщения в запросе: текст и вложения на своих местах. */
+type MessageBody = Pick<HistoryItem, 'text' | 'files' | 'filesChars'>;
 
 const filesOf = (parts: readonly MessagePart[]): FilePart[] => parts.filter((p): p is FilePart => p.type === 'file');
 
@@ -465,6 +491,7 @@ function charsOf(request: ModelRequest): number {
       if (p.type === 'text') n += p.text.length;
       else if (p.type === 'tool-result') for (const x of p.parts) n += x.text.length;
       else if (p.type === 'tool-call') n += JSON.stringify(p.args).length;
+      else if (isAttachment(p)) n += attachmentChars(p);
     }
   }
   return n;
@@ -718,6 +745,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       cut: run ? run.cut : (m.outcome?.cut ?? null),
       // Лимит трат на момент отказа (3.24, Т02.38): снимок, а не нынешние числа. Деньги владельца читающему не показываем.
       limit: !own ? null : run ? run.limit : (m.outcome?.limit ?? null),
+      // Файлы, которые модель не приняла: ответ дан без них (5.4). Файлы владельца читающему не показываем.
+      filesNotSent: !own ? [] : run ? run.filesNotSent : (m.outcome?.filesNotSent ?? []),
       parts,
       position: run ? run.text.length : textOf(parts).length,
       provider: m.responder.provider,
@@ -836,7 +865,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         seen: run.watched,
         ...(run.errorReason !== null ? { errorReason: run.errorReason } : {}),
         ...(run.usage !== undefined ? { usage: run.usage } : {}),
-        ...(run.cut !== null ? { outcome: { cut: run.cut } } : run.limit !== null ? { outcome: { limit: run.limit } } : {}),
+        ...outcomeOf(run),
       };
     }
     run.saving = write(run, run.finalPatch).then((saved) => {
@@ -940,9 +969,13 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     // Расход этого круга записан; пока к поставщику не ушёл следующий запрос, итог ответа его не повторяет.
     run.spentRecorded = true;
     const calls = parts.filter((p): p is Extract<MessagePart, { type: 'tool-call' }> => p.type === 'tool-call');
+    const reader = { actor: run.owner, agentId: run.agentId, chatId: run.chatId, messageId: run.messageId };
     const results: MessagePart[] = [];
+    /** То же для сообщения чата: у инструментов чтения файла — без текста файла (5.4, договор #255, п. 5). */
+    const kept: MessagePart[] = [];
     for (const [i, call] of calls.entries()) {
       let text = RECORD_NOT_FOUND;
+      let keptText: string | undefined;
       let isError = true;
       if (i >= MAX_CALLS_PER_ROUND) text = 'too many tool calls in one turn';
       else if (call.name === CREATE_AGENT && run.request.tools?.some((t) => t.name === CREATE_AGENT)) {
@@ -967,12 +1000,22 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
             text = 'cannot create the agent now';
           }
         }
+      } else if ((call.name === READ_FILE || call.name === SEARCH_FILE) && options.files && run.request.tools?.some((t) => t.name === call.name)) {
+        const asked = parseFileCall(call.name, call.args);
+        try {
+          const r = asked === null ? badFileCall() : await options.files.run(reader, asked, FILE_TOOLS.answerMax - run.fileChars);
+          text = r.text;
+          keptText = r.kept;
+          isError = r.isError;
+          run.fileChars += r.chars;
+        } catch (err) {
+          // Журнал, хранилище или диск недоступны: содержимое не отдаётся.
+          console.error(`чат: инструмент ${call.name} не выполнен (${String(codeOf(err) ?? 'ошибка')})`);
+        }
       } else if (call.name !== GET_RECORD || !options.memory) text = 'unknown tool';
       else {
         try {
-          const record = await options.memory.readRecord(
-            { actor: run.owner, agentId: run.agentId, chatId: run.chatId, messageId: run.messageId },
-            String(call.args['id'] ?? ''));
+          const record = await options.memory.readRecord(reader, String(call.args['id'] ?? ''));
           if (record) {
             text = recordResult(record);
             isError = false;
@@ -982,10 +1025,12 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
           console.error(`чат: инструмент ${GET_RECORD} не выполнен (${String(codeOf(err) ?? 'ошибка')})`);
         }
       }
-      results.push({ type: 'tool-result', callId: call.id, isError, parts: [{ type: 'text', text }] });
+      const result = (t: string): MessagePart => ({ type: 'tool-result', callId: call.id, isError, parts: [{ type: 'text', text: t }] });
+      results.push(result(text));
+      kept.push(result(keptText ?? text));
     }
     const asked: MessagePart[] = [...partsOf(roundText), ...calls];
-    run.transcript.push(...asked, ...results);
+    run.transcript.push(...asked, ...kept);
     run.roundStart = run.text.length;
     run.usage = undefined;
     if (run.status !== 'streaming') return null;
@@ -1009,6 +1054,20 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     };
     run.inputChars = charsOf(run.request);
     run.spentRecorded = false;
+    return run.call(run.request, run.abort.signal);
+  }
+
+  /**
+   * Поставщик отказал до начала ответа, и причиной мог быть файл (5.4): тот же запрос той же модели один раз повторяется
+   * без вложений (Т02.39 не нарушен). null — повторять нечего: вложений нет, повтор уже был или ответ начался. Отказ
+   * поставщика расхода не даёт, в учёт идёт только повтор.
+   */
+  function withoutFiles(run: Run): AsyncIterable<ModelEvent> | null {
+    const ids = attachedIds(run.request.messages);
+    if (run.status !== 'streaming' || run.round > 1 || run.text !== '' || ids.length === 0) return null;
+    run.filesNotSent = ids;
+    run.request = { ...run.request, messages: withoutAttachments(run.request.messages) };
+    run.inputChars = charsOf(run.request);
     return run.call(run.request, run.abort.signal);
   }
 
@@ -1040,6 +1099,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
             run.usage = event.usage;
             settle(run, 'stopped', null);
           } else {
+            next = event.filesRefused === true ? withoutFiles(run) : null;
+            if (next !== null) break;
             run.usage = event.usage;
             settle(run, 'error', (ERROR_REASONS as readonly string[]).includes(event.reason) ? event.reason : 'other');
           }
@@ -1065,32 +1126,45 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   /**
    * История для модели: от старых к новым, только законченные сообщения человека и агента с текстом или файлом. Файлы
    * (5.2, Т16.12) — часть текста сообщения, поэтому входят в порог сжатия, окно и расход: малый текстовый уходит
-   * содержимым, остальные — ссылкой. latest — файлы нового сообщения: они занимают общий предел первыми.
+   * содержимым, остальные — ссылкой. latest — файлы нового сообщения: они занимают общий предел первыми. target — модель
+   * ответа (5.4): картинки и PDF, которые берёт её поставщик, идут содержимым; нет — запрос пересказа, вложений в нём нет.
    */
   async function historyItems(
     actor: ChatActor,
     chatId: string,
     newestFirst: readonly ChatMessage[],
-    escape: (text: string) => string,
+    target: ModelTarget | null,
     latest: readonly FilePart[] = [],
-  ): Promise<{ items: HistoryItem[]; latest: string }> {
+    latestText = '',
+  ): Promise<{ items: HistoryItem[]; latest: MessageBody }> {
+    // Запрос пересказа экранирует сам (buildSummaryRequest): здесь текст как есть, иначе знаки удвоились бы.
+    const escape = target === null ? (t: string): string => t : escaperOf(target);
+    const readable = target !== null && modelHasTools(target.provider, target.model);
     const used = newestFirst.filter(
       (m): m is ChatMessage & { role: 'person' | 'agent' } =>
         (m.role === 'person' || m.role === 'agent') && m.status !== 'streaming' && (textOf(m.parts).trim() !== '' || filesOf(m.parts).length > 0),
     );
     const all = [...latest, ...used.flatMap((m) => filesOf(m.parts))];
     const texts = options.files && all.length > 0 ? await options.files.texts(actor, chatId, all) : new Map<string, string>();
+    const attached = options.files && target !== null && all.length > 0 ? await options.files.attachments(actor, chatId, target.provider, all) : new Map<string, AttachmentPart>();
     const shown = new Set<string>();
-    /** Блоки файлов одного сообщения; один и тот же файл содержимым уходит один раз — в самом новом сообщении. */
-    const blocks = (files: readonly FilePart[]): string[] =>
-      files.map((f) => {
-        const text = shown.has(f.fileId) ? undefined : texts.get(f.fileId);
+    /** Файлы сообщения, затем слова; один и тот же файл содержимым уходит один раз — в самом новом сообщении. */
+    const bodyOf = (files: readonly FilePart[], words: string): MessageBody => {
+      let text = '';
+      const placed: PlacedFile[] = [];
+      for (const f of files) {
+        const first = !shown.has(f.fileId);
         shown.add(f.fileId);
-        return attachedFile(f, text ?? null, escape);
-      });
-    const joined = (files: readonly FilePart[], text: string): string => [...blocks(files), ...(text.trim() === '' && files.length > 0 ? [] : [text])].join('\n\n');
-    const head = latest.length > 0 ? blocks(latest).join('\n\n') : '';
-    const items = used.map((m) => ({ seq: m.seq, role: m.role, text: joined(filesOf(m.parts), textOf(m.parts)) })).reverse();
+        const part = first ? attached.get(f.fileId) : undefined;
+        const note = part ? FILE_ATTACHED : readable && TEXTUAL.has(f.mime) ? FILE_READABLE : FILE_NOT_INCLUDED;
+        text += (text === '' ? '' : '\n\n') + attachedFile(f, (first ? texts.get(f.fileId) : undefined) ?? null, escape, note);
+        if (part) placed.push({ at: text.length, part });
+      }
+      if (words.trim() !== '' || files.length === 0) text += (text === '' ? '' : '\n\n') + words;
+      return { text, ...(placed.length > 0 ? { files: placed, filesChars: placed.reduce((n, p) => n + attachmentChars(p.part), 0) } : {}) };
+    };
+    const head = bodyOf(latest, latestText);
+    const items = used.map((m) => ({ seq: m.seq, role: m.role, ...bodyOf(filesOf(m.parts), textOf(m.parts)) })).reverse();
     return { items, latest: head };
   }
 
@@ -1099,8 +1173,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
    * (done) ответы агента с непустым текстом — оборванный или ошибочный ответ в пересказ не идёт.
    */
   async function summaryItems(actor: ChatActor, chatId: string, newestFirst: readonly ChatMessage[]): Promise<HistoryItem[]> {
-    // Экранирует сам запрос пересказа (buildSummaryRequest): здесь текст как есть, иначе знаки удвоились бы.
-    return (await historyItems(actor, chatId, newestFirst.filter((m) => m.role === 'person' || m.status === 'done'), (t) => t)).items;
+    return (await historyItems(actor, chatId, newestFirst.filter((m) => m.role === 'person' || m.status === 'done'), null)).items;
   }
 
   /** Сообщения чата с seq в (after, before), от новых к старым; страницами назад, не больше 20 страниц. */
@@ -1129,13 +1202,13 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     uptoSeq: number,
     page: readonly ChatMessage[],
     items: readonly HistoryItem[],
-    escape: (text: string) => string,
+    target: ModelTarget,
     latest: readonly FilePart[] = [],
   ): Promise<readonly HistoryItem[]> {
     const oldest = oldestSeq(page);
     if (oldest <= uptoSeq + 1) return items.filter((m) => m.seq > uptoSeq);
     const older = await messagesBetween(actor, chatId, uptoSeq, oldest);
-    return (await historyItems(actor, chatId, [...page, ...older], escape, latest)).items;
+    return (await historyItems(actor, chatId, [...page, ...older], target, latest)).items;
   }
 
   /**
@@ -1211,13 +1284,12 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (!memory) return;
     try {
       const page = ok(await store().readMessages(run.owner, run.chatId, { limit: CHAT_LIMITS.historyMax }));
-      const escape = escaperOf(run.target);
-      const { items } = await historyItems(run.owner, run.chatId, page.messages, escape);
+      const { items } = await historyItems(run.owner, run.chatId, page.messages, run.target);
       if (!overThreshold(items, page.nextBefore !== null)) return;
       const prev = await memory.getSummary(run.owner, run.chatId);
       const upto =
         prev.ok && prev.value !== null
-          ? refreshUpto(await sinceSummary(run.owner, run.chatId, prev.value.uptoSeq, page.messages, items, escape))
+          ? refreshUpto(await sinceSummary(run.owner, run.chatId, prev.value.uptoSeq, page.messages, items, run.target))
           : windowStart(items) - 1;
       if (upto === null) return;
       await summarize(run.owner, run.chatId, run.target, run.call, run.messageId, upto);
@@ -1236,11 +1308,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   ): Promise<ModelRequest> {
     const memory = options.memory;
     const slots: { -readonly [K in keyof PromptSlots]: PromptSlots[K] } = {};
-    const escape = escaperOf(run.target);
-    const expanded = await historyItems(run.owner, input.chat.id, input.page, escape, input.files);
+    const expanded = await historyItems(run.owner, input.chat.id, input.page, run.target, input.files, input.text);
     const full = expanded.items;
-    // Содержимое нового сообщения: файлы, затем слова человека (если они есть).
-    const message = input.files.length === 0 ? input.text : [expanded.latest, ...(input.text.trim() === '' ? [] : [input.text])].join('\n\n');
     let history: readonly HistoryItem[] = full;
     let tools: readonly ToolSpec[] | undefined;
     if (memory && overThreshold(full, input.more)) {
@@ -1251,7 +1320,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       if (summary === null) history = full.filter((m) => m.seq >= start);
       else {
         // Все сообщения после пересказа, пока новый не готов; совсем много — только окно.
-        history = historyAfter(await sinceSummary(run.owner, input.chat.id, summary.uptoSeq, input.page, full, escape, input.files));
+        history = historyAfter(await sinceSummary(run.owner, input.chat.id, summary.uptoSeq, input.page, full, run.target, input.files));
         slots.historySummary = summary.text;
       }
     }
@@ -1267,13 +1336,16 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     // Инструмент создания агента (3.14, Т05.04) — всем семействам, кроме generic (как 3.13). Место tools описывает
     // данные модели инструменты: тогда harness не говорит «инструментов нет».
     if (!generic) tools = [...(tools ?? []), CREATE_AGENT_TOOL];
+    // Чтение больших файлов (5.4) — тоже всегда, а не только когда файл есть: набор инструментов — начало запроса (З10).
+    if (!generic && options.files) tools = [...(tools ?? []), READ_FILE_TOOL, SEARCH_FILE_TOOL];
     if (tools) slots.tools = toolsText(tools.map((t) => t.name));
     // Подсказка агента — место agent сборщика, как данные человека (экранирование 3.12).
     if (run.agentPrompt !== null) slots.agent = run.agentPrompt;
     const built = buildRequest({
       target: { provider: run.target.provider, model: run.target.model },
-      history: history.map((m) => ({ role: m.role, parts: partsOf(m.text) })),
-      message,
+      history: history.map((m) => ({ role: m.role, parts: partsWithFiles(m.text, m.files ?? []) })),
+      // Файлы нового сообщения, затем слова человека (если они есть).
+      message: partsWithFiles(expanded.latest.text, expanded.latest.files ?? []),
       slots,
     });
     return { system: built.system, messages: built.messages, cache: built.cache, ...(tools ? { tools } : {}) };
@@ -1393,6 +1465,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         agentId: chat.agentId,
         agentPrompt,
         agentsMade: 0,
+        fileChars: 0,
+        filesNotSent: [],
         lastWrite: now(),
         flushTimer: undefined,
         writing: Promise.resolve(),
@@ -1434,6 +1508,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     errorReason: string | null;
     cut: MessageCut | null;
     limit: MessageLimit | null;
+    filesNotSent: readonly string[];
     provider: string | null;
     model: string | null;
   }
@@ -1447,6 +1522,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       errorReason: v.errorReason,
       cut: v.cut,
       limit: v.limit,
+      filesNotSent: v.filesNotSent,
       provider: v.provider,
       model: v.model,
       reset,
@@ -1469,10 +1545,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const m = ok(await store().getMessage(actor, chatId, messageId));
       const chat = ok(await store().getChat(actor, chatId));
       if (chat.ownerId !== actor.id) throw new HttpError(404, NOT_FOUND);
-      sendJson(res, 200, updateJson({ text: textOf(m.parts), status: m.status, errorReason: m.errorReason, cut: m.outcome?.cut ?? null, limit: m.outcome?.limit ?? null, provider: m.responder.provider, model: m.responder.model }, after));
+      sendJson(res, 200, updateJson({ text: textOf(m.parts), status: m.status, errorReason: m.errorReason, cut: m.outcome?.cut ?? null, limit: m.outcome?.limit ?? null, filesNotSent: m.outcome?.filesNotSent ?? [], provider: m.responder.provider, model: m.responder.model }, after));
       return;
     }
-    const view = () => updateJson({ text: run.text, status: run.status, errorReason: run.errorReason, cut: run.cut, limit: run.limit, provider: run.target.provider, model: run.target.model }, after);
+    const view = () => updateJson({ text: run.text, status: run.status, errorReason: run.errorReason, cut: run.cut, limit: run.limit, filesNotSent: run.filesNotSent, provider: run.target.provider, model: run.target.model }, after);
     if (!away) run.seenAt = now();
     else if (run.watching === 0) run.seenAt = 0;
     if (run.text.length !== after || run.status !== 'streaming') {

@@ -9,9 +9,11 @@ import type {
   StopReason,
   Tool,
 } from '@anthropic-ai/sdk/resources/messages/messages';
+import { base64, isImageMime } from './attachments.js';
 import { ModelError, parseArgs, reasonByStatus, type ModelErrorReason } from './errors.js';
 import type {
   AdapterOptions,
+  FilePart,
   FinishReason,
   ModelAdapter,
   ModelInfo,
@@ -91,10 +93,19 @@ function agentBlocks(parts: readonly Part[]): ContentBlockParam[] {
   return out;
 }
 
+/** Файл содержимым (5.4): картинка — блок image, PDF — document. */
+function fileBlock(p: FilePart): ContentBlockParam {
+  const data = base64(p.data);
+  return isImageMime(p.mime)
+    ? { type: 'image', source: { type: 'base64', media_type: p.mime, data } }
+    : { type: 'document', source: { type: 'base64', media_type: p.mime, data } };
+}
+
 function personBlocks(parts: readonly Part[]): ContentBlockParam[] {
   const out: ContentBlockParam[] = [];
   for (const p of parts) {
     if (p.type === 'text' && p.text !== '') out.push({ type: 'text', text: p.text });
+    else if (p.type === 'file') out.push(fileBlock(p));
     else if (p.type === 'tool-result') {
       out.push({
         type: 'tool_result',

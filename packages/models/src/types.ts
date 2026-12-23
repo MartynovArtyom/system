@@ -2,6 +2,8 @@
 // Части сообщения — формат версии 1 из карточки 3.1 (#183): text, tool-call, tool-result, reasoning.
 // Адаптер поставщика переводит этот вид в запрос своего API и обратно; история остаётся в формате Системы.
 
+import type { AttachmentMime } from './attachments.js';
+
 /** Поставщики общего вида (адаптеры всех четырёх — карточки 3.2 и 3.6). */
 export const PROVIDERS = ['anthropic', 'openai', 'google', 'openai-compatible'] as const;
 export type Provider = (typeof PROVIDERS)[number];
@@ -38,7 +40,19 @@ export interface ReasoningPart {
   readonly opaque?: { readonly provider: Provider; readonly data: string };
 }
 
-export type Part = TextPart | ToolCallPart | ToolResultPart | ReasoningPart;
+/**
+ * Файл содержимым запроса (карточка 5.4; Т16.12): картинка или PDF в сообщении человека. Живёт только в запросе: в базу
+ * не пишется, байты читаются перед отправкой. Что можно отправить поставщику, говорит attachable().
+ */
+export interface FilePart {
+  readonly type: 'file';
+  readonly mime: AttachmentMime;
+  /** Имя для поставщика. Имя, которое дал человек, стоит в тексте пометки, здесь — нейтральное. */
+  readonly name: string;
+  readonly data: Uint8Array;
+}
+
+export type Part = TextPart | ToolCallPart | ToolResultPart | ReasoningPart | FilePart;
 
 /** Роли сообщений Системы (#183): person — человек, agent — модель, system — указания, tool — результаты инструментов. */
 export type Role = 'person' | 'agent' | 'system' | 'tool';

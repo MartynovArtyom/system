@@ -6,6 +6,7 @@ import { createOpenAIAdapter } from './openai.js';
 import type { AdapterOptions, ConnectionSecret, ModelAdapter, Provider } from './types.js';
 
 export * from './types.js';
+export { IMAGE_MIMES, PDF_MIME, attachable, attachmentsRefused, isImageMime, type AttachmentMime, type ImageMime } from './attachments.js';
 export { MODEL_ERROR, MODEL_ERROR_REASONS, ModelError, isModelError, type ModelErrorReason } from './errors.js';
 export { toAnthropicMessages, anthropicReason } from './anthropic.js';
 export { toOpenAIMessages, openaiReason } from './openai.js';

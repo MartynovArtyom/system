@@ -628,15 +628,16 @@ export async function startServer(
   // Уведомления и непрочитанное (карточка 4.1): один предел на человека для списка и отметки чата.
   const notifications = db.openNotifications(journal, personalKeys);
   const notificationsLimit = new RateLimiter(RULES.notifications);
+  // Память чата (3.13): пересказ, индекс, get_record и открытие файла инструментами (5.4) — права и журнал в шве.
+  const memory = db.openMemory(journal, personalKeys);
   const chats = createChatRoutes({
     whoAmI: whoAmIFromSession(auth),
     store: chatStore,
     models: createModelGateway(llmConnections, createLlmService(llmConnections), { providerLimit }),
-    // Память чата (3.13): пересказ, индекс, get_record — права и журнал в шве.
-    memory: db.openMemory(journal, personalKeys),
+    memory,
     notifications,
     notificationsLimit,
-    files: createChatFiles(fileSeam, fileStore),
+    files: createChatFiles(fileSeam, fileStore, memory),
   });
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(

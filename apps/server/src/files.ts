@@ -2,12 +2,16 @@
 // Т16.09–Т16.12, Т04.05; договор #250 7944301976, решение 7944321067, уточнения 7944461665).
 // Право, запись и журнал — шов files.ts (@system/db), байты — FileStore; здесь HTTP, порядок записи и пределы.
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { FILE_LIMITS, type FileAccess, type FileError, type FilePart, type Files, type JobQueue, type JournalActor, type StoredFile } from '@system/db';
+import { FILE_LIMITS, type FileError, type FilePart, type Files, type JobQueue, type JournalActor, type Memory, type MemoryReader, type ModelProvider, type StoredFile } from '@system/db';
+import { attachable } from '@system/models';
+import { ATTACH_LIMITS, fitsAlone, neutralName, type AttachmentPart } from './attachments.js';
 import type { WhoAmI } from './auth.js';
 import { openBytes, sealBytes, sealedSize } from './file-cipher.js';
 import type { FileStore } from './file-store.js';
 import { TEXTUAL, VIEWABLE, typeDetector } from './file-type.js';
+import { FILE_LIMIT, fileToolError, NOT_TEXT, runFileCall, type FileCall, type FileToolResult } from './file-tools.js';
 import { HttpError, seamThrown, sendJson } from './http.js';
+import { RECORD_NOT_FOUND } from './memory.js';
 import { RateLimiter, RULES } from './rate-limit.js';
 
 export const FILES_API = '/api/files';
@@ -81,7 +85,7 @@ export function disposition(kind: 'attachment' | 'inline', raw: string): string 
 }
 
 /** Байты файла открытым текстом; файла нет или размер не тот — null. */
-async function plainBytes(store: FileStore, access: FileAccess): Promise<AsyncIterable<Uint8Array> | null> {
+async function plainBytes(store: FileStore, access: { readonly file: Pick<StoredFile, 'id' | 'sizeBytes'>; readonly key: Buffer | null }): Promise<AsyncIterable<Uint8Array> | null> {
   const { file, key } = access;
   if ((await store.size(file.id)) !== (key === null ? file.sizeBytes : sealedSize(file.sizeBytes))) return null;
   return key === null ? store.read(file.id) : openBytes(store.read(file.id), key, file.id);
@@ -296,9 +300,22 @@ export interface ChatFiles {
    * предел. Права проверяются здесь, на каждый запрос: удалённый или закрытый файл содержимым не уходит.
    */
   texts(actor: JournalActor, chatId: string, parts: readonly FilePart[]): Promise<Map<string, string>>;
+  /**
+   * Картинки и PDF содержимым для этого поставщика (5.4). Порядок, общий предел и права — как у texts; что не вошло или
+   * поставщик не берёт, уходит ссылкой.
+   */
+  attachments(actor: JournalActor, chatId: string, provider: ModelProvider, parts: readonly FilePart[]): Promise<Map<string, AttachmentPart>>;
+  /** Инструменты read_file и search_file (5.4). allowed — сколько знаков из файлов ещё можно отдать в этом ответе. */
+  run(reader: MemoryReader, call: FileCall, allowed: number): Promise<FileToolResult>;
 }
 
-export function createChatFiles(files: Files, store: FileStore): ChatFiles {
+async function collect(bytes: AsyncIterable<Uint8Array>): Promise<Buffer> {
+  const chunks: Uint8Array[] = [];
+  for await (const c of bytes) chunks.push(c);
+  return Buffer.concat(chunks);
+}
+
+export function createChatFiles(files: Files, store: FileStore, memory: Pick<Memory, 'openFile'>): ChatFiles {
   return {
     async attach(actor, chatId, ids) {
       const found = await files.ofChat(actor, chatId, ids);
@@ -326,9 +343,7 @@ export function createChatFiles(files: Files, store: FileStore): ChatFiles {
         try {
           const bytes = await plainBytes(store, access);
           if (bytes === null) continue;
-          const chunks: Uint8Array[] = [];
-          for await (const c of bytes) chunks.push(c);
-          const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+          const text = new TextDecoder('utf-8', { fatal: true }).decode(await collect(bytes));
           if (text.length > UPLOAD_LIMITS.modelFileChars || text.length > left) continue;
           left -= text.length;
           out.set(p.fileId, text);
@@ -338,6 +353,40 @@ export function createChatFiles(files: Files, store: FileStore): ChatFiles {
         }
       }
       return out;
+    },
+
+    async attachments(actor, chatId, provider, parts) {
+      const out = new Map<string, AttachmentPart>();
+      const fit = parts.filter((p) => attachable(provider, p.mime) && fitsAlone(p.mime, p.sizeBytes));
+      if (fit.length === 0) return out;
+      const open = await files.ofChat(actor, chatId, fit.map((p) => p.fileId));
+      let left: number = ATTACH_LIMITS.totalMax;
+      for (const p of fit) {
+        const access = open.get(p.fileId);
+        // Тип и размер — из записи о файле: часть сообщения только называет файл.
+        const mime = access?.file.mime ?? '';
+        if (!access || out.has(p.fileId) || out.size >= ATTACH_LIMITS.filesMax || access.file.sizeBytes > left || !attachable(provider, mime)) continue;
+        try {
+          const bytes = await plainBytes(store, access);
+          if (bytes === null) continue;
+          const data = await collect(bytes);
+          left -= data.length;
+          out.set(p.fileId, { type: 'file', fileId: p.fileId, mime, name: neutralName(mime), data });
+        } catch {
+          console.error(`файлы: вложение ${p.fileId} не прочитано для модели`);
+        }
+      }
+      return out;
+    },
+
+    async run(reader, call, allowed) {
+      // Предел исчерпан — до прав и журнала: файл не открывается.
+      if (allowed <= 0) return fileToolError(FILE_LIMIT);
+      const access = await memory.openFile(reader, call.id);
+      if (access === null) return fileToolError(RECORD_NOT_FOUND);
+      if (!TEXTUAL.has(access.file.mime)) return fileToolError(NOT_TEXT);
+      const bytes = await plainBytes(store, access);
+      return bytes === null ? fileToolError(RECORD_NOT_FOUND) : runFileCall(call, bytes, allowed);
     },
   };
 }

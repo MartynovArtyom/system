@@ -2,6 +2,7 @@
 // целиком (7927799579). Инструмент create_agent: модель вызывает его по просьбе человека; Система выполняет от имени
 // человека чата и только с его агентами. Текст результата — данные для модели и основа поля agentsCreated.
 import type { Agent, Chats, JournalActor, MessagePart } from '@system/db';
+import { READ_FILE, SEARCH_FILE } from './file-tools.js';
 
 export const CREATE_AGENT = 'create_agent';
 
@@ -44,6 +45,8 @@ export function toolsText(names: readonly string[]): string {
       'create_agent: create a new agent for the person, only when the person asks for it. It acts on behalf of the person and can use only their own agents.',
     );
   }
+  if (names.includes(READ_FILE)) lines.push('read_file: read a part of an attached text file by its id, when its content is not included in the request.');
+  if (names.includes(SEARCH_FILE)) lines.push('search_file: find an exact phrase in an attached text file by its id.');
   return lines.join('\n');
 }
 

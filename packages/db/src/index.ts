@@ -292,6 +292,7 @@ export {
   type Memory,
   type MemoryError,
   type MemoryReader,
+  type ReadableFile,
   type MemoryRecord,
   type MemoryRef,
   type MemoryResult,
