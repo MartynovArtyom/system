@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { Browser, Locator, Page } from '@playwright/test';
 import { expect, test } from '../../support/test';
 import { browserFetch, type BrowserResponse } from '../stage1/support/browser-api';
@@ -7,7 +8,7 @@ import { masterPage, signInAsInvitedUser } from '../stage1/support/people';
 import { BACKUPS_API, CATEGORIES_API, JOBS_API, JOURNAL_API, PERSONAL_KEY_API, THINGS_API } from '../stage2/support/paths';
 import { createChatApi, ensurePersonalKey, json, parse } from '../stage3/support/llm';
 import { AGENTS_API, NOTIFICATIONS_API, chatPage } from '../stage3/support/paths';
-import { uploadOk, uploadToBase, type FileCard } from './support/files';
+import { thingPage, uploadOk, uploadToBase, type FileCard } from './support/files';
 import {
   PEOPLE_API,
   ROLES_API,
@@ -979,4 +980,94 @@ test('Т11.01, Т16.40: на телефоне 390 px по-украински р�
   } finally {
     await context.close();
   }
+});
+
+// --- Экраны запроса доступа (5.7) ---
+// Метки и перечень (ж)–(к) — #271, 7948843863; решение тимлида и объём — #252, 7948855809. Экран файла в чате — в
+// stage3/chat.spec.ts. Пометка «5.7».
+
+/** Открыть вещь, к которой нет доступа: на экране «нет доступа»; named — видно ли её название. */
+async function openClosed(page: Page, id: string, named: boolean): Promise<Locator> {
+  await page.goto(thingPage(id));
+  const wall = page.getByTestId('no-access');
+  await expect(wall, 'нет экрана «нет доступа»').toBeVisible({ timeout: 15_000 });
+  await expect(wall, named ? 'закрытая вещь не названа' : 'вещь, которой человек не видит, названа').toHaveAttribute('data-named', String(named));
+  return wall;
+}
+
+/** Последний запрос доступа к вещи в чате уведомлений человека. */
+async function requestCard(page: Page, title: string): Promise<Locator> {
+  const home = await noticeChat(page);
+  await page.goto(chatPage(home));
+  const card = page.getByTestId('access-request').filter({ hasText: title }).last();
+  await expect(card, 'в чате уведомлений нет запроса').toBeVisible({ timeout: 15_000 });
+  return card;
+}
+
+test('Т11.24, Т11.29, Т11.30, Т11.32, Т11.34, Т11.35: на экране закрытой вещи человек просит доступ, оба вправе дать видят запрос; один дал — просивший открывает вещь, второй видит, кто ответил; доступ видно на вещи и его можно забрать', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person, personId, peer } = cast;
+    const { category } = await withResponder(cast);
+    const thing = await putInto(master, await newThing(master, 'Экран: смета'), [category.id], { visibility: 'public' });
+    const peerId = await idOf(peer);
+    const wall = await openClosed(peer, thing.id, true);
+    await expect(wall, 'на экране нет названия закрытой вещи').toContainText(thing.title);
+    await peer.getByTestId('access-ask').click();
+    await expect(peer.getByTestId('access-asked'), 'нет «Запрос отправлен»').toBeVisible();
+    await peer.reload();
+    await expect(peer.getByTestId('access-asked'), 'после перезагрузки открытого запроса не видно').toBeVisible({ timeout: 15_000 });
+    await expect(peer.getByTestId('access-ask'), 'открытый запрос можно отправить снова').toHaveCount(0);
+
+    // Карточка у Мастера открыта до ответа второго: после перезагрузки она знает, кто ответил.
+    const [atMaster, atPerson] = [await requestCard(master, thing.title), await requestCard(person, thing.title)];
+    for (const card of [atMaster, atPerson]) await expect(card, 'запрос не ждёт ответа').toHaveAttribute('data-state', 'open');
+    await atPerson.getByTestId('access-grant').click();
+    await expect(atPerson, 'после «Дать доступ» запрос не выдан').toHaveAttribute('data-state', 'granted');
+    await master.reload();
+    await expect(atMaster, 'второму получателю не видно, что запрос решён').toHaveAttribute('data-state', 'granted', { timeout: 15_000 });
+    await expect(atMaster.getByTestId('access-decided-by'), 'не сказано, кто ответил').toContainText(await emailOf(master, personId));
+    await expect(atMaster.getByTestId('access-grant'), 'решённый запрос можно выдать ещё раз').toHaveCount(0);
+
+    await peer.goto(thingPage(thing.id));
+    await expect(peer.getByTestId('thing-title'), 'просивший не открыл вещь после выдачи').toContainText(thing.title, { timeout: 15_000 });
+    await master.goto(thingPage(thing.id));
+    const given = at(master, 'thing-access-person', { id: peerId });
+    await expect(given, 'на вещи не видно, кому дан доступ').toBeVisible({ timeout: 15_000 });
+    await expect(given, 'не сказано, что доступ дан по запросу').toHaveAttribute('data-by-request', 'true');
+    await given.getByTestId('thing-access-revoke').click();
+    await expect(given, 'забранный доступ остался в списке').toHaveCount(0);
+    await openClosed(peer, thing.id, true);
+  });
+});
+
+test('Т11.33: отказ на экране — просивший видит ответ, повторный запрос сразу не проходит и сказано почему', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, peer }) => {
+    const thing = await newThing(master, 'Экран: отказ', { visibility: 'public' });
+    await openClosed(peer, thing.id, true);
+    await peer.getByTestId('access-ask').click();
+    await expect(peer.getByTestId('access-asked'), 'нет «Запрос отправлен»').toBeVisible();
+    const card = await requestCard(master, thing.title);
+    await card.getByTestId('access-deny').click();
+    await expect(card, 'после «Отказать» запрос не закрыт отказом').toHaveAttribute('data-state', 'denied');
+    const home = await noticeChat(peer);
+    await peer.goto(chatPage(home));
+    await expect(peer.locator('[data-testid="chat-event"][data-code="access.denied"]').last(), 'просивший не видит отказа').toContainText(thing.title, { timeout: 15_000 });
+    await openClosed(peer, thing.id, true);
+    await peer.getByTestId('access-ask').click();
+    await expect(peer.getByTestId('access-ask-error'), 'повтор сразу после отказа: не та причина').toHaveAttribute('data-error', 'recently-denied');
+  });
+});
+
+test('Т11.27, Т16.39: скрытая вещь и вещь, которой нет, на экране одинаковы — без названия и без кнопки «Попросить доступ»', async ({ browser, page }) => {
+  await withCast(browser, page, async ({ master, peer }) => {
+    const hidden = await newThing(master, 'Экран: скрытая', { visibility: 'hidden' });
+    const texts: string[] = [];
+    for (const id of [hidden.id, randomUUID()]) {
+      const wall = await openClosed(peer, id, false);
+      texts.push((await wall.innerText()).trim());
+      await expect(peer.getByTestId('access-ask'), 'к невидимой вещи предлагают просить доступ').toHaveCount(0);
+      expect((await peer.locator('body').innerText()).includes(hidden.title), 'на экране название скрытой вещи').toBe(false);
+    }
+    expect(texts[0], 'скрытая вещь на экране отличается от несуществующей').toBe(texts[1]);
+  });
 });

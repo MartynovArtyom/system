@@ -17,6 +17,12 @@ export const fileContentApi = (id: string, view = false): string => `${fileApi(i
 /** Загрузка файла в чат (POST, тело — байты). */
 export const chatFilesApi = (chatId: string, name: string): string => `${CHATS_API}/${chatId}/files?name=${encodeURIComponent(name)}`;
 
+/** Страница вещи (5.7, #271, 7948843863, решение п. 1). */
+export const thingPage = (id: string): string => `/home/things/${id}`;
+
+/** Слова, по которым рядовой человек узнал бы о проверке загрузок (Т17.08, Т17.24). */
+export const TELLS = /virus|вірус|вирус|malware|threat|загроз|угроз|macro|макрос|quarantin|карантин|checking|scan|security|безпек|безопасн|blocked|заблок|перевірк|проверк/i;
+
 /** Ответ на загрузку. */
 export type Uploaded = { id: string; name: string; sizeBytes: number; mime: string; state: string; createdAt: string };
 /** Карточка файла: ещё автор, источник и чат рождения. */
