@@ -1631,13 +1631,14 @@ test('Т16.32: предложить категорию может и челов�
       const now = await propertiesOf(master, thing);
       expect({ proposals: now.proposals.map((p) => p.id), categories: now.categories }, `${what}: предложение решено или вещь изменена`).toEqual({ proposals: [made.id], categories: [] });
     };
-    expect((await answerCategory(person, thing, made.id, 'yes')).status < 300, 'предложивший принял сам').toBe(false);
+    // Предложившему его предложение видно, поэтому 403; остальным предложения нет (#281, 7952026876, раздел 4) — 404.
+    expectError(await answerCategory(person, thing, made.id, 'yes'), 403, 'forbidden', 'предложивший принимает сам');
     await stands('ответ предложившего');
 
     // Посторонний открывает вещь, но не вправе ответить: предложения для него нет.
     expect((await propertiesOf(peer, thing)).proposals, 'предложение видно постороннему').toEqual([]);
     expectError(await browserFetch(peer, proposalsApi(thing.id, made.id)), 404, 'not-found', 'чужое предложение');
-    expect((await answerCategory(peer, thing, made.id, 'yes')).status < 300, 'посторонний принял предложение').toBe(false);
+    expectError(await answerCategory(peer, thing, made.id, 'yes'), 404, 'not-found', 'посторонний принимает предложение');
     await stands('ответ постороннего');
 
     // Вещь закрыли: свойства, предложение и ответ — как у несуществующей.
