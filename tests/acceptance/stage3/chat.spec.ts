@@ -4964,3 +4964,91 @@ test('Т02.45, Т02.46: на телефоне 390 px по-украински ф�
     await expectNoSideScroll(page, 'подключение со списком моделей');
   });
 });
+
+// Карточка 5.0 (#252): инструменты чтения большого файла, карточка 5.4 (#255). Договор — 7945481294, решение тимлида —
+// 7945492734, объём — #252, 7945493098. Картинки и PDF содержимым, повтор без вложений и filesNotSent здесь не проверить:
+// заглушка — «совместимый» поставщик, а ему вложения всегда уходят ссылкой. Это тесты разработчика на записанных запросах.
+
+/** Спросить с одним вызовом инструмента; вернуть результат инструмента, ушедший модели, и сам ответ. */
+async function askWithTool(page: Page, chatId: string, tool: string, args: Record<string, unknown>, files: string[] = []): Promise<{ result: string; reply: Message | undefined; first: StubCall | undefined }> {
+  stubA.queueToolCall(tool, args);
+  const since = stubA.completions().length;
+  const res = await sendFiles(page, chatId, marker(`вызови ${tool}`), files);
+  expect(res.status, `сообщение не отправлено (${res.text.slice(0, 200)})`).toBe(202);
+  const id = parse<Sent>(res).agent.id;
+  expect((await waitAgent(page, chatId, id)).status, `ответ с ${tool} не завершён`).toBe('done');
+  const [first, second] = answerCalls(stubA, since);
+  const result = (second?.messages ?? []).filter((m) => m.role === 'tool').map((m) => messageText(m.content)).join('\n');
+  return { result, reply: (await readAllMessages(page, chatId)).find((m) => m.id === id), first };
+}
+
+test('Т16.12: у большого текстового файла модель находит нужное место и читает кусок — search_file и read_file; текст куска в чате не хранится, в журнале чтение без имени файла; неизвестной модели инструментов нет', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  stubA.addModel(GPT_STUB);
+  const { a } = await masterWithTwo(page, browser);
+  const secret = `Кодовое слово ${rand()}`;
+  const before = 'строка сметы. '.repeat(9_000);
+  const content = `${before}${secret}. ${'хвост файла. '.repeat(2_000)}`;
+  const seen = await seenOf(page, MEMORY_READ);
+  const chatId = await createChatApi(page);
+  expect((await putChatModel(page, chatId, a, GPT_STUB)).status).toBe(200);
+  const file = await uploadOk(page, chatId, `Большая смета ${rand()}.txt`, Buffer.from(content, 'utf8'));
+
+  const found = await askWithTool(page, chatId, 'search_file', { id: file.id, query: secret.toUpperCase() }, [file.id]);
+  const names = JSON.stringify(found.first?.tools ?? []);
+  for (const tool of ['read_file', 'search_file']) expect(names, `модели не дан инструмент ${tool}`).toContain(tool);
+  expect(lastUser(found.first!), 'у файла-ссылки не сказано, чем его читать').toContain('read_file');
+  expect(found.first?.raw.includes(secret), 'содержимое большого файла ушло без инструмента').toBe(false);
+  expect(found.result, 'поиск не нашёл единственного места').toContain(`File: ${file.id}\nMatches: 1, more: no`);
+  expect(found.result, 'у совпадения нет слов вокруг').toContain(secret);
+  expect(found.result, 'у совпадения нет смещения, с которого читать').toContain(String(content.indexOf(secret)));
+
+  const offset = content.indexOf(secret);
+  const read = await askWithTool(page, chatId, 'read_file', { id: file.id, offset, length: 100 });
+  expect(read.result, 'прочитан не тот кусок').toBe(`File: ${file.id}\nCharacters: ${offset}-${offset + 100} of ${content.length}\n\n${content.slice(offset, offset + 100)}`);
+  const head = await askWithTool(page, chatId, 'read_file', { id: file.id });
+  expect(head.result, 'без границ прочитано не начало до предела').toBe(`File: ${file.id}\nCharacters: 0-20000 of ${content.length}\n\n${content.slice(0, 20_000)}`);
+
+  expect((read.reply as { filesNotSent?: unknown } | undefined)?.filesNotSent, 'у ответа, для которого ушло всё, нет пустого filesNotSent').toEqual([]);
+  // Ответ заглушки повторяет результат инструмента, поэтому смотрим части сообщения, кроме слов ответа.
+  const kept = JSON.stringify({ ...read.reply, text: '', parts: (read.reply?.parts ?? []).filter((p) => p.type !== 'text') });
+  expect(kept.includes(secret), 'прочитанный текст файла сохранён в сообщении').toBe(false);
+  const entries = (await journalOf(page, MEMORY_READ)).entries.filter((e) => !seen.has(e.id) && valueOf(e.change?.ref) === `file:${file.id}`);
+  expect(entries.map((e) => valueOf(e.change?.result)), 'в журнале не три чтения файла').toEqual(['found', 'found', 'found']);
+  for (const piece of [file.name, secret]) expect(JSON.stringify(entries).includes(piece), 'в журнале имя файла или слова поиска').toBe(false);
+
+  const plain = await createChatApi(page);
+  const other = await uploadOk(page, plain, `Ещё смета ${rand()}.txt`, Buffer.from(content, 'utf8'));
+  const call = await askWithFiles(page, plain, marker('без инструментов'), [other.id]);
+  expect(call.tools ?? [], 'неизвестной модели даны инструменты').toEqual([]);
+  expect(lastUser(call).includes('read_file'), 'неизвестной модели обещан инструмент').toBe(false);
+});
+
+test('Т16.12, Т16.13: инструментами не прочитать чужой, удалённый и несуществующий файл — ответ один и тот же; у своей картинки читаемого текста нет', async ({ browser, page }) => {
+  test.setTimeout(90_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const chatId = await createChatApi(page);
+  const secret = `тайна${rand()}`;
+  const text = Buffer.from(`${secret} `.repeat(20), 'utf8');
+  const removed = await uploadOk(page, chatId, `Удаляемый ${rand()}.txt`, text);
+  expect((await browserFetch(page, fileApi(removed.id), { method: 'DELETE' })).status, 'файл не удалён').toBeLessThan(300);
+  const foreign = await asGrantee(browser, async (other) => uploadOk(other, await createChatApi(other), `Чужой ${rand()}.txt`, text));
+  const seen = await seenOf(page, MEMORY_READ);
+  for (const [tool, extra] of [['read_file', {}], ['search_file', { query: secret }]] as const) {
+    const ghost = (await askWithTool(page, chatId, tool, { id: MISSING_ID, ...extra })).result;
+    expect(ghost, `${tool}: несуществующий файл`).toContain('record not found');
+    for (const [what, id] of [['чужой', foreign.id], ['удалённый', removed.id]] as const) {
+      const got = await askWithTool(page, chatId, tool, { id, ...extra });
+      expect(got.result, `${tool}, ${what} файл: ответ отличается от ответа на несуществующий`).toBe(ghost);
+    }
+  }
+  await expect
+    .poll(async () => (await journalOf(page, MEMORY_READ)).entries.filter((e) => !seen.has(e.id) && valueOf(e.change?.ref) === `file:${foreign.id}`).map((e) => valueOf(e.change?.result)), {
+      message: 'в журнале нет двух отказов на чужой файл',
+    })
+    .toEqual(['denied', 'denied']);
+
+  const image = await uploadOk(page, chatId, `Снимок ${rand()}.png`, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52]));
+  expect((await askWithTool(page, chatId, 'read_file', { id: image.id })).result, 'картинка прочитана текстом').toContain('this file has no readable text');
+});
