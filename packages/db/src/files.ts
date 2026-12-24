@@ -320,9 +320,9 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     if (!placed.ok) return { ok: false, error: placeError(placed.error) };
     const { type, subtype } = await typeOfFile(client, stored.mime, ticket.name);
     const t = await client.query<{ createdAt: Date }>(
-      `INSERT INTO "thing" ("id", "kind", "title", "authorId", "type", "subtype", "visibility", "personalOrigin")
-       VALUES ($1, 'file', $2, $3, $5, $6, $4, false) RETURNING "createdAt"`,
-      [ticket.id, ticket.name, actor.id, placed.value.visibility, type, subtype],
+      `INSERT INTO "thing" ("id", "kind", "title", "authorId", "type", "subtype", "visibility", "personalOrigin", "visibilityFrom")
+       VALUES ($1, 'file', $2, $3, $5, $6, $4, false, $7) RETURNING "createdAt"`,
+      [ticket.id, ticket.name, actor.id, placed.value.visibility, type, subtype, placed.value.visibilityFrom],
     );
     const createdAt = t.rows[0]?.createdAt;
     if (createdAt === undefined) throw new Error('файл: база не вернула запись');
@@ -385,8 +385,8 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         // У личного подтип в базу не пишется: он назвал бы содержимое. Автору его показывает имя (types.ts).
         const { type, subtype } = chat.personal ? { type: fileTypeOf(stored.mime, ticket.name), subtype: null } : await typeOfFile(client, stored.mime, ticket.name);
         const t = await client.query<{ createdAt: Date }>(
-          `INSERT INTO "thing" ("id", "kind", "title", "authorId", "type", "subtype", "visibility", "personalOrigin")
-           SELECT $1, 'file', $2, $3, $6, $7, c."visibility", $4 FROM "thing" c WHERE c."id" = $5 RETURNING "createdAt"`,
+          `INSERT INTO "thing" ("id", "kind", "title", "authorId", "type", "subtype", "visibility", "personalOrigin", "visibilityFrom")
+           SELECT $1, 'file', $2, $3, $6, $7, c."visibility", $4, c."visibilityFrom" FROM "thing" c WHERE c."id" = $5 RETURNING "createdAt"`,
           [ticket.id, chat.personal ? SEALED_FILE_NAME : ticket.name, actor.id, chat.personal, chat.id, type, subtype],
         );
         const createdAt = t.rows[0]?.createdAt;

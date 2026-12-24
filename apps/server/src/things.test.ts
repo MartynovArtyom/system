@@ -5,7 +5,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Auth, People, Thing, ThingListItem, ThingResult, Things } from '@system/db';
+import type { AccessRequests, Auth, CategoryProposal, CategoryProposalResult, People, Seen, Thing, ThingListItem, ThingProperties, ThingPropertiesStore, ThingResult, Things } from '@system/db';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
 import { createRoutes } from './routes.js';
@@ -247,5 +247,124 @@ describe('адреса вещей', () => {
     ]);
     expect((await call('PUT', `/api/things/${TITLE_ONLY_ID}/access/${MASTER_ID}`, undefined, USER)).status).toBe(403);
     expect((await call('PUT', `/api/things/00000000-0000-4000-8000-0000000000ff/access/${MASTER_ID}`, undefined, USER)).status).toBe(404);
+  });
+});
+
+describe('адреса свойств и предложений (карточка 5.14)', () => {
+  const PROPOSAL_ID = '00000000-0000-4000-8000-0000000000dd';
+  const seen: Seen = { author: { id: USER_ID, email: 'user@example.com' }, master: true, roles: [], people: 0, title: false };
+  const PROPOSAL: CategoryProposal = {
+    id: PROPOSAL_ID, source: 'person', by: { id: USER_ID, email: 'user@example.com' }, state: 'open', thing: { id: THING_ID, kind: 'record', title: 'Отчёт' },
+    categories: [{ id: CAT_ID, path: 'Продажі' }], visibility: 'hidden', seenNow: seen, seenAfter: seen, createdAt: new Date(0), expiresAt: new Date(1000),
+    decidedAt: null, decidedBy: null, canAnswer: true,
+  };
+  const PROPOSAL_JSON = { ...PROPOSAL, createdAt: new Date(0).toISOString(), expiresAt: new Date(1000).toISOString() };
+  const PROPERTIES: ThingProperties = {
+    thing: THING, categories: [], visibility: { value: 'hidden', from: 'own', category: null }, seen,
+    can: { addCategories: 'no', removeCategories: false, visibility: true, title: true, share: true, propose: true, askType: false },
+    proposals: [PROPOSAL],
+  };
+  let server: Server;
+  let base: string;
+  let calls: unknown[];
+  let answer: CategoryProposalResult<CategoryProposal>;
+  let created: boolean;
+
+  beforeEach(async () => {
+    calls = [];
+    answer = { ok: true, value: PROPOSAL };
+    created = true;
+    const store: ThingPropertiesStore = {
+      get: async (actor, id) => {
+        calls.push(['get', actor.id, id]);
+        return id === THING_ID ? { ok: true, value: PROPERTIES } : { ok: false, error: id === TITLE_ONLY_ID ? 'forbidden' : 'not-found' };
+      },
+      update: async (_actor, _id, patch) => ({ ok: true, value: { thing: { ...THING, title: String(patch.title) }, circle: { change: 'same', before: seen, after: seen } } }),
+      propose: async (actor, id, categoryIds) => {
+        calls.push(['propose', actor.id, id, categoryIds]);
+        return answer.ok ? { ok: true, value: { proposal: answer.value, created } } : answer;
+      },
+      proposal: async (actor, id, proposalId) => {
+        calls.push(['proposal', actor.id, id, proposalId]);
+        return answer;
+      },
+      answer: async (actor, id, proposalId, yes) => {
+        calls.push(['answer', actor.id, id, proposalId, yes]);
+        return answer;
+      },
+      assignBySystem: () => Promise.reject(new Error('адреса нет')),
+    };
+    const requests = {
+      closed: async () => ({ thing: { id: TITLE_ONLY_ID, kind: 'file', title: 'Открытая', type: 'file', subtype: null }, request: null }),
+    } as unknown as AccessRequests;
+    server = createServer(createHandler(SHA, async () => true, createRoutes({ auth, people: unusedPeople, things: fakeThings().things, thingProperties: store, accessRequests: requests, webRoot: '/nowhere' })));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    return () => new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  const call = async (method: string, path: string, body?: unknown, who = 'user'): Promise<{ status: number; body: unknown; headers: Headers }> => {
+    const res = await fetch(`${base}/api/things/${path}`, {
+      method,
+      headers: { 'content-type': 'application/json', origin: base, cookie: `who=${who}` },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return { status: res.status, body: await res.json(), headers: res.headers };
+  };
+
+  it('свойства: 200; видна названием — 403 с названием и запросом, как у самой вещи; не видна — 404; правка отвечает кругом', async () => {
+    expect(await call('GET', `${THING_ID}/properties`)).toMatchObject({
+      status: 200,
+      body: { ...PROPERTIES, thing: { ...THING, createdAt: new Date(0).toISOString() }, proposals: [PROPOSAL_JSON] },
+    });
+    expect(await call('GET', `${TITLE_ONLY_ID}/properties`)).toMatchObject({ status: 403, body: { error: 'forbidden', thing: { title: 'Открытая' }, request: null } });
+    expect(await call('GET', `${CAT_ID}/properties`)).toMatchObject({ status: 404, body: { error: 'not-found' } });
+    expect(await call('PATCH', THING_ID, { title: 'Новое' })).toMatchObject({ status: 200, body: { id: THING_ID, title: 'Новое', circle: { change: 'same', before: seen, after: seen } } });
+  });
+
+  it('предложить: 201, повтор — 200; посмотреть и ответить; чужие поля в ядро не идут; неверный ответ — 400', async () => {
+    expect(await call('POST', `${THING_ID}/proposals`, { categoryIds: [CAT_ID], source: 'system' })).toMatchObject({ status: 201, body: { proposal: PROPOSAL_JSON } });
+    created = false;
+    expect((await call('POST', `${THING_ID}/proposals`, { categoryIds: [CAT_ID] })).status).toBe(200);
+    expect(await call('GET', `${THING_ID}/proposals/${PROPOSAL_ID}`)).toMatchObject({ status: 200, body: { proposal: PROPOSAL_JSON } });
+    expect((await call('POST', `${THING_ID}/proposals/${PROPOSAL_ID}`, { answer: 'no' })).status).toBe(200);
+    expect(calls).toEqual([
+      ['propose', USER_ID, THING_ID, [CAT_ID]],
+      ['propose', USER_ID, THING_ID, [CAT_ID]],
+      ['proposal', USER_ID, THING_ID, PROPOSAL_ID],
+      ['answer', USER_ID, THING_ID, PROPOSAL_ID, 'no'],
+    ]);
+    expect(await call('POST', `${THING_ID}/proposals/${PROPOSAL_ID}`, { answer: true })).toMatchObject({ status: 400, body: { error: 'bad-request', field: 'answer' } });
+  });
+
+  it('отказы предложения — своими кодами; 401 и 405', async () => {
+    const at = new Date(Date.now() + 90_000);
+    const cases: [CategoryProposalResult<CategoryProposal>, number, object][] = [
+      [{ ok: false, error: 'not-found' }, 404, { error: 'not-found' }],
+      [{ ok: false, error: 'forbidden' }, 403, { error: 'forbidden' }],
+      [{ ok: false, error: 'bad-category' }, 400, { error: 'bad-category' }],
+      [{ ok: false, error: 'not-needed' }, 409, { error: 'not-needed' }],
+      [{ ok: false, error: 'too-many' }, 409, { error: 'too-many' }],
+      [{ ok: false, error: 'recently-denied', retryAt: at }, 409, { error: 'recently-denied', retryAt: at.toISOString() }],
+      [{ ok: false, error: 'too-often', retryAt: at }, 429, { error: 'too-many' }],
+      [{ ok: false, error: 'answered', proposal: PROPOSAL }, 409, { error: 'answered', proposal: PROPOSAL_JSON }],
+      [{ ok: false, error: 'changed', proposal: PROPOSAL }, 409, { error: 'changed', proposal: PROPOSAL_JSON }],
+      [{ ok: false, error: 'expired', proposal: PROPOSAL }, 410, { error: 'expired', proposal: PROPOSAL_JSON }],
+    ];
+    for (const [result, status, body] of cases) {
+      answer = result;
+      const r = await call('POST', `${THING_ID}/proposals/${PROPOSAL_ID}`, { answer: 'yes' });
+      expect([r.status, r.body]).toEqual([status, body]);
+      if (status === 429) expect(Number(r.headers.get('retry-after'))).toBeGreaterThan(80);
+    }
+    calls = [];
+    for (const [method, path] of [['GET', 'properties'], ['POST', 'proposals'], ['GET', `proposals/${PROPOSAL_ID}`]] as const) {
+      expect((await call(method, `${THING_ID}/${path}`, method === 'POST' ? {} : undefined, 'nobody')).status).toBe(401);
+    }
+    for (const [path, allow] of [['properties', 'GET'], ['proposals', 'POST'], [`proposals/${PROPOSAL_ID}`, 'GET, POST']] as const) {
+      const r = await call('DELETE', `${THING_ID}/${path}`);
+      expect([r.status, r.headers.get('allow')]).toEqual([405, allow]);
+    }
+    expect(calls).toEqual([]);
   });
 });
