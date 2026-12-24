@@ -488,6 +488,9 @@ interface Run {
   /** Итог записан и расход ответа учтён (3.33): этого ждут проверка лимита и следующий пункт плана (6.59). */
   readonly spent: Promise<void>;
   readonly markSpent: () => void;
+  /** Сверка с закрытым закончена или не вышла (5.34): до этого ответ для читателей ещё идёт. */
+  readonly checked: Promise<void>;
+  readonly markChecked: () => void;
   /** Итог для базы и его запись: идёт или прошла. */
   finalPatch: Parameters<Chats['updateMessage']>[2] | undefined;
   saving: Promise<boolean> | undefined;
@@ -918,6 +921,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   const unsaved = new Map<string, Run>();
   /** Закончившиеся ответы, расход которых ещё не учтён: проверка лимита их ждёт (3.33). */
   const unspent = new Set<Run>();
+  /** Ответы, которые ещё сверяются с закрытым или будут (5.34), по id: читатель законченными их не видит. */
+  const unchecked = new Map<string, Run>();
   const waitingOf = new Map<string, number>();
   const active = new Set<Promise<void>>();
   /** Чат → идущий пересказ (3.25, Т05.24): на чат один за раз. Сервер у установки один, после перезапуска запросов нет. */
@@ -1208,13 +1213,36 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   async function finish(run: Run): Promise<boolean> {
     run.markEnded();
     const saved = await save(run);
-    await checkClosed(run);
+    await checkClosed(run).finally(() => checkOver(run));
     // Порознь: следующая отправка ждёт расход (3.33), а уведомление может писаться дольше.
     await Promise.all([tellKeyTrouble(run), recordSpend(run).finally(run.markSpent)]);
     setTimeout(() => {
       if (runs.get(run.messageId) === run) runs.delete(run.messageId);
     }, KEEP_FINISHED_MS).unref();
     return saved;
+  }
+
+  function checkOver(run: Run): void {
+    unchecked.delete(run.messageId);
+    run.markChecked();
+  }
+
+  /**
+   * Читатель открывает чат в первый миг после ответа (5.34): ответ уже показан законченным спросившему, а сверка идёт, и до её конца
+   * он закрыт и тому, кому открыт. Ждём её. Не успела за saveWaitMs — ответ для читателя ещё идёт: возвращаются id таких.
+   */
+  async function beingWritten(chatId: string): Promise<ReadonlySet<string>> {
+    const inChat = (): Run[] => [...unchecked.values()].filter((run) => run.chatId === chatId);
+    const over = inChat().filter((run) => run.status !== 'streaming');
+    if (over.length > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<void>((r) => {
+        timer = setTimeout(r, saveWaitMs);
+      });
+      await Promise.race([Promise.all(over.map((run) => run.checked)), late]);
+      clearTimeout(timer);
+    }
+    return new Set(inChat().map((run) => run.messageId));
   }
 
   /** Сверить законченный ответ с закрытым (Т05.46). Не вышло — отметка «сверяется» остаётся, и читателям без прав ответ закрыт. */
@@ -2152,6 +2180,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (hasClosedLine(slots.tasks) || history.some((m) => hasClosedLine(m.text))) slots.closedNote = CLOSED_NOTE;
     // Есть закрытое кому-то из читателей — готовый ответ сверяется с ним, до того читателям он закрыт (Т05.46).
     if (forbidden !== null) run.closedCheck = withTasks(checkMaterial({ forbidden, history, page: input.page, asked: input.text, summary: retold }), written);
+    if (forbidden !== null) unchecked.set(run.messageId, run);
     if (memory && !(await memory.noteRequest(run.owner, run.messageId, { held, check: forbidden !== null }))) throw new Error('опора ответа не записана');
     const built = buildRequest({
       target: { provider: run.target.provider, model: run.target.model },
@@ -2365,6 +2394,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const spent = new Promise<void>((r) => {
       markSpent = r;
     });
+    let markChecked = (): void => undefined;
+    const checked = new Promise<void>((r) => {
+      markChecked = r;
+    });
     const after = input.goOn?.after;
     const made = after?.made ?? attemptCalls(input.attempts ?? []);
     const run: Run = {
@@ -2430,6 +2463,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       markEnded: () => markEnded(),
       spent,
       markSpent: () => markSpent(),
+      checked,
+      markChecked: () => markChecked(),
       finalPatch: undefined,
       saving: undefined,
     };
@@ -2447,6 +2482,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     }).finally(() => {
       active.delete(p);
       run.markSpent();
+      checkOver(run);
     });
     active.add(p);
   }
@@ -2872,6 +2908,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       if ([before, after, around].filter((x) => x !== undefined).length > 1) badRequest('cursor');
       // Чтение переписки — по одному правилу с местом записи журнала (3.16): чужое и несуществующее — 404.
       const canSend = mayWrite(actor, await readableChat(actor, chatId));
+      const writing = canSend ? new Set<string>() : await beingWritten(chatId);
       const page = ok(
         await store().readMessages(actor, chatId, {
           limit,
@@ -2888,7 +2925,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const personal = canSend || attachedIds.length === 0 ? new Set<string>() : ((await options.files?.personalOf(attachedIds)) ?? new Set<string>());
       const proposals = (await options.agentBase?.ofMessages(actor, page.messages.filter((m) => m.role === 'agent').map((m) => m.id))) ?? new Map<string, Proposal[]>();
       sendJson(res, 200, {
-        messages: page.messages.map((m) => messageJson(m, states, proposals, canSend, retryId, asks, personal)),
+        messages: page.messages.map((m) => messageJson(m.closed && writing.has(m.id) ? { ...m, status: 'streaming', errorReason: null } : m, states, proposals, canSend, retryId, asks, personal)),
         canSend,
         nextBefore: page.nextBefore,
         ...(page.nextAfter !== undefined ? { nextAfter: page.nextAfter } : {}),
