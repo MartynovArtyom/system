@@ -1862,6 +1862,7 @@ test('Т10.15, Т19.03, Т10.47: человек создаёт скилл фор
     await refused('bad-category');
     await person.locator(`[data-testid="skill-form-category"][data-id="${category!.id}"]`).check();
     await expect(person.locator(`[data-testid="skill-form-category"][data-id="${other!.id}"]`), 'вторая доступная категория не предложена').not.toBeChecked();
+    await refused('bad-visibility');
     await field(person, 'visibility').selectOption('hidden');
     await field(person, 'save').click();
 
