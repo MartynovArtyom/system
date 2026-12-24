@@ -7407,7 +7407,7 @@ const asks = (x: unknown): boolean => typeof x === 'object' && x !== null && ((x
 
 test('Т16.26, Т16.45, Т16.24: о файлах сообщения в личном чате один вопрос «личное или рабочее»; «рабочее» открывает файл Мастеру, но не коллеге; «личное» и молчание — никому', async ({ browser, page }) => {
   test.setTimeout(150_000);
-  await withChatCast(page, browser, async ({ master, author, peer, peerId }) => {
+  await withChatCast(page, browser, async ({ master, author, peer }) => {
     const chatId = await createChatApi(author);
     const upload = (name: string) => uploadOk(author, chatId, `${name} ${rand()}.txt`, Buffer.from(`содержимое ${rand()}`));
     const work = [await upload('Смета'), await upload('Счёт')];
@@ -7427,10 +7427,6 @@ test('Т16.26, Т16.45, Т16.24: о файлах сообщения в личн�
 
     expect(await refusal(answer(peer, [work[0]!.id], 'work')), 'о чужом файле ответил посторонний').toEqual({ status: 404, error: 'not-found' });
     expect(await askedNow(work[0]!.id), 'чужой ответ засчитан').toBe(true);
-    // Переход к 5.26 (#395): отказ обязателен, сейчас это 403 `forbidden`, с 5.26 — 409 `origin-unanswered`. Когда код 5.26 слит, убрать: случай держит тест «Т16.51, Т16.52».
-    const refusedBeforeAnswer = [{ status: 403, error: 'forbidden' }, { status: 409, error: 'origin-unanswered' }];
-    expect(refusedBeforeAnswer, 'личным файлом поделились в обход вопроса').toContainEqual(await refusal(giveAccess(author, own.id, peerId)));
-    expect(refusedBeforeAnswer, 'личному файлу сменили видимость в обход вопроса').toContainEqual(await refusal(putVisibility(author, own.id, 'public')));
 
     const said = await answer(author, work.map((f) => f.id), 'work');
     expect(said.status, `ответ «рабочее» не принят (${said.text.slice(0, 200)})`).toBeLessThan(300);
