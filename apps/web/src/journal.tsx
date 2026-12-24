@@ -327,15 +327,17 @@ export function label(tr: Tr, kind: 'action' | 'field' | 'value' | 'object' | 'v
 const actionLabel = (tr: Tr, action: string): string => label(tr, 'action', action);
 
 /** Подтип документа в записи — код; человеку показывается его нынешнее название (5.13). */
-type SubtypeNames = ReadonlyMap<string, string>;
+type SubtypeNames = ReadonlyMap<string, string> | null;
 const NO_NAMES: SubtypeNames = new Map();
-const named = (name: string, value: unknown, subtypes: SubtypeNames): unknown => (name === 'subtype' && typeof value === 'string' ? (subtypes.get(value) ?? value) : value);
+/** Названия ещё идут (null) — многоточие, а не код на долю секунды; названия нет — код. */
+const subtypeName = (code: string, subtypes: SubtypeNames): string => (subtypes === null ? '…' : (subtypes.get(code) ?? code));
+const named = (name: string, value: unknown, subtypes: SubtypeNames): unknown => (name === 'subtype' && typeof value === 'string' ? subtypeName(value, subtypes) : value);
 
 /** Объект записи: вид переводится; у настройки переводится и её код, у остальных id показывается как есть. */
 export function objectLabel(tr: Tr, object: { type: string; id: string | null }, subtypes: SubtypeNames = NO_NAMES): string {
   const kind = label(tr, 'object', object.type);
   if (object.id === null || object.id === '') return kind;
-  return `${kind}: ${object.type === 'setting' ? label(tr, 'setting', object.id) : object.type === 'subtype' ? (subtypes.get(object.id) ?? object.id) : object.id}`;
+  return `${kind}: ${object.type === 'setting' ? label(tr, 'setting', object.id) : object.type === 'subtype' ? subtypeName(object.id, subtypes) : object.id}`;
 }
 
 /** Значение «было → стало»: код закрытого списка переводится, введённое человеком — как есть. */
@@ -447,8 +449,8 @@ export function JournalScreen(): ReactNode {
   const [page, setPage] = useState(1);
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [selected, setSelected] = useState<string | null>(null);
-  const [types, setTypes] = useState<Subtype[]>([]);
-  const subtypes = useMemo(() => new Map(types.map((s) => [s.code, s.names[lang]])), [types, lang]);
+  const [types, setTypes] = useState<Subtype[] | null>(null);
+  const subtypes = useMemo(() => types && new Map(types.map((s) => [s.code, s.names[lang]])), [types, lang]);
   // Ответ на устаревший запрос (фильтр сменился, пока шёл прошлый) не показывается.
   const seq = useRef(0);
 
@@ -491,7 +493,7 @@ export function JournalScreen(): ReactNode {
   useEffect(() => {
     if (!asksNames) return;
     let on = true;
-    getSubtypes().then((list) => on && setTypes(list), () => undefined);
+    getSubtypes().then((list) => on && setTypes(list), () => on && setTypes((was) => was ?? []));
     return () => {
       on = false;
     };

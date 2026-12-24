@@ -77,6 +77,9 @@ afterAll(async () => {
 class FakeAgentBase {
   /** Сколько раз спросили типы и подтипы. */
   typesAsked = 0;
+  /** Ответ о подтипах ждёт, пока тест его не отпустит. */
+  typesHeld: Promise<void> = Promise.resolve();
+  typesFail = false;
   proposals: Proposal[] = [];
   answers: ((body: unknown) => { status: number; body: unknown })[] = [];
   sent: unknown[] = [];
@@ -118,6 +121,8 @@ class FakeAgentBase {
       return json(200, { total: 2, entries: [{ ...e, id: 'j-1', action: 'session.created', object: { type: 'session', id: null } }, { ...e, id: 'j-2', action: 'subtype.changed', object: { type: 'subtype', id: this.subtypes[0]?.code } }] });
     }
     if (path === '/api/types') this.typesAsked += 1;
+    if (path === '/api/types') await this.typesHeld;
+    if (path === '/api/types' && this.typesFail) return json(500, { error: 'error' });
     if (path === '/api/types') return json(200, { items: [{ code: 'document', subtypes: this.subtypes }] });
     if (path.startsWith('/api/system/types/')) {
       if (this.subtypeAnswer) return json(this.subtypeAnswer.status, this.subtypeAnswer.body);
@@ -297,5 +302,23 @@ describe('подтипы документов', () => {
       await expect.poll(() => detail.innerText()).toContain(fake.subtypes[0]?.names.en);
       expect(fake.typesAsked).toBeGreaterThan(0);
     });
+  });
+
+  it('журнал: пока названия идут, кода подтипа на экране нет; не прочитались — остаётся код', async () => {
+    for (const fail of [false, true]) {
+      const fake = new FakeAgentBase();
+      fake.typesFail = fail;
+      let release = (): void => undefined;
+      fake.typesHeld = new Promise((r) => (release = r));
+      await fake.run('/system/journal', async (page) => {
+        const detail = page.getByTestId('journal-detail');
+        await page.locator('[data-testid="journal-entry"][data-id="j-2"]').getByRole('button').click();
+        await expect.poll(() => fake.typesAsked).toBeGreaterThan(0);
+        expect(await detail.innerText()).toContain('…');
+        expect(await detail.innerText()).not.toContain('report');
+        release();
+        await expect.poll(() => detail.innerText()).toContain(fail ? 'report' : 'Report');
+      });
+    }
   });
 });
