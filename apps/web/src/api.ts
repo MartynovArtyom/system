@@ -6,6 +6,10 @@ export interface Me {
   canOpenSystem: boolean;
   /** Полный хеш работающей версии — только при праве на раздел «Система» (Т01.18). */
   version?: string;
+  /** Права роли человека (карточка 5.1); у Мастера — все. */
+  rights?: RoleRights & { upload: UploadKind[] };
+  /** Роль человека (5.1); у Мастера null. Свою роль нельзя расширить самому. */
+  roleId?: string | null;
   /** Язык человека: свой выбор или язык встречи (карточка 1.6). */
   language: Lang;
 }
@@ -41,6 +45,8 @@ export class ApiError extends Error {
     readonly detail?: string,
     /** Поле, которое сервер не принял (400 bad-request у подключений к моделям, #184). */
     readonly field?: string,
+    /** Сколько людей или вещей держат отказ (role-in-use, has-things; карточка 5.1). */
+    readonly count?: number,
     /** Чей ключ: варианты для вопроса человеку (400 provider-unknown, 3.31). */
     readonly providers?: readonly KnownProvider[],
   ) {
@@ -57,9 +63,9 @@ async function checked(path: string, init?: RequestInit): Promise<Response> {
   const res = await fetch(path, { credentials: 'same-origin', ...init });
   if (res.status === 401) throw new NotSignedIn();
   if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { error?: string; reason?: unknown; reasonCode?: unknown; detail?: unknown; field?: unknown; providers?: unknown };
+    const body = (await res.json().catch(() => ({}))) as { error?: string; reason?: unknown; reasonCode?: unknown; detail?: unknown; field?: unknown; providers?: unknown; count?: unknown };
     const text = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
-    throw new ApiError(res.status, body.error ?? 'error', text(body.reason), text(body.reasonCode), text(body.detail), text(body.field), knownProviders(body.providers));
+    throw new ApiError(res.status, body.error ?? 'error', text(body.reason), text(body.reasonCode), text(body.detail), text(body.field), typeof body.count === 'number' ? body.count : undefined, knownProviders(body.providers));
   }
   return res;
 }
@@ -562,3 +568,84 @@ export const readAllNotifications = async (): Promise<NotificationCounters> =>
 /** Чат прочитан до этого сообщения: уведомления о нём и о более ранних гаснут везде. */
 export const putChatRead = async (chatId: string, messageId: string): Promise<NotificationCounters> =>
   (await putJson<{ counters: NotificationCounters }>(`${chatOne(chatId)}/read`, { messageId })).counters;
+
+/** Роли и доступ к базе (карточка 5.3), договор сервера — #249 (7944385062, 7944775341, 7945359239). */
+export type UploadKind = 'file' | 'record';
+export interface RoleRights {
+  createCategories: boolean;
+  assignCategories: boolean;
+  grantAccess: boolean;
+  /** Получать уведомления безопасности (карточка 5.8). */
+  securityNotices?: boolean;
+}
+export interface Role {
+  id: string;
+  /** Роль из коробки: имя на экране — по коду, на языке человека. */
+  builtin: 'master' | 'user' | null;
+  name: string;
+  people: number;
+  rights: RoleRights;
+  upload: UploadKind[];
+  /** Открытые роли категории; подкатегории открыты вместе с ними (Т16.31). */
+  categoryIds: string[];
+  /** Какие категории получает загруженное ролью (Т11.18). */
+  uploadCategoryIds: string[];
+}
+export interface RoleAccess {
+  categoryIds?: string[];
+  upload?: UploadKind[];
+  uploadCategoryIds?: string[];
+}
+
+const send = <T>(method: 'POST' | 'PUT' | 'PATCH', path: string, body: unknown): Promise<T> =>
+  call<T>(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+/** Запрос, на который сервер отвечает 204 без тела. */
+const sendEmpty = async (method: 'PUT' | 'DELETE', path: string, body?: unknown): Promise<void> => {
+  await checked(path, body === undefined ? { method } : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+};
+
+const ROLES = '/api/system/roles';
+export const getRoles = async (): Promise<Role[]> => (await call<{ items: Role[] }>(ROLES)).items;
+export const postRole = (name: string): Promise<Role> => send('POST', ROLES, { name });
+export const patchRole = (id: string, patch: { name?: string; rights?: Partial<RoleRights> }): Promise<Role> => send('PATCH', `${ROLES}/${id}`, patch);
+export const deleteRole = (id: string): Promise<void> => sendEmpty('DELETE', `${ROLES}/${id}`);
+/** Каждый названный список — целиком. */
+export const putRoleAccess = (id: string, access: RoleAccess): Promise<Role> => send('PUT', `${ROLES}/${id}/access`, access);
+export const putPersonRole = (personId: string, roleId: string): Promise<void> => sendEmpty('PUT', `/api/people/${personId}/role`, { roleId });
+
+export type CategoryVisibility = 'personal' | 'hidden' | 'public';
+export interface Category {
+  id: string;
+  name: string;
+  /** null — корень или родитель человеку не виден. */
+  parentId: string | null;
+  /** Своя видимость; null — действует ближайшая сверху. */
+  visibility: CategoryVisibility | null;
+  own: boolean;
+  canAssign: boolean;
+  canCreateSub: boolean;
+  canEdit: boolean;
+}
+export interface CategoryPerson {
+  id: string;
+  email: string;
+  assign: boolean;
+  createSub: boolean;
+}
+
+const CATEGORIES = '/api/categories';
+export const getCategories = async (): Promise<Category[]> => (await call<{ items: Category[] }>(CATEGORIES)).items;
+export const postCategory = (input: { name: string; parentId: string | null; visibility: CategoryVisibility | null }): Promise<Category> =>
+  send('POST', CATEGORIES, input);
+export const patchCategory = (
+  id: string,
+  patch: { name?: string; visibility?: CategoryVisibility | null; parentId?: string | null },
+): Promise<Category> => send('PATCH', `${CATEGORIES}/${id}`, patch);
+/** things — сколько вещей останется без категории: число, которое человек увидел и подтвердил. */
+export const deleteCategory = (id: string, things?: number): Promise<void> =>
+  sendEmpty('DELETE', `${CATEGORIES}/${id}${things === undefined ? '' : `?things=${things}`}`);
+export const getCategoryPeople = async (id: string): Promise<CategoryPerson[]> =>
+  (await call<{ items: CategoryPerson[] }>(`${CATEGORIES}/${id}/people`)).items;
+export const putCategoryPerson = (id: string, personId: string, rights: { assign: boolean; createSub: boolean }): Promise<void> =>
+  sendEmpty('PUT', `${CATEGORIES}/${id}/people/${personId}`, rights);
+export const deleteCategoryPerson = (id: string, personId: string): Promise<void> => sendEmpty('DELETE', `${CATEGORIES}/${id}/people/${personId}`);

@@ -486,6 +486,26 @@ describe.skipIf(url === '')('уведомления на настоящем Post
       }
     });
 
+    it('расход не записывается: только Мастеру, раз в сутки (3.34)', async () => {
+      const guard = await person();
+      const role = await admin.query<{ id: string }>('INSERT INTO "role" ("name", "securityNotices") VALUES ($1, true) RETURNING "id"', [`Роль ${guard.email}`]);
+      await admin.query('INSERT INTO "person_role" ("userId", "roleId") VALUES ($1, $2)', [guard.id, role.rows[0]?.id]);
+      await notes.ensure(guard);
+      const since = new Date('2026-12-20T10:00:00Z');
+      const told = async () => (await events(master)).filter((e) => e.code === 'llm-spend.unrecorded');
+      try {
+        await notes.spendUnrecorded(since, 3, false);
+        await notes.spendUnrecorded(since, 5, true);
+        expect(await told()).toEqual([{ code: 'llm-spend.unrecorded', params: { since: since.toISOString(), requests: 3, recorded: false } }]);
+        expect(await events(guard)).toEqual([]);
+        await admin.query(`UPDATE "notification" SET "dedupeKey" = 'llm-spend-unrecorded:2000-01-01' WHERE "dedupeKey" LIKE 'llm-spend-unrecorded:%'`);
+        await notes.spendUnrecorded(since, 5, true);
+        expect(await told()).toHaveLength(2);
+      } finally {
+        await admin.query('DELETE FROM "person_role" WHERE "userId" = $1', [guard.id]);
+      }
+    });
+
     it('само уведомление и «прочитано» в журнал не пишутся', async () => {
       const anna = await person();
       const boris = await person();

@@ -360,6 +360,8 @@ const ROOM_GROUPS: { key: Key; rooms: string[] }[] = [
 /** Комнаты, у которых уже есть свой экран; остальные ведут на честную заглушку. */
 const ROOM_PAGES: Record<string, string> = {
   people: '/system/people', // Э81, карточка 1.4
+  roles: '/system/roles', // Э82, карточка 5.3
+  baseAccess: '/system/access', // Э83, карточка 5.3
   security: '/system/security', // Э88, карточка 1.8
   services: '/system/services', // Э84, карточка 1.8 (почта — карточка 1.4)
   appearance: '/system/appearance', // Э89, карточка 1.6
@@ -375,9 +377,11 @@ const ROOM_TEST_IDS: Record<string, string> = {
 /** Э80 Система: комнаты раздела в трёх группах, номер версии (Т01.18); настройки Системы — отсюда (Т04.29). */
 export function SystemScreen(): ReactNode {
   const { tr, me } = useApp();
+  // Роль с правом «задавать доступ» приходит сюда за одной комнатой; остальные открыты только Мастеру (5.3, решение 7948821147).
+  const groups = me.canOpenSystem ? ROOM_GROUPS : ROOM_GROUPS.map((g) => ({ ...g, rooms: g.rooms.filter((r) => r === 'baseAccess') })).filter((g) => g.rooms.length > 0);
   return (
     <Page testId="system-section" title={tr('systemTitle')} back={{ fallback: '/home', crumbs: [{ label: 'systemTitle' }] }}>
-      {ROOM_GROUPS.map((g) => (
+      {groups.map((g) => (
         <section key={g.key} className="room-group">
           <h2>{tr(g.key)}</h2>
           <ul className="list">
@@ -391,9 +395,11 @@ export function SystemScreen(): ReactNode {
           </ul>
         </section>
       ))}
-      <p className="version" data-testid="system-version">
-        {tr('systemVersion')}: <code>{me.version}</code>
-      </p>
+      {me.canOpenSystem && (
+        <p className="version" data-testid="system-version">
+          {tr('systemVersion')}: <code>{me.version}</code>
+        </p>
+      )}
     </Page>
   );
 }

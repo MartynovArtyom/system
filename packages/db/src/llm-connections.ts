@@ -86,6 +86,8 @@ export interface ShareReport {
 
 /** Расход одного запроса к модели для учёта (3.9, договор #214 7919982824, п. 3). */
 export interface SpendInput {
+  /** Номер строки учёта (3.34): повтор записи с тем же номером второй строки не даёт. Нет — номер ставит база. */
+  readonly id?: string;
   readonly connectionId: string;
   readonly messageId: string | null;
   readonly provider: LlmProvider;
@@ -344,6 +346,9 @@ export function cleanBaseUrl(v: unknown): string | null {
   if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username !== '' || url.password !== '' || url.hash !== '') return null;
   return url.href.replace(/\/+$/, '');
 }
+
+/** Единицы помещаются в учёт. */
+const fits = (units: SpendUnits): boolean => Object.values(units).every(Number.isSafeInteger);
 
 /** Данные события о доступе к ключу для получателя (4.1): что за подключение и от кого, без ключа и адреса. */
 const accessParams = (from: JournalActor, row: Row) => ({ name: row.name, provider: row.provider, from: { id: from.id, email: from.email } });
@@ -770,13 +775,21 @@ export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKe
         units = estimateUnits(input.inputChars, input.outputChars);
         estimated = true;
       }
-      const applied = price ? appliedPrice(price, units) : null;
-      const amount = applied ? costOf(units, applied) : 0;
-      // Расход — на данные владельца (Т02.05), кто потратил — отдельно (Т02.15).
+      let applied = price && fits(units) ? appliedPrice(price, units) : null;
+      let amount = applied ? costOf(units, applied) : 0;
+      // Число не помещается в учёт: повтор записи не помог бы, и лимит остался бы закрыт навсегда (3.34). Пишется оценка.
+      if (!fits(units) || !Number.isSafeInteger(amount)) {
+        units = estimateUnits(input.inputChars, input.outputChars);
+        estimated = true;
+        applied = price ? appliedPrice(price, units) : null;
+        amount = applied ? costOf(units, applied) : 0;
+      }
+      // Расход — на данные владельца (Т02.05), кто потратил — отдельно (Т02.15). Сообщения уже нет — строка без ссылки (3.34).
       await pool.query(
         `INSERT INTO "llm_spend" ("ownerId", "spenderId", "connectionId", "messageId", "provider", "model", "inputUnits", "cachedUnits",
-           "cacheWriteUnits", "outputUnits", "price", "amount", "estimated", "at")
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+           "cacheWriteUnits", "outputUnits", "price", "amount", "estimated", "at", "id")
+         VALUES ($1, $2, $3, (SELECT m."id" FROM "chat_message" m WHERE m."id" = $4), $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, coalesce($15::uuid, gen_random_uuid()))
+         ON CONFLICT ("id") DO NOTHING`,
         [
           row.ownerId,
           actor.id,
@@ -792,6 +805,7 @@ export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKe
           amount,
           estimated,
           input.at,
+          input.id ?? null,
         ],
       );
       return { ok: true, value: { amount, estimated } };
