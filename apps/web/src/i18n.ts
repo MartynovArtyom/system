@@ -470,6 +470,8 @@ const dict = {
   'field.ref': { en: 'Record', uk: 'Запис' },
   'field.text': { en: 'Text', uk: 'Текст' },
   'field.when-to-use': { en: 'When to use', uk: 'Коли застосовувати' },
+  'field.version': { en: 'Version', uk: 'Версія' },
+  'field.restored-from': { en: 'Restored from version', uk: 'Відновлено з версії' },
   'field.prompt': { en: 'Agent instructions', uk: 'Інструкції агента' },
   'field.source': { en: 'Copied from agent', uk: 'Перенесено з агента' },
   'field.result': { en: 'Result', uk: 'Результат' },

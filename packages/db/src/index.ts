@@ -116,8 +116,12 @@ export {
   type SkillPatch,
   type SkillQuery,
   type SkillResult,
+  type SkillVersion,
+  type SkillVersionItem,
+  type SkillVersionPage,
   type Skills,
 } from './skills.js';
+export { type LineChange } from './line-diff.js';
 export { databaseConfigFromEnv, type DatabaseConfig } from './config.js';
 export {
   AUTH_BASE_PATH,
@@ -559,7 +563,7 @@ export interface Database {
   openAgentBase(journal: Journal, keys?: PersonalKeys): AgentBase;
   /** Свойства вещи и предложения категорий (карточка 5.14). */
   openThingProperties(journal: Journal, keys?: PersonalKeys): ThingPropertiesStore;
-  /** Скиллы (карточка 6.1): создать, открыть, исправить. */
+  /** Скиллы (карточки 6.1 и 6.3): создать, открыть, исправить, версии и откат. */
   openSkills(journal: Journal): Skills;
   /** Открыть личный чат с подтверждением и вернуть «личное» (карточка 5.15). */
   openPersonalChats(journal: Journal, keys?: PersonalKeys): PersonalChats;

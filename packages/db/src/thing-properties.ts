@@ -26,6 +26,7 @@ import {
   type Things,
   type ThingVisibility,
 } from './things.js';
+import { forgetReaders } from './version-readers.js';
 
 /** Пределы исполнителя (договор #281, п. 7), не строки ТЗ. */
 export const CATEGORY_PROPOSAL_LIMITS = {
@@ -273,6 +274,8 @@ export function createThingProperties(pool: pg.Pool, journal: Journal, things: T
   async function put(client: pg.PoolClient, t: Row, after: Place, tree: CategoryTree, record: Pick<JournalRecord, 'person' | 'via' | 'change'>): Promise<void> {
     await setCategories(client, t.id, after.categoryIds);
     await client.query('UPDATE "thing" SET "visibility" = $2, "visibilityFrom" = $3 WHERE "id" = $1', [t.id, after.visibility, after.visibilityFrom]);
+    // Категория могла и закрыть вещь: у тех, кто её лишился, история версий начнётся заново (Т10.41).
+    await forgetReaders(client, opens, t.id);
     await journal.record({ action: 'thing.changed', object: { type: 'thing', id: t.id }, ...record, change: { ...placeChange(tree, t, after), ...record.change } });
   }
 

@@ -3,6 +3,8 @@
 import type pg from 'pg';
 import { UPLOAD_KINDS, isUploadKind, loadAccess, loadTree, lockAccess, type Access, type CategoryTree, type Rights, type UploadKind } from './access.js';
 import { isUuid as isUuidText, type FieldChange, type Journal, type JournalActor, type JsonValue } from './journal.js';
+import { opens } from './things.js';
+import { forgetReaders } from './version-readers.js';
 
 export const MAX_ROLE_NAME = 200;
 const MAX_IDS = 1_000;
@@ -134,6 +136,7 @@ export function createRoles(pool: pg.Pool, journal: Journal): Roles {
       await client.query('BEGIN');
       await lockAccess(client, 'change');
       const result = await work(client);
+      if (result.ok) await forgetReaders(client, opens);
       // Отказ ничего не меняет, даже если часть запроса уже записана.
       await client.query(result.ok ? 'COMMIT' : 'ROLLBACK');
       return result;

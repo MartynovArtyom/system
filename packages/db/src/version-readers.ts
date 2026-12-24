@@ -1,0 +1,46 @@
+// С какой версии человек видит историю вещи (ответ владельца 22.12, #291 7963369114): автор и Мастер — всю, остальные —
+// с той, что была нынешней, когда вещь им открыли. Открыть её можно по-разному (поделились, роль, категория, видимость), и
+// время каждого пути не хранится. Поэтому перед каждой правкой вещи запоминаем, кто её открывает и какая версия сейчас
+// нынешняя: до следующей правки новых версий не бывает, и момент открытия с точностью до версии известен.
+// Годится любой вещи с версиями; opens передаёт things.ts, который стоит на этом файле.
+import type pg from 'pg';
+
+type Q = pg.Pool | pg.PoolClient;
+
+/** Условие «человек открывает вещь» (opens из things.ts). */
+type Opens = (thing: string, viewer: string, master: string) => string;
+
+const isMaster = (person: string): string => `EXISTS (SELECT 1 FROM "installation" i WHERE i."masterUserId" = ${person})`;
+
+/**
+ * Запомнить читающих — под замком вещи и до самой правки: иначе открытое этой же правкой показало бы прежнюю версию.
+ * Автор и Мастер видят всю историю и без этого.
+ */
+export async function rememberReaders(client: pg.PoolClient, thingId: string, revision: number, opens: Opens): Promise<void> {
+  if (revision < 1) return;
+  await client.query(
+    `INSERT INTO "version_reader" ("thingId", "personId", "since")
+     SELECT t."id", u."id", $2 FROM "thing" t CROSS JOIN "user" u
+      WHERE t."id" = $1 AND u."id" <> t."authorId" AND NOT ${isMaster('u."id"')} AND ${opens('t', 'u."id"', 'false')}
+     ON CONFLICT DO NOTHING`,
+    [thingId, revision],
+  );
+}
+
+/**
+ * Забыть тех, кому вещь больше не открыта: откроют снова — история начнётся заново (Т10.41). Зовётся в конце каждого
+ * действия, которое доступ забирает; без thingId — по всем вещам: так меняют роли и категории.
+ */
+export async function forgetReaders(client: pg.PoolClient, opens: Opens, thingId: string | null = null): Promise<void> {
+  await client.query(
+    `DELETE FROM "version_reader" vr USING "thing" t
+      WHERE t."id" = vr."thingId" AND ($1::uuid IS NULL OR vr."thingId" = $1) AND NOT ${opens('t', 'vr."personId"', isMaster('vr."personId"'))}`,
+    [thingId],
+  );
+}
+
+/** Первая версия, которую видит человек, открывающий вещь; открыли после последней правки — только нынешняя. */
+export async function readsSince(q: Q, thingId: string, personId: string, revision: number): Promise<number> {
+  const r = await q.query<{ since: number }>('SELECT "since" FROM "version_reader" WHERE "thingId" = $1 AND "personId" = $2', [thingId, personId]);
+  return r.rows[0]?.since ?? revision;
+}
