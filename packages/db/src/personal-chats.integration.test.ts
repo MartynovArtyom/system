@@ -1233,6 +1233,33 @@ describe.skipIf(url === '')('личный чат на настоящих Postgre
         expect(await all()).toEqual([[], [], []]);
       });
 
+      it('что закрыто смотрящему и какие чаты опирались на вещь: по этому открытая страница узнаёт о перемене прав (5.35)', async () => {
+        const f = await upload(await plain(bob), 'смета.txt', bob);
+        await admin.query(`UPDATE "thing" SET "visibility" = 'public' WHERE "id" = $1`, [f.id]);
+        await allow(f.id, ann);
+        const [c, other] = [await plain(ann, bob), await plain(ann, bob)];
+        const id = await answer(c, { read: [`file:${f.id}`], held: [] });
+        await answer(other, { held: [] });
+        const view = async (who: Person) => {
+          const v = await chats.closedView(who, c);
+          return v === null ? null : { own: v.own, from: v.from, answers: [...v.answers].map(([a, x]) => [a, x.absent]) };
+        };
+        expect([await view(ann), await view(bob), await view(kim)]).toEqual([{ own: true, from: 1, answers: [] }, { own: false, from: 1, answers: [] }, null]);
+        await deny(f.id, ann);
+        await allow(c, kim);
+        expect([await view(ann), await view(kim)]).toEqual([{ own: true, from: 1, answers: [[id, false]] }, { own: false, from: 1, answers: [[id, false]] }]);
+        await admin.query(`UPDATE "thing" SET "visibility" = 'hidden' WHERE "id" = $1`, [f.id]);
+        expect((await view(kim))?.answers).toEqual([[id, true]]);
+        expect(await chats.closedView(ann, 'не-id')).toBeNull();
+
+        expect(await chats.relyingOn([f.id], [c, other])).toEqual([c]);
+        expect([await chats.relyingOn([f.id], [other]), await chats.relyingOn([f.id], []), await chats.relyingOn(['не-id'], [c])]).toEqual([[], [], []]);
+        // Только названные сообщения, и по тем же правам: скрытого нет и по id.
+        const asked = await say(c, 'вопрос');
+        const only = async (who: Person, ids: string[]) => (await good(chats.readMessages(who, c, { only: ids }))).messages.map((m) => m.id);
+        expect([await only(bob, [id, asked]), await only(kim, [id, asked]), await only(bob, []), await only(bob, ['не-id'])]).toEqual([[asked, id], [asked], [], []]);
+      });
+
       it('личный чат: доступ к файлу забрали — ответ по нему и всё, что на нём стоит, автору закрыто, открыт чат людям или нет; вернули — открыто (Т05.51, Т16.70)', async () => {
         const f = await upload(await plain(bob), 'смета.txt', bob);
         await admin.query(`UPDATE "thing" SET "visibility" = 'public' WHERE "id" = $1`, [f.id]);

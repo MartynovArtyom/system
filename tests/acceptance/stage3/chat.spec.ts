@@ -8522,6 +8522,262 @@ test('Т05.28: ответ по скрытому файлу читателю бе
   });
 });
 
+// --- Общий чат без перечитывания: новое сообщение, «Пишет…» и готовый ответ (5.35) ---
+// Карточка #448, договор — 8031676034, принят — 8031864674; объём — #421, 8031865321 и 8031883809. Решение координатора, не слова владельца.
+// Читатель спрашивает GET …/news?after=<mark>; первую mark отдаёт лента. Модель пишет «слово 1 слово 2 …» несколько секунд, поэтому слова
+// ответа у читателя до конца — всегда нарушение. Экран — карточка 5.36. Пометка «5.35», а у
+// теста о ждущем сообщении — «6.63»: без неё ждать нечему.
+
+const NEWS_STUB = 'gpt-stub-news';
+const NEWS_STEPS = 24;
+const ANSWER_WORDS = 'слово ';
+type News = { mark: string; reload: boolean; messages: Message[]; writing: string[] };
+const newsApi = (chatId: string, mark: string) => `${CHATS_API}/${chatId}/news?after=${encodeURIComponent(mark)}`;
+const isClosed = (m: Message | undefined) => JSON.stringify(m?.parts) === JSON.stringify(CLOSED_ANSWER);
+
+/** Открытая страница читателя: лента прочитана один раз, дальше только «что нового». */
+type Follower = {
+  mark: () => string;
+  /** Сообщения, которые пришли как новое, в последнем виде. */
+  seen: Map<string, Message>;
+  writing: () => string[];
+  /** Всё, что сервер отдал как новое, строкой. */
+  raw: () => string;
+  next: () => Promise<News>;
+  until: (ready: () => boolean, what: string) => Promise<void>;
+};
+
+async function follow(reader: Page, chatId: string, who: string): Promise<Follower> {
+  const feed = await messagesPage(reader, chatId, 'limit=50');
+  expect(feed.status, `${who}: лента не читается`).toBe(200);
+  let mark = parse<{ mark?: string }>(feed).mark ?? '';
+  expect(mark, `${who}: лента не отдала mark`).not.toBe('');
+  let writing: string[] = [];
+  const raws: string[] = [];
+  const seen = new Map<string, Message>();
+  const next = async () => {
+    const res = await browserFetch(reader, newsApi(chatId, mark));
+    expect(res.status, `${who}: «что нового» не читается (${res.text.slice(0, 200)})`).toBe(200);
+    raws.push(res.text);
+    const news = parse<News>(res);
+    for (const m of news.messages) {
+      seen.set(m.id, m);
+      if (m.status === 'streaming') expect({ text: textOf(m), closed: isClosed(m) }, `${who}: у идущего ответа есть текст или заглушка`).toEqual({ text: '', closed: false });
+    }
+    ({ mark, writing } = news);
+    return news;
+  };
+  const until = async (ready: () => boolean, what: string) => {
+    const deadline = Date.now() + 60_000;
+    while (!ready()) {
+      expect(Date.now(), `${who}: без перечитывания не пришло: ${what}; пришло: ${raws.slice(-3).join(' | ').slice(0, 600)}`).toBeLessThan(deadline);
+      await next();
+    }
+  };
+  return { mark: () => mark, seen, writing: () => writing, raw: () => raws.join('\n'), next, until };
+}
+
+/** Общий чат, где агент умеет инструменты и пишет ответ несколько секунд. */
+async function slowCommonChat(master: Page, author: Page, connId: string, peerId: string): Promise<string> {
+  stubA.addModel(GPT_STUB);
+  stubA.addModel(NEWS_STUB, { steps: NEWS_STEPS });
+  const chatId = await commonChat(master, author, connId, peerId);
+  expect((await putChatModel(author, chatId, connId, NEWS_STUB)).status, 'подготовка: медленная модель не выбрана').toBe(200);
+  return chatId;
+}
+
+/** Дождаться, что спросивший уже видит слова ответа, а ответ ещё идёт. */
+async function untilWords(author: Page, chatId: string, id: string): Promise<void> {
+  await expect
+    .poll(async () => {
+      const { text, status } = parse<{ text: string; status: string }>(await browserFetch(author, messageUpdatesApi(chatId, id, 0)));
+      return { words: text.includes(ANSWER_WORDS), status };
+    }, { message: 'подготовка: спросивший не видит ответ по ходу', timeout: 20_000 })
+    .toEqual({ words: true, status: 'streaming' });
+}
+
+const stillWriting = async (author: Page, chatId: string, id: string) => (await replyOf(author, chatId, id)).status;
+
+/** Вопрос, на который агент открывает файл и медленно пишет ответ; не ждать конца. */
+async function askSlowlyAbout(author: Page, chatId: string, file: Payroll): Promise<string> {
+  const since = stubA.completions().length;
+  stubA.queueToolCalls([{ name: 'read_file', args: { id: file.fileId } }]);
+  const id = await sendForIdNow(author, chatId, `Что там по зарплатам? ${rand()}`);
+  await expect.poll(() => answerCalls(stubA, since).at(-1)?.raw.includes(file.secrets[1]!) ?? false, { message: 'подготовка: агент файл не прочитал', timeout: 20_000 }).toBe(true);
+  return id;
+}
+
+test('Т05.53: участник общего чата без перечитывания получает новое сообщение, «Пишет…» и готовый ответ; пока ответ идёт, текста нет ни в новом, ни в ленте, а спросивший его уже видит', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await slowCommonChat(master, author, connId, peerId);
+    const open = await follow(peer, chatId, 'коллега');
+    const asked = `Расскажи подробно ${rand()}`;
+    const waits = open.next();
+    const id = await sendForIdNow(author, chatId, asked);
+    await waits;
+    await open.until(() => [...open.seen.values()].some((m) => m.role === 'person' && textOf(m) === asked), 'сообщение человека');
+    await open.until(() => open.writing().includes(id), '«Пишет…»');
+    expect(open.seen.get(id)?.status, 'ответ в новом не назван идущим').toBe('streaming');
+
+    await untilWords(author, chatId, id);
+    const feed = await messagesPage(peer, chatId, 'limit=50');
+    expect(await stillWriting(author, chatId, id), 'подготовка: ответ уже закончился').toBe('streaming');
+    const mid = parse<{ messages: Message[] }>(feed).messages.find((m) => m.id === id);
+    expect({ status: mid?.status, text: mid && textOf(mid), closed: isClosed(mid) }, 'в ленте коллеги идущий ответ не «Пишет…» без текста и заглушки').toEqual({ status: 'streaming', text: '', closed: false });
+    expect(feed.text.includes(ANSWER_WORDS), 'в ленте коллеги слова недописанного ответа').toBe(false);
+
+    await open.until(() => !open.writing().includes(id) && open.seen.get(id)?.status === 'done', 'готовый ответ');
+    const whole = textOf(await replyOf(author, chatId, id));
+    expect(whole, 'подготовка: ответ не дописан').toContain(`${ANSWER_WORDS}${NEWS_STEPS}`);
+    expect(textOf(open.seen.get(id)!), 'коллеге пришёл не тот ответ, что у спросившего').toBe(whole);
+  });
+});
+
+test('Т05.53, Т05.15: ответ по файлу приходит каждому по его правам — тому, кому файл открыт, текстом, коллеге закрытым; раскрыли и закрыли обратно — открытой странице велено перечитать ленту', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await slowCommonChat(master, author, connId, peerId);
+    const file = await payroll(author);
+    const [his, masters] = [await follow(peer, chatId, 'коллега'), await follow(master, chatId, 'Мастер')];
+    const id = await askSlowlyAbout(author, chatId, file);
+    await Promise.all([his, masters].map((f) => f.until(() => f.writing().includes(id), '«Пишет…»')));
+    await Promise.all([his, masters].map((f) => f.until(() => !f.writing().includes(id) && f.seen.get(id)?.status === 'done', 'готовый ответ')));
+    const whole = textOf(await replyOf(author, chatId, id));
+    expect(whole, 'подготовка: ответ не дописан').toContain(`${ANSWER_WORDS}${NEWS_STEPS}`);
+    expect(textOf(masters.seen.get(id)!), 'Мастеру файл открыт, а пришёл не весь ответ').toBe(whole);
+    expect(his.seen.get(id)!.parts, 'коллеге без прав на файл ответ пришёл не закрытым').toEqual(CLOSED_ANSWER);
+    for (const word of [...file.secrets, ANSWER_WORDS]) expect(his.raw().includes(word), 'коллеге ушёл текст закрытого').toBe(false);
+
+    for (const [what, act, shut] of [
+      ['раскрыли', () => openAnswer(author, chatId, id, 'one'), false],
+      ['закрыли обратно', () => browserFetch(author, answerOpenApi(chatId, id), { method: 'DELETE' }), true],
+    ] as const) {
+      const [news, res] = await Promise.all([his.next(), act()]);
+      expect(res.status, `подготовка: ответ не ${what} (${res.text.slice(0, 200)})`).toBe(200);
+      expect(news.reload, `ответ ${what}, а открытой странице не сказано перечитать ленту`).toBe(true);
+      expect(await closedFor(peer, chatId, 'коллега'), `ответ ${what}: в ленте не то`).toEqual([false, shut]);
+    }
+  });
+});
+
+test('Т05.53, Т16.38: доступ к чату забрали, пока открытая страница ждала нового, — она получает «не найдено» и ничего нового; у оставшегося читателя новое сообщение приходит', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await slowCommonChat(master, author, connId, peerId);
+    const [his, masters] = [await follow(peer, chatId, 'коллега'), await follow(master, chatId, 'Мастер')];
+    let answered = false;
+    const waits = browserFetch(peer, newsApi(chatId, his.mark())).finally(() => {
+      answered = true;
+    });
+    await peer.waitForTimeout(1_500);
+    expect(answered, 'подготовка: запрос нового не ждёт').toBe(false);
+    expect((await browserFetch(author, `${sharedThing(chatId)}/access/${peerId}`, { method: 'DELETE' })).status, 'подготовка: доступ к чату не забран').toBe(200);
+    const asked = `Уже без коллеги ${rand()}`;
+    await sendForIdNow(author, chatId, asked);
+
+    const shut = { status: 404, error: 'not-found' };
+    const last = await waits;
+    expect(await refusal(Promise.resolve(last)), 'ждавший запрос после отзыва доступа не отказан').toEqual(shut);
+    expect(last.text.includes(asked), 'после отзыва доступа ушло новое сообщение').toBe(false);
+    expect(await refusal(browserFetch(peer, newsApi(chatId, his.mark()))), 'новый запрос после отзыва доступа не отказан').toEqual(shut);
+    await masters.until(() => [...masters.seen.values()].some((m) => textOf(m) === asked), 'сообщение после отзыва доступа у коллеги');
+  });
+});
+
+test('Т05.53, Т05.45: сообщение, которое ждёт конца ответа, участнику не видно ни в новом, ни в ленте; ушло — приходит вместе с ответом на него', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await slowCommonChat(master, author, connId, peerId);
+    const open = await follow(peer, chatId, 'коллега');
+    const id = await sendForIdNow(author, chatId, `Первый вопрос ${rand()}`);
+    await open.until(() => open.writing().includes(id), '«Пишет…»');
+    const later = `Ждёт своей очереди ${rand()}`;
+    await putWaiting(author, chatId, later);
+    const feed = await messagesPage(peer, chatId, 'limit=50');
+    expect(feed.status, 'лента коллеге не читается').toBe(200);
+    expect(await stillWriting(author, chatId, id), 'подготовка: первый ответ уже закончился').toBe('streaming');
+    expect(feed.text.includes(later), 'в ленте коллеги ждущее сообщение').toBe(false);
+
+    // Пришло раньше конца первого ответа — значит, пришло ждущим.
+    await open.until(() => open.raw().includes(later), 'отправленное после ожидания сообщение');
+    expect(open.seen.get(id)?.status, 'ждущее сообщение пришло коллеге до конца ответа').toBe('done');
+    await open.until(() => [...open.seen.values()].filter((m) => m.role === 'agent' && m.status === 'done').length === 2, 'ответ на ждавшее сообщение');
+  });
+});
+
+test('Т05.53, Т05.28: ответ по скрытому файлу участнику без прав не приходит совсем — «Пишет…» уходит, ни текста, ни закрытого ответа нет; тому, у кого права есть, ответ приходит', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await slowCommonChat(master, author, connId, peerId);
+    const file = await payroll(author, 'hidden');
+    const [his, masters] = [await follow(peer, chatId, 'коллега'), await follow(master, chatId, 'Мастер')];
+    const began = his.until(() => his.writing().length > 0, '«Пишет…»');
+    const id = await askSlowlyAbout(author, chatId, file);
+    await began;
+    expect(his.writing(), 'у коллеги «Пишет…» не об этом ответе').toEqual([id]);
+    await masters.until(() => masters.seen.get(id)?.status === 'done', 'готовый ответ');
+    expect(textOf(masters.seen.get(id)!), 'Мастеру файл открыт, а ответ пришёл без текста').toContain(`${ANSWER_WORDS}${NEWS_STEPS}`);
+
+    // Следующий вопрос — чтобы у коллеги точно было что получить после конца первого ответа. Отвечает другая модель: повтор тех же
+    // слов Система сочла бы пересказом закрытого.
+    expect((await putChatModel(author, chatId, connId, GPT_STUB)).status, 'подготовка: модель не сменена').toBe(200);
+    const after = await sendForIdNow(author, chatId, `Спасибо ${rand()}`);
+    await his.until(() => his.seen.get(after)?.status === 'done', 'следующий ответ');
+    expect(isClosed(his.seen.get(after)), 'подготовка: следующий ответ коллеге закрыт').toBe(false);
+    expect(his.writing(), '«Пишет…» у коллеги осталось').toEqual([]);
+    expect([undefined, 'streaming'], 'коллеге пришёл итог ответа по скрытому файлу').toContain(his.seen.get(id)?.status);
+    for (const word of file.secrets) expect(his.raw().includes(word), 'коллеге ушло содержимое скрытого файла').toBe(false);
+    const feed = await messagesPage(peer, chatId, 'limit=50');
+    expect(feed.status, 'лента коллеге не читается').toBe(200);
+    expect(feed.text.includes(id), 'в ленте коллеги видно, что ответ был').toBe(false);
+  });
+});
+
+/** Пока страница reader ждёт нового, владелец файла забирает у него доступ: велено перечитать, и ответ в ленте закрыт. */
+async function losesFileWhileOpen(reader: Page, chatId: string, lose: () => Promise<{ status: number }>, before: boolean[], after: boolean[], who: string): Promise<void> {
+  expect(await closedFor(reader, chatId, who), `подготовка: ${who} видит не то`).toEqual(before);
+  const open = await follow(reader, chatId, who);
+  let answered = false;
+  const waits = open.next().finally(() => {
+    answered = true;
+  });
+  await reader.waitForTimeout(1_500);
+  expect(answered, `подготовка: ${who}: запрос нового не ждёт`).toBe(false);
+  expect((await lose()).status, 'подготовка: доступ к файлу не забран').toBe(204);
+  const news = await waits;
+  expect(news.reload, `${who}: доступ к файлу забрали, а открытой странице не сказано перечитать ленту`).toBe(true);
+  expect(await closedFor(reader, chatId, who), `${who}: после перечитывания ответ по файлу открыт`).toEqual(after);
+}
+
+test('Т05.53, Т05.51: у участника общего чата забрали доступ к файлу, пока страница открыта, — ей велено перечитать ленту, и ответ по файлу там закрыт', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const file = await payroll(author);
+    expect((await giveAccess(author, file.fileId, peerId)).status, 'подготовка: файл коллеге не открыт').toBe(204);
+    await askAboutPayroll(author, chatId, file);
+    const lose = () => browserFetch(author, `${sharedThing(file.fileId)}/access/${peerId}`, { method: 'DELETE' });
+    await losesFileWhileOpen(peer, chatId, lose, [false, false], [false, true], 'коллега');
+  });
+});
+
+test('Т05.53, Т05.51: у спросившего забрали доступ к файлу, пока открыт его личный чат, — странице велено перечитать ленту, и ответ по файлу там закрыт', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, connId }) => {
+    const authorId = await idOf(author);
+    const file = await payroll(master);
+    expect((await giveAccess(master, file.fileId, authorId)).status, 'подготовка: файл автору не открыт').toBe(204);
+    const chatId = await createChatApi(author);
+    expect((await putChatModel(author, chatId, connId, GPT_STUB)).status, 'подготовка: модель с инструментами не выбрана').toBe(200);
+    await askAboutPayroll(author, chatId, file);
+    const lose = () => browserFetch(master, `${sharedThing(file.fileId)}/access/${authorId}`, { method: 'DELETE' });
+    await losesFileWhileOpen(author, chatId, lose, [false], [true], 'спросивший');
+  });
+});
+
 // --- Раскрытие закрытого ответа (5.25) ---
 // Карточка #393, договор — 8004321762, раздел 7, и адреса — 8005245514. Правило для ответов, написанных после открытия, включает 5.27, поэтому здесь
 // ответы, закрытые по 5.15: они написаны до открытия чата. Пометка «5.25».
