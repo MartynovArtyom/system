@@ -11,7 +11,8 @@ const ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 describe('репозиторий', () => {
   it('шов к базе не нарушен', () => {
     expect(checkRepo(ROOT)).toEqual([]);
-  });
+    // Разбор всего кода: обычно 2–3 с, на медленной машине робота бывало 6,5 с (карточка 0.18).
+  }, 20_000);
 });
 
 describe('клиент базы вне packages/db', () => {

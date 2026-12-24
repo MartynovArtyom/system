@@ -8,7 +8,7 @@
 // В CI проверку запускает тест packages/db/src/seam.test.ts (идёт в «Модульные тесты»).
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
@@ -52,16 +52,23 @@ const SQL_PATTERNS = [
 
 export const looksLikeSql = (text) => SQL_PATTERNS.some((re) => re.test(text));
 
+/** Код самого шва и этой проверки не проверяется, поэтому и не читается. */
+const isExempt = (path) => path.startsWith(SEAM_DIR) || SELF.has(path);
+
+const PARSE_OPTIONS = { languageVersion: ts.ScriptTarget.Latest, jsDocParsingMode: ts.JSDocParsingMode.ParseNone };
+
 /** Нарушения шва в одном файле кода. path — путь от корня, source — текст. */
 export function codeViolations(path, source) {
-  if (path.startsWith(SEAM_DIR) || SELF.has(path)) return [];
-  const sf = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
+  if (isExempt(path)) return [];
+  // Весь репозиторий разбирается на каждом прогоне, поэтому без лишнего: JSDoc не разбираем (комментарии не
+  // проверяются), ссылки на родителя не проставляем вторым проходом — родитель передаётся при обходе (карточка 0.18).
+  const sf = ts.createSourceFile(path, source, PARSE_OPTIONS, false);
   const out = [];
   const at = (node) => `${path}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1}`;
   const checkSpec = (node, spec) => {
     if (isClientPackage(spec)) out.push(`${at(node)}: клиент базы «${spec}» вне ${SEAM_DIR} (к базе — только через @system/db)`);
   };
-  const visit = (node) => {
+  const visit = (node, parent) => {
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
       checkSpec(node, node.moduleSpecifier.text);
     } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) && ts.isStringLiteral(node.moduleReference.expression)) {
@@ -75,14 +82,14 @@ export function codeViolations(path, source) {
     let text = null;
     if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) text = node.text;
     else if (ts.isTemplateExpression(node)) text = [node.head.text, ...node.templateSpans.map((s) => s.literal.text)].join(' p ');
-    const isModuleSpec = node.parent && (ts.isImportDeclaration(node.parent) || ts.isExportDeclaration(node.parent) || ts.isExternalModuleReference(node.parent));
+    const isModuleSpec = parent && (ts.isImportDeclaration(parent) || ts.isExportDeclaration(parent) || ts.isExternalModuleReference(parent));
     if (text !== null && !isModuleSpec && looksLikeSql(text)) {
       out.push(`${at(node)}: строка SQL вне ${SEAM_DIR}: ${JSON.stringify(text.slice(0, 80))}`);
     }
     // У шаблона части уже проверены вместе; внутрь подстановок заходим.
-    ts.forEachChild(node, visit);
+    ts.forEachChild(node, (child) => visit(child, node));
   };
-  visit(sf);
+  visit(sf, undefined);
   return out;
 }
 
@@ -156,7 +163,7 @@ export function checkFiles(files) {
       out.push(...migrationViolations(f.path, f.read()));
     } else if (f.path.endsWith('.sql') && !f.path.startsWith(SEAM_DIR)) {
       out.push(`${f.path}: файл SQL вне ${SEAM_DIR}`);
-    } else if (CODE_EXT.test(f.path) && !f.path.endsWith('.d.ts') && !f.path.endsWith('.d.mts')) {
+    } else if (CODE_EXT.test(f.path) && !isExempt(f.path) && !f.path.endsWith('.d.ts') && !f.path.endsWith('.d.mts')) {
       out.push(...codeViolations(f.path, f.read()));
     }
   }
@@ -175,8 +182,7 @@ export function repoFiles(root) {
 export function checkRepo(root) {
   return checkFiles(repoFiles(root).filter((f) => {
     try {
-      f.read();
-      return true;
+      return statSync(join(root, f.path)).isFile();
     } catch {
       return false; // удалён в рабочей копии
     }
