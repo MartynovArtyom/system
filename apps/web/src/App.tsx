@@ -15,6 +15,9 @@ import { MODELS_PATH } from './models-path';
 import { PRICES_PATH } from './llm-limits';
 import { NotificationsProvider } from './notifications-context';
 import { INVITE_PREFIX, InviteScreen, PEOPLE_PATH, PeopleScreen } from './people/screens';
+import { KNOWLEDGE_PATH, READER_PATH } from './base-model';
+import { KnowledgeScreen } from './knowledge';
+import { ReaderScreen } from './reader';
 import { replace, usePath } from './router';
 import { ROLE_PREFIX, ROLES_PATH, RolesScreen } from './roles';
 import {
@@ -54,6 +57,11 @@ function route(path: string, me: Me): ReactNode {
       return <HomeScreen />;
     case '/home/tiles':
       return <TilesScreen />;
+    case KNOWLEDGE_PATH:
+      // Э60 и Э65 (карточка 5.12): база знаний, она же поиск.
+      return <KnowledgeScreen />;
+    case READER_PATH:
+      return <ReaderScreen id={null} />;
     case '/cabinet':
       return <CabinetScreen />;
     case '/cabinet/comp':
@@ -110,6 +118,10 @@ function route(path: string, me: Me): ReactNode {
   if (path.startsWith(THING_PREFIX) && path.length > THING_PREFIX.length && !path.slice(THING_PREFIX.length).includes('/')) {
     const id = decodeURIComponent(path.slice(THING_PREFIX.length));
     return <ThingScreen key={id} id={id} />;
+  }
+  // Читалка (Э61, карточка 5.12): документ по адресу.
+  if (path.startsWith(`${READER_PATH}/`) && path.length > READER_PATH.length + 1 && !path.slice(READER_PATH.length + 1).includes('/')) {
+    return <ReaderScreen id={decodeURIComponent(path.slice(READER_PATH.length + 1))} />;
   }
   if (path.startsWith('/stub/')) return <StubScreen name={path.slice('/stub/'.length)} />;
   return null;

@@ -406,9 +406,6 @@ export function SystemScreen(): ReactNode {
 
 /** Честные заглушки разделов: только название и возврат (решение тимлида по карточке 1.5). */
 export const STUBS: Record<string, { title: Key; parent?: { label: Key; to: string } }> = {
-  knowledge: { title: 'tile_knowledge' },
-  // Поиск (Э65) — пункт нижней полосы на телефоне (Э99); сам экран — в другом этапе.
-  search: { title: 'search' },
   chats: { title: 'compChats', parent: { label: 'compTitle', to: '/cabinet/comp' } },
   projects: { title: 'compProjects', parent: { label: 'compTitle', to: '/cabinet/comp' } },
   processes: { title: 'compProcesses', parent: { label: 'compTitle', to: '/cabinet/comp' } },

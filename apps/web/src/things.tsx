@@ -1,5 +1,5 @@
 // Страница вещи (карточка 5.7): файл (Э62) — открыть, скачать, удалить; кому дан доступ и «Забрать» (часть Э66;
-// Т11.34, Т11.35); нет доступа — Э64. Категории, видимость и тип вещи — карточка экранов базы, на этой же странице.
+// Т11.34, Т11.35); нет доступа — Э64. Тип, категории, видимость, место рождения и «Читать» — карточка 5.12.
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { NoAccess, ThingError } from './access-request';
 import {
@@ -7,17 +7,24 @@ import {
   deleteFile,
   fileContentPath,
   getFile,
-  getThingAuthor,
+  getBaseCard,
+  getCategories,
+  getSubtypes,
   getThingGrants,
   openThing,
   revokeAccess,
+  type BaseCard,
+  type Category,
   type ClosedThing,
   type FileCard,
+  type Subtype,
   type Thing,
   type ThingGrant,
 } from './api';
 import { useApp } from './app-context';
+import { isReadable, readerPath, typeText } from './base-model';
 import { isKey, type Key } from './i18n';
+import { forgetList } from './knowledge';
 import { Link, Page } from './layout';
 import { dateTime } from './llm-limits';
 import { fill, sizeText } from './notification-text';
@@ -92,38 +99,78 @@ function ThingPage({ thing, given }: { thing: Thing; given: FileCard | null }): 
     () => (processing ? watchFile(thing.id, (state) => setFile((f) => (f ? { ...f, state: state ?? 'failed' } : f))) : undefined),
     [thing.id, processing],
   );
-  const [author, setAuthor] = useState<string | null>(null);
+  const [card, setCard] = useState<BaseCard | null>(null);
   useEffect(() => {
-    if (mine) return undefined;
     let alive = true;
-    // Почта — дополнение: не прочиталась (или сервер до 5.6) — страница работает без неё.
-    getThingAuthor(thing.id).then(
-      (a) => alive && setAuthor(a.email),
+    // Свойства — дополнение: не прочитались — страница работает без них. Тип ставится после обработки: тогда перечитать.
+    getBaseCard(thing.id).then(
+      (c) => alive && setCard(c),
       (err: unknown) => void signedOut(err),
     );
     return () => {
       alive = false;
     };
-  }, [thing.id, mine]);
+  }, [thing.id, processing]);
   const facts = [
     tr(kindKey(thing.kind)),
     ...(file ? [sizeText(file.sizeBytes, lang)] : []),
     dateTime(thing.createdAt, lang),
-    mine ? tr('thingAuthorYou') : author !== null ? fill(lang, 'thingAuthor', { person: author }) : tr('thingAuthorOther'),
+    mine ? tr('thingAuthorYou') : card ? fill(lang, 'thingAuthor', { person: card.author.email }) : tr('thingAuthorOther'),
   ];
   return (
     <article className="thing-page" data-testid="thing-page" data-id={thing.id} data-kind={thing.kind}>
       <p className="hint" data-testid="thing-meta">
         {facts.join(' · ')}
       </p>
-      {file && <FileActions file={file} canDelete={owner} />}
+      {file && <FileActions file={file} canDelete={owner} read={card !== null && isReadable(card)} />}
+      {card && <Properties card={card} />}
       {thing.kind === 'chat' && <Link to={thingAddress(thing)}>{tr('thingOpenChat')}</Link>}
       <Grants thingId={thing.id} owner={owner} />
     </article>
   );
 }
 
-function FileActions({ file, canDelete }: { file: FileCard; canDelete: boolean }): ReactNode {
+/** Свойства вещи. Категории, которых смотрящий не видит, сервер не называет. */
+function Properties({ card }: { card: BaseCard }): ReactNode {
+  const { tr, lang } = useApp();
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [subtypes, setSubtypes] = useState<Subtype[]>([]);
+  useEffect(() => {
+    let alive = true;
+    getCategories().then((list) => alive && setCategories(list), (err: unknown) => void signedOut(err));
+    getSubtypes().then((list) => alive && setSubtypes(list), (err: unknown) => void signedOut(err));
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const names = categories.filter((c) => card.categoryIds.includes(c.id)).map((c) => c.name);
+  return (
+    <dl className="thing-props">
+      <dt>{tr('baseType')}</dt>
+      <dd data-testid="thing-type" data-type={card.type} data-subtype={card.subtype ?? ''}>
+        {typeText(card.type, card.subtype, subtypes, lang)}
+      </dd>
+      <dt>{tr('thingCategories')}</dt>
+      <dd data-testid="thing-categories" data-ids={card.categoryIds.join(',')}>
+        {card.categoryIds.length === 0 ? tr('thingNoCategories') : names.join(', ') || '—'}
+      </dd>
+      <dt>{tr('categoryVisibility')}</dt>
+      <dd data-testid="thing-visibility" data-visibility={card.visibility}>
+        {tr(`categoryVisibility_${card.visibility}`)}
+      </dd>
+      {(card.chatId !== null || card.file) && (
+        <>
+          <dt>{tr('thingOrigin')}</dt>
+          <dd data-testid="thing-origin" data-chat-id={card.chatId ?? undefined}>
+            {card.chatId !== null ? <Link to={thingAddress({ id: card.chatId, kind: 'chat' })}>{tr('thingOriginChat')}</Link> : card.file && tr(`baseSource_${card.file.source}`)}
+          </dd>
+        </>
+      )}
+    </dl>
+  );
+}
+
+function FileActions({ file, canDelete, read }: { file: FileCard; canDelete: boolean; read: boolean }): ReactNode {
   const { tr, lang } = useApp();
   const [note, setNote] = useState<Key | null>(null);
   const [confirming, setConfirming] = useState(false);
@@ -135,6 +182,7 @@ function FileActions({ file, canDelete }: { file: FileCard; canDelete: boolean }
     setFail(null);
     try {
       await deleteFile(file.id);
+      forgetList();
       goBack('/home');
     } catch (err) {
       if (signedOut(err)) return;
@@ -154,6 +202,11 @@ function FileActions({ file, canDelete }: { file: FileCard; canDelete: boolean }
         </p>
       )}
       <div className="actions thing-actions">
+        {read && file.state === 'ready' && (
+          <Link to={readerPath(file.id)} className="button" testId="thing-read">
+            {tr('baseRead')}
+          </Link>
+        )}
         {canView(file.mime) && (
           <a className="button primary" href={fileContentPath(file.id, true)} target="_blank" rel="noopener" data-testid="file-open" onClick={() => setNote('fileOpened')}>
             {tr('fileOpen')}

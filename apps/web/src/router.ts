@@ -8,6 +8,8 @@ const EVENT = 'system:navigate';
 
 interface NavState {
   idx: number;
+  /** Метка записи истории: по ней экран узнаёт, что к нему вернулись «Назад», а не открыли заново. */
+  key?: string;
 }
 
 function currentIdx(): number {
@@ -15,14 +17,23 @@ function currentIdx(): number {
   return typeof s?.idx === 'number' ? s.idx : 0;
 }
 
+export function entryKey(): string {
+  const s = window.history.state as NavState | null;
+  return typeof s?.key === 'string' ? s.key : '';
+}
+
+let entries = 0;
+/** Счётчика мало: после перезагрузки он начался бы сначала и совпал с меткой старой записи. */
+const newKey = (): string => `${Date.now()}-${++entries}`;
+
 export function navigate(to: string): void {
   if (to === window.location.pathname + window.location.search) return;
-  window.history.pushState({ idx: currentIdx() + 1 } satisfies NavState, '', to);
+  window.history.pushState({ idx: currentIdx() + 1, key: newKey() } satisfies NavState, '', to);
   window.dispatchEvent(new Event(EVENT));
 }
 
 export function replace(to: string): void {
-  window.history.replaceState({ idx: currentIdx() } satisfies NavState, '', to);
+  window.history.replaceState({ idx: currentIdx(), key: entryKey() } satisfies NavState, '', to);
   window.dispatchEvent(new Event(EVENT));
 }
 

@@ -11,7 +11,7 @@ export interface Tile {
 /** Куда ведёт плитка. Проекты, агенты и процессы пока ведут на заглушки своих разделов (карточка 1.5, Т04.10). */
 export const TILE_TARGET: Record<TileId, string> = {
   cabinet: '/cabinet',
-  knowledge: '/stub/knowledge',
+  knowledge: '/home/knowledge',
   system: '/system',
   desk: '/cabinet/desk',
   comp: '/cabinet/comp',

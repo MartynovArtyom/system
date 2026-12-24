@@ -199,7 +199,7 @@ class FakeFiles {
       }
       return json(200, { chat: { id: CHAT, agentId: 'a', title: 'Отчёты', personal: false, createdAt: AT, lastMessageAt: AT, runningMessageId: null, connectionId: null, model: null, system: this.system, canSend: this.canSend } });
     }
-    if (path.startsWith('/api/base/')) return this.author ? json(200, { author: { id: 'p-x', email: this.author } }) : json(404, { error: 'not-found' });
+    if (path.startsWith('/api/base/')) return this.author ? json(200, { type: 'file', subtype: null, categoryIds: [], visibility: 'hidden', chatId: null, file: null, author: { id: 'p-x', email: this.author } }) : json(404, { error: 'not-found' });
     if (path.startsWith('/api/files/')) {
       const f = this.files.find((x) => x.id === path.split('/')[3] && !x.deleted);
       if (!f) return json(404, { error: 'not-found' });
