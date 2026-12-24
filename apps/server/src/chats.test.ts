@@ -2291,6 +2291,88 @@ describe('память чата: индекс и инструмент get_record
     expect(JSON.stringify((await listed(chatId)).filter((m) => m.id !== sentTo[2]))).not.toContain('Ведомость отдела');
   });
 
+  describe('читатель и сверка ответа с закрытым (5.34, Т05.46)', () => {
+    /** Чат Алисы, который Боб читает; как в шве, ответ с незаконченной сверкой ему закрыт. release заканчивает сверку. */
+    async function sharedChat(more: { saveWaitMs?: number } = {}) {
+      await withMemory(more);
+      const chatId = await claudeChat();
+      memory.closed = { sources: [{ kind: 'file', id: 'f-1', title: null }], answers: [] };
+      let release = (): void => undefined;
+      const gate = new Promise<void>((r) => (release = r));
+      const checking = new Set<string>();
+      const [note, end, read, chatOf] = [memory.noteRequest.bind(memory), memory.endCheck.bind(memory), store.readMessages.bind(store), store.getChat.bind(store)];
+      memory.noteRequest = async (...a) => (a[2].check === true && checking.add(a[1]), note(...a));
+      memory.endCheck = async (...a) => {
+        await gate;
+        const done = await end(...a);
+        if (done) checking.delete(a[1]);
+        return done;
+      };
+      const alice = { id: 'alice', email: 'alice' };
+      store.getChat = async (_actor, id) => chatOf(alice, id);
+      store.transcriptOpen = async () => new Set([chatId]);
+      store.readMessages = async (actor, id, o) => {
+        const r = await read(alice, id, o);
+        if (!r.ok || actor.id === 'alice') return r;
+        return { ok: true, value: { ...r.value, messages: r.value.messages.map((m) => (checking.has(m.id) ? { ...m, parts: [], outcome: null, closed: true as const } : m)) } };
+      };
+      const seen = async (who: string, id: string) => {
+        const got = (await (await page(who, chatId)).json()) as { messages: ListedMessage[] };
+        const m = must(got.messages.find((x) => x.id === id));
+        return [m.status, m.parts];
+      };
+      return { chatId, release, seen };
+    }
+    const page = (who: string, chatId: string) => get(who, `/api/chats/${chatId}/messages`);
+    const text = [{ type: 'text', text: 'Всё готово.' }];
+    const shut = [{ type: 'closed-answer' }];
+
+    it('ответ закончен, сверка идёт: спросивший видит его сразу, а читатель ждёт её и получает готовый текст, а не заглушку', async () => {
+      const { chatId, release, seen } = await sharedChat();
+      models.scripts = [answer('Всё готово.')];
+      const { id } = (await send(chatId, 'Как дела?')).agent;
+      expect((await readAll(chatId, id)).last.status).toBe('done');
+      const reader = seen(BOB, id);
+      expect(await seen(ALICE, id)).toEqual(['done', text]);
+      expect(await Promise.race([reader, sleep(100).then(() => 'ждёт')])).toBe('ждёт');
+      release();
+      expect(await reader).toEqual(['done', text]);
+    });
+
+    it('сверка не успела в срок — для читателя ответ ещё идёт; закончилась — он готов', async () => {
+      const { chatId, release, seen } = await sharedChat({ saveWaitMs: 80 });
+      models.scripts = [answer('Всё готово.')];
+      const { id } = (await send(chatId, 'Как дела?')).agent;
+      await readAll(chatId, id);
+      expect(await seen(BOB, id)).toEqual(['streaming', shut]);
+      release();
+      await chats.idle();
+      expect(await seen(BOB, id)).toEqual(['done', text]);
+    });
+
+    it('сверка не вышла — ответ закончен и читателю закрыт, ждать нечего', async () => {
+      const { chatId, release, seen } = await sharedChat();
+      memory.checkFails = true;
+      models.scripts = [answer('Всё готово.')];
+      const { id } = (await send(chatId, 'Как дела?')).agent;
+      release();
+      await readAll(chatId, id);
+      await chats.idle();
+      expect(await seen(BOB, id)).toEqual(['done', shut]);
+    });
+
+    it('агент ещё пишет — читатель не ждёт: ответ закрыт и идёт', async () => {
+      const { chatId, release, seen } = await sharedChat();
+      models.delayMs = 100;
+      models.scripts = [() => ({ chunks: ['Всё ', 'готово.'], end: DONE })];
+      const { id } = (await send(chatId, 'Как дела?')).agent;
+      expect((await seen(BOB, id))[0]).toBe('streaming');
+      release();
+      await chats.idle();
+      expect(await seen(BOB, id)).toEqual(['done', text]);
+    });
+  });
+
   it('опора не записалась — запрос к модели не уходит; прочитанное инструментом модель не получает (5.16)', async () => {
     const chatId = await claudeChat();
     memory.noteFails = true;
