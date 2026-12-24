@@ -159,10 +159,15 @@ describe('сверка ответа с закрытым (Т05.46)', () => {
       return performance.now() - started;
     };
     it.each(CASES)('%s', (_name, closed, answer = closed) => {
-      const once = Math.min(spent(60_000, closed, answer), spent(60_000, closed, answer));
+      // Короткий и длинный вперемежку, у каждого лучший из замеров: медленный миг машины не достаётся одному из них.
+      let [once, twice] = [Infinity, Infinity];
+      for (let i = 0; i < 3; i += 1) {
+        once = Math.min(once, spent(60_000, closed, answer));
+        twice = Math.min(twice, spent(120_000, closed, answer));
+      }
       expect(once).toBeLessThan(2000);
       // Вдвое длиннее — вчетверо дольше было бы при полном переборе; 200 мс — на шум машины.
-      expect(Math.min(spent(120_000, closed, answer), spent(120_000, closed, answer))).toBeLessThan(once * 3 + 200);
+      expect(twice).toBeLessThan(once * 3 + 200);
     }, 30_000);
   });
 
