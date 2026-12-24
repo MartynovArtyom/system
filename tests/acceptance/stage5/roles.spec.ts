@@ -1415,6 +1415,7 @@ test('Т10.19, Т10.31: человек открывал скилл, автор �
     await editSkill(master, skill.id, { text: 'строка\nпока не открывал' });
     expect(await mark(person), 'скилл, который человек не открывал, помечен «обновлён»').toBe(false);
 
+    await markSeen(master, skill.id);
     await markSeen(person, skill.id);
     const { revision: seen } = await skillOf(person, skill.id);
     const edited = await editSkill(master, skill.id, { text: 'строка\nстало' });

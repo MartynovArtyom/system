@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PersonalClosedError, FILE_LIMITS, type FileAccess, type FilePart, type FileResult, type FileText, type Files, type JournalActor, type StoredFile, type UncheckedFile, type UploadPlace, type UploadTicket } from '@system/db';
+import { PersonalClosedError, FILE_LIMITS, type FileAccess, type FilePart, type FileResult, type FileText, type FileTextInfo, type Files, type JournalActor, type StoredFile, type UncheckedFile, type UploadPlace, type UploadTicket } from '@system/db';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHandler } from './app.js';
 import { CHUNK, openBytes, sealBytes, sealedSize } from './file-cipher.js';
@@ -235,6 +235,13 @@ class FakeFiles implements Files {
     if (!r.ok) return r;
     this.deleted.add(id);
     return { ok: true, value: undefined };
+  }
+  async textInfo(): Promise<Map<string, FileTextInfo>> {
+    // Сведения о тексте проверяются на настоящей базе (packages/db).
+    return new Map();
+  }
+  async modelText(): Promise<string | null> {
+    return null;
   }
   async ofChat(_actor: JournalActor, chatId: string, ids: readonly string[], withFresh = false): Promise<Map<string, FileAccess>> {
     return new Map<string, FileAccess>(ids.flatMap((id) => {

@@ -147,7 +147,7 @@ export function createBaseRoutes(options: BaseRoutesOptions): BaseRoutes {
   /** Извлечённый текст целиком: он не длиннее BASE_LIMITS.fileChars (1 000 000 знаков). */
   async function text(files: Pick<Files, 'text'>, actor: JournalActor, id: string) {
     const r = await limited(actor.id, () => files.text(actor, id));
-    if (r.ok) return { state: r.value.state, text: r.value.text };
+    if (r.ok) return { state: r.value.state, text: r.value.text, why: r.value.why };
     if (r.error === 'forbidden') throw new HttpError(403, { error: 'forbidden' });
     throw new HttpError(404, { error: 'not-found' });
   }

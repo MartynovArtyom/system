@@ -14,7 +14,7 @@ import { BASE_PARALLEL, createBaseRoutes, parseBaseQuery } from './base.js';
 import { sealBytes } from './file-cipher.js';
 import { folderFileStore, type FileStore } from './file-store.js';
 import { createTextWork, extractPending, TEXT_JOB } from './file-text.js';
-import type { Extractor } from './text-extractor.js';
+import { OLE_START, type Extractor } from './text-extractor.js';
 import { stubWhoAmI } from './whoami-stub.test.js';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
@@ -146,12 +146,14 @@ describe('адреса базы', () => {
 
   it('текст документа: состояние и текст, отказы как у содержимого файла, заперто — 423, предел одновременных', async () => {
     const said = async (p: Promise<Response>): Promise<unknown[]> => [(await p).status, await (await p).json()];
-    text = async () => ({ ok: true, value: { state: 'truncated', text: 'Договір <b>' } });
+    text = async () => ({ ok: true, value: { state: 'truncated', text: 'Договір <b>', why: null } });
     const r = await get('/api/base/a/text');
-    expect([r.status, r.headers.get('cache-control'), await r.json()]).toEqual([200, 'no-store', { state: 'truncated', text: 'Договір <b>' }]);
+    expect([r.status, r.headers.get('cache-control'), await r.json()]).toEqual([200, 'no-store', { state: 'truncated', text: 'Договір <b>', why: null }]);
     expect(readers).toEqual([['alice', 'a']]);
-    text = async () => ({ ok: true, value: { state: 'pending', text: null } });
-    expect(await said(get('/api/base/a/text'))).toEqual([200, { state: 'pending', text: null }]);
+    text = async () => ({ ok: true, value: { state: 'pending', text: null, why: null } });
+    expect(await said(get('/api/base/a/text'))).toEqual([200, { state: 'pending', text: null, why: null }]);
+    text = async () => ({ ok: true, value: { state: 'none', text: null, why: 'old-format' } });
+    expect(await said(get('/api/base/a/text'))).toEqual([200, { state: 'none', text: null, why: 'old-format' }]);
     text = async () => ({ ok: false, error: 'forbidden' });
     expect(await said(get('/api/base/a/text'))).toEqual([403, { error: 'forbidden' }]);
     text = async () => ({ ok: false, error: 'not-found' });
@@ -167,7 +169,7 @@ describe('адреса базы', () => {
     readers = [];
     text = async () => {
       await gate;
-      return { ok: true, value: { state: 'none', text: null } };
+      return { ok: true, value: { state: 'none', text: null, why: 'unreadable' } };
     };
     const first = Array.from({ length: BASE_PARALLEL.person }, () => get('/api/base/a/text'));
     await vi.waitFor(() => expect(readers).toHaveLength(BASE_PARALLEL.person));
@@ -207,16 +209,18 @@ describe('текст файлов заданием очереди', () => {
   let store: FileStore;
   let todo: Map<string, TextSource & { locked?: boolean }>;
   let saved: [string, string | null, boolean][];
+  let abouts: Map<string, object>;
+  let waiting: Set<string>;
   let base: Base;
   const extract: Extractor = async (_mime, bytes, max) => {
     const out: Uint8Array[] = [];
     for await (const c of bytes) out.push(c);
-    return { text: `${Buffer.concat(out).toString()}`.slice(0, max), truncated: false };
+    return { text: `${Buffer.concat(out).toString()}`.slice(0, max), truncated: false, table: false };
   };
   const signal = new AbortController().signal;
-  async function put(text: string, o: { mime?: string; key?: Buffer; locked?: boolean; lost?: boolean } = {}): Promise<string> {
+  async function put(text: string | Buffer, o: { mime?: string; key?: Buffer; locked?: boolean; lost?: boolean } = {}): Promise<string> {
     const id = randomUUID();
-    const bytes = Buffer.from(text);
+    const bytes = typeof text === 'string' ? Buffer.from(text) : text;
     const plain = async function* (): AsyncGenerator<Uint8Array> {
       yield bytes;
     };
@@ -229,13 +233,19 @@ describe('текст файлов заданием очереди', () => {
     store = folderFileStore(dir);
     todo = new Map();
     saved = [];
+    abouts = new Map();
+    waiting = new Set();
     base = {
       hasPendingText: async () => todo.size > 0,
       async nextPendingText(after: string | null, sealed: boolean) {
         const next = [...todo.values()].sort((a, b) => (a.id < b.id ? -1 : 1)).find((x) => (after === null || x.id > after) && (sealed || x.key === null));
         return next ? { id: next.id, source: next.locked ? ('locked' as const) : next } : null;
       },
-      async saveText(id: string, text: string | null, truncated: boolean) {
+      async pendingText(id: string) {
+        return waiting.has(id) ? ('waiting' as const) : (todo.get(id) ?? ('done' as const));
+      },
+      async saveText(id: string, text: string | null, truncated: boolean, _key: Buffer | null, about: object) {
+        abouts.set(id, about);
         saved.push([id, text, truncated]);
         todo.delete(id);
         return 'ready' as const;
@@ -270,6 +280,66 @@ describe('текст файлов заданием очереди', () => {
     expect(saved).toEqual([[fine, 'целый', false]]);
     expect([...todo.keys()].sort()).toEqual([locked, lost, broken].sort());
     log.mockRestore();
+  });
+
+  it('старый Word и Excel: неизвестный вид отдаётся процессу, только если начинается как они; причина и признак таблицы сохраняются', async () => {
+    const asked: string[] = [];
+    const why: Extractor = async (mime, bytes) => {
+      asked.push(mime);
+      for await (const c of bytes) if (c.length === 0) break;
+      return mime === 'application/zip' ? { text: 'таблица', truncated: true, table: true } : 'old-format';
+    };
+    const old = await put(OLE_START, { mime: 'application/octet-stream' });
+    const other = await put('MZ программа', { mime: 'application/octet-stream' });
+    const png = await put('png', { mime: 'image/png' });
+    const sheet = await put('xlsx', { mime: 'application/zip' });
+    expect(await extractPending(base, store, why, signal)).toBe(4);
+    expect(asked.sort()).toEqual(['application/octet-stream', 'application/zip']);
+    expect(abouts).toEqual(new Map([[old, { why: 'old-format' }], [other, { why: 'not-document' }], [png, { why: 'not-document' }], [sheet, { table: true }]]));
+  });
+
+  it('вне очереди: разбирается без задания; на проверке — ждёт kick; байты пропали — просьба снята; ошибка базы не роняет', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const jobs: string[] = [];
+    const work = createTextWork({ define: () => undefined, enqueue: async (name: string) => String(jobs.push(name)) } as unknown as JobQueue, base, store, extract);
+    const a = await put('первый');
+    const b = await put('второй');
+    const lost = await put('x', { lost: true });
+    waiting.add(b);
+    work.want([a, b, lost, randomUUID()]);
+    work.want([a]);
+    await vi.waitFor(() => expect(saved).toEqual([[a, 'первый', false]]));
+    await vi.waitFor(() => expect(log).toHaveBeenCalledTimes(1));
+    expect(jobs).toEqual([]);
+    waiting.delete(b);
+    work.kick();
+    await vi.waitFor(() => expect(saved).toHaveLength(2));
+    expect(saved[1]).toEqual([b, 'второй', false]);
+    expect(log).toHaveBeenCalledTimes(1);
+    const c = await put('третий');
+    base.pendingText = () => Promise.reject(new Error('база'));
+    work.want([c]);
+    await vi.waitFor(() => expect(log).toHaveBeenCalledTimes(2));
+    expect(todo.has(c)).toBe(true);
+    log.mockRestore();
+  });
+
+  it('вне очереди: срочный разбор один за раз, и просьба во время разбора не теряется', async () => {
+    let [now, most] = [0, 0];
+    const slow: Extractor = async (...args) => {
+      now += 1;
+      most = Math.max(most, now);
+      await new Promise((r) => setTimeout(r, 20));
+      now -= 1;
+      return extract(...args);
+    };
+    const work = createTextWork({ define: () => undefined, enqueue: async () => 'x' } as unknown as JobQueue, base, store, slow);
+    const ids = await Promise.all(['1', '2', '3'].map((t) => put(t)));
+    work.want(ids.slice(0, 2));
+    await vi.waitFor(() => expect(most).toBe(1));
+    work.want(ids.slice(2));
+    await vi.waitFor(() => expect(saved).toHaveLength(3));
+    expect(most).toBe(1);
   });
 
   it('остановка сервера прерывает; сбой запуска — исключение, задание повторится', async () => {

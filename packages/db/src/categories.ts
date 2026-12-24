@@ -16,6 +16,8 @@ export interface Category {
   readonly visibility: CategoryVisibility | null;
   readonly own: boolean;
   readonly canAssign: boolean;
+  /** Поставить на свой скилл, процесс или артефакт (Т16.49). */
+  readonly canAssignOwn: boolean;
   readonly canCreateSub: boolean;
   /** Переименовать, сменить видимость, удалить, дать право человеку. */
   readonly canEdit: boolean;
@@ -126,6 +128,7 @@ export function createCategories(pool: pg.Pool, journal: Journal): Categories {
       visibility: c.visibility,
       own: tree.own(c.id),
       canAssign: tree.canAssign(c.id),
+      canAssignOwn: tree.canAssignOwn(c.id),
       canCreateSub: tree.canCreateSub(c.id),
       canEdit: canEdit(tree, master, c.id),
     };
