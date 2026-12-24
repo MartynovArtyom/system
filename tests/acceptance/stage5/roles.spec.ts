@@ -2,13 +2,13 @@ import { randomUUID } from 'node:crypto';
 import type { Browser, Locator, Page } from '@playwright/test';
 import { expect, test } from '../../support/test';
 import { browserFetch, type BrowserResponse } from '../stage1/support/browser-api';
-import { ensureInstalled } from '../stage1/support/install';
+import { ensureInstalled, expectSignedIn, submitLogin } from '../stage1/support/install';
 import { HOME, SYSTEM, SYSTEM_PEOPLE } from '../stage1/support/paths';
-import { masterPage, signInAsInvitedUser } from '../stage1/support/people';
+import { masterPage, newInvitedPerson, signInAsInvitedUser, type Person } from '../stage1/support/people';
 import { BACKUPS_API, CATEGORIES_API, JOBS_API, JOURNAL_API, PERSONAL_KEY_API, THINGS_API } from '../stage2/support/paths';
 import { createChatApi, ensurePersonalKey, json, parse } from '../stage3/support/llm';
 import { AGENTS_API, NOTIFICATIONS_API, chatMessagesApi, chatPage } from '../stage3/support/paths';
-import { thingPage, uploadOk, uploadToBase, type FileCard } from './support/files';
+import { fileApi, readContent, thingPage, uploadOk, uploadToBase, type FileCard } from './support/files';
 import {
   PEOPLE_API,
   ROLES_API,
@@ -1932,5 +1932,249 @@ test('Т11.37: без права «создавать скиллы и артеф
     await expect(person.getByTestId('skill-form'), 'права нет, а форма открыта').toHaveCount(0);
     await person.goto(skillPage(skill.id));
     await expect(person.getByTestId('skill-edit'), 'прежний свой скилл не правится').toBeVisible({ timeout: 15_000 });
+  });
+});
+
+// --- Личный файл: поделиться и вернуть «личное»; «публичное» открывает только название (5.26) ---
+// Карточка 5.26 (#395): договор — 8004369365, решения — 8004516974, 8004608887; Т16.69 — 8013266285 и 8013501602, объём —
+// #252, 8013518198. Автор файла — «коллега», роль с правом на категорию — у «человека», посторонний — четвёртый человек.
+// Файл загружен в личный чат, на вопрос «личное или рабочее» отвечено «личное». Личный файл, сделанный агентом (пример
+// Т16.65), появится с 6.67: сейчас его снаружи не получить. Чат, открытый нескольким, — в stage3/chat.spec.ts. Пометка «5.26».
+
+type FileNotice = {
+  visibility: string;
+  titleForAll?: boolean;
+  seenAfter: { master: boolean; people: number; roles: Array<{ id: string }> };
+  named: Array<{ id: string }>;
+  confirm: string;
+};
+type OwnFile = Thing & { words: string };
+
+const answerOrigin = async (page: Page, id: string, answer: 'personal' | 'work') =>
+  expect((await send(page, '/api/files/origin', 'POST', { ids: [id], answer })).status, `ответ «${answer}» не принят`).toBe(204);
+
+/** Файл автора в его личном чате; answer — что он ответил на «личное или рабочее», null — ещё не ответил. */
+async function chatFile(author: Page, answer: 'personal' | 'work' | null = 'personal'): Promise<OwnFile> {
+  const words = `содержимое zq${rand()}`;
+  const file = await uploadOk(author, await createChatApi(author), `Анализы ${rand()}.txt`, Buffer.from(words));
+  await expect.poll(async () => parse<FileCard>(await browserFetch(author, fileApi(file.id))).state, { message: 'подготовка: файл не обработан', timeout: 60_000 }).toBe('ready');
+  if (answer) await answerOrigin(author, file.id, answer);
+  return { id: file.id, title: file.name, words } as OwnFile;
+}
+
+/** Отказ «нужно подтверждение»; вернуть, кому файл откроется. */
+function fileNotice(res: BrowserResponse, visibility: 'hidden' | 'public', what: string): FileNotice {
+  expectError(res, 409, 'confirm-required', `${what} без подтверждения`);
+  const notice = parse<FileNotice>(res);
+  expect(notice.visibility, `${what}: подтверждается не та видимость`).toBe(visibility);
+  expect(notice.confirm, `${what}: нет строки подтверждения`).toBeTruthy();
+  return notice;
+}
+
+const giveFile = (page: Page, file: Thing, personId: string, body: Record<string, unknown> = {}) => send(page, `${accessApi(file.id)}/${personId}`, 'PUT', body);
+const setFile = (page: Page, file: Thing, visibility: string, body: Record<string, unknown> = {}) => send(page, `${THINGS_API}/${file.id}`, 'PATCH', { visibility, ...body });
+
+async function shareFile(author: Page, file: Thing, personId: string): Promise<FileNotice> {
+  const notice = fileNotice(await giveFile(author, file, personId), 'hidden', '«поделиться»');
+  const done = await giveFile(author, file, personId, { confirm: notice.confirm });
+  expect(done.status, `с подтверждением не поделились (${done.text.slice(0, 200)})`).toBe(204);
+  return notice;
+}
+
+/** Файл открыт: карточка и содержимое; не открыт: 404 — человек о нём не знает, 403 — видит только название. */
+async function expectFile(reader: Page, file: OwnFile, status: 200 | 403 | 404, who: string): Promise<void> {
+  expect((await browserFetch(reader, `${THINGS_API}/${file.id}`)).status, `${who}: файл как вещь`).toBe(status);
+  const content = await readContent(reader, file.id);
+  expect(content.status, `${who}: содержимое файла`).toBe(status);
+  expect(content.bytes.toString('utf8').includes(file.words), `${who}: текст файла`).toBe(status === 200);
+}
+
+/** Видит ли человек название: в списке вещей и в поиске по базе — одинаково. */
+async function expectTitle(reader: Page, file: OwnFile, sees: boolean, who: string): Promise<void> {
+  expect(await listed(reader, file), `${who}: название в списке`).toBe(sees);
+  const base = await browserFetch(reader, `/api/base?q=${encodeURIComponent(file.title)}`);
+  expect(base.status, `${who}: поиск по базе не ответил`).toBe(200);
+  expect(base.text.includes(file.id), `${who}: название в поиске по базе`).toBe(sees);
+}
+
+const ownFlags = async (reader: Page, file: Thing) => {
+  const { personal, canMakePersonal } = parse<{ personal?: boolean; canMakePersonal?: boolean }>(await browserFetch(reader, fileApi(file.id)));
+  return { personal: personal ?? false, canMakePersonal: canMakePersonal ?? false };
+};
+
+let fileReader: Person | undefined;
+/** withCast и четвёртый человек, посторонний для файла; приглашается один раз. */
+async function withReaders(browser: Browser, page: Page, fn: (cast: Cast & { author: Page; other: Page; otherId: string }) => Promise<void>): Promise<void> {
+  await ensureInstalled(browser);
+  await ensurePersonalKey(browser);
+  await withCast(browser, page, async (cast) => {
+    test.setTimeout(180_000);
+    const stranger = (fileReader ??= await newInvitedPerson(browser, 'file-reader'));
+    const context = await browser.newContext();
+    try {
+      const other = await context.newPage();
+      await submitLogin(other, stranger.email, stranger.password);
+      await expectSignedIn(other);
+      await fn({ ...cast, author: cast.peer, other, otherId: await idOf(other) });
+    } finally {
+      await context.close();
+    }
+  });
+}
+
+test('Т16.64, Т16.65: личным файлом делятся только с подтверждением, где назван и Мастер; после него файл открывают названный человек и Мастер, посторонний о нём не знает; отметку «личный» видит только автор', async ({ browser, page }) => {
+  await withReaders(browser, page, async ({ master, person, personId, author, other, otherId }) => {
+    const file = await chatFile(author);
+    expect(await ownFlags(author, file), 'автору не сказано, что файл личный').toEqual({ personal: true, canMakePersonal: false });
+    const said = fileNotice(await giveFile(author, file, personId), 'hidden', '«поделиться»');
+    expect(said.seenAfter, 'в предупреждении не названы Мастер и один человек').toMatchObject({ master: true, people: 1, roles: [] });
+    expect(said.named.map((p) => p.id), 'назван не тот человек').toEqual([personId]);
+    expect(said.titleForAll, '«поделиться» обещает название всем').toBe(false);
+    // Строка для другого человека не подходит.
+    const wrong = fileNotice(await giveFile(author, file, otherId), 'hidden', '«поделиться» с другим').confirm;
+    fileNotice(await giveFile(author, file, personId, { confirm: wrong }), 'hidden', 'чужая строка подтверждения');
+    for (const [who, reader] of [['человек', person], ['Мастер', master], ['посторонний', other]] as const) await expectFile(reader, file, 404, `${who} до подтверждения`);
+
+    expect((await giveFile(author, file, personId, { confirm: said.confirm })).status, 'с подтверждением не поделились').toBe(204);
+    for (const [who, reader] of [['автор', author], ['человек', person], ['Мастер', master]] as const) await expectFile(reader, file, 200, who);
+    await expectFile(other, file, 404, 'посторонний');
+    await expectTitle(other, file, false, 'посторонний');
+    expect(await ownFlags(author, file), 'автор: файл, которым поделились').toEqual({ personal: false, canMakePersonal: true });
+    for (const [who, reader] of [['человек', person], ['Мастер', master]] as const) expect(await ownFlags(reader, file), `${who}: пришли отметки для автора`).toEqual({ personal: false, canMakePersonal: false });
+
+    const entries = await journalAbout(master, 'file.shared', file.id);
+    expect(entries.length, 'в журнале не одна запись о том, что файлом поделились').toBe(1);
+    expect(JSON.stringify(entries).includes(file.title), 'в записи журнала название личного файла').toBe(false);
+  });
+});
+
+test('Т16.65, Т05.31: доступ забран у последнего — Система предлагает вернуть «личное», Мастер видит файл, пока автор не вернул; вернуть может только автор, а новое «поделиться» предупреждает и о прежнем доступе', async ({ browser, page }) => {
+  await withReaders(browser, page, async ({ master, person, personId, author, otherId }) => {
+    const file = await chatFile(author);
+    await shareFile(author, file, personId);
+    // Файл уже открыт: второму — без предупреждения.
+    expect((await giveFile(author, file, otherId)).status, 'открытым файлом не поделились').toBe(204);
+    const take = (id: string) => browserFetch(author, `${accessApi(file.id)}/${id}`, { method: 'DELETE' });
+    expect((await take(otherId)).status, 'доступ забран не у последнего').toBe(204);
+    const last = await take(personId);
+    expect(last.status, `доступ у последнего не забран или нет предложения (${last.text.slice(0, 200)})`).toBe(200);
+    expect(parse<{ offer?: string }>(last), 'вернуть «личное» не предложено').toEqual({ offer: 'personal' });
+    await expectFile(person, file, 404, 'человек без доступа');
+    await expectFile(master, file, 200, 'Мастер до возврата');
+
+    expectError(await setFile(master, file, 'personal'), 403, 'forbidden', '«личное» возвращает Мастер');
+    await expectFile(master, file, 200, 'Мастер после своей попытки');
+    await shareWith(author, file, personId);
+    expect((await setFile(author, file, 'personal')).status, 'автор не вернул «личное»').toBe(200);
+    for (const [who, reader] of [['человек', person], ['Мастер', master]] as const) await expectFile(reader, file, 404, `${who} после возврата`);
+    await expectFile(author, file, 200, 'автор после возврата');
+    expect(await ownFlags(author, file), 'после возврата').toEqual({ personal: true, canMakePersonal: false });
+
+    const again = fileNotice(await giveFile(author, file, otherId), 'hidden', '«поделиться» снова');
+    expect(again.named.map((p) => p.id).sort(), 'о прежнем доступе не предупредили').toEqual([personId, otherId].sort());
+    await expectFile(person, file, 404, 'человек до нового подтверждения');
+  });
+});
+
+test('Т16.51, Т16.52: пока на «личное или рабочее» не отвечено, файлом не поделиться и «публичным» его не сделать; рабочим делятся сразу, и «личным» он уже не становится', async ({ browser, page }) => {
+  await withReaders(browser, page, async ({ master, person, personId, author }) => {
+    const waiting = await chatFile(author, null);
+    expectError(await giveFile(author, waiting, personId), 409, 'origin-unanswered', '«поделиться» без ответа');
+    expectError(await setFile(author, waiting, 'public'), 409, 'origin-unanswered', '«публичное» без ответа');
+    for (const [who, reader] of [['человек', person], ['Мастер', master]] as const) await expectFile(reader, waiting, 404, who);
+
+    const work = await chatFile(author, 'work');
+    expect((await giveFile(author, work, personId)).status, 'рабочим файлом не поделились сразу').toBe(204);
+    await expectFile(person, work, 200, 'человек, рабочий файл');
+    expect(await ownFlags(author, work), 'рабочий файл предлагают сделать личным').toEqual({ personal: false, canMakePersonal: false });
+  });
+});
+
+test('Т16.69, Т16.24, Т11.34: личный файл отмечен «публичным» с подтверждением — название видят все, содержимое только автор, не Мастер и не роль с правом на категорию; просьба о доступе приходит только автору, и принять её — значит поделиться с подтверждением', async ({ browser, page }) => {
+  await withReaders(browser, page, async (cast) => {
+    // Автору нужна роль, чтобы поставить файлу категорию, а роль общего «коллеги» не меняют: автор здесь — четвёртый человек.
+    const { master, person, personId, author: other, other: author, otherId: authorId } = cast;
+    const otherId = await idOf(other);
+    const category = await newCategory(master, 'Общая');
+    const role = await createRole(master, `права на категорию ${rand()}`, { categoryIds: [category.id] }, { assignCategories: true });
+    for (const id of [personId, authorId]) await assignRole(master, id, role.id);
+    const file = await chatFile(author);
+    await putInto(author, file, [category.id]);
+    const strangers = [['Мастер', master], ['роль с правом на категорию', person], ['посторонний', other]] as const;
+
+    const said = fileNotice(await setFile(author, file, 'public'), 'public', '«публичное»');
+    expect(said.titleForAll, 'не сказано, что название увидят все').toBe(true);
+    expect(said.seenAfter, 'сказано, что файл кому-то откроется').toMatchObject({ master: false, people: 0, roles: [] });
+    const wrong = fileNotice(await giveFile(author, file, otherId), 'hidden', '«поделиться»').confirm;
+    fileNotice(await setFile(author, file, 'public', { confirm: wrong }), 'public', 'строка от «поделиться»');
+    for (const [who, reader] of strangers) {
+      await expectFile(reader, file, 404, `${who} до подтверждения`);
+      await expectTitle(reader, file, false, `${who} до подтверждения`);
+    }
+
+    expect((await setFile(author, file, 'public', { confirm: said.confirm })).status, 'с подтверждением файл не стал «публичным»').toBe(200);
+    for (const [who, reader] of strangers) {
+      await expectTitle(reader, file, true, who);
+      await expectFile(reader, file, 403, who);
+    }
+    await expectFile(author, file, 200, 'автор');
+
+    const request = await ask(other, file);
+    await expectOneNotice(author, 'access.requested', request.id, 'автор');
+    const missing = await browserFetch(master, requestApi(randomUUID()));
+    for (const [who, reader] of strangers.slice(0, 2)) {
+      expect(await noticesAbout(reader, 'access.requested', request.id), `${who}: пришла просьба о личном файле`).toEqual([]);
+      expect((await requestsOf(reader, 'state=open')).includes(request.id), `${who}: просьба в списке`).toBe(false);
+      const res = await browserFetch(reader, requestApi(request.id));
+      expect({ status: res.status, text: res.text }, `${who}: просьба видна`).toEqual({ status: 404, text: missing.text });
+      for (const answer of ['grant', 'deny']) expectError(await send(reader, `${requestApi(request.id)}/${answer}`, 'POST'), 404, 'not-found', `${who}: ${answer}`);
+    }
+    expect(await requestsOf(author, 'state=open'), 'у автора просьбы в списке нет').toContain(request.id);
+
+    const grant = (body: Record<string, unknown> = {}) => send(author, `${requestApi(request.id)}/grant`, 'POST', body);
+    const warned = fileNotice(await grant(), 'public', 'принять просьбу');
+    expect(warned.seenAfter, 'в предупреждении не названы Мастер и просивший').toMatchObject({ master: true, people: 1 });
+    expect(warned.named.map((p) => p.id), 'назван не просивший').toEqual([otherId]);
+    expect(warned.seenAfter.roles.map((r) => r.id), 'не названа роль, которой открыта категория').toEqual([role.id]);
+    expect(parse<{ request: AccessRequest }>(await browserFetch(other, requestApi(request.id))).request.state, 'без подтверждения просьба решена').toBe('open');
+    for (const [who, reader] of strangers) await expectFile(reader, file, 403, `${who} до подтверждения просьбы`);
+
+    const granted = await grant({ confirm: warned.confirm });
+    expect(granted.status, `с подтверждением просьба не принята (${granted.text.slice(0, 200)})`).toBe(200);
+    expect(parse<{ request: AccessRequest }>(granted).request.state).toBe('granted');
+    await expectOneNotice(other, 'access.granted', request.id, 'просивший');
+    for (const [who, reader] of strangers) await expectFile(reader, file, 200, `${who} после «да»`);
+  });
+});
+
+test('Т16.69: файл, которым поделились, отмечен «публичным» — содержимое открыто прежним людям и Мастеру, остальные видят название и могут попросить; отметить и вернуть может только автор, а после «личного» название снова видит он один', async ({ browser, page }) => {
+  await withReaders(browser, page, async ({ master, person, personId, author, other }) => {
+    const file = await chatFile(author);
+    await shareFile(author, file, personId);
+    const said = fileNotice(await setFile(author, file, 'public'), 'public', '«публичное»');
+    expect(said, 'в предупреждении не то').toMatchObject({ titleForAll: true, seenAfter: { master: true, people: 1 } });
+    for (const [who, reader] of [['человек', person], ['Мастер', master]] as const) expectError(await setFile(reader, file, 'public', { confirm: said.confirm }), 403, 'forbidden', `«публичное» ставит ${who}`);
+    await expectTitle(other, file, false, 'посторонний до подтверждения');
+
+    expect((await setFile(author, file, 'public', { confirm: said.confirm })).status, 'с подтверждением файл не стал «публичным»').toBe(200);
+    await expectTitle(other, file, true, 'посторонний');
+    await expectFile(other, file, 403, 'посторонний');
+    for (const [who, reader] of [['человек', person], ['Мастер', master]] as const) await expectFile(reader, file, 200, who);
+    const request = await ask(other, file);
+
+    expect((await setFile(author, file, 'personal')).status, 'автор не вернул «личное»').toBe(200);
+    const ghost = await send(other, askApi(randomUUID()), 'POST');
+    for (const [who, reader] of [['человек', person], ['Мастер', master], ['посторонний', other]] as const) {
+      await expectFile(reader, file, 404, `${who} после возврата`);
+      await expectTitle(reader, file, false, `${who} после возврата`);
+      const res = await send(reader, askApi(file.id), 'POST');
+      expect({ status: res.status, text: res.text }, `${who}: просьба о возвращённом файле отличается от просьбы о несуществующем`).toEqual({ status: 404, text: ghost.text });
+    }
+    const left = await browserFetch(other, `${ACCESS_REQUESTS_API}?mine=1`);
+    expect(left.status, 'свои просьбы не читаются').toBe(200);
+    expect(left.text.includes(file.title), 'название осталось в прежней просьбе').toBe(false);
+    expect((await browserFetch(other, requestApi(request.id))).text.includes(file.title), 'название осталось в карточке прежней просьбы').toBe(false);
+    await expectTitle(author, file, true, 'автор');
+    await expectFile(author, file, 200, 'автор');
   });
 });

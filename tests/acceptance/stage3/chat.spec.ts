@@ -7427,9 +7427,10 @@ test('Т16.26, Т16.45, Т16.24: о файлах сообщения в личн�
 
     expect(await refusal(answer(peer, [work[0]!.id], 'work')), 'о чужом файле ответил посторонний').toEqual({ status: 404, error: 'not-found' });
     expect(await askedNow(work[0]!.id), 'чужой ответ засчитан').toBe(true);
-    const share = await giveAccess(author, own.id, peerId);
-    expect(share.status, 'личным файлом поделились в обход вопроса').toBe(403);
-    expect((await putVisibility(author, own.id, 'public')).status, 'личному файлу сменили видимость в обход вопроса').toBe(403);
+    // Переход к 5.26 (#395): отказ обязателен, сейчас это 403 `forbidden`, с 5.26 — 409 `origin-unanswered`. Когда код 5.26 слит, убрать: случай держит тест «Т16.51, Т16.52».
+    const refusedBeforeAnswer = [{ status: 403, error: 'forbidden' }, { status: 409, error: 'origin-unanswered' }];
+    expect(refusedBeforeAnswer, 'личным файлом поделились в обход вопроса').toContainEqual(await refusal(giveAccess(author, own.id, peerId)));
+    expect(refusedBeforeAnswer, 'личному файлу сменили видимость в обход вопроса').toContainEqual(await refusal(putVisibility(author, own.id, 'public')));
 
     const said = await answer(author, work.map((f) => f.id), 'work');
     expect(said.status, `ответ «рабочее» не принят (${said.text.slice(0, 200)})`).toBeLessThan(300);
@@ -9505,5 +9506,46 @@ test('Т07.35, Т04.31: на телефоне 390 px по-украински с�
     await expect(row.locator('[data-testid="chat-message-skill"][data-state="hidden"]'), 'закрытый скилл не назван невидимым').toHaveCount(1);
     await expect(row).not.toContainText(SKILL_TEXTS.en.used);
     await expectNoSideScroll(asker, 'строка о скилле');
+  });
+});
+
+// --- Личный файл в чате, открытом нескольким (5.26) ---
+// Карточка 5.26 (#395), договор 8004369365, п. 4; решение 8004516974, п. 2 и 3. Остальные тесты 5.26 — stage5/roles.spec.ts.
+// Пометка «5.26».
+
+test('Т05.32, Т16.65, Т05.33: в чате, открытом всем, личным файлом поделились с одним — ему и Мастеру открыты и файл, и ответ по нему; третьему читателю файл закрыт, на его месте отметка, ответ на месте, но закрыт; после «личного» закрыто всем', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId }) => {
+    await withOutsider(browser, async (third) => {
+      const chatId = await createChatApi(author);
+      await sendForId(author, chatId, 'До файла');
+      const word = `zq${rand()}`;
+      const file = await uploadOk(author, chatId, `Анализы ${rand()}.txt`, Buffer.from(`содержимое ${word}`));
+      await expect.poll(() => fileState(author, file.id), { message: 'подготовка: файл не обработан', timeout: 60_000 }).toBe('ready');
+      expect((await browserFetch(author, '/api/files/origin', { method: 'POST', ...json({ ids: [file.id], answer: 'personal' }) })).status, 'ответ «личное» не принят').toBe(204);
+      const sent = await sendFiles(author, chatId, 'Что в файле?', [file.id]);
+      expect(sent.status, `сообщение с файлом не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
+      expect((await waitAgent(author, chatId, parse<Sent>(sent).agent.id)).status, 'ответ не завершён').toBe('done');
+      const messageId = parse<Sent>(sent).person.id;
+      const wide = needsConfirm(await putVisibility(author, chatId, 'public'), 'public', '«публичное» чата');
+      expect((await putVisibility(author, chatId, 'public', { confirm: wide.confirm })).status, 'с подтверждением чат не стал публичным').toBe(200);
+
+      const readers = [['коллега', peer], ['Мастер', master], ['третий', third]] as const;
+      const look = async (who: string, reader: Page) => {
+        const parts = ((await readAllMessages(reader, chatId)).find((m) => m.id === messageId)?.parts ?? []).filter((p) => p.type !== 'text');
+        return { file: (await browserFetch(reader, fileApi(file.id))).status, content: (await readContent(reader, file.id)).status, place: parts.map((p) => p.type), closed: await closedFor(reader, chatId, who) };
+      };
+      const shut = { file: 404, content: 404, place: ['personal-file'], closed: [false, true] };
+      for (const [who, reader] of readers) expect(await look(who, reader), `${who}: файлом ещё не делились`).toEqual(shut);
+
+      const said = needsConfirm(await giveAccess(author, file.id, peerId), 'hidden', 'поделиться файлом');
+      expect((await giveAccess(author, file.id, peerId, { confirm: said.confirm })).status, 'с подтверждением файлом не поделились').toBe(204);
+      expect(await look('третий', third), 'третьему читателю чата открылось лишнее').toEqual(shut);
+      for (const [who, reader] of readers.slice(0, 2)) expect(await look(who, reader), `${who}: файл открыт, а в чате закрыт`).toEqual({ file: 200, content: 200, place: ['file'], closed: [false, false] });
+
+      expect((await putVisibility(author, file.id, 'personal')).status, 'автор не вернул файлу «личное»').toBe(200);
+      for (const [who, reader] of readers) expect(await look(who, reader), `${who}: после возврата «личное»`).toEqual(shut);
+      expect(await look('автор', author), 'автору закрыто своё').toEqual({ file: 200, content: 200, place: ['file'], closed: [false, false] });
+    });
   });
 });
