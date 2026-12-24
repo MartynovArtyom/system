@@ -3,9 +3,9 @@
 // Вход: NEEDS = toJSON(needs) — итоги и выходы частей. Любая неясность — красный.
 
 /** Части полной проверки; ci.yml сверяет с этим списком тест ci-gate.test.mjs. */
-export const PARTS = ['checks', 'crawl-1', 'crawl-2', 'chat-1', 'chat-2', 'chat-3', 'chat-4', 'acceptance', 'installs', 'sandbox'];
+export const PARTS = ['checks', 'crawl-1', 'crawl-2', 'chat-1', 'chat-2', 'chat-3', 'chat-4', 'chat-5', 'chat-6', 'acceptance', 'installs', 'sandbox'];
 /** Части, между которыми поделён полный список приёмочных тестов: каждый тест — ровно в одной. */
-export const SPLIT = ['chat-1', 'chat-2', 'chat-3', 'chat-4', 'acceptance'];
+export const SPLIT = ['chat-1', 'chat-2', 'chat-3', 'chat-4', 'chat-5', 'chat-6', 'acceptance'];
 
 const ids = (value) => String(value ?? '').split(' ').filter(Boolean);
 

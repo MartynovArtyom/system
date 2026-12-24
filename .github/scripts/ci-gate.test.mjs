@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { gate, PARTS, SPLIT } from './ci-gate.mjs';
 import { outputs, testsOf } from './ci-tests.mjs';
 
-const ALL = ['t-1', 't-2', 't-3', 't-4', 't-5', 't-6', 't-7'];
+const ALL = ['t-1', 't-2', 't-3', 't-4', 't-5', 't-6', 't-7', 't-8', 't-9'];
 /** Зелёная полная проверка; over правит отдельные части. */
 function needs(over = {}) {
   const n = { scope: { result: 'success', outputs: { full: 'true', sandbox: 'false' } } };
@@ -16,6 +16,8 @@ function needs(over = {}) {
   n['chat-2'].outputs = { ran: 't-2', skipped: '' };
   n['chat-3'].outputs = { ran: 't-6', skipped: '' };
   n['chat-4'].outputs = { ran: 't-7', skipped: '' };
+  n['chat-5'].outputs = { ran: 't-8', skipped: '' };
+  n['chat-6'].outputs = { ran: 't-9', skipped: '' };
   n.acceptance.outputs = { ran: 't-3', skipped: 't-4 t-5' };
   n.installs.outputs = { ran: 't-4', skipped: '' };
   for (const [k, v] of Object.entries(over)) n[k] = { ...n[k], ...v };
@@ -35,7 +37,7 @@ const red = (n, re) => {
 test('все части зелёные и тесты сошлись → зелёный; нигде не выполненные названы', () => {
   const g = gate(needs());
   assert.equal(g.ok, true, g.lines.join('\n'));
-  assert.match(g.lines.join('\n'), /Приёмочных тестов 7: выполнено 6, не выполнялись нигде 1 \(t-5\)/);
+  assert.match(g.lines.join('\n'), /Приёмочных тестов 9: выполнено 8, не выполнялись нигде 1 \(t-5\)/);
 });
 
 test('любая часть не success при полной проверке → красный', () => {
@@ -63,8 +65,8 @@ test('состав частей другой → красный', () => {
 test('тест потерян, лишний или посчитан дважды → красный', () => {
   red(needs({ 'chat-2': { outputs: { ran: 't-1', skipped: '' } } }), /тест t-2 есть в списке, но не попал/);
   red(needs({ acceptance: { outputs: { ran: 't-3 t-2', skipped: 't-4 t-5' } } }), /тест t-2 попал в несколько частей/);
-  red(needs({ acceptance: { outputs: { ran: 't-3 t-9', skipped: 't-4 t-5' } } }), /тест t-9 .* не из полного списка/);
-  red(needs({ acceptance: { outputs: { ran: 't-3', skipped: 't-4' } } }), /выполнено 5, ждём 7 − 1/);
+  red(needs({ acceptance: { outputs: { ran: 't-3 t-99', skipped: 't-4 t-5' } } }), /тест t-99 .* не из полного списка/);
+  red(needs({ acceptance: { outputs: { ran: 't-3', skipped: 't-4' } } }), /выполнено 7, ждём 9 − 1/);
 });
 
 test('нет списка или выходов части → красный', () => {
