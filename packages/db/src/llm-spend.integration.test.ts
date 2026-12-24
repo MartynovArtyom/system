@@ -247,7 +247,12 @@ describe.skipIf(url === '')('учёт расхода, цены и лимит н�
     expect(r.rows).toEqual([{ id: over.id, messageId: null }]);
   });
 
-  it.each([1e30, Number.NaN, Number.POSITIVE_INFINITY, 9e15])('число расхода не помещается в учёт (%s): пишется оценка по знакам, лимит не заперт (3.34)', async (input) => {
+  it.each([
+    [1e30, 'не помещается: пишется оценка по знакам, лимит не заперт'],
+    [Number.NaN, 'не число: пишется оценка по знакам, лимит не заперт'],
+    [Number.POSITIVE_INFINITY, 'не помещается: пишется оценка по знакам, лимит не заперт'],
+    [9e15, 'огромное, но помещается: пишется как есть, не оценка'],
+  ])('число расхода от поставщика %s — %s (3.34)', async (input) => {
     const id = await connection(ANNA, 'openai');
     const estimate = await spend(id, 'openai', 'gpt-5.4-mini', { inputChars: 300, outputChars: 30 });
     expect(await spend(id, 'openai', 'gpt-5.4-mini', { usage: { input, output: 1, extra: null }, inputChars: 300, outputChars: 30 })).toEqual(
