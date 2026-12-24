@@ -2,7 +2,7 @@
 // Договор адресов — в карточке #125 (и уточнение тимлида 7699443350). Право решает ядро (@system/db, Things):
 // здесь только вход, разбор запроса и перевод ответа шва в HTTP.
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { AccessRequests, Auth, Thing, ThingError, ThingListItem, Things } from '@system/db';
+import type { AccessRequests, Auth, CategoryProposal, CategoryProposalFailure, Thing, ThingError, ThingListItem, ThingProperties, ThingPropertiesStore, Things } from '@system/db';
 import { accessRequestJson, failRequest } from './access-requests.js';
 import { HttpError, readJson, requestHeaders, seamThrown, sendJson } from './http.js';
 
@@ -18,6 +18,8 @@ export interface ThingRoutesOptions {
   readonly things?: Things;
   /** Запросы доступа (карточка 5.5); без них закрытая вещь отвечает 403 без названия, а адреса запроса — 503. */
   readonly requests?: AccessRequests;
+  /** Свойства вещи и предложения категорий (карточка 5.14); без них их адреса отвечают 503. */
+  readonly properties?: ThingPropertiesStore;
 }
 
 export type ThingRoute = (req: IncomingMessage, res: ServerResponse, path: string, method: string) => Promise<boolean>;
@@ -26,6 +28,9 @@ const ID = '([0-9A-Za-z-]{1,64})';
 const THING_RE = new RegExp(`^${THINGS_API}/${ID}$`);
 const GRANTS_RE = new RegExp(`^${THINGS_API}/${ID}/access$`);
 const ASK_RE = new RegExp(`^${THINGS_API}/${ID}/access-requests$`);
+const PROPERTIES_RE = new RegExp(`^${THINGS_API}/${ID}/properties$`);
+const PROPOSE_RE = new RegExp(`^${THINGS_API}/${ID}/proposals$`);
+const PROPOSAL_RE = new RegExp(`^${THINGS_API}/${ID}/proposals/${ID}$`);
 const ACCESS_RE = new RegExp(`^${THINGS_API}/${ID}/access/${ID}$`);
 
 /** Ответ «нет такой вещи» один и тот же, есть она или её не видят. */
@@ -46,6 +51,55 @@ const STATUS: Record<ThingError, number> = {
 function fail(error: ThingError): never {
   if (error === 'not-found') throw new HttpError(404, NOT_FOUND);
   throw new HttpError(STATUS[error], { error });
+}
+
+const proposalJson = (p: CategoryProposal) => ({
+  id: p.id,
+  source: p.source,
+  by: p.by,
+  state: p.state,
+  thing: p.thing,
+  categories: p.categories,
+  visibility: p.visibility,
+  seenNow: p.seenNow,
+  seenAfter: p.seenAfter,
+  createdAt: p.createdAt.toISOString(),
+  expiresAt: p.expiresAt.toISOString(),
+  decidedAt: p.decidedAt?.toISOString() ?? null,
+  decidedBy: p.decidedBy,
+  canAnswer: p.canAnswer,
+});
+
+const propertiesJson = (p: ThingProperties) => ({
+  thing: thingJson(p.thing),
+  categories: p.categories,
+  visibility: p.visibility,
+  seen: p.seen,
+  can: p.can,
+  proposals: p.proposals.map(proposalJson),
+});
+
+function failProposal(r: CategoryProposalFailure): never {
+  switch (r.error) {
+    case 'not-found':
+      throw new HttpError(404, NOT_FOUND);
+    case 'forbidden':
+      throw new HttpError(403, { error: r.error });
+    case 'bad-category':
+      throw new HttpError(400, { error: r.error });
+    case 'not-needed':
+    case 'too-many':
+      throw new HttpError(409, { error: r.error });
+    case 'recently-denied':
+      throw new HttpError(409, { error: r.error, retryAt: r.retryAt.toISOString() });
+    case 'too-often':
+      throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': String(Math.max(1, Math.ceil((r.retryAt.getTime() - Date.now()) / 1000))) });
+    case 'answered':
+    case 'changed':
+      throw new HttpError(409, { error: r.error, proposal: proposalJson(r.proposal) });
+    case 'expired':
+      throw new HttpError(410, { error: r.error, proposal: proposalJson(r.proposal) });
+  }
 }
 
 function allow(method: string, allowed: readonly string[]): void {
@@ -97,6 +151,18 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
     return options.requests;
   }
 
+  function properties(): ThingPropertiesStore {
+    if (options.properties === undefined) throw new HttpError(503, { error: 'unavailable' });
+    return options.properties;
+  }
+
+  /** Отказ на чтение: закрытая вещь, видная названием, — экрану, что закрыто и просил ли уже человек (Т11.24). */
+  async function failRead(actor: { id: string; email: string }, id: string, error: ThingError): Promise<never> {
+    const closed = error === 'forbidden' && options.requests ? await options.requests.closed(actor, id) : null;
+    if (closed) throw new HttpError(403, { error: 'forbidden', thing: closed.thing, request: closed.request && accessRequestJson(closed.request) });
+    fail(error);
+  }
+
   return async (req, res, path, method) => {
     if (path === THINGS_API) {
       allow(method, ['GET', 'POST']);
@@ -140,6 +206,46 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
       return true;
     }
 
+    const about = PROPERTIES_RE.exec(path);
+    if (about) {
+      allow(method, ['GET']);
+      const actor = await signedIn(req);
+      const r = await properties().get(actor, about[1] ?? '');
+      if (!r.ok) return failRead(actor, about[1] ?? '', r.error);
+      sendJson(res, 200, propertiesJson(r.value));
+      return true;
+    }
+
+    const propose = PROPOSE_RE.exec(path);
+    if (propose) {
+      allow(method, ['POST']);
+      const actor = await signedIn(req);
+      const body = await readJson(req);
+      const r = await properties().propose(actor, propose[1] ?? '', body['categoryIds']);
+      if (!r.ok) failProposal(r);
+      sendJson(res, r.value.created ? 201 : 200, { proposal: proposalJson(r.value.proposal) });
+      return true;
+    }
+
+    const proposal = PROPOSAL_RE.exec(path);
+    if (proposal) {
+      allow(method, ['GET', 'POST']);
+      const actor = await signedIn(req);
+      const [, id = '', proposalId = ''] = proposal;
+      if (method === 'GET') {
+        const r = await properties().proposal(actor, id, proposalId);
+        if (!r.ok) failProposal(r);
+        sendJson(res, 200, { proposal: proposalJson(r.value) });
+        return true;
+      }
+      const { answer } = await readJson(req);
+      if (answer !== 'yes' && answer !== 'no') throw new HttpError(400, { error: 'bad-request', field: 'answer' });
+      const r = await properties().answer(actor, id, proposalId, answer);
+      if (!r.ok) failProposal(r);
+      sendJson(res, 200, { proposal: proposalJson(r.value) });
+      return true;
+    }
+
     const access = ACCESS_RE.exec(path);
     if (access) {
       allow(method, ['PUT', 'DELETE']);
@@ -159,19 +265,21 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
       if (method === 'GET') {
         const actor = await signedIn(req);
         const r = await store().get(actor, id);
-        if (!r.ok) {
-          // Закрытая вещь, видная названием: экрану — что закрыто и просил ли уже человек (Т11.24).
-          const closed = r.error === 'forbidden' && options.requests ? await options.requests.closed(actor, id) : null;
-          if (closed) throw new HttpError(403, { error: 'forbidden', thing: closed.thing, request: closed.request && accessRequestJson(closed.request) });
-          fail(r.error);
-        }
+        if (!r.ok) return failRead(actor, id, r.error);
         sendJson(res, 200, thingJson(r.value));
         return true;
       }
       const actor = await signedIn(req);
       const body = await readJson(req);
       // Имя личного файла шифруется (5.2): хранилище заперто — 423, как у личного чата.
-      const r = await store().update(actor, id, pick(body, ['title', 'visibility', 'categoryIds'] as const)).catch(seamThrown);
+      const patch = pick(body, ['title', 'visibility', 'categoryIds'] as const);
+      if (options.properties) {
+        const r = await options.properties.update(actor, id, patch).catch(seamThrown);
+        if (!r.ok) fail(r.error);
+        sendJson(res, 200, { ...thingJson(r.value.thing), circle: r.value.circle });
+        return true;
+      }
+      const r = await store().update(actor, id, patch).catch(seamThrown);
       if (!r.ok) fail(r.error);
       sendJson(res, 200, thingJson(r.value));
       return true;

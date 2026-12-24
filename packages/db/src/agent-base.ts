@@ -4,8 +4,9 @@
 // Своего правила видимости здесь нет: opens, grants, placeThing и правка вещи — из things.ts.
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
-import { isLooser, loadAccess, loadTree, type CategoryTree } from './access.js';
+import { loadAccess, loadTree, type CategoryTree } from './access.js';
 import { openText } from './base.js';
+import { pathOf, shownOf, wider, type CategoryPath, type Circle, type Shown } from './circle.js';
 import { FILE_FORMAT_VERSION, FILE_LIMITS, SPACE_LOCK, usedBytes } from './files.js';
 import { isUuid, type FieldChange, type Journal, type JournalActor, type JournalRecord } from './journal.js';
 import { thingAllowed, type MemoryReader } from './memory.js';
@@ -64,11 +65,6 @@ export interface Proposal {
   readonly expiresAt: Date;
   /** Что получилось: вещь или её рабочая копия. */
   readonly resultId: string | null;
-}
-
-export interface CategoryPath {
-  readonly id: string;
-  readonly path: string;
 }
 
 /** Кто и где: чат и сообщение агента обязательны, предложение живёт под ответом. */
@@ -133,19 +129,6 @@ export interface AgentBase {
 
 type Q = pg.Pool | pg.PoolClient;
 
-interface Circle {
-  readonly categoryIds: readonly string[];
-  readonly visibility: ThingVisibility;
-  /** Роли, которым вещь открыта. */
-  readonly roles: readonly string[];
-  readonly people: readonly string[];
-}
-interface Shown {
-  /** null — личный файл: его видит только автор. */
-  readonly before: Circle | null;
-  readonly after: Circle;
-}
-
 interface Row {
   id: string;
   chatId: string;
@@ -170,22 +153,7 @@ const COLUMNS = `p."id", p."chatId", p."messageId", p."agentId", p."personId", p
   p."addCategoryIds"::text[] AS "addCategoryIds", p."removeCategoryIds"::text[] AS "removeCategoryIds", p."visibility", p."shown", p."state", p."resultId", p."expiresAt",
   (p."state" = 'open' AND p."expiresAt" <= now()) AS "expired"`;
 
-/** Стал ли круг видящих шире показанного. */
-function wider(shown: Circle, now: Circle): boolean {
-  return isLooser(shown.visibility, now.visibility) || now.roles.some((r) => !shown.roles.includes(r)) || now.people.some((p) => !shown.people.includes(p));
-}
-
 const sameSet = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((x) => b.includes(x));
-
-const pathOf = (tree: CategoryTree, id: string): CategoryPath => ({
-  id,
-  path: tree
-    .up(id)
-    .filter((n) => tree.visible(n.id))
-    .map((n) => n.name)
-    .reverse()
-    .join(' / '),
-});
 
 export function createAgentBase(pool: pg.Pool, journal: Journal, things: SteppedThings, keys?: PersonalKeys): AgentBase {
   const person = (actor: JournalActor) => ({ id: actor.id, label: actor.email });
@@ -260,19 +228,6 @@ export function createAgentBase(pool: pg.Pool, journal: Journal, things: Stepped
   }
 
   // ---- Карточка ----
-
-  async function circle(q: Q, tree: CategoryTree, thingId: string | null, categoryIds: readonly string[], visibility: ThingVisibility): Promise<Circle> {
-    const people = thingId === null ? [] : (await q.query<{ id: string }>('SELECT "userId" AS "id" FROM "thing_access" WHERE "thingId" = $1 ORDER BY 1', [thingId])).rows.map((x) => x.id);
-    return { categoryIds, visibility, roles: visibility === 'personal' ? [] : [...tree.rolesOpening(categoryIds)].sort(), people };
-  }
-
-  async function shownOf(q: Q, plan: ThingPlan): Promise<Shown> {
-    const { before, after, tree, thingId } = plan;
-    return {
-      before: before === null ? null : await circle(q, tree, thingId, before.categoryIds, before.visibility),
-      after: await circle(q, tree, thingId, after.categoryIds, after.visibility),
-    };
-  }
 
   async function views(actor: JournalActor, rows: readonly Row[]): Promise<Proposal[]> {
     if (rows.length === 0) return [];
