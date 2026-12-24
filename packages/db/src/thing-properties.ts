@@ -15,6 +15,7 @@ import {
   mayWiden,
   moved,
   opens,
+  ownsAs,
   setCategories,
   widens,
   type Place,
@@ -357,7 +358,7 @@ export function createThingProperties(pool: pg.Pool, journal: Journal, things: T
       const t = await rowOf(pool, actor.id, access.master, got.value.id);
       if (t === null || !t.open) return NOT_FOUND;
       const roles = await rolesOf(pool);
-      const owner = access.master || t.authorId === actor.id;
+      const owner = ownsAs(access.master, actor.id, t);
       const free = mayWiden(access, tree, t);
       const own = t.authorId === actor.id;
       // Категории, которых на вещи нет, но поставить их на неё в принципе можно.

@@ -11,7 +11,7 @@ import { FILE_FORMAT_VERSION, FILE_LIMITS, SPACE_LOCK, usedBytes } from './files
 import { isUuid, type FieldChange, type Journal, type JournalActor, type JournalRecord } from './journal.js';
 import { thingAllowed, type MemoryReader } from './memory.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
-import { cleanIds, grants, isVisibility, opens, type SteppedThings, type ThingError, type ThingKind, type ThingPlan, type ThingStep, type ThingVisibility } from './things.js';
+import { cleanIds, grants, isPersonalSkill, isVisibility, opens, type SteppedThings, type ThingError, type ThingKind, type ThingPlan, type ThingStep, type ThingVisibility } from './things.js';
 import { SUBTYPED, firstLine, isFileType, loadSubtypes, typeOfFile, withPersonalSubtypes } from './types.js';
 
 /** Пределы исполнителя (договор #272, п. 2), не строки ТЗ. */
@@ -248,10 +248,10 @@ export function createAgentBase(pool: pg.Pool, journal: Journal, things: Stepped
     }
     const thingOf = new Map(named.map((r) => [r.id, r]));
     const roles = await pool.query<{ id: string; name: string; builtin: string | null }>('SELECT "id", "name", "builtin" FROM "role" ORDER BY "name", "id"');
-    const seen = (c: Circle | null): Audience =>
+    const seen = (c: Circle | null, kind: ThingKind | undefined): Audience =>
       c === null
         ? { master: false, roles: [], people: 0, title: false }
-        : { master: true, roles: roles.rows.filter((r) => c.roles.includes(r.id)), people: c.people.length, title: c.visibility === 'public' };
+        : { master: !(kind !== undefined && isPersonalSkill({ kind, visibility: c.visibility })), roles: roles.rows.filter((r) => c.roles.includes(r.id)), people: c.people.length, title: c.visibility === 'public' };
     const paths = (c: Circle | null): CategoryPath[] => (c?.categoryIds ?? []).filter((id) => tree.visible(id)).map((id) => pathOf(tree, id));
     return rows.map((r) => {
       const t = thingOf.get(r.thingId);
@@ -264,8 +264,8 @@ export function createAgentBase(pool: pg.Pool, journal: Journal, things: Stepped
         categories: paths(r.shown.after),
         categoriesNow: paths(r.shown.before),
         visibility: r.shown.after.visibility,
-        seenNow: seen(r.shown.before),
-        seenAfter: seen(r.shown.after),
+        seenNow: seen(r.shown.before, t?.kind),
+        seenAfter: seen(r.shown.after, t?.kind),
         expiresAt: r.expiresAt,
         resultId: r.resultId,
       };

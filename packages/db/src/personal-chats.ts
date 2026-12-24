@@ -12,7 +12,7 @@ import { SEALED_CHAT_TITLE } from './chats.js';
 import { changeOf, circleOf, rolesOf, seenBy, type ChangedCircle, type Circle, type PersonRef, type Seen } from './circle.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { KeysUnavailableError, type PersonalKeys } from './personal-key.js';
-import { giveAccess, historyFrom, isMasterSql, isVisibility, opens, readsTranscript, type ThingVisibility } from './things.js';
+import { giveAccess, historyFrom, isMasterSql, isVisibility, opens, readsTranscript, type ThingKind, type ThingVisibility } from './things.js';
 
 /** Что открыть остальным, делая чат «публичным»: всю переписку или только написанное после (Т05.34). */
 export const OPENING_HISTORIES = ['all', 'new'] as const;
@@ -80,7 +80,7 @@ export interface PersonalChats {
 
 interface Row {
   readonly id: string;
-  readonly kind: string;
+  readonly kind: ThingKind;
   readonly title: string;
   readonly authorId: string;
   readonly authorEmail: string;
