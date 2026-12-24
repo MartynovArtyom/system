@@ -9321,3 +9321,189 @@ test('Т05.14, Т05.15: на телефоне 390 px по-украински з�
     await expectNoSideScroll(author, 'выбор раскрытия');
   });
 });
+
+// --- Экран: страница общего чата обновляется сама (карточка 5.36, #450) ---
+// Тесты экранов — карточка 6.75 (#470). Сервер — 5.35 (#448, договор 8031676034), его тесты выше спрашивают «что нового» запросом;
+// здесь — что человек видит на открытой странице, не перезагружая её. Метки — #450, 8032010881: `chat-message` (`data-status`),
+// `chat-message-closed-answer`, `chat-not-found`; прямоугольник закрытого ответа — экран 5.32. Пометка «5.36».
+
+/** Считать перезагрузки страницы: обновиться она должна сама, без перехода. */
+function countReloads(page: Page): () => number {
+  let loads = 0;
+  page.on('framenavigated', (frame) => {
+    if (frame === page.mainFrame()) loads += 1;
+  });
+  return () => loads;
+}
+
+test('Т05.53: на открытой странице общего чата участник без перезагрузки видит новое сообщение, «Пишет…» и готовый ответ; недописанного текста на странице нет', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await slowCommonChat(master, author, connId, peerId);
+    await openFeed(peer, chatId, 'коллега');
+    const reloads = countReloads(peer);
+    const asked = `Расскажи подробно ${rand()}`;
+    const id = await sendForIdNow(author, chatId, asked);
+
+    await expect(messages(peer, 'person').filter({ hasText: asked }), 'сообщение автора не появилось само').toBeVisible({ timeout: 20_000 });
+    await expect(messageById(peer, id), '«Пишет…» не появилось само').toHaveAttribute('data-status', 'streaming', { timeout: 20_000 });
+    await untilWords(author, chatId, id);
+    const html = await peer.content();
+    expect(await stillWriting(author, chatId, id), 'подготовка: ответ уже закончился').toBe('streaming');
+    expect(html.includes(ANSWER_WORDS.repeat(2)), 'у коллеги на странице слова недописанного ответа').toBe(false);
+
+    await expect(messageById(peer, id), 'готовый ответ не появился сам').toHaveAttribute('data-status', 'done', { timeout: 60_000 });
+    await expect(messageById(peer, id).getByTestId('chat-message-text'), 'показан не весь ответ').toContainText(`${ANSWER_WORDS}${NEWS_STEPS}`);
+    expect(reloads(), 'страница перезагружалась').toBe(0);
+  });
+});
+
+test('Т05.53, Т05.14: ответ по файлу, закрытому участнику, появляется у него на открытой странице сам — прямоугольником, без текста; читатель с правами видит текст', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const file = await payroll(author);
+    await openFeed(peer, chatId, 'коллега');
+    await openFeed(master, chatId, 'Мастер');
+    const reloads = [countReloads(peer), countReloads(master)];
+    const told = await askAboutPayroll(author, chatId, file);
+
+    await expect(inMessage(peer, told.id, 'chat-message-closed-answer'), 'у коллеги закрытый ответ не появился сам прямоугольником').toBeVisible({ timeout: 20_000 });
+    await expect(messageById(master, told.id), 'у Мастера ответ по открытому ему файлу не появился сам').toContainText(told.retold, { timeout: 20_000 });
+    const html = await peer.content();
+    for (const word of [told.retold, ...file.secrets]) expect(html.includes(word), 'у коллеги на странице есть закрытое').toBe(false);
+    expect(reloads.map((r) => r()), 'страница перезагружалась').toEqual([0, 0]);
+  });
+});
+
+test('Т05.53, Т05.51: доступ к файлу забрали, пока страница открыта, — показанный ответ сам сменился прямоугольником: у участника общего чата и у спросившего в его личном чате', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const authorId = await idOf(author);
+    const common = await commonChat(master, author, connId, peerId);
+    const lent = await payroll(author);
+    expect((await giveAccess(author, lent.fileId, peerId)).status, 'подготовка: файл коллеге не открыт').toBe(204);
+    const seen = await askAboutPayroll(author, common, lent);
+
+    const own = await lentFile(master, authorId, 'public');
+    const personal = await createChatApi(author);
+    expect((await putChatModel(author, personal, connId, GPT_STUB)).status, 'подготовка: модель с инструментами не выбрана').toBe(200);
+    const mine = await askAboutPayroll(author, personal, own);
+
+    for (const [who, reader, chatId, told, file, owner, readerId] of [
+      ['коллега', peer, common, seen, lent, author, peerId],
+      ['спросивший', author, personal, mine, own, master, authorId],
+    ] as const) {
+      await openFeed(reader, chatId, who);
+      await expect(messageById(reader, told.id), `${who}: подготовка: ответ не виден`).toContainText(told.retold);
+      const reloads = countReloads(reader);
+      await takeAccess(owner, file.fileId, readerId);
+      await expect(inMessage(reader, told.id, 'chat-message-closed-answer'), `${who}: доступ забрали, а ответ сам не сменился прямоугольником`).toBeVisible({ timeout: 20_000 });
+      await expect(messageById(reader, told.id), `${who}: на странице остался текст ответа`).not.toContainText(told.retold);
+      expect(reloads(), `${who}: страница перезагружалась`).toBe(0);
+    }
+  });
+});
+
+test('Т05.53, Т16.38: доступ к общему чату забрали, пока страница открыта, — переписка сама уходит со страницы, сказано, что чата нет', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    await openFeed(peer, chatId, 'коллега');
+    const reloads = countReloads(peer);
+    expect((await browserFetch(author, `${sharedThing(chatId)}/access/${peerId}`, { method: 'DELETE' })).status, 'подготовка: доступ к чату не забран').toBe(200);
+    const asked = `Уже без коллеги ${rand()}`;
+    await sendForIdNow(author, chatId, asked);
+
+    await expect(peer.getByTestId('chat-not-found'), 'доступ к чату забрали, а страница этого не сказала').toBeVisible({ timeout: 20_000 });
+    await expect(peer.getByTestId('chat-message'), 'переписка осталась на странице').toHaveCount(0);
+    expect((await peer.content()).includes(asked), 'на страницу пришло сообщение после отзыва доступа').toBe(false);
+    expect(reloads(), 'страница перезагружалась').toBe(0);
+  });
+});
+
+// --- Экран: строка «использован скилл» под ответом (карточка 6.52, #338) ---
+// Тесты экранов — карточка 6.75 (#470). Сервер — 6.51 (`skillsUsed`, тесты выше); здесь — что человек видит под ответом.
+// Метки и тексты — #338, 7986607308: `chat-message-skills` (строка), `chat-message-skill` (`data-state` open | hidden | deleted,
+// `data-id` только у open). «Видалений скіл» не проверяется: удалить скилл в Системе пока нечем. Пометка «6.52».
+
+const SKILL_TEXTS = {
+  en: { used: 'Skill used:', unseen: 'a skill you cannot see', onlyUnseen: 'Used: a skill you cannot see' },
+  uk: { used: 'Використано скіл:', unseen: 'скіл, який вам не видно', onlyUnseen: 'Використано: скіл, який вам не видно' },
+} as const;
+const skillRow = (page: Page, id: string) => inMessage(page, id, 'chat-message-skills');
+
+test('Т07.35, Т07.12: под ответом, для которого агент взял скилл, человек видит строку с именем скилла — сразу и после перезагрузки; под ответом без скилла строки нет', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ asker }) => {
+    const skill = await makeSkill(asker);
+    const chatId = await createChatApi(asker);
+    const plain = await askSkilled(asker, chatId, `без скилла ${rand()}`);
+    const { id } = await askSkilled(asker, chatId, `со скиллом ${rand()}`, [takeSkill(skill.id)]);
+
+    for (const when of ['открыл чат', 'перезагрузил']) {
+      if (when === 'открыл чат') await openFeed(asker, chatId, 'спросивший');
+      else await asker.reload();
+      await expect(skillRow(asker, id), `${when}: под ответом нет строки о скилле`).toContainText(`${SKILL_TEXTS.en.used} ${skill.title}`, { timeout: 15_000 });
+      const one = skillRow(asker, id).getByTestId('chat-message-skill');
+      await expect(one, `${when}: в строке не один скилл`).toHaveCount(1);
+      await expect(one, `${when}: скилл не назван открытым`).toHaveAttribute('data-state', 'open');
+      await expect(one, `${when}: строка не о том скилле`).toHaveAttribute('data-id', skill.id);
+      await expect(skillRow(asker, plain.id), `${when}: под ответом без скилла есть строка о скилле`).toHaveCount(0);
+    }
+  });
+});
+
+test('Т07.35, Т10.11, Т05.41: скилл закрыли после ответа — под ответом «скилл, который вам не виден» без имени, сам ответ не закрыт; о скилле с видимостью «скрытое» на странице ничего нет', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ master, asker, askerId }) => {
+    const open = await makeSkill(master, { visibility: 'public' });
+    const secret = await makeSkill(master, { visibility: 'hidden' });
+    for (const s of [open, secret]) await skillAccess(master, s, askerId, 'PUT');
+    const chatId = await createChatApi(asker);
+    const { id } = await askSkilled(asker, chatId, `оба скилла ${rand()}`, [takeSkill(open.id), takeSkill(secret.id)]);
+    await openFeed(asker, chatId, 'спросивший');
+    await expect(skillRow(asker, id).getByTestId('chat-message-skill'), 'под ответом не названы оба взятых скилла').toHaveCount(2, { timeout: 15_000 });
+
+    for (const s of [open, secret]) await skillAccess(master, s, askerId, 'DELETE');
+    await asker.reload();
+    await expect(skillRow(asker, id), 'под ответом не сказано, что скилл не виден').toContainText(SKILL_TEXTS.en.onlyUnseen, { timeout: 15_000 });
+    const left = skillRow(asker, id).getByTestId('chat-message-skill');
+    await expect(left, 'вместо закрытого скилла не одна запись, или назван скрытый').toHaveCount(1);
+    await expect(left, 'закрытый скилл не назван невидимым').toHaveAttribute('data-state', 'hidden');
+    await expect(left, 'у невидимого скилла есть id').not.toHaveAttribute('data-id', /./);
+    await expect(messageById(asker, id).getByTestId('chat-message-text'), 'сам ответ не показан').toContainText('Сделано.');
+    await expect(inMessage(asker, id, 'chat-message-closed-answer'), 'ответ закрыт из-за скилла').toHaveCount(0);
+    const html = await asker.content();
+    for (const part of [open.title, open.text, secret.title, secret.text, open.id, secret.id]) expect(html.includes(part), 'на странице назван закрытый скилл').toBe(false);
+  });
+});
+
+test('Т07.35, Т04.31: на телефоне 390 px по-украински строка о скилле своими словами и без боковой прокрутки; закрытый скилл — «скіл, який вам не видно»', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ master, asker, askerId }) => {
+    const mine = await makeSkill(asker, { title: `Звіт ${'дуже-довга-назва-'.repeat(4)}${rand()}` });
+    const lent = await makeSkill(master, { visibility: 'public' });
+    await skillAccess(master, lent, askerId, 'PUT');
+    const chatId = await createChatApi(asker);
+    const { id } = await askSkilled(asker, chatId, `два скіли ${rand()}`, [takeSkill(mine.id), takeSkill(lent.id)]);
+    await skillAccess(master, lent, askerId, 'DELETE');
+
+    await asker.setViewportSize({ width: 390, height: 844 });
+    await asker.route('**/api/me', async (route) => {
+      const res = await route.fetch();
+      await route.fulfill({ response: res, json: { ...((await res.json()) as object), language: 'uk' } });
+    });
+    await openFeed(asker, chatId, 'спросивший');
+    await expect.poll(() => asker.evaluate(() => document.documentElement.lang), { message: 'страница не по-украински' }).toBe('uk');
+    const row = skillRow(asker, id);
+    await expect(row, 'строка о скилле не по-украински').toContainText(mine.title, { timeout: 15_000 });
+    await expect(row).toContainText(SKILL_TEXTS.uk.unseen);
+    await expect(row.locator('[data-testid="chat-message-skill"][data-state="hidden"]'), 'закрытый скилл не назван невидимым').toHaveCount(1);
+    await expect(row).not.toContainText(SKILL_TEXTS.en.used);
+    await expectNoSideScroll(asker, 'строка о скилле');
+  });
+});
