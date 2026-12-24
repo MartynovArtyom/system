@@ -630,7 +630,7 @@ export async function startServer(
   const keysAddress = env['SYSTEM_KEYS_ADDR']?.trim() ?? '';
   const personalKeys = keysAddress !== '' ? db.openPersonalKeys(journal, { address: keysAddress }) : undefined;
   // Экраны входа сразу на языке встречи (Т04.22).
-  const routes = createRoutes({ auth, people: db.openPeople(journal), things: db.openThings(journal, personalKeys), thingProperties: db.openThingProperties(journal, personalKeys), skills: db.openSkills(journal), roles, accessRequests: db.openAccessRequests(journal), webRoot, onSignInLimit: signInLimitReporter(events), pageLanguage: async () => (await appearanceStore.get()).language });
+  const routes = createRoutes({ auth, people: db.openPeople(journal), things: db.openThings(journal, personalKeys), thingProperties: db.openThingProperties(journal, personalKeys), personalChats: db.openPersonalChats(journal, personalKeys), skills: db.openSkills(journal), roles, accessRequests: db.openAccessRequests(journal), webRoot, onSignInLimit: signInLimitReporter(events), pageLanguage: async () => (await appearanceStore.get()).language });
   // Очередь заданий (карточка 2.3): схема уже стоит (migrate), задания берутся с момента старта.
   const jobs = db.openJobs(journal);
   defineSelftest(jobs);
@@ -743,7 +743,7 @@ export async function startServer(
       providerLimit,
       chats,
       notifications: createNotificationRoutes({ whoAmI: whoAmIFromSession(auth), notifications, limit: notificationsLimit }),
-      files: createFileRoutes({ whoAmI: whoAmIFromSession(auth), files: fileSeam, store: fileStore, onUploaded: uploadCheck.kick }),
+      files: createFileRoutes({ whoAmI: whoAmIFromSession(auth), files: fileSeam, store: fileStore, onUploaded: uploadCheck.kick, onWork: () => textWork.kick() }),
       base: createBaseRoutes({ whoAmI: whoAmIFromSession(auth), base, files: fileSeam, answersSaved: chats.answersSaved }),
       types: createTypeRoutes({ whoAmI: whoAmIFromSession(auth), types: db.openThingTypes(journal) }),
       installed: () => auth.hasMaster(),

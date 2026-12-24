@@ -188,7 +188,7 @@ export function createUploadCheck(options: UploadCheckOptions): UploadCheck {
         }
         const first = batch[0];
         // Личное и неличное — разными запусками; новое не ждёт вместе со старым.
-        if (first && (first.key !== null) !== item.personal) continue;
+        if (first && first.personal !== item.personal) continue;
         const max = item.personal ? CHECK_LIMITS.personalBytes : item.fresh ? CHECK_LIMITS.batchBytes : CHECK_LIMITS.oldBatchBytes;
         try {
           const file = await files.toCheck(item.id);

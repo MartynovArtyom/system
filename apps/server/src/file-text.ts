@@ -25,7 +25,9 @@ const WANTED_MAX = 1000;
 
 /** Разобрать один файл. false — байтов нет или они не те: остаётся неразобранным, вернутся из копии — разберётся. */
 async function extractFile(base: Base, store: FileStore, extract: Extractor, source: TextSource, signal?: AbortSignal): Promise<boolean> {
-  const { id, mime, sizeBytes, key } = source;
+  const { id, mime, sizeBytes, key, sealed } = source;
+  // Файл, названный рабочим (5.15), лежит шифротекстом, а его текст — открыто.
+  const textKey = sealed ? key : null;
   let found: Awaited<ReturnType<Extractor>> = 'not-document';
   if (EXTRACTABLE.has(mime) || mime === UNKNOWN_TYPE) {
     if ((await store.size(id)) !== (key === null ? sizeBytes : sealedSize(sizeBytes))) {
@@ -46,8 +48,8 @@ async function extractFile(base: Base, store: FileStore, extract: Extractor, sou
       return false;
     }
   }
-  if (typeof found === 'string') await base.saveText(id, null, false, key, { why: found });
-  else await base.saveText(id, found.text, found.truncated, key, { table: found.table });
+  if (typeof found === 'string') await base.saveText(id, null, false, textKey, { why: found });
+  else await base.saveText(id, found.text, found.truncated, textKey, { table: found.table });
   return true;
 }
 

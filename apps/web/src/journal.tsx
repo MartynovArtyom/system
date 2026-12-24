@@ -72,6 +72,9 @@ export const JOURNAL_ACTIONS = [
   'subtype.changed',
   'category.proposed',
   'category.proposal-declined',
+  'chat.shared',
+  'chat.made-personal',
+  'file.origin-answered',
 ] as const;
 
 /**
@@ -184,8 +187,17 @@ export const JOURNAL_FIELDS = [
   'subtype',
   'en',
   'uk',
+  // Личный чат и файл из него (5.15): сколько открылось и сколько доступов снято; ответ «личное или рабочее».
+  'messages',
+  'files',
+  'accesses',
+  'history',
+  'hide',
+  'origin',
 ] as const;
 export const JOURNAL_VALUES = [
+  'read',
+  'any',
   'put',
   'change',
   'document',
@@ -255,6 +267,9 @@ export const JOURNAL_VALUES = [
   'macro',
   'archive',
   'virus',
+  'work',
+  'all',
+  'new',
 ] as const;
 export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection', 'llm-price', 'role', 'subtype'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */

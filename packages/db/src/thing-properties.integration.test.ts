@@ -172,7 +172,7 @@ describe.skipIf(url === '')('свойства вещи на настоящем P
     const own = await good(things.create(ann, { kind: 'artifact', title: 'моє' }, { personalOrigin: true }));
     const p = await good(props.get(ann, own.id));
     expect(p.visibility).toEqual({ value: 'hidden', from: 'origin', category: null });
-    expect(p.seen).toEqual({ author: ann, master: false, roles: [], people: 0, title: false });
+    expect(p.seen).toEqual({ author: ann, master: false, roles: [], people: 0, title: false, everyone: false });
     expect(p.can).toMatchObject({ propose: false, share: false, askType: false });
     expect(await refused(props.get(master, own.id))).toBe('not-found');
     expect(await refused(props.propose(ann, own.id, [retail]))).toBe('forbidden');
@@ -194,6 +194,7 @@ describe.skipIf(url === '')('свойства вещи на настоящем P
       ],
       people: 1,
       title: false,
+      everyone: false,
     });
     expect(p.can).toEqual({ addCategories: 'no', removeCategories: false, visibility: false, title: false, share: false, propose: true, askType: false });
     // Богдан: роль открывает вещь и вправе присваивать — может всё с категориями, но не видимость.

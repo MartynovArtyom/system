@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PersonalClosedError, FILE_LIMITS, type FileAccess, type FilePart, type FileResult, type FileText, type FileTextInfo, type Files, type JournalActor, type StoredFile, type UncheckedFile, type UploadPlace, type UploadTicket } from '@system/db';
+import { PersonalClosedError, FILE_LIMITS, type FileAccess, type FilePart, type FileResult, type FileText, type FileTextInfo, type Files, type JournalActor, type StoredFile, type UncheckedFile, type UploadPlace, type UploadTicket, type OriginAnswer } from '@system/db';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHandler } from './app.js';
 import { CHUNK, openBytes, sealBytes, sealedSize } from './file-cipher.js';
@@ -176,7 +176,7 @@ class FakeFiles implements Files {
   }
   async register(actor: JournalActor, ticket: UploadTicket, stored: { sizeBytes: number; mime: string }): Promise<FileResult<StoredFile>> {
     if (this.registerFails) throw this.registerFails;
-    const file: StoredFile = { id: ticket.id, name: ticket.name, authorId: actor.id, source: ticket.chatId === null ? 'base-upload' : 'chat-upload', chatId: ticket.chatId, ...stored, state: 'checking', personal: ticket.key !== null, createdAt: new Date() };
+    const file: StoredFile = { id: ticket.id, name: ticket.name, authorId: actor.id, source: ticket.chatId === null ? 'base-upload' : 'chat-upload', chatId: ticket.chatId, ...stored, state: 'checking', personal: ticket.key !== null, ask: ticket.key !== null, createdAt: new Date() };
     this.rows.set(file.id, { file, key: ticket.key });
     return { ok: true, value: file };
   }
@@ -205,6 +205,24 @@ class FakeFiles implements Files {
   }
   async statesFor(actor: JournalActor, ids: readonly string[]): Promise<Map<string, StoredFile['state']>> {
     return actor.id === 'alice' ? this.statesOf(ids.filter((id) => !this.deleted.has(id))) : new Map();
+  }
+  async personalOf(ids: readonly string[]): Promise<ReadonlySet<string>> {
+    return new Set(ids.filter((id) => this.rows.get(id)?.file.personal === true));
+  }
+  async asks(actor: JournalActor, ids: readonly string[]): Promise<ReadonlySet<string>> {
+    return new Set(ids.filter((id) => actor.id === 'alice' && this.rows.get(id)?.file.ask === true));
+  }
+  answers: [readonly string[], string][] = [];
+  async answerOrigin(actor: JournalActor, ids: readonly string[], answer: OriginAnswer): Promise<FileResult<void>> {
+    if (actor.id !== 'alice' || !ids.every((id) => this.rows.has(id))) return { ok: false, error: 'not-found' };
+    if (this.locked) throw new PersonalClosedError();
+    if (!ids.every((id) => this.rows.get(id)?.file.ask)) return { ok: false, error: 'answered' };
+    for (const id of ids) {
+      const r = this.rows.get(id);
+      if (r) this.rows.set(id, { ...r, file: { ...r.file, ask: false } });
+    }
+    this.answers.push([ids, answer]);
+    return { ok: true, value: undefined };
   }
   async quarantinedIds(): Promise<string[]> {
     return [...this.rows.values()].filter((r) => r.file.state === 'quarantined').map((r) => r.file.id);
@@ -265,14 +283,16 @@ describe('адреса файлов', () => {
   let store: FileStore;
   let free: number;
   let kicks: number;
+  let works: number;
   let server: Server;
   let base: string;
   beforeEach(async () => {
     files = new FakeFiles();
     free = 100 * 1024 ** 3;
     kicks = 0;
+    works = 0;
     store = { ...folderFileStore(dir), freeBytes: async () => free };
-    server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, files: createFileRoutes({ whoAmI: stubWhoAmI, files, store, onUploaded: () => (kicks += 1) }) }));
+    server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, files: createFileRoutes({ whoAmI: stubWhoAmI, files, store, onUploaded: () => (kicks += 1), onWork: () => (works += 1) }) }));
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   });
@@ -297,6 +317,37 @@ describe('адреса файлов', () => {
     return id;
   };
 
+  it('«личное или рабочее» (5.15): вопрос виден в карточке; один ответ на файлы сообщения; рабочий уходит на разбор текста; отказы — своими кодами', async () => {
+    const ids = [await idOf(await upload('а', { chat: PERSONAL })), await idOf(await upload('б', { chat: PERSONAL }))];
+    const answer = (body: unknown, who = 'employee:alice'): Promise<Response> =>
+      fetch(`${base}/api/files/origin`, { method: 'POST', headers: { ...head(who), 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const ask = async (id: string | undefined): Promise<unknown> => ((await (await call(`/api/files/${id}`)).json()) as { ask: unknown }).ask;
+    expect(await ask(ids[0])).toBe(true);
+    for (const [body, field] of [
+      [{ answer: 'work' }, 'ids'],
+      [{ ids: [], answer: 'work' }, 'ids'],
+      [{ ids: [7], answer: 'work' }, 'ids'],
+      [{ ids: Array.from({ length: 11 }, () => ids[0]), answer: 'work' }, 'ids'],
+      [{ ids, answer: 'ask' }, 'answer'],
+    ] as const) {
+      const r = await answer(body);
+      expect([r.status, await r.json()]).toEqual([400, { error: 'bad-request', field }]);
+    }
+    expect((await answer({ ids, answer: 'work' }, 'employee:bob')).status).toBe(404);
+    expect((await answer({ ids, answer: 'work' }, 'nobody')).status).toBe(401);
+    expect((await call('/api/files/origin')).status).toBe(405);
+    files.locked = true;
+    expect((await answer({ ids, answer: 'work' })).status).toBe(423);
+    files.locked = false;
+    expect([files.answers, works]).toEqual([[], 0]);
+    expect((await answer({ ids: [ids[0]], answer: 'personal' })).status).toBe(204);
+    expect(works).toBe(0);
+    expect((await answer({ ids: [ids[1]], answer: 'work' })).status).toBe(204);
+    expect([files.answers, works, await ask(ids[1])]).toEqual([[[[ids[0]], 'personal'], [[ids[1]], 'work']], 1, false]);
+    const again = await answer({ ids, answer: 'work' });
+    expect([again.status, await again.json()]).toEqual([409, { error: 'answered' }]);
+  });
+
   it('адрес загрузки — файлы, а не чат', () => {
     expect(isFilesPath(`/api/chats/${CHAT}/files`)).toBe(true);
     expect(isFilesPath(`/api/chats/${CHAT}/messages`)).toBe(false);
@@ -311,7 +362,7 @@ describe('адреса файлов', () => {
     expect(made).toMatchObject({ name: 'файл.txt', sizeBytes: 13, mime: 'text/plain', state: 'processing' });
     expect(kicks).toBe(1);
     const card = await call(`/api/files/${String(made['id'])}`);
-    expect(await card.json()).toEqual({ ...made, authorId: 'alice', source: 'chat-upload', chatId: CHAT });
+    expect(await card.json()).toEqual({ ...made, authorId: 'alice', source: 'chat-upload', chatId: CHAT, ask: false });
     const got = await call(`/api/files/${String(made['id'])}/content`);
     expect(got.status).toBe(200);
     expect(await got.text()).toBe('привет\n');

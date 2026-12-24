@@ -124,6 +124,8 @@ export interface TextSource {
   readonly sizeBytes: number;
   /** Ключ байтов личного файла; null — байты лежат как есть. */
   readonly key: Buffer | null;
+  /** Текст запишется шифротекстом: файл личный. false при ключе — файл назван рабочим (5.15). */
+  readonly sealed: boolean;
 }
 
 export interface Base {
@@ -174,7 +176,7 @@ interface Row {
 }
 
 /** Название этой вещи в базе не лежит открыто. */
-const HIDDEN_TITLE = `(f."nameSealed" IS NOT NULL OR coalesce(ch."personal", false))`;
+const HIDDEN_TITLE = `(f."nameSealed" IS NOT NULL OR (t."personalOrigin" AND coalesce(ch."personal", false)))`;
 const COLUMNS = `t."id", t."kind", t."title", t."authorId", au."email", t."type", t."subtype", t."visibility", t."createdAt",
   ${MICROS('t')}::text AS "at",
   ARRAY(SELECT tc."categoryId"::text FROM "thing_category" tc WHERE tc."thingId" = t."id" ORDER BY tc."categoryId") AS "categoryIds",
@@ -249,7 +251,7 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
   async function titlesOfChats(viewerId: string, ids: readonly string[]): Promise<Map<string, string>> {
     if (ids.length === 0) return new Map();
     const r = await pool.query<{ id: string; title: string; personal: boolean; sealed: Buffer | null }>(
-      `SELECT t."id", t."title", c."personal", c."titleSealed" AS "sealed" FROM "chat" c JOIN "thing" t ON t."id" = c."id" WHERE c."id" = ANY($1::uuid[])`,
+      `SELECT t."id", t."title", t."personalOrigin" AS "personal", CASE WHEN t."personalOrigin" THEN c."titleSealed" END AS "sealed" FROM "chat" c JOIN "thing" t ON t."id" = c."id" WHERE c."id" = ANY($1::uuid[])`,
       [[...new Set(ids)]],
     );
     const out = new Map<string, string>(r.rows.flatMap((x) => (x.personal ? [] : [[x.id, x.title] as const])));
@@ -512,7 +514,7 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
       const scan = await scanPersonal(viewerId, own, q, words, stems);
       personal = scan.state;
       const mine = scan.found.map((f) => thingHit({ ...f, personal: true })).filter((h) => start === null || order(start, h) < 0);
-      const messages = await scanMessages(pool, keys, viewerId, spots, matcher, limit + 1);
+      const messages = await scanMessages(pool, keys, spots, matcher, limit + 1);
       if (messages.locked) personal = 'locked';
       else if (messages.stoppedAt !== null && personal === 'ok') personal = 'partial';
       stoppedAt = messages.stoppedAt;
@@ -552,11 +554,11 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
   }
 
   /** Ключ байтов: null — файл не личный. */
-  async function sourceKey(row: { readonly sealedKey: Buffer | null; readonly authorId: string }): Promise<Buffer | null | 'locked'> {
-    if (row.sealedKey === null) return null;
+  async function sourceKey(row: { readonly sealedKey: Buffer | null; readonly plainKey: Buffer | null; readonly authorId: string }): Promise<Pick<TextSource, 'key' | 'sealed'> | 'locked'> {
+    if (row.sealedKey === null) return { key: row.plainKey, sealed: false };
     try {
       if (!keys) throw new KeysUnavailableError('не подключено');
-      return Buffer.from(await keys.decryptPersonal(row.authorId, new Uint8Array(row.sealedKey)));
+      return { key: Buffer.from(await keys.decryptPersonal(row.authorId, new Uint8Array(row.sealedKey))), sealed: true };
     } catch (err) {
       if (!vaultShut(err)) throw err;
       return 'locked';
@@ -596,21 +598,21 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
 
     async pendingText(id) {
       if (!isUuid(id)) return 'done';
-      const r = await pool.query<{ state: string; pending: boolean; mime: string; sizeBytes: string; sealedKey: Buffer | null; authorId: string }>(
-        `SELECT f."state", ${WAITS_FOR_TEXT} AS "pending", f."mime", f."sizeBytes"::text AS "sizeBytes", f."sealedKey", t."authorId"
+      const r = await pool.query<{ state: string; pending: boolean; mime: string; sizeBytes: string; sealedKey: Buffer | null; plainKey: Buffer | null; authorId: string }>(
+        `SELECT f."state", ${WAITS_FOR_TEXT} AS "pending", f."mime", f."sizeBytes"::text AS "sizeBytes", f."sealedKey", f."plainKey", t."authorId"
            FROM "file" f JOIN "thing" t ON t."id" = f."id" WHERE f."id" = $1 AND t."deletedAt" IS NULL`,
         [id],
       );
       const row = r.rows[0];
       if (row === undefined || !row.pending || row.state === 'quarantined') return 'done';
       if (row.state !== 'ready') return 'waiting';
-      const key = await sourceKey(row);
-      return key === 'locked' ? 'waiting' : { id: id.toLowerCase(), mime: row.mime, sizeBytes: Number(row.sizeBytes), key };
+      const source = await sourceKey(row);
+      return source === 'locked' ? 'waiting' : { id: id.toLowerCase(), mime: row.mime, sizeBytes: Number(row.sizeBytes), ...source };
     },
 
     async nextPendingText(after, sealed) {
-      const r = await pool.query<{ id: string; mime: string; sizeBytes: string; sealedKey: Buffer | null; authorId: string }>(
-        `SELECT f."id", f."mime", f."sizeBytes"::text AS "sizeBytes", f."sealedKey", t."authorId" FROM "file" f JOIN "thing" t ON t."id" = f."id"
+      const r = await pool.query<{ id: string; mime: string; sizeBytes: string; sealedKey: Buffer | null; plainKey: Buffer | null; authorId: string }>(
+        `SELECT f."id", f."mime", f."sizeBytes"::text AS "sizeBytes", f."sealedKey", f."plainKey", t."authorId" FROM "file" f JOIN "thing" t ON t."id" = f."id"
           WHERE f."state" = 'ready' AND t."deletedAt" IS NULL AND ${WAITS_FOR_TEXT}
             AND ($1::uuid IS NULL OR f."id" > $1::uuid) AND ($2::boolean OR f."sealedKey" IS NULL)
           ORDER BY f."id" LIMIT 1`,
@@ -618,8 +620,8 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
       );
       const row = r.rows[0];
       if (row === undefined) return null;
-      const key = await sourceKey(row);
-      return { id: row.id, source: key === 'locked' ? key : { id: row.id, mime: row.mime, sizeBytes: Number(row.sizeBytes), key } };
+      const source = await sourceKey(row);
+      return { id: row.id, source: source === 'locked' ? source : { id: row.id, mime: row.mime, sizeBytes: Number(row.sizeBytes), ...source } };
     },
 
     async saveText(id, raw, truncated, key, about = {}) {
@@ -636,7 +638,9 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
       if (key !== null) {
         const state = cut ? 'truncated' : 'ready';
         await pool.query(
-          `INSERT INTO "file_text" ("id", "state", "chars", "textSealed", "view", "isTable") VALUES ($1, $2, $3, $4, ${TEXT_VIEW}, $5) ${RENEW}`,
+          // Пока текст извлекали, файл могли назвать рабочим (5.15): тогда шифротекст не пишется, файл разберут заново.
+          `INSERT INTO "file_text" ("id", "state", "chars", "textSealed", "view", "isTable")
+           SELECT f."id", $2, $3, $4, ${TEXT_VIEW}, $5 FROM "file" f WHERE f."id" = $1 AND f."sealedKey" IS NOT NULL ${RENEW}`,
           [id, state, text.length, sealText(text, key, id), about.table ?? false],
         );
         return state;

@@ -83,6 +83,9 @@ export const JOURNAL_ACTIONS = [
   'subtype.changed',
   'category.proposed',
   'category.proposal-declined',
+  'chat.shared',
+  'chat.made-personal',
+  'file.origin-answered',
 ] as const;
 export type JournalAction = (typeof JOURNAL_ACTIONS)[number];
 
@@ -124,8 +127,8 @@ export interface JournalRecord {
 /** Место записи для смотрящего (3.16): открыто — с id; закрыто — без id (Т13.06); места нет — null. */
 export type JournalPlace = { readonly open: true; readonly chatId: string; readonly messageId: string | null } | { readonly open: false };
 
-/** Каким чатам из списка смотрящий открывает переписку (правило чтения сообщений чата). */
-export type PlaceAccess = (viewer: JournalViewer, chatIds: readonly string[]) => Promise<ReadonlySet<string>>;
+/** Какие из мест смотрящий откроет (правило чтения сообщений чата): id сообщения, а у места без сообщения — id чата. */
+export type PlaceAccess = (viewer: JournalViewer, places: readonly { readonly chatId: string; readonly messageId: string | null }[]) => Promise<ReadonlySet<string>>;
 
 /** Кто действует: человек, вошедший в Систему (для записей «кто», Т13.01). */
 export interface JournalActor {
@@ -299,7 +302,7 @@ function toEntry(r: Row, opened: ReadonlySet<string>): JournalEntry {
     place:
       r.place_chat_id === null
         ? null
-        : opened.has(r.place_chat_id)
+        : opened.has(r.place_message_id ?? r.place_chat_id)
           ? { open: true, chatId: r.place_chat_id, messageId: r.place_message_id }
           : { open: false },
   };
@@ -314,10 +317,10 @@ export function createJournal(pool: pg.Pool, canRead: JournalAccess, placeAccess
     if (!(await canRead(viewer))) throw new JournalForbiddenError();
   }
 
-  /** Записи для смотрящего: места открыты только в чатах, переписку которых он читает; без правила — все закрыты. */
+  /** Записи для смотрящего: места открыты только в переписке, которую он читает; без правила — все закрыты. */
   async function entries(viewer: JournalViewer, rows: readonly Row[]): Promise<JournalEntry[]> {
-    const ids = [...new Set(rows.map((r) => r.place_chat_id).filter((x): x is string => x !== null))];
-    const opened = ids.length > 0 && placeAccess ? await placeAccess(viewer, ids) : new Set<string>();
+    const places = rows.flatMap((r) => (r.place_chat_id === null ? [] : [{ chatId: r.place_chat_id, messageId: r.place_message_id }]));
+    const opened = places.length > 0 && placeAccess ? await placeAccess(viewer, places) : new Set<string>();
     return rows.map((r) => toEntry(r, opened));
   }
 
