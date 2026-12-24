@@ -17,7 +17,7 @@ import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 import { explained, trace, type Trace } from './crawl-trace';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
-const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/desk', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/cabinet/settings/models', '/system', '/system/appearance', '/system/roles', '/system/access', '/system/access/categories'];
+const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/desk', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/cabinet/settings/models', '/system', '/system/appearance', '/system/roles', '/system/access', '/system/access/categories', '/home/things/a1000000-0000-4000-8000-000000000001', '/home/things/a1000000-0000-4000-8000-000000000002', '/home/things/a1000000-0000-4000-8000-000000000003'];
 const CLICKABLE = 'a[href], button, [role="menuitem"]';
 
 /** Журнал с одной записью (карточка 2.2): у экрана Э87 есть что открыть. Право проверяют тесты сервера и ядра. */
@@ -240,6 +240,23 @@ async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicke
     const list = path.endsWith('/people') ? [] : path.startsWith('/api/categories') ? categories : roles;
     const body = method === 'GET' ? { items: list } : path.startsWith('/api/categories') ? category : role;
     return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+  });
+  // Вещи и файлы (5.7): …01 — свой файл с выданным доступом, …02 — закрытая вещь, видная названием, …03 — скрытая.
+  await context.route(/\/api\/(things|files)\/[^/]+(\/.*)?(\?.*)?$/, (route) => {
+    const path = new URL(route.request().url()).pathname;
+    const method = route.request().method();
+    const json = (status: number, body: unknown): Promise<void> => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+    if (method === 'DELETE') return route.fulfill({ status: 204 });
+    if (path.endsWith('/content')) return route.fulfill({ status: 200, contentType: 'text/plain', headers: { 'Content-Disposition': 'attachment' }, body: 'x' });
+    const person = { id: 'b1000000-0000-4000-8000-000000000001', email: 'anna@example.com' };
+    if (path.endsWith('/access')) return json(200, { items: [{ person, grantedAt: '2026-12-22T08:00:00.000Z', grantedBy: null, byRequest: true }] });
+    const id = path.split('/')[3] ?? '';
+    const thing = { id, kind: 'file', title: 'Plan.pdf' };
+    if (path.endsWith('/access-requests')) return json(201, { request: { id: person.id, thing, requester: person, state: 'open', createdAt: '2026-12-22T08:00:00.000Z', decidedAt: null, decidedBy: null } });
+    if (id.endsWith('2')) return json(403, { error: 'forbidden', thing, request: null });
+    if (id.endsWith('3')) return json(404, { error: 'not-found' });
+    const common = { id, authorId: person.id, createdAt: '2026-12-22T08:00:00.000Z' };
+    return json(200, path.startsWith('/api/files/') ? { ...common, name: 'Plan.pdf', sizeBytes: 2048, mime: 'application/pdf', state: 'ready', chatId: null } : { ...common, ...thing });
   });
   const page = await context.newPage();
   page.setDefaultTimeout(5_000);

@@ -28,6 +28,8 @@ import {
   TilesScreen,
 } from './screens';
 import { SecurityScreen, ServicesScreen } from './system-login';
+import { THING_PREFIX } from './thing-model';
+import { ThingScreen } from './things';
 import type { Tile, TileId } from './tiles';
 
 type Load = { state: 'loading' } | { state: 'error'; signedOut: boolean } | { state: 'ready'; me: Me; tiles: Tile[] };
@@ -103,6 +105,11 @@ function route(path: string, me: Me): ReactNode {
   // Страница агента (карточка 3.23): свой агент по адресу; чужой и несуществующий — «не найдено».
   if (path.startsWith(AGENT_PREFIX) && path.length > AGENT_PREFIX.length && !path.slice(AGENT_PREFIX.length).includes('/')) {
     return <AgentScreen id={decodeURIComponent(path.slice(AGENT_PREFIX.length))} />;
+  }
+  // Страница вещи (карточка 5.7): файл, кому дан доступ; закрытая и несуществующая — «нет доступа» (Э64).
+  if (path.startsWith(THING_PREFIX) && path.length > THING_PREFIX.length && !path.slice(THING_PREFIX.length).includes('/')) {
+    const id = decodeURIComponent(path.slice(THING_PREFIX.length));
+    return <ThingScreen key={id} id={id} />;
   }
   if (path.startsWith('/stub/')) return <StubScreen name={path.slice('/stub/'.length)} />;
   return null;
