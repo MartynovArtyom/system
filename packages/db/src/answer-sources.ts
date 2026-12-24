@@ -203,6 +203,8 @@ const SHUT_ASKER = shutSql(true);
 /** Скрытая вещь в общем чате не показывается и под блюром (Т05.28): ответа по ней для читателя нет вовсе. false — заглушка. */
 const HIDDEN_ABSENT = true;
 const HIDDEN = HIDDEN_ABSENT ? `EXISTS (SELECT 1 FROM "thing" ht WHERE ht."id" = x."sourceId" AND ht."visibility" = 'hidden' AND NOT ht."personalOrigin" AND ht."kind" <> 'chat')` : 'false';
+/** Спросившему в личном чате, пока тот никому не открыт, место ответа видно: Т05.28 — об общем чате. */
+const HIDDEN_ASKER = `(${HIDDEN} AND NOT EXISTS (SELECT 1 FROM "thing" pt WHERE pt."id" = oc."id" AND pt."personalOrigin"))`;
 
 /** Закрытый ответ агента. */
 export interface ShutAnswer {
@@ -275,13 +277,14 @@ const rangesOf = (text: string): (readonly [number, number])[] => [...text.match
  * Какие ответы агента в чатах закрыты хотя бы одному из людей readers: права на источники считаются сейчас, дальше — closedAnswers.
  * У ответов личного чата до его открытия запись не применяется (правило 5.15): закрыты все с первого, у которого было закрытое.
  * Личному чату выбор автора: any — закрывает и строка памяти; hide — вместо записанного выбора. opened — ответ открыл спросивший.
- * asker — readers это сам спросивший: о чём нет записи, ему не закрыто, и сверки он не ждёт (Т05.48).
+ * asker — readers это сам спросивший: о чём нет записи, ему не закрыто, и сверки он не ждёт (Т05.48). Раскрытое другим ему не открывает
+ * ни сам ответ, ни написанное по нему (Т05.51, Т16.70).
  */
 async function everyShut(q: pg.Pool | pg.PoolClient, chatIds: readonly string[], readers: readonly string[], hide: HideAnswers | null, asker = false): Promise<ReadonlyMap<string, ReadonlyMap<string, ShutAnswer & { readonly opened: boolean }>>> {
   if (chatIds.length === 0 || readers.length === 0) return new Map();
   const strict = (c: string): string => `(${c}."personal" AND coalesce($3, ${c}."hideAnswers", '${DEFAULT_HIDE}') = 'any')`;
   const src = await q.query<{ chatId: string; kind: string; sourceId: string; via: SourceVia; seq: string; absent: boolean; unknown: boolean }>(
-    `SELECT oc."id" AS "chatId", x."kind", x."sourceId", x."via", min(x."fromSeq") AS "seq", ${HIDDEN} AS "absent", x."kind" = 'unknown' AND x."via" = 'read' AS "unknown"
+    `SELECT oc."id" AS "chatId", x."kind", x."sourceId", x."via", min(x."fromSeq") AS "seq", ${asker ? HIDDEN_ASKER : HIDDEN} AS "absent", x."kind" = 'unknown' AND x."via" = 'read' AS "unknown"
        FROM "chat" oc CROSS JOIN LATERAL (${sourcesOf('oc."id"', 'NULL::bigint')}) x
       WHERE oc."id" = ANY($1::uuid[]) AND (x."via" = 'read' OR ${strict('oc')}) AND ${asker ? SHUT_ASKER : SHUT} GROUP BY 1, 2, 3, 4`,
     [chatIds, readers, hide],
@@ -302,7 +305,7 @@ async function everyShut(q: pg.Pool | pg.PoolClient, chatIds: readonly string[],
   for (const [chatId, rows] of chats) {
     const records = rows.map((x): AnswerRecord => {
       const own = (x.own ?? []).map((o) => bad.get(keyOf({ chatId, ...o }))).filter((o) => o !== undefined);
-      return { seq: Number(x.seq), own: own.length === 0 ? null : { absent: own.some((o) => o.absent), unknown: own.some((o) => o.unknown), sources: own.flatMap((o) => o.sources) }, held: x.held === null ? null : rangesOf(x.held), opened: rangesOf(x.shown), checking: x.checking };
+      return { seq: Number(x.seq), own: own.length === 0 ? null : { absent: own.some((o) => o.absent), unknown: own.some((o) => o.unknown), sources: own.flatMap((o) => o.sources) }, held: x.held === null ? null : rangesOf(x.held), opened: asker ? [] : rangesOf(x.shown), checking: x.checking };
     });
     const shut = new Map(closedAnswers(records, src.rows.filter((s) => s.chatId === chatId).map((s) => ({ seq: Number(s.seq), absent: s.absent, unknown: s.unknown, sources: [s.sourceId] })), rows[0]?.personal === true ? 'chain' : CLOSING.shared).map((s) => [s.seq, s]));
     const chat = new Map<string, ShutAnswer & { opened: boolean }>();
@@ -315,9 +318,9 @@ async function everyShut(q: pg.Pool | pg.PoolClient, chatIds: readonly string[],
   return out;
 }
 
-/** Закрытые ответы чатов. Открытых спросившим среди них нет; ответа по скрытой вещи раскрытие не открывает (Т05.28). */
+/** Закрытые ответы чатов. Открытых спросившим среди них нет; ответа по скрытой вещи раскрытие не открывает (Т05.28), а ему самому — никакого (Т05.51). */
 export async function shutAnswers(q: pg.Pool | pg.PoolClient, chatIds: readonly string[], readers: readonly string[], hide: HideAnswers | null = null, asker = false): Promise<ShutAnswers> {
-  const all = [...(await everyShut(q, chatIds, readers, hide, asker))].map(([id, answers]) => [id, new Map([...answers].filter(([, a]) => !a.opened || a.absent))] as const);
+  const all = [...(await everyShut(q, chatIds, readers, hide, asker))].map(([id, answers]) => [id, new Map([...answers].filter(([, a]) => asker || !a.opened || a.absent))] as const);
   return new Map(all.filter(([, answers]) => answers.size > 0));
 }
 
@@ -328,13 +331,13 @@ export async function shutToOthers(q: pg.Pool | pg.PoolClient, chatId: string): 
 }
 
 /**
- * Что в этих чатах закрыто человеку. В своём чате — ответы, доступ к опоре которых у него забрали; в своём личном, пока он никому не
- * открыт, ничего: правило — о чате с читателями.
+ * Что в этих чатах закрыто человеку. В своём чате, личном тоже, — ответы, доступ к опоре которых у него забрали, раскрыл он их другим или
+ * нет (Т05.51).
  */
 export async function closedToReader(q: pg.Pool | pg.PoolClient, viewerId: string, chatIds: readonly string[]): Promise<ShutAnswers> {
   if (chatIds.length === 0) return new Map();
   const r = await q.query<{ id: string; own: boolean }>(
-    'SELECT c."id", c."ownerId" = $2 AS "own" FROM "chat" c JOIN "thing" t ON t."id" = c."id" WHERE c."id" = ANY($1::uuid[]) AND (c."ownerId" <> $2 OR NOT t."personalOrigin")',
+    'SELECT c."id", c."ownerId" = $2 AS "own" FROM "chat" c WHERE c."id" = ANY($1::uuid[])',
     [chatIds, viewerId],
   );
   const of = (own: boolean): string[] => r.rows.filter((x) => x.own === own).map((x) => x.id);
