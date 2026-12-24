@@ -1068,6 +1068,25 @@ describe.skipIf(url === '')('личный чат на настоящих Postgre
         expect(await shutTo(kim, c)).toEqual([1]);
       });
 
+      it('название закрытого для сверки — только если вещь открыта спросившему, скрытая тоже; источник из чужого чата остаётся и без названия (Т05.28)', async () => {
+        const [secret, shared] = [await work(), await work(bob)];
+        const his = await plain(ann, bob);
+        await answer(his, { read: [`file:${secret}`, `file:${shared}`] });
+        const c = await plain(bob, kim);
+        await answer(c, { read: [`chat:${his}`], owner: bob });
+        const titles = async (): Promise<(string | null | undefined)[]> => {
+          const sources = (await memory.forbidden(bob, c))?.sources ?? [];
+          return [secret, shared].map((id) => sources.find((s) => s.id === id)?.title);
+        };
+        const named = expect.stringMatching(/./) as string;
+        expect(await titles()).toEqual([null, named]);
+        await admin.query(`UPDATE "thing" SET "visibility" = 'hidden' WHERE "id" = ANY($1::uuid[])`, [[secret, shared]]);
+        expect(await titles()).toEqual([null, named]);
+        await deny(shared, bob);
+        await allow(secret, bob);
+        expect(await titles()).toEqual([named, null]);
+      });
+
       it('ответ обычного чата без записи закрыт вместе со следующими', async () => {
         const c = await plain(ann, kim);
         await good(chats.appendMessage(ann, c, { role: 'agent', parts: [] }));

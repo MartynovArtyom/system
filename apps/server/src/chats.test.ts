@@ -2248,6 +2248,10 @@ describe('память чата: индекс и инструмент get_record
     await chats.idle();
     expect(memory.requests.slice(1).map((r) => r.request.check)).toEqual([true, true, true]);
     expect(memory.checked).toEqual([{ messageId: sentTo[0], used: [] }, { messageId: sentTo[1], used: ['f-1'] }, { messageId: sentTo[2], used: ['f-1'] }]);
+    // Название закрытого нужно только сверке: ни в одном запросе к модели и ни в одном сообщении, кроме ответа, где его назвала модель.
+    expect(models.requests).toHaveLength(4);
+    expect(JSON.stringify(models.requests)).not.toContain('Ведомость отдела');
+    expect(JSON.stringify((await listed(chatId)).filter((m) => m.id !== sentTo[2]))).not.toContain('Ведомость отдела');
   });
 
   it('опора не записалась — запрос к модели не уходит; прочитанное инструментом модель не получает (5.16)', async () => {

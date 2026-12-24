@@ -351,18 +351,22 @@ const READERS = `SELECT u."id" FROM "chat" rc JOIN "thing" rt ON rt."id" = rc."i
 
 /** Что в чате закрыто хоть одному его читателю: это нельзя переносить в новый ответ (Т05.46). */
 export interface Forbidden {
-  /** title — название вещи, если оно не зашифровано: в открытый ответ не идёт и оно. */
+  /**
+   * title — название вещи, если она открыта спросившему и не зашифрована; иначе null. Нужно только сверке готового ответа
+   * на сервере (closed-check): в запрос к модели, в ответ API и в журнал не идёт.
+   */
   readonly sources: readonly { readonly kind: AnswerSource['kind']; readonly id: string; readonly title: string | null }[];
   /** Закрытые ответы по порядку и источники, из-за которых они закрыты. */
   readonly answers: readonly { readonly id: string; readonly seq: number; readonly sources: readonly string[] }[];
 }
 
-/** Запретное для нового ответа. null — закрытого нет ни у кого, указание и проверка не нужны. */
+/** Запретное для нового ответа. null — закрытого нет ни у кого, сверять ответ не с чем. */
 export async function forbiddenIn(q: pg.Pool | pg.PoolClient, chatId: string): Promise<Forbidden | null> {
   const readers = (await q.query<{ id: string }>(READERS, [chatId])).rows.map((x) => x.id);
   if (readers.length === 0) return null;
   const r = await q.query<{ kind: AnswerSource['kind']; id: string; title: string | null }>(
-    `SELECT DISTINCT x."kind", x."sourceId" AS "id", (SELECT nt."title" FROM "thing" nt WHERE nt."id" = x."sourceId" AND nt."kind" NOT IN ('chat', 'agent') AND NOT nt."personalOrigin") AS "title"
+    `SELECT DISTINCT x."kind", x."sourceId" AS "id", (SELECT nt."title" FROM "thing" nt WHERE nt."id" = x."sourceId" AND nt."kind" NOT IN ('chat', 'agent') AND NOT nt."personalOrigin"
+              AND ${opensKept('nt', 'oc."ownerId"', isMasterSql('oc."ownerId"'))}) AS "title"
        FROM "chat" oc CROSS JOIN LATERAL (${sourcesOf('oc."id"', 'NULL::bigint')}) x
       WHERE oc."id" = ANY($1::uuid[]) AND (x."via" = 'read' OR (oc."personal" AND coalesce(oc."hideAnswers", '${DEFAULT_HIDE}') = 'any')) AND ${SHUT} ORDER BY 1, 2`,
     [[chatId], readers],
