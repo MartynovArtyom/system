@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { gate, PARTS, SPLIT } from './ci-gate.mjs';
 import { outputs, testsOf } from './ci-tests.mjs';
 
-const ALL = ['t-1', 't-2', 't-3', 't-4', 't-5'];
+const ALL = ['t-1', 't-2', 't-3', 't-4', 't-5', 't-6', 't-7'];
 /** Зелёная полная проверка; over правит отдельные части. */
 function needs(over = {}) {
   const n = { scope: { result: 'success', outputs: { full: 'true', sandbox: 'false' } } };
@@ -14,6 +14,8 @@ function needs(over = {}) {
   n.checks.outputs = { all: ALL.join(' ') };
   n['chat-1'].outputs = { ran: 't-1', skipped: '' };
   n['chat-2'].outputs = { ran: 't-2', skipped: '' };
+  n['chat-3'].outputs = { ran: 't-6', skipped: '' };
+  n['chat-4'].outputs = { ran: 't-7', skipped: '' };
   n.acceptance.outputs = { ran: 't-3', skipped: 't-4 t-5' };
   n.installs.outputs = { ran: 't-4', skipped: '' };
   for (const [k, v] of Object.entries(over)) n[k] = { ...n[k], ...v };
@@ -33,7 +35,7 @@ const red = (n, re) => {
 test('все части зелёные и тесты сошлись → зелёный; нигде не выполненные названы', () => {
   const g = gate(needs());
   assert.equal(g.ok, true, g.lines.join('\n'));
-  assert.match(g.lines.join('\n'), /Приёмочных тестов 5: выполнено 4, не выполнялись нигде 1 \(t-5\)/);
+  assert.match(g.lines.join('\n'), /Приёмочных тестов 7: выполнено 6, не выполнялись нигде 1 \(t-5\)/);
 });
 
 test('любая часть не success при полной проверке → красный', () => {
@@ -62,7 +64,7 @@ test('тест потерян, лишний или посчитан дважды
   red(needs({ 'chat-2': { outputs: { ran: 't-1', skipped: '' } } }), /тест t-2 есть в списке, но не попал/);
   red(needs({ acceptance: { outputs: { ran: 't-3 t-2', skipped: 't-4 t-5' } } }), /тест t-2 попал в несколько частей/);
   red(needs({ acceptance: { outputs: { ran: 't-3 t-9', skipped: 't-4 t-5' } } }), /тест t-9 .* не из полного списка/);
-  red(needs({ acceptance: { outputs: { ran: 't-3', skipped: 't-4' } } }), /выполнено 3, ждём 5 − 1/);
+  red(needs({ acceptance: { outputs: { ran: 't-3', skipped: 't-4' } } }), /выполнено 5, ждём 7 − 1/);
 });
 
 test('нет списка или выходов части → красный', () => {
@@ -131,4 +133,14 @@ test('ci.yml: имя каждой задачи равно ключу, части
     if (PARTS.includes(name)) assert.match(body, /^ {4}needs: scope\n {4}if: \$\{\{ needs\.scope\.outputs\.full == 'true' \}\}$/m, name);
   }
   assert.doesNotMatch(YML, /^\s*continue-on-error:/m);
+});
+
+test('ci.yml: части chat-* делят этап 3 без пропуска: --shard=1/N … N/N, предел у каждой 15 минут', () => {
+  const chats = PARTS.filter((p) => p.startsWith('chat-'));
+  assert.deepEqual(chats, SPLIT.filter((p) => p.startsWith('chat-')));
+  chats.forEach((name, i) => {
+    const body = jobs.get(name);
+    assert.match(body, new RegExp(`playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=${i + 1}/${chats.length} `), name);
+    assert.match(body, /^ {4}timeout-minutes: 15$/m, name);
+  });
 });
