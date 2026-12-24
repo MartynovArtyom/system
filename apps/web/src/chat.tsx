@@ -21,6 +21,7 @@ import {
   getChats,
   getMessages,
   getMessageUpdates,
+  openThing,
   putChatModel,
   putChatRead,
   sendMessage,
@@ -30,6 +31,8 @@ import {
   type Chat,
   type ChatMessage,
   type FileUnread,
+  type ClosedThing,
+  type FilePart,
   type ModelSource,
   type LlmConnection,
   type ChatLimit,
@@ -37,9 +40,11 @@ import {
   type MessagesPage,
   type SystemEvent,
 } from "./api";
+import { AccessRequestCard, isAccessEvent, NoAccess } from "./access-request";
 import { AgentsBlock, agentPath } from "./agents";
 import { useApp } from "./app-context";
 import { FilesUnread, helpsAnotherModel } from "./files-unread";
+import { AttachButton, AttachmentList, FilesNotSent, MessageFile, useAttachments } from "./attachments";
 import type { Key } from "./i18n";
 import { Link, Page } from "./layout";
 import { MODELS_PATH } from "./models-path";
@@ -69,6 +74,8 @@ export const CHAT_PREFIX = "/cabinet/comp/chats/";
 export const chatPath = (id: string): string =>
   `${CHAT_PREFIX}${encodeURIComponent(id)}`;
 const DATA_PATH = "/system/data";
+/** Как часто читающий чужой чат перечитывает идущий ответ. */
+const READER_PAUSE_MS = 3_000;
 const CABINET: Key = "cabinetTitle";
 
 /** Причины ошибки ответа и отправки (договор #187 7905121806 + interrupted 7905133988 + no-model 7909151702;
@@ -131,6 +138,7 @@ const textOf = (m: ChatMessage): string =>
   m.parts
     .map((p) => (p.type === "text" && typeof p.text === "string" ? p.text : ""))
     .join("");
+const filesOf = (m: ChatMessage): FilePart[] => m.parts.filter((p): p is FilePart => p.type === "file" && "fileId" in p);
 
 interface Msg {
   id: string;
@@ -153,9 +161,10 @@ interface Msg {
   /** Событие Системы вместо текста (4.2) и когда оно случилось. */
   event?: SystemEvent;
   createdAt?: string;
-  /** Файлы сообщения: имена для строк о непрочитанных. */
-  files?: { fileId: string; name: string }[];
   filesUnread?: FileUnread[];
+  /** Файлы сообщения и те, что поставщик не принял (5.7). */
+  files?: FilePart[];
+  filesNotSent?: string[];
 }
 
 const toMsg = (m: ChatMessage): Msg => ({
@@ -165,6 +174,7 @@ const toMsg = (m: ChatMessage): Msg => ({
   status: m.status,
   error: m.errorReason,
   text: textOf(m),
+  files: filesOf(m),
   position: m.position,
   model: m.model,
   provider: m.provider,
@@ -173,8 +183,8 @@ const toMsg = (m: ChatMessage): Msg => ({
   ...(m.event ? { event: m.event } : {}),
   ...(m.limit ? { limit: m.limit } : {}),
   ...(m.cut ? { cut: m.cut } : {}),
-  files: m.parts.flatMap(({ fileId, name }) => (fileId && name ? [{ fileId, name }] : [])),
   ...(m.filesUnread ? { filesUnread: m.filesUnread } : {}),
+  ...(m.filesNotSent ? { filesNotSent: m.filesNotSent } : {}),
   createdAt: m.createdAt,
 });
 
@@ -558,6 +568,7 @@ type View =
   | "loading"
   | "ready"
   | "not-found"
+  | "no-access"
   | "closed"
   | "not-created"
   | "error";
@@ -582,6 +593,10 @@ export function ChatScreen({ id }: { id: string }): ReactNode {
     setView("loading");
     setPane({ id, focus: asked, n: pane.n + 1 });
   } else if (asked === null && pane.focus !== null) setPane({ ...pane, focus: null });
+  const reopen = useCallback(() => {
+    setView("loading");
+    setPane((p) => ({ ...p, n: p.n + 1 }));
+  }, []);
   const title = chat ? titleOf(chat, tr) : tr("chatCrumb");
   return (
     <Page
@@ -611,6 +626,7 @@ export function ChatScreen({ id }: { id: string }): ReactNode {
           setView={setView}
           setChat={setChat}
           onActivity={onActivity}
+          onOpened={reopen}
         />
       </div>
     </Page>
@@ -626,6 +642,8 @@ interface PaneProps {
   setView: (v: View) => void;
   setChat: (c: Chat) => void;
   onActivity: () => void;
+  /** Закрытый чат открыли, пока он был на экране: начать заново. */
+  onOpened: () => void;
 }
 
 function ChatPane({
@@ -636,6 +654,7 @@ function ChatPane({
   setView,
   setChat,
   onActivity,
+  onOpened,
 }: PaneProps): ReactNode {
   const { tr, me } = useApp();
   const { version: unreadVersion, setCounters } = useNotifications();
@@ -664,6 +683,8 @@ function ChatPane({
   const [sendError, setSendError] = useState<ChatError | null>(null);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
+  const files = useAttachments(id);
+  const [closedThing, setClosedThing] = useState<ClosedThing | null>(null);
   const historyRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const prependRef = useRef<number | null>(null);
@@ -706,6 +727,24 @@ function ChatPane({
     [id, patch],
   );
 
+  const rereadUntilDone = useCallback(
+    async (msgId: string, seq: number, signal: AbortSignal): Promise<void> => {
+      while (!signal.aborted) {
+        try {
+          const page = await getMessages(id, { after: seq - 1 }, 1);
+          const fresh = page.messages.find((x) => x.id === msgId);
+          if (!fresh || signal.aborted) return;
+          patch(msgId, () => toMsg(fresh));
+          if (fresh.status !== "streaming") return;
+        } catch (err) {
+          if (signedOut(err) || (err instanceof ApiError && err.status === 404)) return;
+        }
+        await sleep(READER_PAUSE_MS, signal);
+      }
+    },
+    [id, patch],
+  );
+
   /** Ход ответа: «что нового» после позиции, пока ответ идёт (#186). Позицию берём только из ответов сервера. */
   const follow = useCallback(
     (msgId: string, after: number, seq: number) => {
@@ -740,13 +779,18 @@ function ChatPane({
               ...(u.cut ? { cut: u.cut } : {}),
               ...(u.limit ? { limit: u.limit } : {}),
               ...(u.filesUnread ? { filesUnread: u.filesUnread } : {}),
+              ...(u.filesNotSent ? { filesNotSent: u.filesNotSent } : {}),
             }));
             if (u.status !== "streaming") break;
           } catch (err) {
             if (signal.aborted) break;
             if (request.signal.aborted) continue;
             if (signedOut(err)) break;
-            if (err instanceof ApiError && err.status === 404) break;
+            if (err instanceof ApiError && err.status === 404) {
+              // Читающему чужой чат «что нового» не отдаётся (5.5): идущий ответ перечитывается из ленты.
+              await rereadUntilDone(msgId, seq, signal);
+              break;
+            }
             if (err instanceof ApiError && err.status === 423) {
               setBanner("closed");
               break;
@@ -768,7 +812,7 @@ function ChatPane({
         await reread(msgId, seq);
       })();
     },
-    [id, patch, onActivity, reread],
+    [id, patch, onActivity, reread, rereadUntilDone],
   );
 
   // Загрузка чата и последней страницы истории; идущий ответ продолжает показываться (Т05.05).
@@ -782,6 +826,16 @@ function ChatPane({
       } catch (err) {
         if (!on || signedOut(err)) return;
         const e = err instanceof ApiError ? err : null;
+        if (e?.status === 404) {
+          // Чат закрыт для роли, но виден названием: вместо «не найдено» — «нет доступа» и запрос (Т11.24, Т11.27).
+          const r = await openThing(id).catch(() => null);
+          if (!on) return;
+          if (r && "closed" in r && r.closed) {
+            setClosedThing(r.closed);
+            setView("no-access");
+            return;
+          }
+        }
         setView(
           e?.status === 404
             ? "not-found"
@@ -966,7 +1020,9 @@ function ChatPane({
 
   const send = async (): Promise<void> => {
     const text = input;
-    if (text.trim() === "") {
+    const attached = files.ready;
+    if (files.uploading) return;
+    if (text.trim() === "" && attached.length === 0) {
       setSendError("bad-request");
       return;
     }
@@ -979,9 +1035,10 @@ function ChatPane({
         while (cursor !== null) cursor = await loadNewer(cursor);
       }
       if (window.location.search) replace(chatPath(id));
-      const r = await sendMessage(id, text);
+      const r = await sendMessage(id, text, attached.map((f) => f.fileId));
       setBanner(null);
       setInput("");
+      files.sent(attached.map((f) => f.fileId));
       stickRef.current = true;
       setMsgs((prev) => addNew(prev, [
         {
@@ -991,6 +1048,7 @@ function ChatPane({
           status: "done",
           error: null,
           text,
+          files: attached,
           position: text.length,
           model: null,
           provider: null,
@@ -1016,6 +1074,11 @@ function ChatPane({
       onActivity();
     } catch (err) {
       if (signedOut(err)) return;
+      // Файл не загрузился, пока сообщение отправлялось: не ушло ничего, какой именно — видно в поле.
+      if (err instanceof ApiError && err.status === 400 && err.field === "files") {
+        await files.recheck();
+        return;
+      }
       const code = chatRequestError(err);
       // Выбранное подключение удалено (3.7): не «модель не подключена», а «выберите модель» — выбор открыт рядом.
       if (code === "no-connection" && chat?.connectionMissing) {
@@ -1075,6 +1138,7 @@ function ChatPane({
             </Link>
           </div>
         )}
+        {view === "no-access" && <NoAccess id={id} closed={closedThing} onOpened={onOpened} />}
         {view === "closed" && <ClosedNotice />}
         {view === "not-created" && (
           <NotCreatedNotice master={me.canOpenSystem} />
@@ -1088,6 +1152,8 @@ function ChatPane({
     );
   }
 
+  // Чужой чат по выданному доступу: читать можно, писать и менять модель — нет (5.5).
+  const readOnly = chat?.canSend === false;
   return (
     <section
       className="comp-main chat"
@@ -1096,7 +1162,7 @@ function ChatPane({
       data-system={chat?.system ?? undefined}
     >
       {back}
-      {!chat?.system && (
+      {!chat?.system && !readOnly && (
         <ChatModelBar
           chat={chat}
           conns={conns}
@@ -1148,11 +1214,12 @@ function ChatPane({
             key={m.id}
             m={m}
             onSwitch={
-              m.id === lastAgentId ? () => setPickerOpen(true) : undefined
+              m.id === lastAgentId && !readOnly ? () => setPickerOpen(true) : undefined
             }
-            canRaise={m.id === lastAgentId && canRaiseLimit(m, chat, conns)}
-            focus={m.id === focusId}
+            canRaise={m.id === lastAgentId && !readOnly && canRaiseLimit(m, chat, conns)}
             fileNames={fileNames}
+            foreign={readOnly}
+            focus={m.id === focusId}
           />
         ))}
         {nextAfter !== null && (
@@ -1193,51 +1260,61 @@ function ChatPane({
           )}
         </p>
       )}
-      <form
-        className="chat-compose"
-        noValidate
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (!running) void send();
-        }}
-      >
-        <label className="chat-input">
-          <span className="sr-only">{tr("chatInput")}</span>
-          <textarea
-            data-testid="chat-input"
-            rows={3}
-            value={input}
-            aria-describedby="chat-input-hint"
-            onChange={(e) => {
-              setInput(e.target.value);
-              setSendError(null);
+      {readOnly ? (
+        <p className="notice" role="status" data-testid="chat-read-only">
+          {tr("chatReadOnly")}
+        </p>
+      ) : (
+        <>
+          {!chat?.system && <AttachmentList files={files} />}
+          <form
+            className={`chat-compose${chat?.system ? "" : " with-files"}`}
+            noValidate
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!running) void send();
             }}
-            onKeyDown={onKey}
-          />
-        </label>
-        {running ? (
-          <button
-            type="button"
-            className="chat-stop"
-            data-testid="chat-stop"
-            onClick={() => void stop()}
           >
-            {tr("chatStop")}
-          </button>
-        ) : (
-          <button
-            type="submit"
-            className="primary"
-            data-testid="chat-send"
-            disabled={sending}
-          >
-            {tr("chatSend")}
-          </button>
-        )}
-        <span className="hint" id="chat-input-hint">
-          {tr("chatInputHint")}
-        </span>
-      </form>
+            {!chat?.system && <AttachButton files={files} />}
+            <label className="chat-input">
+              <span className="sr-only">{tr("chatInput")}</span>
+              <textarea
+                data-testid="chat-input"
+                rows={3}
+                value={input}
+                aria-describedby="chat-input-hint"
+                onChange={(e) => {
+                  setInput(e.target.value);
+                  setSendError(null);
+                }}
+                onKeyDown={onKey}
+              />
+            </label>
+            {running ? (
+              <button
+                type="button"
+                className="chat-stop"
+                data-testid="chat-stop"
+                onClick={() => void stop()}
+              >
+                {tr("chatStop")}
+              </button>
+            ) : (
+              <button
+                type="submit"
+                className="primary"
+                data-testid="chat-send"
+                disabled={sending || files.uploading}
+              >
+                {tr("chatSend")}
+              </button>
+            )}
+            <span className="hint" id="chat-input-hint">
+              {tr("chatInputHint")}
+            </span>
+          </form>
+        </>
+      )}
     </section>
   );
 }
@@ -1296,6 +1373,7 @@ function MessageView({
   m,
   onSwitch,
   canRaise,
+  foreign,
   focus = false,
   fileNames,
 }: {
@@ -1304,12 +1382,19 @@ function MessageView({
   onSwitch?: (() => void) | undefined;
   /** Последний ответ, и лимит, который его остановил, исчерпан до сих пор: рядом «Поднять лимит». */
   canRaise: boolean;
+  /** Чат другого человека: его слова подписаны автором, а не «Вы». */
+  foreign: boolean;
   /** Сообщение, к которому перешли из журнала (3.16): подсвечено. */
   focus?: boolean;
-  /** Имена файлов показанной переписки: сервер называет непрочитанные файлы по id. */
+  /** Имена файлов показанной переписки: сервер называет непринятые файлы по id. */
   fileNames: ReadonlyMap<string, string>;
 }): ReactNode {
   const { tr, lang, me } = useApp();
+  const eventLine = m.event && (
+    <p className="chat-event" data-testid="chat-event" data-code={m.event.code}>
+      {eventText(m.event, lang)}
+    </p>
+  );
   const agent = m.role === "agent";
   const system = m.role === "system";
   const link = m.event ? eventLink(m.event.code, me.canOpenSystem) : null;
@@ -1329,12 +1414,10 @@ function MessageView({
       data-focus={focus ? "true" : undefined}
       aria-current={focus ? "true" : undefined}
     >
-      <div className="chat-who">{tr(system ? "chatSystem" : agent ? "chatAgent" : "chatYou")}</div>
+      <div className="chat-who">{tr(system ? "chatSystem" : agent ? "chatAgent" : foreign ? "chatAuthor" : "chatYou")}</div>
       {m.event ? (
         <div className="chat-text" data-testid="chat-message-text">
-          <p className="chat-event" data-testid="chat-event" data-code={m.event.code}>
-            {eventText(m.event, lang)}
-          </p>
+          {isAccessEvent(m.event.code) ? <AccessRequestCard event={m.event}>{eventLine}</AccessRequestCard> : eventLine}
           {link && (
             <Link to={link.to} testId="chat-event-link">
               {tr(link.label)}
@@ -1347,9 +1430,18 @@ function MessageView({
           <Markdown text={m.text} />
         </div>
       ) : (
-        <div className="chat-text plain" data-testid="chat-message-text">
-          {m.text}
-        </div>
+        (m.text !== "" || !m.files?.length) && (
+          <div className="chat-text plain" data-testid="chat-message-text">
+            {m.text}
+          </div>
+        )
+      )}
+      {m.files && m.files.length > 0 && (
+        <ul className="chat-files">
+          {m.files.map((f) => (
+            <MessageFile key={f.fileId} file={f} />
+          ))}
+        </ul>
       )}
       {agent && m.status === "streaming" && (
         <p className="hint chat-typing" role="status">
@@ -1360,6 +1452,9 @@ function MessageView({
         <p className="hint" data-testid="chat-message-cut" data-cut={m.cut}>
           {tr(m.cut === "filter" ? "chatCutFilter" : "chatCutLength")}
         </p>
+      )}
+      {agent && m.filesNotSent && m.filesNotSent.length > 0 && (
+        <FilesNotSent ids={m.filesNotSent} names={fileNames} answered={m.status === "done"} />
       )}
       {agent && m.filesUnread && <FilesUnread files={m.filesUnread} names={fileNames} />}
       {agent && m.status === "stopped" && (

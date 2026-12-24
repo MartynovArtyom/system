@@ -417,3 +417,40 @@ a.service-head { color: var(--text); text-decoration: none; box-sizing: border-b
   .check { min-height: 44px; align-items: center; }
   .access-form input:not([type='checkbox']), .access-form select, .access-role-pick select, .people-person select, .category .field select { min-height: 44px; }
 }
+
+/* Карточка 5.7: файлы в чате, страница вещи, запрос доступа. */
+.file-name { overflow-wrap: anywhere; min-width: 0; }
+.file-failed { color: var(--danger); }
+.chat-compose.with-files { grid-template-columns: auto minmax(0, 1fr) auto; }
+.chat-attach { display: inline-flex; align-items: center; justify-content: center; width: 44px; min-height: 44px; padding: 0; }
+.chat-attachments, .chat-files { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; min-width: 0; }
+.chat-attachments { max-height: 200px; overflow-y: auto; }
+.chat-attachments li { display: flex; align-items: center; gap: 4px 12px; border: 1px solid var(--border); border-radius: var(--radius-m); padding: 4px 4px 4px 12px; background: var(--surface); min-width: 0; }
+.chat-attachments .file-name { flex: 0 1 auto; }
+.chat-attachments .hint, .chat-attachments .file-failed { flex: none; font-size: var(--fs-s); }
+.chat-attachment-remove { margin-left: auto; flex: none; border: 0; background: none; min-width: 36px; min-height: 36px; padding: 0; }
+.chat-attach-error { margin: 0; overflow-wrap: anywhere; }
+.chat-text + .chat-files { margin-top: 8px; }
+.chat-files li { overflow-wrap: anywhere; }
+.access-request { display: grid; gap: 8px; justify-items: start; }
+.access-request > * { margin: 0; overflow-wrap: anywhere; }
+.thing-page { display: grid; gap: 16px; max-width: 720px; min-width: 0; }
+.thing-page > * { margin: 0; min-width: 0; }
+[data-testid='thing-title'] { overflow-wrap: anywhere; }
+.thing-actions { flex-wrap: wrap; gap: 8px 12px; margin-top: 0; overflow-wrap: anywhere; }
+a.button { display: inline-flex; align-items: center; box-sizing: border-box; min-height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); color: var(--text); text-decoration: none; }
+a.button.primary { background: var(--accent); color: var(--surface); border-color: var(--accent); }
+.thing-access li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.no-access { border: 1px solid var(--border); border-radius: var(--radius-l); padding: 16px 20px; background: var(--surface); display: grid; gap: 12px; justify-items: start; max-width: 480px; margin: 24px auto; }
+.no-access > * { margin: 0; overflow-wrap: anywhere; }
+.no-access-title { font-size: var(--fs-l); font-weight: 600; }
+/* С вложениями чат занимает высоту окна: сжимается история, поле и «Отправить» остаются видны. */
+@media (min-width: 641px) {
+  .chat:has(> .chat-attachments, > .chat-attach-error) { height: calc(100vh - 128px); }
+  .chat:has(> .chat-attachments, > .chat-attach-error) > * { flex: none; }
+  .chat:has(> .chat-attachments, > .chat-attach-error) > .chat-history { flex: 1 1 0; height: auto; min-height: 120px; }
+}
+@media (max-width: 640px) {
+  .chat-attachments { max-height: 144px; }
+  .thing-actions .button, .thing-actions button, .no-access button, .access-request button, .thing-access button, .chat-attachment-remove { min-height: 44px; min-width: 44px; }
+}
