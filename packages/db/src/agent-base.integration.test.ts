@@ -332,6 +332,23 @@ describe.skipIf(url === '')('агент и база на настоящих Post
     expect(await yes(bob, again, own)).toMatchObject({ ok: true });
   });
 
+  it('Т07.57: у личного скилла «кто видит» Мастера не называет, открыли — называет; у неличного скилла и у файла с видимостью «личное» — как раньше', async () => {
+    const skills = db.openSkills(journal);
+    // Личное агент видит только из личного чата.
+    const at = await place(bob, own);
+    const seen = async (id: string, visibility: string) => {
+      const p = await good(agent.change(at, id, { visibility }));
+      return [p.seenNow.master, p.seenAfter.master];
+    };
+    const mine = await good(skills.create(bob, { title: 'Мій стиль', text: 'Крок перший', categoryIds: [sales], visibility: 'personal' }));
+    expect(await seen(mine.id, 'hidden')).toEqual([false, true]);
+    const shared = await good(skills.create(bob, { title: 'Спільний стиль', text: 'Крок перший', categoryIds: [sales], visibility: 'hidden' }));
+    expect(await seen(shared.id, 'public')).toEqual([true, true]);
+    const f = await file(bob, work, 'Чернетка.txt');
+    await good(things.update(bob, f, { visibility: 'personal' }));
+    expect(await seen(f, 'hidden')).toEqual([true, true]);
+  });
+
   it('личное из личного чата в рабочем чате агенту не видно', async () => {
     const f = await file(bob, own, 'таємниця.txt', 'секрет');
     const at = await place(bob, work);
