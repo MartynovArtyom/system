@@ -59,12 +59,12 @@ export interface ClosedParts {
 }
 
 /**
- * Что в запрос телом не кладётся. Раскрытый спросившим ответ (Т05.15) — тоже: источник по-прежнему закрыт, и ответ, у которого он
- * лежал бы в запросе, закрылся бы сам. page — сообщения чата: у закрытых и самому спросившему текста уже нет, на их месте та же строка.
+ * Что в запрос телом не кладётся. Ответ, раскрытый спросившим (Т05.15), сюда не входит: его текст открыт всем, и нового ответа он не
+ * закрывает (Т05.52); файл, по которому он дан, по-прежнему закрыт. page — сообщения чата: у закрытых и самому спросившему текста уже нет, на их месте та же строка.
  */
 export function closedParts(forbidden: Forbidden | null, page: readonly ChatMessage[]): ClosedParts | null {
   const answers = new Map<number, string>();
-  for (const a of [...(forbidden?.answers ?? []), ...(forbidden?.opened ?? [])]) answers.set(a.seq, a.id);
+  for (const a of forbidden?.answers ?? []) answers.set(a.seq, a.id);
   for (const m of page) if (m.closed) answers.set(m.seq, m.id);
   const files = new Set((forbidden?.sources ?? []).filter((s) => s.kind === 'file').map((s) => s.id));
   // Ответ на сообщение с файлом убран — файл тоже только ссылкой: иначе его текст попал бы в запрос мимо записи об опоре.

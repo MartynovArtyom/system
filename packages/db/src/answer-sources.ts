@@ -358,8 +358,6 @@ export interface Forbidden {
   readonly sources: readonly { readonly kind: AnswerSource['kind']; readonly id: string; readonly title: string | null }[];
   /** Закрытые ответы по порядку и источники, из-за которых они закрыты. */
   readonly answers: readonly { readonly id: string; readonly seq: number; readonly sources: readonly string[] }[];
-  /** Такие же ответы, которые спросивший раскрыл (Т05.15): читать их можно всем, а ответ, у которого такой лежал в запросе, закрыт. */
-  readonly opened: readonly { readonly id: string; readonly seq: number }[];
 }
 
 /** Запретное для нового ответа. null — закрытого нет ни у кого, сверять ответ не с чем. */
@@ -374,14 +372,8 @@ export async function forbiddenIn(q: pg.Pool | pg.PoolClient, chatId: string): P
     [[chatId], readers],
   );
   if (r.rows.length === 0) return null;
-  // Порядок — по номеру: такими их отдаёт everyShut.
-  const all = [...((await everyShut(q, [chatId], readers, null)).get(chatId.toLowerCase()) ?? new Map<string, ShutAnswer & { opened: boolean }>())];
-  const open = (a: ShutAnswer & { opened: boolean }): boolean => a.opened && !a.absent;
-  return {
-    sources: r.rows,
-    answers: all.filter(([, a]) => !open(a)).map(([id, a]) => ({ id, seq: a.seq, sources: a.sources })),
-    opened: all.filter(([, a]) => open(a)).map(([id, a]) => ({ id, seq: a.seq })),
-  };
+  const shut = [...((await shutAnswers(q, [chatId], readers)).get(chatId.toLowerCase()) ?? new Map<string, ShutAnswer>())];
+  return { sources: r.rows, answers: shut.map(([id, a]) => ({ id, seq: a.seq, sources: a.sources })).sort((a, b) => a.seq - b.seq) };
 }
 
 /**

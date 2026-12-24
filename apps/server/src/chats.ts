@@ -2144,13 +2144,12 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     // Файлы сообщения, на которое ответ, он прочитал сам: их текст ставит Система (5.25).
     const given = input.files.map((f) => `file:${f.fileId}`);
     if (given.length > 0) await noteSources(run, 'read', given);
-    // Прежние сообщения запроса, сами, в пересказе и в задачах (Т05.50).
-    // Прежние попытки (6.48) новый ответ знает из слов Системы: что они прочитали, могло дойти и до него.
+    // Прежние сообщения запроса, сами, в пересказе и в задачах (Т05.50); заменённые ответы — если модели названо сделанное ими (6.48).
     const held = [
       ...(retold !== null ? retoldRanges(retold) : []),
       ...heldRanges(history[0]?.seq, input.page[0]?.seq ?? 0, generic ? closedParts(null, input.page) : closed),
       ...taskRanges(written),
-      ...(input.attempts ?? []).map((m) => [m.seq, m.seq] as const),
+      ...(input.attempts ?? []).filter((m) => doneCalls([m]).length > 0).map((m) => [m.seq, m.seq] as const),
     ];
     if (hasClosedLine(slots.tasks) || history.some((m) => hasClosedLine(m.text))) slots.closedNote = CLOSED_NOTE;
     // Есть закрытое кому-то из читателей — готовый ответ сверяется с ним, до того читателям он закрыт (Т05.46).

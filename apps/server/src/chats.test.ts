@@ -2239,7 +2239,7 @@ describe('память чата: индекс и инструмент get_record
     const first = await send(chatId, 'Посчитай фонд');
     await readAll(chatId, first.agent.id);
     expect(memory.checked).toEqual([]);
-    memory.closed = { sources: [{ kind: 'file', id: 'f-1', title: 'Ведомость отдела.txt' }, { kind: 'unknown', id: 'u-1', title: null }], answers: [{ id: first.agent.id, seq: first.agent.seq, sources: ['f-1'] }], opened: [] };
+    memory.closed = { sources: [{ kind: 'file', id: 'f-1', title: 'Ведомость отдела.txt' }, { kind: 'unknown', id: 'u-1', title: null }], answers: [{ id: first.agent.id, seq: first.agent.seq, sources: ['f-1'] }] };
     const sentTo: string[] = [];
     for (const q of ['Что в пятницу?', 'Напомни', 'Всё сошлось?']) {
       const s = await send(chatId, q);
@@ -2374,8 +2374,8 @@ describe('закрытое части читателей в запросе (5.27
   const recallOf = (id: string, args: Record<string, JsonValue>): MessagePart => ({ type: 'tool-call', id, name: 'recall_closed', args });
   const use = (...parts: MessagePart[]) => () => ({ chunks: [], end: toolsDone(parts) });
   const results = (r: ModelRequest) => must(r.messages.at(-1)).parts.map((p) => (p.type === 'tool-result' ? [p.isError, p.parts.map((x) => x.text).join('')] : p.type));
-  const shut = (a: { id: string; seq: number }, opened: { id: string; seq: number }[] = []): void => {
-    memory.closed = { sources: [{ kind: 'file', id: 'f-1', title: null }], answers: [{ id: a.id, seq: a.seq, sources: ['f-1'] }], opened };
+  const shut = (...answers: { id: string; seq: number }[]): void => {
+    memory.closed = { sources: [{ kind: 'file', id: 'f-1', title: null }], answers: answers.map((a) => ({ id: a.id, seq: a.seq, sources: ['f-1'] })) };
   };
   async function ask(chatId: string, text: string): Promise<ListedMessage & { seq: number }> {
     const sent = await send(chatId, text);
@@ -2385,7 +2385,7 @@ describe('закрытое части читателей в запросе (5.27
   }
   const lastHeld = () => memory.requests.at(-1)?.request.held;
 
-  it('закрытый ответ — строкой, раскрытый — тоже; указание в конце; в опору не входят; закрытого нет — запрос прежний до знака', async () => {
+  it('закрытый ответ — строкой; указание в конце; в опору не входят; закрытого нет — запрос прежний до знака', async () => {
     const chatId = await claudeChat();
     models.scripts = [answer('Фонд 1 240 000.'), answer('Премия 86 000.'), answer('В пятницу отчёт.'), answer('Как договаривались.')];
     const [one, two] = [await ask(chatId, 'Посчитай фонд'), await ask(chatId, 'А премия?')];
@@ -2393,7 +2393,7 @@ describe('закрытое части читателей в запросе (5.27
     const plain = must(models.requests.at(-1));
     expect(allText(plain)).not.toMatch(/Closed to some readers|<closed-parts>/);
     expect(lastHeld()).toEqual([[1, 4]]);
-    shut(one, [{ id: two.id, seq: two.seq }]);
+    shut(one, two);
     await ask(chatId, 'Спасибо');
     const req = must(models.requests.at(-1));
     expect(allText(req)).not.toMatch(/1 240 000|86 000/);
@@ -2408,6 +2408,19 @@ describe('закрытое части читателей в запросе (5.27
     await ask(chatId, 'Ещё раз');
     expect(allText(must(models.requests.at(-1)))).toContain('Фонд 1 240 000.\nА премия?\nПремия 86 000.\nЧто в пятницу?\nВ пятницу отчёт.\nСпасибо\nКак договаривались.\nЕщё раз');
     expect(allText(must(models.requests.at(-1)))).not.toContain('Closed to some readers');
+  });
+
+  it('раскрытый ответ (среди закрытых его нет) — текстом и в опоре, файл-источник закрыт; закрыли обратно — снова строкой (Т05.52)', async () => {
+    const chatId = await claudeChat();
+    models.scripts = [answer('Фонд 1 240 000.'), answer('Премия 86 000.'), answer('раз'), answer('два')];
+    const [one, two] = [await ask(chatId, 'Посчитай фонд'), await ask(chatId, 'А премия?')];
+    const said = () => must(models.requests.at(-1)).messages.filter((m) => m.role === 'agent').map((m) => textOf(m.parts));
+    shut(one);
+    await ask(chatId, 'Дальше');
+    expect([said(), lastHeld()]).toEqual([[closedAnswerLine(one.id), 'Премия 86 000.'], [[1, 1], [3, 4]]]);
+    shut(one, two);
+    await ask(chatId, 'Ещё');
+    expect([said(), lastHeld()]).toEqual([[closedAnswerLine(one.id), closedAnswerLine(two.id), 'раз'], [[1, 1], [3, 3], [5, 6]]]);
   });
 
   it('открыла: опора записана до текста, текст получает модель, в сообщении чата — только какой кусок', async () => {
@@ -3636,7 +3649,7 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     const chatId = await claudeChat();
     bytes.set(F2, image(F2));
     await finish(chatId, await sendFiles(chatId, { text: 'Что тут?', files: [F1, F2] }));
-    memory.closed = { sources: [F1, F2].map((id) => ({ kind: 'file' as const, id, title: null })), answers: [], opened: [] };
+    memory.closed = { sources: [F1, F2].map((id) => ({ kind: 'file' as const, id, title: null })), answers: [] };
     models.scripts = [
       () => ({ chunks: [], end: toolsDone([fileCall('r1', 'recall_closed', { id: F2 }), fileCall('c1', 'read_file', { id: F1 }), fileCall('r2', 'recall_closed', { id: F1 })]) }),
       answer('открыла'),
@@ -3670,7 +3683,7 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     const chatId = await claudeChat();
     bytes.set(F2, image(F2));
     await finish(chatId, await sendFiles(chatId, { text: 'Что тут?', files: [F2] }));
-    memory.closed = { sources: [{ kind: 'file', id: F2, title: null }], answers: [], opened: [] };
+    memory.closed = { sources: [{ kind: 'file', id: F2, title: null }], answers: [] };
     const open = (id: string) => () => ({ chunks: [], end: toolsDone([fileCall(id, 'recall_closed', { id: F2 })]) });
     const refusedNow = async (): Promise<void> => {
       await finish(chatId, await sendFiles(chatId, { text: 'А ещё?' }));
@@ -3690,7 +3703,7 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     const chatId = await claudeChat();
     bytes.set(F2, image(F2));
     await finish(chatId, await sendFiles(chatId, { text: 'Что тут?', files: [F2] }));
-    memory.closed = { sources: [{ kind: 'file', id: F2, title: null }], answers: [], opened: [] };
+    memory.closed = { sources: [{ kind: 'file', id: F2, title: null }], answers: [] };
     const noted: string[] = [];
     const note = memory.noteSources.bind(memory);
     memory.noteSources = async (...a) => (noted.push(...a[4]), note(...a));
@@ -3902,7 +3915,7 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
     // Ответы 70–72 давно не в окне истории: их текст модель видит только в задачах.
     const at = (seq: number, status: TaskDoc['status'], deliverable: string): TaskDoc => ({ ...doc, status, deliverable, writtenIn: { aim: 72, deliverable: seq } });
     kept.set(chatId, new Map([[1, { version: 1, doc: at(70, 'done', 'смета на 5 512 300') }], [2, { version: 1, doc: at(71, 'done', 'вторая') }], [3, { version: 1, doc: at(70, 'filling', 'третья') }]]));
-    notes.closed = { sources: [{ kind: 'file', id: 'f-1', title: null }], answers: [{ id: 'm-70', seq: 70, sources: ['f-1'] }], opened: [] };
+    notes.closed = { sources: [{ kind: 'file', id: 'f-1', title: null }], answers: [{ id: 'm-70', seq: 70, sources: ['f-1'] }] };
     notes.requests.length = 0;
     models.scripts = [use(taskCall({ op: 'show', node: 'T1' })), answer('Там было 5 512 300.')];
     const m = await ask(chatId, 'что в первой?');
@@ -3925,7 +3938,7 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
     const chatId = await claudeChat();
     models.scripts = [use(taskCall({ op: 'open', aim: 'смета на 5 512 300', deliverable: 'таблица 5 512 300' }, to('new', 'awaiting-ok'))), answer('Записал смету.')];
     const one = await ask(chatId, 'посчитай');
-    notes.closed = { sources: [{ kind: 'file', id: 'f-1', title: null }], answers: [{ id: one.id, seq: 2, sources: ['f-1'] }], opened: [] };
+    notes.closed = { sources: [{ kind: 'file', id: 'f-1', title: null }], answers: [{ id: one.id, seq: 2, sources: ['f-1'] }] };
     notes.requests.length = 0;
     const recall: MessagePart = { type: 'tool-call', id: 'r1', name: 'recall_closed', args: { id: one.id } };
     models.scripts = [use(taskCall({ op: 'show', node: 'T1' })), use(recall), use(taskCall({ op: 'show', node: 'T1' })), answer('Там 5 512 300.')];
@@ -4562,18 +4575,6 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
         const later = must(models.requests.at(-1)).messages.map((m) => textOf(m.parts)).join('\n');
         expect(later).toContain('другой вопрос');
         expect(later).not.toMatch(/foo|Message from the System/);
-      });
-
-      it('прочитанное прежней попыткой новый ответ знает из слов Системы: её номер — в его опоре (5.27, Т05.50)', async () => {
-        const notes = new FakeMemory();
-        await start({ answerChecks: [once('no-foo', 'foo')], memory: notes });
-        const chatId = await claudeChat();
-        models.scripts = [answer('начало'), answer('foo'), answer('foo'), answer('foo')];
-        await put(chatId, 'раз', []);
-        const bad = must(await put(chatId, 'вопрос', []));
-        models.scripts = [answer('хорошо')];
-        const sent = await again(chatId, bad.id);
-        expect(notes.requests.at(-1)).toEqual({ messageId: sent.agent.id, request: { held: [[1, 2], [4, 4]], check: false } });
       });
 
       it('«изменено» — только когда текст или файлы правда другие', async () => {

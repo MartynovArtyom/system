@@ -4,14 +4,14 @@ import { closedAnswerLine, closedFileLine, closedParts, hasClosedLine, heldRange
 
 const file = (fileId: string) => ({ type: 'file' as const, fileId, name: 'a.txt', mime: 'text/plain', sizeBytes: 1 });
 const m = (seq: number, role: 'person' | 'agent', o: Partial<ChatMessage> = {}) => ({ id: `m${seq}`, seq, role, parts: [], ...o }) as unknown as ChatMessage;
-const forbid = (o: Partial<Forbidden>): Forbidden => ({ sources: [], answers: [], opened: [], ...o });
+const forbid = (o: Partial<Forbidden>): Forbidden => ({ sources: [], answers: [], ...o });
 const list = (c: ReturnType<typeof closedParts>) => c && { answers: [...c.answers], files: [...c.files].sort() };
 
 describe('закрытое части читателей: правила (5.27, Т05.46, Т05.50)', () => {
-  it('ничего не закрыто — null; закрытый, раскрытый и закрытый самому спросившему ответ — закрыты', () => {
+  it('ничего не закрыто — null; закрытый читателю и закрытый самому спросившему ответ — закрыты', () => {
     expect(closedParts(null, [m(1, 'person'), m(2, 'agent')])).toBeNull();
     expect(closedParts(forbid({}), [])).toBeNull();
-    expect(list(closedParts(forbid({ answers: [{ id: 'm2', seq: 2, sources: [] }], opened: [{ id: 'm4', seq: 4 }] }), [m(6, 'agent', { closed: true })]))).toEqual({ answers: [[2, 'm2'], [4, 'm4'], [6, 'm6']], files: [] });
+    expect(list(closedParts(forbid({ answers: [{ id: 'm2', seq: 2, sources: [] }] }), [m(4, 'agent'), m(6, 'agent', { closed: true })]))).toEqual({ answers: [[2, 'm2'], [6, 'm6']], files: [] });
   });
   it('файл закрыт сам или вместе с ответом на своё сообщение; файл сообщения, ответ на которое открыт, — нет', () => {
     const page = [m(4, 'agent'), m(3, 'person', { parts: [file('c')] }), m(2, 'agent'), m(1, 'person', { parts: [file('b')] })];

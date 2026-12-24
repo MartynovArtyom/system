@@ -7,7 +7,6 @@ const message = (seq: number, parts: ChatMessage['parts']) => ({ seq, parts }) a
 const forbidden: Forbidden = {
   sources: [{ kind: 'file', id: 'f', title: null }, { kind: 'file', id: 'g', title: null }],
   answers: [{ id: 'm2', seq: 2, sources: ['f'] }, { id: 'm4', seq: 4, sources: ['f', 'g'] }],
-  opened: [],
 };
 const history = [
   { seq: 1, role: 'person' as const, text: 'Код объекта QX-417\n\nпосмотри договор 5512' },

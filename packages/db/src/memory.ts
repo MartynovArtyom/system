@@ -388,7 +388,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       const old = await summaryRow(pool, before.id);
       const shut = old === null ? null : await forbiddenIn(pool, before.id);
       const spoiled = async (s: SummaryRow): Promise<boolean> =>
-        [...(shut?.answers ?? []), ...(shut?.opened ?? [])].some((a) => a.seq <= s.uptoSeq && !s.omitted.map(Number).includes(a.seq)) || !(await wholeFor(actor.id, before.id, s));
+        (shut?.answers ?? []).some((a) => a.seq <= s.uptoSeq && !s.omitted.map(Number).includes(a.seq)) || !(await wholeFor(actor.id, before.id, s));
       const unusable = old !== null && (await spoiled(old)) ? old.uptoSeq : null;
       // Шифр личного — до транзакции: при запертом хранилище ничего не пишется (как сообщения 3.1).
       const sealed = before.personal ? await seal(before.ownerId, { text }) : null;
