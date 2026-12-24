@@ -843,6 +843,8 @@ function ChatPane({
     [id, msgs, patch],
   );
 
+  /** Догрузить ответы после этого сообщения: их начинает не отправка, а сам агент. */
+  const goOn = useRef<(seq: number) => Promise<void>>(() => Promise.resolve());
   /** Ход ответа: «что нового» после позиции, пока ответ идёт (#186). Позицию берём только из ответов сервера. */
   const follow = useCallback(
     (msgId: string, after: number, seq: number) => {
@@ -861,6 +863,7 @@ function ChatPane({
       void (async () => {
         let pos = after;
         let failures = 0;
+        let next: string | null = null;
         while (!signal.aborted) {
           try {
             request = new AbortController();
@@ -886,6 +889,7 @@ function ChatPane({
               ...(u.canRetry === undefined ? {} : { canRetry: u.canRetry }),
               checking: u.checking === true,
             }));
+            next = u.nextMessageId ?? null;
             if (u.status !== "streaming") break;
           } catch (err) {
             if (signal.aborted) break;
@@ -914,6 +918,8 @@ function ChatPane({
         planRevision.current = undefined;
         setPlanTick((n) => n + 1);
         await reread(msgId, seq);
+        // Агент пошёл к следующему пункту плана сам (6.62, Т07.49): его ответ встаёт ниже и показывается дальше.
+        if (next !== null) await goOn.current(seq);
       })();
     },
     [id, patch, onActivity, reread],
@@ -1176,6 +1182,11 @@ function ChatPane({
     );
   }, [id, view, visible, lastDone, unreadVersion, setCounters, onActivity]);
 
+  useEffect(() => {
+    goOn.current = async (seq) => {
+      await loadNewer(seq).catch((err: unknown) => void signedOut(err));
+    };
+  }, [loadNewer]);
   /** Конец переписки, как он есть на сервере: после правки запроса прежней пары в нём нет. */
   const refresh = useCallback(async (): Promise<void> => {
     const page = await getMessages(id);
