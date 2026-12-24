@@ -51,6 +51,8 @@ export class ApiError extends Error {
     readonly body?: unknown,
     /** Чей ключ: варианты для вопроса человеку (400 provider-unknown, 3.31). */
     readonly providers?: readonly KnownProvider[],
+    /** Через сколько секунд спросить снова (429, заголовок Retry-After; карточка 5.36). */
+    readonly retryAfter?: number,
   ) {
     super(`${status} ${code}`);
   }
@@ -67,7 +69,7 @@ async function checked(path: string, init?: RequestInit): Promise<Response> {
   if (!res.ok) {
     const body = (await res.json().catch(() => ({}))) as { error?: string; reason?: unknown; reasonCode?: unknown; detail?: unknown; field?: unknown; providers?: unknown; count?: unknown };
     const text = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
-    throw new ApiError(res.status, body.error ?? 'error', text(body.reason), text(body.reasonCode), text(body.detail), text(body.field), typeof body.count === 'number' ? body.count : undefined, body, knownProviders(body.providers));
+    throw new ApiError(res.status, body.error ?? 'error', text(body.reason), text(body.reasonCode), text(body.detail), text(body.field), typeof body.count === 'number' ? body.count : undefined, body, knownProviders(body.providers), Number(res.headers.get('Retry-After')) || undefined);
   }
   return res;
 }
@@ -489,6 +491,22 @@ export interface MessagesPage {
   /** Только у after и around: курсор следующей страницы новее; null — это последние. */
   nextAfter?: number | null;
   focus?: string;
+  /** Откуда спрашивать новое в чате (5.35): приходит с концом переписки. */
+  mark?: string;
+}
+/**
+ * Новое в чате (5.35, #448 8031676034, 8032383574). Права сервер проверяет при каждой отдаче. Владельцу чата messages и
+ * writing всегда пустые: ход своего ответа он берёт из updates.
+ */
+export interface ChatNews {
+  /** Непрозрачная отметка: браузер только возвращает её серверу. */
+  mark: string;
+  /** Перечитать ленту: ответ раскрыли или закрыли, забрали доступ к опоре, сообщение заменили. */
+  reload: boolean;
+  /** Новые и изменившиеся сообщения, в том же виде, что в ленте. */
+  messages: ChatMessage[];
+  /** Ответы, которые агент пишет сейчас. */
+  writing: string[];
 }
 export type MessagesCursor = { before: number } | { after: number } | { around: string };
 export const getMessages = (id: string, cursor?: number | MessagesCursor, limit?: number): Promise<MessagesPage> => {
@@ -504,6 +522,9 @@ export const answerForOthers = (chatId: string, messageId: string, open: boolean
   const path = `${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/open`;
   return open ? send('POST', path, { scope }) : call(`${path}?scope=${scope}`, { method: 'DELETE' });
 };
+/** Ждёт нового до 20 с; ничего не случилось — ответ пустой, с новой отметкой. */
+export const getChatNews = (id: string, mark: string, signal: AbortSignal): Promise<ChatNews> =>
+  call(`${chatOne(id)}/news?after=${encodeURIComponent(mark)}`, { signal });
 export const sendMessage = (
   id: string,
   text: string,

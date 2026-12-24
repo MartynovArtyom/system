@@ -407,13 +407,6 @@ describe('файлы в чате', () => {
       expect(await page.getByTestId('chat-read-only').innerText()).toContain('Read only');
       expect(await page.getByTestId('chat-history').innerText()).toMatch(/Chat author\s+Чужой вопрос/);
       for (const id of ['chat-input', 'chat-send', 'chat-attach', 'chat-model-change']) expect(await page.getByTestId(id).count()).toBe(0);
-      // Ответ ещё идёт, а «что нового» читающему не отдаётся: конец ответа берётся из ленты.
-      fake.message('agent', [{ type: 'text', text: 'Нач' }], { status: 'streaming' });
-      await page.reload();
-      await page.locator('[data-testid="chat-message"] .chat-typing').waitFor();
-      Object.assign(fake.messages.at(-1) ?? {}, { status: 'done', parts: [{ type: 'text', text: 'Начало и конец' }] });
-      await expect.poll(() => page.getByTestId('chat-history').innerText(), { timeout: 4_500 }).toContain('Начало и конец');
-      expect(await page.locator('.chat-typing').count()).toBe(0);
       fake.canSend = true;
       await page.reload();
       await page.getByTestId('chat-input').waitFor();
