@@ -1783,3 +1783,154 @@ test('Т05.29: «публичное» не открывает историю ч�
     expect((await history()).status, 'с человеком поделились, а категория роли закрыла историю').toBe(200);
   });
 });
+
+// --- Экран «Полка» и карточка скилла (карточка 6.56, #344) ---
+// Объём — #421, 8039365965; метки — #344, 7987322332. Что можно и чего нельзя, решает сервер (6.1, 6.70, тесты выше): здесь — что человек видит
+// и может на экране. Пометка «обновлён», версии и откат — карточка 6.73. Пометка «6.56».
+
+const SHELF = '/cabinet/shelf';
+const skillPage = (id: string) => `${SHELF}/skills/${id}`;
+const field = (page: Page, name: string) => page.getByTestId(`skill-form-${name}`);
+const onShelf = (page: Page, skill: { id: string }) => page.locator(`[data-testid="shelf-skill"][data-id="${skill.id}"]`);
+
+/** Полка: свои или все доступные, найденные по слову; список дочитан. */
+async function openShelf(page: Page, whose: 'mine' | 'all', word: string): Promise<void> {
+  await page.goto(SHELF);
+  await expect(page.getByTestId('shelf-skills-list'), 'на полке нет списка скиллов').toBeAttached({ timeout: 15_000 });
+  await expect(page.getByTestId(`shelf-skills-${whose}`), 'на полке нет выбора «Мои» и «Все доступные мне»').toBeVisible();
+  await page.getByTestId(`shelf-skills-${whose}`).click();
+  await page.getByTestId('shelf-skills-search').fill(word);
+  await page.getByTestId('shelf-skills-search-submit').click();
+  await expect(page.getByTestId('shelf-skills-list'), 'список скиллов не дочитан').toHaveAttribute('aria-busy', 'false', { timeout: 15_000 });
+}
+
+/** Какие скиллы стоят на полке, найденные по слову. */
+async function shelved(page: Page, whose: 'mine' | 'all', word: string): Promise<string[]> {
+  await openShelf(page, whose, word);
+  return (await page.getByTestId('shelf-skill').evaluateAll((all) => all.map((e) => e.getAttribute('data-id') ?? ''))).sort();
+}
+
+const ids = (...skills: Skill[]) => skills.map((s) => s.id).sort();
+
+test('Т10.04, Т10.32, Т07.57: на полке человек видит свои скиллы и открытые ему чужие с хозяином, закрытых нет; чужого личного скилла нет и на полке Мастера, пока хозяин не поделился', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person, personId } = cast;
+    const { categories: [category] } = await authorWith(cast, ['Полка']);
+    const w = `zq${rand()}`;
+    const put = { visibility: 'hidden', categoryIds: [category!.id] };
+    const [mine, own] = [await newSkill(person, { ...put, title: `Свой ${w}` }), await newSkill(person, { ...put, title: `Личный ${w}`, visibility: 'personal' })];
+    const [open, shut] = [await newSkill(master, { ...put, title: `Чужой ${w}` }), await newSkill(master, { ...put, title: `Закрытый ${w}`, visibility: 'personal' })];
+
+    expect(await shelved(person, 'mine', w), 'среди своих не только свои скиллы').toEqual(ids(mine, own));
+    expect(await shelved(person, 'all', w), 'среди доступных нет своего или открытого чужого, или виден закрытый').toEqual(ids(mine, own, open));
+    await expect(onShelf(person, open), 'у чужого скилла не назван хозяин').toContainText(open.author.email);
+    await expect(onShelf(person, mine), 'свой скилл не отмечен своим').toHaveAttribute('data-mine', 'true');
+    await onShelf(person, open).getByRole('link').click();
+    await expect(person.getByTestId('skill-page'), 'с полки чужой скилл не открылся').toHaveAttribute('data-id', open.id, { timeout: 15_000 });
+    await expect(person.getByTestId('skill-text'), 'текст чужого скилла не показан').toHaveText(open.text);
+    await expect(person.getByTestId('skill-edit'), 'чужой скилл предложено исправить').toHaveCount(0);
+
+    expect(await shelved(master, 'all', w), 'на полке Мастера стоит чужой личный скилл или нет открытого').toEqual(ids(mine, open, shut));
+    await master.goto(skillPage(own.id));
+    await expect(master.getByTestId('no-access'), 'чужой личный скилл Мастеру по адресу не закрыт').toBeVisible({ timeout: 15_000 });
+    await expect(master.locator('body'), 'на закрытой странице названо имя личного скилла').not.toContainText(own.title);
+    await shareWith(person, own, await idOf(master));
+    expect(await shelved(master, 'all', w), 'хозяин поделился, а на полке Мастера скилла нет').toEqual(ids(mine, own, open, shut));
+    expect(own.author.id, 'подготовка: личный скилл не этого человека').toBe(personId);
+  });
+});
+
+test('Т10.15, Т19.03, Т10.47: человек создаёт скилл формой — имя, текст, «когда применять», категория и видимость; без категории или видимости форма не принята, а написанное на месте; потом открывает его с полки и исправляет', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { person } = cast;
+    const { categories: [category, other] } = await authorWith(cast, ['Своя', 'Соседняя']);
+    const w = `zq${rand()}`;
+    const [title, text, when, fixed] = [`Отчёт ${w}`, `Правило ${rand()}: сначала цифры.`, `Когда просят ${rand()}`, `Правило ${rand()}: сначала вывод.`];
+    await person.goto(SHELF);
+    await expect(person.getByTestId('shelf-skill-create'), 'на полке нет кнопки «Создать скилл»').toBeVisible({ timeout: 15_000 });
+    await person.getByTestId('shelf-skill-create').click();
+    await expect(person.getByTestId('skill-form'), 'форма нового скилла не открылась').toBeVisible({ timeout: 15_000 });
+    await field(person, 'title').fill(title);
+    await field(person, 'text').fill(text);
+    await field(person, 'when').fill(when);
+    const refused = async (code: string) => {
+      await field(person, 'save').click();
+      await expect(field(person, 'error'), 'причина отказа не названа').toHaveAttribute('data-error', code);
+      await expect(field(person, 'text'), 'после отказа написанное пропало').toHaveValue(text);
+      expect(await skillsOf(person, `&q=${w}`), 'форма отказала, а скилл создан').toEqual([]);
+    };
+    await refused('bad-category');
+    await person.locator(`[data-testid="skill-form-category"][data-id="${category!.id}"]`).check();
+    await expect(person.locator(`[data-testid="skill-form-category"][data-id="${other!.id}"]`), 'вторая доступная категория не предложена').not.toBeChecked();
+    await field(person, 'visibility').selectOption('hidden');
+    await field(person, 'save').click();
+
+    await expect(person.getByTestId('skill-title'), 'после создания открыт не этот скилл').toHaveText(title, { timeout: 15_000 });
+    await expect(person.getByTestId('skill-text')).toHaveText(text);
+    await expect(person.getByTestId('skill-when')).toHaveText(when);
+    await expect(person.getByTestId('skill-visibility')).toHaveAttribute('data-visibility', 'hidden');
+    await expect(person.getByTestId('skill-categories')).toContainText(category!.name);
+    const [made, ...more] = await skillsOf(person, `&q=${w}`);
+    expect(more, 'скилл создан не один').toEqual([]);
+    expect(await skillOf(person, made!.id), 'на сервере не то, что в форме').toMatchObject({ title, text, whenToUse: when, visibility: 'hidden', categoryIds: [category!.id], mine: true });
+
+    await openShelf(person, 'mine', w);
+    await onShelf(person, made!).getByRole('link').click();
+    await person.getByTestId('skill-edit').click({ timeout: 15_000 });
+    await expect(field(person, 'text'), 'в правке не нынешний текст').toHaveValue(text);
+    await field(person, 'text').fill(fixed);
+    await field(person, 'save').click();
+    await expect(person.getByTestId('skill-text'), 'после правки показан прежний текст').toHaveText(fixed);
+    await person.reload();
+    await expect(person.getByTestId('skill-text'), 'после перезагрузки показан прежний текст').toHaveText(fixed, { timeout: 15_000 });
+    expect(await skillOf(person, made!.id), 'правка не записана или задела остальное').toMatchObject({ title, text: fixed, whenToUse: when, visibility: 'hidden', categoryIds: [category!.id] });
+  });
+});
+
+test('Т10.32, Т10.33: имя скилла занято — форма говорит об этом, написанное на месте, свободное имя подставляется кнопкой; со свободным скилл создан, прежний цел', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { person } = cast;
+    const { categories: [category] } = await authorWith(cast, ['Имена']);
+    const w = `zq${rand()}`;
+    const first = await newSkill(person, { title: `Отчёт ${w}`, categoryIds: [category!.id] });
+    const text = `Другой текст ${rand()}`;
+    await person.goto(`${SHELF}/new-skill`);
+    await expect(person.getByTestId('skill-form'), 'форма нового скилла не открылась').toBeVisible({ timeout: 15_000 });
+    await field(person, 'title').fill(first.title);
+    await field(person, 'text').fill(text);
+    await person.locator(`[data-testid="skill-form-category"][data-id="${category!.id}"]`).check();
+    await field(person, 'visibility').selectOption('hidden');
+    await field(person, 'save').click();
+    await expect(field(person, 'error'), 'не сказано, что имя занято').toHaveAttribute('data-error', 'name-taken');
+    await expect(field(person, 'title'), 'занятое имя само сменилось').toHaveValue(first.title);
+    await expect(field(person, 'text'), 'после отказа написанное пропало').toHaveValue(text);
+    await field(person, 'suggest').click();
+    const free = await field(person, 'title').inputValue();
+    expect(free, 'кнопка не подставила другое имя').not.toBe(first.title);
+    expect(free, 'предложенное имя не похоже на прежнее').toContain(first.title);
+    await field(person, 'save').click();
+    await expect(person.getByTestId('skill-title'), 'с предложенным именем скилл не создан').toHaveText(free, { timeout: 15_000 });
+    expect((await skillsOf(person, `&q=${w}`)).map((s) => s.title).sort(), 'имена скиллов не те').toEqual([first.title, free].sort());
+    expect((await skillOf(person, first.id)).text, 'прежний скилл изменился').toBe(first.text);
+  });
+});
+
+test('Т11.37: без права «создавать скиллы и артефакты» на полке нет кнопки «Создать скилл», а по адресу формы сказано, что нельзя; прежний свой скилл по-прежнему правится', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person } = cast;
+    const { categories: [category], role } = await authorWith(cast, ['Без права']);
+    const w = `zq${rand()}`;
+    const skill = await newSkill(person, { title: `Прежний ${w}`, categoryIds: [category!.id] });
+    await openShelf(person, 'mine', w);
+    await expect(person.getByTestId('shelf-skill-create'), 'право есть, а кнопки нет').toBeVisible();
+    expect((await send(master, roleApi(role.id), 'PATCH', { rights: { createSkills: false } })).status, 'право не снято').toBe(200);
+
+    expect(await shelved(person, 'mine', w), 'без права создавать прежний скилл пропал с полки').toEqual([skill.id]);
+    await expect(person.getByTestId('shelf-skill-create'), 'права нет, а кнопка есть').toHaveCount(0);
+    await person.goto(`${SHELF}/new-skill`);
+    await expect(person.getByTestId('skill-create-forbidden'), 'по адресу формы не сказано, что создавать нельзя').toBeVisible({ timeout: 15_000 });
+    await expect(person.getByTestId('skill-form'), 'права нет, а форма открыта').toHaveCount(0);
+    await person.goto(skillPage(skill.id));
+    await expect(person.getByTestId('skill-edit'), 'прежний свой скилл не правится').toBeVisible({ timeout: 15_000 });
+  });
+});
