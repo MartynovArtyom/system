@@ -2,6 +2,7 @@
 // сверяет ответ с каждым закрытым источником. Сверка — вторая линия: что ответ прочитал сам и что лежало в запросе, решают записи.
 import type { ChatMessage, FilePart, Forbidden, MessagePart, TaskWriting } from '@system/db';
 import { echoesOf, textSet } from './closed-text.js';
+import { withoutClosedLines } from './closed-recall.js';
 import type { HistoryItem } from './memory.js';
 
 /** Кусок закрытого текста и источники, из-за которых он закрыт. */
@@ -20,7 +21,7 @@ const wordsOf = (parts: readonly MessagePart[]): string => parts.flatMap((p) => 
 const filesOf = (parts: readonly MessagePart[]): FilePart[] => parts.filter((p) => p.type === 'file');
 
 /**
- * Разложить запрос. history — сообщения, как они ушли модели (с текстом файлов); page — они же из базы; asked — слова нового
+ * Разложить запрос. history — сообщения, как они ушли модели (с текстом файлов; вместо закрытого — строки 5.27, текст ответа тогда из page); page — они же из базы; asked — слова нового
  * сообщения; summary — пересказ и до какого номера он: был в той части закрытый ответ — закрыт и пересказ.
  */
 export function checkMaterial(input: {
@@ -39,9 +40,10 @@ export function checkMaterial(input: {
   for (const item of input.history) {
     const parts = messages.get(item.seq)?.parts ?? [];
     const shut = answers.get(item.seq) ?? filesOf(parts).map((f) => f.fileId).filter((id) => files.has(id));
-    if (shut.length === 0 && !answers.has(item.seq)) open.push(item.text);
+    const text = item.role === 'agent' && withoutClosedLines(item.text) === '' ? wordsOf(parts) : withoutClosedLines(item.text);
+    if (shut.length === 0 && !answers.has(item.seq)) open.push(text);
     else {
-      closed.push({ sources: shut, text: item.text });
+      closed.push({ sources: shut, text });
       // Свои слова человек сказал сам, хоть и рядом с закрытым файлом.
       if (item.role === 'person') open.push(wordsOf(parts));
     }

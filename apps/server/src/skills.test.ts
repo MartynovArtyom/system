@@ -3,7 +3,7 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { AccessRequests, Auth, People, Skill, SkillFailure, SkillItem, Skills } from '@system/db';
+import type { AccessRequests, Auth, People, Skill, SkillFailure, SkillItem, Skills, SkillVersion } from '@system/db';
 import { createHandler } from './app.js';
 import { createRoutes } from './routes.js';
 
@@ -27,10 +27,25 @@ const ITEM: SkillItem = {
   canEdit: true,
   updatedAt: new Date(1000),
   whenToUse: 'Когда просят отчёт',
+  updated: true,
+  seenRevision: 2,
 };
 const SKILL: Skill = { ...ITEM, text: 'Шаг первый', revision: 3 };
 const ITEM_JSON = { ...ITEM, createdAt: '1970-01-01T00:00:00.000Z', updatedAt: '1970-01-01T00:00:01.000Z' };
 const SKILL_JSON = { ...ITEM_JSON, text: 'Шаг первый', revision: 3 };
+
+const VERSION: SkillVersion = {
+  number: 3,
+  title: 'Отчёт',
+  author: USER,
+  createdAt: new Date(1000),
+  whenToUse: 'Когда просят отчёт',
+  changed: ['text', 'whenToUse'],
+  restoredFrom: 1,
+  text: 'Шаг первый',
+  diff: [{ line: 1, removed: ['Шаг'], added: ['Шаг первый'] }],
+};
+const VERSION_JSON = { ...VERSION, createdAt: '1970-01-01T00:00:01.000Z' };
 
 const auth = {
   currentUser: async (headers: Headers) => (headers.get('cookie') === 'who=user' ? { ...USER, isMaster: false } : null),
@@ -51,6 +66,10 @@ describe('адреса скиллов', () => {
     get: (...args) => (calls.push(['get', ...args]), answer()),
     create: (...args) => (calls.push(['create', ...args]), answer()),
     update: (...args) => (calls.push(['update', ...args]), answer()),
+    versions: async (...args) => (calls.push(['versions', ...args]), failure ?? { ok: true, value: { items: [VERSION], next: 3 } }),
+    version: async (...args) => (calls.push(['version', ...args]), failure ?? { ok: true, value: VERSION }),
+    restore: (...args) => (calls.push(['restore', ...args]), answer()),
+    seen: async (...args) => (calls.push(['seen', ...args]), failure ?? { ok: true, value: undefined }),
   };
   const requests = {
     closed: async () => ({ thing: { id: ID, kind: 'skill', title: 'Отчёт', type: 'skill', subtype: null }, request: null }),
@@ -93,7 +112,7 @@ describe('адреса скиллов', () => {
     }
     expect(await call('DELETE', '/api/skills')).toMatchObject({ status: 405, allow: 'GET, POST' });
     expect(await call('DELETE', `/api/skills/${ID}`)).toMatchObject({ status: 405, allow: 'GET, PATCH' });
-    expect((await call('GET', `/api/skills/${ID}/versions`)).status).toBe(404);
+    expect((await call('GET', `/api/skills/${ID}/other`)).status).toBe(404);
     expect(calls).toEqual([]);
     await stop();
     await start(false);
@@ -156,5 +175,48 @@ describe('адреса скиллов', () => {
     // Закрытый скилл, видный названием: что закрыто и просил ли уже человек (Т11.24).
     failure = { ok: false, error: 'forbidden' };
     expect(await call('GET', `/api/skills/${ID}`)).toMatchObject({ status: 403, json: { error: 'forbidden', thing: { id: ID, title: 'Отчёт' }, request: null } });
+  });
+
+  it('версии (6.3): список без текста, одна с текстом и сравнением, откат, «видел»', async () => {
+    const at = `/api/skills/${ID}`;
+    const list = await call('GET', `${at}/versions?limit=1&cursor=4`);
+    const { number, title, whenToUse, author, createdAt, changed, restoredFrom } = VERSION_JSON;
+    expect([list.status, list.json]).toEqual([200, { items: [{ number, title, whenToUse, author, createdAt, changed, restoredFrom }], next: '3' }]);
+    const one = await call('GET', `${at}/versions/3`);
+    expect([one.status, one.json]).toEqual([200, VERSION_JSON]);
+    expect(await call('POST', `${at}/versions/1/restore`, { revision: 3 })).toMatchObject({ status: 200, json: SKILL_JSON });
+    expect((await call('PUT', `${at}/seen`, { revision: 3 })).status).toBe(204);
+    expect(calls).toEqual([
+      ['versions', USER, ID, { limit: 1, before: 4 }],
+      ['version', USER, ID, 3],
+      ['restore', USER, ID, 1, 3],
+      ['seen', USER, ID, 3],
+    ]);
+  });
+
+  it('версии (6.3): неверные запросы, методы и отказы', async () => {
+    const at = `/api/skills/${ID}`;
+    for (const [method, path, body, field] of [
+      ['GET', 'versions?limit=0', undefined, 'limit'],
+      ['GET', 'versions?cursor=abc', undefined, 'cursor'],
+      ['POST', 'versions/1/restore', {}, 'revision'],
+      ['POST', 'versions/1/restore', { revision: 3, title: 'x' }, 'title'],
+      ['PUT', 'seen', { revision: 2 ** 31 }, 'revision'],
+    ] as const) {
+      expect(await call(method, `${at}/${path}`, body)).toMatchObject({ status: 400, json: { error: 'bad-request', field } });
+    }
+    for (const path of ['versions/0', 'versions/x', 'versions/1/other', 'versions/9999999999']) expect((await call('GET', `${at}/${path}`)).status).toBe(404);
+    expect(await call('DELETE', `${at}/versions/1`)).toMatchObject({ status: 405, allow: 'GET' });
+    expect(await call('GET', `${at}/versions/1/restore`)).toMatchObject({ status: 405, allow: 'POST' });
+    expect(await call('GET', `${at}/seen`)).toMatchObject({ status: 405, allow: 'PUT' });
+    expect(calls).toEqual([]);
+    failure = { ok: false, error: 'same' };
+    expect(await call('POST', `${at}/versions/3/restore`, { revision: 3 })).toMatchObject({ status: 409, json: { error: 'same' } });
+    failure = { ok: false, error: 'changed', skill: SKILL };
+    expect(await call('POST', `${at}/versions/1/restore`, { revision: 1 })).toMatchObject({ status: 409, json: { error: 'changed', skill: SKILL_JSON } });
+    failure = { ok: false, error: 'forbidden' };
+    expect(await call('GET', `${at}/versions`)).toMatchObject({ status: 403, json: { thing: { id: ID }, request: null } });
+    failure = { ok: false, error: 'not-found' };
+    expect((await call('GET', `${at}/versions/7`)).status).toBe(404);
   });
 });

@@ -3,6 +3,8 @@
 import type pg from 'pg';
 import { loadAccess, loadTree, lockAccess, type CategoryNode, type CategoryTree, type CategoryVisibility } from './access.js';
 import { isUuid as isUuidText, type FieldChange, type Journal, type JournalActor } from './journal.js';
+import { opens } from './things.js';
+import { forgetReaders } from './version-readers.js';
 
 export const MAX_CATEGORY_NAME = 200;
 
@@ -106,6 +108,7 @@ export function createCategories(pool: pg.Pool, journal: Journal): Categories {
       await client.query('BEGIN');
       await lockAccess(client, 'change');
       const result = await work(client);
+      if (result.ok) await forgetReaders(client, opens);
       await client.query('COMMIT');
       return result;
     } catch (err) {

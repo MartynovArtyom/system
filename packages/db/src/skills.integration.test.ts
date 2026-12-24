@@ -1,8 +1,10 @@
-// Скиллы (карточка 6.1; Т09.72, Т10.04, Т10.15, Т10.28, Т10.32, Т10.33, Т11.37, Т16.49, Т16.50, Т19.03; договор #292 7960010007) на настоящем
+// Скиллы (карточка 6.1; Т09.72, Т10.04, Т10.15, Т10.28, Т10.32, Т10.33, Т11.37, Т16.49, Т16.50, Т19.03; договор #292 7960010007) и их
+// версии (карточка 6.3; Т10.19, Т10.20, Т10.31; договор #291 7960530275) на настоящем
 // PostgreSQL: имя в месте хозяина, два запроса сразу, номер правки, сбой журнала откатывает всё, скиллы старых версий.
+import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { openDatabase, SKILL_LIMITS, type Database, type Journal, type Roles, type Skill, type Skills, type Things } from './index.js';
+import { openDatabase, SKILL_LIMITS, type Database, type Journal, type Notifications, type Roles, type Skill, type Skills, type Things } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 import { freeName, MAX_TITLE, nameKey } from './things.js';
 
@@ -50,6 +52,7 @@ describe.skipIf(url === '')('скиллы на настоящем PostgreSQL', {
   let things: Things;
   let roles: Roles;
   let skills: Skills;
+  let notes: Notifications;
   // Анна — роль с правом присваивать, открыты «Продажі»; Богдан — та же роль; Семен — без права, «Продажі» открыты; Єва — только «Кадри»; Кім — ничего.
   let master: Person;
   let ann: Person;
@@ -105,6 +108,7 @@ describe.skipIf(url === '')('скиллы на настоящем PostgreSQL', {
     things = db.openThings(journal);
     roles = db.openRoles(journal);
     skills = db.openSkills(journal);
+    notes = db.openNotifications(journal);
     [master, ann, bob, sam, eve, kim] = [await person('master'), await person('ann'), await person('bob'), await person('sam'), await person('eve'), await person('kim')];
     await admin.query('INSERT INTO "installation" ("masterUserId") VALUES ($1)', [master.id]);
     const category = async (name: string, extra: object = {}): Promise<string> => (await good(things.createCategory(master, { name, ...extra }))).id;
@@ -140,7 +144,7 @@ describe.skipIf(url === '')('скиллы на настоящем PostgreSQL', {
     expect(next.updatedAt.getTime()).toBeGreaterThanOrEqual(s.updatedAt.getTime());
     expect(journal.records.map((r) => [r.action, r.change])).toEqual([
       ['thing.created', { kind: { after: 'skill' }, title: { after: 'Отчёт' }, visibility: { after: 'hidden' }, categories: { after: ['Продажі'] }, text: { after: 'set' } }],
-      ['thing.changed', { title: { before: 'Отчёт', after: 'Отчёт дня' }, text: { after: 'replaced' } }],
+      ['thing.changed', { title: { before: 'Отчёт', after: 'Отчёт дня' }, text: { after: 'replaced' }, version: { after: 2 } }],
     ]);
     // Сохранили то же самое: ни новой правки, ни записи журнала.
     expect((await good(skills.update(ann, s.id, { revision: 2, title: 'Отчёт дня', text: 'тайный текст' }))).revision).toBe(2);
@@ -266,7 +270,7 @@ describe.skipIf(url === '')('скиллы на настоящем PostgreSQL', {
     expect(await titles(ann)).toEqual(['Для продаж', 'Свой']);
     expect(await titles(bob)).toEqual(['Для продаж']);
     expect(await titles(eve)).toEqual(['Кадровый']);
-    expect(await titles(master)).toEqual(['Кадровый', 'Для продаж', 'Свой']);
+    expect(await titles(master)).toEqual(['Кадровый', 'Для продаж']);
     expect(await titles(master, { mine: true })).toEqual(['Кадровый']);
     expect(await titles(master, { query: 'для' })).toEqual(['Для продаж']);
     await good(things.share(ann, mine.id, bob.id));
@@ -368,6 +372,341 @@ describe.skipIf(url === '')('скиллы на настоящем PostgreSQL', {
     expect(await good(skills.update(ann, a, { revision: 0, title: 'Старый', text: 'теперь с текстом' }))).toMatchObject({ title: 'Старый', text: 'теперь с текстом', revision: 1 });
     expect(await refused(skills.update(ann, b, { revision: 0, title: 'старый' }))).toBe('name-taken');
     expect(await good(skills.update(ann, b, { revision: 0, title: 'Новый' }))).toMatchObject({ text: '', revision: 1 });
-    expect(journal.records.map((r) => r.change)).toEqual([{ text: { after: 'set' } }, { title: { before: 'Старый', after: 'Новый' } }]);
+    expect(journal.records.map((r) => r.change)).toEqual([{ text: { after: 'set' }, version: { after: 1 } }, { title: { before: 'Старый', after: 'Новый' }, version: { after: 1 } }]);
+  });
+
+  /** Уведомления об этом скилле: номер правки и кто правил. */
+  const told = async (who: Person, id: string): Promise<unknown[]> =>
+    (await good(notes.list(who, { kind: 'system' }))).notifications
+      .filter((n) => n.code === 'skill.updated' && (n.params['thing'] as { id: string }).id === id)
+      .map((n) => [n.params['revision'], (n.params['by'] as { email: string }).email]);
+  const flag = async (who: Person, id: string): Promise<[boolean, number | null]> => {
+    const s = await good(skills.get(who, id));
+    // В списке — то же, что у самого скилла.
+    expect((await good(skills.list(who))).items.find((x) => x.id === id)).toMatchObject({ updated: s.updated, seenRevision: s.seenRevision });
+    return [s.updated, s.seenRevision];
+  };
+
+  it('Т10.20: правки остаются в истории, откат возвращает текст новой версией, имя — нынешнее', async () => {
+    const s = await make(ann, 'Отчёт', { text: 'раз\nдва\nтри' });
+    await good(skills.update(ann, s.id, { revision: 1, text: 'раз\n2\nтри' }));
+    await good(things.update(master, s.id, { title: 'Отчёт дня' }));
+    await good(things.update(ann, s.id, { visibility: 'public' }));
+    journal.records.length = 0;
+    expect(await good(skills.restore(ann, s.id, 1, 3))).toMatchObject({ title: 'Отчёт дня', text: 'раз\nдва\nтри', revision: 4 });
+    expect(journal.records.filter((r) => r.object?.id === s.id).map((r) => [r.action, r.change])).toEqual([['thing.changed', { text: { after: 'replaced' }, version: { after: 4 }, 'restored-from': { after: 1 } }]]);
+
+    const all = await good(skills.versions(bob, s.id));
+    expect(all.next).toBeNull();
+    expect(all.items).toMatchObject([
+      { number: 4, title: 'Отчёт дня', author: ann, changed: ['text'], restoredFrom: 1 },
+      { number: 3, title: 'Отчёт дня', author: master, changed: ['title'], restoredFrom: null },
+      { number: 2, title: 'Отчёт', author: ann, changed: ['text'], restoredFrom: null },
+      { number: 1, title: 'Отчёт', author: ann, changed: ['title', 'text'], restoredFrom: null },
+    ]);
+    expect(await good(skills.version(bob, s.id, 2))).toMatchObject({ number: 2, text: 'раз\n2\nтри', diff: [{ line: 2, removed: ['два'], added: ['2'] }] });
+    expect(await good(skills.version(bob, s.id, 3))).toMatchObject({ diff: [] });
+    expect(await good(skills.version(bob, s.id, 1))).toMatchObject({ text: 'раз\nдва\nтри', diff: null });
+    const page = await good(skills.versions(bob, s.id, { limit: 3 }));
+    expect([page.items.map((v) => v.number), page.next]).toEqual([[4, 3, 2], 2]);
+    const rest = await good(skills.versions(bob, s.id, { limit: 3, before: 2 }));
+    expect([rest.items.map((v) => v.number), rest.next]).toEqual([[1], null]);
+  });
+
+  it('Т10.47: «когда применять» — часть версии; откат возвращает текст, а это поле и имя не трогает', async () => {
+    const s = await make(ann, 'Отчёт', { text: 'раз', whenToUse: 'Просят отчёт' });
+    await good(skills.update(ann, s.id, { revision: 1, whenToUse: 'Просят сводку' }));
+    await good(skills.update(ann, s.id, { revision: 2, text: 'два' }));
+    await good(skills.update(ann, s.id, { revision: 3, whenToUse: null }));
+    expect(await good(skills.restore(ann, s.id, 1, 4))).toMatchObject({ text: 'раз', whenToUse: null, revision: 5 });
+    expect((await good(skills.versions(ann, s.id))).items.map((v) => [v.number, v.whenToUse, v.changed])).toEqual([
+      [5, null, ['text']],
+      [4, null, ['whenToUse']],
+      [3, 'Просят сводку', ['text']],
+      [2, 'Просят сводку', ['whenToUse']],
+      [1, 'Просят отчёт', ['title', 'text', 'whenToUse']],
+    ]);
+    // Сменилось только это поле: текст тот же, сравнивать нечего.
+    expect(await good(skills.version(ann, s.id, 2))).toMatchObject({ text: 'раз', whenToUse: 'Просят сводку', diff: [] });
+  });
+
+  it('Т10.39, Т10.41: автор и Мастер видят все, остальные — правки с тех пор, как им открыли, и текст, который застали', async () => {
+    const s = await make(ann, 'Отчёт', { text: 'тайна', visibility: 'personal' });
+    await good(skills.update(ann, s.id, { revision: 1, text: 'застал' }));
+    await good(things.share(ann, s.id, bob.id));
+    const sees = async (who: Person) => (await good(skills.versions(who, s.id))).items.map((v) => [v.number, v.changed]);
+    const all = [[2, ['text']], [1, ['title', 'text']]];
+    expect(await sees(ann)).toEqual(all);
+    // Правок ещё не было: только нынешний текст, без сравнения с прошлым.
+    expect(await sees(bob)).toEqual([[2, null]]);
+    expect(await good(skills.version(bob, s.id, 2))).toMatchObject({ text: 'застал', diff: null });
+    expect(await refused(skills.version(bob, s.id, 1))).toBe('not-found');
+
+    await good(skills.update(ann, s.id, { revision: 2, text: 'третий' }));
+    await good(things.share(ann, s.id, sam.id));
+    await good(skills.update(ann, s.id, { revision: 3, text: 'четвёртый' }));
+    expect(await sees(bob)).toEqual([[4, ['text']], [3, ['text']], [2, null]]);
+    expect(await good(skills.version(bob, s.id, 3))).toMatchObject({ diff: [{ line: 1, removed: ['застал'], added: ['третий'] }] });
+    expect(await sees(sam)).toEqual([[4, ['text']], [3, null]]);
+    expect(await good(skills.version(sam, s.id, 3))).toMatchObject({ text: 'третий', diff: null });
+
+    // Закрыли, поправили, открыли снова: написанного без него человек не видит, и прежняя история не возвращается.
+    await good(things.unshare(ann, s.id, bob.id));
+    await good(skills.update(ann, s.id, { revision: 4, text: 'без Богдана' }));
+    await good(skills.update(ann, s.id, { revision: 5, text: 'шестой' }));
+    await good(things.share(ann, s.id, bob.id));
+    expect(await sees(bob)).toEqual([[6, null]]);
+    await good(skills.restore(ann, s.id, 1, 6));
+    expect(await sees(bob)).toEqual([[7, ['text']], [6, null]]);
+    expect((await good(skills.versions(bob, s.id))).items[0]).toMatchObject({ restoredFrom: null });
+    // Забрали и вернули, правок между этим не было: отсчёт всё равно новый.
+    await good(things.unshare(ann, s.id, bob.id));
+    await good(things.share(ann, s.id, bob.id));
+    expect(await sees(bob)).toEqual([[7, null]]);
+    // Открыла роль, а не человек: так же, с этого дня.
+    await good(things.update(ann, s.id, { visibility: 'public' }));
+    await good(things.update(ann, s.id, { categoryIds: [sales, shown] }));
+    await good(roles.assignRole(master, kim.id, traders));
+    try {
+      expect(await sees(kim)).toEqual([[7, null]]);
+      await good(skills.update(ann, s.id, { revision: 7, title: 'Другое имя' }));
+      expect(await sees(kim)).toEqual([[8, ['title']], [7, null]]);
+      // Роль сменили и вернули — доступ прерывался.
+      await good(roles.assignRole(master, kim.id, newcomers));
+      await good(roles.assignRole(master, kim.id, traders));
+      expect(await sees(kim)).toEqual([[8, null]]);
+      // Одна правка и открывает, и переименовывает: прежнего имени новый читатель не видит.
+      const shut = await make(ann, 'Тайное имя', { visibility: 'personal' });
+      await good(things.update(ann, shut.id, { title: 'Открытое имя', visibility: 'hidden' }));
+      expect((await good(skills.versions(kim, shut.id))).items).toMatchObject([{ number: 2, title: 'Открытое имя', changed: null }]);
+      // Видимость закрыла скилл от роли — тоже перерыв.
+      await good(skills.update(ann, shut.id, { revision: 2, text: 'третий' }));
+      expect((await good(skills.versions(kim, shut.id))).items).toHaveLength(2);
+      await good(things.update(ann, shut.id, { categoryIds: [sales], visibility: 'personal' }));
+      await good(things.update(ann, shut.id, { visibility: 'hidden' }));
+      expect((await good(skills.versions(kim, shut.id))).items).toMatchObject([{ number: 3, changed: null }]);
+    } finally {
+      await good(roles.assignRole(master, kim.id, newcomers));
+    }
+  });
+
+  it('Т10.41: принятая от Системы личная категория закрыла скилл от роли — снова открытая история начинается заново', async () => {
+    const s = await make(sam, 'Отчёт');
+    await good(skills.update(sam, s.id, { revision: 1, text: 'второй' }));
+    const sees = async () => (await good(skills.versions(bob, s.id))).items.map((v) => v.number);
+    expect(await sees()).toEqual([2, 1]);
+    await good(roles.changeRole(master, traders, { rights: { createCategories: true } }));
+    const own = await good(things.createCategory(sam, { name: 'Семенова', visibility: 'personal' }));
+    const props = db.openThingProperties(journal);
+    expect(await props.assignBySystem('system', s.id, [own.id])).toBe('proposed');
+    const proposal = (await good(props.get(sam, s.id))).proposals[0];
+    await good(props.answer(sam, s.id, proposal?.id ?? '', 'yes'));
+    expect(await refused(skills.versions(bob, s.id))).not.toBe('ok');
+    await good(things.update(sam, s.id, { visibility: 'hidden' }));
+    expect(await sees()).toEqual([2]);
+    await good(roles.changeRole(master, traders, { rights: { createCategories: false } }));
+  });
+
+  it('откат: кто не правит — отказ, закрытый скилл — как всегда, устаревший номер, тот же текст, нет такой версии', async () => {
+    const s = await make(ann, 'Отчёт');
+    await good(skills.update(ann, s.id, { revision: 1, text: 'второй' }));
+    expect(await refused(skills.restore(bob, s.id, 1, 2))).toBe('forbidden');
+    for (const p of [skills.restore(eve, s.id, 1, 2), skills.versions(eve, s.id), skills.version(eve, s.id, 1), skills.seen(eve, s.id, 1)]) expect(await refused(p)).toBe('not-found');
+    await good(things.update(ann, s.id, { visibility: 'public' }));
+    for (const p of [skills.restore(eve, s.id, 1, 2), skills.versions(eve, s.id), skills.version(eve, s.id, 1), skills.seen(eve, s.id, 1)]) expect(await refused(p)).toBe('forbidden');
+    expect(await skills.restore(ann, s.id, 1, 1)).toMatchObject({ ok: false, error: 'changed', skill: { text: 'второй', revision: 2 } });
+    expect(await refused(skills.restore(ann, s.id, 2, 2))).toBe('same');
+    for (const n of [3, 0]) expect(await refused(skills.restore(ann, s.id, n, 2))).toBe('not-found');
+    expect(await refused(skills.version(ann, s.id, 3))).toBe('not-found');
+    expect(await refused(skills.restore(ann, MISSING, 1, 1))).toBe('not-found');
+    expect(await good(skills.get(ann, s.id))).toMatchObject({ text: 'второй', revision: 2 });
+  });
+
+  it('откат и правка сразу: проходит одно, номера в истории идут подряд', async () => {
+    const s = await make(ann, 'Отчёт');
+    await good(skills.update(ann, s.id, { revision: 1, text: 'второй' }));
+    const r = await Promise.all([skills.restore(ann, s.id, 1, 2), skills.update(master, s.id, { revision: 2, text: 'третий' }), skills.restore(master, s.id, 1, 2)]);
+    expect(r.map((x) => (x.ok ? 'ok' : x.error)).sort()).toEqual(['changed', 'changed', 'ok']);
+    expect((await good(skills.versions(ann, s.id))).items.map((v) => v.number)).toEqual([3, 2, 1]);
+  });
+
+  it('Т10.19: пометка — у того, кто открывал, после чужой правки; «видел» её снимает, назад не идёт', async () => {
+    const s = await make(ann, 'Отчёт');
+    expect([await flag(ann, s.id), await flag(bob, s.id)]).toEqual([[false, 1], [false, null]]);
+    await good(skills.seen(bob, s.id, 1));
+    await good(skills.update(ann, s.id, { revision: 1, text: 'второй' }));
+    expect([await flag(ann, s.id), await flag(bob, s.id), await flag(sam, s.id)]).toEqual([[false, 2], [true, 1], [false, null]]);
+    await good(skills.seen(bob, s.id, 99));
+    await good(skills.seen(bob, s.id, 1));
+    expect(await flag(bob, s.id)).toEqual([false, 2]);
+    // Своя правка видна, пока видел всё до неё; чужую, которую не видел, она не скрывает.
+    await good(things.update(master, s.id, { title: 'Отчёт дня' }));
+    expect(await flag(ann, s.id)).toEqual([true, 2]);
+    await good(things.update(ann, s.id, { title: 'Отчёт недели' }));
+    expect(await flag(ann, s.id)).toEqual([true, 2]);
+    // Категория и видимость — не обновление скилла.
+    await good(skills.seen(ann, s.id, 4));
+    await good(things.update(master, s.id, { categoryIds: [shown] }));
+    expect(await flag(ann, s.id)).toEqual([false, 4]);
+  });
+
+  it('Т10.31, Т14.06: уведомление — кто открывал и открывает сейчас, кроме правящего; не чаще раза в час', async () => {
+    const s = await make(ann, 'Отчёт');
+    for (const p of [bob, sam, eve]) await good(things.share(ann, s.id, p.id));
+    for (const p of [bob, eve]) await good(skills.seen(p, s.id, 1));
+    await good(things.unshare(ann, s.id, eve.id));
+    await good(skills.update(ann, s.id, { revision: 1, text: 'второй' }));
+    expect([await told(bob, s.id), await told(sam, s.id), await told(eve, s.id), await told(ann, s.id)]).toEqual([[[2, ann.email]], [], [], []]);
+    await good(skills.update(master, s.id, { revision: 2, text: 'третий' }));
+    expect([await told(bob, s.id), await told(ann, s.id)]).toEqual([[[2, ann.email]], [[3, master.email]]]);
+    await admin.query(`UPDATE "notification" SET "createdAt" = "createdAt" - interval '61 minutes'`);
+    await good(skills.restore(ann, s.id, 1, 3));
+    expect(await told(bob, s.id)).toEqual([[4, ann.email], [2, ann.email]]);
+  });
+
+  describe('личный скилл закрыт и Мастеру (6.70; Т07.57, Т10.39)', () => {
+    const numbers = async (who: Person, id: string) => (await good(skills.versions(who, id))).items.map((v) => v.number);
+    const entries = (id: string) => journal.records.filter((e) => e.object?.id === id);
+
+    it('чужой личный скилл для Мастера как несуществующий: ни прочесть, ни править, ни отдать; его нет в списках и поиске, весть о правке не приходит', async () => {
+      const s = await make(ann, 'Тихий', { visibility: 'personal' });
+      const none = '00000000-0000-4000-8000-000000000000';
+      const props = db.openThingProperties(journal);
+      const requests = db.openAccessRequests(journal);
+      const tries = (id: string) => [
+        skills.get(master, id), skills.update(master, id, { revision: 1, text: 'x' }), skills.versions(master, id), skills.version(master, id, 1), skills.restore(master, id, 1, 1), skills.seen(master, id, 1),
+        things.get(master, id), things.update(master, id, { visibility: 'hidden' }), things.share(master, id, bob.id), things.unshare(master, id, bob.id), things.grantee(master, id, bob.email), props.get(master, id),
+        requests.create(master, id), requests.grantsOf(master, id),
+      ];
+      for (const id of [s.id, none]) expect(await Promise.all(tries(id).map((p) => refused(p as Promise<{ ok: true } | Fail>)))).toEqual(tries(none).map(() => 'not-found'));
+      expect(await things.canOpen(master.id, s.id)).toBe(false);
+      expect(await titles(master, { query: 'Тихий' })).toEqual([]);
+      expect((await things.list(master, 'Тихий')).map((t) => t.id)).toEqual([]);
+      expect(await titles(ann, { query: 'Тихий' })).toEqual(['Тихий']);
+      // Поделились с коллегой — Мастеру не открылось.
+      await good(things.share(ann, s.id, bob.id));
+      expect([await refused(skills.get(bob, s.id)), await refused(skills.get(master, s.id))]).toEqual(['ok', 'not-found']);
+      // Открывал, пока скилл был открытым; стал личным — о правках не узнаёт.
+      const was = await make(ann, 'Был открыт');
+      await good(skills.seen(master, was.id, 1));
+      await good(things.update(ann, was.id, { visibility: 'personal' }));
+      await good(skills.update(ann, was.id, { revision: 1, text: 'тайна' }));
+      expect(await told(master, was.id)).toEqual([]);
+    });
+
+    it('поделились с Мастером — читает с этого дня, как все, но не правит, не делится и видимость не меняет; забрали — снова закрыт', async () => {
+      const s = await make(ann, 'Поделённый', { visibility: 'personal', text: 'стёртое' });
+      await good(skills.update(ann, s.id, { revision: 1, text: 'нынешнее' }));
+      await good(things.share(ann, s.id, master.id));
+      expect(await good(skills.get(master, s.id))).toMatchObject({ text: 'нынешнее', canEdit: false, mine: false });
+      expect((await good(skills.list(master, { query: 'Поделённый' }))).items).toMatchObject([{ id: s.id, canEdit: false }]);
+      expect(await numbers(master, s.id)).toEqual([2]);
+      expect(await refused(skills.version(master, s.id, 1))).toBe('not-found');
+      expect(await good(db.openThingProperties(journal).get(master, s.id))).toMatchObject({ seen: { master: false, people: 1 }, can: { visibility: false, title: false, share: false, removeCategories: false } });
+      for (const p of [
+        skills.update(master, s.id, { revision: 2, text: 'x' }), skills.restore(master, s.id, 1, 2), things.update(master, s.id, { title: 'x' }), things.update(master, s.id, { visibility: 'hidden' }),
+        things.update(master, s.id, { categoryIds: [] }), things.share(master, s.id, bob.id), things.grantee(master, s.id, bob.email), things.unshare(master, s.id, master.id),
+      ]) expect(await refused(p as Promise<{ ok: true } | Fail>)).toBe('forbidden');
+      await good(things.unshare(ann, s.id, master.id));
+      expect(await refused(skills.get(master, s.id))).toBe('not-found');
+    });
+
+    it('открыли бывший личный скилл — Мастер видит его с открытия, неличный — с первой версии; снова личный — отсчёт новый', async () => {
+      const s = await make(ann, 'Раскрытый', { visibility: 'personal', text: 'тайна' });
+      await good(skills.update(ann, s.id, { revision: 1, text: 'на людях' }));
+      await good(things.update(ann, s.id, { visibility: 'hidden' }));
+      expect(await numbers(master, s.id)).toEqual([2]);
+      await good(skills.update(master, s.id, { revision: 2, text: 'правка Мастера' }));
+      expect(await numbers(master, s.id)).toEqual([3, 2]);
+      expect(await refused(skills.version(master, s.id, 1))).toBe('not-found');
+      expect(await numbers(ann, s.id)).toEqual([3, 2, 1]);
+      await good(things.update(ann, s.id, { visibility: 'personal' }));
+      await good(skills.update(ann, s.id, { revision: 3, text: 'снова тайна' }));
+      await good(skills.update(ann, s.id, { revision: 4, text: 'снова на людях' }));
+      await good(things.update(ann, s.id, { visibility: 'public' }));
+      expect(await numbers(master, s.id)).toEqual([5]);
+
+      const open = await make(ann, 'Открытый');
+      for (const n of [1, 2]) await good(skills.update(ann, open.id, { revision: n, text: `правка ${n}` }));
+      expect(await numbers(master, open.id)).toEqual([3, 2, 1]);
+    });
+
+    it('Мастер не ставит «личное» чужому скиллу ни прямо, ни через категорию; своему и чужой вещи не скиллу — ставит', async () => {
+      const s = await make(sam, 'Чужой');
+      await good(roles.changeRole(master, traders, { rights: { createCategories: true } }));
+      expect(await refused(things.update(master, s.id, { visibility: 'personal' }))).toBe('forbidden');
+      const own = await good(things.createCategory(sam, { name: 'Семенова своя' }));
+      await good(things.update(sam, s.id, { categoryIds: [own.id], visibility: 'hidden' }));
+      await good(things.changeCategory(sam, own.id, { visibility: 'personal' }));
+      expect(await refused(things.update(master, s.id, { categoryIds: [own.id, shown] }))).toBe('forbidden');
+      expect(await good(skills.get(master, s.id))).toMatchObject({ visibility: 'hidden', categoryIds: [own.id] });
+      await good(roles.changeRole(master, traders, { rights: { createCategories: false } }));
+      const mine = await make(master, 'Мастеров');
+      expect(await good(things.update(master, mine.id, { visibility: 'personal' }))).toMatchObject({ visibility: 'personal' });
+      const other = await good(things.create(ann, { kind: 'artifact', title: 'Не скилл' }));
+      expect(await good(things.update(master, other.id, { visibility: 'personal' }))).toMatchObject({ visibility: 'personal' });
+    });
+
+    it('«кто видит»: у личного скилла Мастера нет, открыли — он среди тех, кому открылось; у прочего личного он есть', async () => {
+      const props = db.openThingProperties(journal);
+      const s = await make(ann, 'Круг', { visibility: 'personal', categoryIds: [sales] });
+      expect((await good(props.get(ann, s.id))).seen).toMatchObject({ master: false, roles: [], people: 0 });
+      expect((await good(props.update(ann, s.id, { visibility: 'hidden' }))).circle).toMatchObject({ change: 'wider', before: { master: false }, after: { master: true } });
+      const other = await good(things.create(ann, { kind: 'artifact', title: 'Не скилл', visibility: 'personal' }));
+      expect((await good(props.get(ann, other.id))).seen).toMatchObject({ master: true });
+    });
+
+    it('имени личного скилла в журнале нет — ни при создании, ни при переименовании; имя открытого скилла есть', async () => {
+      const s = await make(ann, 'Имя-тайна', { visibility: 'personal' });
+      await good(skills.update(ann, s.id, { revision: 1, title: 'Вторая-тайна' }));
+      await good(things.update(ann, s.id, { title: 'На людях', visibility: 'hidden' }));
+      await good(skills.update(ann, s.id, { revision: 3, title: 'Ещё на людях' }));
+      await good(things.update(ann, s.id, { title: 'Третья-тайна', visibility: 'personal' }));
+      expect(JSON.stringify(entries(s.id))).not.toContain('тайна');
+      expect(entries(s.id).map((e) => e.change?.['title'])).toEqual([
+        { after: 'set' },
+        { after: 'replaced' },
+        { after: 'На людях' },
+        { before: 'На людях', after: 'Ещё на людях' },
+        { before: 'Ещё на людях', after: 'replaced' },
+      ]);
+    });
+
+    it('обновление: неличные скиллы Мастер читает с первой версии, как и раньше; личные ему закрыты', async () => {
+      const [open, shut] = [await make(ann, 'До правки'), await make(ann, 'До правки личный', { visibility: 'personal' })];
+      for (const s of [open, shut]) for (const n of [1, 2]) await good(skills.update(ann, s.id, { revision: n, text: `правка ${n}` }));
+      await admin.query('DELETE FROM "version_reader" WHERE "personId" = $1', [master.id]);
+      const sql = await readFile(new URL('../migrations/1797414600000_master_versions.sql', import.meta.url), 'utf8');
+      await admin.query(sql);
+      expect(await numbers(master, open.id)).toEqual([3, 2, 1]);
+      await good(things.update(ann, shut.id, { visibility: 'hidden' }));
+      expect(await numbers(master, shut.id)).toEqual([3]);
+    });
+  });
+
+  it('сбой журнала откатывает откат: ни версии, ни пометки, ни уведомления', async () => {
+    const s = await make(ann, 'Отчёт');
+    await good(skills.seen(bob, s.id, 1));
+    await good(skills.update(ann, s.id, { revision: 1, text: 'второй' }));
+    const before = [await good(skills.versions(ann, s.id)), await flag(bob, s.id), await told(bob, s.id)];
+    await admin.query(`UPDATE "notification" SET "createdAt" = "createdAt" - interval '61 minutes'`);
+    const broken: Journal = { ...journal, record: () => Promise.reject(new Error('журнал недоступен')) };
+    await expect(db.openSkills(broken).restore(ann, s.id, 1, 2)).rejects.toThrow('журнал недоступен');
+    expect([await good(skills.versions(ann, s.id)), await flag(bob, s.id), await told(bob, s.id)]).toEqual(before);
+  });
+
+  it('после обновления: нынешний текст — первая запись истории, автор скилла его видел, прежних правок нет', async () => {
+    const [plain, edited, empty] = [await make(ann, 'Один'), await make(ann, 'Два'), await old(ann, 'Пустой')];
+    await good(skills.update(ann, edited.id, { revision: 1, text: 'второй' }));
+    await admin.query('DROP TABLE "skill_version", "skill_seen", "version_reader"');
+    const sql = await readFile(new URL('../migrations/1797414500000_skill_versions.sql', import.meta.url), 'utf8');
+    await admin.query(sql);
+    const history = async (id: string) => (await good(skills.versions(ann, id))).items.map((v) => [v.number, v.author?.email ?? null, v.changed]);
+    expect(await history(plain.id)).toEqual([[1, ann.email, ['title', 'text']]]);
+    expect(await history(edited.id)).toEqual([[2, null, null]]);
+    expect(await history(empty)).toEqual([]);
+    expect([await flag(ann, edited.id), await flag(ann, empty), await flag(bob, edited.id)]).toEqual([[false, 2], [false, 0], [false, null]]);
+    await good(skills.update(master, empty, { revision: 0, text: 'теперь с текстом' }));
+    expect([await history(empty), await flag(ann, empty)]).toEqual([[[1, master.email, ['title', 'text']]], [true, 0]]);
   });
 });

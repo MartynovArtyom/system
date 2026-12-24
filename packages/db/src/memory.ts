@@ -4,7 +4,7 @@
 // Пересказ личного чата — шифротекст ключом владельца; при запертом хранилище он молча не попадает ни в индекс,
 // ни в ответ инструмента (правка 3), ответ в чате идёт.
 import type pg from 'pg';
-import { closedToReader, forbiddenIn, endCheck, noteRequest, type AnswerRequest, type AnswerSource, type Forbidden, noteSources, type ShutAnswer, type SourceVia } from './answer-sources.js';
+import { closedToReader, closingLines, forbiddenIn, endCheck, noteRequest, type AnswerRequest, type AnswerSource, type Forbidden, noteSources, type ShutAnswer, type SourceVia } from './answer-sources.js';
 import { PENDING_TEXT, textInfos, textReader, type FileTextInfo } from './file-text.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
@@ -384,9 +384,12 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       const before = await openChat(pool, actor, chatId);
       if (!before) return { ok: false, error: 'not-found' };
       if (before.ownerId !== actor.id) return { ok: false, error: 'forbidden' };
-      // Пересказ, куда вошло закрытое и самому автору, ему не отдаётся; новый, без закрытого, заменяет его и при меньшем номере.
+      // Пересказ, куда вошло закрытое самому автору или хоть одному читателю (5.27), в запрос не идёт; новый заменяет его и при меньшем номере.
       const old = await summaryRow(pool, before.id);
-      const unusable = old !== null && !(await wholeFor(actor.id, before.id, old)) ? old.uptoSeq : null;
+      const shut = old === null ? null : await forbiddenIn(pool, before.id);
+      const spoiled = async (s: SummaryRow): Promise<boolean> =>
+        (shut?.answers ?? []).some((a) => a.seq <= s.uptoSeq && !s.omitted.map(Number).includes(a.seq)) || !(await wholeFor(actor.id, before.id, s));
+      const unusable = old !== null && (await spoiled(old)) ? old.uptoSeq : null;
       // Шифр личного — до транзакции: при запертом хранилище ничего не пишется (как сообщения 3.1).
       const sealed = before.personal ? await seal(before.ownerId, { text }) : null;
       const client = await pool.connect();
@@ -513,7 +516,10 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
           if (!vaultShut(err)) throw err;
         }
       }
-      return out;
+      if (except === null) return out;
+      const idOf = (c: IndexCandidate): string => c.ref.slice(c.ref.indexOf(':') + 1);
+      const closing = await closingLines(pool, except, out.map(idOf));
+      return out.filter((c) => !closing.has(idOf(c)));
     },
 
     openFile,

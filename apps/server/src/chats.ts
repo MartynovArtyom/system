@@ -23,6 +23,7 @@ import {
   type ChatResult,
   type FilePart,
   type FileUnread,
+  type Forbidden,
   type Chats,
   type CopyBytes,
   type JournalActor,
@@ -42,7 +43,10 @@ import {
   type SourceVia,
   mergeRead,
   withRead,
+  writingsOf,
   type FileRead,
+  type ShownSkill,
+  type SkillUse,
   type Tasks,
   type TaskWriting,
   type Notifications,
@@ -51,7 +55,7 @@ import {
   type SpendGate,
   type Usage,
 } from '@system/db';
-import { attachmentsRefused, isModelError, type FinishReason, type ModelMessage, type ToolSpec, type Usage as ModelUsage } from '@system/models';
+import { attachable, attachmentsRefused, isModelError, type FinishReason, type ModelMessage, type ToolSpec, type Usage as ModelUsage } from '@system/models';
 import type { WhoAmI } from './auth.js';
 import { UPLOAD_LIMITS, type ChatFiles, type OutwardState } from './files.js';
 import { checkMaterial, retoldRanges, taskRanges, usedIn, withTasks, type CheckMaterial } from './closed-check.js';
@@ -80,8 +84,10 @@ import { agentsCreatedOf, CREATE_AGENT, CREATE_AGENT_TOOL, ONE_PER_ANSWER, runCr
 import { BASE_TOOLS, BASE_UNAVAILABLE, baseNotes, CHANGE_THING, GET_THING, isBaseTool, LIST_CATEGORIES, PUT_IN_BASE, runBaseTool } from './base-tools.js';
 import { takeNotificationsLimit } from './notifications.js';
 import { attachedFile, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_NOT_UPLOADED, FILE_READABLE, buildRequest, buildSummaryRequest, escapeSlot, modelFamily, modelHasTools, type PromptSlots, type RequestPart } from './prompt.js';
-import { attachedIds, attachmentChars, isAttachment, partsWithFiles, unreadFiles, withoutAttachments, type AttachmentPart, type PlacedFile } from './attachments.js';
-import { actionAllowed, closedItemsIn, endsWithQuestion, NO_TASK_AT_WORK, editedByPerson, goOnNote, look, nextItemRef, renderTasks, runTask, sightOf, TASK, TASK_CALLS_PER_ANSWER, TASK_TOOL, TOO_MANY_TASK_CALLS, shownWritings, type TaskSight } from './task.js';
+import { attachedIds, attachmentChars, fitsAlone, isAttachment, partsWithFiles, unreadFiles, withoutAttachments, type AttachmentPart, type PlacedFile } from './attachments.js';
+import { runTakeSkill, renderSkills, SKILL_LIMITS, skillSight, TAKE_SKILL, TAKE_SKILL_TOOL, type SkillSight } from './skill-use.js';
+import { actionAllowed, closedItemsIn, endsWithQuestion, NO_TASK_AT_WORK, editedByPerson, goOnNote, look, nextItemRef, renderTask, renderTasks, runTask, sightOf, TASK, taskAtWork, TASK_CALLS_PER_ANSWER, TASK_TOOL, TOO_MANY_TASK_CALLS, shownWritings, type TaskSight } from './task.js';
+import { CLOSED_NOTE, closedFileLine, closedAnswerLine, closedParts, hasClosedLine, heldRanges, hidePlace, parseRecall, RECALL, RECALL_CLOSED, RECALL_CLOSED_TOOL, RECALL_REFUSED, recalledAnswer, summaryHoldsClosed, TOO_MANY_RECALLS, type ClosedParts } from './closed-recall.js';
 import { badFileCall, FILE_TOOLS, NOT_TEXT, parseFileCall, readSpan, READ_FILE, READ_FILE_TOOL, SEARCH_FILE, SEARCH_FILE_TOOL } from './file-tools.js';
 import { TEXTUAL } from './file-type.js';
 import { ALREADY_DONE, alreadyDone, brokenRules, readingCheck, REDO_MAX, redoNote, retryable, retryNote, retryTarget, SHOW_DRAFTS, shownRules, toBeChecked, callsIn, type AnswerCheck, type Attempt, type MadeCall, type Violation } from './redo.js';
@@ -451,6 +457,8 @@ interface Run {
   tasks: TaskSight;
   /** Вызовов task в этом ответе (6.43): у них свой предел. */
   taskCalls: number;
+  /** Скиллы ответа (6.51): версии на его начало, что взято и сколько вызовов. */
+  skills: SkillSight;
   /** Запросов к поставщику в этом ответе: круги, где был только task, номер круга не двигают (6.43). */
   requests: number;
   /** Прочитанное из файлов (6.44, Т07.28): в прежних ответах, содержимым в этом запросе и инструментом. */
@@ -485,17 +493,29 @@ interface Run {
   /** Итог записан и расход ответа учтён (3.33): этого ждут проверка лимита и следующий пункт плана (6.59). */
   readonly spent: Promise<void>;
   readonly markSpent: () => void;
+  /** Сверка с закрытым закончена или не вышла (5.34): до этого ответ для читателей ещё идёт. */
+  readonly checked: Promise<void>;
+  readonly markChecked: () => void;
   /** Итог для базы и его запись: идёт или прошла. */
   finalPatch: Parameters<Chats['updateMessage']>[2] | undefined;
   saving: Promise<boolean> | undefined;
   /** Закрытое, которое было в запросе (5.25): с ним сверяется готовый ответ. */
   closedCheck?: CheckMaterial | undefined;
+  /** Закрытое части читателей, которое в запрос телом не ушло (5.27); null — такого нет или у модели нет инструментов. */
+  closed: ClosedParts | null;
+  /** Картинки и PDF среди него: их открывает recall_closed. */
+  readonly closedFiles: Map<string, FilePart>;
+  /** Номера ответов, которые модель открыла в этом ответе, и сколько раз она звала recall_closed. */
+  readonly recalled: Set<number>;
+  recalls: number;
+  /** Последний номер в чате до этого ответа. */
+  lastSeq: number;
 }
 
 const toolResult = (callId: string, isError: boolean, text: string): MessagePart => ({ type: 'tool-result', callId, isError, parts: [{ type: 'text', text }] });
 
 /** Инструменты, которые только читают. Любой другой считается меняющим: новый инструмент без отметки до «в работе» закрыт (6.43, Т07.28). */
-const READING_TOOLS: ReadonlySet<string> = new Set([GET_RECORD, READ_FILE, SEARCH_FILE, LIST_CATEGORIES, GET_THING]);
+const READING_TOOLS: ReadonlySet<string> = new Set([GET_RECORD, RECALL_CLOSED, READ_FILE, SEARCH_FILE, LIST_CATEGORIES, GET_THING, TAKE_SKILL]);
 /** Только показывают предложение, меняет кнопка человека: до «в работе» можно (решение #272 8000768805). Второй раз за ответ то же не предлагают. */
 const PROPOSING_TOOLS: ReadonlySet<string> = new Set([PUT_IN_BASE, CHANGE_THING]);
 const changesThings = (name: string): boolean => !READING_TOOLS.has(name);
@@ -622,6 +642,8 @@ export interface ChatRoutesOptions {
   readonly files?: ChatFiles | undefined;
   /** Узлы задач (6.43). Нет — агент задач не ведёт. */
   readonly tasks?: Tasks | undefined;
+  /** Скиллы в ответах агента (6.51); нет — инструмента take_skill нет. */
+  readonly skills?: SkillUse | undefined;
   /** Поставить задание «пересказать прежние чаты человека» (3.25). Нет — прежние чаты не пересказываются. */
   readonly queuePrevious?: (actor: ChatActor, since: Date) => Promise<void>;
   /** Агент и база (5.10): инструменты, предложения и ответ на них. Нет — агент базы не касается. */
@@ -906,6 +928,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   const unsaved = new Map<string, Run>();
   /** Закончившиеся ответы, расход которых ещё не учтён: проверка лимита их ждёт (3.33). */
   const unspent = new Set<Run>();
+  /** Ответы, которые ещё сверяются с закрытым или будут (5.34), по id: читатель законченными их не видит. */
+  const unchecked = new Map<string, Run>();
   const waitingOf = new Map<string, number>();
   const active = new Set<Promise<void>>();
   /** Чат → идущий пересказ (3.25, Т05.24): на чат один за раз. Сервер у установки один, после перезапуска запросов нет. */
@@ -979,7 +1003,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   });
 
   /** Сообщение для истории: у идущего ответа — свежий текст из памяти, а не из базы. */
-  function messageJson(m: ChatMessage, states: ReadonlyMap<string, OutwardState>, proposals: ReadonlyMap<string, readonly Proposal[]>, own: boolean, retryId: string | null, asks: ReadonlySet<string>, personal: ReadonlySet<string>) {
+  function messageJson(m: ChatMessage, states: ReadonlyMap<string, OutwardState>, proposals: ReadonlyMap<string, readonly Proposal[]>, own: boolean, retryId: string | null, asks: ReadonlySet<string>, personal: ReadonlySet<string>, skillsUsed: readonly ShownSkill[]) {
     // Закрытый ответ (Т05.33, Т05.39) приходит из шва пустым; живой текст его тоже не показывает.
     const run = m.closed ? undefined : runs.get(m.id);
     const all = run ? (run.finalParts ?? liveParts(run)) : m.parts;
@@ -1014,6 +1038,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       model: m.responder.model,
       // Записи памяти, которые модель достала инструментом для этого ответа (3.13; экран — отдельной карточкой).
       memoryUsed: memoryUsedOf(parts),
+      // Скиллы, взятые в этом ответе (6.51, Т07.35), — глазами читателя: скрытого нет вовсе, закрытый и удалённый без названия.
+      skillsUsed,
       // Агенты, созданные в этом ответе по просьбе человека (3.14): экран показывает ссылку.
       agentsCreated: agentsCreatedOf(parts),
       // Сообщение отправлено взамен прежнего и отличается от него (6.48, Т07.50).
@@ -1057,12 +1083,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     return tell('llm-limit.reached', (n) => n.limitReached(actor, target.connectionId, scope, limit));
   };
 
-  /** Ответ закончился не на глазах — уведомление (на глазах «прочитано» записано вместе с ним); сбой выданного ключа — его владельцу. */
-  async function tellFinished(run: Run): Promise<void> {
-    // Агент идёт по пунктам дальше (6.59): уведомление одно, о последнем ответе.
-    if (run.nextId === null && !run.watched && (run.status === 'done' || run.status === 'error')) {
-      await tell('answer', (n) => n.answerFinished(run.owner, run.chatId, run.messageId));
-    }
+  /** Сбой выданного ключа — его владельцу. Уведомление о самом ответе пишется вместе с ним, в save (4.4). */
+  async function tellKeyTrouble(run: Run): Promise<void> {
     const reason = run.errorReason;
     if (reason !== null && (KEY_TROUBLES as readonly string[]).includes(reason)) {
       await tell('llm-key.unavailable', (n) => n.keyTrouble(run.owner, run.target.connectionId, reason as KeyTrouble));
@@ -1135,6 +1157,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         parts,
         status: run.status,
         seen: run.watched,
+        // Не на глазах — уведомление той же записью (4.4). Агент идёт по пунктам дальше (6.59) — оно одно, о последнем ответе.
+        notify: !run.watched && run.nextId === null,
         ...(run.errorReason !== null ? { errorReason: run.errorReason } : {}),
         ...(run.usage !== undefined ? { usage: run.usage } : {}),
         ...outcomeOf(run),
@@ -1198,13 +1222,36 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   async function finish(run: Run): Promise<boolean> {
     run.markEnded();
     const saved = await save(run);
-    await checkClosed(run);
+    await checkClosed(run).finally(() => checkOver(run));
     // Порознь: следующая отправка ждёт расход (3.33), а уведомление может писаться дольше.
-    await Promise.all([tellFinished(run), recordSpend(run).finally(run.markSpent)]);
+    await Promise.all([tellKeyTrouble(run), recordSpend(run).finally(run.markSpent)]);
     setTimeout(() => {
       if (runs.get(run.messageId) === run) runs.delete(run.messageId);
     }, KEEP_FINISHED_MS).unref();
     return saved;
+  }
+
+  function checkOver(run: Run): void {
+    unchecked.delete(run.messageId);
+    run.markChecked();
+  }
+
+  /**
+   * Читатель открывает чат в первый миг после ответа (5.34): ответ уже показан законченным спросившему, а сверка идёт, и до её конца
+   * он закрыт и тому, кому открыт. Ждём её. Не успела за saveWaitMs — ответ для читателя ещё идёт: возвращаются id таких.
+   */
+  async function beingWritten(chatId: string): Promise<ReadonlySet<string>> {
+    const inChat = (): Run[] => [...unchecked.values()].filter((run) => run.chatId === chatId);
+    const over = inChat().filter((run) => run.status !== 'streaming');
+    if (over.length > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<void>((r) => {
+        timer = setTimeout(r, saveWaitMs);
+      });
+      await Promise.race([Promise.all(over.map((run) => run.checked)), late]);
+      clearTimeout(timer);
+    }
+    return new Set(inChat().map((run) => run.messageId));
   }
 
   /** Сверить законченный ответ с закрытым (Т05.46). Не вышло — отметка «сверяется» остаётся, и читателям без прав ответ закрыт. */
@@ -1278,9 +1325,11 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const results: MessagePart[] = [];
     /** То же для сообщения чата: у инструментов чтения файла — без текста файла (5.4, договор #255, п. 5). */
     const kept: MessagePart[] = [];
-    /** Круг, где модель только вела задачу в своём пределе, общий предел кругов не тратит (решение #315 7980895738, п. 5). */
-    let onlyTask = calls.length > 0;
+    /** Круг, где модель только вела задачу (решение #315 7980895738, п. 5) или брала скиллы (6.51) в своём пределе, общий предел кругов не тратит. */
+    let free = calls.length > 0;
     let others = 0;
+    /** Картинки и PDF, которые модель открыла: результат инструмента несёт только текст, файл идёт следом. */
+    const opened: AttachmentPart[] = [];
     for (const call of calls) {
       let text = RECORD_NOT_FOUND;
       let keptText: string | undefined;
@@ -1290,11 +1339,11 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         run.taskCalls += 1;
         if (run.taskCalls > TASK_CALLS_PER_ANSWER) {
           text = TOO_MANY_TASK_CALLS;
-          onlyTask = false;
+          free = false;
         } else {
           try {
             const r = await runTask(
-              { tasks: options.tasks, actor: run.owner, chatId: run.chatId, answerId: run.messageId, messageId: run.personMessageId, sight: run.tasks, reading: run.reading, escape: escaperOf(run.target) },
+              { tasks: options.tasks, actor: run.owner, chatId: run.chatId, answerId: run.messageId, messageId: run.personMessageId, sight: run.tasks, reading: run.reading, escape: escaperOf(run.target), hide: hidePlace(run.closed, run.recalled) },
               call.args,
             );
             // Записанное в задаче прежними ответами (Т05.50) — до того, как оно уйдёт модели; не записалось — модель его не получит.
@@ -1315,9 +1364,48 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         kept.push(toolResult(call.id, isError, keptText ?? text));
         continue;
       }
-      onlyTask = false;
+      if (call.name === RECALL_CLOSED && offered && run.recalls < RECALL.callsPerAnswer) {
+        run.recalls += 1;
+        try {
+          const r = await recall(run, call.args);
+          if (r === null) text = keptText = RECALL_REFUSED;
+          else {
+            text = r.text;
+            keptText = r.kept;
+            isError = false;
+            if (r.file !== undefined) opened.push(r.file);
+          }
+        } catch (err) {
+          // Опора не записалась или база недоступна: закрытое модели не отдаётся.
+          console.error(`чат: инструмент ${RECALL_CLOSED} не выполнен (${String(codeOf(err) ?? 'ошибка')})`);
+          text = keptText = RECALL_REFUSED;
+        }
+        run.calls.push({ name: call.name, args: call.args, ok: !isError });
+        results.push(toolResult(call.id, isError, text));
+        kept.push(toolResult(call.id, isError, keptText));
+        continue;
+      }
+      if (call.name === TAKE_SKILL && options.skills && offered) {
+        try {
+          const r = await runTakeSkill({ skills: options.skills, ...reader, sight: run.skills, task: taskAtWork(run.tasks) }, call.args);
+          text = r.text;
+          keptText = r.kept;
+          isError = r.isError;
+        } catch (err) {
+          // Не записалось у ответа или в журнал: текста скилла модель не получает.
+          console.error(`чат: инструмент ${TAKE_SKILL} не выполнен (${String(codeOf(err) ?? 'ошибка')})`);
+          text = 'cannot take the skill now';
+        }
+        if (run.skills.calls > SKILL_LIMITS.calls) free = false;
+        run.calls.push({ name: call.name, args: call.args, ok: !isError });
+        results.push(toolResult(call.id, isError, text));
+        kept.push(toolResult(call.id, isError, keptText ?? text));
+        continue;
+      }
+      free = false;
       others += 1;
       if (others > MAX_CALLS_PER_ROUND) text = 'too many tool calls in one turn';
+      else if (call.name === RECALL_CLOSED && offered) text = TOO_MANY_RECALLS;
       // Создаёт, меняет или отправляет — только когда задача «в работе» (Т07.28).
       else if (options.tasks && offered && changesThings(call.name) && !PROPOSING_TOOLS.has(call.name) && !actionAllowed(run.tasks)) text = NO_TASK_AT_WORK;
       // Переделка (6.44) и ответ на отправленное взамен (6.48) видят сделанное, но могут попросить то же ещё раз.
@@ -1382,6 +1470,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
           if (record) {
             // О вещи запись несёт только название и вид: содержимого модель не получила (Т05.43).
             await noteSources(run, record.ref.startsWith('chat:') ? 'read' : 'line', [record.ref]);
+            // Свой же чат источником себе не бывает, а запись о нём несёт и закрытое части читателей (5.27): в опоре — вся переписка.
+            if (record.ref === `chat:${run.chatId}` && run.lastSeq > 0 && !(await options.memory.noteRequest(run.owner, run.messageId, { held: [[1, run.lastSeq]] }))) throw new Error('опора ответа не записана');
             text = recordResult(record);
             isError = false;
           }
@@ -1407,20 +1497,49 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       return null;
     }
     if (run.status !== 'streaming') return null;
-    if (!onlyTask) run.round += 1;
+    if (!free) run.round += 1;
     run.requests += 1;
     const last = run.round >= TOOL_ROUNDS;
     const { tools: _offered, ...rest } = run.request;
     void _offered;
     run.request = {
       ...rest,
-      messages: [...run.request.messages, { role: 'agent', parts: asked }, { role: 'tool', parts: results }],
+      messages: [...run.request.messages, { role: 'agent', parts: asked }, { role: 'tool', parts: results }, ...(opened.length > 0 ? [{ role: 'person' as const, parts: opened }] : [])],
       // В последнем круге инструментов нет: модель должна ответить.
       ...(!last && run.request.tools ? { tools: run.request.tools } : {}),
     };
     run.inputChars = charsOf(run.request);
     run.spentRecorded = false;
     return run.call(run.request, run.abort.signal);
+  }
+
+  /**
+   * Открыть закрытое части читателей (5.27, Т05.46): права — спросившего, сейчас. Сначала запись, что ответ опирается на него, — по ней он
+   * закроется тем же читателям, — потом текст модели. null — нет прав, нет такого или чужой чат: различать нельзя.
+   */
+  async function recall(run: Run, args: Readonly<Record<string, unknown>>): Promise<{ text: string; kept: string; file?: AttachmentPart } | null> {
+    const asked = parseRecall(args);
+    if (asked === null || !options.memory) return null;
+    const named = run.closedFiles.get(asked.id);
+    if (named !== undefined) {
+      const file = (await options.files?.attachments(run.owner, run.chatId, run.target.provider, [named]))?.get(asked.id);
+      if (file === undefined) return null;
+      await noteSources(run, 'read', [`file:${asked.id}`]);
+      noteRead(run, asked.id, { whole: true });
+      const text = `File ${asked.id}\n${FILE_ATTACHED}`;
+      return { text, kept: text, file };
+    }
+    const found = await store().getMessage(run.owner, run.chatId, asked.id);
+    if (!found.ok || found.value.role !== 'agent' || found.value.closed || found.value.status === 'streaming') return null;
+    const { seq, parts } = found.value;
+    if (!(await options.memory.noteRequest(run.owner, run.messageId, { held: [[seq, seq]] }))) return null;
+    run.recalled.add(seq);
+    const answer = recalledAnswer(asked.id, textOf(parts), asked.from);
+    // Что этот ответ записал в задачи, в запросе тоже стояло строкой.
+    const wrote = asked.from > 0 ? [] : [...run.tasks.tasks.values()].filter((t) => writingsOf(t.doc).some((w) => w.seq === seq));
+    const escape = escaperOf(run.target);
+    const record = wrote.map((t) => `\n\nThe task it wrote to:\n${renderTask(t, escape, hidePlace(run.closed, run.recalled))}`).join('');
+    return { text: answer.text + record, kept: answer.kept };
   }
 
   /**
@@ -1652,7 +1771,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
    * История для модели: от старых к новым, только законченные сообщения человека и агента с текстом или файлом. Файлы
    * (5.2, Т16.12) — часть текста сообщения, поэтому входят в порог сжатия, окно и расход: малый текстовый уходит
    * содержимым, остальные — ссылкой. latest — файлы нового сообщения: они занимают общий предел первыми. target — модель
-   * ответа (5.4): картинки и PDF, которые берёт её поставщик, идут содержимым; нет — запрос пересказа, вложений в нём нет.
+   * ответа (5.4): картинки и PDF, которые берёт её поставщик, идут содержимым; нет — запрос пересказа, вложений в нём нет. closed —
+   * закрытое части читателей (5.27): на его месте строка, а в пересказе — ничего; файлы нового сообщения идут всегда.
    */
   async function historyItems(
     actor: ChatActor,
@@ -1661,15 +1781,20 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     target: ModelTarget | null,
     latest: readonly FilePart[] = [],
     latestText = '',
+    closed: ClosedParts | null = null,
   ): Promise<{ items: HistoryItem[]; latest: MessageBody; unread: FileUnread[] }> {
     // Запрос пересказа экранирует сам (buildSummaryRequest): здесь текст как есть, иначе знаки удвоились бы.
     const escape = target === null ? (t: string): string => t : escaperOf(target);
     const readable = target !== null && modelHasTools(target.provider, target.model);
+    const isShut = (m: ChatMessage): boolean => m.role === 'agent' && closed?.answers.has(m.seq) === true;
+    const shutFile = (f: FilePart): boolean => closed?.files.has(f.fileId) === true;
     const used = newestFirst.filter(
       (m): m is ChatMessage & { role: 'person' | 'agent' } =>
-        (m.role === 'person' || m.role === 'agent') && m.status !== 'streaming' && (textOf(m.parts).trim() !== '' || filesOf(m.parts).length > 0),
+        (m.role === 'person' || m.role === 'agent') &&
+        m.status !== 'streaming' &&
+        (isShut(m) ? target !== null && (m.closed === true || textOf(m.parts).trim() !== '') : textOf(m.parts).trim() !== '' || filesOf(m.parts).some((f) => target !== null || !shutFile(f))),
     );
-    const named = [...latest, ...used.flatMap((m) => filesOf(m.parts))];
+    const named = [...latest, ...used.flatMap((m) => filesOf(m.parts).filter((f) => !shutFile(f)))];
     // Пойманный проверкой в запрос не попадает ничем (5.8, #265): на его месте — только что файл не загрузился.
     const caught = options.files && named.length > 0 ? await options.files.caught(named) : new Set<string>();
     const all = named.filter((f) => !caught.has(f.fileId));
@@ -1677,16 +1802,23 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const attached = options.files && target !== null && all.length > 0 ? await options.files.attachments(actor, chatId, target.provider, all) : new Map<string, AttachmentPart>();
     const shown = new Set<string>();
     /** Файлы сообщения, затем слова; один и тот же файл содержимым уходит один раз — в самом новом сообщении. */
-    const bodyOf = (files: readonly FilePart[], words: string): MessageBody => {
+    const bodyOf = (files: readonly FilePart[], words: string, earlier = true): MessageBody => {
       let text = '';
       const placed: PlacedFile[] = [];
       const whole: string[] = [];
-      const closed: string[] = [];
+      const unreadable: string[] = [];
       for (const f of files) {
+        if (earlier && shutFile(f)) {
+          if (target === null) continue;
+          const how = readable && TEXTUAL.has(f.mime) ? 'read' : readable && attachable(target.provider, f.mime) && fitsAlone(f.mime, f.sizeBytes) ? 'recall' : null;
+          text += (text === '' ? '' : '\n\n') + closedFileLine(f.fileId, how);
+          if (how === null) unreadable.push(f.fileId);
+          continue;
+        }
         if (caught.has(f.fileId)) {
           text += (text === '' ? '' : '\n\n') + FILE_NOT_UPLOADED;
           // Модели его не открыть: ждать, что она его прочтёт, нельзя (6.44).
-          closed.push(f.fileId);
+          unreadable.push(f.fileId);
           continue;
         }
         const first = !shown.has(f.fileId);
@@ -1696,13 +1828,13 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         text += (text === '' ? '' : '\n\n') + attachedFile(f, (first ? texts.get(f.fileId) : undefined) ?? null, escape, note);
         if (part) placed.push({ at: text.length, part });
         if (part || (first && texts.has(f.fileId))) whole.push(f.fileId);
-        else if (first && !TEXTUAL.has(f.mime)) closed.push(f.fileId);
+        else if (first && !TEXTUAL.has(f.mime)) unreadable.push(f.fileId);
       }
       if (words.trim() !== '' || files.length === 0) text += (text === '' ? '' : '\n\n') + words;
-      return { text, ...(placed.length > 0 ? { files: placed, filesChars: placed.reduce((n, p) => n + attachmentChars(p.part), 0) } : {}), ...(whole.length > 0 ? { wholeFiles: whole } : {}), ...(closed.length > 0 ? { closedFiles: closed } : {}) };
+      return { text, ...(placed.length > 0 ? { files: placed, filesChars: placed.reduce((n, p) => n + attachmentChars(p.part), 0) } : {}), ...(whole.length > 0 ? { wholeFiles: whole } : {}), ...(unreadable.length > 0 ? { closedFiles: unreadable } : {}) };
     };
-    const head = bodyOf(latest, latestText);
-    const items = used.map((m) => ({ seq: m.seq, role: m.role, ...bodyOf(filesOf(m.parts), textOf(m.parts)) })).reverse();
+    const head = bodyOf(latest, latestText, false);
+    const items = used.map((m) => ({ seq: m.seq, role: m.role, ...(isShut(m) ? { text: closedAnswerLine(m.id) } : bodyOf(filesOf(m.parts), textOf(m.parts))) })).reverse();
     // О пойманном файле загрузивший знает только «не загрузился» (Т17.24): причины под ответом у него нет.
     const unread = target === null || !options.files ? [] : unreadFiles(latest.filter((f) => !caught.has(f.fileId)), target.provider, readable, { texts, attached }, { file: UPLOAD_LIMITS.modelFileChars, total: UPLOAD_LIMITS.modelTotalChars });
     return { items, latest: head, unread };
@@ -1710,10 +1842,11 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
 
   /**
    * Сообщения для пересказа (вид запроса 7926630377, возврат робота по #236): сообщения человека и только законченные
-   * (done) ответы агента с непустым текстом — оборванный или ошибочный ответ в пересказ не идёт.
+   * (done) ответы агента с непустым текстом — оборванный или ошибочный ответ в пересказ не идёт. Закрытое части читателей — тоже
+   * (5.27): из готового пересказа его не вынуть.
    */
-  async function summaryItems(actor: ChatActor, chatId: string, newestFirst: readonly ChatMessage[]): Promise<HistoryItem[]> {
-    return (await historyItems(actor, chatId, newestFirst.filter((m) => m.role === 'person' || m.status === 'done'), null)).items;
+  async function summaryItems(actor: ChatActor, chatId: string, newestFirst: readonly ChatMessage[], closed: ClosedParts | null): Promise<HistoryItem[]> {
+    return (await historyItems(actor, chatId, newestFirst.filter((m) => m.role === 'person' || m.status === 'done'), null, [], '', closed)).items;
   }
 
   /** Сообщения чата с seq в (after, before), от новых к старым; страницами назад, не больше 20 страниц. */
@@ -1743,12 +1876,13 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     page: readonly ChatMessage[],
     items: readonly HistoryItem[],
     target: ModelTarget,
-    latest: readonly FilePart[] = [],
+    latest: readonly FilePart[],
+    view: (messages: readonly ChatMessage[]) => ClosedParts | null,
   ): Promise<readonly HistoryItem[]> {
     const oldest = oldestSeq(page);
     if (oldest <= uptoSeq + 1) return items.filter((m) => m.seq > uptoSeq);
-    const older = await messagesBetween(actor, chatId, uptoSeq, oldest);
-    return (await historyItems(actor, chatId, [...page, ...older], target, latest)).items;
+    const all = [...page, ...(await messagesBetween(actor, chatId, uptoSeq, oldest))];
+    return (await historyItems(actor, chatId, all, target, latest, '', view(all))).items;
   }
 
   /**
@@ -1791,12 +1925,16 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const memory = options.memory;
     if (!memory) return null;
     const prev = await memory.getSummary(actor, chatId);
+    const forbidden = await memory.forbidden(actor, chatId);
     let current: SummaryText | null = prev.ok ? prev.value : null;
+    // Вошло то, что закрылось позже (5.27): из готового не вынуть, пересказывается заново.
+    if (current !== null && summaryHoldsClosed(current, closedParts(forbidden, []))) current = null;
     const messages = await messagesBetween(actor, chatId, current?.uptoSeq ?? 0, upto + 1);
-    const items = await summaryItems(actor, chatId, messages);
-    // Номера, которых в пересказе нет (5.25): закрытые и самому человеку (приходят пустыми или не приходят вовсе), оборванные.
-    const closed = new Set(messages.filter((m) => m.closed).map((m) => m.seq));
-    const told = new Set(items.map((m) => m.seq).filter((n) => !closed.has(n)));
+    const closed = closedParts(forbidden, messages);
+    const items = await summaryItems(actor, chatId, messages, closed);
+    // Номера, которых в пересказе нет (5.25): закрытые, в том числе самому человеку, и не отданные вовсе. Сорванный ответ — не в их числе:
+    // файл, который он прочитал, мог войти со словами человека, и если его закроют, пересказ надо строить заново.
+    const told = new Set([...items, ...messages.filter((m) => m.role === 'agent')].map((m) => m.seq).filter((n) => closed?.answers.has(n) !== true));
     const omitted = [...(current?.omitted ?? [])];
     let next = (current?.uptoSeq ?? 0) + 1;
     let i = 0;
@@ -1936,12 +2074,14 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (!memory) return;
     try {
       const page = ok(await store().readMessages(run.owner, run.chatId, { limit: CHAT_LIMITS.historyMax }));
-      const { items } = await historyItems(run.owner, run.chatId, page.messages, run.target);
+      const forbidden = await memory.forbidden(run.owner, run.chatId);
+      const view = (messages: readonly ChatMessage[]): ClosedParts | null => (modelHasTools(run.target.provider, run.target.model) ? closedParts(forbidden, messages) : null);
+      const { items } = await historyItems(run.owner, run.chatId, page.messages, run.target, [], '', view(page.messages));
       if (!overThreshold(items, page.nextBefore !== null)) return;
       const prev = await memory.getSummary(run.owner, run.chatId);
       const upto =
-        prev.ok && prev.value !== null
-          ? refreshUpto(await sinceSummary(run.owner, run.chatId, prev.value.uptoSeq, page.messages, items, run.target))
+        prev.ok && prev.value !== null && !summaryHoldsClosed(prev.value, closedParts(forbidden, []))
+          ? refreshUpto(await sinceSummary(run.owner, run.chatId, prev.value.uptoSeq, page.messages, items, run.target, [], view))
           : windowStart(items) - 1;
       if (upto === null) return;
       await startSummary({ actor: run.owner, chatId: run.chatId, target: run.target, call: run.call, messageId: run.messageId, upto })?.done;
@@ -1962,7 +2102,20 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     // Только что приложенный файл ещё проверяется (5.8): ответ ждёт его, но недолго — потом файл идёт ссылкой.
     if (input.files.length > 0) await options.files?.checked(input.files, run.abort.signal);
     const slots: { -readonly [K in keyof PromptSlots]: PromptSlots[K] } = {};
-    const expanded = await historyItems(run.owner, input.chat.id, input.page, run.target, input.files, input.text);
+    const generic = !modelHasTools(run.target.provider, run.target.model);
+    // Закрытое хоть одному читателю телом не уходит (5.27, Т05.46). Модели без инструментов открыть его нечем: у неё оно остаётся, и ответ закроет
+    // запись. Не прочиталось — запрос не уходит: «закрытого нет» угадывать нельзя.
+    const forbidden = memory ? await memory.forbidden(run.owner, input.chat.id) : null;
+    const view = (messages: readonly ChatMessage[]): ClosedParts | null => {
+      const parts = generic ? null : closedParts(forbidden, messages);
+      if (parts !== null) for (const f of messages.flatMap((m) => filesOf(m.parts))) if (parts.files.has(f.fileId) && !TEXTUAL.has(f.mime)) run.closedFiles.set(f.fileId, f);
+      return parts;
+    };
+    const closed = view(input.page);
+    run.closed = closed;
+    run.lastSeq = input.page[0]?.seq ?? 0;
+    const spoiled = (s: SummaryText): boolean => !generic && summaryHoldsClosed(s, closedParts(forbidden, []));
+    const expanded = await historyItems(run.owner, input.chat.id, input.page, run.target, input.files, input.text, closed);
     run.filesUnread = expanded.unread;
     const full = expanded.items;
     let history: readonly HistoryItem[] = full;
@@ -1972,27 +2125,30 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (memory && overThreshold(full, input.more)) {
       const start = windowStart(full);
       const got = await memory.getSummary(run.owner, input.chat.id);
-      let summary: SummaryText | null = got.ok ? got.value : null;
+      let summary: SummaryText | null = got.ok && got.value !== null && !spoiled(got.value) ? got.value : null;
       if (summary === null) {
         // Пересказ уже идёт (после прошлого ответа или из прежних чатов) — ждём его, второго не начинаем (3.25).
         const job =
           summarizing.get(input.chat.id) ??
           startSummary({ actor: run.owner, chatId: input.chat.id, target: run.target, call: run.call, messageId: run.messageId, upto: start - 1 });
         summary = job && (await awaitSummary(job, run.abort.signal));
+        // Дождались пересказа, начатого раньше, чем это закрылось.
+        if (summary !== null && spoiled(summary)) summary = null;
       }
       if (summary === null) history = full.filter((m) => m.seq >= start);
       else {
         // Все сообщения после пересказа, пока новый не готов; совсем много — только окно.
         // Пересказ захватил и окно (прежний чат, 3.25) — последние сообщения всё равно идут слово в слово.
         const from = historyFrom(full, summary.uptoSeq);
-        history = historyAfter(await sinceSummary(run.owner, input.chat.id, from - 1, input.page, full, run.target, input.files));
+        history = historyAfter(await sinceSummary(run.owner, input.chat.id, from - 1, input.page, full, run.target, input.files, view));
         slots.historySummary = summary.text;
         retold = summary;
       }
     }
-    const generic = !modelHasTools(run.target.provider, run.target.model);
     if (memory && !generic) {
-      const entries = selectIndex(input.text, await memory.indexCandidates(run.owner, { exceptChatId: input.chat.id }));
+      const shut = new Set((forbidden?.sources ?? []).map((s) => s.id));
+      const candidates = await memory.indexCandidates(run.owner, { exceptChatId: input.chat.id });
+      const entries = selectIndex(input.text, shut.size === 0 ? candidates : candidates.filter((c) => !shut.has(c.ref.slice(c.ref.indexOf(':') + 1))));
       const index = renderIndex(entries);
       shown = entries.map((e) => e.ref);
       if (index !== '') slots.memoryIndex = index;
@@ -2005,6 +2161,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (!generic) tools = [...(tools ?? []), CREATE_AGENT_TOOL];
     // Чтение больших файлов (5.4) — тоже всегда, а не только когда файл есть: набор инструментов — начало запроса (З10).
     if (!generic && options.files) tools = [...(tools ?? []), READ_FILE_TOOL, SEARCH_FILE_TOOL];
+    // Открыть закрытое части читателей (5.27) — тоже всегда.
+    if (!generic && memory) tools = [...(tools ?? []), RECALL_CLOSED_TOOL];
     // Задачи чата (6.43, Т07.29) — целиком в каждый запрос; пересказ идёт в дополнение. Инструмент — всегда, как и остальные.
     let written: readonly TaskWriting[] = [];
     if (!generic && options.tasks) {
@@ -2018,17 +2176,26 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
           for (const id of m.wholeFiles ?? []) noteRead(run, id, { whole: true });
           for (const id of m.closedFiles ?? []) run.reading.unreadable.add(id);
         }
-        slots.tasks = renderTasks(current.value, escaperOf(run.target));
-        written = shownWritings(current.value);
+        const hide = hidePlace(closed, run.recalled);
+        slots.tasks = renderTasks(current.value, escaperOf(run.target), hide);
+        written = shownWritings(current.value).filter((w) => hide(w.seq) === null);
         tools = [...(tools ?? []), TASK_TOOL];
       }
     }
     // База (5.10): инструменты и правила постоянны, меняющееся — заметками в конце запроса.
     if (options.agentBase && !generic) tools = [...(tools ?? []), ...BASE_TOOLS];
     const notes = options.agentBase
-      ? baseNotes(generic ? { proposals: [], untyped: [] } : await options.agentBase.context(run.owner, input.chat.id), input.about)
+      ? baseNotes(generic ? { proposals: [], untyped: [] } : openNotes(await options.agentBase.context(run.owner, input.chat.id), forbidden, closed), input.about)
       : '';
     if (notes !== '') slots.baseNotes = notes;
+    // Скиллы, открытые человеку (6.51, Т07.12). Инструмент — всегда, как и остальные; нет скиллов — нет и списка.
+    if (!generic && options.skills) {
+      const offers = await options.skills.offers(run.owner);
+      run.skills = skillSight(offers);
+      slots.skills = renderSkills(input.text, offers);
+      slots.skillTool = true;
+      tools = [...(tools ?? []), TAKE_SKILL_TOOL];
+    }
     if (tools) slots.tools = toolsText(tools.map((t) => t.name));
     // Подсказка агента — место agent сборщика, как данные человека (экранирование 3.12).
     if (run.agentPrompt !== null) slots.agent = run.agentPrompt;
@@ -2038,11 +2205,16 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const given = input.files.map((f) => `file:${f.fileId}`);
     if (given.length > 0) await noteSources(run, 'read', given);
     // Прежние сообщения запроса, сами, в пересказе и в задачах (Т05.50); заменённые ответы — если модели названо сделанное ими (6.48).
-    const doneBy = (input.attempts ?? []).filter((m) => doneCalls([m]).length > 0);
-    const held = [...doneBy.map((m) => [m.seq, m.seq] as const), ...(retold !== null ? retoldRanges(retold) : []), ...history.map((m) => [m.seq, m.seq] as const), ...taskRanges(written)];
+    const held = [
+      ...(retold !== null ? retoldRanges(retold) : []),
+      ...heldRanges(history[0]?.seq, input.page[0]?.seq ?? 0, generic ? closedParts(null, input.page) : closed),
+      ...taskRanges(written),
+      ...(input.attempts ?? []).filter((m) => doneCalls([m]).length > 0).map((m) => [m.seq, m.seq] as const),
+    ];
+    if (hasClosedLine(slots.tasks) || history.some((m) => hasClosedLine(m.text))) slots.closedNote = CLOSED_NOTE;
     // Есть закрытое кому-то из читателей — готовый ответ сверяется с ним, до того читателям он закрыт (Т05.46).
-    const forbidden = memory ? await memory.forbidden(run.owner, input.chat.id) : null;
     if (forbidden !== null) run.closedCheck = withTasks(checkMaterial({ forbidden, history, page: input.page, asked: input.text, summary: retold }), written);
+    if (forbidden !== null) unchecked.set(run.messageId, run);
     if (memory && !(await memory.noteRequest(run.owner, run.messageId, { held, check: forbidden !== null }))) throw new Error('опора ответа не записана');
     const built = buildRequest({
       target: { provider: run.target.provider, model: run.target.model },
@@ -2054,6 +2226,14 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     });
     run.tools = tools;
     return { system: built.system, messages: input.attempts === undefined ? built.messages : withNote(built.messages, input.attempts), cache: built.cache, ...(tools ? { tools } : {}) };
+  }
+
+  /** Заметки о базе без закрытого части читателей (5.27): предложения закрытых ответов и вещи, по которым ответы закрыты. */
+  function openNotes(context: Awaited<ReturnType<AgentBase['context']>>, forbidden: Forbidden | null, closed: ClosedParts | null): Awaited<ReturnType<AgentBase['context']>> {
+    if (closed === null) return context;
+    const answers = new Set(closed.answers.values());
+    const things = new Set([...closed.files, ...(forbidden?.sources ?? []).map((s) => s.id)]);
+    return { proposals: context.proposals.filter((p) => !answers.has(p.messageId) && !things.has(p.thing?.id ?? '')), untyped: context.untyped.filter((f) => !things.has(f.id)) };
   }
 
   /** Слова Системы о прежних попытках — в конец сообщения человека (6.48). Прежний запрос и непринятый текст не идут: тянули бы к старому. */
@@ -2158,6 +2338,11 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const agentPrompt = agent?.hasPrompt ? ok(await s.agentPrompt(actor, agent.id)) : null;
       const call = await models().open(actor, picked.target);
       await previousSaved(chat.id);
+      // Что закрыто читателям, сейчас не узнать — ответ не начинается, и в чат ничего не пишется (5.27).
+      await options.memory?.forbidden(actor, chat.id).catch((err: unknown) => {
+        console.error(`чат: закрытое читателям не прочиталось (${String(codeOf(err) ?? 'ошибка')})`);
+        throw new HttpError(503, { error: 'unavailable' });
+      });
       const page = ok(await s.readMessages(actor, chat.id, { limit: CHAT_LIMITS.historyMax }));
       const said: NewMessage = { role: 'person', status: 'done', parts: personParts };
       const reply: NewMessage = { role: 'agent', status: 'streaming', parts: [], responder };
@@ -2243,6 +2428,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const spent = new Promise<void>((r) => {
       markSpent = r;
     });
+    let markChecked = (): void => undefined;
+    const checked = new Promise<void>((r) => {
+      markChecked = r;
+    });
     const after = input.goOn?.after;
     const made = after?.made ?? attemptCalls(input.attempts ?? []);
     const run: Run = {
@@ -2282,6 +2471,12 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       yields: false,
       tasks: sightOf([]),
       taskCalls: 0,
+      closed: null,
+      closedFiles: new Map(),
+      recalled: new Set(),
+      recalls: 0,
+      lastSeq: 0,
+      skills: skillSight([]),
       requests: 1,
       reading: { read: new Map(), unreadable: new Set() },
       tools: undefined,
@@ -2303,6 +2498,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       markEnded: () => markEnded(),
       spent,
       markSpent: () => markSpent(),
+      checked,
+      markChecked: () => markChecked(),
       finalPatch: undefined,
       saving: undefined,
     };
@@ -2320,6 +2517,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     }).finally(() => {
       active.delete(p);
       run.markSpent();
+      checkOver(run);
     });
     active.add(p);
   }
@@ -2745,6 +2943,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       if ([before, after, around].filter((x) => x !== undefined).length > 1) badRequest('cursor');
       // Чтение переписки — по одному правилу с местом записи журнала (3.16): чужое и несуществующее — 404.
       const canSend = mayWrite(actor, await readableChat(actor, chatId));
+      const writing = canSend ? new Set<string>() : await beingWritten(chatId);
       const page = ok(
         await store().readMessages(actor, chatId, {
           limit,
@@ -2760,8 +2959,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const asks = attachedIds.length === 0 ? new Set<string>() : ((await options.files?.asks(actor, attachedIds)) ?? new Set<string>());
       const personal = canSend || attachedIds.length === 0 ? new Set<string>() : ((await options.files?.personalOf(attachedIds)) ?? new Set<string>());
       const proposals = (await options.agentBase?.ofMessages(actor, page.messages.filter((m) => m.role === 'agent').map((m) => m.id))) ?? new Map<string, Proposal[]>();
+      const skills = await options.skills?.shown(actor, page.messages.filter((m) => m.role === 'agent').map((m) => m.id));
       sendJson(res, 200, {
-        messages: page.messages.map((m) => messageJson(m, states, proposals, canSend, retryId, asks, personal)),
+        messages: page.messages.map((m) => messageJson(m.closed && writing.has(m.id) ? { ...m, status: 'streaming', errorReason: null } : m, states, proposals, canSend, retryId, asks, personal, skills?.get(m.id) ?? [])),
         canSend,
         nextBefore: page.nextBefore,
         ...(page.nextAfter !== undefined ? { nextAfter: page.nextAfter } : {}),
@@ -2795,6 +2995,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const asked = open ? (await readJson(req))['scope'] : (new URL(req.url ?? '', 'http://x').searchParams.get('scope') ?? undefined);
       const scope = OPEN_SCOPES.find((v) => v === (asked ?? 'one')) ?? badRequest('scope');
       const [chatId, messageId] = [op[1] ?? '', op[2] ?? ''];
+      // Ответ показан законченным раньше, чем записан (5.33): ждём его запись, иначе шов видит «ещё идёт» — «не найдено». Чужой не ждёт.
+      const run = unsaved.get(chatId);
+      if (run?.messageId === messageId && run.owner.id === actor.id) await previousSaved(chatId);
       return sendJson(res, 200, ok(await (open ? store().openAnswer(actor, chatId, messageId, scope) : store().closeAnswer(actor, chatId, messageId, scope))));
     }
 

@@ -16,8 +16,8 @@ describe('какие ответы закрыты (5.25, Т05.14, Т05.50)', () =
     expect(closedAnswers(answers, [], rule).map((x) => x.seq)).toEqual(seqs);
   });
 
-  it('обычным чатам цепочку включает 5.27', () => {
-    expect(CLOSING.shared).toBe('own');
+  it('у обычных чатов — цепочка (5.27)', () => {
+    expect(CLOSING.shared).toBe('chain');
   });
 
   it.each<ClosingRule>(['own', 'request', 'chain'])('без записи о запросе закрыт после закрытого при любом правиле; до него — нет (%s)', (rule) => {

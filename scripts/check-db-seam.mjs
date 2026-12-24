@@ -52,16 +52,23 @@ const SQL_PATTERNS = [
 
 export const looksLikeSql = (text) => SQL_PATTERNS.some((re) => re.test(text));
 
+/** Код самого шва и этой проверки не проверяется, поэтому и не читается. */
+const isExempt = (path) => path.startsWith(SEAM_DIR) || SELF.has(path);
+
+const PARSE_OPTIONS = { languageVersion: ts.ScriptTarget.Latest, jsDocParsingMode: ts.JSDocParsingMode.ParseNone };
+
 /** Нарушения шва в одном файле кода. path — путь от корня, source — текст. */
 export function codeViolations(path, source) {
-  if (path.startsWith(SEAM_DIR) || SELF.has(path)) return [];
-  const sf = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
+  if (isExempt(path)) return [];
+  // Весь репозиторий разбирается на каждом прогоне, поэтому без лишнего: JSDoc не разбираем (комментарии не
+  // проверяются), ссылки на родителя не проставляем вторым проходом — родитель передаётся при обходе (карточка 0.18).
+  const sf = ts.createSourceFile(path, source, PARSE_OPTIONS, false);
   const out = [];
   const at = (node) => `${path}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1}`;
   const checkSpec = (node, spec) => {
     if (isClientPackage(spec)) out.push(`${at(node)}: клиент базы «${spec}» вне ${SEAM_DIR} (к базе — только через @system/db)`);
   };
-  const visit = (node) => {
+  const visit = (node, parent) => {
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
       checkSpec(node, node.moduleSpecifier.text);
     } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) && ts.isStringLiteral(node.moduleReference.expression)) {
@@ -75,14 +82,14 @@ export function codeViolations(path, source) {
     let text = null;
     if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) text = node.text;
     else if (ts.isTemplateExpression(node)) text = [node.head.text, ...node.templateSpans.map((s) => s.literal.text)].join(' p ');
-    const isModuleSpec = node.parent && (ts.isImportDeclaration(node.parent) || ts.isExportDeclaration(node.parent) || ts.isExternalModuleReference(node.parent));
+    const isModuleSpec = parent && (ts.isImportDeclaration(parent) || ts.isExportDeclaration(parent) || ts.isExternalModuleReference(parent));
     if (text !== null && !isModuleSpec && looksLikeSql(text)) {
       out.push(`${at(node)}: строка SQL вне ${SEAM_DIR}: ${JSON.stringify(text.slice(0, 80))}`);
     }
     // У шаблона части уже проверены вместе; внутрь подстановок заходим.
-    ts.forEachChild(node, visit);
+    ts.forEachChild(node, (child) => visit(child, node));
   };
-  visit(sf);
+  visit(sf, undefined);
   return out;
 }
 
@@ -148,17 +155,19 @@ export function migrationViolations(path, source) {
   return out;
 }
 
-/** Все нарушения по списку файлов {path, read()}. */
+/** Все нарушения по списку файлов {path, read()}. read() вернул null — файла нет или он не читается: пропускается. */
 export function checkFiles(files) {
   const out = [];
   for (const f of files) {
-    if (migrationDir(f.path) !== undefined) {
-      out.push(...migrationViolations(f.path, f.read()));
-    } else if (f.path.endsWith('.sql') && !f.path.startsWith(SEAM_DIR)) {
-      out.push(`${f.path}: файл SQL вне ${SEAM_DIR}`);
-    } else if (CODE_EXT.test(f.path) && !f.path.endsWith('.d.ts') && !f.path.endsWith('.d.mts')) {
-      out.push(...codeViolations(f.path, f.read()));
-    }
+    const migration = migrationDir(f.path) !== undefined;
+    const sql = !migration && f.path.endsWith('.sql') && !f.path.startsWith(SEAM_DIR);
+    const code = CODE_EXT.test(f.path) && !isExempt(f.path) && !f.path.endsWith('.d.ts') && !f.path.endsWith('.d.mts');
+    if (!migration && !sql && !code) continue;
+    const source = f.read();
+    if (source === null) continue;
+    if (migration) out.push(...migrationViolations(f.path, source));
+    else if (sql) out.push(`${f.path}: файл SQL вне ${SEAM_DIR}`);
+    else out.push(...codeViolations(f.path, source));
   }
   return out;
 }
@@ -173,14 +182,18 @@ export function repoFiles(root) {
 }
 
 export function checkRepo(root) {
-  return checkFiles(repoFiles(root).filter((f) => {
-    try {
-      f.read();
-      return true;
-    } catch {
-      return false; // удалён в рабочей копии
-    }
-  }));
+  return checkFiles(
+    repoFiles(root).map(({ path, read }) => ({
+      path,
+      read: () => {
+        try {
+          return read();
+        } catch {
+          return null; // удалён в рабочей копии
+        }
+      },
+    })),
+  );
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

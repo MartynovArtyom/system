@@ -15,6 +15,9 @@ import { LIMIT_PERIODS, type LimitPeriod } from './llm-spend.js';
 import { advanceRead, NOTIFICATIONS_SYSTEM, UNREAD_SQL, type MessageEvent } from './notifications.js';
 import { historyFrom, isMasterSql, MAX_TITLE, opens, readsTranscript } from './things.js';
 
+/** На чей вопрос дан ответ m: последнее сообщение человека перед ним. Условие SQL. */
+export const ASKED_BY = `(SELECT p."authorId" FROM "chat_message" p WHERE p."chatId" = m."chatId" AND p."role" = 'person' AND p."seq" < m."seq" ORDER BY p."seq" DESC LIMIT 1)`;
+
 /** Версия формата содержимого сообщения. Новая часть или поле — новая версия миграцией в два шага (решение этапа 3). */
 export const MESSAGE_FORMAT_VERSION = 1;
 /**
@@ -288,6 +291,11 @@ export interface MessagePatch {
   readonly outcome?: unknown;
   /** Ответ закончился (done или error) на глазах: «прочитано» — той же транзакцией, иначе список чатов мигнёт непрочитанным (4.1). */
   readonly seen?: boolean;
+  /**
+   * Ответ закончился (done или error) не на глазах: уведомление — той же транзакцией (4.4), иначе остановка сервера между двумя
+   * записями оставит непрочитанный ответ без уведомления. С остановленным и идущим не делает ничего.
+   */
+  readonly notify?: boolean;
 }
 
 /**
@@ -1534,6 +1542,13 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         );
         const saved = r.rows[0] as MessageRow;
         if (patch.seen === true && ended(nextStatus)) await advanceRead(client, chatId, actor.id, Number(saved.seq));
+        if (patch.notify === true && saved.role === 'agent' && ended(nextStatus)) {
+          await client.query(
+            `INSERT INTO "notification" ("recipientId", "kind", "code", "chatId", "messageId") VALUES ($1, 'answer', $2, $3, $4)
+             ON CONFLICT ("messageId") DO NOTHING`,
+            [actor.id, nextStatus === 'done' ? 'answer.ready' : 'answer.failed', chatId, messageId],
+          );
+        }
         return { ok: true, value: saved };
       });
       if (!updated.ok) return updated;

@@ -17,8 +17,10 @@ import { createCategories, type Categories } from './categories.js';
 import { isUuid as isUuidText, likePattern, type FieldChange, type Journal, type JournalActor, type JournalRecord } from './journal.js';
 import { cleanShareEmail } from './llm-connections.js';
 import { searchWords } from './search-words.js';
+import { keepVersion } from './skill-versions.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
 import { withPersonalSubtypes } from './types.js';
+import { forgetReaders, rememberReaders } from './version-readers.js';
 
 export const THING_KINDS = ['record', 'file', 'chat', 'project', 'process', 'skill', 'artifact', 'agent'] as const;
 export type ThingKind = (typeof THING_KINDS)[number];
@@ -94,6 +96,8 @@ export interface ThingStep<E extends string = never> {
   readonly gate?: (client: pg.PoolClient, plan: ThingPlan) => Promise<E | null>;
   readonly done?: (client: pg.PoolClient, thingId: string) => Promise<void>;
   readonly entry?: Partial<Pick<JournalRecord, 'action' | 'via' | 'place' | 'change'>>;
+  /** Скилл: правка возвращает текст этой версии (6.3). */
+  readonly restoredFrom?: number;
 }
 
 /** Те же create и update с шагом: зовут швы предложений (agent-base.ts), свойств и скиллов, наружу пакета не выходит. */
@@ -205,11 +209,22 @@ export function cleanIds(v: unknown): string[] | null {
   return [...new Set(v.map((x) => x.toLowerCase()))];
 }
 
+/** Личный скилл: закрыт от всех, кого хозяин не назвал сам, — и от Мастера (Т07.57). */
+export const isPersonalSkill = (t: { readonly kind: ThingKind; readonly visibility: ThingVisibility }): boolean => t.kind === 'skill' && t.visibility === 'personal';
+
+/**
+ * Открывает ли Мастер вещь как Мастер: всё, кроме чужого личного скилла (Т07.57, слова владельца 24.12). Единственное место:
+ * доступ к скиллу после срабатывания Системы добавится условием сюда. Проверки Системы человека не имеют и сюда не ходят.
+ */
+export function masterOpens(t: string, master: string): string {
+  return `(${master} AND NOT (${t}."kind" = 'skill' AND ${t}."visibility" = 'personal'))`;
+}
+
 /**
  * Правило «кто открывает вещь» (ТЗ рев. 536: Т16.24, Т16.31, Т16.38, Т16.39, Т11.20; уточнение тимлида в #125,
  * комментарий 7699443350) — единственное место. Человек $viewer открывает вещь t, если:
  *   — «личное по происхождению» (флаг Системы): только автор; Мастер и все остальные — нет;
- *   — personal (поставил человек): автор, тот, с кем поделились, Мастер; роль по категории не действует (Т16.24);
+ *   — personal (поставил человек): автор, тот, с кем поделились, Мастер (кроме скилла, Т07.57); роль по категории не действует (Т16.24);
  *   — hidden и public: автор, тот, с кем поделились, тот, чьей роли открыта хотя бы одна категория вещи или
  *     любой её предок по дереву (Т16.31), Мастер ($master = true).
  *   — «публичный» чат без категории, рождённый личным и открытый автором с подтверждением (5.15), — все (Т05.38). Стоит
@@ -232,7 +247,7 @@ export function opensKept(t: string, viewer: string, master: string): string {
     ${t}."authorId" = ${viewer}
     OR (NOT ${t}."personalOrigin" AND NOT ${t}."system" AND (
       EXISTS (SELECT 1 FROM "thing_access" a WHERE a."thingId" = ${t}."id" AND a."userId" = ${viewer})
-      OR ${master}
+      OR ${masterOpens(t, master)}
       OR (${t}."visibility" = 'public' AND ${t}."kind" = 'chat' AND EXISTS (SELECT 1 FROM "chat" pc WHERE pc."id" = ${t}."id" AND pc."personal")
         AND NOT EXISTS (SELECT 1 FROM "thing_category" pt WHERE pt."thingId" = ${t}."id"))
       OR (${t}."visibility" <> 'personal' AND EXISTS (
@@ -280,7 +295,7 @@ export function historyFrom(c: string, viewer: string): string {
 export function grants(t: string, viewer: string, master: string): string {
   return `(NOT ${t}."personalOrigin" AND NOT ${t}."system" AND ${t}."deletedAt" IS NULL AND (
     ${t}."authorId" = ${viewer}
-    OR ${master}
+    OR ${masterOpens(t, master)}
     OR (${t}."visibility" <> 'personal' AND EXISTS (
       WITH RECURSIVE up(id) AS (
         SELECT tc."categoryId" FROM "thing_category" tc WHERE tc."thingId" = ${t}."id"
@@ -403,12 +418,16 @@ export function moved(tree: CategoryTree, before: Place & { readonly personalOri
   return { categoryIds: now, visibility: given?.visibility ?? before.visibility, visibilityFrom: given?.from ?? before.visibilityFrom };
 }
 
+/** Распоряжается ли человек вещью: автор и Мастер. Личным скиллом — только автор: поделились с Мастером, он читает, как все. */
+export const ownsAs = (master: boolean, personId: string, t: { readonly authorId: string; readonly kind: ThingKind; readonly visibility: ThingVisibility }): boolean =>
+  t.authorId === personId || (master && !isPersonalSkill(t));
+
 /**
  * Вправе ли человек расширять круг видящих вещь (Т16.32): автор, Мастер и роль с правом присваивать, которой открыта одна
  * из её категорий.
  */
-export function mayWiden(access: Access, tree: CategoryTree, thing: Place & { readonly authorId: string }): boolean {
-  if (access.master || thing.authorId === access.personId) return true;
+export function mayWiden(access: Access, tree: CategoryTree, thing: Place & { readonly authorId: string; readonly kind: ThingKind }): boolean {
+  if (ownsAs(access.master, access.personId, thing)) return true;
   return access.assignCategories && access.roleId !== null && thing.visibility !== 'personal' && tree.rolesOpening(thing.categoryIds).has(access.roleId);
 }
 
@@ -468,6 +487,11 @@ export async function giveAccess(
 }
 
 export const journalNames = (tree: CategoryTree, ids: readonly string[]): string[] => ids.map((id) => tree.journalName(id)).sort();
+
+/** Номер последней правки скилла; ни одной — 0. */
+async function skillRevision(q: pg.PoolClient, thingId: string): Promise<number> {
+  return (await q.query<{ revision: number }>('SELECT "revision" FROM "skill" WHERE "id" = $1', [thingId])).rows[0]?.revision ?? 0;
+}
 
 /** Следующий номер правки скилла; у созданного до 6.1 строки ещё нет. */
 export async function bumpSkill(q: pg.PoolClient, thingId: string): Promise<void> {
@@ -544,6 +568,9 @@ async function nameTaken(client: pg.PoolClient, kind: ThingKind, ownerId: string
   return taken.has(nameKey(title)) ? freeName(title, taken) : null;
 }
 
+/** Открывает ли скилл человек u (Т10.31): тем же правилом, что и всё остальное. */
+const READER_OPENS = opens('t', 'u."id"', 'EXISTS (SELECT 1 FROM "installation" i WHERE i."masterUserId" = u."id")');
+
 export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKeys): Things & SteppedThings {
   async function inTransaction<T>(work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
     const client = await pool.connect();
@@ -592,7 +619,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     const row = await lookup(q, actor.id, id, true);
     if (row === null) return { ok: false, error: 'not-found' };
     if (!row.open) return { ok: false, error: 'forbidden' };
-    if (row.authorId !== actor.id && !(await isMaster(q, actor.id))) return { ok: false, error: 'forbidden' };
+    if (!ownsAs(await isMaster(q, actor.id), actor.id, row)) return { ok: false, error: 'forbidden' };
     return { ok: true, value: row };
   }
 
@@ -644,6 +671,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       if (id === undefined) throw new Error('вещь: база не вернула id');
       await setCategories(client, id, all);
       await step.done?.(client, id);
+      if (kind === 'skill') await keepVersion(client, journal, actor, id, READER_OPENS, null);
       await journal.record({
         action: 'thing.created',
         person: person(actor),
@@ -651,7 +679,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         ...step.entry,
         change: {
           kind: { after: kind },
-          title: { after: title },
+          title: { after: isPersonalSkill({ kind, visibility }) ? 'set' : title },
           visibility: { after: visibility },
           categories: { after: journalNames(tree, all) },
           ...step.entry?.change,
@@ -684,7 +712,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       if (before === null) return { ok: false, error: 'not-found' };
       if (!before.open) return { ok: false, error: 'forbidden' };
       const { access, tree } = await eyes(client, actor.id);
-      const owner = before.authorId === actor.id || access.master;
+      const owner = ownsAs(access.master, actor.id, before);
       if (!owner && (title !== undefined || visibility !== undefined || categoryIds === undefined)) return { ok: false, error: 'forbidden' };
       if (title !== undefined && title !== before.title) {
         // Место — у хозяина вещи, а не у того, кто переименовывает.
@@ -714,6 +742,9 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         }
         if (added.length > 0 || removed.length > 0) change['categories'] = { before: journalNames(tree, was), after: journalNames(tree, now) };
       }
+      // «Личное» скиллу ставит только автор: иначе Мастер закрыл бы чужой скилл и от себя (Т07.57).
+      const shut = isPersonalSkill({ kind: before.kind, visibility: next.visibility });
+      if (shut && before.authorId !== actor.id && !isPersonalSkill(before)) return { ok: false, error: 'forbidden' };
       const stopped = await step.gate?.(client, {
         thingId: before.id,
         personalOrigin: before.personalOrigin,
@@ -723,6 +754,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         tree,
       });
       if (stopped != null) return { ok: false, error: stopped };
+      if (before.kind === 'skill') await rememberReaders(client, before.id, await skillRevision(client, before.id), opens);
       if (change['categories'] !== undefined) await setCategories(client, before.id, now);
       if (nameSealed !== null && before.bornPersonal) {
         // Открытый чат назван и в списке вещей; у закрытого название есть только шифротекстом (5.15).
@@ -735,7 +767,8 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         change['title'] = { after: 'replaced' };
       } else if (title !== undefined && title !== before.title) {
         await client.query('UPDATE "thing" SET "title" = $2 WHERE "id" = $1', [before.id, title]);
-        change['title'] = { before: before.title, after: title };
+        // Журнал читает Мастер: имени, которое скилл носит личным, в нём нет.
+        change['title'] = { ...(isPersonalSkill(before) ? {} : { before: before.title }), after: shut ? 'replaced' : title };
         // Слова файла — название вместе с текстом (5.6): новое имя находится сразу, прежнее больше не находится.
         await client.query(`UPDATE "file_text" SET "words" = ${searchWords(`$2::text || ' ' || "text"`)} WHERE "id" = $1 AND "words" IS NOT NULL`, [before.id, title]);
         // Имя скилла правят и здесь: номер правки растёт, каким бы адресом его ни сменили (Т09.72).
@@ -746,6 +779,12 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         if (next.visibility !== before.visibility) change['visibility'] = { before: before.visibility, after: next.visibility };
       }
       await step.done?.(client, before.id);
+      if (before.kind === 'skill') {
+        const version = await keepVersion(client, journal, actor, before.id, READER_OPENS, step.restoredFrom ?? null);
+        if (version !== null) change['version'] = { after: version };
+        if (step.restoredFrom !== undefined) change['restored-from'] = { after: step.restoredFrom };
+        await forgetReaders(client, opens, before.id);
+      }
       if (Object.keys(change).length > 0 || step.entry !== undefined) {
         await journal.record({ action: 'thing.changed', person: person(actor), object: { type: 'thing', id: before.id }, ...step.entry, change: { ...change, ...step.entry?.change } });
       }
@@ -838,7 +877,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         const row = await lookup(client, actor.id, id, true);
         if (row === null) return { ok: false, error: 'not-found' };
         const master = await isMaster(client, actor.id);
-        const owner = row.authorId === actor.id || master;
+        const owner = ownsAs(master, actor.id, row);
         if (!owner) {
           const may = await client.query<{ grants: boolean }>(`SELECT ${grants('t', '$2', '$3')} AS "grants" FROM "thing" t WHERE t."id" = $1`, [row.id, actor.id, master]);
           if (may.rows[0]?.grants !== true) return { ok: false, error: 'forbidden' };
@@ -865,6 +904,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
             object: { type: 'thing', id: row.id },
             change: { 'shared-with': { before: email }, ...(access.requestId === null ? {} : { request: { before: access.requestId } }) },
           });
+          await forgetReaders(client, opens, row.id);
         }
         // Забрали у последнего: чат сам личным не становится, автору предлагают вернуть «личное» (Т05.31). «Публичный» открыт и без доступов.
         const last = row.bornPersonal && row.authorId === actor.id && row.visibility === 'hidden';

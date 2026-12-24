@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { useApp } from './app-context';
+import { focusSearch, KNOWLEDGE_PATH } from './base-model';
 import type { Key } from './i18n';
 import { Link } from './link';
 import { NotificationsButton, NotificationsPanel } from './notifications';
@@ -10,7 +11,7 @@ export { Link };
 
 /**
  * Коридор слева (UX «Общие элементы»): «Домой», «Уведомления» со счётчиком (карточка 4.2), закреплённое вами,
- * «Настройки». Поиска пока нет.
+ * «Настройки». «Поиск» (карточка 5.12) — та же страница, что «База знаний», с курсором в поле.
  */
 function Corridor(): ReactNode {
   const { tr, tiles, brand } = useApp();
@@ -20,6 +21,9 @@ function Corridor(): ReactNode {
       {brand.logo && <img className="brand-logo" src={brand.logo} alt={tr('logoAlt')} data-testid="brand-logo" />}
       <Link to="/home" className="corridor-home" testId="nav-home">
         {tr('home')}
+      </Link>
+      <Link to={KNOWLEDGE_PATH} testId="nav-search" onGo={focusSearch}>
+        {tr('search')}
       </Link>
       <NotificationsButton testId="nav-notifications" />
       {pinned.length > 0 && (
@@ -46,7 +50,7 @@ function Corridor(): ReactNode {
 /**
  * Коридор на телефоне (Э99): нижняя полоса из четырёх пунктов — Домой, Закреплённое, Поиск, Уведомления.
  * «Комп» в полосе нет, он внутри кабинета. «Закреплённое» открывает список снизу на пол-экрана.
- * «Уведомления» открывают центр уведомлений (Э22, карточка 4.2); поиск пока ведёт на честную заглушку.
+ * «Уведомления» открывают центр уведомлений (Э22, карточка 4.2), «Поиск» — базу знаний с курсором в поле (5.12).
  * На широком экране полоса скрыта стилями, на узком скрыт коридор слева.
  */
 function MobileNav(): ReactNode {
@@ -107,7 +111,7 @@ function MobileNav(): ReactNode {
         <button type="button" aria-expanded={sheet} data-testid="mobile-nav-pinned" onClick={() => setSheet((v) => !v)}>
           {tr('pinned')}
         </button>
-        <Link to="/stub/search" testId="mobile-nav-search">
+        <Link to={KNOWLEDGE_PATH} testId="mobile-nav-search" onGo={focusSearch}>
           {tr('search')}
         </Link>
         <NotificationsButton testId="mobile-nav-notifications" />
