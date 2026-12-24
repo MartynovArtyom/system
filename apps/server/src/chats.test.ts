@@ -3745,6 +3745,7 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
       },
       states: async (a, ids) => new Map(ids.filter((id) => known.has(id) && !(a.id === 'bob' && closedToBob.has(id))).map((id) => [id, id === F1 ? ('ready' as const) : ('processing' as const)])),
       personalOf: async (ids) => new Set(ids.filter((id) => id === F1 && known.has(id))),
+      ownPersonal: async (actor, ids) => new Set(ids.filter((id) => id === F1 && known.has(id) && actor.id === 'alice')),
       asks: async (a, ids) => new Set(ids.filter((id) => a.id === 'alice' && id === F1 && known.has(id))),
       caught: async (parts) => new Set(parts.map((p) => p.fileId).filter((id) => caught.has(id))),
       // Проверка (5.8): до её конца содержимое не спрашивается.
@@ -3787,7 +3788,7 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
       ].join('\n\n'),
     );
     const mine = must((await listed(chatId)).find((m) => m.role === 'person'));
-    expect(mine.parts).toEqual([{ ...known.get(F1), state: 'ready', ask: true }, { ...known.get(F2), state: 'processing' }, { type: 'text', text: 'Сколько?' }]);
+    expect(mine.parts).toEqual([{ ...known.get(F1), state: 'ready', ask: true, personal: true }, { ...known.get(F2), state: 'processing' }, { type: 'text', text: 'Сколько?' }]);
     expect(waited).toEqual([[F1, F2]]);
     expect(checkedBefore).toBe(0);
   });
@@ -3917,7 +3918,7 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     models.limit = { amount: 0, period: 'day' };
     const chatId = await newChat();
     expect((await sendFiles(chatId, { text: 'x', files: [F1] })).status).toBe(202);
-    expect(must((await listed(chatId)).find((m) => m.role === 'person')).parts[0]).toEqual({ ...known.get(F1), state: 'ready', ask: true });
+    expect(must((await listed(chatId)).find((m) => m.role === 'person')).parts[0]).toEqual({ ...known.get(F1), state: 'ready', ask: true, personal: true });
     expect(models.requests).toEqual([]);
   });
 
@@ -4746,6 +4747,7 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
       caught: async (parts) => new Set(parts.map((p) => p.fileId).filter((id) => blocked.has(id))),
       asks: async () => new Set(),
       personalOf: async () => new Set(),
+      ownPersonal: async () => new Set(),
       checked: async () => undefined,
     };
     async function start(extra: { answerChecks?: AnswerCheck[]; showDrafts?: boolean; notifications?: Notifications; now?: () => number; memory?: Memory; tasks?: undefined } = {}): Promise<void> {

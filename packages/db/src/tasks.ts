@@ -6,7 +6,7 @@ import { closedToReader } from './answer-sources.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { decodeContent, openTranscripts } from './chats.js';
 import { KeysUnavailableError, openSealedNames, type PersonalKeys } from './personal-key.js';
-import { historyFrom } from './things.js';
+import { historyFrom, isMasterSql, opens, sealedName, sharedPersonal } from './things.js';
 import { acceptClosed, applyTaskChanges, duringAnswer, namedTasks, TaskRefused, untilAccepted, withRead, bindSkill, type TaskRead, type TaskDoc, type TaskRefusal, type TaskStatus, type TaskWriting, type NodeSkill } from './task-rules.js';
 
 import { editedPlaces, EditMalformed, editReason, editToChanges, viewTask, withoutClosed, type EditReason, type MaterialFiles, type TaskReader, type TaskView } from './task-view.js';
@@ -255,14 +255,16 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     }
   }
 
-  /** Имена материалов. Имя личного файла открывается только владельцу: чужому такой материал закрыт целиком. */
-  async function filesOf(chat: OwnChat, reader: TaskReader, tasks: readonly ChatTask[]): Promise<MaterialFiles> {
+  /** Имена материалов. Имя личного файла открывается только владельцу: чужому такой материал закрыт целиком. Открытый через «поделиться» (5.26) виден в плане тому, кто открывает сам файл. */
+  async function filesOf(viewerId: string, chat: OwnChat, reader: TaskReader, tasks: readonly ChatTask[]): Promise<MaterialFiles> {
     const ids = [...new Set(tasks.flatMap((t) => t.doc.given.materials.map((m) => m.fileId)))];
     if (ids.length === 0) return new Map();
     const r = await pool.query<{ id: string; title: string; personal: boolean; nameSealed: Buffer | null }>(
-      'SELECT f."id", t."title", t."personalOrigin" AS "personal", f."nameSealed" FROM "file" f JOIN "thing" t ON t."id" = f."id" WHERE f."id" = ANY($1::uuid[]) AND f."chatId" = $2 AND t."deletedAt" IS NULL AND ($3 OR f."state" = \'ready\')',
+      `SELECT f."id", t."title", (t."personalOrigin" OR (${sharedPersonal('t', 'f')} AND NOT ${opens('t', '$4::uuid', isMasterSql('$4::uuid'))})) AS "personal", ${sealedName('t', 'f')} AS "nameSealed"
+         FROM "file" f JOIN "thing" t ON t."id" = f."id"
+        WHERE f."id" = ANY($1::uuid[]) AND f."chatId" = $2 AND t."deletedAt" IS NULL AND ($3 OR f."state" = 'ready')`,
       // Не проверенный и пойманный файл другому не виден и в плане (5.8, Т17.24): у него это закрытый материал.
-      [ids, chat.id, reader.owner],
+      [ids, chat.id, reader.owner, viewerId],
     );
     const names = reader.owner ? await openSealedNames(keys, chat.ownerId, r.rows.flatMap((x) => (x.nameSealed !== null ? [{ id: x.id, sealed: x.nameSealed }] : []))) : new Map<string, string>();
     return new Map(r.rows.map((x) => [x.id, { name: names.get(x.id) ?? (x.nameSealed === null ? x.title : ''), personal: x.personal }]));
@@ -309,7 +311,7 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         [chat.id, before ?? null, FINISHED_PAGE + 1],
       );
       const all = (await rowsToTasks(chat, [...open, ...done.rows.slice(0, FINISHED_PAGE)])).filter((t) => visible(reader, t));
-      const files = await filesOf(chat, reader, all);
+      const files = await filesOf(actor.id, chat, reader, all);
       const waiting = await waitingFor(chat, reader, all);
       const shown = all.map((t) => viewTask(t, reader, files, waiting.has(t.number)));
       return {
@@ -331,7 +333,7 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       if (reader === null) return { ok: true, value: null, canEdit: false };
       const r = await pool.query<TaskRow>(`SELECT ${COLUMNS} FROM "chat_task" WHERE "chatId" = $1 AND "number" = $2::int`, [chat.id, number]);
       const [task] = (await rowsToTasks(chat, r.rows)).filter((t) => visible(reader, t));
-      return { ok: true, value: task ? viewTask(task, reader, await filesOf(chat, reader, [task]), (await waitingFor(chat, reader, [task])).has(number)) : null, canEdit: reader.owner };
+      return { ok: true, value: task ? viewTask(task, reader, await filesOf(actor.id, chat, reader, [task]), (await waitingFor(chat, reader, [task])).has(number)) : null, canEdit: reader.owner };
     },
 
     async edit(actor, chatId, number, version, raw) {
@@ -339,7 +341,7 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       if (!chat) return { ok: false, error: 'not-found' };
       const load = async (): Promise<TaskRow | undefined> => (await pool.query<TaskRow>(`SELECT ${COLUMNS} FROM "chat_task" WHERE "chatId" = $1 AND "number" = $2::int`, [chat.id, number])).rows[0];
       const own: TaskReader = { owner: true, readsFrom: 1, shut: await shutFor(actor.id, chat.id) };
-      const show = async (t: ChatTask): Promise<TaskView> => viewTask(t, own, await filesOf(chat, own, [t]), (await waitingFor(chat, own, [t])).has(number));
+      const show = async (t: ChatTask): Promise<TaskView> => viewTask(t, own, await filesOf(actor.id, chat, own, [t]), (await waitingFor(chat, own, [t])).has(number));
       const changed = async (row: TaskRow): Promise<TaskEditResult> => ({ ok: false, error: 'changed', value: await show((await rowsToTasks(chat, [row]))[0] as ChatTask) });
       const row = await load();
       if (!row) return { ok: false, error: 'not-found' };

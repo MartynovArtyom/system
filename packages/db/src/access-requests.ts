@@ -7,7 +7,7 @@ import { answerRequest, type AccessAnswer } from './access-answer.js';
 import { decodeCursor, encodeCursor } from './cursor.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { notifySystem } from './notifications.js';
-import { grants, opens, titleVisible, type ThingKind } from './things.js';
+import { answersRequests, opens, titleVisible, type ThingKind } from './things.js';
 
 /** Новых запросов на человека в час (предел исполнителя: в ТЗ числа нет). */
 export const ACCESS_REQUESTS_PER_HOUR = 20;
@@ -106,7 +106,7 @@ interface RequestRow {
 const MASTER = (viewer: string): string => `EXISTS (SELECT 1 FROM "installation" i WHERE i."masterUserId" = ${viewer})`;
 const VIEWER = '$1::uuid';
 const OPENS = opens('t', VIEWER, MASTER(VIEWER));
-const GRANTS = grants('t', VIEWER, MASTER(VIEWER));
+const GRANTS = answersRequests('t', VIEWER, MASTER(VIEWER));
 const AT = `to_char(r."createdAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 
 /** Запрос глазами $1. */
@@ -211,7 +211,7 @@ export function createAccessRequests(pool: pg.Pool, journal: Journal): AccessReq
         const id = (made.rows[0] as { id: string }).id;
         // Порядок по id: два запроса одним и тем же людям не возьмут их замки навстречу друг другу.
         const answerers = await client.query<PersonRef>(
-          `SELECT u."id", u."email" FROM "user" u CROSS JOIN "thing" t WHERE t."id" = $1 AND ${grants('t', 'u."id"', MASTER('u."id"'))} ORDER BY u."id"`,
+          `SELECT u."id", u."email" FROM "user" u CROSS JOIN "thing" t WHERE t."id" = $1 AND ${answersRequests('t', 'u."id"', MASTER('u."id"'))} ORDER BY u."id"`,
           [thing.id],
         );
         for (const to of answerers.rows) {
@@ -258,8 +258,8 @@ export function createAccessRequests(pool: pg.Pool, journal: Journal): AccessReq
       return inTransaction(async (client): Promise<AccessRequestResult<AccessRequest>> => {
         await lockAccess(client, 'use');
         // Замки — в том же порядке, что у запроса и «поделиться»: сначала вещь, потом запрос.
-        const thing = await client.query<{ id: string; kind: ThingKind; title: string; grants: boolean; own: boolean }>(
-          `SELECT t."id", t."kind", t."title", ${GRANTS} AS "grants", r."requesterId" = $1 AS "own"
+        const thing = await client.query<{ id: string; kind: ThingKind; title: string; grants: boolean; own: boolean; personalOrigin: boolean }>(
+          `SELECT t."id", t."kind", t."title", t."personalOrigin", ${GRANTS} AS "grants", r."requesterId" = $1 AS "own"
            FROM "access_request" r JOIN "thing" t ON t."id" = r."thingId" WHERE r."id" = $2 FOR UPDATE OF t`,
           [actor.id, id],
         );
@@ -276,6 +276,8 @@ export function createAccessRequests(pool: pg.Pool, journal: Journal): AccessReq
         if (request.state !== 'open') {
           return { ok: false, error: 'already-decided', request: (await find(client, actor.id, id)) as AccessRequest };
         }
+        // Личный файл открывают только с подтверждением: доступ по запросу даёт personal-files.ts (Т16.65, Т16.69).
+        if (answer === 'granted' && t.personalOrigin) return FORBIDDEN;
         await answerRequest(client, journal, actor, t, { id, title: request.title, requester: { id: request.requesterId, email: request.email } }, answer);
         return { ok: true, value: (await find(client, actor.id, id)) as AccessRequest };
       });

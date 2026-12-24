@@ -14,7 +14,7 @@ import { FILE_TYPES, SUBTYPED, loadSubtypes, recognizeSubtype, withPersonalSubty
 import { isUuid, likePattern } from './journal.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
 import { QUERY_LIMITS, queryWords, searchWords, snippetAt, textMatcher, type QueryWord } from './search-words.js';
-import { isThingKind, opens, titleVisible, type ThingKind, type ThingVisibility } from './things.js';
+import { isThingKind, opens, sealedName, sharedPersonal, titleVisible, type ThingKind, type ThingVisibility } from './things.js';
 
 /** Пределы (выбор разработчика, приняты в #268 7947833253; не строки ТЗ). */
 export const BASE_LIMITS = {
@@ -176,12 +176,12 @@ interface Row {
 }
 
 /** Название этой вещи в базе не лежит открыто. */
-const HIDDEN_TITLE = `(f."nameSealed" IS NOT NULL OR (t."personalOrigin" AND coalesce(ch."personal", false)))`;
+const HIDDEN_TITLE = `(t."personalOrigin" AND NOT t."titleOpen" AND (f."nameSealed" IS NOT NULL OR coalesce(ch."personal", false)))`;
 const COLUMNS = `t."id", t."kind", t."title", t."authorId", au."email", t."type", t."subtype", t."visibility", t."createdAt",
   ${MICROS('t')}::text AS "at",
   ARRAY(SELECT tc."categoryId"::text FROM "thing_category" tc WHERE tc."thingId" = t."id" ORDER BY tc."categoryId") AS "categoryIds",
   f."mime", f."sizeBytes"::text AS "sizeBytes", f."source",
-  coalesce(f."nameSealed", ch."titleSealed") AS "sealed",
+  coalesce(${sealedName('t', 'f')}, ch."titleSealed") AS "sealed",
   ${HIDDEN_TITLE} AS "hidden"`;
 const JOINS = `JOIN "user" au ON au."id" = t."authorId" LEFT JOIN "file" f ON f."id" = t."id" LEFT JOIN "chat" ch ON ch."id" = t."id"`;
 
@@ -287,7 +287,8 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
     const part = q.normalize('NFC').toLowerCase();
     const left: { row: Row; name: string }[] = [];
     for (const row of rows) {
-      const name = names.get(row.id);
+      // У открытого через «поделиться» имя лежит открыто, а текст — нет: по словам внутри его находит только автор (5.26).
+      const name = row.hidden ? names.get(row.id) : row.title;
       if (name === undefined) continue;
       if (name.normalize('NFC').toLowerCase().includes(part) || matcher.all(name.normalize('NFC'))) found.push({ row, title: name, rank: 1, snippet: null });
       else if (row.kind === 'file') left.push({ row, name });
@@ -458,7 +459,7 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
         own = (
           await client.query<Row>(
             `SELECT ${COLUMNS}, true AS "open", 0 AS "rank" FROM "thing" t ${JOINS}
-              WHERE ${again.join(' AND ')} AND t."authorId" = $1 AND ${HIDDEN_TITLE} AND coalesce(f."nameSealed", ch."titleSealed") IS NOT NULL
+              WHERE ${again.join(' AND ')} AND t."authorId" = $1 AND ((${HIDDEN_TITLE} AND coalesce(f."nameSealed", ch."titleSealed") IS NOT NULL) OR ${sharedPersonal('t', 'f')} OR t."titleOpen")
                 AND ${opens('t', '$1', '$2')}
               ORDER BY t."createdAt" DESC, t."id" LIMIT ${BASE_LIMITS.personalThings}`,
             mine,
@@ -513,7 +514,8 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
     } else {
       const scan = await scanPersonal(viewerId, own, q, words, stems);
       personal = scan.state;
-      const mine = scan.found.map((f) => thingHit({ ...f, personal: true })).filter((h) => start === null || order(start, h) < 0);
+      const listed = new Set(rows.map((r) => r.id));
+      const mine = scan.found.filter((f) => !listed.has(f.row.id)).map((f) => thingHit({ ...f, personal: true })).filter((h) => start === null || order(start, h) < 0);
       const messages = await scanMessages(pool, keys, spots, matcher, limit + 1);
       if (messages.locked) personal = 'locked';
       else if (messages.stoppedAt !== null && personal === 'ok') personal = 'partial';

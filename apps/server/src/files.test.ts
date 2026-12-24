@@ -176,7 +176,7 @@ class FakeFiles implements Files {
   }
   async register(actor: JournalActor, ticket: UploadTicket, stored: { sizeBytes: number; mime: string }): Promise<FileResult<StoredFile>> {
     if (this.registerFails) throw this.registerFails;
-    const file: StoredFile = { id: ticket.id, name: ticket.name, authorId: actor.id, source: ticket.chatId === null ? 'base-upload' : 'chat-upload', chatId: ticket.chatId, ...stored, state: 'checking', personal: ticket.key !== null, ask: ticket.key !== null, createdAt: new Date() };
+    const file: StoredFile = { id: ticket.id, name: ticket.name, authorId: actor.id, source: ticket.chatId === null ? 'base-upload' : 'chat-upload', chatId: ticket.chatId, ...stored, state: 'checking', personal: ticket.key !== null, canMakePersonal: false, titleForAll: false, ask: ticket.key !== null, createdAt: new Date() };
     this.rows.set(file.id, { file, key: ticket.key });
     return { ok: true, value: file };
   }
@@ -205,6 +205,9 @@ class FakeFiles implements Files {
   }
   async statesFor(actor: JournalActor, ids: readonly string[]): Promise<Map<string, StoredFile['state']>> {
     return actor.id === 'alice' ? this.statesOf(ids.filter((id) => !this.deleted.has(id))) : new Map();
+  }
+  async ownPersonal(_actor: JournalActor, ids: readonly string[]): Promise<ReadonlySet<string>> {
+    return this.personalOf(ids);
   }
   async personalOf(ids: readonly string[]): Promise<ReadonlySet<string>> {
     return new Set(ids.filter((id) => this.rows.get(id)?.file.personal === true));

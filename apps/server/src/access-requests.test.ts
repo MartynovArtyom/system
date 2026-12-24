@@ -2,7 +2,7 @@
 // Права, пределы и гонки проверяются на настоящей базе в packages/db (access-requests.integration.test.ts).
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { AccessRequests, Auth, People, Things } from '@system/db';
+import type { AccessRequests, Auth, People, PersonalFiles, Things } from '@system/db';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
 import { createRoutes } from './routes.js';
@@ -34,6 +34,7 @@ describe('адреса запросов доступа', () => {
   let calls: unknown[][];
   let answer: unknown;
   let thing: unknown;
+  let grant: unknown;
 
   async function listen(withSeam = true): Promise<void> {
     const requests = new Proxy({} as AccessRequests, {
@@ -42,9 +43,10 @@ describe('адреса запросов доступа', () => {
         return answer;
       },
     });
+    const personalFiles = { grant: async (...args: unknown[]) => (grant === null ? null : (calls.push(['grant', ...args]), grant)) } as unknown as PersonalFiles;
     const things = new Proxy({} as Things, { get: () => async () => thing });
     server = createServer(
-      createHandler(SHA, async () => true, createRoutes({ auth, people: {} as People, webRoot: '/nonexistent', things, ...(withSeam ? { accessRequests: requests } : {}) })),
+      createHandler(SHA, async () => true, createRoutes({ auth, people: {} as People, webRoot: '/nonexistent', things, ...(withSeam ? { accessRequests: requests, personalFiles } : {}) })),
     );
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -53,12 +55,13 @@ describe('адреса запросов доступа', () => {
     calls = [];
     answer = { ok: true, value: REQUEST };
     thing = { ok: false, error: 'forbidden' };
+    grant = null;
     await listen();
   });
   afterEach(() => new Promise((resolve) => server.close(resolve)));
 
-  async function call(method: string, path: string, { cookie = 'who=user', type = 'application/json' } = {}) {
-    const res = await fetch(base + path, { method, headers: { cookie, Origin: base, ...(method === 'GET' ? {} : { 'Content-Type': type }) }, ...(method === 'GET' ? {} : { body: '{}' }) });
+  async function call(method: string, path: string, { cookie = 'who=user', type = 'application/json', body = {} as unknown } = {}) {
+    const res = await fetch(base + path, { method, headers: { cookie, Origin: base, ...(method === 'GET' ? {} : { 'Content-Type': type }) }, ...(method === 'GET' ? {} : { body: JSON.stringify(body) }) });
     const text = await res.text();
     return { status: res.status, headers: res.headers, body: text === '' ? null : (JSON.parse(text) as unknown) };
   }
@@ -98,6 +101,19 @@ describe('адреса запросов доступа', () => {
   it('один запрос и ответы', async () => {
     for (const [method, path] of all.slice(3)) expect(await call(method, path)).toMatchObject({ status: 200, body: { request: JSON_REQUEST } });
     expect(calls).toEqual([['get', ACTOR, ID], ['answer', ACTOR, ID, 'granted'], ['answer', ACTOR, ID, 'denied']]);
+  });
+
+  it('личный файл, у которого открыто только название: доступ — с подтверждением, отказ — сразу (5.26, Т16.69)', async () => {
+    const path = `${LIST}/${ID}/grant`;
+    const notice = { visibility: 'public', titleForAll: true, named: [ACTOR], confirm: 'строка' };
+    grant = { ok: false, error: 'confirm-required', notice };
+    expect(await call('POST', path)).toMatchObject({ status: 409, body: { error: 'confirm-required', ...notice } });
+    grant = { ok: false, error: 'bad-person' };
+    expect(await call('POST', path)).toMatchObject({ status: 400, body: { error: 'bad-person' } });
+    grant = { ok: true, value: undefined };
+    expect(await call('POST', path, { body: { confirm: 'строка' } })).toMatchObject({ status: 200, body: { request: JSON_REQUEST } });
+    await call('POST', `${LIST}/${ID}/deny`);
+    expect(calls).toEqual([['grant', ACTOR, ID, undefined], ['grant', ACTOR, ID, undefined], ['grant', ACTOR, ID, 'строка'], ['get', ACTOR, ID], ['answer', ACTOR, ID, 'denied']]);
   });
 
   it('список: условия доходят до шва, неверные — 400', async () => {

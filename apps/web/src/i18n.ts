@@ -477,6 +477,8 @@ const dict = {
   'action.chat.answer-closed': { en: 'Hidden answer closed again', uk: 'Відповідь знову закрито' },
   'action.chat.answer-opened': { en: 'Hidden answer shown to everyone in the chat', uk: 'Закриту відповідь відкрито всім у чаті' },
   'action.file.origin-answered': { en: 'File marked as personal or work', uk: 'Файл позначено як особистий або робочий' },
+  'action.file.shared': { en: 'Personal file shared', uk: 'Особистим файлом поділилися' },
+  'action.file.made-personal': { en: 'File made personal again', uk: 'Файл знову зроблено особистим' },
   'field.messages': { en: 'Messages opened', uk: 'Відкрито повідомлень' },
   'field.files': { en: 'Files opened', uk: 'Відкрито файлів' },
   'field.history': { en: 'Conversation opened', uk: 'Що з листування відкрито' },

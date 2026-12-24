@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { AccessRequests, AgentBase, Auth, Base, Chats, Database, Files, Journal, Memory, Notifications, People, Roles, Skills, SkillUse, Tasks, ThingPropertiesStore, ThingTypes, Things, PersonalChats } from '@system/db';
+import type { AccessRequests, AgentBase, Auth, Base, Chats, Database, Files, Journal, Memory, Notifications, People, Roles, Skills, SkillUse, Tasks, ThingPropertiesStore, ThingTypes, Things, PersonalChats, PersonalFiles } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler, migrateWithRetry, resolveVersion, startServer } from './app.js';
 
@@ -146,6 +146,7 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     openThingProperties: () => ({}) as unknown as ThingPropertiesStore,
     openSkills: () => ({}) as unknown as Skills,
     openPersonalChats: () => ({}) as unknown as PersonalChats,
+    openPersonalFiles: () => ({}) as unknown as PersonalFiles,
     fileIds: async () => [],
     async close() {},
   };

@@ -87,6 +87,7 @@ import { createLlmPrices, type LlmPrices } from './llm-spend.js';
 import { createBackups, type Backups, type PgTools } from './backups.js';
 import { createAgentBase, type AgentBase } from './agent-base.js';
 import { createPersonalChats, type PersonalChats } from './personal-chats.js';
+import { createPersonalFiles, type PersonalFiles } from './personal-files.js';
 import { createThingProperties, type ThingPropertiesStore } from './thing-properties.js';
 import { createThingTypes, type ThingTypes } from './types.js';
 import { createSkills, type Skills } from './skills.js';
@@ -386,6 +387,7 @@ export {
 } from './agent-base.js';
 export type { CategoryPath } from './circle.js';
 export { OPENING_HISTORIES, type OpeningHistory, type OpeningNotice, type PersonalChatFailure, type PersonalChatResult, type PersonalChats } from './personal-chats.js';
+export { type FileOpeningNotice, type PersonalFileFailure, type PersonalFileResult, type PersonalFiles } from './personal-files.js';
 export {
   MEMORY_FORMAT_VERSION,
   MEMORY_LIMITS,
@@ -572,6 +574,8 @@ export interface Database {
   openSkills(journal: Journal): Skills;
   /** Открыть личный чат с подтверждением и вернуть «личное» (карточка 5.15). */
   openPersonalChats(journal: Journal, keys?: PersonalKeys): PersonalChats;
+  /** Поделиться личным файлом с подтверждением и вернуть «личное» (карточка 5.26). */
+  openPersonalFiles(journal: Journal, keys?: PersonalKeys): PersonalFiles;
   /** id всех файлов без журнала и ключей: команде restore, чтобы донести недостающие байты. */
   fileIds(): Promise<string[]>;
   /**
@@ -774,6 +778,10 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
     openPersonalChats(journal, keys) {
       return createPersonalChats(pool, journal, keys);
+    },
+
+    openPersonalFiles(journal, keys) {
+      return createPersonalFiles(pool, journal, keys);
     },
 
     openThingProperties(journal, keys) {
