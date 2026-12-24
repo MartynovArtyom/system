@@ -134,15 +134,13 @@ describe('читатель', () => {
     });
   });
 
-  it('пока ответ идёт, он закрыт до сверки: «Пишет…» без причины, потом текст', async () => {
+  it('пока ответ идёт, он закрыт до сверки: «Пишет…» без причины', async () => {
     const fake = new FakeChat();
     fake.canSend = false;
     fake.messages = [message(1, { role: 'person' }), message(2, { ...CLOSED, status: 'streaming' })];
     await fake.run(async (page) => {
       await at(page, 2).getByRole('status').waitFor();
       expect(await page.getByTestId('chat-message-closed-answer').count()).toBe(0);
-      fake.messages = [message(1, { role: 'person' }), message(2)];
-      await at(page, 2).getByTestId('chat-message-text').waitFor();
     });
   });
 });

@@ -18,6 +18,7 @@ import {
   deleteChatModel,
   getAgents,
   getChat,
+  getChatNews,
   getChats,
   getMessages,
   getMessageUpdates,
@@ -31,6 +32,7 @@ import {
   type AnswerScope,
   type Chat,
   type ChatMessage,
+  type ChatNews,
   type FileUnread,
   type ForOthers,
   type Proposal,
@@ -79,8 +81,6 @@ export const CHAT_PREFIX = "/cabinet/comp/chats/";
 export const chatPath = (id: string): string =>
   `${CHAT_PREFIX}${encodeURIComponent(id)}`;
 const DATA_PATH = "/system/data";
-/** Как часто читающий чужой чат перечитывает идущий ответ. */
-const READER_PAUSE_MS = 3_000;
 const CABINET: Key = "cabinetTitle";
 
 /** Причины ошибки ответа и отправки (договор #187 7905121806 + interrupted 7905133988 + no-model 7909151702;
@@ -209,6 +209,17 @@ const toMsg = (m: ChatMessage): Msg => (m.parts.some((p) => p.type === "closed-a
 /** Добавить сообщения, которых ещё нет: одно и то же может прийти и ответом на отправку, и догрузкой. */
 const addNew = (prev: Msg[], more: Msg[]): Msg[] =>
   [...prev, ...more.filter((m) => !prev.some((x) => x.id === m.id))].sort((a, b) => a.seq - b.seq);
+
+/**
+ * Новое в чужом чате (5.36): изменившиеся сообщения встают на место или в конец; «Пишет…», которого нет ни среди них, ни
+ * среди идущих, уходит — ответ этому читателю не показывается совсем (Т05.28). Раньше показанного — не добавляется.
+ */
+export function withNews(prev: Msg[], news: Pick<ChatNews, "messages" | "writing">): Msg[] {
+  const fresh = new Map(news.messages.map((m) => [m.id, toMsg(m)]));
+  const first = prev[0]?.seq ?? 0;
+  const kept = prev.filter((m) => m.status !== "streaming" || fresh.has(m.id) || news.writing.includes(m.id));
+  return addNew(kept.map((m) => fresh.get(m.id) ?? m), [...fresh.values()].filter((m) => m.seq > first));
+}
 
 /** Название чата: у чата уведомлений сервер хранит код, слово на языке смотрящего даёт экран (4.1, решение 7944334934). */
 const titleOf = (c: Chat, tr: (k: Key) => string): string =>
@@ -686,6 +697,8 @@ function ChatPane({
     },
     [setChat],
   );
+  // Чужой чат по выданному доступу: читать можно, писать и менять модель — нет (5.5).
+  const readOnly = chat?.canSend === false;
   const [pickerOpen, setPickerOpen] = useState(false);
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [nextBefore, setNextBefore] = useState<number | null>(null);
@@ -695,6 +708,8 @@ function ChatPane({
   const [focusId, setFocusId] = useState<string | null>(null);
   const [focusMissing, setFocusMissing] = useState(false);
   const [nextAfter, setNextAfter] = useState<number | null>(null);
+  // Откуда спрашивать новое в чате (5.36); null — конец переписки ещё не показан.
+  const [mark, setMark] = useState<string | null>(null);
   const [loadingNewer, setLoadingNewer] = useState(false);
   const focusScrolled = useRef(false);
   const [banner, setBanner] = useState<Banner>(null);
@@ -703,6 +718,8 @@ function ChatPane({
   const [sending, setSending] = useState(false);
   const files = useAttachments(id);
   const [closedThing, setClosedThing] = useState<ClosedThing | null>(null);
+  const shown = useRef(msgs);
+  shown.current = msgs;
   const historyRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const prependRef = useRef<number | null>(null);
@@ -768,24 +785,6 @@ function ChatPane({
     [id, msgs, patch],
   );
 
-  const rereadUntilDone = useCallback(
-    async (msgId: string, seq: number, signal: AbortSignal): Promise<void> => {
-      while (!signal.aborted) {
-        try {
-          const page = await getMessages(id, { after: seq - 1 }, 1);
-          const fresh = page.messages.find((x) => x.id === msgId);
-          if (!fresh || signal.aborted) return;
-          patch(msgId, () => toMsg(fresh));
-          if (fresh.status !== "streaming") return;
-        } catch (err) {
-          if (signedOut(err) || (err instanceof ApiError && err.status === 404)) return;
-        }
-        await sleep(READER_PAUSE_MS, signal);
-      }
-    },
-    [id, patch],
-  );
-
   /** Ход ответа: «что нового» после позиции, пока ответ идёт (#186). Позицию берём только из ответов сервера. */
   const follow = useCallback(
     (msgId: string, after: number, seq: number) => {
@@ -827,11 +826,7 @@ function ChatPane({
             if (signal.aborted) break;
             if (request.signal.aborted) continue;
             if (signedOut(err)) break;
-            if (err instanceof ApiError && err.status === 404) {
-              // Читающему чужой чат «что нового» не отдаётся (5.5): идущий ответ перечитывается из ленты.
-              await rereadUntilDone(msgId, seq, signal);
-              break;
-            }
+            if (err instanceof ApiError && err.status === 404) break;
             if (err instanceof ApiError && err.status === 423) {
               setBanner("closed");
               break;
@@ -853,17 +848,19 @@ function ChatPane({
         await reread(msgId, seq);
       })();
     },
-    [id, patch, onActivity, reread, rereadUntilDone],
+    [id, patch, onActivity, reread],
   );
 
   // Загрузка чата и последней страницы истории; идущий ответ продолжает показываться (Т05.05).
   useEffect(() => {
     let on = true;
     (async () => {
+      let canSend: boolean;
       try {
         const loaded = await getChat(id);
         if (!on) return;
         applyChat(loaded);
+        canSend = loaded.canSend !== false;
       } catch (err) {
         if (!on || signedOut(err)) return;
         const e = err instanceof ApiError ? err : null;
@@ -905,13 +902,15 @@ function ChatPane({
         setMsgs(list);
         setNextBefore(page.nextBefore);
         setNextAfter(page.nextAfter ?? null);
+        setMark(page.mark ?? null);
         if (page.focus) {
           setFocusId(page.focus);
           stickRef.current = false;
         }
         setView("ready");
+        // В чужом чате ход ответа не отдаётся (5.5): его начало и конец приходят новостями.
         for (const m of list)
-          if (m.role === "agent" && m.status === "streaming")
+          if (m.role === "agent" && m.status === "streaming" && canSend)
             follow(m.id, m.position, m.seq);
       } catch (err) {
         if (!on || signedOut(err)) return;
@@ -961,12 +960,74 @@ function ChatPane({
       setMsgs((prev) => addNew(prev, newer));
       const next = page.nextAfter ?? null;
       setNextAfter(next);
+      if (page.mark !== undefined) setMark(page.mark);
       for (const m of newer)
-        if (m.role === "agent" && m.status === "streaming") follow(m.id, m.position, m.seq);
+        if (m.role === "agent" && m.status === "streaming" && !readOnly) follow(m.id, m.position, m.seq);
       return next;
     },
-    [id, nextAfter, follow],
+    [id, nextAfter, follow, readOnly],
   );
+  /** Показанная переписка заново, до самого конца: закрытое становится прямоугольником, заменённое уходит. */
+  const rereadShown = useCallback(async (): Promise<void> => {
+    const known = new Set(shown.current.map((m) => m.id));
+    const first = shown.current[0]?.seq ?? null;
+    const fresh: ChatMessage[] = [];
+    let after = first === null ? null : first - 1;
+    do {
+      const page: MessagesPage = await getMessages(id, after === null ? undefined : { after });
+      fresh.push(...page.messages.toReversed());
+      if (after === null) setNextBefore(page.nextBefore);
+      after = page.nextAfter ?? null;
+    } while (after !== null);
+    if (alive.current.signal.aborted) return;
+    setMsgs((prev) => {
+      const now = new Map(prev.map((m) => [m.id, m]));
+      // Идущий ответ ведёт follow: его текст новее ленты. Законченный, пока читали, снова идущим не становится.
+      const list = fresh.map((m) => {
+        const was = now.get(m.id);
+        return was && (m.status === "streaming" || followers.current.has(m.id)) ? was : toMsg(m);
+      });
+      // Пришедшее, пока читали ленту, остаётся: в ней его ещё могло не быть.
+      return addNew(list, prev.filter((m) => !known.has(m.id)));
+    });
+    for (const m of fresh)
+      if (m.role === "agent" && m.status === "streaming" && !readOnly && !known.has(m.id)) follow(m.id, m.position, m.seq);
+  }, [id, readOnly, follow]);
+
+  // Новое в чате (5.36, Т05.53). Чужой открытый: сообщение, «Пишет…» и готовый ответ приходят сами. Свой: только
+  // «перечитай» — закрылся показанный ответ; ход своего ответа ведёт follow. Скрытая вкладка не ждёт.
+  const listening = view === "ready" && visible && mark !== null;
+  const markRef = useRef(mark);
+  markRef.current = mark;
+  useEffect(() => {
+    if (!listening) return;
+    const ctl = new AbortController();
+    const { signal } = ctl;
+    void (async () => {
+      let failures = 0;
+      while (!signal.aborted && markRef.current !== null) {
+        try {
+          const news = await getChatNews(id, markRef.current, signal);
+          if (news.reload) await rereadShown();
+          if (signal.aborted) return;
+          if (!news.reload && readOnly) setMsgs((prev) => withNews(prev, news));
+          failures = 0;
+          setMark(news.mark);
+          markRef.current = news.mark;
+        } catch (err) {
+          if (signal.aborted || signedOut(err)) return;
+          const e = err instanceof ApiError ? err : null;
+          // Доступ забрали: дальше то же, что при открытии такого чата, — «нет чата» или запрос доступа.
+          if (e?.status === 404) return onOpened();
+          if (e?.status === 423) return setBanner("closed");
+          failures++;
+          await sleep(e?.retryAfter !== undefined ? e.retryAfter * 1_000 : Math.min(10_000, 1_000 * failures), signal);
+        }
+      }
+    })();
+    return () => ctl.abort();
+  }, [id, listening, readOnly, rereadShown, onOpened]);
+
   const showNewer = useCallback(async () => {
     if (nextAfter === null || loadingNewer) return;
     setLoadingNewer(true);
@@ -1193,8 +1254,6 @@ function ChatPane({
     );
   }
 
-  // Чужой чат по выданному доступу: читать можно, писать и менять модель — нет (5.5).
-  const readOnly = chat?.canSend === false;
   return (
     <section
       className="comp-main chat"
