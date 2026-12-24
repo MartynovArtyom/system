@@ -1051,7 +1051,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       checking: own && run !== undefined && beingChecked(run),
       redone: !own ? 0 : run ? run.redone : (m.outcome?.redone ?? 0),
       // У файла — состояние для смотрящего (5.8); null — файл ему не открыт или удалён. ask — спросить автора, личный он или рабочий (5.15).
-      parts: closed ? [{ type: 'closed-answer' }] : parts.map((p) => (p.type === 'file' && !own && !states.has(p.fileId) ? { type: 'personal-file' } : p.type === 'file' ? { ...p, state: states.get(p.fileId) ?? null, ...(asks.has(p.fileId) ? { ask: true } : {}) } : p)),
+      parts: closed ? [{ type: 'closed-answer' }] : parts.map((p) => (p.type === 'file' && !own && !states.has(p.fileId) ? { type: 'personal-file' } : p.type === 'file' ? { ...p, state: states.get(p.fileId) ?? null, ...(asks.has(p.fileId) ? { ask: true } : {}), ...(own && personal.has(p.fileId) ? { personal: true } : {}) } : p)),
       position: run ? positionOf(run) : textOf(parts).length,
       provider: m.responder.provider,
       model: m.responder.model,
@@ -2697,7 +2697,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const maybe = canSend && messages.some((m) => m.role === 'agent' && retryable({ status: runs.get(m.id)?.status ?? m.status, outcome: m.outcome }, true));
     const retryId = maybe ? await retryIdOf(actor, chatId) : null;
     const asks = attachedIds.length === 0 ? new Set<string>() : ((await options.files?.asks(actor, attachedIds)) ?? new Set<string>());
-    const personal = canSend || attachedIds.length === 0 ? new Set<string>() : ((await options.files?.personalOf(attachedIds)) ?? new Set<string>());
+    // Владельцу — его личные файлы (5.26, Т16.64), остальным — все личные: на их месте отметка (Т05.32).
+    const personal = attachedIds.length === 0 ? new Set<string>() : ((await (canSend ? options.files?.ownPersonal(actor, attachedIds) : options.files?.personalOf(attachedIds))) ?? new Set<string>());
     const answers = messages.filter((m) => m.role === 'agent').map((m) => m.id);
     const proposals = (await options.agentBase?.ofMessages(actor, answers)) ?? new Map<string, Proposal[]>();
     const skills = await options.skills?.shown(actor, answers);

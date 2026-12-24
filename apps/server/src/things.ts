@@ -3,8 +3,8 @@
 // здесь только вход, разбор запроса и перевод ответа шва в HTTP.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { OPENING_HISTORIES } from '@system/db';
-import type { AccessRequests, Auth, CategoryProposal, CategoryProposalFailure, Thing, ThingError, ThingFailure, ThingListItem, ThingProperties, ThingPropertiesStore, Things, PersonalChatFailure, PersonalChats } from '@system/db';
-import { accessRequestJson, failRequest } from './access-requests.js';
+import type { AccessRequests, Auth, CategoryProposal, CategoryProposalFailure, Thing, ThingError, ThingFailure, ThingListItem, ThingProperties, ThingPropertiesStore, Things, PersonalChatFailure, PersonalChats, PersonalFiles } from '@system/db';
+import { accessRequestJson, failPersonalFile, failRequest } from './access-requests.js';
 import { HttpError, readJson, requestHeaders, seamThrown, sendJson } from './http.js';
 import { RateLimiter, RULES } from './rate-limit.js';
 
@@ -24,6 +24,8 @@ export interface ThingRoutesOptions {
   readonly properties?: ThingPropertiesStore;
   /** Личный чат: открыть с подтверждением и вернуть «личное» (карточка 5.15); без него видимость такого чата не меняется — 403. */
   readonly personalChats?: PersonalChats;
+  /** Личный файл: поделиться с подтверждением и вернуть «личное» (карточка 5.26); без него он не выдаётся — 403. */
+  readonly personalFiles?: PersonalFiles;
   /** Для тестов; по умолчанию — RULES.thingShare. */
   readonly shareLimit?: RateLimiter;
 }
@@ -129,6 +131,7 @@ function failPersonal(r: PersonalChatFailure): never {
   failThing({ ok: false, error: r.error });
 }
 
+/** Отказ личного файла (5.26, Т16.65): то же, что у чата; не отвечено «личное или рабочее» — сначала ответ (Т16.52). */
 function allow(method: string, allowed: readonly string[]): void {
   if (!allowed.includes(method)) throw new HttpError(405, { error: 'method' }, { Allow: allowed.join(', ') });
 }
@@ -184,7 +187,7 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
     return options.properties;
   }
 
-  /** Выдать доступ: личный чат — только с подтверждением, остальное сразу. */
+  /** Выдать доступ: личный чат и личный файл — только с подтверждением, остальное сразу. */
   async function share(actor: { id: string; email: string }, id: string, personId: string, confirm: unknown, hide: unknown): Promise<void> {
     const opened = options.personalChats ? await options.personalChats.share(actor, id, personId, confirm, hide).catch(seamThrown) : null;
     if (opened !== null) {
@@ -192,6 +195,11 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
       return;
     }
     if (hide !== undefined) badHide();
+    const file = options.personalFiles ? await options.personalFiles.share(actor, id, personId, confirm).catch(seamThrown) : null;
+    if (file !== null) {
+      if (!file.ok) failPersonalFile(file);
+      return;
+    }
     const r = await store().share(actor, id, personId);
     if (!r.ok) failThing(r);
   }
@@ -304,14 +312,14 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
       const actor = await signedIn(req);
       const [, id = '', personId = ''] = access;
       if (method === 'PUT') {
-        // Тело необязательно: в нём только подтверждение открыть личный чат и выбор, какие ответы закрыть.
-        const { confirm, hide } = req.headers['content-type'] === undefined || !options.personalChats ? {} : await readJson(req);
+        // Тело необязательно: в нём только подтверждение открыть личный чат или файл и выбор, какие ответы закрыть.
+        const { confirm, hide } = req.headers['content-type'] === undefined || !(options.personalChats || options.personalFiles) ? {} : await readJson(req);
         await share(actor, id, personId, confirm, hide);
       }
       if (method === 'DELETE') {
         const r = await store().unshare(actor, id, personId);
         if (!r.ok) failThing(r);
-        // Доступ забран у последнего: чат остаётся открытым Мастеру, автору предлагаем вернуть «личное» (Т05.31).
+        // Доступ забран у последнего: чат или файл остаётся открытым Мастеру, автору предлагаем вернуть «личное» (Т05.31).
         if (r.value.offerPersonal) {
           sendJson(res, 200, { offer: 'personal' });
           return true;
@@ -368,6 +376,17 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
         }
       }
       if (hide !== undefined) badHide();
+      if (options.personalFiles && (await options.personalFiles.handles(actor, id, patch.visibility))) {
+        if (Object.keys(patch).length > 1) throw new HttpError(400, { error: 'bad-request', field: 'visibility' });
+        const changed = await options.personalFiles.setVisibility(actor, id, patch.visibility, body['confirm']).catch(seamThrown);
+        if (changed !== null) {
+          if (!changed.ok) failPersonalFile(changed);
+          const now = await store().get(actor, id).catch(seamThrown);
+          if (!now.ok) failThing(now);
+          sendJson(res, 200, { ...thingJson(now.value), circle: changed.value });
+          return true;
+        }
+      }
       if (options.properties) {
         const r = await options.properties.update(actor, id, patch).catch(seamThrown);
         if (!r.ok) failThing(r);

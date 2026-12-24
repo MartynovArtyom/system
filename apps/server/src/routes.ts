@@ -4,7 +4,7 @@
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, join, normalize, sep } from 'node:path';
-import { AUTH_BASE_PATH, INSTALL_PENDING_TTL_MS, LOGIN_PROVIDERS, SOCIAL_CALLBACK, SOCIAL_ERROR_CALLBACK, type AccessRequests, type Auth, type LoginProvider, type People, type Roles, type SignInLimitKind, type Skills, type ThingPropertiesStore, type Things, type PersonalChats } from '@system/db';
+import { AUTH_BASE_PATH, INSTALL_PENDING_TTL_MS, LOGIN_PROVIDERS, SOCIAL_CALLBACK, SOCIAL_ERROR_CALLBACK, type AccessRequests, type Auth, type LoginProvider, type People, type Roles, type SignInLimitKind, type Skills, type ThingPropertiesStore, type Things, type PersonalChats, type PersonalFiles } from '@system/db';
 import {
   clientIp,
   HttpError,
@@ -81,6 +81,8 @@ export interface RoutesOptions {
   readonly skills?: Skills;
   /** Личный чат: открыть с подтверждением и вернуть «личное» (карточка 5.15). */
   readonly personalChats?: PersonalChats;
+  /** Личный файл: поделиться с подтверждением и вернуть «личное» (карточка 5.26). */
+  readonly personalFiles?: PersonalFiles;
   /** Отправка письма; подменяется только в тестах. */
   readonly send?: SendInviteMail;
   /** Папка собранного интерфейса (apps/web/dist): index.html и assets/. */
@@ -147,13 +149,14 @@ export function createRoutes(options: RoutesOptions): Routes {
     ...(options.accessRequests ? { requests: options.accessRequests } : {}),
     ...(options.thingProperties ? { properties: options.thingProperties } : {}),
     ...(options.personalChats ? { personalChats: options.personalChats } : {}),
+    ...(options.personalFiles ? { personalFiles: options.personalFiles } : {}),
   });
   const skillRoute = createSkillRoutes({
     auth,
     ...(options.skills ? { skills: options.skills } : {}),
     ...(options.accessRequests ? { requests: options.accessRequests } : {}),
   });
-  const accessRequestRoute = createAccessRequestRoutes({ auth, ...(options.accessRequests ? { requests: options.accessRequests } : {}) });
+  const accessRequestRoute = createAccessRequestRoutes({ auth, ...(options.accessRequests ? { requests: options.accessRequests } : {}), ...(options.personalFiles ? { personalFiles: options.personalFiles } : {}) });
   const categoryRoute = createCategoryRoutes({ auth, ...(options.things ? { categories: options.things } : {}) });
   const roleRoute = createRoleRoutes({ auth, ...(options.roles ? { roles: options.roles } : {}) });
 

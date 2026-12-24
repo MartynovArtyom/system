@@ -29,7 +29,7 @@ const sourcesOf = (chat: string, before: string): string => `
   SELECT s."kind", s."sourceId", s."via", s."fromSeq" FROM "chat_source" s WHERE s."chatId" = ${chat}
   UNION ALL
   SELECT 'file', f."id", 'read', a."seq"
-    FROM "chat" c JOIN "thing" t ON t."authorId" = c."ownerId" AND t."personalOrigin" JOIN "file" f ON f."id" = t."id"
+    FROM "chat" c JOIN "thing" t ON t."authorId" = c."ownerId" JOIN "file" f ON f."id" = t."id" AND (t."personalOrigin" OR f."sealedKey" IS NOT NULL)
     CROSS JOIN LATERAL (
       SELECT m."seq" FROM "chat_message" m
        WHERE m."chatId" = c."id" AND m."role" = 'agent' AND m."seq" > c."sourcesTo" AND (${before} IS NULL OR m."seq" < ${before})
@@ -52,7 +52,7 @@ const AGENT_SOURCES = `
   UNION ALL
   SELECT 'file', f."id", 'read'
     FROM "agent" a JOIN "thing" own ON own."id" = a."id"
-    JOIN "thing" t ON t."authorId" = a."ownerId" AND t."personalOrigin" AND t."createdAt" <= own."createdAt" JOIN "file" f ON f."id" = t."id"
+    JOIN "thing" t ON t."authorId" = a."ownerId" AND t."createdAt" <= own."createdAt" JOIN "file" f ON f."id" = t."id" AND (t."personalOrigin" OR f."sealedKey" IS NOT NULL)
    WHERE a."id" = $1 AND NOT a."sourcesKnown"
   UNION ALL
   SELECT 'unknown', a."id", 'read' FROM "agent" a WHERE a."id" = $1 AND NOT a."sourcesKnown"
@@ -181,10 +181,13 @@ export const answerOpened = (m: string): string => `EXISTS (SELECT 1 FROM "chat_
 const UNREAD = `EXISTS (SELECT 1 FROM unnest($2::uuid[]) AS r(id)
   WHERE NOT (${readsTranscript('bc', 'bt', 'r.id', isMasterSql('r.id'))} AND ${historyFrom('bc', 'r.id')} = 1))`;
 
+/** Личный файл ft, которым автор поделился: сам он уже не личный, а ключ его байтов — автора (5.26). */
+const LENT = `EXISTS (SELECT 1 FROM "file" lf WHERE lf."id" = ft."id" AND lf."sealedKey" IS NOT NULL)`;
+
 /**
  * Закрыт ли источник x хотя бы одному из людей $2 (Т05.14, Т05.33, Т05.39). Личный файл закрыт всем, кроме автора; другой файл и
  * вещь — кто их не открывает; чат — кто не читает его целиком. Нет в базе или записи не было — закрыто. Одна строка о неличном
- * (название) не закрывает. Подсказка агента сама не закрывает: её источники записаны рядом.
+ * (название) не закрывает; о личном файле, которым поделились (5.26), — закрывает тем, кто его не открывает. Подсказка агента сама не закрывает: её источники записаны рядом.
  */
 const shutSql = (asker: boolean): string => `CASE x."kind"
   WHEN 'unknown' THEN ${String(!asker)}
@@ -193,16 +196,19 @@ const shutSql = (asker: boolean): string => `CASE x."kind"
     SELECT ${asker ? '' : '(bc."personal" AND bt."personalOrigin") OR '}((bc."personal" OR x."via" = 'read') AND ${UNREAD})
       FROM "chat" bc JOIN "thing" bt ON bt."id" = bc."id" WHERE bc."id" = x."sourceId"), ${String(!asker)})
   ELSE coalesce((
-    SELECT ${asker ? '' : 'ft."personalOrigin" OR '}(x."via" = 'read' AND EXISTS (
+    SELECT ${asker ? '' : 'ft."personalOrigin" OR '}((x."via" = 'read'${asker ? '' : ` OR ${LENT}`}) AND EXISTS (
       SELECT 1 FROM unnest($2::uuid[]) AS r(id) WHERE NOT ${opensKept('ft', 'r.id', isMasterSql('r.id'))}))
       FROM "thing" ft WHERE ft."id" = x."sourceId"), ${String(!asker)}) END`;
 const SHUT = shutSql(false);
 /** То же спросившему, $2 — он один: закрыто только то, к чему доступ у него забрали (решение 8005068671). Чего уже нет и о чём нет записи, он видел. */
 const SHUT_ASKER = shutSql(true);
 
-/** Скрытая вещь в общем чате не показывается и под блюром (Т05.28): ответа по ней для читателя нет вовсе. false — заглушка. */
+/**
+ * Скрытая вещь в общем чате не показывается и под блюром (Т05.28): ответа по ней для читателя нет вовсе. false — заглушка.
+ * Личный файл, которым поделились (5.26), тоже «скрытый», но его ответ остаётся заглушкой, какой был до «поделиться».
+ */
 const HIDDEN_ABSENT = true;
-const HIDDEN = HIDDEN_ABSENT ? `EXISTS (SELECT 1 FROM "thing" ht WHERE ht."id" = x."sourceId" AND ht."visibility" = 'hidden' AND NOT ht."personalOrigin" AND ht."kind" <> 'chat')` : 'false';
+const HIDDEN = HIDDEN_ABSENT ? `EXISTS (SELECT 1 FROM "thing" ht WHERE ht."id" = x."sourceId" AND ht."visibility" = 'hidden' AND NOT ht."personalOrigin" AND ht."kind" <> 'chat' AND NOT EXISTS (SELECT 1 FROM "file" hf WHERE hf."id" = ht."id" AND hf."sealedKey" IS NOT NULL))` : 'false';
 /** Спросившему в личном чате, пока тот никому не открыт, место ответа видно: Т05.28 — об общем чате. */
 const HIDDEN_ASKER = `(${HIDDEN} AND NOT EXISTS (SELECT 1 FROM "thing" pt WHERE pt."id" = oc."id" AND pt."personalOrigin"))`;
 

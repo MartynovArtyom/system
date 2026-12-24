@@ -11,7 +11,7 @@ import { FILE_FORMAT_VERSION, FILE_LIMITS, SPACE_LOCK, usedBytes } from './files
 import { isUuid, type FieldChange, type Journal, type JournalActor, type JournalRecord } from './journal.js';
 import { thingAllowed, type MemoryReader } from './memory.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
-import { cleanIds, grants, isPersonalSkill, isVisibility, opens, type SteppedThings, type ThingError, type ThingKind, type ThingPlan, type ThingStep, type ThingVisibility } from './things.js';
+import { cleanIds, grants, isPersonalSkill, isVisibility, opens, sealedName, type SteppedThings, type ThingError, type ThingKind, type ThingPlan, type ThingStep, type ThingVisibility } from './things.js';
 import { SUBTYPED, firstLine, isFileType, loadSubtypes, typeOfFile, withPersonalSubtypes } from './types.js';
 
 /** Пределы исполнителя (договор #272, п. 2), не строки ТЗ. */
@@ -188,6 +188,7 @@ export function createAgentBase(pool: pg.Pool, journal: Journal, things: Stepped
     visibility: ThingVisibility;
     personalOrigin: boolean;
     categoryIds: string[];
+    authorId: string;
     nameSealed: Buffer | null;
     sealedKey: Buffer | null;
     mime: string | null;
@@ -197,7 +198,7 @@ export function createAgentBase(pool: pg.Pool, journal: Journal, things: Stepped
 
   const FOUND = `t."id", t."kind", t."title", t."type", t."subtype", t."visibility", t."personalOrigin",
     ARRAY(SELECT tc."categoryId"::text FROM "thing_category" tc WHERE tc."thingId" = t."id" ORDER BY tc."categoryId") AS "categoryIds",
-    f."nameSealed", f."sealedKey", f."mime", f."sizeBytes"::text AS "sizeBytes"`;
+    t."authorId", ${sealedName('t', 'f')} AS "nameSealed", f."sealedKey", f."mime", f."sizeBytes"::text AS "sizeBytes"`;
 
   /**
    * Вещь, которую человек открывает и о которой можно говорить в этом чате (личное — только в личном чате, Т05.26). Имя личного файла
@@ -234,7 +235,7 @@ export function createAgentBase(pool: pg.Pool, journal: Journal, things: Stepped
     const { master, tree } = await eyes(pool, actor.id);
     const ids = [...new Set(rows.map((r) => r.thingId))];
     const found = await pool.query<Pick<Found, 'id' | 'kind' | 'title' | 'type' | 'subtype' | 'nameSealed'>>(
-      `SELECT t."id", t."kind", t."title", t."type", t."subtype", f."nameSealed" FROM "thing" t LEFT JOIN "file" f ON f."id" = t."id"
+      `SELECT t."id", t."kind", t."title", t."type", t."subtype", ${sealedName('t', 'f')} AS "nameSealed" FROM "thing" t LEFT JOIN "file" f ON f."id" = t."id"
         WHERE t."id" = ANY($3::uuid[]) AND ${opens('t', '$1', '$2')}`,
       [actor.id, master, ids],
     );
@@ -382,7 +383,7 @@ export function createAgentBase(pool: pg.Pool, journal: Journal, things: Stepped
       if (t.mime !== null) {
         if (t.sealedKey !== null && !keys) throw new KeysUnavailableError('не подключено');
         // Текст прежнего вида модели не отдаётся (5.20): в таблицах съезжали столбцы.
-        const key = t.sealedKey !== null && keys ? Buffer.from(await keys.decryptPersonal(reader.actor.id, new Uint8Array(t.sealedKey))) : null;
+        const key = t.sealedKey !== null && keys ? Buffer.from(await keys.decryptPersonal(t.authorId, new Uint8Array(t.sealedKey))) : null;
         text = await wholeText(pool, t.id, key, PROPOSAL_LIMITS.text + 1);
       }
       const { tree } = await eyes(pool, reader.actor.id);

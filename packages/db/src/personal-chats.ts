@@ -299,7 +299,8 @@ export function createPersonalChats(pool: pg.Pool, journal: Journal, keys?: Pers
   async function countOf(client: pg.PoolClient, chatId: string, border: number): Promise<{ messages: number; files: number; personalFiles: number }> {
     const r = await client.query<{ messages: number; files: number; personalFiles: number }>(
       `SELECT (SELECT count(*)::int FROM "chat_message" WHERE "chatId" = $1 AND "seq" >= $2 AND "role" IN ('person', 'agent')) AS "messages",
-              count(*) FILTER (WHERE NOT t."personalOrigin")::int AS "files", count(*) FILTER (WHERE t."personalOrigin")::int AS "personalFiles"
+              count(*) FILTER (WHERE NOT t."personalOrigin" AND f."sealedKey" IS NULL)::int AS "files",
+              count(*) FILTER (WHERE t."personalOrigin" OR f."sealedKey" IS NOT NULL)::int AS "personalFiles"
          FROM "file" f JOIN "thing" t ON t."id" = f."id"
         WHERE f."chatId" = $1 AND t."deletedAt" IS NULL AND f."state" <> 'quarantined'
           AND t."createdAt" > coalesce((SELECT m."createdAt" FROM "chat_message" m WHERE m."chatId" = $1 AND m."seq" < $2 ORDER BY m."seq" DESC LIMIT 1), '-infinity')`,

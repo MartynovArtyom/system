@@ -85,7 +85,8 @@ export type OutwardState = 'processing' | 'ready' | 'failed';
  */
 const OUTWARD: Record<FileState, OutwardState> = { checking: 'processing', ready: 'ready', quarantined: 'failed' };
 const uploadedJson = (f: StoredFile) => ({ id: f.id, name: f.name, sizeBytes: f.sizeBytes, mime: f.mime, state: OUTWARD[f.state], createdAt: f.createdAt.toISOString() });
-const fileJson = (f: StoredFile) => ({ ...uploadedJson(f), authorId: f.authorId, source: f.source, chatId: f.chatId, ask: f.ask });
+/** personal, canMakePersonal и titleForAll (5.26, Т16.64, Т16.65, Т16.69) приходят только хозяину: личный файл другим не виден, а остальные шов ставит только ему. */
+const fileJson = (f: StoredFile) => ({ ...uploadedJson(f), authorId: f.authorId, source: f.source, chatId: f.chatId, ask: f.ask, ...(f.personal ? { personal: true } : {}), ...(f.canMakePersonal ? { canMakePersonal: true } : {}), ...(f.titleForAll ? { titleForAll: true } : {}) });
 
 /** Имя для Content-Disposition: ASCII-замена и точное имя по RFC 5987. */
 export function disposition(kind: 'attachment' | 'inline', raw: string): string {
@@ -348,6 +349,8 @@ export interface ChatFiles {
   asks(actor: JournalActor, ids: readonly string[]): Promise<ReadonlySet<string>>;
   /** Какие из файлов личные: не автору на их месте видно «здесь личный файл» (Т05.32). */
   personalOf(ids: readonly string[]): Promise<ReadonlySet<string>>;
+  /** Какие из файлов сообщений — личные файлы самого человека: экран ставит на них отметку (5.26, Т16.64). */
+  ownPersonal(actor: JournalActor, ids: readonly string[]): Promise<ReadonlySet<string>>;
   /** Какие из них пойманы проверкой (5.8): модели они не уходят вовсе, даже названием. */
   caught(parts: readonly FilePart[]): Promise<ReadonlySet<string>>;
   /** Подождать, пока файлы проверятся, но не дольше срока; остановка ответа — раньше. */
@@ -441,6 +444,7 @@ export function createChatFiles(files: Files, store: FileStore, memory: Pick<Mem
     asks: (actor, ids) => files.asks(actor, ids),
 
     personalOf: (ids) => files.personalOf(ids),
+    ownPersonal: (actor, ids) => files.ownPersonal(actor, ids),
 
     async caught(parts) {
       const states = await files.statesOf([...new Set(parts.map((p) => p.fileId))]);

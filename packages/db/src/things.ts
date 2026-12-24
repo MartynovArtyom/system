@@ -264,6 +264,15 @@ export function opensKept(t: string, viewer: string, master: string): string {
   ))`;
 }
 
+/**
+ * Файл f вещи t, который был личным и открыт через «поделиться» (5.26, Т16.65): ключ байтов и имя остались закрыты ключом автора,
+ * а сама вещь — уже нет. Без «поделиться» закрытый ключом автора файл всегда личный по происхождению.
+ */
+export const sharedPersonal = (t: string, f: string): string => `(NOT ${t}."personalOrigin" AND ${f}."sealedKey" IS NOT NULL)`;
+
+/** Имя личного файла шифротекстом. У открытого через «поделиться» и у отмеченного «публичным» (titleOpen) имя лежит в thing.title. */
+export const sealedName = (t: string, f: string): string => `CASE WHEN ${t}."personalOrigin" AND NOT ${t}."titleOpen" THEN ${f}."nameSealed" END`;
+
 /** Мастер ли человек viewer — выражение SQL для opens и readsTranscript. */
 export const isMasterSql = (viewer: string): string => `EXISTS (SELECT 1 FROM "installation" im WHERE im."masterUserId" = ${viewer})`;
 
@@ -311,15 +320,27 @@ export function grants(t: string, viewer: string, master: string): string {
 }
 
 /**
- * Кто не открывает, тот видит вещь только названием, если она public и не личная по происхождению (Т11.23, Т16.38):
+ * Кто вправе ответить на запрос доступа: тот же, кто даёт доступ (grants), а у личного файла, отмеченного «публичным» без «поделиться», —
+ * только автор: ни Мастер, ни роль с правом на категорию (Т11.34, Т16.69).
+ */
+export const answersRequests = (t: string, viewer: string, master: string): string =>
+  `(${grants(t, viewer, master)} OR (${t}."personalOrigin" AND ${t}."titleOpen" AND ${t}."deletedAt" IS NULL AND ${t}."authorId" = ${viewer}))`;
+
+/**
+ * Кто не открывает, тот видит вещь только названием, если она public и не личная по происхождению (Т11.23, Т16.38) или личный файл,
+ * название которого автор открыл всем (titleOpen, Т16.69):
  * в списке и поиске { id, kind, title, type, subtype, access: false }, по адресу — отказ 403.
  * hidden, чужая personal и личное по происхождению не видны вовсе: в списке их нет, по адресу — как несуществующая.
  * Удалённая вещь и файл не в состоянии ready не видны и названием (карточка 5.2).
  */
 export function titleVisible(t: string): string {
-  return `(${t}."visibility" = 'public' AND NOT ${t}."personalOrigin" AND ${t}."deletedAt" IS NULL
+  return `(${t}."visibility" = 'public' AND (NOT ${t}."personalOrigin" OR ${t}."titleOpen") AND ${t}."deletedAt" IS NULL
     AND NOT EXISTS (SELECT 1 FROM "file" nr WHERE nr."id" = ${t}."id" AND nr."state" <> 'ready'))`;
 }
+
+/** Рождена ли вещь t личной и осталась ли зашифрованной ключом автора: чат (5.15) или файл (5.26). */
+export const bornPersonal = (t: string): string =>
+  `(EXISTS (SELECT 1 FROM "chat" bc WHERE bc."id" = ${t}."id" AND bc."personal") OR EXISTS (SELECT 1 FROM "file" bf WHERE bf."id" = ${t}."id" AND bf."sealedKey" IS NOT NULL))`;
 
 export interface ThingRow {
   id: string;
@@ -330,20 +351,22 @@ export interface ThingRow {
   subtype: string | null;
   visibility: ThingVisibility;
   personalOrigin: boolean;
+  /** Личный файл отмечен «публичным» без «поделиться»: открыто только название (5.26, Т16.69). */
+  titleOpen: boolean;
   visibilityFrom: string | null;
   createdAt: Date;
   categoryIds: string[] | null;
   open: boolean;
   /** Имя личного файла шифротекстом (карточка 5.2); тогда title — код вида, а не имя. */
   nameSealed: Buffer | null;
-  /** Чат, рождённый личным: его содержимое и название зашифрованы ключом автора, даже когда он открыт (5.15). */
+  /** Чат и файл, рождённые личными: содержимое и название зашифрованы ключом автора, даже когда они открыты (5.15, 5.26). */
   bornPersonal: boolean;
 }
 
-export const THING_COLUMNS = `t."id", t."kind", t."title", t."authorId", t."type", t."subtype", t."visibility", t."personalOrigin", t."visibilityFrom", t."createdAt",
+export const THING_COLUMNS = `t."id", t."kind", t."title", t."authorId", t."type", t."subtype", t."visibility", t."personalOrigin", t."titleOpen", t."visibilityFrom", t."createdAt",
   ARRAY(SELECT tc."categoryId"::text FROM "thing_category" tc WHERE tc."thingId" = t."id" ORDER BY tc."categoryId") AS "categoryIds",
-  (SELECT f."nameSealed" FROM "file" f WHERE f."id" = t."id") AS "nameSealed",
-  EXISTS (SELECT 1 FROM "chat" bc WHERE bc."id" = t."id" AND bc."personal") AS "bornPersonal"`;
+  (SELECT ${sealedName('t', 'f')} FROM "file" f WHERE f."id" = t."id") AS "nameSealed",
+  ${bornPersonal('t')} AS "bornPersonal"`;
 
 export const toThing = (r: ThingRow, tree: CategoryTree): Thing => ({
   id: r.id,
@@ -408,8 +431,8 @@ export interface Place {
 
 /**
  * Место вещи после смены категорий: видимость она получает в момент попадания в категорию, снятие категории её не меняет
- * (Т16.41). Личное по происхождению видимости от категории не берёт. Чат, рождённый личным, берёт только более закрытую:
- * шире его открывает сам автор, а не категория (Т05.27, 5.15).
+ * (Т16.41). Личное по происхождению видимости от категории не берёт. Чат и файл, рождённые личными, берут только более закрытую:
+ * шире их открывает сам автор, а не категория (Т05.27, 5.15; Т16.65, 5.26).
  */
 export function moved(tree: CategoryTree, before: Place & { readonly personalOrigin: boolean; readonly bornPersonal: boolean }, now: readonly string[]): Place {
   const added = now.filter((c) => !before.categoryIds.includes(c));
@@ -446,11 +469,11 @@ export async function setCategories(q: pg.PoolClient, thingId: string, ids: read
 }
 
 /**
- * Может ли обычная правка назвать эту видимость. Личному по происхождению можно назвать только «личное»: иное обещало бы лишнее. Чат, рождённый личным,
- * открывается только с подтверждением, а «личное» возвращает ему только автор: этим занят personal-chats.ts (Т05.27).
+ * Может ли обычная правка назвать эту видимость. Личному по происхождению можно назвать только «личное»: иное обещало бы лишнее. Чат и файл, рождённые личными,
+ * открываются только с подтверждением, а «личное» возвращает им только автор: этим заняты personal-chats.ts (Т05.27) и personal-files.ts (Т16.65).
  */
-function mayNameVisibility(t: { readonly personalOrigin: boolean; readonly bornPersonal: boolean; readonly visibility: ThingVisibility }, named: ThingVisibility): boolean {
-  if (t.personalOrigin) return named === 'personal';
+function mayNameVisibility(t: { readonly personalOrigin: boolean; readonly titleOpen: boolean; readonly bornPersonal: boolean; readonly visibility: ThingVisibility }, named: ThingVisibility): boolean {
+  if (t.personalOrigin) return named === 'personal' && !t.titleOpen;
   return !t.bornPersonal || (named !== 'personal' && t.visibility !== 'personal' && (named !== 'public' || t.visibility === 'public'));
 }
 
@@ -701,7 +724,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     let nameSealed: Buffer | null = null;
     if (title !== undefined) {
       const now = await lookup(pool, actor.id, id);
-      if (now?.open === true && ((now.nameSealed !== null && now.authorId === actor.id) || now.bornPersonal)) {
+      if (now?.open === true && now.bornPersonal) {
         if (!keys) throw new KeysUnavailableError('не подключено');
         nameSealed = Buffer.from(await keys.encryptPersonal(now.authorId, new Uint8Array(Buffer.from(JSON.stringify(title), 'utf8'))));
       }
@@ -756,7 +779,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       if (stopped != null) return { ok: false, error: stopped };
       if (before.kind === 'skill') await rememberReaders(client, before.id, await skillRevision(client, before.id), opens);
       if (change['categories'] !== undefined) await setCategories(client, before.id, now);
-      if (nameSealed !== null && before.bornPersonal) {
+      if (nameSealed !== null && before.kind === 'chat') {
         // Открытый чат назван и в списке вещей; у закрытого название есть только шифротекстом (5.15).
         await client.query('UPDATE "chat" SET "titleSealed" = $2 WHERE "id" = $1', [before.id, nameSealed]);
         if (!before.personalOrigin) await client.query('UPDATE "thing" SET "title" = $2 WHERE "id" = $1', [before.id, title]);
@@ -764,7 +787,9 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       } else if (nameSealed !== null) {
         // Имя личного файла — ни в базе открытым текстом, ни в журнале: только отметка, что оно сменилось.
         await client.query('UPDATE "file" SET "nameSealed" = $2 WHERE "id" = $1', [before.id, nameSealed]);
-        change['title'] = { after: 'replaced' };
+        // У открытого через «поделиться» имя видно и в списке, и в журнале; у отмеченного «публичным» — в списке (5.26).
+        if (!before.personalOrigin || before.titleOpen) await client.query('UPDATE "thing" SET "title" = $2 WHERE "id" = $1', [before.id, title]);
+        if (before.personalOrigin || title !== before.title) change['title'] = before.personalOrigin ? { after: 'replaced' } : { before: before.title, after: title as string };
       } else if (title !== undefined && title !== before.title) {
         await client.query('UPDATE "thing" SET "title" = $2 WHERE "id" = $1', [before.id, title]);
         // Журнал читает Мастер: имени, которое скилл носит личным, в нём нет.
@@ -822,7 +847,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         const sealed = await pool.query<ThingRow>(
           `SELECT ${THING_COLUMNS}, true AS "open" FROM "thing" t
            WHERE ${opens('t', '$1', '$2')} AND t."authorId" = $1
-             AND EXISTS (SELECT 1 FROM "file" f WHERE f."id" = t."id" AND f."nameSealed" IS NOT NULL)
+             AND t."personalOrigin" AND NOT t."titleOpen" AND EXISTS (SELECT 1 FROM "file" f WHERE f."id" = t."id" AND f."nameSealed" IS NOT NULL)
            ORDER BY t."createdAt" DESC, t."id" LIMIT ${MAX_SEALED_SEARCH}`,
           [actor.id, access.master],
         );
@@ -846,7 +871,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       return inTransaction(async (client): Promise<ThingResult<void>> => {
         const found = await editable(client, actor, id);
         if (!found.ok) return found;
-        // Личное по происхождению не выдаётся; личный чат открывают с подтверждением (personal-chats.ts).
+        // Личное по происхождению не выдаётся; личный чат и файл открывают с подтверждением (personal-chats.ts, personal-files.ts).
         if (found.value.personalOrigin || (found.value.bornPersonal && found.value.visibility === 'personal')) return { ok: false, error: 'forbidden' };
         if (!(await giveAccess(client, journal, actor, found.value, personId))) return { ok: false, error: 'bad-person' };
         return { ok: true, value: undefined };
@@ -906,8 +931,8 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
           });
           await forgetReaders(client, opens, row.id);
         }
-        // Забрали у последнего: чат сам личным не становится, автору предлагают вернуть «личное» (Т05.31). «Публичный» открыт и без доступов.
-        const last = row.bornPersonal && row.authorId === actor.id && row.visibility === 'hidden';
+        // Забрали у последнего: чат или файл сам личным не становится, автору предлагают вернуть «личное» (Т05.31). «Публичный» чат открыт и без доступов, а у «публичного» файла всем видно только название (5.26).
+        const last = row.bornPersonal && row.authorId === actor.id && (row.visibility === 'hidden' || (row.kind === 'file' && row.visibility === 'public'));
         const left = last && (await client.query('SELECT 1 FROM "thing_access" WHERE "thingId" = $1 LIMIT 1', [row.id])).rows.length > 0;
         return { ok: true, value: { offerPersonal: last && !left } };
       });
