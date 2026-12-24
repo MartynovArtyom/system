@@ -257,6 +257,25 @@ describe.skipIf(url === '')('свойства вещи на настоящем P
     expect(again).toMatchObject({ ok: false, error: 'answered', proposal: { state: 'accepted' } });
   });
 
+  it('вещь закрылась — предложения к ней не видит и не отвечает на него никто, кроме тех, кому она открыта; открылась снова — видит', async () => {
+    const t = await thing([], [bob]);
+    const p = await propose(bob, t, staff);
+    expect(await good(props.proposal(bob, t, p.id))).toMatchObject({ id: p.id, canAnswer: false });
+    await good(things.unshare(ann, t, bob.id));
+    expect(await things.canOpen(bob.id, t)).toBe(false);
+    expect([await refused(props.proposal(bob, t, p.id)), await refused(props.answer(bob, t, p.id, 'yes')), await refused(props.answer(bob, t, p.id, 'no'))]).toEqual(['not-found', 'not-found', 'not-found']);
+    // Публичная закрытая вещь видна названием — и тогда о предложении ни слова.
+    await good(things.update(ann, t, { visibility: 'public' }));
+    expect(await refused(props.proposal(bob, t, p.id))).toBe('not-found');
+    expect(await good(props.proposal(ann, t, p.id))).toMatchObject({ state: 'open', canAnswer: true });
+    await good(things.share(ann, t, bob.id));
+    expect(await good(props.proposal(bob, t, p.id))).toMatchObject({ state: 'open' });
+    expect(await refused(props.answer(bob, t, p.id, 'yes'))).toBe('forbidden');
+    await good(things.unshare(ann, t, bob.id));
+    expect(await good(props.answer(ann, t, p.id, 'no'))).toMatchObject({ state: 'declined', decidedBy: ann });
+    expect(await refused(props.answer(bob, t, p.id, 'yes'))).toBe('not-found');
+  });
+
   it('«нет»: вещь прежняя; то же снова — через сутки, другое — сразу; повтор открытого — то же самое, без нового уведомления', async () => {
     const t = await thing([], [bob]);
     const p = await propose(bob, t, staff);

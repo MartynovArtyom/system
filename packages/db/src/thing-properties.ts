@@ -77,8 +77,7 @@ export interface CategoryProposal {
   readonly source: CategoryProposalSource;
   readonly by: PersonRef | null;
   readonly state: CategoryProposalState;
-  /** null — вещи больше нет или она смотрящему закрыта. */
-  readonly thing: { readonly id: string; readonly kind: ThingKind; readonly title: string } | null;
+  readonly thing: { readonly id: string; readonly kind: ThingKind; readonly title: string };
   /** Что предложено добавить. Кто вправе ответить, видит путь и закрытой ему категории: иначе отвечать не на что. */
   readonly categories: readonly CategoryPath[];
   /** Видимость вещи после «да». */
@@ -260,12 +259,12 @@ export function createThingProperties(pool: pg.Pool, journal: Journal, things: T
     return answers && p.categoryIds.every((c) => p.source !== 'person' || !tree.nodes.has(c) || tree.canAssign(c) || proposer?.canAssign(c) === true);
   }
 
-  /** Предложения к одной вещи глазами человека; недоступные ему отброшены. */
+  /** Предложения к одной вещи глазами человека; недоступные ему отброшены. Вещь ему закрыта — нет ни одного, и его собственного. */
   async function views(q: Q, viewerId: string, thingId: string, rows: readonly ProposalRow[], eyes?: Eyes): Promise<CategoryProposal[]> {
     if (rows.length === 0) return [];
     const { access, tree } = eyes ?? (await eyesOf(q, viewerId));
     const t = await rowOf(q, viewerId, access.master, thingId);
-    if (t === null) return [];
+    if (t === null || !t.open) return [];
     const roles = await rolesOf(q);
     const proposers = new Map<string, CategoryTree>();
     for (const id of new Set(rows.flatMap((r) => (r.byId === null ? [] : [r.byId])))) proposers.set(id, (await eyesOf(q, id)).tree);
@@ -282,7 +281,7 @@ export function createThingProperties(pool: pg.Pool, journal: Journal, things: T
           source: r.source,
           by: r.byId === null || r.byEmail === null ? null : { id: r.byId, email: r.byEmail },
           state,
-          thing: t.open ? { id: t.id, kind: t.kind, title: t.title } : null,
+          thing: { id: t.id, kind: t.kind, title: t.title },
           categories: paths,
           visibility: r.shown.after.visibility,
           seenNow: seenBy(t, roles, r.shown.before),
@@ -502,7 +501,7 @@ export function createThingProperties(pool: pg.Pool, journal: Journal, things: T
         const t = await rowOf(client, actor.id, access.master, thingId, true);
         await client.query('SELECT 1 FROM "agent_proposal" WHERE "id" = $1 FOR UPDATE', [id]);
         const p = (await client.query<ProposalRow>(`${PROPOSAL} AND p."id" = $1 AND p."thingId" = $2`, [id, thingId])).rows[0];
-        if (t === null || p === undefined) return 'not-found';
+        if (t === null || !t.open || p === undefined) return 'not-found';
         const proposer = p.byId === null ? null : (await eyesOf(client, p.byId)).tree;
         if (!mayAnswer(p, t.grants, tree, proposer)) return p.byId === actor.id ? 'forbidden' : 'not-found';
         if (p.state !== 'open') return 'answered';
