@@ -2,7 +2,7 @@
 // Договоры — #292 7960010007 и #291 7960530275. Право, имя и «чего человек не видит — того нет» решает ядро (@system/db, Skills). Категории, видимость и
 // «поделиться» у скилла — на общих адресах вещи (things.ts).
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { SKILL_LIMITS, type AccessRequests, type Auth, type Skill, type SkillFailure, type SkillItem, type Skills, type SkillVersion, type SkillVersionItem } from '@system/db';
+import { countWords, PERSON_SKILL_LIMITS, SKILL_LIMITS, type AccessRequests, type Auth, type JournalActor, type OwnSkills, type OwnSkillsResult, type PersonSkills, type Skill, type SkillFailure, type SkillItem, type Skills, type SkillVersion, type SkillVersionItem } from '@system/db';
 import { HttpError, readJson, requestHeaders, sendJson } from './http.js';
 import { failThing, failThingRead, thingJson } from './things.js';
 
@@ -14,6 +14,10 @@ const ONE_RE = new RegExp(`^${SKILLS_API}/([0-9A-Za-z-]{1,64})$`);
 const VERSIONS_RE = new RegExp(`^${SKILLS_API}/([0-9A-Za-z-]{1,64})/versions$`);
 const VERSION_RE = new RegExp(`^${SKILLS_API}/([0-9A-Za-z-]{1,64})/versions/([1-9]\\d{0,8})(/restore)?$`);
 const SEEN_RE = new RegExp(`^${SKILLS_API}/([0-9A-Za-z-]{1,64})/seen$`);
+/** Отметка «всегда» (6.61): свои, поставить, убрать. */
+const ALWAYS_API = `${SKILLS_API}/always`;
+const MARK_RE = new RegExp(`^${SKILLS_API}/([0-9A-Za-z-]{1,64})/always$`);
+const UNMARK_RE = new RegExp(`^${ALWAYS_API}/([0-9A-Za-z-]{1,64})$`);
 /** Тело с текстом скилла: 100 000 знаков в UTF-8 и с экранированием JSON. */
 const SKILL_BODY_MAX = 1024 * 1024;
 
@@ -22,6 +26,8 @@ export interface SkillRoutesOptions {
   /** Шов; без него адреса отвечают 503. */
   readonly skills?: Skills;
   readonly requests?: AccessRequests;
+  /** Отметки «всегда» (6.61). */
+  readonly personSkills?: PersonSkills;
 }
 
 export type SkillRoute = (req: IncomingMessage, res: ServerResponse, path: string, method: string) => Promise<boolean>;
@@ -35,8 +41,7 @@ function badRequest(field: string): never {
   throw new HttpError(400, { error: 'bad-request', field });
 }
 
-function fail(r: SkillFailure): never {
-  if (r.error === 'changed') throw new HttpError(409, { error: r.error, skill: skillJson(r.skill) });
+function fail(r: Exclude<SkillFailure, { readonly error: 'changed' }>): never {
   if (r.error === 'same') throw new HttpError(409, { error: r.error });
   if (r.error === 'bad-text' || r.error === 'bad-when-to-use') throw new HttpError(400, { error: r.error });
   failThing({ ...r, error: r.error });
@@ -61,13 +66,37 @@ function revisionOf(body: Record<string, unknown>): number {
   return revision;
 }
 
+/** Список скиллов человека, «всегда» или в одном чате: сколько они занимают в каждом его запросе (Т07.42, Т07.53, Т10.06). */
+export const ownSkillsJson = (a: OwnSkills) => ({ items: a.items, chars: a.chars, words: a.words, charsMax: PERSON_SKILL_LIMITS.chars });
+
+export function sendOwnSkills(res: ServerResponse, r: OwnSkillsResult): void {
+  if (!r.ok) throw r.error === 'too-many' ? new HttpError(409, { error: r.error, limit: r.limit }) : new HttpError(404, { error: r.error });
+  sendJson(res, 200, { ...ownSkillsJson(r.value), ...(r.noRoom ? { warning: 'no-room' } : {}) });
+}
+
 export function createSkillRoutes(options: SkillRoutesOptions): SkillRoute {
+  /** Карточка скилла: с отметкой человека и тем, что она добавит в каждый его запрос (Т07.42, Т07.53). */
+  async function cardJson(actor: JournalActor, s: Skill) {
+    const own = options.personSkills;
+    if (own === undefined) return skillJson(s);
+    const [marked, willFit] = [await own.marked(actor, [s.id]), await own.willFit(actor, s.id, s.text)];
+    // Признаки (Т07.18) хранить негде до 6.8: до неё список пуст.
+    return { ...skillJson(s), always: marked.has(s.id), chars: s.text.length, words: countWords(s.text), willFit, checks: [] };
+  }
+
+  /** Отказ правки: у «успели изменить» рядом нынешний скилл. */
+  async function failEdit(actor: JournalActor, r: SkillFailure): Promise<never> {
+    if (r.error === 'changed') throw new HttpError(409, { error: r.error, skill: await cardJson(actor, r.skill) });
+    return fail(r);
+  }
+
   return async (req, res, path, method) => {
     if (!isSkillsPath(path)) return false;
-    const one = ONE_RE.exec(path);
+    const one = path === ALWAYS_API ? null : ONE_RE.exec(path);
+    const [mark, unmark] = [MARK_RE.exec(path), UNMARK_RE.exec(path)];
     const [versions, version, seen] = [VERSIONS_RE.exec(path), VERSION_RE.exec(path), SEEN_RE.exec(path)];
     const allowed =
-      path === SKILLS_API ? ['GET', 'POST'] : one ? ['GET', 'PATCH'] : versions ? ['GET'] : version ? [version[3] === undefined ? 'GET' : 'POST'] : seen ? ['PUT'] : null;
+      path === SKILLS_API ? ['GET', 'POST'] : path === ALWAYS_API ? ['GET'] : unmark ? ['DELETE'] : mark ? ['PUT'] : one ? ['GET', 'PATCH'] : versions ? ['GET'] : version ? [version[3] === undefined ? 'GET' : 'POST'] : seen ? ['PUT'] : null;
     if (allowed !== null && !allowed.includes(method)) throw new HttpError(405, { error: 'method' }, { Allow: allowed.join(', ') });
     const user = await options.auth.currentUser(requestHeaders(req));
     if (user === null) throw new HttpError(401, { error: 'signed-out' });
@@ -76,9 +105,18 @@ export function createSkillRoutes(options: SkillRoutesOptions): SkillRoute {
     const store = options.skills;
     if (store === undefined) throw new HttpError(503, { error: 'unavailable' });
 
+    if (path === ALWAYS_API || mark || unmark) {
+      const own = options.personSkills;
+      if (own === undefined) throw new HttpError(503, { error: 'unavailable' });
+      if (unmark) sendOwnSkills(res, await own.unmark(actor, unmark[1] ?? ''));
+      else if (mark) sendOwnSkills(res, await own.mark(actor, mark[1] ?? ''));
+      else sendJson(res, 200, ownSkillsJson(await own.always(actor)));
+      return true;
+    }
+
     /** Отказ чтения: у видного только названием — что закрыто и просил ли уже человек. */
     const failRead = (id: string, r: SkillFailure) =>
-      r.error === 'forbidden' ? failThingRead(options.requests, actor, id, { ok: false, error: r.error }) : fail(r);
+      r.error === 'forbidden' ? failThingRead(options.requests, actor, id, { ok: false, error: r.error }) : failEdit(actor, r);
 
     if (versions) {
       const id = versions[1] ?? '';
@@ -101,8 +139,8 @@ export function createSkillRoutes(options: SkillRoutesOptions): SkillRoute {
       const body = await readJson(req);
       onlyFields(body, ['revision']);
       const r = await store.restore(actor, id, number, revisionOf(body));
-      if (!r.ok) fail(r);
-      sendJson(res, 200, skillJson(r.value));
+      if (!r.ok) return failEdit(actor, r);
+      sendJson(res, 200, await cardJson(actor, r.value));
       return true;
     }
     if (seen) {
@@ -130,7 +168,8 @@ export function createSkillRoutes(options: SkillRoutesOptions): SkillRoute {
           ...(cursor === null ? {} : { cursor }),
         });
         if (!r.ok) badRequest('cursor');
-        sendJson(res, 200, { items: r.value.items.map(itemJson), next: r.value.next });
+        const marked = await options.personSkills?.marked(actor, r.value.items.map((s) => s.id));
+        sendJson(res, 200, { items: r.value.items.map((s) => ({ ...itemJson(s), ...(marked === undefined ? {} : { always: marked.has(s.id) }) })), next: r.value.next });
         return true;
       }
       const body = await readJson(req, SKILL_BODY_MAX);
@@ -142,8 +181,8 @@ export function createSkillRoutes(options: SkillRoutesOptions): SkillRoute {
         categoryIds: body['categoryIds'],
         ...(body['visibility'] === undefined ? {} : { visibility: body['visibility'] }),
       });
-      if (!r.ok) fail(r);
-      sendJson(res, 201, skillJson(r.value));
+      if (!r.ok) return failEdit(actor, r);
+      sendJson(res, 201, await cardJson(actor, r.value));
       return true;
     }
 
@@ -151,7 +190,7 @@ export function createSkillRoutes(options: SkillRoutesOptions): SkillRoute {
     if (method === 'GET') {
       const r = await store.get(actor, id);
       if (!r.ok) return failRead(id, r);
-      sendJson(res, 200, skillJson(r.value));
+      sendJson(res, 200, await cardJson(actor, r.value));
       return true;
     }
     const body = await readJson(req, SKILL_BODY_MAX);
@@ -160,8 +199,8 @@ export function createSkillRoutes(options: SkillRoutesOptions): SkillRoute {
     const revision = revisionOf(body);
     if (title === undefined && text === undefined && whenToUse === undefined) badRequest('body');
     const r = await store.update(actor, id, { revision, ...(title === undefined ? {} : { title }), ...(text === undefined ? {} : { text }), ...(whenToUse === undefined ? {} : { whenToUse }) });
-    if (!r.ok) fail(r);
-    sendJson(res, 200, skillJson(r.value));
+    if (!r.ok) return failEdit(actor, r);
+    sendJson(res, 200, await cardJson(actor, r.value));
     return true;
   };
 }

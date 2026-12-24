@@ -455,6 +455,12 @@ const dict = {
   'action.memory.read': { en: 'Agent read a memory record', uk: 'Агент прочитав запис пам’яті' },
   // Скилл в ответе агента (карточка 6.51)
   'action.skill.taken': { en: 'Agent used a skill', uk: 'Агент застосував скіл' },
+  'action.skill.always-on': { en: 'Skill set to always on for oneself', uk: 'Скіл позначено «завжди» для себе' },
+  'action.skill.always-off': { en: 'Always-on mark removed from a skill', uk: 'Зі скіла знято позначку «завжди»' },
+  'action.skill.here-on': { en: 'Skill turned on in a chat for oneself', uk: 'Скіл увімкнено в чаті для себе' },
+  'action.skill.here-off': { en: 'Skill no longer turned on in a chat', uk: 'Скіл більше не ввімкнено в чаті' },
+  'action.skill.skipped': { en: 'Skill switched off in a chat for oneself', uk: 'Скіл вимкнено в чаті для себе' },
+  'action.skill.returned': { en: 'Switched-off skill returned in a chat', uk: 'Вимкнений скіл повернено в чаті' },
   'field.how': { en: 'How it was chosen', uk: 'Як обрано' },
   'field.chat': { en: 'Chat', uk: 'Чат' },
   'value.chosen': { en: 'by the agent', uk: 'агентом' },

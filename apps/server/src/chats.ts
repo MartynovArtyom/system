@@ -49,6 +49,10 @@ import {
   writingsOf,
   type FileRead,
   type ShownSkill,
+  type PersonSkills,
+  type SkillLens,
+  type SkillMark,
+  type SkillStop,
   type SkillUse,
   type Tasks,
   type TaskWriting,
@@ -89,9 +93,10 @@ import { BASE_TOOLS, BASE_UNAVAILABLE, baseNotes, CHANGE_THING, GET_THING, isBas
 import { takeNotificationsLimit } from './notifications.js';
 import { attachedFile, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_NOT_UPLOADED, FILE_READABLE, buildRequest, buildSummaryRequest, escapeSlot, modelFamily, modelHasTools, type PromptSlots, type RequestPart } from './prompt.js';
 import { attachedIds, attachmentChars, fitsAlone, isAttachment, partsWithFiles, unreadFiles, withoutAttachments, type AttachmentPart, type PlacedFile } from './attachments.js';
-import { runTakeSkill, renderSkills, SKILL_LIMITS, skillSight, TAKE_SKILL, TAKE_SKILL_TOOL, nodeSkills, workSkills, type SkillSight } from './skill-use.js';
+import { runTakeSkill, renderSkills, SKILL_LIMITS, skillSight, TAKE_SKILL, TAKE_SKILL_TOOL, nodeSkills, workSkills, ownSkills, STOPPED_CALL, WORK_STOPPED, type SkillSight } from './skill-use.js';
 import { actionAllowed, closedItemsIn, endsWithQuestion, NO_TASK_AT_WORK, editedByPerson, goOnNote, look, nextItemRef, renderTask, renderTasks, runTask, sightOf, TASK, taskAtWork, TASK_CALLS_PER_ANSWER, TASK_TOOL, TOO_MANY_TASK_CALLS, shownWritings, taskForSkill, type TaskSight } from './task.js';
 import { CLOSED_NOTE, closedFileLine, closedAnswerLine, closedParts, hasClosedLine, heldRanges, hidePlace, parseRecall, RECALL, RECALL_CLOSED, RECALL_CLOSED_TOOL, RECALL_REFUSED, recalledAnswer, summaryHoldsClosed, TOO_MANY_RECALLS, type ClosedParts } from './closed-recall.js';
+import { ownSkillsJson, sendOwnSkills } from './skills.js';
 import { badFileCall, FILE_TOOLS, NOT_TEXT, parseFileCall, readSpan, READ_FILE, READ_FILE_TOOL, SEARCH_FILE, SEARCH_FILE_TOOL } from './file-tools.js';
 import { TEXTUAL } from './file-type.js';
 import { ALREADY_DONE, alreadyDone, brokenRules, readingCheck, REDO_MAX, redoNote, retryable, retryNote, retryTarget, SHOW_DRAFTS, shownRules, toBeChecked, callsIn, type AnswerCheck, type Attempt, type MadeCall, type Violation } from './redo.js';
@@ -495,6 +500,8 @@ interface Run {
   taskCalls: number;
   /** Скиллы ответа (6.51): версии на его начало, что взято и сколько вызовов. */
   skills: SkillSight;
+  /** Включённые человеком скиллы, которых нет в этом ответе (6.61): работа стоит. */
+  skillStop: readonly SkillStop[];
   /** Запросов к поставщику в этом ответе: круги, где был только task, номер круга не двигают (6.43). */
   requests: number;
   /** Прочитанное из файлов (6.44, Т07.28): в прежних ответах, содержимым в этом запросе и инструментом. */
@@ -579,6 +586,7 @@ function outcomeOf(run: Run): { outcome?: MessageOutcome } {
     ...(run.filesUnread.length > 0 ? { filesUnread: run.filesUnread } : {}),
     ...(run.redone > 0 ? { redone: run.redone } : {}),
     ...(run.notAccepted.length > 0 ? { notAccepted: run.notAccepted } : {}),
+    ...(run.skillStop.length > 0 ? { skillStop: run.skillStop } : {}),
   };
   return Object.keys(outcome).length > 0 ? { outcome } : {};
 }
@@ -682,6 +690,8 @@ export interface ChatRoutesOptions {
   readonly tasks?: Tasks | undefined;
   /** Скиллы в ответах агента (6.51); нет — инструмента take_skill нет. */
   readonly skills?: SkillUse | undefined;
+  /** Скиллы, которые человек включил и отключил себе (6.61); нет — адресов нет и кнопок под ответом нет. */
+  readonly personSkills?: PersonSkills | undefined;
   /** Поставить задание «пересказать прежние чаты человека» (3.25). Нет — прежние чаты не пересказываются. */
   readonly queuePrevious?: (actor: ChatActor, since: Date) => Promise<void>;
   /** Агент и база (5.10): инструменты, предложения и ответ на них. Нет — агент базы не касается. */
@@ -746,6 +756,8 @@ const TASKS_RE = new RegExp(`^${CHATS_API}/${ID}/tasks$`);
 const TASK_RE = new RegExp(`^${CHATS_API}/${ID}/tasks/([1-9]\\d{0,8})$`);
 const READ_RE = new RegExp(`^${CHATS_API}/${ID}/read$`);
 const PROPOSAL_RE = new RegExp(`^${CHATS_API}/${ID}/proposals/${ID}$`);
+const SKILLS_RE = new RegExp(`^${CHATS_API}/${ID}/skills$`);
+const SKILL_RE = new RegExp(`^${CHATS_API}/${ID}/skills/${ID}(/off)?$`);
 const AGENT_RE = new RegExp(`^${AGENTS_API}/${ID}$`);
 const AGENT_MODEL_RE = new RegExp(`^${AGENTS_API}/${ID}/model$`);
 
@@ -880,6 +892,9 @@ function intParam(params: URLSearchParams, name: string, min: number, max: numbe
 
 /** Чтение чужого чата одним человеком в пределах этого срока — одно открытие в журнале. */
 const OPENED_ONCE_MS = 15 * 60_000;
+
+/** removed — только когда отключён: у остальных поля нет. */
+const skillMark = (m: SkillMark) => ({ remove: m.remove, ...(m.removed ? { removed: true } : {}) });
 
 /** Писать в чат и получать ответы может только его владелец; одно правило для отправки и признака canSend. */
 const mayWrite = (actor: ChatActor, chat: Chat): boolean => chat.ownerId === actor.id;
@@ -1048,7 +1063,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   });
 
   /** Сообщение для истории: у идущего ответа — свежий текст из памяти, а не из базы. */
-  function messageJson(stored: ChatMessage, writing: ReadonlySet<string>, states: ReadonlyMap<string, OutwardState>, proposals: ReadonlyMap<string, readonly Proposal[]>, own: boolean, retryId: string | null, asks: ReadonlySet<string>, personal: ReadonlySet<string>, skillsUsed: readonly ShownSkill[]) {
+  function messageJson(stored: ChatMessage, writing: ReadonlySet<string>, states: ReadonlyMap<string, OutwardState>, proposals: ReadonlyMap<string, readonly Proposal[]>, own: boolean, retryId: string | null, asks: ReadonlySet<string>, personal: ReadonlySet<string>, skillsUsed: readonly ShownSkill[], lens: SkillLens | undefined) {
     // Пока ответ идёт, читатель видит только «Пишет…»: ни текста, ни заглушки — открыт ли ему этот ответ, ещё не известно (Т05.53).
     const still = !own && (writing.has(stored.id) || (runs.get(stored.id)?.status ?? stored.status) === 'streaming');
     const m: ChatMessage = still ? { ...stored, status: 'streaming', errorReason: null, parts: [], outcome: null } : stored;
@@ -1088,7 +1103,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       // Записи памяти, которые модель достала инструментом для этого ответа (3.13; экран — отдельной карточкой).
       memoryUsed: memoryUsedOf(parts),
       // Скиллы, взятые в этом ответе (6.51, Т07.35), — глазами читателя: скрытого нет вовсе, закрытый и удалённый без названия.
-      skillsUsed,
+      // remove — можно отключить в этом чате; removed — отключён, можно включить обратно (6.61).
+      skillsUsed: skillsUsed.map((k) => ('id' in k && lens ? { ...k, ...skillMark(lens.mark(m.id, k)) } : k)),
+      // Включённые скиллы, без которых дан ответ (6.61, Т07.38): имя — только тому, кто включил.
+      skillStop: lens?.stops(m.id, run ? run.skillStop : (m.outcome?.skillStop ?? [])) ?? [],
       // Агенты, созданные в этом ответе по просьбе человека (3.14): экран показывает ссылку.
       agentsCreated: agentsCreatedOf(parts),
       // Сообщение отправлено взамен прежнего и отличается от него (6.48, Т07.50).
@@ -1482,6 +1500,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       others += 1;
       if (others > MAX_CALLS_PER_ROUND) text = 'too many tool calls in one turn';
       else if (call.name === RECALL_CLOSED && offered) text = TOO_MANY_RECALLS;
+      // Включённый человеком скилл не поставлен — работа стоит, что бы ни было с задачей (6.61, Т07.14).
+      else if (run.skillStop.length > 0 && offered && changesThings(call.name)) text = STOPPED_CALL;
       // Создаёт, меняет или отправляет — только когда задача «в работе» (Т07.28).
       else if (options.tasks && offered && changesThings(call.name) && !PROPOSING_TOOLS.has(call.name) && !actionAllowed(run.tasks)) text = NO_TASK_AT_WORK;
       // Переделка (6.44) и ответ на отправленное взамен (6.48) видят сделанное, но могут попросить то же ещё раз.
@@ -1812,7 +1832,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
    * встаёт, а этот ответ цел.
    */
   async function goOn(run: Run): Promise<void> {
-    if (run.nextItem === null || run.cut !== null || run.yields || endsWithQuestion(run.text) || run.status !== 'streaming') return;
+    if (run.nextItem === null || run.cut !== null || run.skillStop.length > 0 || run.yields || endsWithQuestion(run.text) || run.status !== 'streaming') return;
     const s = store();
     try {
       const chat = ok(await s.getChat(run.owner, run.chatId));
@@ -2288,15 +2308,21 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       : '';
     if (notes !== '') slots.baseNotes = notes;
     // Скиллы, открытые человеку (6.51, Т07.12). Инструмент — всегда, как и остальные; нет скиллов — нет и списка.
-    if (!generic && options.skills) {
-      const offers = await options.skills.offers(run.owner);
-      // Скиллы идущей работы (6.53) ставит сама Система; записано у ответа до запроса.
-      const placed = await options.skills.place({ actor: run.owner, agentId: run.agentId, chatId: input.chat.id, messageId: run.messageId }, nodeSkills(run.tasks.tasks.values()));
-      run.skills = skillSight(offers, placed);
+    if (options.skills) {
+      // Включённые человеком (6.61, Т07.14) — любому семейству, скиллы идущей работы (6.53) — где есть инструменты. Ставит сама Система; записано до запроса.
+      const placed = await options.skills.place({ actor: run.owner, agentId: run.agentId, chatId: input.chat.id, messageId: run.messageId }, generic ? [] : nodeSkills(run.tasks.tasks.values()));
+      run.skillStop = placed.stops;
+      slots.ownSkills = ownSkills(placed);
       slots.taskSkills = workSkills(placed.node);
-      slots.skills = renderSkills(input.text, offers.filter((o) => !run.skills.put.has(o.id)));
-      slots.skillTool = true;
-      tools = [...(tools ?? []), TAKE_SKILL_TOOL];
+      run.skills = skillSight([], placed);
+      if (!generic) {
+        const offers = await options.skills.offers(run.owner, input.chat.id);
+        run.skills = skillSight(offers, placed);
+        const listed = renderSkills(input.text, offers.filter((o) => !run.skills.put.has(o.id)));
+        slots.skills = [placed.stops.length > 0 ? WORK_STOPPED : '', listed].filter((x) => x !== '').join('\n\n');
+        slots.skillTool = true;
+        tools = [...(tools ?? []), TAKE_SKILL_TOOL];
+      }
     }
     if (tools) slots.tools = toolsText(tools.map((t) => t.name));
     // Подсказка агента — место agent сборщика, как данные человека (экранирование 3.12).
@@ -2582,6 +2608,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       recalls: 0,
       lastSeq: 0,
       skills: skillSight([]),
+      skillStop: [],
       requests: 1,
       reading: { read: new Map(), unreadable: new Set() },
       tools: undefined,
@@ -2753,7 +2780,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const answers = messages.filter((m) => m.role === 'agent').map((m) => m.id);
     const proposals = (await options.agentBase?.ofMessages(actor, answers)) ?? new Map<string, Proposal[]>();
     const skills = await options.skills?.shown(actor, answers);
-    return messages.map((m) => messageJson(m, writing, states, proposals, canSend, retryId, asks, personal, skills?.get(m.id) ?? []));
+    const lens = await options.personSkills?.lens(actor, chatId, answers);
+    return messages.map((m) => messageJson(m, writing, states, proposals, canSend, retryId, asks, personal, skills?.get(m.id) ?? [], lens));
   }
 
   // ---- «Что нового» открытого чата (5.35, Т05.53) ----
@@ -3063,7 +3091,29 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       allow(method, ['GET']);
       const actor = await signedIn(req);
       const chat = await readableChat(actor, one[1] ?? '');
-      sendJson(res, 200, { chat: (await chatView(actor))(chat) });
+      // Причины над полем ввода (6.61, Т07.38) — про того, кто смотрит; кто не пишет сюда, тому нечего и показывать.
+      const own = chat.system === null && mayWrite(actor, chat) ? options.personSkills : undefined;
+      sendJson(res, 200, { chat: { ...(await chatView(actor))(chat), skillStops: (await own?.stops(actor, chat.id)) ?? [] } });
+      return;
+    }
+
+    // Свои скиллы в этом чате (6.61, Т10.06, Т07.35, Т07.39): права на настройки чата не нужны, нужен открытый чат.
+    const skills = SKILLS_RE.exec(path);
+    const skill = SKILL_RE.exec(path);
+    if (skills || skill) {
+      allow(method, skills ? ['GET'] : ['PUT', 'DELETE']);
+      const actor = await signedIn(req);
+      const own = options.personSkills;
+      if (!own) throw new HttpError(503, { error: 'unavailable' });
+      if (skills) {
+        const list = await own.inChat(actor, skills[1] ?? '');
+        if (list === null) throw new HttpError(404, NOT_FOUND);
+        sendJson(res, 200, ownSkillsJson(list));
+        return;
+      }
+      const [chatId, ref, off] = [skill?.[1] ?? '', skill?.[2] ?? '', skill?.[3] !== undefined];
+      if (method === 'PUT') sendOwnSkills(res, await (off ? own.skip(actor, chatId, ref) : own.turnOn(actor, chatId, ref)));
+      else sendOwnSkills(res, await (off ? own.restore(actor, chatId, ref) : own.turnOff(actor, chatId, ref)));
       return;
     }
 

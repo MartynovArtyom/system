@@ -8,8 +8,8 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import pg from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { MEMORY_LIMITS, openDatabase, parseMemoryRef, PersonalClosedError, type Chats, type Database, type Memory, type PersonalKeys, type SkillUse } from './index.js';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { MEMORY_LIMITS, openDatabase, parseMemoryRef, PersonalClosedError, type Chats, type Database, type Memory, type PersonalKeys, type PersonSkills, type SkillUse } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
@@ -591,7 +591,7 @@ describe.skipIf(url === '')('память чата на настоящих Postg
       const bobs = await skill(bob, 'Личный Боба', 'personal');
       const gone = await given('Удалённый');
       await admin.query('UPDATE "thing" SET "deletedAt" = now() WHERE "id" = $1', [gone]);
-      const here = new Map((await skills.offers(alice)).map((o) => [o.id, o]));
+      const here = new Map((await skills.offers(alice, shared)).map((o) => [o.id, o]));
       expect(here.get(mine)).toMatchObject({ title: 'Мой отчёт', hint: 'когда просят отчёт', owner: null, version: 1 });
       expect(here.get(open)).toMatchObject({ owner: bob.email, hint: expect.stringMatching(/^Начало текста слово .*…$/) });
       expect([...(here.get(open)?.hint ?? '')]).toHaveLength(200);
@@ -610,7 +610,7 @@ describe.skipIf(url === '')('память чата на настоящих Postg
       const [id, work] = [await skill(bob, 'Личный Боба', 'personal'), await skill(bob, 'Рабочий Боба', 'hidden')];
       const chat = await newChat(master, { title: 'Чат Мастера' });
       const at = await answered(master, chat);
-      const offered = async () => (await skills.offers(master)).map((o) => o.id);
+      const offered = async () => (await skills.offers(master, chat)).map((o) => o.id);
       expect(await offered()).toContain(work);
       expect(await offered()).not.toContain(id);
       expect(await skills.take(by(master, chat, at), { id, ...take })).toEqual({ ok: false, error: 'not-found' });
@@ -673,6 +673,7 @@ describe.skipIf(url === '')('память чата на настоящих Postg
       const put = await skills.place(by(alice, shared, at), node);
       expect(put.node.map((x) => [x.id, x.version, x.owner])).toEqual([[a, 1, bob.email], [b, 2, bob.email]]);
       expect(put.chars).toBe(60_007);
+      expect([put.always, put.stops]).toEqual([[], []]);
       const row = (skillId: string, version: number) => ({ skillId, version, how: 'chosen', task: 2, item: [1] });
       expect(await rows(at)).toEqual([row(a, 1), row(b, 2)]);
       const next = await answered(alice, shared);
@@ -681,7 +682,7 @@ describe.skipIf(url === '')('память чата на настоящих Postg
       journal.down = false;
       expect(await rows(next)).toEqual([]);
       await expect(skills.place(by(bob, shared, next), node)).rejects.toThrow('ответа нет');
-      expect(await skills.place(by(alice, shared, next), [])).toEqual({ node: [], chars: 0 });
+      expect(await skills.place(by(alice, shared, next), [])).toEqual({ here: [], always: [], node: [], stops: [], chars: 0 });
     });
 
     it('под ответом — только спросившему: открытый с названием, закрытый без него, скрытого нет вовсе, удалённый — «удалён»; остальным — ничего', async () => {
@@ -707,6 +708,254 @@ describe.skipIf(url === '')('память чата на настоящих Postg
       await admin.query('DELETE FROM "thing" WHERE "id" = $1', [open]);
       expect((await skills.shown(alice, [at, 'не-uuid'])).get(at)).toContainEqual({ deleted: true });
       expect(await rows(at)).toHaveLength(5);
+    });
+
+    describe('когда действует скилл человека (карточка 6.61; Т07.14, Т07.34–Т07.39, Т07.42, Т07.53, Т07.55, Т10.06)', () => {
+      let own: PersonSkills;
+      let work = '';
+      const none = { here: [], always: [], node: [], stops: [], chars: 0 };
+      const close = (id: string) => admin.query('DELETE FROM "thing_access" WHERE "thingId" = $1', [id]);
+      const marks = async (who: Person) => (await own.always(who)).items.map((x) => [x.title, x.state]);
+      const question = (who: Person, chatId = work) =>
+        admin.query(
+          `INSERT INTO "chat_message" ("chatId", "seq", "role", "authorId", "status", "formatVersion", "parts")
+           SELECT $1, coalesce(max("seq"), 0) + 1, 'person', $2, 'done', 1, '{"parts":[{"type":"text","text":"?"}]}'::jsonb FROM "chat_message" WHERE "chatId" = $1`,
+          [chatId, who.id],
+        );
+      const list = async (who: Person, chatId = work) => (await own.inChat(who, chatId))?.items.map((x) => [x.title, x.source, x.state]);
+      const placedIn = async (chatId = work, node: string[] = []) => {
+        const put = await skills.place(by(alice, chatId, await answered(alice, chatId)), node.map((skillId) => ({ skillId, how: 'chosen' as const, task: { number: 1, item: [] } })));
+        return [put.here, put.always, put.node].map((x) => x.map((k) => k.title));
+      };
+      const offered = async (id: string, who: Person = alice, chatId = work) => (await skills.offers(who, chatId)).some((o) => o.id === id);
+      beforeAll(() => {
+        own = db.openPersonSkills(journal);
+      });
+      beforeEach(async () => {
+        await admin.query('DELETE FROM "person_skill"');
+        await admin.query('DELETE FROM "chat_person_skill"');
+        const c = await chats.createChat(alice, {});
+        if (!c.ok) throw new Error(c.error);
+        work = c.value.id;
+        // Чат открыт Бобу.
+        await admin.query('UPDATE "chat" SET "personal" = false WHERE "id" = $1', [work]);
+        await admin.query(`UPDATE "thing" SET "visibility" = 'hidden', "personalOrigin" = false WHERE "id" = $1`, [work]);
+        await admin.query('INSERT INTO "thing_access" ("thingId", "userId") VALUES ($1, $2)', [work, bob.id]);
+        journal.records.length = 0;
+      });
+
+      it('отметить, убрать, повторить: слова и знаки, журнал без чата; закрытый и чужой личный не отметить; журнал недоступен — отметки нет', async () => {
+        const [id, mine] = [await given('Отчёт', 'public', { text: 'Кто-то — собери: 3 цифры!' }), await skill(alice, 'Мой', 'personal')];
+        const on = await own.mark(alice, id);
+        expect(on).toMatchObject({ ok: true, noRoom: false, value: { items: [{ id, title: 'Отчёт', owner: bob.email, state: 'on', chars: 25, words: 4 }], chars: 25, words: 4 } });
+        await own.mark(alice, id);
+        expect(await own.mark(alice, mine)).toMatchObject({ ok: true, value: { chars: 25 + TEXT.length } });
+        expect([...(await own.marked(alice, [id, mine, work, 'не-uuid']))].sort()).toEqual([id, mine].sort());
+        expect(await marks(bob)).toEqual([]);
+        for (const x of [await skill(bob, 'Закрытый', 'hidden'), await skill(bob, 'Личный', 'personal'), work, 'не-uuid']) expect(await own.mark(alice, x)).toEqual({ ok: false, error: 'not-found' });
+        const key = on.ok ? (on.value.items[0]?.key ?? '') : '';
+        expect(await own.unmark(bob, key)).toEqual({ ok: false, error: 'not-found' });
+        expect(await own.unmark(alice, key)).toMatchObject({ ok: true, value: { items: [{ id: mine }] } });
+        expect(await own.unmark(alice, id)).toMatchObject({ ok: true });
+        expect(journal.records).toEqual(
+          [['skill.always-on', id], ['skill.always-on', mine], ['skill.always-off', id]].map(([action, x]) => ({ action, person: { id: alice.id, label: alice.email }, object: { type: 'thing', id: x } })),
+        );
+        journal.down = true;
+        await expect(own.mark(alice, id)).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+        journal.down = false;
+        expect(await marks(alice)).toEqual([['Мой', 'on']]);
+      });
+
+      it('чужой личный скилл Мастеру не включить ни «всегда», ни «в этом агенте», пока хозяин не поделился; забрал обратно — как закрытый (Т07.57)', async () => {
+        const id = await skill(bob, 'Личный Боба', 'personal');
+        const chat = await newChat(master, { title: 'Чат Мастера' });
+        expect(await own.mark(master, id)).toEqual({ ok: false, error: 'not-found' });
+        expect(await own.turnOn(master, chat, id)).toEqual({ ok: false, error: 'not-found' });
+        await admin.query('INSERT INTO "thing_access" ("thingId", "userId") VALUES ($1, $2)', [id, master.id]);
+        expect(await own.mark(master, id)).toMatchObject({ ok: true });
+        expect(await own.turnOn(master, chat, id)).toMatchObject({ ok: true });
+        expect((await own.inChat(master, chat))?.items.map((x) => x.state)).toEqual(['on']);
+        await close(id);
+        expect(await marks(master)).toEqual([['Личный Боба', 'closed']]);
+        expect(await skills.place(by(master, chat, await answered(master, chat)), [])).toMatchObject({ here: [], always: [], stops: [{ skillId: id, state: 'closed' }] });
+      });
+
+      it('предел отметок держится и у двух запросов сразу', async () => {
+        for (let i = 0; i < 9; i += 1) expect(await own.mark(alice, await skill(alice, `С${i}`, 'hidden'))).toMatchObject({ ok: true });
+        const two = await Promise.all([await given('Десятый'), await given('Одиннадцатый')].map((id) => own.mark(alice, id)));
+        expect(two.map((r) => r.ok || r.error).sort()).toEqual(['too-many', true]);
+        expect(await marks(alice)).toHaveLength(10);
+      });
+
+      it('двое в одном чате: ставится только своё, в любом чате и в созданном после отметки; под ответом видит только спросивший', async () => {
+        const [a, b] = [await given('Алисин'), await skill(bob, 'Бобов', 'public')];
+        await admin.query('INSERT INTO "thing_access" ("thingId", "userId") VALUES ($1, $2) ON CONFLICT DO NOTHING', [b, alice.id]);
+        await own.mark(alice, a);
+        await own.mark(bob, b);
+        const later = await chats.createChat(alice, {});
+        if (!later.ok) throw new Error(later.error);
+        for (const chatId of [work, personal, later.value.id]) {
+          await question(alice, chatId);
+          const at = await answered(alice, chatId);
+          const put = await skills.place(by(alice, chatId, at), [{ skillId: a, how: 'chosen', task: { number: 1, item: [] } }]);
+          expect(put).toMatchObject({ always: [{ id: a, version: 1, text: TEXT }], node: [], stops: [], chars: TEXT.length });
+          expect(await rows(at)).toEqual([{ skillId: a, version: 1, how: 'always', task: null, item: null }]);
+          expect((await skills.shown(alice, [at])).get(at)).toEqual([{ id: a, title: 'Алисин', version: 1, how: 'always' }]);
+          // Скилл Бобу открыт — он его автор, — но чужая отметка не видна; Мастеру тоже.
+          for (const who of [bob, master]) expect((await skills.shown(who, [at])).size).toBe(0);
+          if (chatId !== work) continue;
+          expect((await own.lens(alice, work, [at])).mark(at, { id: a, how: 'always' })).toEqual({ remove: 'chat', removed: false });
+          expect((await own.lens(bob, work, [at])).mark(at, { id: a, how: 'always' })).toEqual({ remove: null, removed: false });
+        }
+        await own.unmark(alice, a);
+        expect(await skills.place(by(alice, work, await answered(alice, work)), [])).toEqual(none);
+      });
+
+      it('закрыли, удалили, не поместился — работа стоит, причина с прежним именем у отметившего; чужому — только что она стоит; сняли — идёт', async () => {
+        const [closed, gone, big, huge] = [await given('Закроют'), await given('Удалят'), await given('Большой', 'public', { text: 'б'.repeat(60_000) }), await given('Ещё больше', 'public', { text: 'е'.repeat(50_000) })];
+        for (const id of [closed, gone, big]) await own.mark(alice, id);
+        expect(await own.willFit(alice, huge, 'е'.repeat(50_000))).toBe(false);
+        expect(await own.willFit(alice, big, 'б')).toBe(true);
+        expect(await own.mark(alice, huge)).toMatchObject({ ok: true, noRoom: true });
+        await admin.query('UPDATE "thing" SET "authorId" = $2, "title" = $3 WHERE "id" = $1', [closed, master.id, 'Новое имя']);
+        await close(closed);
+        await admin.query('UPDATE "thing" SET "deletedAt" = now() WHERE "id" = $1', [gone]);
+        const all = await own.always(alice);
+        expect(all).toMatchObject({ chars: 60_000, words: 1 });
+        expect(await marks(alice)).toEqual([['Закроют', 'closed'], ['Удалят', 'deleted'], ['Большой', 'on'], ['Ещё больше', 'no-room']]);
+        expect(JSON.stringify(all)).not.toContain(closed);
+        await question(alice);
+        const at = await answered(alice, work);
+        const put = await skills.place(by(alice, work, at), []);
+        expect(put.always.map((x) => x.id)).toEqual([big]);
+        expect(put.stops).toEqual([{ skillId: closed, state: 'closed' }, { skillId: gone, state: 'deleted' }, { skillId: huge, state: 'no-room' }].map((x) => ({ ...x, source: 'always' })));
+        const stop = { key: expect.any(String), source: 'always' };
+        const shown = [{ ...stop, title: 'Закроют', state: 'closed' }, { ...stop, title: 'Удалят', state: 'deleted' }, { ...stop, title: 'Ещё больше', state: 'no-room' }];
+        expect(await own.stops(alice, work)).toEqual(shown);
+        expect((await own.lens(alice, work, [at])).stops(at, put.stops)).toEqual(shown);
+        for (const who of [bob, master]) expect((await own.lens(who, work, [at])).stops(at, put.stops)).toEqual([{ state: 'unavailable' }]);
+        for (const x of all.items) if (x.state !== 'on') await own.unmark(alice, x.key);
+        expect(await own.stops(alice, work)).toEqual([]);
+        // У прежнего ответа причина остаётся с именем, снимать уже нечего.
+        expect((await own.lens(alice, work, [at])).stops(at, put.stops)[0]).toEqual({ title: 'Закроют', state: 'closed', source: 'always' });
+        journal.down = true;
+        const last = await answered(alice, work);
+        await expect(skills.place(by(alice, work, last), [])).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+        journal.down = false;
+        expect(await rows(last)).toEqual([]);
+      });
+
+      it('«в этом агенте»: только у включившего и только в этом чате; сильнее «всегда» и ставится один раз; список чужого не виден, закрытый не включить', async () => {
+        const [a, both, mine] = [await given('Здесь'), await given('И там, и тут'), await skill(alice, 'Мой', 'personal')];
+        await own.mark(alice, both);
+        await own.mark(alice, mine);
+        journal.records.length = 0;
+        const on = await own.turnOn(alice, work, a);
+        expect(on).toMatchObject({ ok: true, noRoom: false, value: { items: [{ id: a, title: 'Здесь', owner: bob.email, source: 'here', state: 'on', chars: TEXT.length, words: 8 }, { source: 'always' }, { source: 'always' }] } });
+        await own.turnOn(alice, work, a);
+        await own.turnOn(alice, work, both);
+        expect(await list(alice)).toEqual([['Здесь', 'here', 'on'], ['И там, и тут', 'here', 'on'], ['Мой', 'always', 'on']]);
+        expect(await placedIn(work, [a])).toEqual([['Здесь', 'И там, и тут'], ['Мой'], []]);
+        expect(await placedIn(personal)).toEqual([[], ['И там, и тут', 'Мой'], []]);
+        // Участник чата прав на настройки не имеет, а свой список ведёт; чужого не видит, личного скилла Алисы ему не включить.
+        expect(await list(bob)).toEqual([]);
+        expect(await own.turnOn(bob, work, mine)).toEqual({ ok: false, error: 'not-found' });
+        const bobs = await skill(bob, 'Бобов', 'personal');
+        await own.turnOn(bob, work, bobs);
+        expect([await list(bob), (await list(alice))?.length]).toEqual([[['Бобов', 'here', 'on']], 3]);
+        expect(await own.inChat(bob, personal)).toBeNull();
+        for (const f of [own.turnOn, own.turnOff, own.skip, own.restore]) for (const [chatId, ref] of [[personal, bobs], [work, 'не-uuid'], [work, work]] as const) expect(await f(bob, chatId, ref)).toEqual({ ok: false, error: 'not-found' });
+        // Убрать: по key; «всегда» остаётся.
+        const key = on.ok ? (on.value.items[0]?.key ?? '') : '';
+        expect(await own.turnOff(bob, work, key)).toEqual({ ok: false, error: 'not-found' });
+        await own.turnOff(alice, work, key);
+        await own.turnOff(alice, work, key);
+        await own.turnOff(alice, work, both);
+        expect(await list(alice)).toEqual([['И там, и тут', 'always', 'on'], ['Мой', 'always', 'on']]);
+        expect(await offered(a)).toBe(true);
+        expect(journal.records.filter((r) => r.action !== 'skill.taken').map((r) => [r.action, r.person?.id, r.object?.id, r.place])).toEqual(
+          [['skill.here-on', alice, a], ['skill.here-on', alice, both], ['skill.here-on', bob, bobs], ['skill.here-off', alice, a], ['skill.here-off', alice, both]].map(([action, who, id]) => [action, (who as Person).id, id, { chatId: work }]),
+        );
+      });
+
+      it('в чате не больше 10 включённых, и у двух запросов сразу; журнал недоступен — записи нет', async () => {
+        for (let i = 0; i < 9; i += 1) expect(await own.turnOn(alice, work, await skill(alice, `Ч${i}`, 'hidden'))).toMatchObject({ ok: true });
+        journal.down = true;
+        await expect(own.turnOn(alice, work, await given('Не записан'))).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+        journal.down = false;
+        const two = await Promise.all([await given('Десятый'), await given('Одиннадцатый')].map((id) => own.turnOn(alice, work, id)));
+        expect(two.map((r) => r.ok || r.error).sort()).toEqual(['too-many', true]);
+        expect(await list(alice)).toHaveLength(10);
+        expect(await own.turnOn(alice, personal, await given('Другой чат'))).toMatchObject({ ok: true });
+      });
+
+      it('взятый агентом отключает спросивший, для себя и в этом чате; не предлагается, не берётся, из задачи не ставится; включается обратно', async () => {
+        const id = await given('Взятый');
+        await question(alice);
+        const at = await answered(alice, work);
+        await skills.take(by(alice, work, at), { id, ...take });
+        const mark = async (who: Person, how = 'chosen') => (await own.lens(who, work, [at])).mark(at, { id, how });
+        expect([await mark(alice), await mark(bob), await mark(alice, 'prescribed'), await mark(alice, 'mode')]).toEqual([{ remove: 'chat', removed: false }, ...[1, 2, 3].map(() => ({ remove: null, removed: false }))]);
+        // Боб не спрашивал, в личном чате скилла в ответе не было.
+        expect(await own.skip(bob, work, id)).toEqual({ ok: false, error: 'not-found' });
+        const other = await chats.createChat(alice, {});
+        expect(other.ok && (await own.skip(alice, other.value.id, id))).toEqual({ ok: false, error: 'not-found' });
+        journal.records.length = 0;
+        const off = await own.skip(alice, work, id);
+        await own.skip(alice, work, id);
+        expect(off).toMatchObject({ ok: true, value: { items: [{ id, title: 'Взятый', source: 'agent', state: 'off' }], chars: 0, words: 0 } });
+        expect([await mark(alice), await list(bob), await placedIn(work, [id])]).toEqual([{ remove: null, removed: true }, [], [[], [], []]]);
+        expect([await offered(id), await offered(id, alice, personal), await offered(id, bob)]).toEqual([false, true, true]);
+        expect(await skills.take(by(alice, work, await answered(alice, work)), { id, ...take })).toEqual({ ok: false, error: 'not-found' });
+        const key = off.ok ? (off.value.items[0]?.key ?? '') : '';
+        for (let i = 0; i < 2; i += 1) expect(await own.restore(alice, work, key)).toMatchObject({ ok: true, value: { items: [] } });
+        expect([await offered(id), await placedIn(work, [id])]).toEqual([true, [[], [], ['Взятый']]]);
+        expect(journal.records.filter((r) => r.action !== 'skill.taken').map((r) => [r.action, r.place])).toEqual([['skill.skipped', { chatId: work }], ['skill.returned', { chatId: work }]]);
+        // Отключил и потом потерял доступ — показывать нечего; отключить закрытый ему скилл агента нельзя.
+        await own.skip(alice, work, id);
+        await close(id);
+        expect(await list(alice)).toEqual([]);
+      });
+
+      it('«всегда» и «в этом агенте» отключаются в одном чате: отметка и включение помнятся, работа без закрытого идёт', async () => {
+        const [a, h] = [await given('Всегда'), await given('Здесь')];
+        await own.mark(alice, a);
+        await own.turnOn(alice, work, h);
+        for (const id of [a, h]) await own.skip(alice, work, id);
+        expect(await list(alice)).toEqual([['Здесь', 'here', 'off'], ['Всегда', 'always', 'off']]);
+        expect([await placedIn(), await placedIn(personal), await marks(alice)]).toEqual([[[], [], []], [[], ['Всегда'], []], [['Всегда', 'on']]]);
+        expect([await offered(a), await offered(h)]).toEqual([false, false]);
+        for (const id of [a, h]) await own.restore(alice, work, id);
+        expect(await placedIn()).toEqual([['Здесь'], ['Всегда'], []]);
+        // Закрыли оба: работа стоит, причины названы; отключил по key — идёт дальше.
+        await question(alice);
+        const at = await answered(alice, work);
+        for (const id of [a, h]) await close(id);
+        const put = await skills.place(by(alice, work, at), []);
+        expect(put.stops).toEqual([{ skillId: h, state: 'closed', source: 'here' }, { skillId: a, state: 'closed', source: 'always' }]);
+        const stops = await own.stops(alice, work);
+        expect(stops).toEqual([{ key: expect.any(String), title: 'Здесь', state: 'closed', source: 'here' }, { key: expect.any(String), title: 'Всегда', state: 'closed', source: 'always' }]);
+        expect((await own.lens(alice, work, [at])).stops(at, put.stops)).toEqual(stops);
+        for (const x of stops) expect(await own.skip(alice, work, 'key' in x ? (x.key ?? '') : '')).toMatchObject({ ok: true });
+        expect([await own.stops(alice, work), (await own.stops(alice, personal)).length]).toEqual([[], 1]);
+        expect((await own.lens(alice, work, [at])).stops(at, put.stops)).toEqual([{ title: 'Здесь', state: 'closed', source: 'here' }, { title: 'Всегда', state: 'closed', source: 'always' }]);
+        // Включить обратно закрытый в этом чате — работа снова стоит: включил он его сам.
+        await own.restore(alice, work, h);
+        expect(await own.stops(alice, work)).toMatchObject([{ title: 'Здесь' }]);
+        // Повторное включение отключённого — снова действует.
+        const again = await given('Снова');
+        await own.turnOn(alice, work, again);
+        await own.skip(alice, work, again);
+        expect(await own.turnOn(alice, work, again)).toMatchObject({ ok: true, value: { chars: TEXT.length } });
+      });
+
+      it('предел знаков общий: сначала «в этом агенте», «всегда» не поместился только в этом чате', async () => {
+        const [a, h] = [await given('Всегда', 'public', { text: 'а'.repeat(60_000) }), await given('Здесь', 'public', { text: 'б'.repeat(50_000) })];
+        await own.mark(alice, a);
+        expect(await own.turnOn(alice, work, h)).toMatchObject({ ok: true, noRoom: false, value: { chars: 50_000 } });
+        expect(await list(alice)).toEqual([['Здесь', 'here', 'on'], ['Всегда', 'always', 'no-room']]);
+        expect([(await own.stops(alice, work)).length, await own.stops(alice, personal)]).toEqual([1, []]);
+      });
     });
   });
 
