@@ -1673,18 +1673,16 @@ describe('лимит трат на подключение (3.9, договор #
       await chats.idle();
     });
 
-    it('уведомление об ответе ещё пишется, а расход уже учтён — ждать нечего', async () => {
+    it('уведомление о сбое ключа ещё пишется, а расход уже учтён — ждать нечего', async () => {
       models.limit = { amount: 100, period: 'month' };
-      models.delayMs = 60;
-      let away = 0;
+      models.end = { type: 'error', reason: 'bad-key' };
       let release = (): void => undefined;
       const telling = new Promise<void>((r) => (release = r));
-      const answerFinished = vi.fn(() => telling);
-      await restart({ saveWaitMs: 300, now: () => Date.now() + away, notifications: { answerFinished, limitReached: async () => undefined } as unknown as Notifications });
+      const keyTrouble = vi.fn(() => telling);
+      await restart({ saveWaitMs: 300, notifications: { keyTrouble, limitReached: async () => undefined } as unknown as Notifications });
       const chatId = await newChat();
       await send(chatId, 'Вопрос');
-      away = WATCH_GRACE_MS + 1;
-      await vi.waitFor(() => expect(answerFinished).toHaveBeenCalled());
+      await vi.waitFor(() => expect(keyTrouble).toHaveBeenCalled());
       expect((await send(chatId, 'Ещё')).agent.status).toBe('streaming');
       release();
       await chats.idle();
@@ -3060,7 +3058,6 @@ describe('уведомления и непрочитанное (4.1, догов�
         told.push(['explain', actor.id, chatId, text]);
         return { ok: true as const, value: { person: { id: 'p', seq: 1 }, agent: { id: 'a', seq: 2 }, event: { code: 'chat.notifications-only', params: {} } } };
       },
-      answerFinished: say('answer'),
       keyTrouble: say('key'),
       limitReached: say('limit'),
     } as unknown as Notifications;
@@ -3068,6 +3065,8 @@ describe('уведомления и непрочитанное (4.1, догов�
   const homes = new Map<string, Agent>();
   /** «Прочитано» в той же записи, что и конец ответа. */
   const seenOf = (id: string) => store.updates.find((u) => u.id === id && u.patch.status !== undefined)?.patch.seen;
+  /** Уведомление об ответе — тоже в ней (4.4). */
+  const notifyOf = (id: string) => store.updates.find((u) => u.id === id && u.patch.status !== undefined)?.patch.notify;
 
   beforeEach(async () => {
     told = [];
@@ -3104,8 +3103,33 @@ describe('уведомления и непрочитанное (4.1, догов�
       clock += passed;
       await chats.idle();
       expect(seenOf(sent.agent.id)).toBe(watched);
-      expect(told).toEqual(watched ? [] : [['answer', 'alice', chatId, sent.agent.id]]);
+      expect(notifyOf(sent.agent.id)).toBe(!watched);
     }
+  });
+
+  it('первая запись ответа сорвалась — уведомление не теряется: его несёт та же запись, что и ответ (4.4)', async () => {
+    models.delayMs = 60;
+    const chatId = await newChat();
+    const real = store.updateMessage.bind(store);
+    const tried: MessagePatch[] = [];
+    let down = true;
+    store.updateMessage = async (actor, id, patch) => {
+      if (patch.status !== undefined) tried.push(patch);
+      if (down) throw new Error('база недоступна');
+      return real(actor, id, patch);
+    };
+    const first = await send(chatId);
+    clock += WATCH_GRACE_MS + 1;
+    await chats.idle();
+    expect(must(store.messages.find((m) => m.id === first.agent.id)).status).toBe('streaming');
+    down = false;
+    // Дописывает следующая отправка: человек уже в чате, но тот ответ закончился без него.
+    await send(chatId, 'Ещё');
+    await chats.idle();
+    const mine = tried.filter((p) => p === tried[0]);
+    expect(mine.length).toBeGreaterThan(1);
+    expect(tried[0]).toMatchObject({ status: 'done', seen: false, notify: true });
+    expect([must(store.messages.find((m) => m.id === first.agent.id)).status, notifyOf(first.agent.id)]).toEqual(['done', true]);
   });
 
   it('открытый запрос updates — смотрит, сколько бы ни прошло; away=1 — ждёт текст, но не смотрит', async () => {
@@ -3127,7 +3151,7 @@ describe('уведомления и непрочитанное (4.1, догов�
       }
       await chats.idle();
       expect(seenOf(sent.agent.id)).toBe(watched);
-      expect(told).toEqual(watched ? [] : [['answer', 'alice', chatId, sent.agent.id]]);
+      expect(notifyOf(sent.agent.id)).toBe(!watched);
     }
   });
 
@@ -3142,7 +3166,7 @@ describe('уведомления и непрочитанное (4.1, догов�
     await wait;
     await chats.idle();
     expect(seenOf(sent.agent.id)).toBe(false);
-    expect(told).toEqual([['answer', 'alice', chatId, sent.agent.id]]);
+    expect(notifyOf(sent.agent.id)).toBe(true);
   });
 
   it('«стоп» уведомления не даёт; сбой ключа — событие владельцу и при ответе на глазах; прочие причины — ничего', async () => {
@@ -4926,16 +4950,14 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
       });
 
       it('уведомление «ответ готов» одно — о последнем ответе хода', async () => {
-        const told: string[] = [];
         let clock = Date.now();
-        const notifications = { answerFinished: async (_a: unknown, _c: unknown, id: string) => void told.push(id), limitReached: async () => undefined, keyTrouble: async () => undefined } as unknown as Notifications;
-        const chatId = await planned({ notifications, now: () => clock });
+        const chatId = await planned({ now: () => clock });
         models.scripts = [FIRST, () => ((clock += WATCH_GRACE_MS + 1), { chunks: ['Раз готово.'], end: DONE }), item(2), answer('Два готово. Дальше?')];
         await send(chatId, 'ок');
         await chats.idle();
         const said = await agentSaid(chatId);
         expect(said.map((m) => m.status)).toEqual(['done', 'done', 'done']);
-        expect(told).toEqual([said[2]?.id]);
+        expect(store.updates.filter((u) => u.patch.notify === true).map((u) => u.id)).toEqual([said[2]?.id]);
       });
 
       it('не принят посреди хода: заменяется только он, прежнее сообщение и принятые ответы остаются', async () => {
