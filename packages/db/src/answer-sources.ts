@@ -241,10 +241,10 @@ type ShutBy = Omit<ShutAnswer, 'seq'>;
 export type ClosingRule = 'own' | 'request' | 'chain';
 
 /**
- * Правило обычных чатов. own, пока закрытое кладётся в каждый запрос: иначе нынешним читателям закрылось бы всё после первого закрытого
- * ответа. chain включает карточка 5.27 (#396), когда закрытое станет читаться только инструментом. У открытого личного чата — всегда chain.
+ * Правило обычных чатов; у открытого личного чата — всегда chain. С 5.27 (#396) закрытое в запрос не кладётся, модель читает его
+ * инструментом: поэтому chain не закрывает нынешним читателям всё подряд, а только ответы, которые закрытое открывали.
  */
-export const CLOSING: { shared: ClosingRule } = { shared: 'own' };
+export const CLOSING: { shared: ClosingRule } = { shared: 'chain' };
 
 /**
  * Какие ответы чата закрыты (Т05.14, Т05.50): прочитал закрытое сам, опирался на закрытое по правилу rule или сверка не закончена.
@@ -374,6 +374,28 @@ export async function forbiddenIn(q: pg.Pool | pg.PoolClient, chatId: string): P
   if (r.rows.length === 0) return null;
   const shut = [...((await shutAnswers(q, [chatId], readers)).get(chatId.toLowerCase()) ?? new Map<string, ShutAnswer>())];
   return { sources: r.rows, answers: shut.map(([id, a]) => ({ id, seq: a.seq, sources: a.sources })).sort((a, b) => a.seq - b.seq) };
+}
+
+/**
+ * Из вещей и чатов ids — те, чья строка в памяти сама закрыла бы новый ответ чата: у открытого личного чата с выбором «строго» закрывает
+ * и она (Т05.43). Такую строку в запрос не кладут (5.27). Чат вносит и свои источники, как в noteSources.
+ */
+export async function closingLines(q: pg.Pool | pg.PoolClient, chatId: string, ids: readonly string[]): Promise<ReadonlySet<string>> {
+  if (ids.length === 0) return new Set();
+  const strict = await q.query(`SELECT 1 FROM "chat" c WHERE c."id" = $1 AND c."personal" AND coalesce(c."hideAnswers", '${DEFAULT_HIDE}') = 'any'`, [chatId]);
+  if (strict.rows.length === 0) return new Set();
+  const readers = (await q.query<{ id: string }>(READERS, [chatId])).rows.map((x) => x.id);
+  if (readers.length === 0) return new Set();
+  const r = await q.query<{ id: string }>(
+    `SELECT l."id" FROM unnest($1::uuid[]) AS l("id") WHERE EXISTS (
+       SELECT 1 FROM (
+         SELECT 'file' AS "kind", f."id" AS "sourceId", 'line' AS "via" FROM "file" f WHERE f."id" = l."id"
+         UNION ALL SELECT 'chat', c."id", 'line' FROM "chat" c WHERE c."id" = l."id"
+         UNION ALL SELECT o."kind", o."sourceId", 'line' FROM "chat" lc CROSS JOIN LATERAL (${sourcesOf('lc."id"', 'NULL::bigint')}) o WHERE lc."id" = l."id"
+       ) x WHERE x."sourceId" <> $3::uuid AND ${SHUT})`,
+    [ids, readers, chatId],
+  );
+  return new Set(r.rows.map((x) => x.id));
 }
 
 /** Что было в запросе ответа. */

@@ -45,6 +45,8 @@ export interface PromptSlots {
   readonly tasks?: string;
   /** Заметки о базе (5.10): предложения, файлы без подтипа, вещь, о которой пишет человек; тоже в конец сообщения. */
   readonly baseNotes?: string;
+  /** Часть прежнего закрыта некоторым читателям чата (5.27): как с этим быть. Наш постоянный текст, тоже в конец сообщения. */
+  readonly closedNote?: string;
   /** Модели выдан get_record (3.24): harness говорит об индексе, даже когда в этом запросе он пуст. */
   readonly memoryTool?: boolean;
   /** Правило Персонализатора (Т05.21; Персонализатор — другая карточка). */
@@ -264,7 +266,7 @@ export function buildRequest(input: PromptInput): BuiltRequest {
   const family = modelFamily(input.target.provider, input.target.model);
   const sections = sectionsOf(family, input.slots ?? {});
   const said: readonly RequestPart[] = typeof input.message === 'string' ? [{ type: 'text', text: input.message }] : input.message;
-  const tail = [...tasksPart(family, input.slots?.tasks), ...tailPart(family, 'base-notes', 'Base notes', input.slots?.baseNotes), ...tailPart(family, 'memory-index', 'Memory index', input.slots?.memoryIndex)];
+  const tail = [...tasksPart(family, input.slots?.tasks), ...tailPart(family, 'closed-parts', 'Closed parts', input.slots?.closedNote), ...tailPart(family, 'base-notes', 'Base notes', input.slots?.baseNotes), ...tailPart(family, 'memory-index', 'Memory index', input.slots?.memoryIndex)];
   return {
     family,
     sections,

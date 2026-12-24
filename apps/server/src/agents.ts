@@ -4,6 +4,7 @@
 import type { Agent, Chats, JournalActor, MessagePart } from '@system/db';
 import { BASE_RULES } from './base-rules.js';
 import { BASE_TOOL_LINES, PUT_IN_BASE } from './base-tools.js';
+import { RECALL_CLOSED } from './closed-recall.js';
 import { READ_FILE, SEARCH_FILE } from './file-tools.js';
 import { TASK } from './task.js';
 
@@ -48,6 +49,7 @@ export function toolsText(names: readonly string[]): string {
       'create_agent: create a new agent for the person, only when the person asks for it. It acts on behalf of the person and can use only their own agents.',
     );
   }
+  if (names.includes(RECALL_CLOSED)) lines.push('recall_closed: read an earlier part of this chat that is closed to some of its readers, by the id in its line, when the question needs it.');
   if (names.includes(READ_FILE)) lines.push('read_file: read a part of an attached text file by its id, when its content is not included in the request.');
   if (names.includes(TASK)) {
     lines.push(
