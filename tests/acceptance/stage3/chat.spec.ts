@@ -7891,26 +7891,15 @@ test('Т07.18, Т07.14: скилл, взятый агентом для пунк�
   });
 });
 
-// Чужой личный скилл и Мастер (Т07.57, решение координатора — #360, 8017226347): первый тест закрывает 6.51, второй — 6.61.
+// Чужой личный скилл и Мастер (Т07.57 по словам владельца 24.12 — #439): здесь агент (6.51) и включение (6.61); сам скилл — stage5/roles.spec.ts (6.70).
 
-test('Т07.57, Т07.12: чужой личный скилл Мастер открывает и читает, но в его списке скиллов и в запросе его агента скилла нет, и агент его не берёт; хозяин поделился — всё это есть, забрал доступ — снова нет', async ({ browser, page }) => {
+test('Т07.57, Т07.12: чужой личный скилл агент Мастера не видит и не берёт — ответ как о несуществующем; хозяин поделился — берёт, забрал доступ — снова нет', async ({ browser, page }) => {
   test.setTimeout(150_000);
   await withAsker(page, browser, async ({ master, asker }) => {
     const skill = await makeSkill(asker, { visibility: 'personal' });
     const masterId = await idOf(master);
     const chatId = await createChatApi(master);
-    const read = async () => {
-      const res = await browserFetch(master, `${SKILLS_API}/${skill.id}`);
-      return { status: res.status, text: res.status === 200 ? parse<SkillCard>(res).text : null };
-    };
-    const listed = async () => {
-      const res = await browserFetch(master, `${SKILLS_API}?limit=200`);
-      expect(res.status, `список скиллов не читается (${res.text.slice(0, 200)})`).toBe(200);
-      return parse<{ items: Array<{ id: string }> }>(res).items.some((x) => x.id === skill.id);
-    };
     const outside = async (when: string) => {
-      expect(await read(), `${when}: Мастер не читает скилл по адресу`).toEqual({ status: 200, text: skill.text });
-      expect(await listed(), `${when}: скилл в списке Мастера`).toBe(false);
       const { first, results, reply } = await askSkilled(master, chatId, `вопрос ${rand()}`, [takeSkill(skill.id), takeSkill(MISSING_ID)]);
       expect(hasTool(first, TAKE_SKILL), 'инструмента take_skill в запросе нет').toBe(true);
       expect(skillLine(first, skill.id), `${when}: скилл предложен агенту Мастера`).toBe('');
@@ -7920,7 +7909,6 @@ test('Т07.57, Т07.12: чужой личный скилл Мастер откр
     await outside('не поделились');
 
     await skillAccess(asker, skill, masterId, 'PUT');
-    expect(await listed(), 'поделились, а в списке Мастера скилла нет').toBe(true);
     const shared = await askSkilled(master, chatId, `со скиллом ${rand()}`, [takeSkill(skill.id)]);
     expect(skillLine(shared.first, skill.id), 'поделились, а агенту скилл не предложен').toContain(skill.title);
     expect(shared.results[0], 'поделились, а агент скилл не взял').toContain(skill.text);

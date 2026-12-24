@@ -1286,6 +1286,68 @@ test('Т11.37: право создавать скиллы включено у р
   });
 });
 
+// Слова владельца 24.12 (#439): личный скилл Мастеру закрыт. Договор — 8028175315 и 8028194607: «поделились — читает, но не правит» и «личное ставит
+// только автор» — решения тимлида. Пометка «6.70»; агент Мастера и включение себе — stage3/chat.spec.ts, их закрывают 6.51 и 6.61.
+test('Т07.57, Т11.20: чужой личный скилл Мастеру закрыт целиком — не открывается, не читается и не правится, версий, списков и поиска нет, как у несуществующего; хозяин поделился — Мастер читает, но не правит; забрал доступ — снова закрыт', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person } = cast;
+    const { categories: [category] } = await authorWith(cast, ['Личные скиллы']);
+    const masterId = await idOf(master);
+    const skill = await newSkill(person, { text: `правило ${rand()}`, visibility: 'personal', categoryIds: [category!.id] });
+    const ghost = '00000000-0000-4000-8000-000000000000';
+    const asked = async (id: string) => {
+      const all: BrowserResponse[] = [];
+      for (const path of [skillApi(id), `${skillApi(id)}/versions`, `${skillApi(id)}/versions/${skill.revision}`, `${THINGS_API}/${id}`]) all.push(await browserFetch(master, path));
+      all.push(await send(master, skillApi(id), 'PATCH', { revision: skill.revision, text: 'правка Мастера' }), await send(master, `${THINGS_API}/${id}`, 'PATCH', { visibility: 'public' }));
+      all.push(await send(master, `${skillApi(id)}/versions/${skill.revision}/restore`, 'POST', { revision: skill.revision }), await send(master, `${skillApi(id)}/seen`, 'PUT', { revision: skill.revision }));
+      return all.map((res) => ({ status: res.status, text: res.text }));
+    };
+    const inLists = async () => {
+      const found = await browserFetch(master, `/api/base?q=${encodeURIComponent(skill.title)}`);
+      expect(found.status, 'поиск не отвечает').toBe(200);
+      return { skills: (await skillsOf(master)).some((s) => s.id === skill.id), things: await titled(master, skill.title), search: found.text.includes(skill.id) };
+    };
+    const closed = async (when: string) => {
+      const answers = await asked(skill.id);
+      expect(answers.map((a) => a.status), `${when}: чужой личный скилл Мастеру не закрыт`).toEqual(answers.map(() => 404));
+      expect(answers, `${when}: ответ отличается от ответа на несуществующий`).toEqual(await asked(ghost));
+      expect(await inLists(), `${when}: скилл в списках Мастера`).toEqual({ skills: false, things: false, search: false });
+    };
+    await closed('не поделились');
+
+    await shareWith(person, skill, masterId);
+    expect((await skillOf(master, skill.id)).text, 'поделились, а скилл не читается').toBe(skill.text);
+    expect(await inLists(), 'поделились, а в списках скилла нет').toEqual({ skills: true, things: true, search: true });
+    expectError(await send(master, skillApi(skill.id), 'PATCH', { revision: skill.revision, text: 'правка Мастера' }), 403, 'forbidden', 'Мастер правит личный скилл, которым с ним поделились');
+    expectError(await send(master, `${THINGS_API}/${skill.id}`, 'PATCH', { visibility: 'public' }), 403, 'forbidden', 'Мастер меняет видимость личного скилла');
+
+    expect((await browserFetch(person, `${accessApi(skill.id)}/${masterId}`, { method: 'DELETE' })).status, 'доступ не забран').toBeLessThan(300);
+    await closed('доступ забрали');
+    expect(await skillOf(person, skill.id), 'автору его скилл изменился или закрылся').toMatchObject({ text: skill.text, visibility: 'personal', revision: skill.revision });
+  });
+});
+
+test('Т07.57, Т16.24: «личным» скилл делает только автор — Мастеру отказ, и скилл прежний; имя личного скилла в журнале Мастеру не названо, запись о нём есть', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person } = cast;
+    const { categories: [category] } = await authorWith(cast, ['Чьё личное']);
+    const work = await newSkill(person, { categoryIds: [category!.id] });
+    expectError(await send(master, `${THINGS_API}/${work.id}`, 'PATCH', { visibility: 'personal' }), 403, 'forbidden', 'Мастер сделал чужой скилл личным');
+    expect((await skillOf(master, work.id)).visibility, 'после отказа видимость другая').toBe('hidden');
+    expect((await send(person, `${THINGS_API}/${work.id}`, 'PATCH', { visibility: 'personal' })).status, 'автор не сделал свой скилл личным').toBe(200);
+    expectError(await browserFetch(master, skillApi(work.id)), 404, 'not-found', 'скилл стал личным, а Мастеру открыт');
+
+    const names = [`Личный zq${rand()}`, `Переименован zq${rand()}`] as const;
+    const skill = await newSkill(person, { title: names[0], visibility: 'personal', categoryIds: [category!.id] });
+    expect((await send(person, skillApi(skill.id), 'PATCH', { revision: skill.revision, title: names[1] })).status, 'автор не переименовал скилл').toBe(200);
+    for (const action of ['thing.created', 'thing.changed']) {
+      const entries = await journalAbout(master, action, skill.id);
+      expect(entries.length, `в журнале нет записи ${action}`).toBeGreaterThan(0);
+      for (const name of names) expect(JSON.stringify(entries).includes(name), `${action}: в журнале имя личного скилла`).toBe(false);
+    }
+  });
+});
+
 // --- Версии скилла, сервер (карточка 6.3) ---
 // Договор — #291, 7960530275 (раздел 6 — перечень тестов); решения — 7962669771 и 7963369114 (прошлые версии: автору и Мастеру — все,
 // остальным — со дня, когда скилл им открыли). Экран — своя карточка; гонка правки с откатом, сбой журнала и обновление со старой
