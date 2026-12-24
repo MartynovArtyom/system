@@ -8104,6 +8104,7 @@ test('Т05.45: «Стоп» и сбой ответа отпускают ждущ
     stubA.failCompletions(null);
   }
   const failed = (await feedAfterQueue(page, chatId)).slice(4);
+  expect(failed.find((x) => x.role === 'agent')?.status, 'подготовка: первый ответ не закончился ошибкой').toBe('error');
   expect(saidBy(failed), 'после сбоя ждущее не ушло').toEqual([`сломается ${m}`, 'agent', `после сбоя ${m}`, 'agent']);
   expect(failed.at(-1)!.status, 'ответ на ждавшее не завершён').toBe('done');
 });
