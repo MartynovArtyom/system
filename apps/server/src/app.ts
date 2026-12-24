@@ -713,6 +713,8 @@ export async function startServer(
   const memory = db.openMemory(journal, personalKeys);
   // Расход, который не записался, ждёт записи и держит лимит (карточка 3.34).
   const spendDebts = createSpendDebts(llmConnections, { onStuck: (since, requests, recorded) => events.spendUnrecorded(since, requests, recorded) });
+  // Ответы, оборванные падением сервера, — в учёт оценкой, тоже до приёма запросов (карточка 3.36, Т02.50).
+  await spendDebts.recover();
   const chats = createChatRoutes({
     whoAmI: whoAmIFromSession(auth),
     store: chatStore,

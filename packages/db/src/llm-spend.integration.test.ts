@@ -5,7 +5,7 @@
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { openDatabase, type Database, type LlmConnections, type LlmPrices } from './index.js';
+import { openDatabase, type Database, type LlmConnections, type LlmPrices, type OpenSpend } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
@@ -66,6 +66,84 @@ describe.skipIf(url === '')('учёт расхода, цены и лимит н�
     await admin?.end();
     await server.query(`DROP DATABASE IF EXISTS ${OWN_DB} WITH (FORCE)`);
     await server.end();
+  });
+
+  describe('расход запроса, оборванного падением сервера (3.36, Т02.50)', () => {
+    const at = new Date('2026-12-23T23:59:58Z');
+    const openRows = async (): Promise<number> => Number((await admin.query<{ n: string }>('SELECT count(*) AS n FROM "llm_spend_open"')).rows[0]?.n);
+    const rowsOf = async (id: string) => (await admin.query('SELECT "id", "messageId", "inputUnits"::int AS "input", "outputUnits"::int AS "output", "estimated", "at" FROM "llm_spend" WHERE "connectionId" = $1', [id])).rows;
+    const open = (id: string, connectionId: string, over: Partial<OpenSpend> = {}) =>
+      llm.openSpend(ANNA, { id, connectionId, messageId: null, provider: 'openai', model: 'gpt-6-luna', inputChars: 4000, at, ...over });
+    /** Подъём: оборванное — в учёт, как это делает сервер. */
+    const recover = async () => {
+      for (const l of await llm.spendLeftovers()) await llm.recordSpend(l.actor, l.input);
+    };
+
+    it('итог записан — отметки нет; не записан — при подъёме одна строка-оценка своего дня, второй подъём ничего не добавляет', async () => {
+      const c = await connection(ANNA, 'openai');
+      const [done, cut] = [randomUUID(), randomUUID()];
+      await open(done, c);
+      await open(cut, c);
+      await spend(c, 'openai', 'gpt-6-luna', { id: done, usage: { input: 7, output: 3, extra: null } });
+      expect(await openRows()).toBe(1);
+      expect(await llm.spendLeftovers()).toEqual([
+        { actor: ANNA, input: { id: cut, connectionId: c, messageId: null, provider: 'openai', model: 'gpt-6-luna', usage: null, inputChars: 4000, outputChars: 0, at } },
+      ]);
+      await recover();
+      await recover();
+      expect(await openRows()).toBe(0);
+      const rows = await rowsOf(c);
+      expect(rows).toHaveLength(2);
+      expect(rows.find((r) => r.id === done)).toMatchObject({ input: 7, output: 3, estimated: false });
+      const guess = rows.find((r) => r.id === cut);
+      expect(guess).toMatchObject({ output: 0, estimated: true, at });
+      expect(guess.input).toBeGreaterThan(0);
+    });
+
+    it('расход записан, а отметка осталась (вставка опоздала): второй строки нет', async () => {
+      const c = await connection(ANNA, 'openai');
+      const id = randomUUID();
+      await spend(c, 'openai', 'gpt-6-luna', { id, usage: { input: 7, output: 3, extra: null } });
+      await open(id, c);
+      await recover();
+      expect(await openRows()).toBe(0);
+      expect(await rowsOf(c)).toMatchObject([{ id, input: 7, estimated: false }]);
+    });
+
+    it('повтор без вложений: номер тот же, вход новый', async () => {
+      const c = await connection(ANNA, 'openai');
+      const id = randomUUID();
+      await open(id, c, { inputChars: 90_000 });
+      await open(id, c, { inputChars: 10 });
+      expect((await llm.spendLeftovers()).map((l) => l.input.inputChars)).toEqual([10]);
+      await recover();
+    });
+
+    it('расход не записался — отметка цела: одной транзакцией', async () => {
+      const c = await connection(ANNA, 'openai');
+      const id = randomUUID();
+      await open(id, c);
+      await admin.query(`CREATE FUNCTION no_spend() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'нет места' USING ERRCODE = '53100'; END $$`);
+      await admin.query('CREATE TRIGGER no_spend BEFORE INSERT ON "llm_spend" FOR EACH ROW EXECUTE FUNCTION no_spend()');
+      try {
+        await expect(recover()).rejects.toMatchObject({ code: '53100' });
+        expect(await openRows()).toBe(1);
+      } finally {
+        await admin.query('DROP FUNCTION no_spend() CASCADE');
+      }
+      await recover();
+      expect(await rowsOf(c)).toHaveLength(1);
+    });
+
+    it('подключение удалили — отметка ушла с ним; писать расход чужому некуда — отметка тоже не остаётся', async () => {
+      const mine = await connection(ANNA, 'openai');
+      await open(randomUUID(), mine);
+      await admin.query('DELETE FROM "llm_connection" WHERE "id" = $1', [mine]);
+      expect(await openRows()).toBe(0);
+      await open(randomUUID(), await connection(MASTER, 'openai'));
+      await recover();
+      expect(await openRows()).toBe(0);
+    });
   });
 
   it('таблица приходит с коробкой: три поставщика, у «совместимого» цен нет; порог — вместе с ценами выше порога', async () => {

@@ -2,6 +2,7 @@
 // Договор адресов — комментарий 7904831906 в #186 (принят тимлидом, 7904836603). Доставка ответа — короткими
 // запросами с ожиданием (решение #181, 7904769386). Хранение и право — шов 3.1 (ChatStore), модель — слой 3.2
 // (ModelGateway); здесь только HTTP, ход ответа в памяти сервера и пределы.
+import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   OPEN_SCOPES,
@@ -37,6 +38,7 @@ import {
   type MessageOutcome,
   type NotAccepted,
   type MessagePart,
+  type MessagePatch,
   type MessageRef,
   type MessageStatus,
   type NewMessage,
@@ -160,6 +162,8 @@ export type ChoiceCheck = 'ok' | 'unknown-connection' | 'unknown-model' | 'no-pr
 
 /** Учёт расхода закончившегося ответа (3.9): что знает сервер чата; цену и сумму считает шов. */
 export interface SpendEntry {
+  /** Номер из start (3.36); нет — запрос к модели не начинался. */
+  readonly id?: string;
   readonly target: ModelTarget;
   readonly messageId: string;
   /** Расход от поставщика; null — не вернул. */
@@ -169,6 +173,16 @@ export interface SpendEntry {
   /** Поставщик отказал сразу, ничего не начав: сумма 0. */
   readonly refusedBeforeStream: boolean;
   readonly at: Date;
+}
+
+/** Запрос к модели, который сейчас начнётся (3.36). */
+export interface SpendStart {
+  readonly target: ModelTarget;
+  readonly messageId: string;
+  readonly inputChars: number;
+  readonly at: Date;
+  /** Тот же запрос заново (без вложений, 5.4): номер прежний. */
+  readonly id?: string;
 }
 
 /** Что серверу чата нужно от слоя моделей 3.2; настоящий — createModelGateway, в модульных тестах — сценарий. */
@@ -197,6 +211,11 @@ export interface ModelGateway {
   open(actor: ChatActor, target: ModelTarget): Promise<(request: ModelRequest, signal: AbortSignal) => AsyncIterable<ModelEvent>>;
   /** Лимит трат подключения в периоде момента at и есть ли цена модели (3.9) — перед каждым запросом к модели. */
   spend(actor: ChatActor, target: ModelTarget, at: Date): Promise<SpendGate>;
+  /**
+   * Запрос сейчас уйдёт к модели (3.36): отметка в базе, по которой расход посчитается, если сервер упадёт. Возвращает номер для
+   * record. Не записалась — причина в логе, а запрос всё равно идёт.
+   */
+  start(actor: ChatActor, entry: SpendStart): Promise<string>;
   /** Записать расход закончившегося ответа (3.9). */
   record(actor: ChatActor, entry: SpendEntry): Promise<void>;
 }
@@ -235,7 +254,7 @@ function ownChoice(
 
 /** Настоящий слой моделей: подключения человека (шов 3.2), умолчание 3.6 и адаптер поставщика (#184, 7904945003). */
 export function createModelGateway(
-  connections: Pick<LlmConnections, 'list' | 'spendStatus' | 'recordSpend'>,
+  connections: Pick<LlmConnections, 'list' | 'spendStatus' | 'recordSpend' | 'openSpend'>,
   llm: Pick<LlmService, 'adapterFor'> & DefaultModelSource,
   options: ModelGatewayOptions = {},
 ): ModelGateway {
@@ -335,6 +354,14 @@ export function createModelGateway(
       if (!r.ok) throw new HttpError(409, { error: 'no-connection' });
       return r.value;
     },
+    async start(actor, { target, id = randomUUID(), ...entry }) {
+      try {
+        await connections.openSpend(actor, { id, ...target, ...entry });
+      } catch (err) {
+        console.error(`чат: начало запроса к модели не отмечено (${String(codeOf(err) ?? 'ошибка')})`);
+      }
+      return id;
+    },
     async record(actor, entry) {
       // Частичный расход (есть вход без выхода или наоборот) идёт в шов как есть, недостающее — 0: шов оценит
       // только недостающую сторону (договор #214 7919982824, п. 3). Нет ни входа, ни выхода — null, оценка целиком.
@@ -343,6 +370,7 @@ export function createModelGateway(
           ? { input: entry.usage.input ?? 0, output: entry.usage.output ?? 0, extra: entry.usage.extra }
           : null;
       await connections.recordSpend(actor, {
+        ...(entry.id === undefined ? {} : { id: entry.id }),
         connectionId: entry.target.connectionId,
         messageId: entry.messageId,
         provider: entry.target.provider,
@@ -440,6 +468,8 @@ interface Run {
    * трат). Итог ответа тогда не пишет вторую строку за тот же круг (3.9; возврат робота, решение тимлида 7935940226).
    */
   spentRecorded: boolean;
+  /** Номер идущего запроса к модели (3.36); нет — запрос ещё не ушёл или его расход уже записан. */
+  spendId: string | undefined;
   /** Агент чата: от его имени модель обращается к инструменту (журнал memory.read). */
   readonly agentId: string;
   /** Подсказка агента чата (3.14): прочитана до сохранения сообщений; null — нет. */
@@ -1131,12 +1161,16 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     return done;
   }
 
+  /** Сколько знаков дал идущий запрос (3.36) — для той же записи, что и текст ответа. */
+  const spendSoFar = (run: Run): Pick<MessagePatch, 'spend'> =>
+    run.spendId === undefined ? {} : { spend: { id: run.spendId, outputChars: run.text.length - run.roundStart } };
+
   function scheduleFlush(run: Run): void {
     if (run.flushTimer !== undefined || run.status !== 'streaming') return;
     const wait = Math.max(0, run.lastWrite + flushMs - now());
     run.flushTimer = setTimeout(() => {
       run.flushTimer = undefined;
-      if (run.status === 'streaming') void write(run, { parts: liveParts(run) });
+      if (run.status === 'streaming') void write(run, { parts: liveParts(run), ...spendSoFar(run) });
     }, wait);
   }
 
@@ -1181,6 +1215,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         ...(run.errorReason !== null ? { errorReason: run.errorReason } : {}),
         ...(run.usage !== undefined ? { usage: run.usage } : {}),
         ...outcomeOf(run),
+        ...spendSoFar(run),
       };
     }
     run.saving = write(run, run.finalPatch).then((saved) => {
@@ -1299,6 +1334,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const reported = usage !== null && ((usage.input ?? 0) > 0 || (usage.output ?? 0) > 0);
     try {
       await models().record(run.owner, {
+        ...(run.spendId === undefined ? {} : { id: run.spendId }),
         target: run.target,
         messageId: run.messageId,
         usage,
@@ -1317,13 +1353,31 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   const SUMMARY_TIMEOUT_MS = 5 * 60_000;
 
   /** Учёт расхода одного запроса к модели вне итога ответа: круг инструмента или пересказ (3.9: строк на сообщение может быть несколько). */
-  async function recordExtra(actor: ChatActor, target: ModelTarget, messageId: string, usage: Usage | undefined, inputChars: number, outputChars: number): Promise<void> {
+  async function recordExtra(id: string | undefined, actor: ChatActor, target: ModelTarget, messageId: string, usage: Usage | undefined, inputChars: number, outputChars: number): Promise<void> {
     const u = usage !== undefined && (usage.input !== null || usage.output !== null) ? usage : null;
     try {
-      await models().record(actor, { target, messageId, usage: u, inputChars, outputChars, refusedBeforeStream: false, at: new Date(now()) });
+      await models().record(actor, { ...(id === undefined ? {} : { id }), target, messageId, usage: u, inputChars, outputChars, refusedBeforeStream: false, at: new Date(now()) });
     } catch (err) {
       console.error(`чат: учёт расхода не записался (${String(codeOf(err) ?? 'ошибка')})`);
     }
+  }
+
+  /** Расход идущего запроса записан: до следующего запроса итог ответа его не повторяет. */
+  async function recordRound(run: Run, usage: Usage | undefined): Promise<void> {
+    if (run.spentRecorded) return;
+    await recordExtra(run.spendId, run.owner, run.target, run.messageId, usage, run.inputChars, run.text.length - run.roundStart);
+    run.spentRecorded = true;
+    run.spendId = undefined;
+  }
+
+  /** Отправить run.request модели; начало запроса сначала отмечается в базе (3.36). null — за это время ответ остановили. */
+  async function ask(run: Run): Promise<AsyncIterable<ModelEvent> | null> {
+    const inputChars = charsOf(run.request);
+    run.spendId = await models().start(run.owner, { ...(run.spendId === undefined ? {} : { id: run.spendId }), target: run.target, messageId: run.messageId, inputChars, at: new Date(now()) });
+    run.spentRecorded = false;
+    // К модели запрос не ушёл — считать за него нечего (3.25).
+    run.inputChars = run.status === 'streaming' ? inputChars : 0;
+    return run.status === 'streaming' ? run.call(run.request, run.abort.signal) : null;
   }
 
   const gateOpen = (gate: SpendGate): boolean => gate.limit === null || (gate.priced && !gate.limit.reached);
@@ -1339,9 +1393,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
    */
   async function toolRound(run: Run, parts: readonly MessagePart[], usage: Usage | undefined): Promise<AsyncIterable<ModelEvent> | null> {
     const roundText = run.text.slice(run.roundStart);
-    await recordExtra(run.owner, run.target, run.messageId, usage, run.inputChars, roundText.length);
-    // Расход этого круга записан; пока к поставщику не ушёл следующий запрос, итог ответа его не повторяет.
-    run.spentRecorded = true;
+    await recordRound(run, usage);
     const calls = parts.filter((p): p is Extract<MessagePart, { type: 'tool-call' }> => p.type === 'tool-call');
     const reader = { actor: run.owner, agentId: run.agentId, chatId: run.chatId, messageId: run.messageId };
     const results: MessagePart[] = [];
@@ -1532,9 +1584,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       // В последнем круге инструментов нет: модель должна ответить.
       ...(!last && run.request.tools ? { tools: run.request.tools } : {}),
     };
-    run.inputChars = charsOf(run.request);
-    run.spentRecorded = false;
-    return run.call(run.request, run.abort.signal);
+    return ask(run);
   }
 
   /**
@@ -1571,7 +1621,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
    * без вложений (Т02.39 не нарушен). null — повторять нечего: вложений нет, повтор уже был или ответ начался. Отказ
    * поставщика расхода не даёт, в учёт идёт только повтор.
    */
-  function withoutFiles(run: Run): AsyncIterable<ModelEvent> | null {
+  async function withoutFiles(run: Run): Promise<AsyncIterable<ModelEvent> | null> {
     const ids = attachedIds(run.request.messages);
     if (run.status !== 'streaming' || run.requests > 1 || run.text !== '' || ids.length === 0) return null;
     run.filesNotSent = ids;
@@ -1581,8 +1631,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       run.reading.unreadable.add(id);
     }
     run.request = { ...run.request, messages: withoutAttachments(run.request.messages) };
-    run.inputChars = charsOf(run.request);
-    return run.call(run.request, run.abort.signal);
+    return ask(run);
   }
 
   /** Прочитанное — в незаконченные задачи (Т07.28). Не записалось — ответ цел: кусок останется в переписке, в лог причина. */
@@ -1653,8 +1702,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       run.notAccepted = rules;
       return null;
     }
-    await recordExtra(run.owner, run.target, run.messageId, usage, run.inputChars, draft.length);
-    run.spentRecorded = true;
+    await recordRound(run, usage);
     const gate = await models().spend(run.owner, run.target, new Date(now()));
     if (run.status !== 'streaming') return null;
     if (!gateOpen(gate)) {
@@ -1678,9 +1726,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       messages: [...run.request.messages, ...(draft === '' ? [] : [{ role: 'agent' as const, parts: partsOf(draft) }]), { role: 'person', parts: [{ type: 'text', text: redoNote(broken) }] }],
       ...(run.tools ? { tools: run.tools } : {}),
     };
-    run.inputChars = charsOf(run.request);
-    run.spentRecorded = false;
-    return run.call(run.request, run.abort.signal);
+    return ask(run);
   }
 
   /** Заменить текст последнего круга. Экран узнаёт об этом по позиции: все прежние меньше новой точки отсчёта. */
@@ -1698,8 +1744,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   /** Переделка сорвалась отказом поставщика: ответом остаётся последний черновик, не принятый. */
   async function backToDraft(run: Run, usage: Usage | undefined): Promise<boolean> {
     if (run.draft === null || run.status !== 'streaming') return false;
-    await recordExtra(run.owner, run.target, run.messageId, usage, run.inputChars, run.text.length - run.roundStart);
-    run.spentRecorded = true;
+    await recordRound(run, usage);
     if (run.status !== 'streaming') return false;
     replaceText(run, run.draft.text);
     run.usage = undefined;
@@ -1708,7 +1753,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     return true;
   }
 
-  async function drive(run: Run, first: () => Promise<AsyncIterable<ModelEvent>>): Promise<void> {
+  async function drive(run: Run, first: () => Promise<AsyncIterable<ModelEvent> | null>): Promise<void> {
     try {
       let stream: AsyncIterable<ModelEvent> | null = await first();
       while (stream !== null) {
@@ -1740,7 +1785,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
             run.usage = event.usage;
             settle(run, 'stopped', null);
           } else {
-            next = event.filesRefused === true ? withoutFiles(run) : null;
+            next = event.filesRefused === true ? await withoutFiles(run) : null;
             if (next !== null || (await backToDraft(run, event.usage))) break;
             run.usage = event.usage;
             settle(run, 'error', (ERROR_REASONS as readonly string[]).includes(event.reason) ? event.reason : 'other');
@@ -1998,6 +2043,12 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       if (!(await spendAllows(actor, target)) || signal.aborted) break;
       const built = buildSummaryRequest({ target, ...(current ? { previous: current.text } : {}), messages: part });
       const request: ModelRequest = { system: built.system, messages: built.messages, cache: false, maxOutputUnits: built.maxOutputUnits };
+      const id = await models().start(actor, { target, messageId, inputChars: charsOf(request), at: new Date(now()) });
+      if (signal.aborted) {
+        // Оборвали раньше, чем запрос ушёл: считать нечего.
+        await recordExtra(id, actor, target, messageId, undefined, 0, 0);
+        break;
+      }
       let text = '';
       let usage: Usage | undefined;
       let done = false;
@@ -2016,7 +2067,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       } catch {
         done = false;
       }
-      await recordExtra(actor, target, messageId, usage, charsOf(request), text.length);
+      await recordExtra(id, actor, target, messageId, usage, charsOf(request), text.length);
       const summary = clipSummary(text);
       if (!done || summary === '') {
         if (!signal.aborted) console.error('чат: пересказ не получен, ответ идёт без него');
@@ -2512,6 +2563,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       roundStart: 0,
       round: 1,
       spentRecorded: false,
+      spendId: undefined,
       agentId: input.chat.agentId,
       agentPrompt,
       personMessageId,
@@ -2566,8 +2618,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       run.request = await prepare(run, after === undefined ? input : await afterPrevious(run, input, after));
       // «Стоп» нажат, пока собирали запрос (ждали пересказ): к модели он не идёт и в учёт не попадает (3.25).
       if (run.abort.signal.aborted) throw new Error('stopped');
-      run.inputChars = charsOf(run.request);
-      return run.call(run.request, run.abort.signal);
+      return ask(run);
     }).finally(() => {
       active.delete(p);
       run.markSpent();

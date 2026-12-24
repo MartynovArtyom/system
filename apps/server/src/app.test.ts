@@ -109,6 +109,8 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
       limits: async () => new Map(),
       spendStatus: async () => ({ ok: false as const, error: 'not-found' as const }),
       recordSpend: async () => ({ ok: false as const, error: 'not-found' as const }),
+      openSpend: async () => undefined,
+      spendLeftovers: async () => [],
       shares: async () => ({ ok: false as const, error: 'not-found' as const }),
       grant: async () => ({ ok: false as const, error: 'not-found' as const }),
       revoke: async () => ({ ok: false as const, error: 'not-found' as const }),

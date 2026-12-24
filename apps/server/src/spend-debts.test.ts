@@ -1,6 +1,6 @@
 // Расход, который не записался (карточка 3.34; Т02.33–Т02.35, Т02.15, Т02.16).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SpendGate, SpendInput } from '@system/db';
+import type { SpendGate, SpendInput, SpendLeftover } from '@system/db';
 import { createModelGateway } from './chats.js';
 import { createSpendDebts, SPEND_DEBT, type SpendDebtOptions } from './spend-debts.js';
 
@@ -20,7 +20,15 @@ function book(limit: number | null = LIMIT) {
     failNext: 0,
     spent: () => [...rows.values()].reduce((sum, r) => sum + (r.usage?.input ?? 0), 0),
     release: (): void => undefined,
+    /** Начатые прошлым запуском и не записанные (3.36). */
+    left: [] as SpendLeftover[],
+    readFails: false,
     connections: {
+      openSpend: async () => undefined,
+      spendLeftovers: async () => {
+        if (b.readFails) throw Object.assign(new Error('нет связи'), { code: 'ECONNRESET' });
+        return b.left.filter((l) => !rows.has(l.input.id));
+      },
       recordSpend: async (_who: unknown, x: SpendInput) => {
         b.calls += 1;
         if (b.mode === 'hang') await new Promise<void>((r) => (b.release = r));
@@ -178,6 +186,68 @@ describe('расход не теряется при сбое записи (3.34)
     await expect(gate(debts)).rejects.toMatchObject(UNAVAILABLE);
     expect(await gate(debts)).toMatchObject({ ok: true });
     expect(b.rows.size).toBe(1);
+  });
+
+  const leftover = (id: string, over: Partial<SpendInput> = {}): SpendLeftover => ({ actor: ANNA, input: { ...input(over), id } });
+
+  it('подъём: оборванные запросы записаны, каждый один раз, со своим моментом; второй подъём ничего не добавляет (3.36)', async () => {
+    const b = book();
+    b.left = [leftover('a'), leftover('b', { connectionId: 'c2' })];
+    await make(b).recover();
+    expect([...b.rows.keys()]).toEqual(['a', 'b']);
+    expect(b.rows.get('a')?.at).toEqual(new Date('2026-12-23T23:59:00Z'));
+    await make(b).recover();
+    expect(b.calls).toBe(2);
+    expect(log).toEqual([expect.stringContaining('записано оценкой: 2')]);
+  });
+
+  it('подъём, а записать не вышло: сервер стартует, лимит на этом подключении закрыт, без лимита — открыт; записалось — открыт (3.36)', async () => {
+    for (const limit of [LIMIT, null]) {
+      const b = book(limit);
+      b.left = [leftover('a')];
+      b.mode = 'fail';
+      const debts = make(b);
+      await debts.recover();
+      if (limit === null) expect(await gate(debts)).toMatchObject({ ok: true });
+      else await expect(gate(debts)).rejects.toMatchObject(UNAVAILABLE);
+      expect(await gate(debts, 'c2')).toMatchObject({ ok: true });
+      b.mode = 'ok';
+      await vi.advanceTimersByTimeAsync(SPEND_DEBT.firstMs);
+      expect([...b.rows.keys()]).toEqual(['a']);
+      expect(await gate(debts)).toMatchObject({ ok: true });
+    }
+  });
+
+  it('подъём, а прочитать оборванное не вышло: с лимитом закрыто всё; прочитано фоном — свои идущие запросы за оборванные не приняты (3.36)', async () => {
+    const b = book();
+    b.readFails = true;
+    const debts = make(b);
+    await debts.recover();
+    for (const id of ['c1', 'c2']) await expect(gate(debts, id)).rejects.toMatchObject(UNAVAILABLE);
+    await debts.openSpend(ANNA, { id: 'mine', connectionId: 'c1', messageId: 'm2', provider: 'openai', model: 'gpt', inputChars: 5, at: new Date() });
+    b.left = [leftover('a'), leftover('mine')];
+    b.readFails = false;
+    await vi.advanceTimersByTimeAsync(SPEND_DEBT.firstMs);
+    expect([...b.rows.keys()]).toEqual(['a']);
+    expect(await gate(debts)).toMatchObject({ ok: true });
+  });
+
+  it('подъём: база молчит — старт ждёт не дольше предела (3.36)', async () => {
+    const b = book();
+    b.mode = 'hang';
+    b.left = Array.from({ length: 50 }, (_, i) => leftover(`r${i}`));
+    let up = false;
+    void make(b).recover().then(() => (up = true));
+    await vi.advanceTimersByTimeAsync(SPEND_DEBT.recoverMs + SPEND_DEBT.attemptMs);
+    expect(up).toBe(true);
+  });
+
+  it('отметка начала зависла: ответ не ждёт её вечно (3.36)', async () => {
+    const b = book();
+    const debts = make({ ...b, connections: { ...b.connections, openSpend: () => new Promise<undefined>(() => undefined) } });
+    const r = expect(debts.openSpend(ANNA, { id: 'x', connectionId: 'c1', messageId: 'm1', provider: 'openai', model: 'gpt', inputChars: 5, at: new Date() })).rejects.toMatchObject({ code: 'TIMEOUT' });
+    await vi.advanceTimersByTimeAsync(SPEND_DEBT.attemptMs);
+    await r;
   });
 
   it('база записала, а ответ о записи потерялся: второй строки нет', async () => {

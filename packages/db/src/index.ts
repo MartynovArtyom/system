@@ -59,7 +59,9 @@ export {
   type SharePerson,
   type ShareReport,
   type SpendGate,
+  type OpenSpend,
   type SpendInput,
+  type SpendLeftover,
 } from './llm-connections.js';
 export {
   LIMIT_PERIODS,
