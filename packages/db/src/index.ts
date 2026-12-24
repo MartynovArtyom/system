@@ -87,6 +87,7 @@ import { createBackups, type Backups, type PgTools } from './backups.js';
 import { createAgentBase, type AgentBase } from './agent-base.js';
 import { createThingProperties, type ThingPropertiesStore } from './thing-properties.js';
 import { createThingTypes, type ThingTypes } from './types.js';
+import { createSkills, type Skills } from './skills.js';
 import { createLlmConnections, type LlmConnections } from './llm-connections.js';
 import { QUEUE_MIGRATIONS_DIR, createJobQueue, migrateQueue, queueMigrated, type JobQueue, type JobQueueOptions } from './queue.js';
 
@@ -103,6 +104,19 @@ export {
   type ThingProperties,
   type ThingPropertiesStore,
 } from './thing-properties.js';
+export {
+  SKILL_LIMITS,
+  type NewSkill,
+  type Skill,
+  type SkillError,
+  type SkillFailure,
+  type SkillItem,
+  type SkillPage,
+  type SkillPatch,
+  type SkillQuery,
+  type SkillResult,
+  type Skills,
+} from './skills.js';
 export { databaseConfigFromEnv, type DatabaseConfig } from './config.js';
 export {
   AUTH_BASE_PATH,
@@ -212,6 +226,7 @@ export {
   type SystemMarks,
   type Thing,
   type ThingError,
+  type ThingFailure,
   type ThingKind,
   type ThingListItem,
   type ThingPatch,
@@ -536,6 +551,8 @@ export interface Database {
   openAgentBase(journal: Journal, keys?: PersonalKeys): AgentBase;
   /** Свойства вещи и предложения категорий (карточка 5.14). */
   openThingProperties(journal: Journal, keys?: PersonalKeys): ThingPropertiesStore;
+  /** Скиллы (карточка 6.1): создать, открыть, исправить. */
+  openSkills(journal: Journal): Skills;
   /** id всех файлов без журнала и ключей: команде restore, чтобы донести недостающие байты. */
   fileIds(): Promise<string[]>;
   /**
@@ -739,6 +756,10 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
     openAgentBase(journal, keys) {
       return createAgentBase(pool, journal, createThings(pool, journal, keys), keys);
+    },
+
+    openSkills(journal) {
+      return createSkills(pool, createThings(pool, journal));
     },
 
     fileIds() {

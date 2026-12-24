@@ -15,6 +15,8 @@ export interface RoleRights {
   readonly grantAccess: boolean;
   /** Получает уведомления безопасности (карточка 5.8; Т14.06). */
   readonly securityNotices: boolean;
+  /** Создавать скиллы и артефакты (карточка 6.1; Т11.37). У новой роли включено. */
+  readonly createSkills: boolean;
 }
 
 export interface Role {
@@ -85,9 +87,9 @@ function cleanName(v: unknown): string | null {
   return t.length >= 1 && t.length <= MAX_ROLE_NAME ? t : null;
 }
 
-const RIGHT_KEYS = ['createCategories', 'assignCategories', 'grantAccess', 'securityNotices'] as const;
+const RIGHT_KEYS = ['createCategories', 'assignCategories', 'grantAccess', 'securityNotices', 'createSkills'] as const;
 /** Имена прав в журнале — коды закрытого списка. */
-const RIGHT_FIELDS = { createCategories: 'create-categories', assignCategories: 'assign-categories', grantAccess: 'grant-access', securityNotices: 'security-notices' } as const;
+const RIGHT_FIELDS = { createCategories: 'create-categories', assignCategories: 'assign-categories', grantAccess: 'grant-access', securityNotices: 'security-notices', createSkills: 'create-skills' } as const;
 
 function cleanRights(v: unknown): Partial<RoleRights> | null {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return null;
@@ -108,6 +110,7 @@ interface RoleRow {
   assignCategories: boolean;
   grantAccess: boolean;
   securityNotices: boolean;
+  createSkills: boolean;
   upload: UploadKind[];
   categoryIds: string[];
   uploadCategoryIds: string[];
@@ -118,6 +121,7 @@ const ROLE_SELECT = `SELECT r."id", r."builtin", r."name",
        ELSE (SELECT count(*)::int FROM "person_role" p WHERE p."roleId" = r."id") END AS "people",
   r."canCreateCategories" AS "createCategories", r."canAssignCategories" AS "assignCategories", r."canGrantAccess" AS "grantAccess",
   r."securityNotices",
+  r."canCreateSkills" AS "createSkills",
   r."uploadKinds" AS "upload",
   ARRAY(SELECT c."categoryId"::text FROM "role_category" c WHERE c."roleId" = r."id" ORDER BY c."categoryId") AS "categoryIds",
   ARRAY(SELECT c."categoryId"::text FROM "role_upload_category" c WHERE c."roleId" = r."id" ORDER BY c."categoryId") AS "uploadCategoryIds"
@@ -158,6 +162,7 @@ export function createRoles(pool: pg.Pool, journal: Journal): Roles {
         assignCategories: master || r.assignCategories,
         grantAccess: master || r.grantAccess,
         securityNotices: master || r.securityNotices,
+        createSkills: master || r.createSkills,
       },
       upload: master ? UPLOAD_KINDS : r.upload,
       categoryIds: r.categoryIds.filter((id) => tree.visible(id)),
@@ -192,9 +197,9 @@ export function createRoles(pool: pg.Pool, journal: Journal): Roles {
 
   return {
     async rightsOf(personId) {
-      if (!isUuid(personId)) return { roleId: null, createCategories: false, assignCategories: false, grantAccess: false, upload: [] };
-      const { roleId, createCategories, assignCategories, grantAccess, upload } = await loadAccess(pool, personId);
-      return { roleId, createCategories, assignCategories, grantAccess, upload };
+      if (!isUuid(personId)) return { roleId: null, createCategories: false, assignCategories: false, grantAccess: false, createSkills: false, upload: [] };
+      const { roleId, createCategories, assignCategories, grantAccess, createSkills, upload } = await loadAccess(pool, personId);
+      return { roleId, createCategories, assignCategories, grantAccess, createSkills, upload };
     },
 
     async listRoles(actor) {
@@ -231,14 +236,14 @@ export function createRoles(pool: pg.Pool, journal: Journal): Roles {
         if (role.builtin === 'master' || (role.builtin !== null && patch.name !== undefined)) return fail('builtin-role');
         const change: Record<string, FieldChange> = {};
         if (name !== role.name) change['name'] = { before: role.name, after: name };
-        const next = { createCategories: role.createCategories, assignCategories: role.assignCategories, grantAccess: role.grantAccess, securityNotices: role.securityNotices, ...rights };
+        const next = { createCategories: role.createCategories, assignCategories: role.assignCategories, grantAccess: role.grantAccess, securityNotices: role.securityNotices, createSkills: role.createSkills, ...rights };
         for (const key of RIGHT_KEYS) {
           if (next[key] !== role[key]) change[RIGHT_FIELDS[key]] = { before: role[key] ? 'on' : 'off', after: next[key] ? 'on' : 'off' };
         }
         if (Object.keys(change).length > 0) {
           await client.query(
-            'UPDATE "role" SET "name" = $2, "canCreateCategories" = $3, "canAssignCategories" = $4, "canGrantAccess" = $5, "securityNotices" = $6 WHERE "id" = $1',
-            [role.id, name, next.createCategories, next.assignCategories, next.grantAccess, next.securityNotices],
+            'UPDATE "role" SET "name" = $2, "canCreateCategories" = $3, "canAssignCategories" = $4, "canGrantAccess" = $5, "securityNotices" = $6, "canCreateSkills" = $7 WHERE "id" = $1',
+            [role.id, name, next.createCategories, next.assignCategories, next.grantAccess, next.securityNotices, next.createSkills],
           );
           // Какая роль — видно и тогда, когда имя не менялось.
           await journal.record({

@@ -95,7 +95,7 @@ export interface ThingStep<E extends string = never> {
   readonly entry?: Partial<Pick<JournalRecord, 'action' | 'via' | 'place' | 'change'>>;
 }
 
-/** Те же create и update с шагом: зовёт только шов предложений (agent-base.ts), наружу пакета не выходит. */
+/** Те же create и update с шагом: зовут швы предложений (agent-base.ts), свойств и скиллов, наружу пакета не выходит. */
 export interface SteppedThings {
   createStep<E extends string>(actor: JournalActor, input: NewThing, marks: SystemMarks, step: ThingStep<E>): Promise<ThingStepResult<Thing, E>>;
   updateStep<E extends string>(actor: JournalActor, id: string, patch: ThingPatch, step: ThingStep<E>): Promise<ThingStepResult<Thing, E>>;
@@ -114,8 +114,8 @@ export interface SystemMarks {
 /**
  * Ошибки. 'not-found' — нет такой вещи ИЛИ человек её не видит: ответ одинаковый (кто не видит, не узнаёт,
  * что вещь есть). 'forbidden' — видит, но менять не может. 'upload-forbidden' — роль не грузит в базу этот вид (Т11.17).
- * 'widens-access' — категория расширила бы круг видящих, а делиться вещью человек не вправе (Т16.32). Остальные — неверный
- * запрос.
+ * 'widens-access' — категория расширила бы круг видящих, а делиться вещью человек не вправе (Т16.32). 'name-taken' — у
+ * хозяина уже есть вещь этого вида с таким именем (Т10.28). Остальные — неверный запрос.
  */
 export type ThingError =
   | 'bad-kind'
@@ -126,11 +126,19 @@ export type ThingError =
   | 'not-found'
   | 'forbidden'
   | 'upload-forbidden'
-  | 'widens-access';
+  | 'widens-access'
+  | 'name-taken';
 
-export type ThingResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: ThingError };
+/** Отказ; suggestion — свободное имя, только с name-taken (Т10.33). */
+export interface ThingFailure<E extends string = ThingError> {
+  readonly ok: false;
+  readonly error: E;
+  readonly suggestion?: string;
+}
 
-export type ThingStepResult<T, E extends string> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: ThingError | E };
+export type ThingResult<T> = { readonly ok: true; readonly value: T } | ThingFailure;
+
+export type ThingStepResult<T, E extends string> = { readonly ok: true; readonly value: T } | ThingFailure<ThingError | E>;
 
 export interface Things extends Categories {
   /**
@@ -178,11 +186,11 @@ export function typeOfKind(kind: ThingKind): { type: string; subtype: string | n
   return { type: kind, subtype: null };
 }
 
-/** Название: строка, после обрезки пробелов 1..max знаков. */
+/** Название: строка, после обрезки пробелов 1..max знаков; знак NUL PostgreSQL не хранит. */
 function cleanText(v: unknown, max: number): string | null {
   if (typeof v !== 'string') return null;
   const t = v.trim();
-  return t.length >= 1 && t.length <= max ? t : null;
+  return t.length >= 1 && t.length <= max && !t.includes('\0') ? t : null;
 }
 
 /** Список id категорий: массив UUID без повторов; иначе null. */
@@ -260,7 +268,7 @@ export function titleVisible(t: string): string {
     AND NOT EXISTS (SELECT 1 FROM "file" nr WHERE nr."id" = ${t}."id" AND nr."state" <> 'ready'))`;
 }
 
-interface ThingRow {
+export interface ThingRow {
   id: string;
   kind: ThingKind;
   title: string;
@@ -277,11 +285,11 @@ interface ThingRow {
   nameSealed: Buffer | null;
 }
 
-const THING_COLUMNS = `t."id", t."kind", t."title", t."authorId", t."type", t."subtype", t."visibility", t."personalOrigin", t."visibilityFrom", t."createdAt",
+export const THING_COLUMNS = `t."id", t."kind", t."title", t."authorId", t."type", t."subtype", t."visibility", t."personalOrigin", t."visibilityFrom", t."createdAt",
   ARRAY(SELECT tc."categoryId"::text FROM "thing_category" tc WHERE tc."thingId" = t."id" ORDER BY tc."categoryId") AS "categoryIds",
   (SELECT f."nameSealed" FROM "file" f WHERE f."id" = t."id") AS "nameSealed"`;
 
-const toThing = (r: ThingRow, tree: CategoryTree): Thing => ({
+export const toThing = (r: ThingRow, tree: CategoryTree): Thing => ({
   id: r.id,
   kind: r.kind,
   title: r.title,
@@ -294,13 +302,21 @@ const toThing = (r: ThingRow, tree: CategoryTree): Thing => ({
 });
 
 
+/** Виды, на которые автор ставит категорию сам, без права присваивать (Т16.49). */
+const AUTHOR_ASSIGNS: readonly ThingKind[] = ['skill', 'process', 'artifact'];
+
+/** Какие категории этот человек вправе поставить на вещь: единственное место для правил Т16.32 и Т16.49. */
+export function mayAssign(tree: CategoryTree, kind: ThingKind, ownThing: boolean): (categoryId: string) => boolean {
+  return ownThing && AUTHOR_ASSIGNS.includes(kind) ? tree.canAssignOwn : tree.canAssign;
+}
+
 /**
  * Можно ли присвоить эти категории: нет такой или не видна — bad-category; видна, но права нет — forbidden. Личную
  * категорию (саму или под личной) ставят только на свою вещь: иначе своим «Личным» можно закрыть чужую вещь от коллег.
  */
-function assignable(tree: CategoryTree, ids: readonly string[], ownThing: boolean): ThingError | null {
+function assignable(tree: CategoryTree, ids: readonly string[], kind: ThingKind, ownThing: boolean): ThingError | null {
   if (!ids.every((id) => tree.visible(id))) return 'bad-category';
-  if (!ids.every((id) => tree.canAssign(id))) return 'forbidden';
+  if (!ids.every(mayAssign(tree, kind, ownThing))) return 'forbidden';
   if (!ownThing && ids.some((id) => tree.effectiveVisibility(id) === 'personal')) return 'forbidden';
   return null;
 }
@@ -368,6 +384,15 @@ export async function setCategories(q: pg.PoolClient, thingId: string, ids: read
 
 export const journalNames = (tree: CategoryTree, ids: readonly string[]): string[] => ids.map((id) => tree.journalName(id)).sort();
 
+/** Следующий номер правки скилла; у созданного до 6.1 строки ещё нет. */
+export async function bumpSkill(q: pg.PoolClient, thingId: string): Promise<void> {
+  await q.query(
+    `INSERT INTO "skill" ("id", "text", "revision") VALUES ($1, '', 1)
+     ON CONFLICT ("id") DO UPDATE SET "revision" = "skill"."revision" + 1, "updatedAt" = now()`,
+    [thingId],
+  );
+}
+
 /**
  * Куда ложится новая вещь: право роли на загрузку (Т11.17), категории — названные человеком и заданные роли (Т11.18),
  * видимость — названная, иначе от категорий (Т16.40, Т16.41), иначе по умолчанию. Одно место для вещи без байтов
@@ -389,12 +414,49 @@ export async function placeThing(
   const tree = await loadTree(client, access);
   const upload = isUploadKind(kind) && !personalOrigin;
   if (upload && !access.upload.includes(kind)) return { ok: false, error: 'upload-forbidden' };
-  const refused = assignable(tree, categoryIds, true);
+  if ((kind === 'skill' || kind === 'artifact') && !access.createSkills) return { ok: false, error: 'forbidden' };
+  const refused = assignable(tree, categoryIds, kind, true);
   if (refused !== null) return { ok: false, error: refused };
   // Кому видно загруженное, задаёт роль (Т11.18): её категории Система ставит сама, права присваивать для них не нужно.
   const all = [...new Set([...categoryIds, ...(upload ? await uploadCategories(client, access) : [])])];
   const given = personalOrigin || named !== undefined ? null : visibilityOf(tree, all);
   return { ok: true, value: { visibility: named ?? given?.visibility ?? DEFAULT_VISIBILITY, visibilityFrom: given?.from ?? null, categoryIds: all, tree } };
+}
+
+/** Виды, у которых имя не повторяется в одном месте (Т10.28). Процессы добавит их карточка. */
+const UNIQUE_NAMES: readonly ThingKind[] = ['skill'];
+
+/**
+ * Имя для сравнения: без регистра и пробелов по краям (Т10.32). Считает код, а не база: её lower() зависит от настройки
+ * сервера и кириллицу может не различать.
+ */
+export const nameKey = (title: string): string => title.trim().normalize('NFC').toLowerCase();
+
+/** Свободное имя рядом с занятым: «Отчёт» → «Отчёт 2»; «Отчёт 2» → «Отчёт 3». */
+export function freeName(title: string, taken: ReadonlySet<string>): string {
+  const numbered = /^(.*\S)\s+(\d{1,6})$/su.exec(title.trim());
+  const base = numbered?.[1] ?? title.trim();
+  for (let n = numbered === null ? 2 : Number(numbered[2]) + 1; ; n += 1) {
+    const tail = ` ${n}`;
+    const name = `${base.slice(0, MAX_TITLE - tail.length).toWellFormed().trimEnd()}${tail}`;
+    if (!taken.has(nameKey(name))) return name;
+  }
+}
+
+/**
+ * Занято ли имя в его месте: среди неудалённых вещей этого вида у того же хозяина (Т10.32). Возвращает свободное имя или
+ * null, если это свободно. Замок держит место до конца транзакции: два запроса сразу одно имя не займут. Уникального
+ * индекса нет: совпадения, которые были до правила, остаются как есть (Т10.33).
+ */
+async function nameTaken(client: pg.PoolClient, kind: ThingKind, ownerId: string, title: string, exceptId: string | null): Promise<string | null> {
+  if (!UNIQUE_NAMES.includes(kind)) return null;
+  await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`thing-name:${kind}:${ownerId}`]);
+  const r = await client.query<{ title: string }>(
+    'SELECT "title" FROM "thing" WHERE "authorId" = $1 AND "kind" = $2 AND "deletedAt" IS NULL AND ($3::uuid IS NULL OR "id" <> $3)',
+    [ownerId, kind, exceptId],
+  );
+  const taken = new Set(r.rows.map((x) => nameKey(x.title)));
+  return taken.has(nameKey(title)) ? freeName(title, taken) : null;
 }
 
 export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKeys): Things & SteppedThings {
@@ -484,6 +546,8 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       const placed = await placeThing(client, actor.id, kind, input, personalOrigin);
       if (!placed.ok) return placed;
       const { visibility, visibilityFrom, categoryIds: all, tree } = placed.value;
+      const free = await nameTaken(client, kind, actor.id, title, null);
+      if (free !== null) return { ok: false, error: 'name-taken', suggestion: free };
       const stopped = await step.gate?.(client, { thingId: null, personalOrigin, visibilityFrom, before: null, after: { categoryIds: all, visibility }, tree });
       if (stopped != null) return { ok: false, error: stopped };
       const r = await client.query<{ id: string }>(
@@ -537,6 +601,11 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       const { access, tree } = await eyes(client, actor.id);
       const owner = before.authorId === actor.id || access.master;
       if (!owner && (title !== undefined || visibility !== undefined || categoryIds === undefined)) return { ok: false, error: 'forbidden' };
+      if (title !== undefined && title !== before.title) {
+        // Место — у хозяина вещи, а не у того, кто переименовывает.
+        const free = await nameTaken(client, before.kind, before.authorId, title, before.id);
+        if (free !== null) return { ok: false, error: 'name-taken', suggestion: free };
+      }
       const change: Record<string, FieldChange> = {};
       const was = before.categoryIds ?? [];
       // Видимость назвал человек — она своя, от какой бы категории ни была прежняя.
@@ -549,7 +618,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         now = [...new Set([...was.filter((c) => !tree.visible(c)), ...categoryIds])].sort();
         const added = now.filter((c) => !was.includes(c));
         const removed = was.filter((c) => !now.includes(c));
-        const refused = assignable(tree, added, before.authorId === actor.id);
+        const refused = assignable(tree, added, before.kind, before.authorId === actor.id);
         if (refused !== null) return { ok: false, error: refused };
         next = { ...moved(tree, { ...before, categoryIds: was }, now), ...named };
         const at = { ...before, categoryIds: was };
@@ -575,9 +644,11 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         change['title'] = { after: 'replaced' };
       } else if (title !== undefined && title !== before.title) {
         await client.query('UPDATE "thing" SET "title" = $2 WHERE "id" = $1', [before.id, title]);
+        change['title'] = { before: before.title, after: title };
         // Слова файла — название вместе с текстом (5.6): новое имя находится сразу, прежнее больше не находится.
         await client.query(`UPDATE "file_text" SET "words" = ${searchWords(`$2::text || ' ' || "text"`)} WHERE "id" = $1 AND "words" IS NOT NULL`, [before.id, title]);
-        change['title'] = { before: before.title, after: title };
+        // Имя скилла правят и здесь: номер правки растёт, каким бы адресом его ни сменили (Т09.72).
+        if (before.kind === 'skill') await bumpSkill(client, before.id);
       }
       if (next.visibility !== before.visibility || next.visibilityFrom !== before.visibilityFrom) {
         await client.query('UPDATE "thing" SET "visibility" = $2, "visibilityFrom" = $3 WHERE "id" = $1', [before.id, next.visibility, next.visibilityFrom]);
@@ -595,7 +666,8 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
   return {
     ...createCategories(pool, journal),
 
-    create: (actor, input, marks = {}) => createStep(actor, input, marks, {}),
+    // Скилл без текста не создаётся: у него свой шов (skills.ts, карточка 6.1).
+    create: async (actor, input, marks = {}) => (input.kind === 'skill' ? { ok: false, error: 'bad-kind' } : createStep(actor, input, marks, {})),
     createStep,
     async get(actor, id) {
       const row = await lookup(pool, actor.id, id);

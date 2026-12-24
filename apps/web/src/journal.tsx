@@ -156,6 +156,9 @@ export const JOURNAL_FIELDS = [
   // Агент (3.14): подсказка — только отметка «есть / нет» (текст личный), источник переноса — id агента.
   'prompt',
   'source',
+  // Скилл (6.1): о тексте и «когда применять» — только отметка «задано / заменено / нет».
+  'text',
+  'when-to-use',
   // Файл (5.2): тип и размер; файлы людей в копии.
   'mime',
   'sizeBytes',
@@ -166,6 +169,7 @@ export const JOURNAL_FIELDS = [
   'assign-categories',
   'grant-access',
   'security-notices',
+  'create-skills',
   'upload-file',
   'upload-record',
   'upload-categories',

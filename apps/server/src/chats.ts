@@ -760,6 +760,7 @@ const ANSWER_STATUS: Record<AnswerError, number> = {
   'upload-forbidden': 403,
   'widens-access': 403,
   'not-found': 404,
+  'name-taken': 409,
   answered: 409,
   changed: 409,
   expired: 410,
