@@ -368,12 +368,18 @@ class FakeStore implements Chats {
     return m ? okv(m) : fail('not-found');
   }
   disclosed: unknown[] = [];
+  /** Как в шве: ответ, который в базе ещё идёт, раскрыть и закрыть нельзя. */
+  private unfinished(messageId: string): boolean {
+    return this.messages.some((m) => m.id === messageId && m.status === 'streaming');
+  }
   async openAnswer(actor: ChatActor, chatId: string, messageId: string, scope: string) {
     this.disclosed.push(['open', actor.id, chatId, messageId, scope]);
+    if (this.unfinished(messageId)) return fail('not-found');
     return messageId === 'hidden' ? fail('hidden-source') : okv({ answers: 2 });
   }
   async closeAnswer(actor: ChatActor, chatId: string, messageId: string, scope: string) {
     this.disclosed.push(['close', actor.id, chatId, messageId, scope]);
+    if (this.unfinished(messageId)) return fail('not-found');
     return okv({ answers: 1 });
   }
   async interruptStreaming(): Promise<number> {
@@ -1017,6 +1023,38 @@ describe('отправка сразу после конца ответа: про
     expect(must(store.messages.find((m) => m.role === 'agent')).status).toBe('streaming');
     await readAll(chatId, (await send(chatId, 'второй')).agent.id);
     expect(said(must(models.requests[1]))).toEqual(['первый', 'Привет!', 'второй']);
+  });
+
+  it.each([['раскрыть', post, 2], ['закрыть обратно', del, 1]] as const)('%s ответ сразу после его конца (5.33): ждёт запись, а не отвечает «не найдено»', async (_, call, answers) => {
+    const chatId = await newChat();
+    slowSave(150);
+    const { id } = (await send(chatId, 'первый')).agent;
+    expect((await readAll(chatId, id)).last.status).toBe('done');
+    const stored = () => must(store.messages.find((m) => m.id === id)).status;
+    expect(stored()).toBe('streaming');
+    // Чужой ничего не ждёт и ответ получает прежний.
+    expect((await call(BOB, `/api/chats/${chatId}/messages/${id}/open`)).status).toBe(404);
+    expect(stored()).toBe('streaming');
+    const r = await call(ALICE, `/api/chats/${chatId}/messages/${id}/open`);
+    expect([r.status, await r.json(), stored()]).toEqual([200, { answers }, 'done']);
+  });
+
+  it('раскрытие (5.33): ответ не записался в срок — 503, а не «не найдено»; ответ, который ещё пишется, — 404 без ожидания; прежний ответ записи нового не ждёт', async () => {
+    const chatId = await newChat();
+    await restart(80);
+    const old = (await send(chatId, 'первый')).agent.id;
+    await readAll(chatId, old);
+    await chats.idle();
+    slowSave(Infinity);
+    models.delayMs = 100;
+    const { id } = (await send(chatId, 'второй')).agent;
+    expect((await post(ALICE, `/api/chats/${chatId}/messages/${id}/open`)).status).toBe(404);
+    await readAll(chatId, id);
+    const late = await post(ALICE, `/api/chats/${chatId}/messages/${id}/open`);
+    expect([late.status, await late.json()]).toEqual([503, { error: 'unavailable' }]);
+    expect((await post(ALICE, `/api/chats/${chatId}/messages/${old}/open`)).status).toBe(200);
+    // Этот ответ не закончится никогда: следующий тест берёт свежий экземпляр.
+    chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models });
   });
 
   it('answersSaved (5.11): ждёт записи ответов этого человека, чужих не ждёт; не записались в срок — не отказ', async () => {

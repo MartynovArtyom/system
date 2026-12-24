@@ -2922,6 +2922,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const asked = open ? (await readJson(req))['scope'] : (new URL(req.url ?? '', 'http://x').searchParams.get('scope') ?? undefined);
       const scope = OPEN_SCOPES.find((v) => v === (asked ?? 'one')) ?? badRequest('scope');
       const [chatId, messageId] = [op[1] ?? '', op[2] ?? ''];
+      // Ответ показан законченным раньше, чем записан (5.33): ждём его запись, иначе шов видит «ещё идёт» — «не найдено». Чужой не ждёт.
+      const run = unsaved.get(chatId);
+      if (run?.messageId === messageId && run.owner.id === actor.id) await previousSaved(chatId);
       return sendJson(res, 200, ok(await (open ? store().openAnswer(actor, chatId, messageId, scope) : store().closeAnswer(actor, chatId, messageId, scope))));
     }
 

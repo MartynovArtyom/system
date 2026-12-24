@@ -7,7 +7,7 @@ export function looksLikeSql(text: string): boolean;
 export function codeViolations(path: string, source: string): string[];
 export function stripSqlComments(sql: string): string;
 export function migrationViolations(path: string, source: string): string[];
-export function checkFiles(files: ReadonlyArray<{ path: string; read(): string }>): string[];
+export function checkFiles(files: ReadonlyArray<{ path: string; read(): string | null }>): string[];
 export function repoFiles(root: string): Array<{ path: string; read(): string }>;
 export function checkRepo(root: string): string[];
 export const KNOWN_EXCEPTIONS: ReadonlyArray<{ path: string; rule: string; sha256: string; reason: string }>;
