@@ -9549,3 +9549,282 @@ test('Т05.32, Т16.65, Т05.33: в чате, открытом всем, лич�
     });
   });
 });
+
+// --- Экран: план задачи над чатом (карточка 6.46, #321) ---
+// Тесты экранов — карточка 6.75 (#470). Сервер — 6.45 (адреса плана, тесты выше), 6.59 (ход по пунктам), Т07.43 и Т07.48 (#316).
+// Здесь — что человек видит над перепиской и в форме правки. Метки — #321 и #470, 8039767359: `task-plan`, `task-plan-toggle`,
+// `task-plan-current`, `task-item` (`data-path`, `data-status`, `data-current`), `task-edit`, `task-form`, `task-form-item`,
+// `task-form-save`, `task-waits`, `task-form-changed`, `task-form-now`, `task-plan-no-tools`. Пометка «6.46».
+
+const PLAN_TEXTS = {
+  waits: 'The agent is waiting for your message',
+  changed: 'The plan changed while you were editing',
+  noTools: 'The plan is on hold: the model of this chat does not keep it.',
+} as const;
+const planItems = (page: Page) => page.getByTestId('task-item');
+const itemsSeen = (page: Page) => planItems(page).evaluateAll((all) => all.map((x) => [x.getAttribute('data-path'), x.getAttribute('data-status'), x.getAttribute('data-current')]));
+/** Открыть чат, дождаться плана и раскрыть его. */
+async function openPlan(page: Page, chatId: string): Promise<void> {
+  await openFeed(page, chatId, 'владелец');
+  await expect(page.getByTestId('task-plan'), 'над чатом нет строки плана').toBeVisible({ timeout: 15_000 });
+  await page.getByTestId('task-plan-toggle').click();
+  await expect(planItems(page).first(), 'план не раскрылся').toBeVisible();
+}
+
+test('Т07.22, Т07.31, Т07.47: у задачи из нескольких шагов план стоит над чатом строкой с текущим пунктом и раскрывается — видны пункты, их состояние и текущий; у задачи в один шаг строки нет', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId, steps } = await chatWithPlan(page, m);
+  const one = await askWithCalls(page, chatId, `Переведи строку ${m}`, [taskCall({ op: 'open', aim: `понять строку ${m}`, deliverable: `перевод ${m}` }, ...startItem('new'))]);
+  expect(refusedBy(one.results[0]), `подготовка: задача в один шаг не записана — ${one.results[0]}`).toBe(false);
+
+  await openFeed(page, chatId, 'владелец');
+  const line = page.getByTestId('task-plan-current');
+  await expect(line, 'в строке плана не назван текущий пункт').toContainText(steps[1]!, { timeout: 15_000 });
+  await expect(line).toContainText('Step 2');
+  await expect(line, 'задача в один шаг посчитана в строке плана').not.toContainText(`перевод ${m}`);
+  await expect(planItems(page).first(), 'план раскрыт, пока его не раскрыли').toBeHidden();
+
+  await page.getByTestId('task-plan-toggle').click();
+  await expect.poll(() => itemsSeen(page), { message: 'в раскрытом плане не те пункты или не тот текущий' }).toEqual([
+    ['1', 'done', 'false'],
+    ['2', 'filling', 'true'],
+    ['3', 'filling', 'false'],
+  ]);
+  for (const [i, s] of steps.entries()) await expect(planItems(page).nth(i).getByTestId('task-item-deliverable'), `пункт ${i + 1} не своим текстом`).toContainText(s);
+  await expect(page.getByTestId('task'), 'в плане показана и задача в один шаг').toHaveCount(1);
+
+  // Чат, где только задача в один шаг: план прочитан, строки нет.
+  const single = await createChatApi(page);
+  const r = await askWithCalls(page, single, `Переведи слово ${m}`, [taskCall({ op: 'open', aim: `понять слово ${m}`, deliverable: `слово ${m}` }, ...startItem('new'))]);
+  expect(refusedBy(r.results[0]), `подготовка: задача в один шаг не записана — ${r.results[0]}`).toBe(false);
+  const read = page.waitForResponse((res) => res.url().includes(chatTasksApi(single)), { timeout: 15_000 });
+  await openFeed(page, single, 'владелец');
+  expect((await read).status(), 'план чата не прочитан').toBe(200);
+  await expect(page.getByTestId('task-plan'), 'у задачи в один шаг есть строка плана').toHaveCount(0);
+});
+
+test('Т07.27, Т07.48: человек меняет пункт в форме — изменение сохранено и отмечено, над чатом сказано, что агент ждёт его сообщения; после перезагрузки так же', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId, steps } = await chatWithPlan(page, m);
+  await openPlan(page, chatId);
+  await expect(page.getByTestId('task-waits'), 'агент ждёт сообщения ещё до правки').toHaveCount(0);
+
+  const text = `вывод одной строкой ${m}`;
+  await page.getByTestId('task-edit').click();
+  await page.locator('[data-testid="task-form-item"][data-path="2"]').getByTestId('task-form-item-deliverable').fill(text);
+  await page.getByTestId('task-form-save').click();
+  await expect(page.getByTestId('task-form'), 'форма после сохранения не закрылась').toHaveCount(0, { timeout: 15_000 });
+
+  const task = await readTask(page, chatId);
+  expect(planOf(task), 'сохранено не то, что ввёл человек').toEqual([
+    ['1', 'done', steps[0]],
+    ['2', 'filling', text],
+    ['3', 'filling', steps[2]],
+  ]);
+  for (const when of ['сохранил', 'перезагрузил']) {
+    if (when === 'перезагрузил') {
+      await page.reload();
+      await page.getByTestId('task-plan-toggle').click();
+    }
+    const item = page.locator('[data-testid="task-item"][data-path="2"]');
+    await expect(item.getByTestId('task-item-deliverable'), `${when}: в плане не новый текст пункта`).toContainText(text, { timeout: 15_000 });
+    await expect(item.getByTestId('task-by-person'), `${when}: не отмечено, что пункт изменил человек`).toBeVisible();
+    await expect(page.getByTestId('task-waits'), `${when}: не сказано, что агент ждёт сообщения`).toContainText(PLAN_TEXTS.waits);
+  }
+});
+
+test('Т07.27: то же место плана изменили в другом окне, пока человек правил, — введённое им цело, видны оба варианта; второе сохранение записывает его текст', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId } = await chatWithPlan(page, m);
+  await openPlan(page, chatId);
+  await page.getByTestId('task-edit').click();
+  const mine = `отчёт на страницу ${m}`;
+  await page.getByTestId('task-form-deliverable').fill(mine);
+
+  const other = `отчёт на две страницы ${m}`;
+  const elsewhere = await patchTask(page, chatId, (await readTask(page, chatId)).version, [{ op: 'set', path: '', deliverable: other }]);
+  expect(elsewhere.status, `подготовка: правка из другого окна не принята (${elsewhere.text.slice(0, 200)})`).toBe(200);
+  await page.getByTestId('task-form-save').click();
+
+  await expect(page.getByTestId('task-form-changed'), 'не сказано, что план изменился, пока человек правил').toContainText(PLAN_TEXTS.changed, { timeout: 15_000 });
+  await expect(page.getByTestId('task-form-deliverable'), 'введённое человеком пропало').toHaveValue(mine);
+  await expect(page.locator('[data-testid="task-form-now"][data-field="deliverable"]'), 'не показано, что там теперь').toContainText(other);
+  expect((await readTask(page, chatId)).deliverable, 'текст человека записан поверх чужого молча').toBe(other);
+
+  await page.getByTestId('task-form-save').click();
+  await expect(page.getByTestId('task-form'), 'форма после второго сохранения не закрылась').toHaveCount(0, { timeout: 15_000 });
+  expect((await readTask(page, chatId)).deliverable, 'второе сохранение не записало текст человека').toBe(mine);
+});
+
+test('Т07.43: у модели без инструментов вместо хода плана сказано, что план стоит; вернули модель с инструментами — этого больше нет', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId } = await chatWithPlan(page, m);
+  expect((await putChatModel(page, chatId, conn.id, FAST_MODEL)).status, 'подготовка: модель чата не сменилась').toBe(200);
+
+  await openFeed(page, chatId, 'владелец');
+  await expect(page.getByTestId('task-plan-no-tools'), 'не сказано, что модель чата план не ведёт').toContainText(PLAN_TEXTS.noTools, { timeout: 15_000 });
+  await expect(page.getByTestId('task-waits'), 'при модели без инструментов сказано, что агент ждёт сообщения').toHaveCount(0);
+
+  expect((await putChatModel(page, chatId, conn.id, GPT_STUB)).status, 'подготовка: модель чата не вернулась').toBe(200);
+  await page.reload();
+  await expect(page.getByTestId('task-plan'), 'после возврата модели плана нет').toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('task-plan-no-tools'), 'модель вернули, а сказано, что план стоит').toHaveCount(0);
+});
+
+// --- Экран: непринятый ответ и «Изменить и попробовать ещё раз» (карточка 6.74, #469) ---
+// Тесты экранов — карточка 6.75 (#470). Сервер — 6.44 и 6.48 (тесты выше, `notAccepted`, `canRetry`, `replaces`). Экран и метки —
+// #323, 7989396707, и #470, 8039767359: `chat-message-not-accepted`, `chat-message-refusal`, `chat-message-refusal-rule`
+// (`data-rule`), `chat-message-retry`, `chat-edit-bar`, `chat-edit-cancel`, `chat-message-edited`. Пометка «6.74».
+
+const RETRY_TEXTS = { mark: 'not accepted', notRead: 'The agent has not read all the task materials.', retry: 'Edit and try again', edited: 'edited' } as const;
+const feedIds = (page: Page) => page.getByTestId('chat-message').evaluateAll((all) => all.map((x) => x.getAttribute('data-id')));
+
+test('Т07.20, Т07.50: под непринятым ответом человек видит пометку «не принят», причину и кнопку «Изменить и попробовать ещё раз» — сразу и после перезагрузки', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const { chatId, answer } = await notAcceptedIn(page, rand());
+  await openFeed(page, chatId, 'владелец');
+  for (const when of ['открыл чат', 'перезагрузил']) {
+    if (when === 'перезагрузил') await page.reload();
+    await expect(inMessage(page, answer.id, 'chat-message-not-accepted'), `${when}: нет пометки «не принят»`).toContainText(RETRY_TEXTS.mark, { timeout: 15_000 });
+    const rules = inMessage(page, answer.id, 'chat-message-refusal-rule');
+    await expect(rules, `${when}: причин не одна`).toHaveCount(1);
+    await expect(rules, `${when}: причина не та`).toHaveAttribute('data-rule', 'not-read');
+    await expect(rules).toContainText(RETRY_TEXTS.notRead);
+    await expect(inMessage(page, answer.id, 'chat-message-retry'), `${when}: нет кнопки «Изменить и попробовать ещё раз»`).toHaveText(RETRY_TEXTS.retry);
+  }
+});
+
+test('Т07.50: «Изменить и попробовать ещё раз» возвращает запрос с файлом в поле; отправил изменённый — новая пара встала вместо прежней, у сообщения пометка «изменено», ответ принят', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId, book, answer } = await notAcceptedIn(page, m);
+  const before = (await feedOf(page, chatId)).map((x) => x.id);
+  await openFeed(page, chatId, 'владелец');
+  const retry = inMessage(page, answer.id, 'chat-message-retry');
+  await expect(retry, 'у непринятого ответа нет кнопки «Изменить и попробовать ещё раз»').toBeVisible({ timeout: 15_000 });
+  await retry.click();
+
+  await expect(page.getByTestId('chat-edit-bar'), 'не видно, что идёт правка прежнего запроса').toBeVisible();
+  await expect(page.getByTestId('chat-input'), 'в поле не прежний запрос').toHaveValue(firstRequest(m));
+  const files = page.getByTestId('chat-attachment');
+  await expect(files, 'файл прежнего запроса не вернулся в поле').toHaveCount(1);
+  await expect(files, 'в поле не тот файл').toHaveAttribute('data-id', book.id);
+
+  const text = `Перескажи главу целиком, новый запрос ${m}`;
+  await page.getByTestId('chat-input').fill(text);
+  stubA.queueToolCalls([readPiece(book, PIECE), taskCall(toStatus('T1', 'done'))]);
+  await page.getByTestId('chat-send').click();
+  await expect.poll(async () => (await feedOf(page, chatId)).map((x) => [x.role, x.status]), { message: 'новая пара не встала вместо прежней', timeout: 30_000 }).toEqual([
+    ['person', 'done'],
+    ['agent', 'done'],
+  ]);
+  await waitIdle(page, chatId);
+  const [person, agent] = await feedOf(page, chatId);
+
+  await expect.poll(() => feedIds(page), { message: 'на странице не новая пара вместо прежней', timeout: 15_000 }).toEqual([person!.id, agent!.id]);
+  for (const id of before) await expect(messageById(page, id), 'заменённое сообщение осталось на странице').toHaveCount(0);
+  await expect(messageById(page, person!.id).getByTestId('chat-message-text'), 'сообщение не в новом виде').toHaveText(text);
+  await expect(inMessage(page, person!.id, 'chat-message-edited'), 'у изменённого запроса нет пометки «изменено»').toHaveText(RETRY_TEXTS.edited);
+  await expect(inMessage(page, agent!.id, 'chat-message-not-accepted'), 'новый ответ помечен непринятым').toHaveCount(0);
+  await expect(page.getByTestId('chat-edit-bar'), 'после отправки полоса правки осталась').toHaveCount(0);
+  await expect(page.getByTestId('chat-attachment'), 'после отправки файл остался в поле').toHaveCount(0);
+});
+
+test('Т07.50: «Отменить» правку — переписка прежняя, в поле снова набранное раньше, к модели ничего не ушло, кнопка на месте', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId, answer } = await notAcceptedIn(page, m);
+  await openFeed(page, chatId, 'владелец');
+  const shown = await feedIds(page);
+  const typed = `набрал заранее ${m}`;
+  await page.getByTestId('chat-input').fill(typed);
+  const calls = stubA.completions().length;
+
+  const retry = inMessage(page, answer.id, 'chat-message-retry');
+  await expect(retry, 'у непринятого ответа нет кнопки «Изменить и попробовать ещё раз»').toBeVisible({ timeout: 15_000 });
+  await retry.click();
+  await expect(page.getByTestId('chat-input'), 'подготовка: прежний запрос не вернулся в поле').toHaveValue(firstRequest(m));
+  await page.getByTestId('chat-edit-cancel').click();
+
+  await expect(page.getByTestId('chat-edit-bar'), 'после «Отменить» полоса правки осталась').toHaveCount(0);
+  await expect(page.getByTestId('chat-input'), 'после «Отменить» в поле не набранное раньше').toHaveValue(typed);
+  await expect(page.getByTestId('chat-attachment'), 'после «Отменить» файл прежнего запроса остался в поле').toHaveCount(0);
+  expect(await feedIds(page), 'после «Отменить» переписка на странице изменилась').toEqual(shown);
+  await expect(retry, 'после «Отменить» кнопки «Изменить и попробовать ещё раз» нет').toBeVisible();
+  expect((await feedOf(page, chatId)).map((x) => x.id), 'после «Отменить» переписка на сервере изменилась').toEqual(shown);
+  expect(stubA.completions().length, 'после «Отменить» запрос ушёл к модели').toBe(calls);
+});
+
+test('Т07.20, Т07.50: коллега в чужом открытом чате видит у непринятого ответа пометку, но не причину и не кнопки', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const m = rand();
+    const chatId = await commonChat(master, author, connId, peerId);
+    const book = await bookFor(author, chatId, m);
+    // Ответ по файлу, закрытому коллеге, у него закрыт целиком (5.32): файл рабочий и открыт коллеге, чтобы ответ был виден.
+    expect((await browserFetch(author, '/api/files/origin', { method: 'POST', ...json({ ids: [book.id], answer: 'work' }) })).status, 'подготовка: файл не назван рабочим').toBeLessThan(300);
+    expect((await giveAccess(author, book.id, peerId)).status, 'подготовка: файл коллеге не открыт').toBe(204);
+    const answer = await answerWith(author, chatId, firstRequest(m), [book], [[readingTask(m, book, CHAPTER), readPiece(book, 0)]]);
+    expect(answer.reply.notAccepted, 'подготовка: ответ не отмечен непринятым').toEqual(NOT_READ);
+
+    await openFeed(peer, chatId, 'коллега');
+    await expect(inMessage(peer, answer.id, 'chat-message-not-accepted'), 'коллега не видит пометку «не принят»').toContainText(RETRY_TEXTS.mark, { timeout: 15_000 });
+    await expect(peer.locator(`[data-testid="chat-message"][data-id="${answer.id}"] [data-testid="chat-message-refusal-rule"][data-rule="not-read"]`), 'коллеге названа причина').toHaveCount(0);
+    await expect(messageById(peer, answer.id), 'коллеге названа причина').not.toContainText(RETRY_TEXTS.notRead);
+    for (const t of ['chat-message-retry', 'chat-message-accept']) await expect(inMessage(peer, answer.id, t), `у коллеги есть ${t}`).toHaveCount(0);
+    await expect(peer.getByTestId('chat-edit-bar'), 'у коллеги полоса правки').toHaveCount(0);
+  });
+});
+
+// --- Экран: агент сам идёт к следующему пункту (карточка 6.62, #363) ---
+// Тесты экранов — карточка 6.75 (#470). Сервер — 6.59 (тесты выше: ответы хода, `continued`). Здесь — что открытая страница
+// показывает ответы, которые агент начал сам. Сообщение, ждущее конца ответа, «Не отправлять» и «Стоп» держатся на сервере 6.63:
+// их тесты пойдут с ней (#470, 8045715075). Пометка «6.62».
+
+test('Т07.49: после «ок» на открытой странице без перезагрузки появляются ответы, которые агент начал сам, по одному на пункт', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const chatId = await chatAwaitingOk(page, m);
+  await openFeed(page, chatId, 'владелец');
+  const before = await feedIds(page);
+  const reloads = countReloads(page);
+
+  for (const calls of [[taskCall(...FIRST_DONE)], [taskCall(...doneItem(2))], [taskCall(...doneItem(3))]]) stubA.queueToolCalls(calls);
+  await page.getByTestId('chat-input').fill(`ок ${m}`);
+  await page.getByTestId('chat-send').click();
+  await expect.poll(async () => went((await readAllMessages(page, chatId)) as RunReply[]).slice(before.length), { message: 'подготовка: агент не прошёл пункты сам', timeout: 60_000 }).toEqual([
+    ['done', false],
+    ['done', false],
+    ['done', true],
+    ['done', true],
+  ]);
+  await waitIdle(page, chatId);
+  expect(stubA.dropQueued(), 'подготовка: остались неначатые шаги').toBe(0);
+  const run = ((await readAllMessages(page, chatId)) as RunReply[]).slice(before.length);
+
+  await expect.poll(() => feedIds(page), { message: 'ответы, начатые агентом самим, не появились на странице', timeout: 20_000 }).toEqual([...before, ...run.map((x) => x.id)]);
+  for (const x of run.slice(1)) await expect(messageById(page, x.id), 'ответ на странице не готов').toHaveAttribute('data-status', 'done');
+  expect(await itemStates(page, chatId), 'подготовка: не все пункты готовы').toEqual(['done', 'done', 'done']);
+  expect(reloads(), 'страница перезагружалась').toBe(0);
+});
