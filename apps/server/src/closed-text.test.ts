@@ -111,4 +111,70 @@ describe('сверка ответа с закрытым (Т05.46)', () => {
     const ms = performance.now() - started;
     expect(ms).toBeLessThan(20_000);
   }, 30_000);
+
+  // Текст пишет кто угодно, а сверка занимает весь сервер (возврат ревьюера безопасности 8022610898).
+  describe('неудобный текст: время растёт не быстрее длины', () => {
+    const word = (n: number, length = 5): string => Array.from({ length }, (_, k) => 'abcdefghijklmnopqrstuvwxyz'[Math.floor(n / 26 ** k) % 26]).join('');
+    const fill = (length: number, f: (i: number) => string): string => {
+      const out: string[] = [];
+      for (let i = 0, n = 0; n < length; i += 1) n += out[out.push(f(i)) - 1]?.length ?? 1;
+      return out.join('').slice(0, length);
+    };
+    const same = (piece: string) => (n: number): string => fill(n, () => piece);
+    const own = (f: (i: number) => string) => (n: number): string => fill(n, f);
+    /** Название, закрытый текст, ответ; без ответа — ответ такой же. */
+    const CASES: [string, (n: number) => string, ((n: number) => string)?][] = [
+      ['одна буква', same('a')],
+      ['цифра и пробел', same('1 ')],
+      ['цифра и пробел, в конце буква', (n) => `${same('1 ')(n)}x`],
+      ['буква и точка', same('a.')],
+      ['буква и @', same('a@')],
+      ['почта без точки', (n) => `a@${same('a')(n)}`],
+      ['плюсы', same('+')],
+      ['пробелы после точки', (n) => `.${same(' ')(n)}x`],
+      ['нули в конце дроби', (n) => `1.${same('0')(n)}1`],
+      ['нули перед единицей', (n) => `${same('0')(n)}1`],
+      ['одна цифра', same('7')],
+      ['цифра и скобка', same('1(')],
+      ['одно число много раз', same('7777; ')],
+      ['одно число рядом с разными словами', own((i) => `${word(2 * i, 4)} 777; `), own((i) => `${word(2 * i + 1, 4)} 777; `)],
+      ['разные числа', own((i) => `${10_000 + i}; `)],
+      ['даты', same('01.02.2027 ')],
+      ['имена', same('ok Имя ')],
+      ['имена через пробелы', same(`ok Имя${' '.repeat(50)}`)],
+      ['разные имена', own((i) => `ok ${word(i)} `), own((i) => `ok X${word(i)} `)],
+      ['слово и дефис', same('a1-')],
+      ['апострофы', same("a'")],
+      ['начала ссылок', same('http://')],
+      ['ссылка из запятых', (n) => `http://${same(',')(n)}`],
+      ['строки', same('a\n')],
+      ['почты', own((i) => `${word(i)}@a.bc `)],
+      ['телефоны', own((i) => `067 ${1_000_000 + i}, `)],
+      ['почти совпавшие предложения', same('aaaaa bbbbb ccccc. '), own((i) => `aaaaa bbbbb ccccc x${word(i, 4)} y${word(i, 4)}. `)],
+    ];
+    const spent = (n: number, closed: (n: number) => string, answer: (n: number) => string): number => {
+      const [a, b] = [closed(n), answer(n)];
+      const started = performance.now();
+      echoesOf(b, textSet([a]), textSet());
+      return performance.now() - started;
+    };
+    it.each(CASES)('%s', (_name, closed, answer = closed) => {
+      const once = Math.min(spent(60_000, closed, answer), spent(60_000, closed, answer));
+      expect(once).toBeLessThan(2000);
+      // Вдвое длиннее — вчетверо дольше было бы при полном переборе; 200 мс — на шум машины.
+      expect(Math.min(spent(120_000, closed, answer), spent(120_000, closed, answer))).toBeLessThan(once * 3 + 200);
+    }, 30_000);
+  });
+
+  it('несколько телефонов в одной строке: сверяются последние девять цифр всей цепочки', () => {
+    const line = 'Контакти 067 123 45 67 050 765 43 21 044 222 33 44 кінець';
+    expect(rules(line, 'Дзвоніть 044 222 33 44.')).toContain('contact');
+    expect(echoesOf('Дзвоніть (044) 222-33-44 (зранку).', textSet([line]), textSet()).find((e) => e.rule === 'contact')?.quote).toBe('044) 222-33-44');
+  });
+
+  it('почта: самая длинная по стандарту узнаётся, длиннее — уже не адрес', () => {
+    const mail = `${'a'.repeat(64)}@${'b'.repeat(63)}.example`;
+    expect(rules(`Пиши на ${mail}`, `Адрес: ${mail}`)).toContain('contact');
+    expect(rules(`Пиши на a${mail}`, `Адрес: a${mail}`)).not.toContain('contact');
+  });
 });

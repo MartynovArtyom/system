@@ -2,6 +2,7 @@
 // ищет в ответе то, что есть в закрытом и чего нет в открытом. Совпало — ответ закрывают тем, у кого нет прав; спросивший видит
 // его и может раскрыть. Поэтому пропуск дороже лишнего закрытия, и пороги сдвинуты к закрытию. Пересказ без единого общего
 // слова, числа и имени она не ловит. Чистая функция: одна и для нового ответа, и для прежних, когда закрылось что-то ещё.
+// Тексты сюда пишет кто угодно, а сверка занимает весь сервер: время здесь растёт не быстрее длины текста и на строке без пробелов.
 
 export const CLOSED_TEXT = {
   /** Слов подряд. */
@@ -59,11 +60,18 @@ interface NumberAt {
 const DATE = /\b(?:(\d{1,2})[./-](\d{1,2})[./-](\d{4})|(\d{4})-(\d{2})-(\d{2}))\b/g;
 const NUMBER = /\d+(?:[ \u00a0\u202f.,']\d+)*/g;
 
+/** Без нулей в конце. Не /0+$/: на длинной цепочке нулей она перебирает её с каждого места заново. */
+function noTail(s: string): string {
+  let end = s.length;
+  while (end > 0 && s[end - 1] === '0') end -= 1;
+  return s.slice(0, end);
+}
+
 /** 12 500,50 — 12,500.50 — 12500.5: одно и то же число. */
 function valueOf(raw: string): string {
   const grouped = raw.replace(/[ \u00a0\u202f.,'](?=\d{3}(?!\d))/g, '');
   const [whole = '', ...rest] = grouped.split(/[ \u00a0\u202f.,']/);
-  const part = rest.length === 1 ? (rest[0] ?? '').replace(/0+$/, '') : rest.join('.');
+  const part = rest.length === 1 ? noTail(rest[0] ?? '') : rest.join('.');
   return `${whole.replace(/^0+(?=\d)/, '')}${part === '' ? '' : `.${part}`}`;
 }
 
@@ -79,7 +87,7 @@ function numbersOf(s: string): NumberAt[] {
     const around = [...tokensOf(rest.slice(Math.max(0, m.index - 60), m.index)).slice(-2), ...tokensOf(rest.slice(m.index + m[0].length, m.index + m[0].length + 60)).slice(0, 2)];
     out.push({
       value,
-      digits: value.replace('.', '').replace(/^0+|0+$/g, '').length,
+      digits: noTail(value.replace('.', '').replace(/^0+/, '')).length,
       year: /^(?:19|20)\d\d$/.test(value),
       near: new Set(around.filter((t) => t.text.length >= 3 && !/\p{N}/u.test(t.text)).map((t) => t.stem)),
       text: m[0],
@@ -88,13 +96,20 @@ function numbersOf(s: string): NumberAt[] {
   return out;
 }
 
+/**
+ * Почта: с начала слова и не длиннее, чем бывает адрес. Телефон: вся цепочка цифр и знаков между ними, сравниваются последние
+ * девять цифр; конца у выражения нет, поэтому возвращаться назад ему незачем. Предел длины разрезал бы несколько телефонов в строке.
+ */
+const MAIL = /(?<![\w.+-])[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,8}/g;
+const PHONE = /\+?\d[\d ()-]*/g;
+
 /** Почта, ссылка, телефон, код из букв и цифр. */
 function contactsOf(s: string): Map<string, string> {
   const out = new Map<string, string>();
-  for (const re of [/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, /\bhttps?:\/\/[^\s<>()"]+[^\s<>()".,;:!?]/gi]) for (const m of s.matchAll(re)) out.set(m[0].toLowerCase(), m[0]);
-  for (const m of s.matchAll(/\+?\d[\d ()-]{7,}\d/g)) {
+  for (const re of [MAIL, /\bhttps?:\/\/[^\s<>()"]+[^\s<>()".,;:!?]/gi]) for (const m of s.matchAll(re)) out.set(m[0].toLowerCase(), m[0]);
+  for (const m of s.matchAll(PHONE)) {
     const digits = m[0].replace(/\D/g, '');
-    if (digits.length >= 9) out.set(digits.slice(-9), m[0]);
+    if (digits.length >= 9) out.set(digits.slice(-9), m[0].slice(0, m[0].lastIndexOf(digits.slice(-1)) + 1));
   }
   for (const m of s.matchAll(/(?<![\p{L}\p{N}])\p{L}[\p{L}\p{N}]*(?:[-_/][\p{L}\p{N}]+)*(?![\p{L}\p{N}])/gu)) if ((m[0].match(/\d/g) ?? []).length >= 2) out.set(m[0].toLowerCase(), m[0]);
   return out;
@@ -105,8 +120,10 @@ function namesOf(s: string): Map<string, string> {
   const out = new Map<string, string>();
   for (const m of s.matchAll(WORD)) {
     if (!/^\p{Lu}\p{L}{2,}/u.test(m[0])) continue;
-    const before = s.slice(0, m.index).replace(/[\s"'«“„(*_#>-]+$/u, '');
-    if (before === '' || /[.!?…:;]$/u.test(before) || /\n[\s"'«“„(*_#>-]*$/u.test(s.slice(0, m.index))) continue;
+    // Назад до первого значащего знака: начало текста, новая строка и конец предложения имени не выдают.
+    let at = m.index - 1;
+    while (at >= 0 && s[at] !== '\n' && /[\s"'«“„(*_#>-]/u.test(s[at] ?? '')) at -= 1;
+    if (at < 0 || /[\n.!?…:;]/u.test(s[at] ?? '')) continue;
     out.set(stem(m[0]), m[0]);
   }
   return out;
@@ -139,7 +156,8 @@ export interface TextSet {
   add(text: string): void;
   readonly words: ReadonlySet<string>;
   readonly runs: ReadonlySet<string>;
-  readonly numbers: ReadonlyMap<string, readonly ReadonlySet<string>[]>;
+  /** Число → слова, которые стояли рядом с ним где угодно в наборе. */
+  readonly numbers: ReadonlyMap<string, ReadonlySet<string>>;
   readonly contacts: ReadonlySet<string>;
   readonly plain: readonly string[];
   /** Есть ли предложение, где не меньше need из этих слов. */
@@ -150,11 +168,11 @@ const plainOf = (s: string): string => ` ${tokensOf(s).map((t) => t.text.toLower
 
 export function textSet(texts: readonly string[] = []): TextSet {
   const [words, runs, contacts] = [new Set<string>(), new Set<string>(), new Set<string>()];
-  const numbers = new Map<string, ReadonlySet<string>[]>();
+  const numbers = new Map<string, Set<string>>();
   const plain: string[] = [];
   /** Слово → номера предложений: сверять с каждым по очереди на длинном файле долго. */
   const where = new Map<string, number[]>();
-  let sentences = 0;
+  const sentences: ReadonlySet<string>[] = [];
   const set: TextSet = {
     words, runs, numbers, contacts, plain,
     add(raw) {
@@ -162,26 +180,31 @@ export function textSet(texts: readonly string[] = []): TextSet {
       const tokens = tokensOf(text);
       for (const t of tokens) words.add(t.stem);
       for (let i = 0; i + CLOSED_TEXT.run <= tokens.length; i += 1) runs.add(runAt(tokens, i));
-      for (const n of numbersOf(text)) numbers.set(n.value, [...(numbers.get(n.value) ?? []), n.near]);
+      for (const n of numbersOf(text)) {
+        const near = numbers.get(n.value) ?? new Set<string>();
+        for (const w of n.near) near.add(w);
+        numbers.set(n.value, near);
+      }
       for (const c of contactsOf(text).keys()) contacts.add(c);
       for (const s of sentencesOf(text)) {
-        sentences += 1;
-        for (const w of heavy(s)) {
+        const mine = heavy(s);
+        for (const w of mine) {
           const at = where.get(w);
-          if (at) at.push(sentences);
-          else where.set(w, [sentences]);
+          if (at) at.push(sentences.length);
+          else where.set(w, [sentences.length]);
         }
+        sentences.push(mine);
       }
       plain.push(plainOf(text));
     },
     hasSentence(list, need) {
-      const hits = new Map<number, number>();
-      for (const w of list) {
-        for (const at of where.get(w) ?? []) {
-          const n = (hits.get(at) ?? 0) + 1;
-          if (n >= need) return true;
-          hits.set(at, n);
-        }
+      // В предложении, где есть need слов, есть и одно из list.length - need + 1 самых редких: только такие и смотрим.
+      const places = list.map((w) => where.get(w) ?? []).sort((a, b) => a.length - b.length);
+      const seen = new Set<number>();
+      for (const at of places.slice(0, list.length - need + 1).flat()) {
+        if (seen.has(at)) continue;
+        seen.add(at);
+        if (list.filter((w) => sentences[at]?.has(w)).length >= need) return true;
       }
       return false;
     },
@@ -215,15 +238,15 @@ export function echoesOf(raw: string, closed: TextSet, open: TextSet, files: rea
   }
 
   const telling = [...heavy(answer)].filter((w) => !COMMON.has(w));
-  const repeated = telling.filter((w) => closed.words.has(w) && !open.words.has(w));
-  if (repeated.length >= CLOSED_TEXT.repeats && repeated.length >= telling.length * CLOSED_TEXT.repeatShare) {
-    out.push({ rule: 'repeats', quote: [...new Set(tokens.filter((t) => repeated.includes(t.stem)).map((t) => t.text))].join(', ') });
+  const repeated = new Set(telling.filter((w) => closed.words.has(w) && !open.words.has(w)));
+  if (repeated.size >= CLOSED_TEXT.repeats && repeated.size >= telling.length * CLOSED_TEXT.repeatShare) {
+    out.push({ rule: 'repeats', quote: [...new Set(tokens.filter((t) => repeated.has(t.stem)).map((t) => t.text))].join(', ') });
   }
 
   for (const n of numbersOf(answer)) {
     const same = open.numbers.has(n.value) ? undefined : closed.numbers.get(n.value);
     if (same === undefined || n.year) continue;
-    const near = n.value.length >= 2 && same.some((c) => [...n.near].some((w) => c.has(w)));
+    const near = n.value.length >= 2 && [...n.near].some((w) => same.has(w));
     if (n.digits >= CLOSED_TEXT.digits || near) out.push({ rule: 'number', quote: n.text });
   }
 
