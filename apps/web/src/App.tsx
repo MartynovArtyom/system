@@ -34,6 +34,7 @@ import { SecurityScreen, ServicesScreen } from './system-login';
 import { THING_PREFIX } from './thing-model';
 import { ThingScreen } from './things';
 import type { Tile, TileId } from './tiles';
+import { TYPES_PATH, TypesScreen } from './types-screen';
 
 type Load = { state: 'loading' } | { state: 'error'; signedOut: boolean } | { state: 'ready'; me: Me; tiles: Tile[] };
 
@@ -86,6 +87,9 @@ function route(path: string, me: Me): ReactNode {
       return setsAccess(me) ? <AccessScreen /> : null;
     case CATEGORIES_PATH:
       return setsAccess(me) ? <AccessScreen tab="categories" /> : null;
+    case TYPES_PATH:
+      // Подтипы документов (карточка 5.13; Т16.48): на сервере их правит только Мастер.
+      return me.canOpenSystem ? <TypesScreen /> : null;
     case PEOPLE_PATH:
       return me.canOpenSystem ? <PeopleScreen /> : null;
     case '/system/security':

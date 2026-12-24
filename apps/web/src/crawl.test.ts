@@ -17,7 +17,7 @@ import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 import { explained, trace, type Trace } from './crawl-trace';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
-const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/desk', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/cabinet/settings/models', '/system', '/system/appearance', '/system/roles', '/system/access', '/system/access/categories', '/home/things/a1000000-0000-4000-8000-000000000001', '/home/things/a1000000-0000-4000-8000-000000000002', '/home/things/a1000000-0000-4000-8000-000000000003', '/home/knowledge', '/home/knowledge/read', '/home/knowledge/read/a1000000-0000-4000-8000-000000000001'];
+const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/desk', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/cabinet/settings/models', '/system', '/system/appearance', '/system/roles', '/system/access', '/system/access/categories', '/system/types', '/home/things/a1000000-0000-4000-8000-000000000001', '/home/things/a1000000-0000-4000-8000-000000000002', '/home/things/a1000000-0000-4000-8000-000000000003', '/home/knowledge', '/home/knowledge/read', '/home/knowledge/read/a1000000-0000-4000-8000-000000000001'];
 const CLICKABLE = 'a[href], button, [role="menuitem"]';
 
 /** Журнал с одной записью (карточка 2.2): у экрана Э87 есть что открыть. Право проверяют тесты сервера и ядра. */
@@ -274,8 +274,14 @@ async function crawlPage(errors: string[]): Promise<Page> {
     return json(200, path.startsWith('/api/files/') ? { ...common, name: 'Plan.pdf', sizeBytes: 2048, mime: 'application/pdf', state: 'ready', chatId: null } : { ...common, ...thing });
   });
   // База знаний и читалка (5.12): открытый документ …01, закрытая вещь …02 и ещё одна страница.
-  await context.route(/\/api\/(base|types)(\/.*)?(\?.*)?$/, (route) => {
+  await context.route(/\/api\/(base|types|system\/types\/document\/subtypes)(\/.*)?(\?.*)?$/, (route) => {
     const path = new URL(route.request().url()).pathname;
+    // Подтипы (5.13): пустые названия сервер не принимает, прежние — принимает.
+    if (path.startsWith('/api/system/types/')) {
+      const { names } = route.request().postDataJSON() as { names: { en: string; uk: string } };
+      const ok = names.en !== '' && names.uk !== '';
+      return route.fulfill({ status: ok ? 200 : 400, contentType: 'application/json', body: JSON.stringify(ok ? { code: 'regulation', names, builtin: true } : { error: 'bad-name', field: 'en' }) });
+    }
     const item = {
       access: true, id: 'a1000000-0000-4000-8000-000000000001', kind: 'file', type: 'document', subtype: 'regulation', title: 'Plan.pdf', author: { id: 'b1000000-0000-4000-8000-000000000001', email: 'anna@example.com' },
       createdAt: '2026-12-22T08:00:00.000Z', categoryIds: ['f0000000-0000-4000-8000-000000000001'], visibility: 'hidden', file: { mime: 'application/pdf', sizeBytes: 2048, source: 'base-upload' }, match: null, snippet: null,

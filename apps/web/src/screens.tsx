@@ -353,7 +353,7 @@ function GeneralSettings(): ReactNode {
 
 const ROOM_GROUPS: { key: Key; rooms: string[] }[] = [
   { key: 'systemGroupPeople', rooms: ['people', 'roles', 'baseAccess', 'security'] },
-  { key: 'systemGroupHow', rooms: ['services', 'serviceProcesses', 'systemAgents', 'data'] },
+  { key: 'systemGroupHow', rooms: ['services', 'serviceProcesses', 'systemAgents', 'types', 'data'] },
   { key: 'systemGroupOrder', rooms: ['trash', 'journal', 'appearance'] },
 ];
 
@@ -366,12 +366,14 @@ const ROOM_PAGES: Record<string, string> = {
   services: '/system/services', // Э84, карточка 1.8 (почта — карточка 1.4)
   appearance: '/system/appearance', // Э89, карточка 1.6
   journal: '/system/journal', // Э87, карточка 2.2
+  types: '/system/types', // подтипы документов, карточка 5.13
   data: '/system/data', // Э90, карточка 2.5э
 };
 
 /** Метки комнат по договору с тестировщиком, где он отличается от system-room-<комната> (#131). */
 const ROOM_TEST_IDS: Record<string, string> = {
   data: 'system-data-link',
+  types: 'room-types',
 };
 
 /** Э80 Система: комнаты раздела в трёх группах, номер версии (Т01.18); настройки Системы — отсюда (Т04.29). */
