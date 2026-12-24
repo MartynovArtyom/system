@@ -15,7 +15,6 @@ import {
 import { answerRequest, lockOpenRequest } from './access-answer.js';
 import { createCategories, type Categories } from './categories.js';
 import { isUuid as isUuidText, likePattern, type FieldChange, type Journal, type JournalActor, type JournalRecord } from './journal.js';
-import { cleanShareEmail } from './llm-connections.js';
 import { searchWords } from './search-words.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
 import { withPersonalSubtypes } from './types.js';
@@ -163,15 +162,10 @@ export interface Things extends Categories {
    */
   share(actor: JournalActor, id: string, personId: string): Promise<ThingResult<void>>;
   /**
-   * Кому выдать доступ — по почте: список людей видит только Мастер. granted — доступ уже есть. Право как у share и
-   * проверяется раньше почты: чужому не сказать, есть ли такой человек. Нет такого — unknown-person, себе — self.
-   */
-  grantee(actor: JournalActor, id: string, email: unknown): Promise<ThingStepResult<{ readonly person: { readonly id: string; readonly email: string }; readonly granted: boolean }, 'bad-email' | 'unknown-person' | 'self'>>;
-  /**
    * Забрать доступ: автор и Мастер — любой, роль с правом на категорию — выданный по запросу (Т11.34). Пишется в журнал
    * (thing.access-revoked), если доступ был.
    */
-  unshare(actor: JournalActor, id: string, personId: string): Promise<ThingResult<{ readonly offerPersonal: boolean }>>;
+  unshare(actor: JournalActor, id: string, personId: string): Promise<ThingResult<void>>;
   /** Правило «кто открывает» для одной вещи (то же условие, что у get, list и изменений). */
   canOpen(personId: string, thingId: string): Promise<boolean>;
   /**
@@ -212,8 +206,6 @@ export function cleanIds(v: unknown): string[] | null {
  *   — personal (поставил человек): автор, тот, с кем поделились, Мастер; роль по категории не действует (Т16.24);
  *   — hidden и public: автор, тот, с кем поделились, тот, чьей роли открыта хотя бы одна категория вещи или
  *     любой её предок по дереву (Т16.31), Мастер ($master = true).
- *   — «публичный» чат без категории, рождённый личным и открытый автором с подтверждением (5.15), — все (Т05.38). Стоит
- *     категория — решает она (Т05.29). Прочие вещи и чаты, которые личными не были, «публичное» открывает только названием (titleVisible).
  *   — системная (агент уведомлений и его чат, 4.1): только сам человек; ни Мастер, ни роли.
  * Участник проекта — с проектами (этап 9); поле projectId пока всегда пусто.
  * Поверх этого (карточка 5.2) для всех, включая автора и Мастера: удалённая вещь не открывается; файл в карантине не
@@ -228,8 +220,6 @@ export function opens(t: string, viewer: string, master: string): string {
     OR (NOT ${t}."personalOrigin" AND NOT ${t}."system" AND (
       EXISTS (SELECT 1 FROM "thing_access" a WHERE a."thingId" = ${t}."id" AND a."userId" = ${viewer})
       OR ${master}
-      OR (${t}."visibility" = 'public' AND ${t}."kind" = 'chat' AND EXISTS (SELECT 1 FROM "chat" pc WHERE pc."id" = ${t}."id" AND pc."personal")
-        AND NOT EXISTS (SELECT 1 FROM "thing_category" pt WHERE pt."thingId" = ${t}."id"))
       OR (${t}."visibility" <> 'personal' AND EXISTS (
         WITH RECURSIVE up(id) AS (
           SELECT tc."categoryId" FROM "thing_category" tc WHERE tc."thingId" = ${t}."id"
@@ -242,29 +232,6 @@ export function opens(t: string, viewer: string, master: string): string {
       ))
     ))
   ))`;
-}
-
-/** Мастер ли человек viewer — выражение SQL для opens и readsTranscript. */
-export const isMasterSql = (viewer: string): string => `EXISTS (SELECT 1 FROM "installation" im WHERE im."masterUserId" = ${viewer})`;
-
-/**
- * Кто читает переписку чата c (его вещь — t): владелец и тот, кому чат выдан поимённо (5.5, Т11.32); чат, который был
- * личным и открыт автором (5.15, Т05.27), — все, кому он открыт как вещь. Личное по происхождению — только владелец.
- */
-export function readsTranscript(c: string, t: string, viewer: string, master: string): string {
-  return `(${c}."ownerId" = ${viewer} OR (NOT ${t}."personalOrigin" AND NOT ${t}."system" AND ${t}."deletedAt" IS NULL AND (
-    EXISTS (SELECT 1 FROM "thing_access" ra WHERE ra."thingId" = ${t}."id" AND ra."userId" = ${viewer})
-    OR (${c}."personal" AND ${opens(t, viewer, master)}))))`;
-}
-
-/**
- * С какого сообщения (chat_message."seq") человек читает открытый ему чат (Т05.34–Т05.37): владелец — с начала, остальные — с
- * границы, которую поставил автор, а кто читал чат раньше — со своей прежней. Мастер здесь как все (Т05.35). Всё, что отдаёт
- * переписку не владельцу, обязано её соблюдать: лента, поиск, файлы, запрос к модели и пересказ длинного чата.
- */
-export function historyFrom(c: string, viewer: string): string {
-  return `(CASE WHEN ${c}."ownerId" = ${viewer} OR ${c}."openFrom" IS NULL THEN 1 ELSE least(${c}."openFrom",
-    (SELECT er."openFrom" FROM "chat_earlier_reader" er WHERE er."chatId" = ${c}."id" AND er."userId" = ${viewer})) END)`;
 }
 
 /**
@@ -316,14 +283,11 @@ export interface ThingRow {
   open: boolean;
   /** Имя личного файла шифротекстом (карточка 5.2); тогда title — код вида, а не имя. */
   nameSealed: Buffer | null;
-  /** Чат, рождённый личным: его содержимое и название зашифрованы ключом автора, даже когда он открыт (5.15). */
-  bornPersonal: boolean;
 }
 
 export const THING_COLUMNS = `t."id", t."kind", t."title", t."authorId", t."type", t."subtype", t."visibility", t."personalOrigin", t."visibilityFrom", t."createdAt",
   ARRAY(SELECT tc."categoryId"::text FROM "thing_category" tc WHERE tc."thingId" = t."id" ORDER BY tc."categoryId") AS "categoryIds",
-  (SELECT f."nameSealed" FROM "file" f WHERE f."id" = t."id") AS "nameSealed",
-  EXISTS (SELECT 1 FROM "chat" bc WHERE bc."id" = t."id" AND bc."personal") AS "bornPersonal"`;
+  (SELECT f."nameSealed" FROM "file" f WHERE f."id" = t."id") AS "nameSealed"`;
 
 export const toThing = (r: ThingRow, tree: CategoryTree): Thing => ({
   id: r.id,
@@ -357,7 +321,6 @@ function assignable(tree: CategoryTree, ids: readonly string[], kind: ThingKind,
   return null;
 }
 
-/** Категории, которые Система ставит загруженному людьми этой роли (Т11.18). */
 export async function uploadCategories(q: pg.Pool | pg.PoolClient, access: Access): Promise<string[]> {
   if (access.roleId === null) return [];
   const r = await q.query<{ id: string }>('SELECT "categoryId" AS "id" FROM "role_upload_category" WHERE "roleId" = $1 ORDER BY 1', [access.roleId]);
@@ -388,13 +351,11 @@ export interface Place {
 
 /**
  * Место вещи после смены категорий: видимость она получает в момент попадания в категорию, снятие категории её не меняет
- * (Т16.41). Личное по происхождению видимости от категории не берёт. Чат, рождённый личным, берёт только более закрытую:
- * шире его открывает сам автор, а не категория (Т05.27, 5.15).
+ * (Т16.41). Личное по происхождению видимости от категории не берёт.
  */
-export function moved(tree: CategoryTree, before: Place & { readonly personalOrigin: boolean; readonly bornPersonal: boolean }, now: readonly string[]): Place {
+export function moved(tree: CategoryTree, before: Place & { readonly personalOrigin: boolean }, now: readonly string[]): Place {
   const added = now.filter((c) => !before.categoryIds.includes(c));
-  const found = !before.personalOrigin && added.some((c) => tree.effectiveVisibility(c) !== null) ? visibilityOf(tree, now) : null;
-  const given = found !== null && before.bornPersonal && isLooser(before.visibility, found.visibility) ? null : found;
+  const given = !before.personalOrigin && added.some((c) => tree.effectiveVisibility(c) !== null) ? visibilityOf(tree, now) : null;
   return { categoryIds: now, visibility: given?.visibility ?? before.visibility, visibilityFrom: given?.from ?? before.visibilityFrom };
 }
 
@@ -419,47 +380,6 @@ export async function setCategories(q: pg.PoolClient, thingId: string, ids: read
   if (ids.length > 0) {
     await q.query('INSERT INTO "thing_category" ("thingId", "categoryId") SELECT $1, unnest($2::uuid[])', [thingId, ids]);
   }
-}
-
-/**
- * Может ли обычная правка назвать эту видимость. Личному по происхождению можно назвать только «личное»: иное обещало бы лишнее. Чат, рождённый личным,
- * открывается только с подтверждением, а «личное» возвращает ему только автор: этим занят personal-chats.ts (Т05.27).
- */
-function mayNameVisibility(t: { readonly personalOrigin: boolean; readonly bornPersonal: boolean; readonly visibility: ThingVisibility }, named: ThingVisibility): boolean {
-  if (t.personalOrigin) return named === 'personal';
-  return !t.bornPersonal || (named !== 'personal' && t.visibility !== 'personal' && (named !== 'public' || t.visibility === 'public'));
-}
-
-/**
- * Поделиться вещью с человеком — в транзакции того, кто зовёт, под замком вещи; право уже проверено. Человек просил
- * доступ — это ответ на его запрос (решение #253, п. 3). false — такого человека нет.
- */
-export async function giveAccess(
-  client: pg.PoolClient,
-  journal: Journal,
-  actor: JournalActor,
-  thing: { readonly id: string; readonly kind: string; readonly title: string },
-  personId: string,
-): Promise<boolean> {
-  if (!isUuid(personId)) return false;
-  const who = await client.query<{ email: string }>('SELECT "email" FROM "user" WHERE "id" = $1', [personId]);
-  const email = who.rows[0]?.email;
-  if (email === undefined) return false;
-  const asked = await lockOpenRequest(client, thing.id, personId);
-  if (asked !== null) {
-    await answerRequest(client, journal, actor, thing, { ...asked, requester: { id: personId, email } }, 'granted');
-    return true;
-  }
-  const r = await client.query('INSERT INTO "thing_access" ("thingId", "userId", "grantedById") VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [thing.id, personId, actor.id]);
-  if ((r.rowCount ?? 0) > 0) {
-    await journal.record({
-      action: 'thing.access-granted',
-      person: { id: actor.id, label: actor.email },
-      object: { type: 'thing', id: thing.id },
-      change: { 'shared-with': { after: email } },
-    });
-  }
-  return true;
 }
 
 export const journalNames = (tree: CategoryTree, ids: readonly string[]): string[] => ids.map((id) => tree.journalName(id)).sort();
@@ -664,13 +584,13 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     if (visibility !== undefined && !isVisibility(visibility)) return { ok: false, error: 'bad-visibility' };
     const categoryIds = patch.categoryIds === undefined ? undefined : cleanIds(patch.categoryIds);
     if (categoryIds === null) return { ok: false, error: 'bad-category' };
-    // Новое имя личного файла и чата, рождённого личным, шифруется до транзакции: заперто — ничего не меняется.
+    // Новое имя личного файла шифруется до транзакции: заперто — ничего не меняется (как название личного чата).
     let nameSealed: Buffer | null = null;
     if (title !== undefined) {
       const now = await lookup(pool, actor.id, id);
-      if (now?.open === true && ((now.nameSealed !== null && now.authorId === actor.id) || now.bornPersonal)) {
+      if (now?.open === true && now.nameSealed !== null && now.authorId === actor.id) {
         if (!keys) throw new KeysUnavailableError('не подключено');
-        nameSealed = Buffer.from(await keys.encryptPersonal(now.authorId, new Uint8Array(Buffer.from(JSON.stringify(title), 'utf8'))));
+        nameSealed = Buffer.from(await keys.encryptPersonal(actor.id, new Uint8Array(Buffer.from(JSON.stringify(title), 'utf8'))));
       }
     }
     return inTransaction(async (client): Promise<ThingStepResult<Thing, E>> => {
@@ -686,7 +606,6 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         const free = await nameTaken(client, before.kind, before.authorId, title, before.id);
         if (free !== null) return { ok: false, error: 'name-taken', suggestion: free };
       }
-      if (visibility !== undefined && visibility !== before.visibility && !mayNameVisibility(before, visibility)) return { ok: false, error: 'forbidden' };
       const change: Record<string, FieldChange> = {};
       const was = before.categoryIds ?? [];
       // Видимость назвал человек — она своя, от какой бы категории ни была прежняя.
@@ -719,12 +638,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       });
       if (stopped != null) return { ok: false, error: stopped };
       if (change['categories'] !== undefined) await setCategories(client, before.id, now);
-      if (nameSealed !== null && before.bornPersonal) {
-        // Открытый чат назван и в списке вещей; у закрытого название есть только шифротекстом (5.15).
-        await client.query('UPDATE "chat" SET "titleSealed" = $2 WHERE "id" = $1', [before.id, nameSealed]);
-        if (!before.personalOrigin) await client.query('UPDATE "thing" SET "title" = $2 WHERE "id" = $1', [before.id, title]);
-        if (before.personalOrigin || title !== before.title) change['title'] = before.personalOrigin ? { after: 'replaced' } : { before: before.title, after: title as string };
-      } else if (nameSealed !== null) {
+      if (nameSealed !== null) {
         // Имя личного файла — ни в базе открытым текстом, ни в журнале: только отметка, что оно сменилось.
         await client.query('UPDATE "file" SET "nameSealed" = $2 WHERE "id" = $1', [before.id, nameSealed]);
         change['title'] = { after: 'replaced' };
@@ -802,33 +716,34 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       return inTransaction(async (client): Promise<ThingResult<void>> => {
         const found = await editable(client, actor, id);
         if (!found.ok) return found;
-        // Личное по происхождению не выдаётся; личный чат открывают с подтверждением (personal-chats.ts).
-        if (found.value.personalOrigin || (found.value.bornPersonal && found.value.visibility === 'personal')) return { ok: false, error: 'forbidden' };
-        if (!(await giveAccess(client, journal, actor, found.value, personId))) return { ok: false, error: 'bad-person' };
+        if (!isUuid(personId)) return { ok: false, error: 'bad-person' };
+        const who = await client.query<{ email: string }>('SELECT "email" FROM "user" WHERE "id" = $1', [personId]);
+        const email = who.rows[0]?.email;
+        if (email === undefined) return { ok: false, error: 'bad-person' };
+        // Человек уже просил доступ: «поделиться» — это ответ на его запрос (решение #253, п. 3).
+        const asked = await lockOpenRequest(client, found.value.id, personId);
+        if (asked !== null) {
+          await answerRequest(client, journal, actor, found.value, { ...asked, requester: { id: personId, email } }, 'granted');
+          return { ok: true, value: undefined };
+        }
+        const r = await client.query(
+          'INSERT INTO "thing_access" ("thingId", "userId", "grantedById") VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+          [found.value.id, personId, actor.id],
+        );
+        if ((r.rowCount ?? 0) > 0) {
+          await journal.record({
+            action: 'thing.access-granted',
+            person: person(actor),
+            object: { type: 'thing', id: found.value.id },
+            change: { 'shared-with': { after: email } },
+          });
+        }
         return { ok: true, value: undefined };
       });
     },
 
-    async grantee(actor, id, emailInput) {
-      return inTransaction(async (client) => {
-        const found = await editable(client, actor, id);
-        if (!found.ok) return found;
-        const email = cleanShareEmail(emailInput);
-        if (email === null) return { ok: false, error: 'bad-email' } as const;
-        const r = await client.query<{ id: string; email: string; granted: boolean }>(
-          `SELECT u."id", u."email", EXISTS (SELECT 1 FROM "thing_access" a WHERE a."thingId" = $2 AND a."userId" = u."id") AS "granted"
-             FROM "user" u WHERE lower(u."email") = lower($1)`,
-          [email, found.value.id],
-        );
-        const who = r.rows[0];
-        if (who === undefined) return { ok: false, error: 'unknown-person' } as const;
-        if (who.id === actor.id) return { ok: false, error: 'self' } as const;
-        return { ok: true, value: { person: { id: who.id, email: who.email }, granted: who.granted } } as const;
-      });
-    },
-
     async unshare(actor, id, personId) {
-      return inTransaction(async (client): Promise<ThingResult<{ offerPersonal: boolean }>> => {
+      return inTransaction(async (client): Promise<ThingResult<void>> => {
         await lockAccess(client, 'use');
         const row = await lookup(client, actor.id, id, true);
         if (row === null) return { ok: false, error: 'not-found' };
@@ -844,7 +759,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
           personId,
         ]);
         const access = given.rows[0];
-        if (access === undefined) return { ok: true, value: { offerPersonal: false } };
+        if (access === undefined) return { ok: true, value: undefined };
         // Роль забирает только выданное по запросу (Т11.34); чем поделился автор, забирают он и Мастер.
         if (!owner && access.requestId === null) return { ok: false, error: 'forbidden' };
         const r = await client.query<{ email: string }>(
@@ -861,10 +776,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
             change: { 'shared-with': { before: email }, ...(access.requestId === null ? {} : { request: { before: access.requestId } }) },
           });
         }
-        // Забрали у последнего: чат сам личным не становится, автору предлагают вернуть «личное» (Т05.31). «Публичный» открыт и без доступов.
-        const last = row.bornPersonal && row.authorId === actor.id && row.visibility === 'hidden';
-        const left = last && (await client.query('SELECT 1 FROM "thing_access" WHERE "thingId" = $1 LIMIT 1', [row.id])).rows.length > 0;
-        return { ok: true, value: { offerPersonal: last && !left } };
+        return { ok: true, value: undefined };
       });
     },
 

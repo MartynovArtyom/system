@@ -2,11 +2,10 @@
 // отдельно от переписки, одна строка на задачу. Содержимое у личного чата — шифротекст ключом владельца. Слова человека не
 // копируются: в узле ссылка на сообщение, текст подставляет Система. Правила порядка и переходов — task-rules.ts.
 import type pg from 'pg';
-import { closedToReader, personalFileFrom } from './answer-sources.js';
+import { personalFileFrom } from './answer-sources.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { decodeContent, openTranscripts } from './chats.js';
 import { KeysUnavailableError, openSealedNames, type PersonalKeys } from './personal-key.js';
-import { historyFrom } from './things.js';
 import { acceptClosed, applyTaskChanges, duringAnswer, namedTasks, TaskRefused, untilAccepted, withRead, type TaskRead, type TaskDoc, type TaskRefusal, type TaskStatus } from './task-rules.js';
 
 import { editedPlaces, EditMalformed, editReason, editToChanges, viewTask, type EditReason, type MaterialFiles, type TaskReader, type TaskView } from './task-view.js';
@@ -129,6 +128,11 @@ const ACCEPT_TRIES = 3;
 
 const COLUMNS = '"id", "number", "status", "version", "formatVersion", "sealed", "content"';
 
+/**
+ * С какого сообщения чат открыт этому читателю (Т05.34). Границу вводит 5.15 (historyFrom в things.ts): до неё открыто всё.
+ */
+const READS_FROM = 1;
+
 export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys): Tasks {
   function vault(): PersonalKeys {
     if (!keys) throw new KeysUnavailableError('не подключено');
@@ -222,17 +226,13 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
   /** Чат, переписка которого человеку открыта, и что в плане от него закрыто. null в reader — закрыт весь план. */
   async function readerOf(actorId: string, chatId: string): Promise<{ chat: OwnChat; reader: TaskReader | null } | null> {
     if (!(await openTranscripts(pool, actorId, [chatId])).has(chatId)) return null;
-    const r = await pool.query<OwnChat & { readsFrom: string }>(
-      `SELECT c."id", c."ownerId", c."personal", ${historyFrom('c', '$2::uuid')} AS "readsFrom" FROM "chat" c JOIN "thing" t ON t."id" = c."id" WHERE c."id" = $1 AND t."deletedAt" IS NULL AND NOT t."system"`,
-      [chatId, actorId],
-    );
+    const r = await pool.query<OwnChat>('SELECT c."id", c."ownerId", c."personal" FROM "chat" c JOIN "thing" t ON t."id" = c."id" WHERE c."id" = $1 AND t."deletedAt" IS NULL AND NOT t."system"', [chatId]);
     const chat = r.rows[0];
     if (!chat) return null;
-    if (chat.ownerId === actorId) return { chat, reader: { owner: true, readsFrom: 1, closedFrom: null } };
+    if (chat.ownerId === actorId) return { chat, reader: { owner: true, closedFrom: null } };
     try {
-      // Место узла закрыто с того же ответа, что и переписка (Т07.31, Т05.39, Т05.43).
-      const closedFrom = chat.personal ? ((await closedToReader(pool, actorId, [chat.id])).get(chat.id) ?? null) : await personalFileFrom(pool, chat.id);
-      return { chat, reader: { owner: false, readsFrom: Number(chat.readsFrom), closedFrom } };
+      // Опору на другой личный чат (Т05.39) и выбор способа даст 5.15: граница встанет сюда.
+      return { chat, reader: { owner: false, closedFrom: await personalFileFrom(pool, chat.id) } };
     } catch (err) {
       // Историю чата не проверить — закрыто всё: личное открыться не должно (Т07.31).
       console.error(`задача: опору чата не проверить, план закрыт (${err instanceof Error ? err.name : 'ошибка'})`);
@@ -254,7 +254,7 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
   }
 
   /** Видна ли задача: открыта после границы истории. Слов, с которых она началась, нет — не сказать, закрыто. */
-  const visible = (reader: TaskReader, t: ChatTask): boolean => reader.owner || (t.messages.length === t.doc.given.messages.length && t.messages.every((m) => m.seq >= reader.readsFrom));
+  const visible = (reader: TaskReader, t: ChatTask): boolean => reader.owner || (t.messages.length === t.doc.given.messages.length && t.messages.every((m) => m.seq >= READS_FROM));
 
   /** Номер последнего сообщения чата; role — только таких. Сообщений нет — 0. */
   async function lastSeq(chat: OwnChat, role?: 'person'): Promise<number> {
@@ -323,7 +323,7 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       const chat = await ownChat(pool, actor.id, chatId);
       if (!chat) return { ok: false, error: 'not-found' };
       const load = async (): Promise<TaskRow | undefined> => (await pool.query<TaskRow>(`SELECT ${COLUMNS} FROM "chat_task" WHERE "chatId" = $1 AND "number" = $2::int`, [chat.id, number])).rows[0];
-      const own: TaskReader = { owner: true, readsFrom: 1, closedFrom: null };
+      const own: TaskReader = { owner: true, closedFrom: null };
       const show = async (t: ChatTask): Promise<TaskView> => viewTask(t, own, await filesOf(chat, own, [t]), (await waitingFor(chat, own, [t])).has(number));
       const changed = async (row: TaskRow): Promise<TaskEditResult> => ({ ok: false, error: 'changed', value: await show((await rowsToTasks(chat, [row]))[0] as ChatTask) });
       const row = await load();

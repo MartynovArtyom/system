@@ -205,15 +205,15 @@ export function createAgentBase(pool: pg.Pool, journal: Journal, things: Stepped
    */
   async function find(q: Q, actor: JournalActor, chatId: string, id: string, { lock = false, strict = false } = {}): Promise<Found | null> {
     if (!isUuid(id) || !isUuid(actor.id) || !isUuid(chatId)) return null;
-    const chat = await q.query<{ personal: boolean }>('SELECT t."personalOrigin" AS "personal" FROM "chat" c JOIN "thing" t ON t."id" = c."id" WHERE c."id" = $1 AND c."ownerId" = $2', [chatId, actor.id]);
+    const chat = await q.query<{ personal: boolean }>('SELECT "personal" FROM "chat" WHERE "id" = $1 AND "ownerId" = $2', [chatId, actor.id]);
     if (chat.rows[0] === undefined) return null;
     const master = (await loadAccess(q, actor.id)).master;
     const r = await q.query<Found>(
       `SELECT ${FOUND}, ${grants('t', '$2', '$3')} AS "grants" FROM "thing" t LEFT JOIN "file" f ON f."id" = t."id"
         WHERE t."id" = $1 AND NOT t."system" AND (f."id" IS NULL OR f."state" = 'ready')
-          AND ${opens('t', '$2', '$3')} AND (${thingAllowed('t', '$2', chat.rows[0].personal)} OR f."chatId" = $4::uuid)
+          AND ${opens('t', '$2', '$3')} AND ${thingAllowed('t', '$2', chat.rows[0].personal)}
           AND NOT EXISTS (SELECT 1 FROM "chat" c WHERE c."id" = t."id" AND c."personal")${lock ? ' FOR UPDATE OF t' : ''}`,
-      [id, actor.id, master, chatId],
+      [id, actor.id, master],
     );
     const row = r.rows[0];
     if (row === undefined || row.nameSealed === null) return row ?? null;

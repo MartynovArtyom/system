@@ -120,7 +120,7 @@ describe('слова запроса и поиск в памяти', () => {
 });
 
 describe('предел просмотра сообщений', () => {
-  const spots = (...bytes: number[]) => bytes.map((b, i) => ({ id: String(i), at: 0n, personal: true, bytes: b, ownerId: 'x' }));
+  const spots = (...bytes: number[]) => bytes.map((b, i) => ({ id: String(i), at: 0n, personal: true, bytes: b }));
 
   it('по числу и по объёму; одно слишком большое всё равно просматривается', () => {
     expect(withinLimits([])).toBe(0);
@@ -739,18 +739,16 @@ describe.skipIf(url === '')('база знаний на настоящих Postg
       expect(await ids(master, { q, category: sales })).toEqual([inside]);
     });
 
-    it('неличный чат: сообщения находит только владелец; выдали поимённо — находит и тот, кому выдали; Мастер и коллега — не находят', async () => {
+    it('неличный чат: сообщения находит только владелец; кому чат выдан поимённо — находит его по названию; Мастер и коллега — не находят', async () => {
       const work = await chat(bob, 'Рабочий', false);
       const id = await say(bob, work, 'person', [text('общеслово внутри')]);
       expect(await messages(bob, { q: 'общеслово' })).toEqual([expect.objectContaining({ messageId: id, title: 'Рабочий', chatId: work })]);
       for (const who of [master, ann, eve]) expect(await messages(who, { q: 'общеслово' })).toEqual([]);
-      expect((await base.search(ann.id, { q: 'общеслово', cursor: `2m.${id}` })).ok).toBe(false);
-      // Чат выдан поимённо (5.5): находится и по названию, и по словам (Т05.40).
+      // Чат выдан поимённо (5.5): по словам — только свои чаты (Т05.25), выданный — по названию.
       await admin.query('INSERT INTO "thing_access" ("thingId", "userId") VALUES ($1, $2)', [work, ann.id]);
       expect((await page(ann, { q: 'Рабочий' })).items).toContainEqual(expect.objectContaining({ id: work, title: 'Рабочий', access: true }));
-      expect(await messages(ann, { q: 'общеслово' })).toEqual([expect.objectContaining({ messageId: id, title: 'Рабочий', chatId: work })]);
-      expect((await base.search(ann.id, { q: 'общеслово', cursor: `2m.${id}` })).ok).toBe(true);
-      for (const who of [master, eve]) expect(await messages(who, { q: 'общеслово' })).toEqual([]);
+      expect((await base.search(ann.id, { q: 'общеслово', cursor: `2m.${id}` })).ok).toBe(false);
+      for (const who of [master, ann, eve]) expect(await messages(who, { q: 'общеслово' })).toEqual([]);
     });
 
     it('заперто: личные сообщения не найдены, personal — locked, неличные находятся; отперли — всё на месте', async () => {

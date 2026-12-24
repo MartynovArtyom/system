@@ -4,7 +4,7 @@
 // и права при этом считаются заново. Круг видящих стал шире показанного — не меняется ничего.
 import type pg from 'pg';
 import { loadAccess, loadTree, lockAccess, type Access, type CategoryTree } from './access.js';
-import { changeOf, circleOf, pathOf, rolesOf, seenBy, wider, type CategoryPath, type ChangedCircle, type Circle, type PersonRef, type Seen, type Shown } from './circle.js';
+import { circleOf, pathOf, wider, type CategoryPath, type Circle, type Shown } from './circle.js';
 import { isUuid, type FieldChange, type Journal, type JournalActor, type JournalRecord } from './journal.js';
 import { notifySystem } from './notifications.js';
 import {
@@ -42,7 +42,31 @@ export const CATEGORY_PROPOSAL_LIMITS = {
   mine: 5,
 } as const;
 
-export type { ChangedCircle, CircleChange, PersonRef, Seen } from './circle.js';
+export interface PersonRef {
+  readonly id: string;
+  readonly email: string;
+}
+
+/** Кто видит вещь. Роли — всем, кто вещь открывает; люди — только числом (решение 7952042671, п. 3). */
+export interface Seen {
+  readonly author: PersonRef;
+  /** Мастер открывает всё, кроме личного по происхождению и файла на проверке. */
+  readonly master: boolean;
+  readonly roles: readonly { readonly id: string; readonly name: string; readonly builtin: string | null; readonly people: number }[];
+  /** Со сколькими людьми вещью поделились. */
+  readonly people: number;
+  /** Остальные видят её название. */
+  readonly title: boolean;
+}
+
+/** same — круг прежний; both — одним открылось, другим закрылось. */
+export type CircleChange = 'same' | 'wider' | 'narrower' | 'both';
+
+export interface ChangedCircle {
+  readonly change: CircleChange;
+  readonly before: Seen;
+  readonly after: Seen;
+}
 
 /** Кто предложил: человек, Система или ревизор. Предложения агента — в agent-base.ts. */
 export type CategoryProposalSource = 'person' | 'system' | 'revisor';
@@ -135,8 +159,6 @@ interface Row extends Place {
   readonly authorId: string;
   readonly authorEmail: string;
   readonly personalOrigin: boolean;
-  /** Чат, рождённый личным (5.15): открытый как «публичное», он виден всем. */
-  readonly bornPersonal: boolean;
   /** Файл ещё на проверке: его открывает только автор. */
   readonly checking: boolean;
   readonly open: boolean;
@@ -200,7 +222,6 @@ export function createThingProperties(pool: pg.Pool, journal: Journal, things: T
       `SELECT t."id", t."kind", t."title", t."authorId", u."email" AS "authorEmail", t."visibility", t."visibilityFrom", t."personalOrigin",
               ARRAY(SELECT tc."categoryId"::text FROM "thing_category" tc WHERE tc."thingId" = t."id" ORDER BY tc."categoryId") AS "categoryIds",
               EXISTS (SELECT 1 FROM "file" f WHERE f."id" = t."id" AND f."state" <> 'ready') AS "checking",
-              EXISTS (SELECT 1 FROM "chat" bc WHERE bc."id" = t."id" AND bc."personal") AS "bornPersonal",
               ${opens('t', '$2', '$3')} AS "open", ${grants('t', '$2', '$3')} AS "grants"
          FROM "thing" t JOIN "user" u ON u."id" = t."authorId" WHERE t."id" = $1 AND NOT t."system"${lock ? ' FOR UPDATE OF t' : ''}`,
       [id, viewerId, master],
@@ -209,6 +230,27 @@ export function createThingProperties(pool: pg.Pool, journal: Journal, things: T
   }
 
   const circle = (q: Q, tree: CategoryTree, id: string, p: Place): Promise<Circle> => circleOf(q, tree, id, p.categoryIds, p.visibility);
+
+  type RoleRow = Seen['roles'][number];
+  const rolesOf = async (q: Q): Promise<RoleRow[]> =>
+    (
+      await q.query<RoleRow>(
+        `SELECT r."id", r."name", r."builtin", (SELECT count(*)::int FROM "person_role" p WHERE p."roleId" = r."id") AS "people" FROM "role" r ORDER BY r."name", r."id"`,
+      )
+    ).rows;
+
+  /** Круг для экрана; вещь, закрытую от всех, кроме автора, не открывают ни роли, ни Мастер. */
+  function seenBy(t: Pick<Row, 'authorId' | 'authorEmail' | 'personalOrigin' | 'checking'>, roles: readonly RoleRow[], c: Circle | null): Seen {
+    const author = { id: t.authorId, email: t.authorEmail };
+    if (c === null || t.personalOrigin || t.checking) return { author, master: false, roles: [], people: 0, title: false };
+    return { author, master: true, roles: roles.filter((r) => c.roles.includes(r.id)), people: c.people.length, title: c.visibility === 'public' };
+  }
+
+  function changeOf(before: Seen, after: Seen): CircleChange {
+    const more = (a: Seen, b: Seen): boolean => (b.title && !a.title) || b.roles.some((r) => !a.roles.some((x) => x.id === r.id));
+    const [opened, shut] = [more(before, after), more(after, before)];
+    return opened ? (shut ? 'both' : 'wider') : shut ? 'narrower' : 'same';
+  }
 
   /** Какие категории человек ставит на эту вещь сам (Т16.32, Т16.49). */
   const assignsOf = (tree: CategoryTree, t: Pick<Row, 'kind' | 'authorId'>, personId: string): Assigns => mayAssign(tree, t.kind, t.authorId === personId);
@@ -381,9 +423,9 @@ export function createThingProperties(pool: pg.Pool, journal: Journal, things: T
           can: {
             addCategories: !rest.some(mine) ? 'no' : free ? 'any' : 'not-widening',
             removeCategories: free,
-            visibility: owner && (!t.personalOrigin || t.bornPersonal),
+            visibility: owner,
             title: owner,
-            share: owner && (!t.personalOrigin || t.bornPersonal),
+            share: owner && !t.personalOrigin,
             propose: !t.personalOrigin && rest.some((c) => !alone(c)),
             askType: t.kind === 'file' && !t.checking && t.grants,
           },

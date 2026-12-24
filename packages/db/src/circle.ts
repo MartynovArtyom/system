@@ -36,67 +36,6 @@ export const pathOf = (tree: CategoryTree, id: string): CategoryPath => ({
     .join(' / '),
 });
 
-export interface PersonRef {
-  readonly id: string;
-  readonly email: string;
-}
-
-/** Кто видит вещь. Роли — всем, кто вещь открывает; люди — только числом (решение 7952042671, п. 3). */
-export interface Seen {
-  readonly author: PersonRef;
-  /** Мастер открывает всё, кроме личного по происхождению и файла на проверке. */
-  readonly master: boolean;
-  readonly roles: readonly { readonly id: string; readonly name: string; readonly builtin: string | null; readonly people: number }[];
-  /** Со сколькими людьми вещью поделились. */
-  readonly people: number;
-  /** Остальные видят её название. */
-  readonly title: boolean;
-  /** Открыта всем людям установки: «публичный» чат без категории, рождённый личным (Т05.38). */
-  readonly everyone: boolean;
-}
-
-/** same — круг прежний; both — одним открылось, другим закрылось. */
-export type CircleChange = 'same' | 'wider' | 'narrower' | 'both';
-
-export interface ChangedCircle {
-  readonly change: CircleChange;
-  readonly before: Seen;
-  readonly after: Seen;
-}
-
-export type SeenRole = Seen['roles'][number];
-
-export const rolesOf = async (q: Q): Promise<SeenRole[]> =>
-  (
-    await q.query<SeenRole>(
-      `SELECT r."id", r."name", r."builtin", (SELECT count(*)::int FROM "person_role" p WHERE p."roleId" = r."id") AS "people" FROM "role" r ORDER BY r."name", r."id"`,
-    )
-  ).rows;
-
-/** Что о вещи нужно, чтобы показать её круг. */
-export interface SeenThing {
-  readonly authorId: string;
-  readonly authorEmail: string;
-  readonly personalOrigin: boolean;
-  readonly checking: boolean;
-  readonly bornPersonal: boolean;
-}
-
-/** Круг для экрана; вещь, закрытую от всех, кроме автора, не открывают ни роли, ни Мастер. */
-export function seenBy(t: SeenThing, roles: readonly SeenRole[], c: Circle | null): Seen {
-  const author = { id: t.authorId, email: t.authorEmail };
-  if (c === null || t.personalOrigin || t.checking) return { author, master: false, roles: [], people: 0, title: false, everyone: false };
-  const title = c.visibility === 'public';
-  return { author, master: true, roles: roles.filter((r) => c.roles.includes(r.id)), people: c.people.length, title, everyone: title && t.bornPersonal && c.categoryIds.length === 0 };
-}
-
-export function changeOf(before: Seen, after: Seen): CircleChange {
-  const more = (a: Seen, b: Seen): boolean =>
-    (b.master && !a.master) || (b.title && !a.title) || (b.everyone && !a.everyone) || b.roles.some((r) => !a.roles.some((x) => x.id === r.id));
-  const [opened, shut] = [more(before, after), more(after, before)];
-  return opened ? (shut ? 'both' : 'wider') : shut ? 'narrower' : 'same';
-}
-
 export async function circleOf(q: Q, tree: CategoryTree, thingId: string | null, categoryIds: readonly string[], visibility: ThingVisibility): Promise<Circle> {
   const people = thingId === null ? [] : (await q.query<{ id: string }>('SELECT "userId" AS "id" FROM "thing_access" WHERE "thingId" = $1 ORDER BY 1', [thingId])).rows.map((x) => x.id);
   return { categoryIds, visibility, roles: visibility === 'personal' ? [] : [...tree.rolesOpening(categoryIds)].sort(), people };

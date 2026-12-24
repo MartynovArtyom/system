@@ -59,8 +59,6 @@ export interface TaskView extends ViewFields {
 /** Кто смотрит. Владелец видит всё. */
 export interface TaskReader {
   readonly owner: boolean;
-  /** С какого сообщения чат ему открыт (Т05.34). */
-  readonly readsFrom: number;
   /** Номер ответа, с которого поле могло опереться на закрытое (5.16); null — такого нет. */
   readonly closedFrom: number | null;
 }

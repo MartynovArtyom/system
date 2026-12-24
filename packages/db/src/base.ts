@@ -176,7 +176,7 @@ interface Row {
 }
 
 /** Название этой вещи в базе не лежит открыто. */
-const HIDDEN_TITLE = `(f."nameSealed" IS NOT NULL OR (t."personalOrigin" AND coalesce(ch."personal", false)))`;
+const HIDDEN_TITLE = `(f."nameSealed" IS NOT NULL OR coalesce(ch."personal", false))`;
 const COLUMNS = `t."id", t."kind", t."title", t."authorId", au."email", t."type", t."subtype", t."visibility", t."createdAt",
   ${MICROS('t')}::text AS "at",
   ARRAY(SELECT tc."categoryId"::text FROM "thing_category" tc WHERE tc."thingId" = t."id" ORDER BY tc."categoryId") AS "categoryIds",
@@ -251,7 +251,7 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
   async function titlesOfChats(viewerId: string, ids: readonly string[]): Promise<Map<string, string>> {
     if (ids.length === 0) return new Map();
     const r = await pool.query<{ id: string; title: string; personal: boolean; sealed: Buffer | null }>(
-      `SELECT t."id", t."title", t."personalOrigin" AS "personal", CASE WHEN t."personalOrigin" THEN c."titleSealed" END AS "sealed" FROM "chat" c JOIN "thing" t ON t."id" = c."id" WHERE c."id" = ANY($1::uuid[])`,
+      `SELECT t."id", t."title", c."personal", c."titleSealed" AS "sealed" FROM "chat" c JOIN "thing" t ON t."id" = c."id" WHERE c."id" = ANY($1::uuid[])`,
       [[...new Set(ids)]],
     );
     const out = new Map<string, string>(r.rows.flatMap((x) => (x.personal ? [] : [[x.id, x.title] as const])));
@@ -514,7 +514,7 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
       const scan = await scanPersonal(viewerId, own, q, words, stems);
       personal = scan.state;
       const mine = scan.found.map((f) => thingHit({ ...f, personal: true })).filter((h) => start === null || order(start, h) < 0);
-      const messages = await scanMessages(pool, keys, spots, matcher, limit + 1);
+      const messages = await scanMessages(pool, keys, viewerId, spots, matcher, limit + 1);
       if (messages.locked) personal = 'locked';
       else if (messages.stoppedAt !== null && personal === 'ok') personal = 'partial';
       stoppedAt = messages.stoppedAt;

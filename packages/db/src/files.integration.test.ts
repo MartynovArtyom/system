@@ -2,12 +2,12 @@
 // 7944301976, решение 7944321067) на настоящих PostgreSQL и OpenBao: права, личное имя и ключ, журнал, пределы, удаление,
 // файл в списках и памяти. OpenBao — тем же образом и настройкой, что в docker-compose.yml. Нет docker — тест падает.
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { cleanFileName, FILE_LIMITS, openDatabase, PersonalClosedError, type Chats, type Database, type Files, type Memory, type PersonalKeys, type StoredFile, type Things } from './index.js';
+import { cleanFileName, FILE_LIMITS, openDatabase, PersonalClosedError, type Base, type Chats, type Roles, type Database, type Files, type Memory, type PersonalKeys, type StoredFile, type Things } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
@@ -78,6 +78,8 @@ describe.skipIf(url === '')('файлы на настоящих PostgreSQL и Op
   let things: Things;
   let memory: Memory;
   let files: Files;
+  let base: Base;
+  let roles: Roles;
   let container = '';
   let address = '';
   let code = '';
@@ -130,6 +132,8 @@ describe.skipIf(url === '')('файлы на настоящих PostgreSQL и Op
     things = db.openThings(journal, keys);
     memory = db.openMemory(journal, keys);
     files = db.openFiles(journal, keys);
+    base = db.openBase(keys);
+    roles = db.openRoles(journal);
     master = await person('master@example.invalid');
     alice = await person('alice@example.invalid');
     bob = await person('bob@example.invalid');
@@ -454,4 +458,99 @@ describe.skipIf(url === '')('файлы на настоящих PostgreSQL и Op
     expect((await keys.open(code, master)).ok).toBe(true);
     expect((await files.beginUpload(alice, personal, 'x')).ok).toBe(true);
   }, 60_000);
+
+  describe('«личное или рабочее» (Т16.26, Т16.45)', () => {
+    const good = async <T>(p: Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: string }>): Promise<T> => {
+      const r = await p;
+      if (!r.ok) throw new Error(r.error);
+      return r.value;
+    };
+    const row = async (id: string) =>
+      (await admin.query<{ title: string; visibility: string; personalOrigin: boolean }>('SELECT "title", "visibility", "personalOrigin" FROM "thing" WHERE "id" = $1', [id])).rows[0];
+    const word = async (who: Person, q: string): Promise<string[]> => {
+      const r = await base.search(who.id, { q } as never);
+      return r.ok ? r.value.items.map((i) => ('messageId' in i ? i.messageId : i.id)) : [r.error];
+    };
+
+    it('спрашивается только о файле из личного чата и только автора; «личное» ничего не открывает и больше не спрашивается', async () => {
+      const file = await upload(alice, personal);
+      const work = await upload(alice, shared);
+      expect([(await good(files.get(alice, file.id))).ask, (await good(files.get(alice, work.id))).ask]).toEqual([true, false]);
+      expect(await files.asks(alice, [file.id, work.id])).toEqual(new Set([file.id]));
+      expect(await files.asks(bob, [file.id])).toEqual(new Set());
+      journal.records.length = 0;
+      for (const [who, ids] of [[bob, [file.id]], [master, [file.id]], [alice, [file.id, randomUUID()]], [alice, []], [alice, ['не id']]] as const) {
+        expect(await files.answerOrigin(who, ids, 'work')).toEqual({ ok: false, error: 'not-found' });
+      }
+      expect(await files.answerOrigin(alice, [file.id, work.id], 'work')).toEqual({ ok: false, error: 'answered' });
+      expect((await good(files.get(alice, file.id))).ask).toBe(true);
+      await good(files.answerOrigin(alice, [file.id], 'personal'));
+      expect(await good(files.get(alice, file.id))).toMatchObject({ ask: false, personal: true });
+      expect((await files.get(master, file.id)).ok).toBe(false);
+      expect(await files.answerOrigin(alice, [file.id], 'work')).toEqual({ ok: false, error: 'answered' });
+      expect(journal.records.map((r) => [r.action, r.change])).toEqual([['file.origin-answered', { origin: { after: 'personal' } }]]);
+    });
+
+    it('«рабочее»: та же вещь с тем же ключом байтов, коллегам закрыта, Мастеру открыта, получает категории роли и общий поиск', async () => {
+      const category = (await good(things.createCategory(master, { name: `Загрузки ${randomUUID()}` }))).id;
+      const roleId = (await good(roles.createRole(master, { name: `Роль ${randomUUID()}` }))).id;
+      await good(roles.setRoleAccess(master, roleId, { categoryIds: [category] }));
+      await good(roles.assignRole(master, alice.id, roleId));
+      await admin.query('INSERT INTO "role_upload_category" ("roleId", "categoryId") VALUES ($1, $2)', [roleId, category]);
+      const [a, b] = [await upload(alice, personal, 'смета ремонта.txt'), await upload(alice, personal, 'договор.txt')];
+      const { key } = await good(files.access(alice, a.id));
+      expect(await base.saveText(a.id, 'сумма ремонта крыши', false, key)).toBe('ready');
+      journal.records.length = 0;
+      await good(files.answerOrigin(alice, [b.id, a.id], 'work'));
+      for (const who of [alice, master]) {
+        const got = await good(files.access(who, a.id));
+        expect([got.key, got.file]).toMatchObject([key, { name: 'смета ремонта.txt', personal: false, ask: false }]);
+      }
+      expect(await files.get(bob, a.id)).toEqual({ ok: false, error: 'not-found' });
+      expect(await row(a.id)).toEqual({ title: 'смета ремонта.txt', visibility: 'personal', personalOrigin: false });
+      expect((await good(things.get(alice, a.id))).categoryIds).toEqual([category]);
+      const raw = await admin.query('SELECT "sealedKey", "nameSealed", "originAnswer" FROM "file" WHERE "id" = $1', [a.id]);
+      expect(raw.rows).toEqual([{ sealedKey: null, nameSealed: null, originAnswer: 'work' }]);
+      expect(journal.records.map((r) => r.action)).toEqual(['file.origin-answered', 'file.origin-answered']);
+
+      // Текст извлекается заново; начатое до ответа извлечение шифротекста не оставит.
+      const ids: string[] = [];
+      let after: string | null = null;
+      for (;;) {
+        const next: Awaited<ReturnType<Base['nextPendingText']>> = await base.nextPendingText(after, true);
+        if (next === null) break;
+        if (next.id === a.id && next.source !== 'locked') expect([next.source.key, next.source.sealed]).toEqual([key, false]);
+        ids.push((after = next.id));
+      }
+      expect(ids).toContain(a.id);
+      await base.saveText(a.id, 'сумма ремонта крыши', false, key);
+      expect((await admin.query('SELECT 1 FROM "file_text" WHERE "id" = $1', [a.id])).rowCount).toBe(0);
+      expect(await base.saveText(a.id, 'сумма ремонта крыши', false, null)).toBe('ready');
+      expect((await admin.query('SELECT "textSealed", "text" FROM "file_text" WHERE "id" = $1', [a.id])).rows).toEqual([{ textSealed: null, text: 'сумма ремонта крыши' }]);
+      expect([await word(master, 'крыши'), await word(bob, 'крыши')]).toEqual([[a.id], []]);
+    });
+
+    it('журнал не записался — ни один файл не изменился; два ответа разом — один', async () => {
+      const [a, b] = [await upload(alice, personal), await upload(alice, personal)];
+      journal.down = true;
+      await expect(files.answerOrigin(alice, [a.id, b.id], 'work')).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+      journal.down = false;
+      expect(await files.asks(alice, [a.id, b.id])).toEqual(new Set([a.id, b.id]));
+      expect((await row(a.id))?.personalOrigin).toBe(true);
+      const two = await Promise.all([files.answerOrigin(alice, [a.id, b.id], 'work'), files.answerOrigin(alice, [b.id, a.id], 'personal')]);
+      expect(two.filter((r) => r.ok)).toHaveLength(1);
+      expect(two.find((r) => !r.ok)).toEqual({ ok: false, error: 'answered' });
+    });
+
+    it('хранилище заперто — «рабочее» отвечает отказом, файл остаётся личным', async () => {
+      const file = await upload(alice, personal);
+      docker('restart', container);
+      for (let i = 0; i < 100 && !(await fetch(`${address}/v1/sys/seal-status`).then((r) => r.status === 200, () => false)); i += 1) await new Promise((resolve) => setTimeout(resolve, 200));
+      await expect(files.answerOrigin(alice, [file.id], 'work')).rejects.toBeInstanceOf(PersonalClosedError);
+      expect([(await row(file.id))?.personalOrigin, await files.asks(alice, [file.id])]).toEqual([true, new Set([file.id])]);
+      expect((await keys.open(code, master)).ok).toBe(true);
+      await good(files.answerOrigin(alice, [file.id], 'work'));
+      expect((await row(file.id))?.personalOrigin).toBe(false);
+    }, 60_000);
+  });
 });

@@ -75,7 +75,7 @@ describe('адреса запросов доступа', () => {
   it.each(all)('%s %s: без входа — 401, без шва — 503, чужой метод — 405', async (method, path) => {
     expect((await call(method, path, { cookie: 'x=y' })).status).toBe(401);
     const wrong = await call('DELETE', path);
-    expect([wrong.status, wrong.headers.get('allow')]).toEqual([405, path === GRANTS ? 'GET, POST' : method]);
+    expect([wrong.status, wrong.headers.get('allow')]).toEqual([405, method]);
     expect(calls).toEqual([]);
     await new Promise((resolve) => server.close(resolve));
     await listen(false);

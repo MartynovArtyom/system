@@ -3,7 +3,6 @@
 // опора ответа и места узла задачи — все источники чата с номером не больше их собственного.
 import type pg from 'pg';
 import { isUuid, type JournalActor } from './journal.js';
-import { historyFrom, isMasterSql, readsTranscript } from './things.js';
 
 /** read — модель получила содержимое; line — только строку индекса памяти. */
 export type SourceVia = 'read' | 'line';
@@ -21,27 +20,26 @@ export interface AnswerSource {
 }
 
 /**
- * Опора чата chat: записанное и ответы без записи (до этой карточки или прежней версией после отката) с номером меньше before.
+ * Опора чата $1: записанное и ответы без записи (до этой карточки или прежней версией после отката) с номером меньше $2.
  * Такому ответу приписаны все личные файлы владельца, которые к тому времени были: другие модель получить не могла, а
  * неличному чату личное не отдаётся вовсе. updatedAt, а не createdAt: файл могли загрузить, пока ответ шёл.
  */
-const sourcesOf = (chat: string, before: string): string => `
-  SELECT s."kind", s."sourceId", s."via", s."fromSeq" FROM "chat_source" s WHERE s."chatId" = ${chat}
+const SOURCES = `
+  SELECT s."kind", s."sourceId", s."via", s."fromSeq" FROM "chat_source" s WHERE s."chatId" = $1
   UNION ALL
   SELECT 'file', f."id", 'read', a."seq"
     FROM "chat" c JOIN "thing" t ON t."authorId" = c."ownerId" AND t."personalOrigin" JOIN "file" f ON f."id" = t."id"
     CROSS JOIN LATERAL (
       SELECT m."seq" FROM "chat_message" m
-       WHERE m."chatId" = c."id" AND m."role" = 'agent' AND m."seq" > c."sourcesTo" AND (${before} IS NULL OR m."seq" < ${before})
+       WHERE m."chatId" = c."id" AND m."role" = 'agent' AND m."seq" > c."sourcesTo" AND ($2::bigint IS NULL OR m."seq" < $2::bigint)
          AND m."updatedAt" >= t."createdAt"
        ORDER BY m."seq" LIMIT 1
     ) a
-   WHERE c."id" = ${chat} AND c."personal"
+   WHERE c."id" = $1 AND c."personal"
   UNION ALL
   SELECT 'unknown', c."id", 'read', min(m."seq")
-    FROM "chat" c JOIN "chat_message" m ON m."chatId" = c."id" AND m."role" = 'agent' AND m."seq" > c."sourcesTo" AND (${before} IS NULL OR m."seq" < ${before})
-   WHERE c."id" = ${chat} AND c."personal" GROUP BY c."id"`;
-const SOURCES = sourcesOf('$1', '$2::bigint');
+    FROM "chat" c JOIN "chat_message" m ON m."chatId" = c."id" AND m."role" = 'agent' AND m."seq" > c."sourcesTo" AND ($2::bigint IS NULL OR m."seq" < $2::bigint)
+   WHERE c."id" = $1 AND c."personal" GROUP BY c."id"`;
 
 /**
  * Опора подсказки агента $1. Создан без записи — с запасом: личные файлы владельца, что были к его созданию. Позже
@@ -69,8 +67,8 @@ function refOf(ref: string): { chat: boolean; id: string } | null {
 
 /**
  * Записать, что получила модель для ответа messageId: файлы этого чата, подсказку агента и refs. Вещь, которая не файл, источником не
- * считается. Из другого своего чата переходят все его источники: его пересказ и сообщения могли их передать; чужой записывается
- * только сам. false — чат не этого человека или ответа в нём нет.
+ * считается. Из другого чата переходят все его источники: его пересказ и сообщения могли их передать. false — чат не
+ * этого человека или ответа в нём нет.
  */
 export async function noteSources(pool: pg.Pool, actor: JournalActor, chatId: string, messageId: string, via: SourceVia, refs: readonly string[]): Promise<boolean> {
   if (![actor.id, chatId, messageId].every(isUuid)) return false;
@@ -113,10 +111,9 @@ export async function noteSources(pool: pg.Pool, actor: JournalActor, chatId: st
         await client.query(
           `INSERT INTO "chat_source" ("chatId", "kind", "sourceId", "via", "fromSeq")
            SELECT DISTINCT $3::uuid, x."kind", x."sourceId", CASE WHEN $5 = 'line' THEN 'line' ELSE x."via" END, $4::bigint
-             FROM (SELECT o.* FROM (${SOURCES}) o WHERE EXISTS (SELECT 1 FROM "chat" own WHERE own."id" = $1 AND own."ownerId" = $6)
-                   UNION ALL SELECT 'chat', c."id", $5::text, 1 FROM "chat" c WHERE c."id" = $1) x
+             FROM (${SOURCES} UNION ALL SELECT 'chat', c."id", $5::text, 1 FROM "chat" c WHERE c."id" = $1) x
             WHERE x."sourceId" <> $3::uuid ${KEEP}`,
-          [id, null, chatId, seq, via, actor.id],
+          [id, null, chatId, seq, via],
         );
       }
     }
@@ -152,78 +149,6 @@ export async function answerSources(q: pg.Pool | pg.PoolClient, chatId: string):
     [chatId, null],
   );
   return r.rows.map((x) => ({ ...x, fromSeq: Number(x.fromSeq) }));
-}
-
-/** Какие прежние ответы закрыть, открывая личный чат (5.15, Т05.43): read — «обычно», any — «строго». */
-export const HIDE_ANSWERS = ['read', 'any'] as const;
-export type HideAnswers = (typeof HIDE_ANSWERS)[number];
-export const isHideAnswers = (v: unknown): v is HideAnswers => (HIDE_ANSWERS as readonly unknown[]).includes(v);
-export const DEFAULT_HIDE: HideAnswers = 'read';
-
-/** Номер первого закрытого ответа при каждом выборе; закрыты он и все ответы агента после него. null — таких нет. */
-export interface ClosedFrom extends Readonly<Record<HideAnswers, number | null>> {
-  /** Закрытое при любом выборе: опора ответа не записана. */
-  readonly unknown: number | null;
-}
-
-const NOTHING_CLOSED: ClosedFrom = { read: null, any: null, unknown: null };
-
-/**
- * Закрыт ли источник x хотя бы одному из людей $2. Личный файл закрыт всем, кроме автора (нет в базе — считается личным). Другой
- * чат, рождённый личным, — пока он личный или этот человек не читает его целиком. Остальные чаты и подсказка агента ответ не закрывают.
- */
-const SHUT = `CASE x."kind"
-  WHEN 'unknown' THEN true
-  WHEN 'file' THEN NOT EXISTS (SELECT 1 FROM "thing" ft WHERE ft."id" = x."sourceId" AND NOT ft."personalOrigin")
-  WHEN 'chat' THEN coalesce((
-    SELECT bc."personal" AND (bt."personalOrigin" OR EXISTS (
-      SELECT 1 FROM unnest($2::uuid[]) AS r(id)
-       WHERE NOT (${readsTranscript('bc', 'bt', 'r.id', isMasterSql('r.id'))} AND ${historyFrom('bc', 'r.id')} = 1)))
-      FROM "chat" bc JOIN "thing" bt ON bt."id" = bc."id" WHERE bc."id" = x."sourceId"), true)
-  ELSE false END`;
-
-/** Что в этих чатах закрыто людям readers — хотя бы одному из них (Т05.33, Т05.39). Чата нет в ответе — не закрыто ничего. */
-export async function closedAnswers(q: pg.Pool | pg.PoolClient, chatIds: readonly string[], readers: readonly string[]): Promise<ReadonlyMap<string, ClosedFrom>> {
-  if (chatIds.length === 0) return new Map();
-  const r = await q.query<{ id: string; read: string | null; any: string | null; unknown: string | null }>(
-    `SELECT oc."id", min(x."fromSeq") FILTER (WHERE x."via" = 'read') AS "read", min(x."fromSeq") AS "any",
-            min(x."fromSeq") FILTER (WHERE x."via" = 'read' AND x."kind" = 'unknown') AS "unknown"
-       FROM "chat" oc CROSS JOIN LATERAL (${sourcesOf('oc."id"', 'NULL::bigint')}) x
-      WHERE oc."id" = ANY($1::uuid[]) AND oc."personal" AND ${SHUT}
-      GROUP BY oc."id"`,
-    [chatIds, readers],
-  );
-  const n = (v: string | null): number | null => (v === null ? null : Number(v));
-  return new Map(r.rows.map((x) => [x.id, { read: n(x.read), any: n(x.any), unknown: n(x.unknown) }]));
-}
-
-/** То же для одного чата. */
-export async function closedAnswersOf(q: pg.Pool | pg.PoolClient, chatId: string, readers: readonly string[]): Promise<ClosedFrom> {
-  return (await closedAnswers(q, [chatId], readers)).get(chatId.toLowerCase()) ?? NOTHING_CLOSED;
-}
-
-/** С какого ответа эти чаты закрыты человеку по выбору автора; своих чатов и чатов, где не закрыто ничего, в ответе нет. */
-export async function closedToReader(q: pg.Pool | pg.PoolClient, viewerId: string, chatIds: readonly string[]): Promise<ReadonlyMap<string, number>> {
-  if (chatIds.length === 0) return new Map();
-  const r = await q.query<{ id: string; hide: HideAnswers }>(
-    `SELECT "id", coalesce("hideAnswers", '${DEFAULT_HIDE}') AS "hide" FROM "chat" WHERE "id" = ANY($1::uuid[]) AND "ownerId" <> $2 AND "personal"`,
-    [chatIds, viewerId],
-  );
-  const closed = await closedAnswers(q, r.rows.map((x) => x.id), [viewerId]);
-  return new Map(r.rows.flatMap((x) => {
-    const from = closed.get(x.id)?.[x.hide] ?? null;
-    return from === null ? [] : [[x.id, from] as const];
-  }));
-}
-
-/** Сколько названий видно при «обычно»: личные файлы и чаты, от которых в незакрытых ответах есть только строка памяти (Т05.43). */
-export async function namedByLine(q: pg.Pool | pg.PoolClient, chatId: string, readers: readonly string[], before: number | null): Promise<{ files: number; chats: number }> {
-  const r = await q.query<{ files: number; chats: number }>(
-    `SELECT count(DISTINCT x."sourceId") FILTER (WHERE x."kind" = 'file')::int AS "files", count(DISTINCT x."sourceId") FILTER (WHERE x."kind" = 'chat')::int AS "chats"
-       FROM (${sourcesOf('$1', 'NULL::bigint')}) x WHERE x."via" = 'line' AND ($3::bigint IS NULL OR x."fromSeq" < $3) AND ${SHUT}`,
-    [chatId, readers, before],
-  );
-  return r.rows[0] ?? { files: 0, chats: 0 };
 }
 
 /**

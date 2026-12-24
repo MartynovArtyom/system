@@ -12,7 +12,7 @@ import { createAppearance, type AppearanceRepository } from './appearance.js';
 import { createThings, type Things } from './things.js';
 import { createRoles, type Roles } from './roles.js';
 import { createAccessRequests, type AccessRequests } from './access-requests.js';
-import { createChats, openPlaces, type Chats } from './chats.js';
+import { createChats, openTranscripts, type Chats } from './chats.js';
 import { createMemory, type Memory } from './memory.js';
 import { createTasks, type Tasks } from './tasks.js';
 import { createNotifications, type Notifications } from './notifications.js';
@@ -85,7 +85,6 @@ export {
 import { createLlmPrices, type LlmPrices } from './llm-spend.js';
 import { createBackups, type Backups, type PgTools } from './backups.js';
 import { createAgentBase, type AgentBase } from './agent-base.js';
-import { createPersonalChats, type PersonalChats } from './personal-chats.js';
 import { createThingProperties, type ThingPropertiesStore } from './thing-properties.js';
 import { createThingTypes, type ThingTypes } from './types.js';
 import { createSkills, type Skills } from './skills.js';
@@ -377,7 +376,6 @@ export {
   type ProposeResult,
 } from './agent-base.js';
 export type { CategoryPath } from './circle.js';
-export { OPENING_HISTORIES, type OpeningHistory, type OpeningNotice, type PersonalChatFailure, type PersonalChatResult, type PersonalChats } from './personal-chats.js';
 export {
   MEMORY_FORMAT_VERSION,
   MEMORY_LIMITS,
@@ -393,7 +391,7 @@ export {
   type MemoryRef,
   type MemoryResult,
 } from './memory.js';
-export { HIDE_ANSWERS, personalFileFrom, type AnswerSource, type HideAnswers, type SourceVia } from './answer-sources.js';
+export type { AnswerSource, SourceVia } from './answer-sources.js';
 export { describeRead, isRead, mergeRead, UNSTATED_IS_WHOLE, type FileRead, type ReadNeed } from './task-reading.js';
 export { EDITABLE, EditMalformed, editReason, editToChanges, viewTask, type EditReason, type TaskReader, type TaskView } from './task-view.js';
 export { FINISHED_PAGE, TASK_FORMAT_VERSION, type FinishedTasks, type ChatTask, type TaskChange, type TaskChangeResult, type TaskEditResult, type Tasks, type TasksView } from './tasks.js';
@@ -559,8 +557,6 @@ export interface Database {
   openThingProperties(journal: Journal, keys?: PersonalKeys): ThingPropertiesStore;
   /** Скиллы (карточка 6.1): создать, открыть, исправить. */
   openSkills(journal: Journal): Skills;
-  /** Открыть личный чат с подтверждением и вернуть «личное» (карточка 5.15). */
-  openPersonalChats(journal: Journal, keys?: PersonalKeys): PersonalChats;
   /** id всех файлов без журнала и ключей: команде restore, чтобы донести недостающие байты. */
   fileIds(): Promise<string[]>;
   /**
@@ -687,7 +683,7 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
     openJournal(journalOptions = {}) {
       // Место записи открывается по правилу чтения переписки (3.16, договор #229).
-      return openJournalStore(config, pool, isMasterViewer, journalOptions, log, (viewer, places) => openPlaces(pool, viewer.id, places));
+      return openJournalStore(config, pool, isMasterViewer, journalOptions, log, (viewer, chatIds) => openTranscripts(pool, viewer.id, chatIds));
     },
 
     openAuth(journal) {
@@ -756,10 +752,6 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
     openThingTypes(journal) {
       return createThingTypes(pool, journal);
-    },
-
-    openPersonalChats(journal, keys) {
-      return createPersonalChats(pool, journal, keys);
     },
 
     openThingProperties(journal, keys) {
