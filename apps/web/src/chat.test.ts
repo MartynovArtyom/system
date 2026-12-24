@@ -16,7 +16,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 import { ERROR_REASONS } from '../../server/src/chats';
-import { ApiError, type Agent, type AnswerCut, type Chat, type ChatLimit, type ChatMessage, type LlmConnection, type LlmLimit, type MessageStatus } from './api';
+import { ApiError, type Agent, type AnswerCut, type Chat, type ChatLimit, type ChatMessage, type LlmConnection, type LlmLimit, type MessageStatus, type SkillUsed } from './api';
 import { canRaiseLimit, CHAT_ERRORS, chatReason, chatRequestError, createError } from './chat';
 import { CHOICE_ERRORS, choiceError, choiceText, PROVIDER_REASONS } from './chat-model';
 import { agentFail, agentFailText } from './agents';
@@ -134,6 +134,7 @@ interface FakeMsg {
   model: string | null;
   /** Записи памяти и созданные агенты (3.13, 3.14) — только в истории, не в «что нового». */
   memoryUsed?: { ref: string; title: string }[];
+    skillsUsed?: SkillUsed[];
   agentsCreated?: { id: string; name: string }[];
   /** Лимит на момент отказа и обрыв у поставщика (3.24). */
   limit?: ChatLimit;
@@ -152,6 +153,7 @@ class FakeChats {
     stepMs: number;
     error?: string;
     memoryUsed?: { ref: string; title: string }[];
+    skillsUsed?: SkillUsed[];
     agentsCreated?: { id: string; name: string }[];
     cut?: AnswerCut;
     limit?: ChatLimit;
@@ -224,6 +226,7 @@ class FakeChats {
       provider: m.role === 'agent' ? this.agentProvider : null,
       model: m.model,
       memoryUsed: m.memoryUsed ?? [],
+      ...(m.skillsUsed ? { skillsUsed: m.skillsUsed } : {}),
       agentsCreated: m.agentsCreated ?? [],
       limit: m.limit ?? null,
       cut: m.status === 'done' ? (m.cut ?? null) : null,
@@ -341,6 +344,7 @@ class FakeChats {
       if (this.next.cut) agent.cut = this.next.cut;
       if (this.next.limit) agent.limit = this.next.limit;
       if (this.next.memoryUsed) agent.memoryUsed = this.next.memoryUsed;
+      if (this.next.skillsUsed) agent.skillsUsed = this.next.skillsUsed;
       if (this.next.agentsCreated) agent.agentsCreated = this.next.agentsCreated;
       chat.lastMessageAt = new Date().toISOString();
       return this.json(route, 202, {
@@ -1855,6 +1859,62 @@ describe('Э24 сообщение агента: созданные агенты 
       await expect.poll(() => reply.getByTestId('chat-message-agent-created').getAttribute('data-id')).toBe(made.id);
       expect(await reply.getByTestId('chat-message-memory-item').innerText()).toBe('Глоссарий');
       expect(fake.requests.some((r) => r.method === 'GET' && /after=/.test(r.path))).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
+});
+
+describe('«Использован скилл» под ответом (6.52)', () => {
+  it('имена текстом и без повторов; закрытый и удалённый — без имени; пусто или поля нет — строки нет', async () => {
+    const fake = new FakeChats();
+    const chat = fake.addChat('Со скиллами');
+    const answers: (SkillUsed[] | undefined)[] = [
+      [{ id: 's-1', title: 'Отчёт <b>по продажам</b>' }, { hidden: true }, { id: 's-2', title: 'Письмо' }, { id: 's-1', title: 'Отчёт <b>по продажам</b>' }, { deleted: true }],
+      [{ hidden: true }],
+      [{ hidden: true }, { hidden: true }, { deleted: true }, { deleted: true }],
+      [{ id: 's-2', title: 'Письмо' }],
+      [],
+      undefined,
+    ];
+    for (const used of answers) {
+      fake.addMsg(chat.id, 'person', 'Вопрос');
+      const reply = fake.addMsg(chat.id, 'agent', 'Ответ.');
+      if (used) reply.skillsUsed = used;
+    }
+    const { context, page, errors } = await open(fake, `/cabinet/comp/chats/${chat.id}`);
+    try {
+      await expect.poll(() => agentMsgs(page).count()).toBe(answers.length);
+      expect(await page.getByTestId('chat-message-skills').allInnerTexts()).toEqual([
+        'Skills used: Отчёт <b>по продажам</b>, Письмо, a skill you cannot see, a deleted skill',
+        'Used: a skill you cannot see',
+        'Used: skills you cannot see: 2, deleted skills: 2',
+        'Skill used: Письмо',
+      ]);
+      const first = agentMsgs(page).first().getByTestId('chat-message-skill');
+      expect(await first.evaluateAll((all) => all.map((x) => [x.getAttribute('data-state'), x.getAttribute('data-id')]))).toEqual([
+        ['open', 's-1'],
+        ['open', 's-2'],
+        ['hidden', null],
+        ['deleted', null],
+      ]);
+      // По имени открывается карточка скилла; у закрытого и удалённого ссылки нет.
+      expect(await page.getByTestId('chat-message-skills').first().getByRole('link').evaluateAll((all) => all.map((x) => x.getAttribute('href')))).toEqual(['/cabinet/shelf/skills/s-1', '/cabinet/shelf/skills/s-2']);
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('идущий ответ дописан — строка появляется без перезагрузки', async () => {
+    const fake = new FakeChats();
+    fake.next = { chunks: ['По ', 'скиллу.'], stepMs: 60, skillsUsed: [{ id: 's-1', title: 'Отчёт' }] };
+    const chat = fake.addChat();
+    const { context, page } = await open(fake, `/cabinet/comp/chats/${chat.id}`);
+    try {
+      await page.getByTestId('chat-input').fill('Сделай отчёт');
+      await page.getByTestId('chat-send').click();
+      await expect.poll(() => agentMsgs(page).last().getByTestId('chat-message-skill').allInnerTexts()).toEqual(['Отчёт']);
     } finally {
       await context.close();
     }

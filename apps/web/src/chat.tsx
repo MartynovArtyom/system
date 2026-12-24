@@ -39,6 +39,7 @@ import {
   type ClosedThing,
   type FilePart,
   type ModelSource,
+  type SkillUsed,
   type LlmConnection,
   type ChatLimit,
   type MessageStatus,
@@ -75,6 +76,7 @@ import { capped, eventLink, eventText } from "./notification-text";
 import { signedOut, useNotifications, useVisible } from "./notifications-context";
 import { ProposalCard } from "./proposal";
 import { navigate, replace, useSearch } from "./router";
+import { SkillsUsed } from "./skills-used";
 
 export const COMP_PATH = "/cabinet/comp";
 export const CHAT_PREFIX = "/cabinet/comp/chats/";
@@ -160,6 +162,7 @@ interface Msg {
   limit?: ChatLimit;
   /** Записи памяти, использованные в ответе (3.13), и созданные в нём агенты (3.14) — экран 3.23. */
   memoryUsed?: { ref: string; title: string }[];
+  skillsUsed?: SkillUsed[];
   agentsCreated?: { id: string; name: string }[];
   /** Ответ оборван у поставщика (3.27). */
   cut?: AnswerCut;
@@ -190,6 +193,7 @@ const openMsg = (m: ChatMessage): Msg => ({
   model: m.model,
   provider: m.provider,
   ...(m.memoryUsed ? { memoryUsed: m.memoryUsed } : {}),
+  ...(m.skillsUsed ? { skillsUsed: m.skillsUsed } : {}),
   ...(m.agentsCreated ? { agentsCreated: m.agentsCreated } : {}),
   ...(m.event ? { event: m.event } : {}),
   ...(m.limit ? { limit: m.limit } : {}),
@@ -753,6 +757,7 @@ function ChatPane({
           patch(msgId, (m) => ({
             ...m,
             ...(fresh.memoryUsed ? { memoryUsed: fresh.memoryUsed } : {}),
+            ...(fresh.skillsUsed ? { skillsUsed: fresh.skillsUsed } : {}),
             ...(fresh.agentsCreated ? { agentsCreated: fresh.agentsCreated } : {}),
             ...(fresh.proposals ? { proposals: fresh.proposals } : {}),
             ...(fresh.forOthers ? { forOthers: fresh.forOthers } : {}),
@@ -1623,6 +1628,7 @@ function MessageView({
           ))}
         </p>
       )}
+      {agent && m.skillsUsed && <SkillsUsed used={m.skillsUsed} />}
       {agent && m.memoryUsed && m.memoryUsed.length > 0 && (
         <p className="hint chat-memory" data-testid="chat-message-memory">
           {tr("chatMemoryUsed")}{" "}

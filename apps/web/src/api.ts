@@ -411,6 +411,8 @@ export interface ChatMessage {
   model: string | null;
   /** Записи памяти, которые модель достала для этого ответа (3.13). */
   memoryUsed?: { ref: string; title: string }[];
+  /** Скиллы, которые агент взял для ответа (6.51); скрытое от читателя сервер не отдаёт. */
+  skillsUsed?: SkillUsed[];
   /** Агенты, созданные в этом ответе по просьбе человека (3.14). */
   agentsCreated?: { id: string; name: string }[];
   /** Событие вместо текста (4.1); null — обычное сообщение. */
@@ -433,6 +435,8 @@ export interface ChatMessage {
 export type ForOthers = 'closed' | 'opened' | 'hidden';
 /** one — этот ответ; following — и следующие, закрытые по той же причине (у закрытия обратно — и раскрытые после него). */
 export type AnswerScope = 'one' | 'following';
+/** Закрытый читателю и удалённый скилл — без имени и id (6.52). */
+export type SkillUsed = { id: string; title: string } | { hidden: true } | { deleted: true };
 /** reason — код из договора #326 7983768417; незнакомый показывается без объяснения. */
 export interface FileUnread {
   fileId: string;
