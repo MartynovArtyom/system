@@ -4662,6 +4662,26 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
         expect(kept.get(chatId)?.get(1)?.doc.status).toBe('done');
       });
 
+      it('заменённый читал закрытый файл, новый — нет: в опоре нового он, только если модели названо сделанное им; содержимого файла в запросе нет (5.27, Т05.50)', async () => {
+        const recorded = new FakeMemory();
+        await start({ answerChecks: [once('no-foo', 'foo')], memory: recorded, tasks: undefined });
+        const make: MessagePart = { type: 'tool-call', id: 'm-file', name: 'create_agent', args: { name: 'Помощник', prompt: 'Помогай.' } };
+        const readIt: MessagePart = { type: 'tool-call', id: 'r-file', name: 'read_file', args: { id: F } };
+        for (const acts of [false, true]) {
+          const chatId = await claudeChat();
+          models.scripts = [use(readIt, ...(acts ? [make] : [])), answer('foo'), answer('foo'), answer('foo')];
+          const bad = must(await put(chatId, 'что в файле?', [F]));
+          expect(recorded.noted).toContainEqual(expect.objectContaining({ messageId: bad.id, via: 'read', refs: [`file:${F}`] }));
+          recorded.closed = { sources: [{ kind: 'file', id: F, title: null }], answers: [{ id: bad.id, seq: 2, sources: [F] }] };
+          models.scripts = [answer('хорошо')];
+          const sent = await again(chatId, bad.id, 'сколько будет два и два?', []);
+          expect(must(recorded.requests.find((r) => r.messageId === sent.agent.id)).request.held).toEqual(acts ? [[2, 2]] : []);
+          expect(recorded.noted.filter((n) => n.messageId === sent.agent.id && n.refs.includes(`file:${F}`))).toEqual([]);
+          expect(allText(must(models.requests.at(-1)))).not.toContain(F);
+          recorded.closed = null;
+        }
+      });
+
       it('названо сделанное прежним ответом — он в опоре нового (5.25, Т05.50); ничего не сделал — нет', async () => {
         const recorded = new FakeMemory();
         await start({ answerChecks: [once('no-foo', 'foo')], memory: recorded, tasks: undefined });
