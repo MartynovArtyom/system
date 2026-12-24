@@ -7256,11 +7256,11 @@ const giveAccess = (page: Page, id: string, personId: string, body: Record<strin
   browserFetch(page, `${sharedThing(id)}/access/${personId}`, { method: 'PUT', ...json(body) });
 const historyStatus = async (page: Page, chatId: string) => (await messagesPage(page, chatId, 'limit=50')).status;
 
-/** Мастер, автор с доступом к модели и коллега; у каждого своя сессия. */
+/** Мастер, автор с доступом к модели и коллега; у каждого своя сессия. Подключение и выдача — одни на группу (masterSharing): предел 30 выдач в час. */
 async function withChatCast(page: Page, browser: Browser, fn: (cast: ChatCast) => Promise<void>): Promise<void> {
-  const { conn } = await masterWithKey(page, browser);
+  const { conn } = await masterSharing(page, browser);
   await asGrantee(browser, async (author, email) => {
-    await shareWith(page, conn.id, email);
+    await shareOnce(page, conn.id, email);
     const peer = await rolePerson(browser);
     try {
       await fn({ master: page, author, peer: peer.page, peerId: await idOf(peer.page), connId: conn.id });
@@ -7888,6 +7888,55 @@ test('Т07.18, Т07.14: скилл, взятый агентом для пунк�
     const after = await askSkilled(asker, chatId, `создай агента ${m}`, [{ name: CREATE_AGENT, args: { name: `Помощник ${m}` } }]);
     expect(timesIn(after.first, skill.text), 'текст закрытого скилла ушёл модели').toBe(0);
     expect(refusedBy(after.results[0]), `работа встала из-за скилла, который никто не предписывал: ${after.results[0]}`).toBe(false);
+  });
+});
+
+// Чужой личный скилл и Мастер (Т07.57 по словам владельца 24.12 — #439): здесь агент (6.51) и включение (6.61); сам скилл — stage5/roles.spec.ts (6.70).
+
+test('Т07.57, Т07.12: чужой личный скилл агент Мастера не видит и не берёт — ответ как о несуществующем; хозяин поделился — берёт, забрал доступ — снова нет', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ master, asker }) => {
+    const skill = await makeSkill(asker, { visibility: 'personal' });
+    const masterId = await idOf(master);
+    const chatId = await createChatApi(master);
+    const outside = async (when: string) => {
+      const { first, results, reply } = await askSkilled(master, chatId, `вопрос ${rand()}`, [takeSkill(skill.id), takeSkill(MISSING_ID)]);
+      expect(hasTool(first, TAKE_SKILL), 'инструмента take_skill в запросе нет').toBe(true);
+      expect(skillLine(first, skill.id), `${when}: скилл предложен агенту Мастера`).toBe('');
+      expect(results[0], `${when}: агент Мастера взял скилл`).toBe(results[1]);
+      expect(reply.skillsUsed ?? [], `${when}: под ответом назван скилл`).toEqual([]);
+    };
+    await outside('не поделились');
+
+    await skillAccess(asker, skill, masterId, 'PUT');
+    const shared = await askSkilled(master, chatId, `со скиллом ${rand()}`, [takeSkill(skill.id)]);
+    expect(skillLine(shared.first, skill.id), 'поделились, а агенту скилл не предложен').toContain(skill.title);
+    expect(shared.results[0], 'поделились, а агент скилл не взял').toContain(skill.text);
+
+    await skillAccess(asker, skill, masterId, 'DELETE');
+    await outside('доступ забрали');
+  });
+});
+
+test('Т07.57, Т07.53, Т07.55: включить себе чужой личный скилл Мастер не может ни «всегда», ни «в этом агенте», пока хозяин не поделился', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  await withAsker(page, browser, async ({ master, asker }) => {
+    const skill = await makeSkill(asker, { visibility: 'personal' });
+    const chatId = await createChatApi(master);
+    const ways = [['«всегда»', alwaysApi(skill.id), ALWAYS_API], ['«в этом агенте»', `${chatSkillsApi(chatId)}/${skill.id}`, chatSkillsApi(chatId)]] as const;
+    const has = async (path: string) => (await skillList(master, path)).some((x) => x.id === skill.id || x.title === skill.title);
+    for (const [way, path, list] of ways) {
+      expect(await refusal(browserFetch(master, path, { method: 'PUT' })), `${way}: чужой личный скилл включён`).toEqual({ status: 404, error: 'not-found' });
+      expect(await has(list), `${way}: после отказа скилл в списке`).toBe(false);
+    }
+    expect(timesIn((await askSkilled(master, chatId, `вопрос ${rand()}`)).first, skill.text), 'чужой личный скилл действует на запрос Мастера').toBe(0);
+
+    await skillAccess(asker, skill, await idOf(master), 'PUT');
+    try {
+      for (const [way, path] of ways) expect((await setSkill(master, path, 'PUT')).find((x) => x.id === skill.id)?.state, `${way}: поделились, а скилл не включается`).toBe('on');
+    } finally {
+      await browserFetch(master, `${ALWAYS_API}/${skill.id}`, { method: 'DELETE' });
+    }
   });
 });
 
