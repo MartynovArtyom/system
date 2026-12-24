@@ -220,6 +220,8 @@ class FakeStore implements Chats {
       lastMessageAt: null,
       system: null,
       unread: 0,
+      openFrom: null,
+      hide: null,
     };
     this.chats.push(c);
     return okv(c);
@@ -720,7 +722,8 @@ describe('Т11.04, Т08.22: чужой чат отвечает как несущ
     expect([await card(BOB), await page(BOB), await list(BOB)]).toEqual([404, 404, []]);
 
     const chat = store.chats.find((c) => c.id === chatId) as (typeof store.chats)[number];
-    Object.assign(chat, { connectionId: 'conn-alice', model: 'm', unread: 3 });
+    Object.assign(chat, { connectionId: 'conn-alice', model: 'm', unread: 3, openFrom: 2 });
+    expect(await card(ALICE)).toMatchObject({ openFrom: 2 });
     await store.appendMessage({ id: 'alice', email: 'alice' }, chatId, {
       role: 'agent',
       status: 'done',
@@ -741,7 +744,7 @@ describe('Т11.04, Т08.22: чужой чат отвечает как несущ
     store.journalDown = true;
     expect([await card(BOB), await page(BOB)]).toEqual([503, 503]);
     store.journalDown = false;
-    expect(await card(BOB)).toMatchObject({ canSend: false, connectionId: null, connectionMissing: false, unread: 0, runningMessageId: null, tools: null, plan: null });
+    expect(await card(BOB)).toMatchObject({ canSend: false, connectionId: null, connectionMissing: false, unread: 0, runningMessageId: null, tools: null, plan: null, openFrom: null });
     const seen = (await page(BOB)) as { canSend: boolean; messages: Record<string, unknown>[] };
     expect(seen.canSend).toBe(false);
     expect(seen.messages.map((m) => m['parts'])).toEqual([[{ type: 'text', text: 'ответ' }]]);
@@ -753,6 +756,16 @@ describe('Т11.04, Т08.22: чужой чат отвечает как несущ
     expect(seen.messages[0]).toMatchObject({ checking: false, redone: 0 });
     expect(((await page(ALICE)) as typeof seen).messages[0]).toMatchObject({ filesNotSent: ['file-alice'], filesUnread: [{ fileId: 'file-alice', reason: 'kind' }], redone: 1 });
     expect(((await page(ALICE)) as typeof seen).messages[0]?.['parts']).toHaveLength(4);
+    // Закрытый ему ответ (5.15, Т05.33) — только место: ни частей, ни модели, ни причины.
+    const open = store.readMessages.bind(store);
+    store.readMessages = async (actor, id, o) => {
+      const r = await open(actor, id, o);
+      return r.ok ? { ok: true, value: { ...r.value, messages: r.value.messages.map((m) => ({ ...m, parts: [], outcome: null, closed: true as const })) } } : r;
+    };
+    const [shut] = ((await page(BOB)) as typeof seen).messages;
+    expect(shut).toMatchObject({ role: 'agent', parts: [{ type: 'closed-answer' }], errorReason: null, cut: null, filesNotSent: [] });
+    expect(JSON.stringify(shut)).not.toMatch(/ответ|секрет|память|мысли/);
+    store.readMessages = open;
     // Карточка и лента подряд — одно открытие; своё не пишется.
     expect(store.opened).toEqual([`bob ${chatId}`]);
     expect((await post(BOB, `/api/chats/${chatId}/messages`, { text: 'чужое' })).status).toBe(404);
@@ -2164,7 +2177,7 @@ describe('память чата: индекс и инструмент get_record
     await readAll(chatId, sent.agent.id);
     const at = { chatId, messageId: sent.agent.id };
     // Записи T2 нет — модель её не получила, источника нет.
-    expect(memory.noted).toEqual([{ ...at, via: 'line', refs: [T1], requests: 0 }, { ...at, via: 'read', refs: [T1], requests: 1 }]);
+    expect(memory.noted).toEqual([{ ...at, via: 'line', refs: [T1], requests: 0 }, { ...at, via: 'line', refs: [T1], requests: 1 }]);
     expect(allText(must(models.requests[1]))).toContain('сумма 42 000');
   });
 
@@ -2720,7 +2733,7 @@ describe('уведомления и непрочитанное (4.1, догов�
           const base = { ownerId: actor.id, connectionId: null, model: null, system: 'notifications' as const, createdAt: new Date() };
           homes.set(`bot-${actor.id}`, { ...base, id: `bot-${actor.id}`, name: 'notifications', isDefault: false, hasPrompt: false });
           // В начало: список подмены отдаёт с конца, и чат уведомлений не занимает место рабочего на странице.
-          store.chats.unshift({ ...base, id: chatId, agentId: `bot-${actor.id}`, personal: false, title: 'notifications', titleHidden: false, lastMessageAt: null, unread: 2 });
+          store.chats.unshift({ ...base, id: chatId, agentId: `bot-${actor.id}`, personal: false, title: 'notifications', titleHidden: false, lastMessageAt: null, unread: 2, openFrom: null, hide: null });
         }
         return { agentId: `bot-${actor.id}`, chatId };
       },
@@ -2962,6 +2975,7 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
         return new Map([...texts].filter(([id]) => known.has(id) && parts.some((p) => p.fileId === id)));
       },
       states: async (a, ids) => new Map(ids.filter((id) => known.has(id) && !(a.id === 'bob' && closedToBob.has(id))).map((id) => [id, id === F1 ? ('ready' as const) : ('processing' as const)])),
+      personalOf: async (ids) => new Set(ids.filter((id) => id === F1 && known.has(id))),
       asks: async (a, ids) => new Set(ids.filter((id) => a.id === 'alice' && id === F1 && known.has(id))),
       caught: async (parts) => new Set(parts.map((p) => p.fileId).filter((id) => caught.has(id))),
       // Проверка (5.8): до её конца содержимое не спрашивается.
@@ -3024,6 +3038,26 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     const mine = must((JSON.parse(text) as { messages: { role: string; parts: unknown[] }[] }).messages.find((m) => m.role === 'person'));
     expect(mine.parts).toEqual([{ ...known.get(F1), state: 'ready' }, { type: 'text', text: 'Сколько?' }]);
     for (const word of [F2, 'фото.png']) expect(text).not.toContain(word);
+  });
+
+  it('читающий чужой чат на месте личного файла видит только отметку: ни имени, ни id; удалённого и неличного закрытого нет (Т05.32)', async () => {
+    const chatId = await newChat();
+    await finish(chatId, await sendFiles(chatId, { text: 'Сколько?', files: [F1, F2] }));
+    for (const f of [F1, F2]) closedToBob.add(f);
+    store.transcriptOpen = async () => new Set([chatId]);
+    const [getChat, readMessages] = [store.getChat.bind(store), store.readMessages.bind(store)];
+    const alice = { id: 'alice', email: 'alice' };
+    store.getChat = async (_a, id) => getChat(alice, id);
+    store.readMessages = async (_a, id, o) => readMessages(alice, id, o);
+    const parts = async (): Promise<unknown> => {
+      const r = await get(BOB, `/api/chats/${chatId}/messages`);
+      const text = await r.text();
+      expect(text).not.toMatch(new RegExp(`${F1}|${F2}|смета|фото`));
+      return (JSON.parse(text) as { messages: { role: string; parts: unknown }[] }).messages.find((m) => m.role === 'person')?.parts;
+    };
+    expect(await parts()).toEqual([{ type: 'personal-file' }, { type: 'text', text: 'Сколько?' }]);
+    known.delete(F1);
+    expect(await parts()).toEqual([{ type: 'text', text: 'Сколько?' }]);
   });
 
   it('семейство claude: содержимое экранируется правилом мест', async () => {
@@ -3333,7 +3367,7 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
         }),
       }));
 
-  const OWNER = { owner: true, closedFrom: null };
+  const OWNER = { owner: true, readsFrom: 1, closedFrom: null };
   const show = (t: ChatTask) => viewTask(t, OWNER, new Map());
   const tasks: Tasks = {
     async view(actor, chatId, below) {
@@ -3766,6 +3800,7 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
       states: async () => new Map(),
       caught: async (parts) => new Set(parts.map((p) => p.fileId).filter((id) => blocked.has(id))),
       asks: async () => new Set(),
+      personalOf: async () => new Set(),
       checked: async () => undefined,
     };
     async function start(extra: { answerChecks?: AnswerCheck[]; showDrafts?: boolean; notifications?: Notifications; now?: () => number } = {}): Promise<void> {

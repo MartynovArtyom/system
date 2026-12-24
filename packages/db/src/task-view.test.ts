@@ -15,7 +15,7 @@ const ctx = (answerSeq: number, byPerson = false): TaskContext => ({
 const agent = (doc: TaskDoc | null, seq: number, changes: unknown[]): TaskDoc => applyTaskChanges(new Map(doc ? [[1, doc]] : []), doc ? 2 : 1, changes, ctx(seq)).get(1) as TaskDoc;
 const edit = (doc: TaskDoc, ...changes: unknown[]): TaskDoc => applyTaskChanges(new Map([[1, doc]]), 2, editToChanges(1, changes), ctx(0, true)).get(1) as TaskDoc;
 const status = (node: string, ...to: string[]) => to.map((s) => ({ op: 'status', node, status: s }));
-const OWNER: TaskReader = { owner: true, closedFrom: null };
+const OWNER: TaskReader = { owner: true, readsFrom: 1, closedFrom: null };
 const FILES: MaterialFiles = new Map([[F, { name: 'a.txt', personal: false }], [P, { name: 'b.txt', personal: true }]]);
 const view = (doc: TaskDoc, reader = OWNER): TaskView => viewTask({ number: 1, version: 3, doc, messages: [{ id: 'm1', seq: 1, text: 'слова' }] }, reader, FILES);
 
@@ -55,23 +55,23 @@ describe('вид узла', () => {
   });
 
   it('чужому: поля с номером не раньше границы закрыты, прежние открыты; личный и исчезнувший файл — без имени и id', () => {
-    const v = view(midway(), { owner: false, closedFrom: 4 });
+    const v = view(midway(), { owner: false, readsFrom: 1, closedFrom: 4 });
     expect([v.aim, v.deliverable, v.closed, v.editable]).toEqual(['зачем', 'отчёт', [], []]);
     expect(v.items[0]).toMatchObject({ deliverable: 'раз', result: null, closed: ['result'] });
     expect(v.given.materials.map((m) => m.closed)).toEqual([false, true, true]);
-    const all = view(midway(), { owner: false, closedFrom: 2 });
+    const all = view(midway(), { owner: false, readsFrom: 1, closedFrom: 2 });
     expect([all.aim, all.deliverable, all.closed]).toEqual([null, null, ['aim', 'deliverable']]);
     expect(all.items.map((i) => i.closed)).toEqual([['deliverable', 'result'], ['deliverable'], ['deliverable']]);
     expect(all.given.materials).toEqual([{ closed: true }, { closed: true }, { closed: true }]);
     expect(JSON.stringify(all)).not.toMatch(/раз|отчёт|зачем|в чате|a\.txt|f1/);
     // Личного в чате нет — открыто всё, кроме личного файла.
-    expect(view(midway(), { owner: false, closedFrom: null }).closed).toEqual([]);
+    expect(view(midway(), { owner: false, readsFrom: 1, closedFrom: null }).closed).toEqual([]);
   });
 
   it('у поля нет номера и человек его не писал — закрыто', () => {
     const doc = midway();
     doc.writtenIn = {};
-    expect(view(doc, { owner: false, closedFrom: 99 }).closed).toEqual(['aim', 'deliverable']);
+    expect(view(doc, { owner: false, readsFrom: 1, closedFrom: 99 }).closed).toEqual(['aim', 'deliverable']);
   });
 });
 
@@ -107,7 +107,7 @@ describe('правка человека', () => {
 
   it('правка не открывает закрытое: поле хранит прежний номер; новый пункт человека открыт', () => {
     const doc = edit(midway(), { op: 'set', path: '', deliverable: 'отчёт по личному, поправлен' }, { op: 'plan', path: '', items: [{ keep: '1', deliverable: 'раз!' }, { deliverable: 'мой' }] });
-    const v = view(doc, { owner: false, closedFrom: 2 });
+    const v = view(doc, { owner: false, readsFrom: 1, closedFrom: 2 });
     expect(v.closed).toContain('deliverable');
     expect(v.items.map((i) => [i.deliverable, i.closed.includes('deliverable')])).toEqual([[null, true], ['мой', false]]);
   });

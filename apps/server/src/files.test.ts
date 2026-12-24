@@ -206,6 +206,9 @@ class FakeFiles implements Files {
   async statesFor(actor: JournalActor, ids: readonly string[]): Promise<Map<string, StoredFile['state']>> {
     return actor.id === 'alice' ? this.statesOf(ids.filter((id) => !this.deleted.has(id))) : new Map();
   }
+  async personalOf(ids: readonly string[]): Promise<ReadonlySet<string>> {
+    return new Set(ids.filter((id) => this.rows.get(id)?.file.personal === true));
+  }
   async asks(actor: JournalActor, ids: readonly string[]): Promise<ReadonlySet<string>> {
     return new Set(ids.filter((id) => actor.id === 'alice' && this.rows.get(id)?.file.ask === true));
   }

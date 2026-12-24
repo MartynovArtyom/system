@@ -5,7 +5,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AccessRequests, Auth, CategoryProposal, CategoryProposalResult, People, Seen, Thing, ThingListItem, ThingProperties, ThingPropertiesStore, ThingResult, Things } from '@system/db';
+import type { AccessRequests, Auth, CategoryProposal, CategoryProposalResult, OpeningNotice, People, PersonalChatFailure, PersonalChats, Seen, Thing, ThingListItem, ThingProperties, ThingPropertiesStore, ThingResult, Things } from '@system/db';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
 import { createRoutes } from './routes.js';
@@ -89,10 +89,19 @@ function fakeThings() {
       const r = lookup(actor.id, id);
       return r.ok ? { ok: true, value: undefined } : r;
     },
+    async grantee(actor, id, email) {
+      log('grantee', actor, id, email);
+      const r = lookup(actor.id, id);
+      if (!r.ok) return r;
+      if (typeof email !== 'string') return { ok: false, error: 'bad-email' };
+      if (email === 'me@example.invalid') return { ok: false, error: 'self' };
+      if (!email.startsWith('master')) return { ok: false, error: 'unknown-person' };
+      return { ok: true, value: { person: { id: MASTER_ID, email: 'master@example.invalid' }, granted: email === 'master-again@example.invalid' } };
+    },
     async unshare(actor, id, personId) {
       log('unshare', actor, id, personId);
       const r = lookup(actor.id, id);
-      return r.ok ? { ok: true, value: undefined } : r;
+      return r.ok ? { ok: true, value: { offerPersonal: false } } : r;
     },
     canOpen: async () => false,
     uploadRule: async () => ({ allowed: false, categoryIds: [] }),
@@ -144,6 +153,7 @@ describe('адреса вещей', () => {
       ['GET', `/api/things/${THING_ID}`],
       ['PATCH', `/api/things/${THING_ID}`, { title: 'x' }],
       ['PUT', `/api/things/${THING_ID}/access/${USER_ID}`],
+      ['POST', `/api/things/${THING_ID}/access`, { email: 'x@example.invalid' }],
       ['DELETE', `/api/things/${THING_ID}/access/${USER_ID}`],
       ['GET', `/api/things/${THING_ID}/other`],
     ];
@@ -160,6 +170,7 @@ describe('адреса вещей', () => {
       ['PUT', `/api/things/${THING_ID}`, 'GET, PATCH'],
       ['DELETE', `/api/things/${THING_ID}`, 'GET, PATCH'],
       ['GET', `/api/things/${THING_ID}/access/${USER_ID}`, 'PUT, DELETE'],
+      ['PUT', `/api/things/${THING_ID}/access`, 'GET, POST'],
     ];
     for (const [method, path, allow] of cases) {
       const res = await call(method, path, undefined, USER);
@@ -252,7 +263,7 @@ describe('адреса вещей', () => {
 
 describe('адреса свойств и предложений (карточка 5.14)', () => {
   const PROPOSAL_ID = '00000000-0000-4000-8000-0000000000dd';
-  const seen: Seen = { author: { id: USER_ID, email: 'user@example.com' }, master: true, roles: [], people: 0, title: false };
+  const seen: Seen = { author: { id: USER_ID, email: 'user@example.com' }, master: true, roles: [], people: 0, title: false, everyone: false };
   const PROPOSAL: CategoryProposal = {
     id: PROPOSAL_ID, source: 'person', by: { id: USER_ID, email: 'user@example.com' }, state: 'open', thing: { id: THING_ID, kind: 'record', title: 'Отчёт' },
     categories: [{ id: CAT_ID, path: 'Продажі' }], visibility: 'hidden', seenNow: seen, seenAfter: seen, createdAt: new Date(0), expiresAt: new Date(1000),
@@ -366,5 +377,159 @@ describe('адреса свойств и предложений (карточк�
       expect([r.status, r.headers.get('allow')]).toEqual([405, allow]);
     }
     expect(calls).toEqual([]);
+  });
+});
+
+describe('адреса личного чата (карточка 5.15)', () => {
+  const CHAT_ID = '00000000-0000-4000-8000-0000000000c1';
+  const after: Seen = { author: { id: USER_ID, email: 'user@example.com' }, master: true, roles: [], people: 0, title: true, everyone: true };
+  const notice: OpeningNotice = { visibility: 'public', history: 'all', seenAfter: after, named: [], messages: 12, files: 1, personalFiles: 2, hide: 'read', answers: { total: 6, hidden: { read: 2, any: 4 }, unknown: 1 }, mentioned: { files: 1, chats: 2 }, confirm: 'строка' };
+  let fake: ReturnType<typeof fakeThings>;
+  let calls: unknown[];
+  let said: PersonalChatFailure | null;
+  let server: Server;
+  let base: string;
+
+  beforeEach(async () => {
+    calls = [];
+    said = null;
+    fake = fakeThings();
+    fake.things.get = async () => ({ ok: true, value: { ...THING, id: CHAT_ID, kind: 'chat', visibility: 'public' } });
+    const personalChats: PersonalChats = {
+      handles: async (_actor, id, visibility) => id === CHAT_ID && visibility !== undefined,
+      setVisibility: async (actor, id, visibility, confirm, history, hide) => {
+        calls.push(['visibility', actor.id, id, visibility, confirm, history, ...(hide === undefined ? [] : [hide])]);
+        return said ?? (confirm === 'строка' ? { ok: true, value: { change: 'wider', before: after, after } } : { ok: false, error: 'confirm-required', notice });
+      },
+      share: async (actor, id, personId, confirm, hide) => {
+        if (id !== CHAT_ID) return null;
+        calls.push(['share', actor.id, id, personId, confirm, ...(hide === undefined ? [] : [hide])]);
+        return said ?? (confirm === 'строка' ? { ok: true, value: undefined } : { ok: false, error: 'confirm-required', notice });
+      },
+      setHide: async (actor, id, hide, confirm) => {
+        if (id !== CHAT_ID) return null;
+        calls.push(['hide', actor.id, id, hide, confirm]);
+        return said ?? (hide === 'any' || confirm === 'строка' ? { ok: true, value: undefined } : { ok: false, error: 'confirm-required', notice });
+      },
+    };
+    server = createServer(createHandler(SHA, async () => true, createRoutes({ auth, people: unusedPeople, things: fake.things, personalChats, webRoot: '/nowhere' })));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    return () => new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  const call = async (method: string, path: string, body?: unknown): Promise<{ status: number; body: unknown }> => {
+    const res = await fetch(`${base}/api/things/${path}`, {
+      method,
+      headers: { origin: base, cookie: 'who=user', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const text = await res.text();
+    return { status: res.status, body: text === '' ? null : JSON.parse(text) };
+  };
+
+  it('видимость: без подтверждения — 409 с тем, что откроется; со строкой — 200 с кругом; другие поля тем же запросом — 400', async () => {
+    expect(await call('PATCH', CHAT_ID, { visibility: 'public' })).toEqual({ status: 409, body: { error: 'confirm-required', ...notice } });
+    expect(await call('PATCH', CHAT_ID, { visibility: 'public', history: 'new', confirm: 'строка' })).toMatchObject({ status: 200, body: { id: CHAT_ID, visibility: 'public', circle: { change: 'wider', after } } });
+    expect(calls).toEqual([
+      ['visibility', USER_ID, CHAT_ID, 'public', undefined, undefined],
+      ['visibility', USER_ID, CHAT_ID, 'public', 'строка', 'new'],
+    ]);
+    expect(await call('PATCH', CHAT_ID, { visibility: 'public', title: 'x', confirm: 'строка' })).toEqual({ status: 400, body: { error: 'bad-request', field: 'visibility' } });
+    expect(calls).toHaveLength(2);
+    // Выбор — только из двух и только при «публичном»; «всё» годится и при «скрытом».
+    for (const bad of [{ visibility: 'public', history: 'половина' }, { visibility: 'hidden', history: 'new' }, { history: 'all' }]) {
+      expect(await call('PATCH', CHAT_ID, bad)).toEqual({ status: 400, body: { error: 'bad-request', field: 'history' } });
+    }
+    expect(calls).toHaveLength(2);
+    // Правка без видимости идёт обычным путём.
+    await call('PATCH', CHAT_ID, { title: 'x' });
+    expect([calls.length, fake.calls.at(-1)?.op]).toEqual([2, 'update']);
+  });
+
+  it('какие ответы закрыть: вместе с открытием, при «поделиться» и отдельно; у чужого выбору вещи и рядом с другими полями — 400', async () => {
+    const access = `${CHAT_ID}/access/${MASTER_ID}`;
+    const refused = { status: 400, body: { error: 'bad-request', field: 'hide' } };
+    const unconfirmed = { status: 409, body: { error: 'confirm-required', ...notice } };
+    expect(await call('PATCH', CHAT_ID, { visibility: 'public', history: 'all', hide: 'any' })).toEqual(unconfirmed);
+    expect(await call('PUT', access, { hide: 'any', confirm: 'строка' })).toEqual({ status: 204, body: null });
+    expect(await call('PATCH', CHAT_ID, { hide: 'any' })).toMatchObject({ status: 200, body: { id: CHAT_ID } });
+    expect(await call('PATCH', CHAT_ID, { hide: 'read' })).toEqual(unconfirmed);
+    expect(await call('PATCH', CHAT_ID, { hide: 'read', confirm: 'строка' })).toMatchObject({ status: 200 });
+    fake.things.grantee = async () => ({ ok: true, value: { person: { id: MASTER_ID, email: 'm@example.invalid' }, granted: true } });
+    expect(await call('POST', `${CHAT_ID}/access`, { email: 'm@example.invalid', hide: 'read', confirm: 'строка' })).toMatchObject({ status: 200 });
+    expect(calls).toEqual([
+      ['visibility', USER_ID, CHAT_ID, 'public', undefined, 'all', 'any'],
+      ['share', USER_ID, CHAT_ID, MASTER_ID, 'строка', 'any'],
+      ['hide', USER_ID, CHAT_ID, 'any', undefined],
+      ['hide', USER_ID, CHAT_ID, 'read', undefined],
+      ['hide', USER_ID, CHAT_ID, 'read', 'строка'],
+      ['share', USER_ID, CHAT_ID, MASTER_ID, 'строка', 'read'],
+    ]);
+    calls = [];
+    expect(await call('PATCH', CHAT_ID, { hide: 'any', title: 'x' })).toEqual(refused);
+    expect(calls).toEqual([]);
+    // Вещь открывается, но личным чатом не была.
+    expect(await call('PATCH', THING_ID, { hide: 'any' })).toEqual(refused);
+    expect(await call('PATCH', THING_ID, { visibility: 'public', hide: 'any' })).toEqual(refused);
+    expect(await call('PUT', `${THING_ID}/access/${MASTER_ID}`, { hide: 'any' })).toEqual(refused);
+    expect(fake.calls.map((c) => c.op)).not.toContain('update');
+    said = { ok: false, error: 'bad-hide' };
+    for (const body of [{ visibility: 'public', hide: 'всё' }, { hide: 'всё' }]) expect(await call('PATCH', CHAT_ID, body)).toEqual(refused);
+    expect(await call('PUT', access, { hide: 7 })).toEqual(refused);
+  });
+
+  it('поделиться: тело необязательно; подтверждение — 204; прочие вещи — обычным путём', async () => {
+    expect(await call('PUT', `${CHAT_ID}/access/${MASTER_ID}`)).toEqual({ status: 409, body: { error: 'confirm-required', ...notice } });
+    expect(await call('PUT', `${CHAT_ID}/access/${MASTER_ID}`, { confirm: 'строка' })).toEqual({ status: 204, body: null });
+    expect(calls).toEqual([
+      ['share', USER_ID, CHAT_ID, MASTER_ID, undefined],
+      ['share', USER_ID, CHAT_ID, MASTER_ID, 'строка'],
+    ]);
+    expect((await call('PUT', `${THING_ID}/access/${MASTER_ID}`)).status).toBe(204);
+    expect(fake.calls.map((c) => c.op)).toEqual(['share']);
+  });
+
+  it('поделиться по почте: 201 и человек, уже выдан — 200; личный чат — с подтверждением; отказы; больше 60 в час — 429', async () => {
+    const post = (id: string, body: unknown) => call('POST', `${id}/access`, body);
+    const person = { id: MASTER_ID, email: 'master@example.invalid' };
+    expect(await post(THING_ID, { email: 'master@example.invalid' })).toEqual({ status: 201, body: { person } });
+    expect(await post(THING_ID, { email: 'master-again@example.invalid' })).toEqual({ status: 200, body: { person } });
+    expect(fake.calls.map((c) => c.op)).toEqual(['grantee', 'share', 'grantee', 'share']);
+    fake.things.grantee = async () => ({ ok: true, value: { person, granted: false } });
+    expect(await post(CHAT_ID, { email: person.email })).toEqual({ status: 409, body: { error: 'confirm-required', ...notice } });
+    expect(await post(CHAT_ID, { email: person.email, confirm: 'строка' })).toEqual({ status: 201, body: { person } });
+    expect(calls).toEqual([
+      ['share', USER_ID, CHAT_ID, MASTER_ID, undefined],
+      ['share', USER_ID, CHAT_ID, MASTER_ID, 'строка'],
+    ]);
+    for (const [error, status, body] of [
+      ['bad-email', 400, { error: 'bad-request', field: 'email' }],
+      ['self', 400, { error: 'self' }],
+      ['unknown-person', 404, { error: 'unknown-person' }],
+      ['not-found', 404, { error: 'not-found' }],
+      ['forbidden', 403, { error: 'forbidden' }],
+    ] as const) {
+      fake.things.grantee = async () => ({ ok: false, error });
+      expect(await post(CHAT_ID, { email: 'x@example.invalid' })).toEqual({ status, body });
+    }
+    expect(calls).toHaveLength(2);
+    for (let i = 9; i < 60; i += 1) expect((await post(CHAT_ID, {})).status).toBe(403);
+    expect(await post(CHAT_ID, {})).toEqual({ status: 429, body: { error: 'too-many' } });
+    // По id предела нет: он ничего не говорит о почтах.
+    expect((await call('PUT', `${THING_ID}/access/${MASTER_ID}`)).status).toBe(204);
+  });
+
+  it('забрали доступ у последнего — 200 с предложением вернуть «личное» (Т05.31)', async () => {
+    fake.things.unshare = async () => ({ ok: true, value: { offerPersonal: true } });
+    expect(await call('DELETE', `${CHAT_ID}/access/${MASTER_ID}`)).toEqual({ status: 200, body: { offer: 'personal' } });
+  });
+
+  it('отказы — своими кодами', async () => {
+    for (const [error, status] of [['answer-running', 409], ['forbidden', 403], ['bad-person', 400], ['not-found', 404]] as const) {
+      said = { ok: false, error };
+      expect(await call('PATCH', CHAT_ID, { visibility: 'personal' })).toEqual({ status, body: { error } });
+      expect(await call('PUT', `${CHAT_ID}/access/${MASTER_ID}`, {})).toEqual({ status, body: { error } });
+    }
   });
 });

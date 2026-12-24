@@ -11,7 +11,7 @@ import { openText, PENDING_TEXT, textInfos, wholeText, type FileTextInfo, type N
 import { isUuid, type FieldChange, type Journal, type JournalActor } from './journal.js';
 import { notifySystem } from './notifications.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
-import { journalNames, MAX_TITLE, opens, placeThing, setCategories, titleVisible, uploadCategories, type ThingError } from './things.js';
+import { historyFrom, journalNames, MAX_TITLE, opens, placeThing, readsTranscript, setCategories, titleVisible, uploadCategories, type ThingError } from './things.js';
 import { fileTypeOf, typeNeedsName, typeOfFile } from './types.js';
 
 export const FILE_STATES = ['checking', 'ready', 'quarantined'] as const;
@@ -148,6 +148,8 @@ export interface Files {
    * Остальных id в ответе нет.
    */
   statesFor(actor: JournalActor, ids: readonly string[]): Promise<Map<string, FileState>>;
+  /** Какие из этих файлов личные и не удалены: на их месте в открытом чате остальные видят «здесь личный файл» (Т05.32). */
+  personalOf(ids: readonly string[]): Promise<ReadonlySet<string>>;
   /** О каких из этих файлов автора ещё надо спросить, личные ли они (5.15). */
   asks(actor: JournalActor, ids: readonly string[]): Promise<ReadonlySet<string>>;
   /**
@@ -215,7 +217,10 @@ interface FileRow {
   /** Ключ файла, который автор назвал рабочим (5.15). */
   plainKey: Buffer | null;
   ask: boolean;
+  /** Открывает как вещь. */
   open: boolean;
+  /** Читает: открывает как вещь или читает чат, к которому файл приложен (5.15). */
+  reads: boolean;
   /** Свой пойманный файл: видна только карточка. */
   caught: boolean;
 }
@@ -286,6 +291,15 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     return r.rows[0] ?? null;
   }
 
+  /**
+   * Рабочий файл открыт вместе с историей: он приложен к чату, который был личным и открыт автором, и человек читает эту
+   * переписку с места, где файл появился (решение #290, п. 4). Личный файл и файл без ответа остаются закрытыми (Т05.32, Т16.52).
+   */
+  const WITH_CHAT = `(NOT t."personalOrigin" AND t."deletedAt" IS NULL AND f."state" = 'ready' AND EXISTS (
+    SELECT 1 FROM "chat" hc JOIN "thing" ht ON ht."id" = hc."id"
+     WHERE hc."id" = f."chatId" AND hc."personal" AND NOT ht."personalOrigin" AND ht."deletedAt" IS NULL AND ${readsTranscript('hc', 'ht', '$1', '$2')}
+       AND t."createdAt" > coalesce((SELECT hm."createdAt" FROM "chat_message" hm WHERE hm."chatId" = hc."id" AND hm."seq" < ${historyFrom('hc', '$1')} ORDER BY hm."seq" DESC LIMIT 1), '-infinity')))`;
+
   /** Строки файлов, которые человек видит; open — открывает целиком. $1 — человек, $2 — Мастер ли он, $3 — id. */
   async function rows(q: pg.Pool | pg.PoolClient, viewerId: string, ids: readonly string[], lock = false): Promise<FileRow[]> {
     const known = ids.filter(isUuid);
@@ -293,11 +307,11 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     const r = await q.query<FileRow>(
       `SELECT t."id", t."title", t."authorId", f."source", f."sizeBytes", f."mime", f."state", t."personalOrigin" AS "personal",
               t."createdAt", f."sealedKey", f."nameSealed", f."plainKey", ${opens('t', '$1', '$2')} AS "open",
-              (f."originAnswer" = 'ask' AND t."authorId" = $1) IS TRUE AS "ask",
+              (${opens('t', '$1', '$2')} OR ${WITH_CHAT}) AS "reads", (f."originAnswer" = 'ask' AND t."authorId" = $1) IS TRUE AS "ask",
               (SELECT ct."id" FROM "thing" ct WHERE ct."id" = f."chatId" AND ${opens('ct', '$1', '$2')}) AS "chatId",
               (t."authorId" = $1 AND f."state" = 'quarantined' AND t."deletedAt" IS NULL) AS "caught"
          FROM "file" f JOIN "thing" t ON t."id" = f."id"
-        WHERE f."id" = ANY($3::uuid[]) AND (${opens('t', '$1', '$2')} OR ${titleVisible('t')}
+        WHERE f."id" = ANY($3::uuid[]) AND (${opens('t', '$1', '$2')} OR ${WITH_CHAT} OR ${titleVisible('t')}
                 OR (t."authorId" = $1 AND f."state" = 'quarantined' AND t."deletedAt" IS NULL))${lock ? ' FOR UPDATE OF t' : ''}`,
       [viewerId, await isMaster(q, viewerId), known],
     );
@@ -323,11 +337,11 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     return openSealedNames(keys, viewerId, list.flatMap((r) => (r.nameSealed !== null ? [{ id: r.id, sealed: r.nameSealed }] : [])));
   }
 
-  /** Одна видимая строка: нет — not-found; только название — forbidden. */
+  /** Одна видимая строка: нет — not-found; только название, а для правки (lock) и только чтение с чатом — forbidden. */
   async function one(q: pg.Pool | pg.PoolClient, actor: JournalActor, id: string, lock = false): Promise<FileResult<FileRow>> {
     const [row] = await rows(q, actor.id, [id], lock);
     if (!row || row.caught) return { ok: false, error: 'not-found' };
-    return row.open ? { ok: true, value: row } : { ok: false, error: 'forbidden' };
+    return (lock ? row.open : row.reads) ? { ok: true, value: row } : { ok: false, error: 'forbidden' };
   }
 
   /** Файлы чата, которые человек открывает и которые прошли проверку. */
@@ -560,7 +574,14 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     },
 
     async statesFor(actor, ids) {
-      return new Map((await rows(pool, actor.id, [...new Set(ids)])).filter((r) => r.open || r.caught).map((r) => [r.id, r.state]));
+      return new Map((await rows(pool, actor.id, [...new Set(ids)])).filter((r) => r.reads || r.caught).map((r) => [r.id, r.state]));
+    },
+
+    async personalOf(ids) {
+      const known = ids.filter(isUuid);
+      if (known.length === 0) return new Set();
+      const r = await pool.query<{ id: string }>(`SELECT t."id" FROM "thing" t WHERE t."id" = ANY($1::uuid[]) AND t."kind" = 'file' AND t."personalOrigin" AND t."deletedAt" IS NULL`, [known]);
+      return new Set(r.rows.map((x) => x.id));
     },
 
     async asks(actor, ids) {
@@ -625,7 +646,7 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     async get(actor, id) {
       const [row] = await rows(pool, actor.id, [id]);
       if (!row) return { ok: false, error: 'not-found' };
-      if (!row.open && !row.caught) return { ok: false, error: 'forbidden' };
+      if (!row.reads && !row.caught) return { ok: false, error: 'forbidden' };
       return { ok: true, value: toFile(row, (await namesOf(actor.id, [row])).get(row.id) ?? row.title) };
     },
 

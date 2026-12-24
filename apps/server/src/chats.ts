@@ -963,15 +963,21 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     system: c.system,
     // Вправе ли человек писать сюда (5.5): тем же правилом, что отправка. Чужой чат, открытый по доступу, — только чтение.
     canSend: mayWrite(actor, c),
+    // С какого сообщения чат открыт остальным (Т05.34); null — с начала. Прежнее закрыто — автор может открыть и его (Т05.36).
+    openFrom: mayWrite(actor, c) ? c.openFrom : null,
+    // Какие ответы закрыты остальным: выбор автора при открытии (Т05.43); null — чат личный или никогда им не был.
+    hide: mayWrite(actor, c) ? c.hide : null,
   });
 
   /** Сообщение для истории: у идущего ответа — свежий текст из памяти, а не из базы. */
-  function messageJson(m: ChatMessage, states: ReadonlyMap<string, OutwardState>, proposals: ReadonlyMap<string, readonly Proposal[]>, own: boolean, retryId: string | null, asks: ReadonlySet<string>) {
-    const run = runs.get(m.id);
+  function messageJson(m: ChatMessage, states: ReadonlyMap<string, OutwardState>, proposals: ReadonlyMap<string, readonly Proposal[]>, own: boolean, retryId: string | null, asks: ReadonlySet<string>, personal: ReadonlySet<string>) {
+    // Закрытый ответ (Т05.33, Т05.39) приходит из шва пустым; живой текст его тоже не показывает.
+    const run = m.closed ? undefined : runs.get(m.id);
     const all = run ? (run.finalParts ?? liveParts(run)) : m.parts;
     // Читающий по доступу видит сказанное и файлы, открытые ему самому. Работа инструментов и рассуждения могут нести
     // память и вещи владельца, которые ему не выданы (Т11.32: доступ — к одной вещи), поэтому дальше сервера не идут.
-    const parts = own ? all : all.filter((p) => p.type === 'text' || (p.type === 'file' && states.has(p.fileId)));
+    // На месте личного файла — только то, что он здесь был: ни имени, ни id (Т05.32).
+    const parts = own ? all : all.filter((p) => p.type === 'text' || (p.type === 'file' && (states.has(p.fileId) || personal.has(p.fileId))));
     return {
       id: m.id,
       seq: m.seq,
@@ -993,7 +999,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       checking: own && run !== undefined && beingChecked(run),
       redone: !own ? 0 : run ? run.redone : (m.outcome?.redone ?? 0),
       // У файла — состояние для смотрящего (5.8); null — файл ему не открыт или удалён. ask — спросить автора, личный он или рабочий (5.15).
-      parts: parts.map((p) => (p.type === 'file' ? { ...p, state: states.get(p.fileId) ?? null, ...(asks.has(p.fileId) ? { ask: true } : {}) } : p)),
+      parts: m.closed ? [{ type: 'closed-answer' }] : parts.map((p) => (p.type === 'file' && !own && !states.has(p.fileId) ? { type: 'personal-file' } : p.type === 'file' ? { ...p, state: states.get(p.fileId) ?? null, ...(asks.has(p.fileId) ? { ask: true } : {}) } : p)),
       position: run ? positionOf(run) : textOf(parts).length,
       provider: m.responder.provider,
       model: m.responder.model,
@@ -1346,7 +1352,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         try {
           const record = await options.memory.readRecord(reader, String(call.args['id'] ?? ''));
           if (record) {
-            await noteSources(run, 'read', [record.ref]);
+            // О вещи запись несёт только название и вид: содержимого модель не получила (Т05.43).
+            await noteSources(run, record.ref.startsWith('chat:') ? 'read' : 'line', [record.ref]);
             text = recordResult(record);
             isError = false;
           }
@@ -2698,9 +2705,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const maybe = canSend && page.messages.some((m) => m.role === 'agent' && retryable({ status: runs.get(m.id)?.status ?? m.status, outcome: m.outcome }, true));
       const retryId = maybe ? await retryIdOf(actor, chatId) : null;
       const asks = attachedIds.length === 0 ? new Set<string>() : ((await options.files?.asks(actor, attachedIds)) ?? new Set<string>());
+      const personal = canSend || attachedIds.length === 0 ? new Set<string>() : ((await options.files?.personalOf(attachedIds)) ?? new Set<string>());
       const proposals = (await options.agentBase?.ofMessages(actor, page.messages.filter((m) => m.role === 'agent').map((m) => m.id))) ?? new Map<string, Proposal[]>();
       sendJson(res, 200, {
-        messages: page.messages.map((m) => messageJson(m, states, proposals, canSend, retryId, asks)),
+        messages: page.messages.map((m) => messageJson(m, states, proposals, canSend, retryId, asks, personal)),
         canSend,
         nextBefore: page.nextBefore,
         ...(page.nextAfter !== undefined ? { nextAfter: page.nextAfter } : {}),
