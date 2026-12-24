@@ -7256,11 +7256,11 @@ const giveAccess = (page: Page, id: string, personId: string, body: Record<strin
   browserFetch(page, `${sharedThing(id)}/access/${personId}`, { method: 'PUT', ...json(body) });
 const historyStatus = async (page: Page, chatId: string) => (await messagesPage(page, chatId, 'limit=50')).status;
 
-/** Мастер, автор с доступом к модели и коллега; у каждого своя сессия. */
+/** Мастер, автор с доступом к модели и коллега; у каждого своя сессия. Подключение и выдача — одни на группу (masterSharing): предел 30 выдач в час. */
 async function withChatCast(page: Page, browser: Browser, fn: (cast: ChatCast) => Promise<void>): Promise<void> {
-  const { conn } = await masterWithKey(page, browser);
+  const { conn } = await masterSharing(page, browser);
   await asGrantee(browser, async (author, email) => {
-    await shareWith(page, conn.id, email);
+    await shareOnce(page, conn.id, email);
     const peer = await rolePerson(browser);
     try {
       await fn({ master: page, author, peer: peer.page, peerId: await idOf(peer.page), connId: conn.id });
