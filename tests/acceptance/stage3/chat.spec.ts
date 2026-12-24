@@ -9125,3 +9125,199 @@ test('Т16.70, Т05.52: ответ, который опирался на рас�
     expect((await shutFor()).author, 'доступ вернули').toEqual([false, false, false, false]);
   });
 });
+
+// --- Экран: закрытый ответ, пометка и раскрытие (5.32) ---
+// Договор и метки — #442, 8028366703; решение тимлида и правка текста — 8028376997; объём — #421, 8028377359. Тексты — решение команды.
+// Тёмной темы в Системе нет, поэтому проверки её тоже нет. Пометка «5.32».
+
+const CLOSED_TEXTS = {
+  en: {
+    reader: 'This answer is closed: it relies on something that is not open to you.',
+    own: 'This answer is closed: you no longer have access to what it relies on.',
+    closed: 'Closed to some readers of this chat.',
+    opened: 'You opened this answer to everyone in the chat.',
+    hidden: 'Some readers do not see this answer: it relies on a hidden item. It cannot be opened.',
+    note: 'Everyone in the chat will read the text. What it relies on stays closed. This is written to the journal with your name.',
+  },
+  uk: {
+    reader: 'Цю відповідь закрито: вона спирається на те, що вам не відкрито.',
+    closed: 'Закрито для частини читачів цього чату.',
+    note: 'Текст прочитають усі в чаті. Те, на що вона спирається, лишиться закритим. Це запишеться в журнал із вашим іменем.',
+  },
+} as const;
+const inMessage = (page: Page, id: string, testId: string) => messageById(page, id).getByTestId(testId);
+
+/** Открыть чат на экране и дождаться ответа, который открыт всем: лента загружена. */
+async function openFeed(page: Page, chatId: string, who: string): Promise<void> {
+  await page.goto(chatPage(chatId));
+  await expect(messages(page, 'agent').first(), `${who}: переписка не открылась`).toBeVisible({ timeout: 15_000 });
+}
+
+/** На месте ответа — заглушка с одной строкой причины; ни слова из ответа и файла в странице, кнопок нет. */
+async function expectStub(page: Page, id: string, own: boolean, reason: string, words: string[], who: string): Promise<void> {
+  const stub = inMessage(page, id, 'chat-message-closed-answer');
+  await expect(stub, `${who}: на месте закрытого ответа нет заглушки`).toBeVisible({ timeout: 15_000 });
+  await expect(stub, `${who}: чей ответ`).toHaveAttribute('data-own', String(own));
+  await expect(messageById(page, id), `${who}: причина не названа`).toContainText(reason);
+  for (const t of ['chat-message-for-others', 'chat-answer-open', 'chat-answer-close']) await expect(inMessage(page, id, t), `${who}: у закрытого ответа есть ${t}`).toHaveCount(0);
+  const html = await page.content();
+  for (const word of words) expect(html.includes(word), `${who}: в странице есть закрытое`).toBe(false);
+}
+
+/** Раскрыть ответ или закрыть обратно кнопками под ним. */
+async function pickScope(page: Page, id: string, button: 'chat-answer-open' | 'chat-answer-close', scope: 'one' | 'following'): Promise<void> {
+  await inMessage(page, id, button).click();
+  await messageById(page, id).locator(`[data-testid="chat-answer-scope"][data-scope="${scope}"]`).click();
+  await expect(inMessage(page, id, 'chat-message-for-others'), 'пометка под ответом не сменилась').toHaveAttribute('data-state', button === 'chat-answer-open' ? 'opened' : 'closed', { timeout: 15_000 });
+}
+
+test('Т05.14: коллега без прав видит на месте ответа заглушку с причиной, а текста ответа и имени файла в странице нет; читатель с правами видит ответ без пометок, спросивший — ответ с пометкой', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const file = await lentFile(master, await idOf(author), 'public');
+    const told = await askAboutPayroll(author, chatId, file);
+    const text = CLOSED_TEXTS.en;
+
+    await openFeed(peer, chatId, 'коллега');
+    await expectStub(peer, told.id, false, text.reader, [told.retold, file.title, ...file.secrets], 'коллега');
+
+    await openFeed(master, chatId, 'Мастер');
+    await expect(messageById(master, told.id), 'читатель с правами ответа не видит').toContainText(told.retold);
+    for (const t of ['chat-message-closed-answer', 'chat-message-for-others', 'chat-answer-open']) await expect(inMessage(master, told.id, t), `у читателя с правами есть ${t}`).toHaveCount(0);
+
+    await openFeed(author, chatId, 'автор');
+    await expect(messageById(author, told.id), 'спросивший своего ответа не видит').toContainText(told.retold);
+    const mark = inMessage(author, told.id, 'chat-message-for-others');
+    await expect(mark, 'у спросившего нет пометки «закрыт части читателей»').toHaveAttribute('data-state', 'closed');
+    await expect(mark).toContainText(text.closed);
+    await expect(inMessage(author, told.id, 'chat-answer-open'), 'спросившему нечем раскрыть ответ').toBeVisible();
+    const first = messages(author, 'agent').first();
+    await expect(first.getByTestId('chat-message-for-others'), 'пометка стоит и у ответа, открытого всем').toHaveCount(0);
+  });
+});
+
+test('Т05.15, Т05.47: спросивший на экране раскрывает ответ — один или со следующими — и закрывает обратно; коллега видит ровно раскрытое; «Отмена» ничего не меняет', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const file = await payroll(author);
+    const told = [await askAboutPayroll(author, chatId, file), await askAboutPayroll(author, chatId, file)] as const;
+    const peerSees = async (open: [boolean, boolean], when: string) => {
+      await openFeed(peer, chatId, 'коллега');
+      for (const [i, t] of told.entries()) {
+        if (open[i]) await expect(messageById(peer, t.id), `${when}: ответ ${i + 1} коллеге не открыт`).toContainText(t.retold, { timeout: 15_000 });
+        else await expectStub(peer, t.id, false, CLOSED_TEXTS.en.reader, [t.retold], `${when}, ответ ${i + 1}`);
+      }
+    };
+    const state = (i: 0 | 1) => inMessage(author, told[i].id, 'chat-message-for-others');
+    await peerSees([false, false], 'до раскрытия');
+
+    await openFeed(author, chatId, 'автор');
+    await inMessage(author, told[0].id, 'chat-answer-open').click();
+    await expect(messageById(author, told[0].id), 'под выбором не сказано, что раскроется').toContainText(CLOSED_TEXTS.en.note);
+    await inMessage(author, told[0].id, 'chat-answer-scope-cancel').click();
+    await expect(inMessage(author, told[0].id, 'chat-answer-scope'), 'после «Отмены» выбор не закрылся').toHaveCount(0);
+    await expect(state(0), '«Отмена» раскрыла ответ').toHaveAttribute('data-state', 'closed');
+    await peerSees([false, false], 'после «Отмены»');
+
+    await pickScope(author, told[0].id, 'chat-answer-open', 'one');
+    await expect(state(0)).toContainText(CLOSED_TEXTS.en.opened);
+    await expect(state(1), '«только этот» раскрыл и следующий').toHaveAttribute('data-state', 'closed');
+    await peerSees([true, false], '«только этот»');
+
+    await pickScope(author, told[0].id, 'chat-answer-close', 'one');
+    await peerSees([false, false], 'закрыл обратно');
+
+    await pickScope(author, told[0].id, 'chat-answer-open', 'following');
+    await expect(state(1), '«этот и следующие» следующего не раскрыл').toHaveAttribute('data-state', 'opened', { timeout: 15_000 });
+    await peerSees([true, true], '«этот и следующие»');
+
+    await pickScope(author, told[0].id, 'chat-answer-close', 'following');
+    await expect(state(1), '«этот и открытые после» следующего не закрыл').toHaveAttribute('data-state', 'closed', { timeout: 15_000 });
+    await peerSees([false, false], 'закрыл обратно оба');
+  });
+});
+
+test('Т05.28: ответа по скрытому файлу у коллеги на экране нет совсем, у спросившего он стоит с пометкой и без кнопки раскрытия', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const file = await lentFile(master, await idOf(author), 'hidden');
+    const told = await askAboutPayroll(author, chatId, file);
+
+    await openFeed(peer, chatId, 'коллега');
+    await expect(messageById(peer, told.id), 'на экране коллеги есть место ответа по скрытому файлу').toHaveCount(0);
+    await expect(peer.getByTestId('chat-message-closed-answer'), 'вместо ответа по скрытому файлу — заглушка').toHaveCount(0);
+    const html = await peer.content();
+    for (const word of [told.retold, file.title, ...file.secrets]) expect(html.includes(word), 'в странице коллеги есть закрытое').toBe(false);
+
+    await openFeed(author, chatId, 'автор');
+    await expect(messageById(author, told.id), 'спросивший своего ответа не видит').toContainText(told.retold);
+    const mark = inMessage(author, told.id, 'chat-message-for-others');
+    await expect(mark, 'у спросившего не та пометка').toHaveAttribute('data-state', 'hidden');
+    await expect(mark).toContainText(CLOSED_TEXTS.en.hidden);
+    for (const t of ['chat-answer-open', 'chat-answer-close']) await expect(inMessage(author, told.id, t), `у ответа по скрытому файлу есть ${t}`).toHaveCount(0);
+  });
+});
+
+test('Т05.51: у спросившего забрали доступ к файлу — на месте своего ответа, и раскрытого, он видит заглушку со своей причиной без кнопок, коллега раскрытый читает; доступ вернули — ответ снова на экране', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const authorId = await idOf(author);
+    const chatId = await commonChat(master, author, connId, peerId);
+    const file = await lentFile(master, authorId, 'public');
+    const opened = await askAboutPayroll(author, chatId, file);
+    const shut = await askAboutPayroll(author, chatId, file);
+    expect((await openAnswer(author, chatId, opened.id, 'one')).status, 'подготовка: ответ не раскрыт').toBe(200);
+
+    await takeAccess(master, file.fileId, authorId);
+    await openFeed(author, chatId, 'автор');
+    const words = [opened.retold, shut.retold, ...file.secrets];
+    for (const [what, id] of [['раскрытый', opened.id], ['нераскрытый', shut.id]] as const) await expectStub(author, id, true, CLOSED_TEXTS.en.own, words, what);
+    await openFeed(peer, chatId, 'коллега');
+    await expect(messageById(peer, opened.id), 'раскрытый ответ закрылся коллеге').toContainText(opened.retold);
+    await expectStub(peer, shut.id, false, CLOSED_TEXTS.en.reader, [shut.retold], 'коллега');
+
+    expect((await giveAccess(master, file.fileId, authorId)).status, 'доступ не вернули').toBe(204);
+    await openFeed(author, chatId, 'автор');
+    for (const [t, state] of [[opened, 'opened'], [shut, 'closed']] as const) {
+      await expect(messageById(author, t.id), 'доступ вернули, а ответа нет').toContainText(t.retold);
+      await expect(inMessage(author, t.id, 'chat-message-for-others'), 'пометка не прежняя').toHaveAttribute('data-state', state);
+    }
+  });
+});
+
+test('Т05.14, Т05.15: на телефоне 390 px по-украински заглушка закрытого ответа и выбор раскрытия — своими словами и без боковой прокрутки', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const told = await askAboutPayroll(author, chatId, await payroll(author));
+    const text = CLOSED_TEXTS.uk;
+    const onPhone = async (who: Page, name: string) => {
+      await who.setViewportSize({ width: 390, height: 844 });
+      // Язык подменяем в ответе только этой вкладке: приглашённый общий для соседних файлов тестов.
+      await who.route('**/api/me', async (route) => {
+        const res = await route.fetch();
+        await route.fulfill({ response: res, json: { ...((await res.json()) as object), language: 'uk' } });
+      });
+      await openFeed(who, chatId, name);
+      await expect.poll(() => who.evaluate(() => document.documentElement.lang), { message: `${name}: страница не по-украински` }).toBe('uk');
+    };
+    await onPhone(peer, 'коллега');
+    await expectStub(peer, told.id, false, text.reader, [told.retold], 'коллега');
+    await expectNoSideScroll(peer, 'закрытый ответ');
+
+    await onPhone(author, 'автор');
+    await expect(inMessage(author, told.id, 'chat-message-for-others')).toContainText(text.closed);
+    await inMessage(author, told.id, 'chat-answer-open').click();
+    await expect(messageById(author, told.id), 'под выбором не сказано, что раскроется').toContainText(text.note);
+    await expect(inMessage(author, told.id, 'chat-answer-scope'), 'выбора из двух нет').toHaveCount(2);
+    await expectNoSideScroll(author, 'выбор раскрытия');
+  });
+});
