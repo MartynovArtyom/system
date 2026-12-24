@@ -2,7 +2,7 @@
 // правилам, что условие opens в things.ts: роли — по категориям вещи и всему выше них, люди — кому дали доступ.
 import type pg from 'pg';
 import { isLooser, type CategoryTree } from './access.js';
-import type { ThingPlan, ThingVisibility } from './things.js';
+import { isPersonalSkill, type ThingKind, type ThingPlan, type ThingVisibility } from './things.js';
 
 type Q = pg.Pool | pg.PoolClient;
 
@@ -44,7 +44,7 @@ export interface PersonRef {
 /** Кто видит вещь. Роли — всем, кто вещь открывает; люди — только числом (решение 7952042671, п. 3). */
 export interface Seen {
   readonly author: PersonRef;
-  /** Мастер открывает всё, кроме личного по происхождению и файла на проверке. */
+  /** Мастер открывает всё, кроме личного по происхождению, личного скилла и файла на проверке. */
   readonly master: boolean;
   readonly roles: readonly { readonly id: string; readonly name: string; readonly builtin: string | null; readonly people: number }[];
   /** Со сколькими людьми вещью поделились. */
@@ -75,6 +75,7 @@ export const rolesOf = async (q: Q): Promise<SeenRole[]> =>
 
 /** Что о вещи нужно, чтобы показать её круг. */
 export interface SeenThing {
+  readonly kind: ThingKind;
   readonly authorId: string;
   readonly authorEmail: string;
   readonly personalOrigin: boolean;
@@ -87,7 +88,7 @@ export function seenBy(t: SeenThing, roles: readonly SeenRole[], c: Circle | nul
   const author = { id: t.authorId, email: t.authorEmail };
   if (c === null || t.personalOrigin || t.checking) return { author, master: false, roles: [], people: 0, title: false, everyone: false };
   const title = c.visibility === 'public';
-  return { author, master: true, roles: roles.filter((r) => c.roles.includes(r.id)), people: c.people.length, title, everyone: title && t.bornPersonal && c.categoryIds.length === 0 };
+  return { author, master: !isPersonalSkill({ kind: t.kind, visibility: c.visibility }), roles: roles.filter((r) => c.roles.includes(r.id)), people: c.people.length, title, everyone: title && t.bornPersonal && c.categoryIds.length === 0 };
 }
 
 export function changeOf(before: Seen, after: Seen): CircleChange {

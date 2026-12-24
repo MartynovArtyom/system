@@ -9,6 +9,7 @@ import { lineDiff, type LineChange } from './line-diff.js';
 import { readsSince } from './version-readers.js';
 import {
   opens,
+  ownsAs,
   THING_COLUMNS,
   toThing,
   type SteppedThings,
@@ -32,7 +33,7 @@ export const SKILL_LIMITS = {
 export interface SkillItem extends Thing {
   readonly author: { readonly id: string; readonly email: string };
   readonly mine: boolean;
-  /** Правит имя и текст: автор и Мастер. Уровни доступа к скиллу — карточка 6.6. */
+  /** Правит имя и текст: автор и Мастер, личный скилл — только автор. Уровни доступа к скиллу — карточка 6.6. */
   readonly canEdit: boolean;
   readonly updatedAt: Date;
   /** Когда применять (Т10.47); null — автор не написал. */
@@ -129,7 +130,7 @@ export interface Skills {
   /** Исправить имя, текст и «когда применять». Категории и видимость меняют общие адреса вещи. */
   update(actor: JournalActor, id: string, patch: SkillPatch): Promise<SkillResult<Skill>>;
   /**
-   * Версии, новые первыми. Автор и Мастер видят все; остальные — правки с тех пор, как скилл им открыли, и текст, который
+   * Версии, новые первыми. Автор видит все, Мастер — все, кроме написанных, пока скилл был личным; остальные — правки с тех пор, как скилл им открыли, и текст, который
    * тогда застали (Т10.39, Т10.41); более ранних для них нет. before — только версии с меньшим номером.
    */
   versions(actor: JournalActor, id: string, query?: { readonly limit?: number; readonly before?: number }): Promise<SkillResult<SkillVersionPage>>;
@@ -226,7 +227,7 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
         ...thing.value,
         author: { id: thing.value.authorId, email: row.email },
         mine,
-        canEdit: mine || row.master,
+        canEdit: ownsAs(row.master, actor.id, thing.value),
         updatedAt: row.updatedAt ?? thing.value.createdAt,
         whenToUse: row.whenToUse,
         updated: row.updated,
@@ -242,9 +243,9 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
     return (await isSkill(id)) ? things.get(actor, id) : NOT_FOUND;
   }
 
-  /** Первая видимая человеку версия (Т10.39, Т10.41): автору и Мастеру — с начала истории. */
+  /** Первая видимая человеку версия (Т10.39, Т10.41): автору — с начала истории, остальным — с открытия; неличный скилл Мастеру открыт сразу. */
   async function firstSeen(actor: JournalActor, skill: Thing): Promise<number> {
-    if (skill.authorId === actor.id || (await loadAccess(pool, actor.id)).master) return 1;
+    if (skill.authorId === actor.id) return 1;
     const now = await pool.query<{ revision: number }>('SELECT "revision" FROM "skill" WHERE "id" = $1', [skill.id]);
     return readsSince(pool, skill.id, actor.id, now.rows[0]?.revision ?? 1);
   }
@@ -295,7 +296,7 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
             ...toThing(row, tree),
             author: { id: row.authorId, email: row.authorEmail },
             mine: row.authorId === actor.id,
-            canEdit: row.authorId === actor.id || access.master,
+            canEdit: ownsAs(access.master, actor.id, row),
             updatedAt: row.updatedAt,
             whenToUse: row.whenToUse,
             updated: row.updated,
