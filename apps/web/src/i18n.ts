@@ -1053,6 +1053,14 @@ const dict = {
   chatModelSourceAgent: { en: 'agent model', uk: 'модель агента' },
   chatModelSourceDefault: { en: 'default', uk: 'типова' },
   chatAgentsCreated: { en: 'Agent created:', uk: 'Створено агента:' },
+  // Карточка 6.52 (#338): скиллы, по которым сделан ответ.
+  chatSkillUsed: { en: 'Skill used:', uk: 'Використано скіл:' },
+  chatSkillsUsed: { en: 'Skills used:', uk: 'Використано скіли:' },
+  chatSkillUnnamed: { en: 'Used:', uk: 'Використано:' },
+  skillUsed_hidden: { en: 'a skill you cannot see', uk: 'скіл, який вам не видно' },
+  skillsUsed_hidden: { en: 'skills you cannot see: {n}', uk: 'скіли, які вам не видно: {n}' },
+  skillUsed_deleted: { en: 'a deleted skill', uk: 'видалений скіл' },
+  skillsUsed_deleted: { en: 'deleted skills: {n}', uk: 'видалені скіли: {n}' },
   chatMemoryUsed: { en: 'Records used:', uk: 'Використано записи:' },
   chatHistoryNewer: { en: 'Later messages', uk: 'Пізніші повідомлення' },
   chatFocusMissing: {
