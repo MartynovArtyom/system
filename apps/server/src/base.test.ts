@@ -211,6 +211,7 @@ describe('текст файлов заданием очереди', () => {
   let saved: [string, string | null, boolean][];
   let abouts: Map<string, object>;
   let waiting: Set<string>;
+  let sealedWith: string[];
   let base: Base;
   const extract: Extractor = async (_mime, bytes, max) => {
     const out: Uint8Array[] = [];
@@ -218,14 +219,14 @@ describe('текст файлов заданием очереди', () => {
     return { text: `${Buffer.concat(out).toString()}`.slice(0, max), truncated: false, table: false };
   };
   const signal = new AbortController().signal;
-  async function put(text: string | Buffer, o: { mime?: string; key?: Buffer; locked?: boolean; lost?: boolean } = {}): Promise<string> {
+  async function put(text: string | Buffer, o: { mime?: string; key?: Buffer; work?: boolean; locked?: boolean; lost?: boolean } = {}): Promise<string> {
     const id = randomUUID();
     const bytes = typeof text === 'string' ? Buffer.from(text) : text;
     const plain = async function* (): AsyncGenerator<Uint8Array> {
       yield bytes;
     };
     if (!o.lost) await store.put(id, o.key ? sealBytes(plain(), o.key, id) : plain());
-    todo.set(id, { id, mime: o.mime ?? 'text/plain', sizeBytes: bytes.length, key: o.key ?? null, ...(o.locked ? { locked: true } : {}) });
+    todo.set(id, { id, mime: o.mime ?? 'text/plain', sizeBytes: bytes.length, key: o.key ?? null, sealed: o.key !== undefined && !o.work, ...(o.locked ? { locked: true } : {}) });
     return id;
   }
   beforeEach(async () => {
@@ -235,6 +236,7 @@ describe('текст файлов заданием очереди', () => {
     saved = [];
     abouts = new Map();
     waiting = new Set();
+    sealedWith = [];
     base = {
       hasPendingText: async () => todo.size > 0,
       async nextPendingText(after: string | null, sealed: boolean) {
@@ -244,8 +246,9 @@ describe('текст файлов заданием очереди', () => {
       async pendingText(id: string) {
         return waiting.has(id) ? ('waiting' as const) : (todo.get(id) ?? ('done' as const));
       },
-      async saveText(id: string, text: string | null, truncated: boolean, _key: Buffer | null, about: object) {
+      async saveText(id: string, text: string | null, truncated: boolean, key: Buffer | null, about: object) {
         abouts.set(id, about);
+        if (key !== null) sealedWith.push(id);
         saved.push([id, text, truncated]);
         todo.delete(id);
         return 'ready' as const;
@@ -265,6 +268,13 @@ describe('текст файлов заданием очереди', () => {
     };
     expect(await extractPending(base, store, slow, signal)).toBe(4);
     expect(new Map(saved.map(([id, t]) => [id, t]))).toEqual(new Map([[a, 'один'], [b, 'личный'], [png, null], [late, 'поздний']]));
+  });
+
+  it('файл, названный рабочим (5.15): байты открываются его ключом, а текст пишется открытым', async () => {
+    const mine = await put('личный', { key: randomBytes(32) });
+    const work = await put('рабочий', { key: randomBytes(32), work: true });
+    await extractPending(base, store, extract, signal);
+    expect([new Map(saved.map(([id, t]) => [id, t])), sealedWith]).toEqual([new Map([[mine, 'личный'], [work, 'рабочий']]), [mine]]);
   });
 
   it('заперто, байты пропали или испорчены — файл остаётся неразобранным, остальные идут', async () => {

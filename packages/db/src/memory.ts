@@ -317,15 +317,15 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     let found: ReadableFile | null = null;
     if (isUuid(id) && isUuid(reader.actor.id)) {
       const personal = await personalHere(reader.actor, reader.chatId);
-      const r = await pool.query<{ id: string; mime: string; sizeBytes: string; sealedKey: Buffer | null }>(
-        `SELECT f."id", f."mime", f."sizeBytes", f."sealedKey" FROM "file" f JOIN "thing" t ON t."id" = f."id"
+      const r = await pool.query<{ id: string; mime: string; sizeBytes: string; sealedKey: Buffer | null; plainKey: Buffer | null }>(
+        `SELECT f."id", f."mime", f."sizeBytes", f."sealedKey", f."plainKey" FROM "file" f JOIN "thing" t ON t."id" = f."id"
           WHERE f."id" = $1 AND f."state" = 'ready' AND ${opens('t', '$2', '$3')} AND ${thingAllowed('t', '$2', personal)}`,
         [id, reader.actor.id, await isMaster(pool, reader.actor.id)],
       );
       const row = r.rows[0];
       if (row) {
         try {
-          const key = row.sealedKey === null ? null : Buffer.from(await vault().decryptPersonal(reader.actor.id, new Uint8Array(row.sealedKey)));
+          const key = row.sealedKey === null ? row.plainKey : Buffer.from(await vault().decryptPersonal(reader.actor.id, new Uint8Array(row.sealedKey)));
           found = { file: { id: row.id, mime: row.mime, sizeBytes: Number(row.sizeBytes) }, key };
         } catch (err) {
           if (!vaultShut(err)) throw err;

@@ -5,13 +5,13 @@
 // закрыты ключом личного автора; через хранилище ключей проходят только 32 байта ключа и имя, не содержимое.
 import { randomBytes, randomUUID } from 'node:crypto';
 import type pg from 'pg';
-import { securityRecipients } from './access.js';
+import { loadAccess, loadTree, lockAccess, securityRecipients } from './access.js';
 import type { FileTextState } from './base.js';
 import { openText, PENDING_TEXT, textInfos, wholeText, type FileTextInfo, type NoTextReason } from './file-text.js';
 import { isUuid, type FieldChange, type Journal, type JournalActor } from './journal.js';
 import { notifySystem } from './notifications.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
-import { MAX_TITLE, opens, placeThing, titleVisible, type ThingError } from './things.js';
+import { journalNames, MAX_TITLE, opens, placeThing, setCategories, titleVisible, uploadCategories, type ThingError } from './things.js';
 import { fileTypeOf, typeNeedsName, typeOfFile } from './types.js';
 
 export const FILE_STATES = ['checking', 'ready', 'quarantined'] as const;
@@ -50,8 +50,14 @@ export interface StoredFile {
   readonly mime: string;
   readonly state: FileState;
   readonly personal: boolean;
+  /** Смотрящего — автора — надо спросить, личный это файл или рабочий (5.15, Т16.26). */
+  readonly ask: boolean;
   readonly createdAt: Date;
 }
+
+/** Ответ на вопрос «личное или рабочее». */
+export const ORIGIN_ANSWERS = ['personal', 'work'] as const;
+export type OriginAnswer = (typeof ORIGIN_ANSWERS)[number];
 
 /** Куда кладут файл, загруженный прямо в базу; не сказано — решают категории роли (Т11.18, Т16.40). */
 export interface UploadPlace {
@@ -102,7 +108,7 @@ export interface FileText {
   readonly why: NoTextReason | null;
 }
 
-export type FileError = 'not-found' | 'forbidden' | 'bad-name' | 'no-space' | 'files-not-here' | 'upload-forbidden' | 'bad-visibility' | 'bad-category';
+export type FileError = 'answered' | 'not-found' | 'forbidden' | 'bad-name' | 'no-space' | 'files-not-here' | 'upload-forbidden' | 'bad-visibility' | 'bad-category';
 export type FileResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: FileError };
 
 export interface Files {
@@ -142,6 +148,14 @@ export interface Files {
    * Остальных id в ответе нет.
    */
   statesFor(actor: JournalActor, ids: readonly string[]): Promise<Map<string, FileState>>;
+  /** О каких из этих файлов автора ещё надо спросить, личные ли они (5.15). */
+  asks(actor: JournalActor, ids: readonly string[]): Promise<ReadonlySet<string>>;
+  /**
+   * Ответ автора «личное или рабочее» сразу на все файлы сообщения (5.15; Т16.26, Т16.45). «Личное» только запоминается.
+   * «Рабочее»: та же вещь перестаёт быть личной по происхождению, видимость «личное» остаётся — коллегам файл закрыт, компании
+   * нет (Т08.30). Обратно не меняется. Хоть один не ждёт ответа — answered, и ни один не меняется; чужой или нет такого — not-found.
+   */
+  answerOrigin(actor: JournalActor, ids: readonly string[], answer: OriginAnswer): Promise<FileResult<void>>;
   /** id пойманных: их байты лежат в папке карантина. */
   quarantinedIds(): Promise<string[]>;
   /**
@@ -198,6 +212,9 @@ interface FileRow {
   createdAt: Date;
   sealedKey: Buffer | null;
   nameSealed: Buffer | null;
+  /** Ключ файла, который автор назвал рабочим (5.15). */
+  plainKey: Buffer | null;
+  ask: boolean;
   open: boolean;
   /** Свой пойманный файл: видна только карточка. */
   caught: boolean;
@@ -275,7 +292,8 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     if (known.length === 0 || !isUuid(viewerId)) return [];
     const r = await q.query<FileRow>(
       `SELECT t."id", t."title", t."authorId", f."source", f."sizeBytes", f."mime", f."state", t."personalOrigin" AS "personal",
-              t."createdAt", f."sealedKey", f."nameSealed", ${opens('t', '$1', '$2')} AS "open",
+              t."createdAt", f."sealedKey", f."nameSealed", f."plainKey", ${opens('t', '$1', '$2')} AS "open",
+              (f."originAnswer" = 'ask' AND t."authorId" = $1) IS TRUE AS "ask",
               (SELECT ct."id" FROM "thing" ct WHERE ct."id" = f."chatId" AND ${opens('ct', '$1', '$2')}) AS "chatId",
               (t."authorId" = $1 AND f."state" = 'quarantined' AND t."deletedAt" IS NULL) AS "caught"
          FROM "file" f JOIN "thing" t ON t."id" = f."id"
@@ -296,6 +314,7 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     mime: r.mime,
     state: r.state,
     personal: r.personal,
+    ask: r.ask,
     createdAt: r.createdAt,
   });
 
@@ -304,7 +323,7 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     return openSealedNames(keys, viewerId, list.flatMap((r) => (r.nameSealed !== null ? [{ id: r.id, sealed: r.nameSealed }] : [])));
   }
 
-  /** Одна видимая строка: нет — not-found, только название — forbidden. */
+  /** Одна видимая строка: нет — not-found; только название — forbidden. */
   async function one(q: pg.Pool | pg.PoolClient, actor: JournalActor, id: string, lock = false): Promise<FileResult<FileRow>> {
     const [row] = await rows(q, actor.id, [id], lock);
     if (!row || row.caught) return { ok: false, error: 'not-found' };
@@ -331,7 +350,7 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     }
   }
 
-  async function record(action: 'file.uploaded' | 'file.downloaded' | 'file.deleted', actor: JournalActor, file: Omit<StoredFile, 'createdAt' | 'state'>): Promise<void> {
+  async function record(action: 'file.uploaded' | 'file.downloaded' | 'file.deleted', actor: JournalActor, file: Omit<StoredFile, 'createdAt' | 'state' | 'ask'>): Promise<void> {
     // Имя — только у неличного: у личного оно закрыто и от Мастера, который читает журнал (Т08.22, как название чата).
     const change: Record<string, FieldChange> = { mime: { after: file.mime }, sizeBytes: { after: file.sizeBytes } };
     if (!file.personal) change['title'] = { after: file.name };
@@ -373,6 +392,7 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       mime: stored.mime,
       state: 'checking',
       personal: false,
+      ask: false,
       createdAt,
     };
     await record('file.uploaded', actor, file);
@@ -426,9 +446,10 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
           await client.query('INSERT INTO "thing_access" ("thingId", "userId") SELECT $1, "userId" FROM "thing_access" WHERE "thingId" = $2', [ticket.id, chat.id]);
         }
         await client.query(
-          `INSERT INTO "file" ("id", "chatId", "source", "sizeBytes", "mime", "sealedKey", "nameSealed", "formatVersion", "typedAt")
-           VALUES ($1, $2, 'chat-upload', $3, $4, $5, $6, $7, now())`,
-          [ticket.id, chat.id, stored.sizeBytes, stored.mime, ticket.sealedKey, ticket.nameSealed, FILE_FORMAT_VERSION],
+          // Загруженное в личный чат: рабочее оно или нет, происхождение и тип не говорят — спросим (Т16.45).
+          `INSERT INTO "file" ("id", "chatId", "source", "sizeBytes", "mime", "sealedKey", "nameSealed", "formatVersion", "typedAt", "originAnswer")
+           VALUES ($1, $2, 'chat-upload', $3, $4, $5, $6, $7, now(), $8)`,
+          [ticket.id, chat.id, stored.sizeBytes, stored.mime, ticket.sealedKey, ticket.nameSealed, FILE_FORMAT_VERSION, chat.personal ? 'ask' : null],
         );
         const file: StoredFile = {
           id: ticket.id,
@@ -440,6 +461,7 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
           mime: stored.mime,
           state: 'checking',
           personal: chat.personal,
+          ask: chat.personal,
           createdAt,
         };
         await record('file.uploaded', actor, file);
@@ -459,8 +481,8 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     },
 
     async toCheck(id) {
-      const r = await pool.query<{ title: string; authorId: string; personal: boolean; sizeBytes: string; sealedKey: Buffer | null; nameSealed: Buffer | null }>(
-        `SELECT t."title", t."authorId", t."personalOrigin" AS "personal", f."sizeBytes", f."sealedKey", f."nameSealed"
+      const r = await pool.query<{ title: string; authorId: string; personal: boolean; sizeBytes: string; sealedKey: Buffer | null; nameSealed: Buffer | null; plainKey: Buffer | null }>(
+        `SELECT t."title", t."authorId", t."personalOrigin" AS "personal", f."sizeBytes", f."sealedKey", f."nameSealed", f."plainKey"
            FROM "file" f JOIN "thing" t ON t."id" = f."id"
           WHERE f."id" = $1 AND f."checkedAt" IS NULL AND f."state" <> 'quarantined' AND t."deletedAt" IS NULL`,
         [id],
@@ -468,7 +490,7 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       const row = r.rows[0];
       if (!row) return null;
       const base = { id, personal: row.personal, sizeBytes: Number(row.sizeBytes) };
-      if (row.sealedKey === null || row.nameSealed === null) return { ...base, name: row.title, key: null };
+      if (row.sealedKey === null || row.nameSealed === null) return { ...base, name: row.title, key: row.plainKey };
       if (!keys) throw new KeysUnavailableError('не подключено');
       const [key, name] = await keys.decryptPersonalMany(row.authorId, [new Uint8Array(row.sealedKey), new Uint8Array(row.nameSealed)]);
       return { ...base, name: String(JSON.parse(Buffer.from(name as Uint8Array).toString('utf8'))), key: Buffer.from(key as Uint8Array) };
@@ -541,6 +563,61 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       return new Map((await rows(pool, actor.id, [...new Set(ids)])).filter((r) => r.open || r.caught).map((r) => [r.id, r.state]));
     },
 
+    async asks(actor, ids) {
+      return new Set((await rows(pool, actor.id, [...new Set(ids)])).filter((r) => r.open && r.ask).map((r) => r.id));
+    },
+
+    async answerOrigin(actor, ids, answer) {
+      const wanted = [...new Set(ids.map((x) => x.toLowerCase()))].sort();
+      const NOT_FOUND = { ok: false, error: 'not-found' } as const;
+      const mine = (await rows(pool, actor.id, wanted)).filter((r) => r.open && r.authorId === actor.id && r.source === 'chat-upload');
+      if (wanted.length === 0 || mine.length !== wanted.length) return NOT_FOUND;
+      if (mine.some((r) => !r.ask)) return { ok: false, error: 'answered' };
+      // Ключи и имена — до транзакции: хранилище заперто — ничего не меняется.
+      const opened = new Map<string, { key: Buffer; name: string }>();
+      if (answer === 'work') {
+        const names = await namesOf(actor.id, mine);
+        if (!keys) throw new KeysUnavailableError('не подключено');
+        const plain = await keys.decryptPersonalMany(actor.id, mine.map((r) => new Uint8Array(r.sealedKey as Buffer)));
+        mine.forEach((r, i) => opened.set(r.id, { key: Buffer.from(plain[i] as Uint8Array), name: names.get(r.id) as string }));
+      }
+      return inTransaction(async (client): Promise<FileResult<void>> => {
+        await lockAccess(client, 'use');
+        const r = await client.query<{ id: string; mime: string }>(
+          `SELECT f."id", f."mime" FROM "file" f JOIN "thing" t ON t."id" = f."id"
+            WHERE f."id" = ANY($1::uuid[]) AND f."originAnswer" = 'ask' AND f."state" <> 'quarantined' AND t."deletedAt" IS NULL ORDER BY f."id" FOR UPDATE OF t, f`,
+          [wanted],
+        );
+        if (r.rows.length !== wanted.length) return { ok: false, error: 'answered' };
+        const access = await loadAccess(client, actor.id);
+        const tree = await loadTree(client, access);
+        // Компания получает файл с категориями, которые роль человека ставит загруженному (Т11.18).
+        const categoryIds = answer === 'work' ? await uploadCategories(client, access) : [];
+        for (const f of r.rows) {
+          await client.query('UPDATE "file" SET "originAnswer" = $2 WHERE "id" = $1', [f.id, answer]);
+          const own = opened.get(f.id);
+          if (own !== undefined) {
+            const { type, subtype } = await typeOfFile(client, f.mime, own.name);
+            await client.query('UPDATE "file" SET "plainKey" = $2, "sealedKey" = NULL, "nameSealed" = NULL WHERE "id" = $1', [f.id, own.key]);
+            await client.query(
+              `UPDATE "thing" SET "personalOrigin" = false, "visibility" = 'personal', "visibilityFrom" = NULL, "title" = $2, "type" = $3, "subtype" = $4 WHERE "id" = $1`,
+              [f.id, own.name, type, subtype],
+            );
+            await setCategories(client, f.id, categoryIds);
+            // Текст лежал шифротекстом: его извлекут заново, уже для общего поиска.
+            await client.query('DELETE FROM "file_text" WHERE "id" = $1', [f.id]);
+          }
+          await journal.record({
+            action: 'file.origin-answered',
+            person: person(actor),
+            object: { type: 'thing', id: f.id },
+            change: { origin: { after: answer }, ...(own !== undefined ? { categories: { after: journalNames(tree, categoryIds) } } : {}) },
+          });
+        }
+        return { ok: true, value: undefined };
+      });
+    },
+
     async quarantinedIds() {
       return (await pool.query<{ id: string }>(`SELECT "id" FROM "file" WHERE "state" = 'quarantined' ORDER BY "id"`)).rows.map((x) => x.id);
     },
@@ -557,7 +634,7 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       if (!r.ok) return r;
       const row = r.value;
       const file = toFile(row, (await namesOf(actor.id, [row])).get(row.id) ?? row.title);
-      if (row.sealedKey === null) return { ok: true, value: { file, key: null } };
+      if (row.sealedKey === null) return { ok: true, value: { file, key: row.plainKey } };
       if (!keys) throw new KeysUnavailableError('не подключено');
       return { ok: true, value: { file, key: Buffer.from(await keys.decryptPersonal(actor.id, new Uint8Array(row.sealedKey))) } };
     },
@@ -625,7 +702,7 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         opened = await keys.decryptPersonalMany(actor.id, sealed.map((r) => new Uint8Array(r.sealedKey as Buffer)));
       }
       const keyOf = new Map(sealed.map((r, i) => [r.id, Buffer.from(opened[i] as Uint8Array)]));
-      return new Map(list.map((r) => [r.id, { file: toFile(r, names.get(r.id) ?? r.title), key: keyOf.get(r.id) ?? null }]));
+      return new Map(list.map((r) => [r.id, { file: toFile(r, names.get(r.id) ?? r.title), key: keyOf.get(r.id) ?? r.plainKey }]));
     },
 
     async typeOld(signal) {

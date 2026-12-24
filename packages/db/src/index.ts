@@ -312,6 +312,8 @@ export {
   FILE_SOURCES,
   FILE_STATES,
   FILE_THREATS,
+  ORIGIN_ANSWERS,
+  type OriginAnswer,
   SEALED_FILE_NAME,
   cleanFileName,
   type FileAccess,

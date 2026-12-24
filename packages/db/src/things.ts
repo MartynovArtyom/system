@@ -321,7 +321,7 @@ function assignable(tree: CategoryTree, ids: readonly string[], kind: ThingKind,
   return null;
 }
 
-async function uploadCategories(q: pg.Pool | pg.PoolClient, access: Access): Promise<string[]> {
+export async function uploadCategories(q: pg.Pool | pg.PoolClient, access: Access): Promise<string[]> {
   if (access.roleId === null) return [];
   const r = await q.query<{ id: string }>('SELECT "categoryId" AS "id" FROM "role_upload_category" WHERE "roleId" = $1 ORDER BY 1', [access.roleId]);
   return r.rows.map((x) => x.id);

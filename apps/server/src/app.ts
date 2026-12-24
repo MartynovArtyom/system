@@ -743,7 +743,7 @@ export async function startServer(
       providerLimit,
       chats,
       notifications: createNotificationRoutes({ whoAmI: whoAmIFromSession(auth), notifications, limit: notificationsLimit }),
-      files: createFileRoutes({ whoAmI: whoAmIFromSession(auth), files: fileSeam, store: fileStore, onUploaded: uploadCheck.kick }),
+      files: createFileRoutes({ whoAmI: whoAmIFromSession(auth), files: fileSeam, store: fileStore, onUploaded: uploadCheck.kick, onWork: () => textWork.kick() }),
       base: createBaseRoutes({ whoAmI: whoAmIFromSession(auth), base, files: fileSeam, answersSaved: chats.answersSaved }),
       types: createTypeRoutes({ whoAmI: whoAmIFromSession(auth), types: db.openThingTypes(journal) }),
       installed: () => auth.hasMaster(),

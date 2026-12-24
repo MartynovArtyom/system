@@ -966,7 +966,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   });
 
   /** Сообщение для истории: у идущего ответа — свежий текст из памяти, а не из базы. */
-  function messageJson(m: ChatMessage, states: ReadonlyMap<string, OutwardState>, proposals: ReadonlyMap<string, readonly Proposal[]>, own: boolean, retryId: string | null) {
+  function messageJson(m: ChatMessage, states: ReadonlyMap<string, OutwardState>, proposals: ReadonlyMap<string, readonly Proposal[]>, own: boolean, retryId: string | null, asks: ReadonlySet<string>) {
     const run = runs.get(m.id);
     const all = run ? (run.finalParts ?? liveParts(run)) : m.parts;
     // Читающий по доступу видит сказанное и файлы, открытые ему самому. Работа инструментов и рассуждения могут нести
@@ -992,8 +992,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       // Пометка «проверяется» и сколько раз ответ переделан (Т07.44).
       checking: own && run !== undefined && beingChecked(run),
       redone: !own ? 0 : run ? run.redone : (m.outcome?.redone ?? 0),
-      // У файла — состояние для смотрящего (5.8); null — файл ему не открыт или удалён.
-      parts: parts.map((p) => (p.type === 'file' ? { ...p, state: states.get(p.fileId) ?? null } : p)),
+      // У файла — состояние для смотрящего (5.8); null — файл ему не открыт или удалён. ask — спросить автора, личный он или рабочий (5.15).
+      parts: parts.map((p) => (p.type === 'file' ? { ...p, state: states.get(p.fileId) ?? null, ...(asks.has(p.fileId) ? { ask: true } : {}) } : p)),
       position: run ? positionOf(run) : textOf(parts).length,
       provider: m.responder.provider,
       model: m.responder.model,
@@ -2697,9 +2697,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const states = attachedIds.length === 0 ? new Map<string, OutwardState>() : ((await options.files?.states(actor, attachedIds)) ?? new Map<string, OutwardState>());
       const maybe = canSend && page.messages.some((m) => m.role === 'agent' && retryable({ status: runs.get(m.id)?.status ?? m.status, outcome: m.outcome }, true));
       const retryId = maybe ? await retryIdOf(actor, chatId) : null;
+      const asks = attachedIds.length === 0 ? new Set<string>() : ((await options.files?.asks(actor, attachedIds)) ?? new Set<string>());
       const proposals = (await options.agentBase?.ofMessages(actor, page.messages.filter((m) => m.role === 'agent').map((m) => m.id))) ?? new Map<string, Proposal[]>();
       sendJson(res, 200, {
-        messages: page.messages.map((m) => messageJson(m, states, proposals, canSend, retryId)),
+        messages: page.messages.map((m) => messageJson(m, states, proposals, canSend, retryId, asks)),
         canSend,
         nextBefore: page.nextBefore,
         ...(page.nextAfter !== undefined ? { nextAfter: page.nextAfter } : {}),

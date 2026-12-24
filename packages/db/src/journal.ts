@@ -83,6 +83,7 @@ export const JOURNAL_ACTIONS = [
   'subtype.changed',
   'category.proposed',
   'category.proposal-declined',
+  'file.origin-answered',
 ] as const;
 export type JournalAction = (typeof JOURNAL_ACTIONS)[number];
 

@@ -72,6 +72,7 @@ export const JOURNAL_ACTIONS = [
   'subtype.changed',
   'category.proposed',
   'category.proposal-declined',
+  'file.origin-answered',
 ] as const;
 
 /**
@@ -184,6 +185,8 @@ export const JOURNAL_FIELDS = [
   'subtype',
   'en',
   'uk',
+  // Ответ «личное или рабочее» о файле (5.15).
+  'origin',
 ] as const;
 export const JOURNAL_VALUES = [
   'put',
@@ -255,6 +258,7 @@ export const JOURNAL_VALUES = [
   'macro',
   'archive',
   'virus',
+  'work',
 ] as const;
 export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection', 'llm-price', 'role', 'subtype'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */
