@@ -1,6 +1,6 @@
 /**
  * Словарь интерфейса: все строки только отсюда (решение тимлида по карточке 1.5),
- * чтобы язык и оформление (карточка 1.6) ничего не переписывали. Языки — EN и UK (два языка по умолчанию, решение Артёма 08.12).
+ * чтобы язык и оформление (карточка 1.6) ничего не переписывали. Языки — EN и UK (два языка по умолчанию, решение владельца 08.12).
  * Названия разделов рабочие, как в UX-документе.
  */
 export const LANGS = ['en', 'uk'] as const;
@@ -470,6 +470,8 @@ const dict = {
   'field.ref': { en: 'Record', uk: 'Запис' },
   'field.text': { en: 'Text', uk: 'Текст' },
   'field.when-to-use': { en: 'When to use', uk: 'Коли застосовувати' },
+  'field.version': { en: 'Version', uk: 'Версія' },
+  'field.restored-from': { en: 'Restored from version', uk: 'Відновлено з версії' },
   'field.prompt': { en: 'Agent instructions', uk: 'Інструкції агента' },
   'field.source': { en: 'Copied from agent', uk: 'Перенесено з агента' },
   'field.result': { en: 'Result', uk: 'Результат' },
