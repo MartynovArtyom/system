@@ -1,11 +1,12 @@
 // Узлы задач в чате (карточка 6.43; Т07.28, Т07.29, Т05.26) на настоящих PostgreSQL и OpenBao: шифр у личного чата, слова из
 // сообщения, версия, набор целиком, права, запертое хранилище. Нет docker — тест падает, а не пропускается.
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { openDatabase, PersonalClosedError, type ChatTask, type Chats, type Database, type PersonalKeys, type TaskRead, type Tasks } from './index.js';
+import { openDatabase, PersonalClosedError, type ChatTask, type Chats, type Database, type Memory, type PersonalKeys, type TaskRead, type Tasks } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
@@ -66,6 +67,7 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
   let keys: PersonalKeys;
   let chats: Chats;
   let tasks: Tasks;
+  let memory: Memory;
   let container = '';
   let address = '';
   let code = '';
@@ -101,6 +103,9 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
     const said = await chats.appendMessage(owner, chatId, { role: 'person', parts: [{ type: 'text', text }] });
     const answer = await chats.appendMessage(owner, chatId, { role: 'agent', status: 'streaming', parts: [] });
     if (!said.ok || !answer.ok) throw new Error('сообщение не записано');
+    // Ответ с записью, на что он опирался: ни на что (5.25). Без записи он закрыт всем, кроме спросившего.
+    expect(await memory.noteSources(owner, chatId, answer.value.id, 'line', [])).toBe(true);
+    expect(await memory.noteRequest(owner, answer.value.id, { held: [] })).toBe(true);
     return { messageId: said.value.id, answerId: answer.value.id };
   }
 
@@ -128,6 +133,7 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
     keys = db.openPersonalKeys(journal, { address });
     chats = db.openChats(journal, keys);
     tasks = db.openTasks(journal, keys);
+    memory = db.openMemory(journal, keys);
     master = await person('master@example.invalid');
     alice = await person('alice@example.invalid');
     bob = await person('bob@example.invalid');
@@ -268,7 +274,7 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
     expect(first).toMatchObject({ ok: true, value: { more: true } });
     if (!first.ok) return;
     expect([first.value.tasks.length, first.value.tasks[0]?.number, first.value.tasks.at(-1)?.number]).toEqual([50, 52, 3]);
-    expect(await tasks.finished(alice, chatId, 3)).toEqual({ ok: true, value: { tasks: [{ number: 2, deliverable: 'первая' }, { number: 1, deliverable: 'первая' }], more: false } });
+    expect(await tasks.finished(alice, chatId, 3)).toEqual({ ok: true, value: { tasks: [2, 1].map((number) => ({ number, deliverable: 'первая', written: [{ seq: 2, text: 'первая' }] })), more: false } });
     const one = await tasks.one(alice, chatId, 1);
     expect(one).toMatchObject({ ok: true, value: { number: 1, status: 'done', messages: [{ text: 'задача' }] } });
     expect(await tasks.change(alice, chatId, { ...t, seen: new Map([[1, 2]]), reading, changes: [{ op: 'fill', node: 'T1', deliverable: 'иначе' }] })).toMatchObject({ ok: true, value: [{ number: 1, status: 'filling' }] });
@@ -353,20 +359,22 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
     expect(await aims(bob)).toEqual([false, false, [['до файла', false], ['после файла', false]]]);
     // Источник, которого в базе уже нет, считается личным (5.16).
     const seq = await admin.query<{ seq: string }>('SELECT "seq" FROM "chat_message" WHERE "id" = $1', [after.answerId]);
-    await admin.query(`INSERT INTO "chat_source" ("chatId", "kind", "sourceId", "via", "fromSeq") VALUES ($1, 'file', gen_random_uuid(), 'read', $2)`, [chatId, seq.rows[0]?.seq]);
+    const lost = randomUUID();
+    await admin.query(`INSERT INTO "chat_source" ("chatId", "kind", "sourceId", "via", "fromSeq") VALUES ($1, 'file', $3, 'read', $2)`, [chatId, seq.rows[0]?.seq, lost]);
+    await admin.query(`INSERT INTO "chat_answer_source" ("messageId", "kind", "sourceId", "via") VALUES ($1, 'file', $2, 'read')`, [after.answerId, lost]);
     expect(await aims(bob)).toEqual([false, false, [['до файла', false], [null, true]]]);
     expect(await aims(alice)).toEqual([false, true, [['до файла', false], ['после файла', false]]]);
     // Правка владельца закрытое не открывает; чужой не правит.
     expect(await tasks.edit(alice, chatId, 2, 1, [{ op: 'set', path: '', aim: 'после файла, поправлено' }])).toMatchObject({ ok: true });
     expect((await aims(bob))[2]).toEqual([['до файла', false], [null, true]]);
     expect(await tasks.edit(bob, chatId, 1, 1, [{ op: 'set', path: '', aim: 'x' }])).toEqual({ ok: false, error: 'not-found' });
-    // Опору не проверить — закрыт весь план, владельцу он виден.
+    // Опору не проверить — закрыт весь план, и спросившему: доступ к опоре могли забрать и у него (5.25).
     await admin.query('ALTER TABLE "chat_source" RENAME TO "chat_source_off"');
     const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
       expect(await tasks.view(bob, chatId)).toEqual({ ok: true, value: { tasks: [], finished: [], more: false, canEdit: false, closed: true } });
       expect(await tasks.viewOne(bob, chatId, 1)).toEqual({ ok: true, value: null, canEdit: false });
-      expect((await aims(alice))[2]).toHaveLength(2);
+      expect(await tasks.view(alice, chatId)).toMatchObject({ ok: true, value: { tasks: [], closed: true } });
     } finally {
       log.mockRestore();
       await admin.query('ALTER TABLE "chat_source_off" RENAME TO "chat_source"');

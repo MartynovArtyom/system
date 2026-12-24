@@ -74,6 +74,8 @@ export const JOURNAL_ACTIONS = [
   'category.proposal-declined',
   'chat.shared',
   'chat.made-personal',
+  'chat.answer-opened',
+  'chat.answer-closed',
   'file.origin-answered',
 ] as const;
 
@@ -193,6 +195,7 @@ export const JOURNAL_FIELDS = [
   'accesses',
   'history',
   'hide',
+  'answers',
   'origin',
 ] as const;
 export const JOURNAL_VALUES = [

@@ -56,25 +56,43 @@ export interface TaskView extends ViewFields {
   readonly aim: string | null;
 }
 
-/** Кто смотрит. Владелец видит всё. */
+/** Кто смотрит. */
 export interface TaskReader {
   readonly owner: boolean;
   /** С какого сообщения чат ему открыт (Т05.34). */
   readonly readsFrom: number;
-  /** Номер ответа, с которого поле могло опереться на закрытое (5.16); null — такого нет. */
-  readonly closedFrom: number | null;
+  /** Номера ответов, закрытых читателю (5.25): закрыты и поля, записанные в них. */
+  readonly shut: ReadonlySet<number>;
 }
 
 /** Файлы, названные в узлах: имя и личный ли. Нет в карте — файла больше нет. */
 export type MaterialFiles = ReadonlyMap<string, { readonly name: string; readonly personal: boolean }>;
 
-/** Закрыто ли поле: записано в ответе, который мог опереться на закрытое. Не известно, в каком, — закрыто; слова человека — нет. */
-function isClosed(node: TaskItem | TaskDoc, field: TaskField, reader: TaskReader): boolean {
+/** Закрыто ли поле: записано в закрытом ответе. Не известно, в каком, — закрыто; слова человека — нет. */
+function isClosed(node: TaskItem | TaskDoc, field: TaskField, { shut }: Pick<TaskReader, 'shut'>): boolean {
   const value = (node as Partial<TaskDoc>)[field] ?? null;
-  if (reader.owner || reader.closedFrom === null || value === null) return false;
+  if (shut.size === 0 || value === null) return false;
   if (field === 'doneWhen' && value === DEFAULT_DONE_WHEN) return false;
   const seq = node.writtenIn[field];
-  return seq === undefined ? !(node.byPerson ?? []).includes(field) : seq >= reader.closedFrom;
+  return seq === undefined ? !(node.byPerson ?? []).includes(field) : shut.has(seq);
+}
+
+/** Что модель видит на месте поля, которое закрыто и самому спросившему: доступ к опоре ответа у него забрали (5.25, Т05.48). */
+export const CLOSED_FIELD = '(closed: the person no longer has access to what this was based on)';
+
+/** Узел для запроса к модели без закрытого спросившему. */
+export function withoutClosed(doc: TaskDoc, shut: ReadonlySet<number>): TaskDoc {
+  if (shut.size === 0) return doc;
+  const fields = <T extends TaskItem>(node: T): T => {
+    const at = (f: TaskField): boolean => isClosed(node, f, { shut });
+    const hide = (f: 'deliverable' | 'doneWhen' | 'result' | 'decision'): string | null => (at(f) ? CLOSED_FIELD : node[f]);
+    return { ...node, deliverable: hide('deliverable'), doneWhen: hide('doneWhen'), result: hide('result'), decision: hide('decision'), items: node.items.map((i) => fields(i)) };
+  };
+  return {
+    ...fields(doc),
+    aim: isClosed(doc, 'aim', { shut }) ? CLOSED_FIELD : doc.aim,
+    given: { ...doc.given, materials: doc.given.materials.map((m) => (shut.has(m.writtenIn) ? { ...m, scope: CLOSED_FIELD } : m)) },
+  };
 }
 
 function fields(node: TaskItem | TaskDoc, names: readonly ShownField[], prefix: string, reader: TaskReader): ViewFields {
@@ -99,7 +117,7 @@ function fields(node: TaskItem | TaskDoc, names: readonly ShownField[], prefix: 
 function material(m: TaskMaterial, reader: TaskReader, files: MaterialFiles): MaterialView {
   const file = files.get(m.fileId);
   // Файла нет — личный ли он, уже не узнать: чужому закрыто.
-  if (!reader.owner && (file === undefined || file.personal || (reader.closedFrom !== null && m.writtenIn >= reader.closedFrom))) return { closed: true };
+  if (reader.shut.has(m.writtenIn) || (!reader.owner && (file === undefined || file.personal))) return { closed: true };
   const read = m.read === undefined ? null : 'whole' in m.read ? ('all' as const) : { done: m.read.spans.reduce((n, [a, b]) => n + b - a, 0), total: m.read.total };
   return { closed: false, fileId: m.fileId, name: file?.name ?? null, scope: m.scope, need: m.need ?? null, read };
 }

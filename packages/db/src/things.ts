@@ -220,7 +220,12 @@ export function cleanIds(v: unknown): string[] | null {
  * открывает никто (Т17.20); файл, который ещё проверяется, открывает только автор (Т17.14).
  */
 export function opens(t: string, viewer: string, master: string): string {
-  return `(${t}."deletedAt" IS NULL AND NOT EXISTS (
+  return `(${t}."deletedAt" IS NULL AND ${opensKept(t, viewer, master)})`;
+}
+
+/** То же, будто вещь не в корзине: удаление файла не закрывает ответ по нему тому, кто файл открывал (5.25). */
+export function opensKept(t: string, viewer: string, master: string): string {
+  return `(NOT EXISTS (
     SELECT 1 FROM "file" nr WHERE nr."id" = ${t}."id" AND nr."state" <> 'ready'
       AND (nr."state" = 'quarantined' OR ${t}."authorId" <> ${viewer})
   ) AND (

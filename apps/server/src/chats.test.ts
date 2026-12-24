@@ -17,10 +17,13 @@ import {
   editToChanges,
   namedTasks,
   viewTask,
+  type AnswerRequest,
+  type Forbidden,
   PersonalClosedError,
   TaskRefused,
   untilAccepted,
   withRead,
+  writingsOf,
   type ChatTask,
   type TaskChange,
   type TaskDoc,
@@ -363,6 +366,15 @@ class FakeStore implements Chats {
     const m = this.messages.find((x) => x.id === messageId && x.chatId === chatId && this.chatOf(actor, chatId));
     return m ? okv(m) : fail('not-found');
   }
+  disclosed: unknown[] = [];
+  async openAnswer(actor: ChatActor, chatId: string, messageId: string, scope: string) {
+    this.disclosed.push(['open', actor.id, chatId, messageId, scope]);
+    return messageId === 'hidden' ? fail('hidden-source') : okv({ answers: 2 });
+  }
+  async closeAnswer(actor: ChatActor, chatId: string, messageId: string, scope: string) {
+    this.disclosed.push(['close', actor.id, chatId, messageId, scope]);
+    return okv({ answers: 1 });
+  }
   async interruptStreaming(): Promise<number> {
     let n = 0;
     this.messages = this.messages.map((m) => (m.status === 'streaming' ? (n++, { ...m, status: 'error' as const, errorReason: 'interrupted' as const }) : m));
@@ -529,6 +541,8 @@ const get = (who: string | null, path: string, at = base): Promise<Response> => 
 const post = (who: string | null, path: string, body: unknown = {}, at = base): Promise<Response> =>
   fetch(at + path, { method: 'POST', body: JSON.stringify(body), headers: { ...cookie(who), origin: at, 'Content-Type': 'application/json' } });
 
+const del = (who: string | null, path: string): Promise<Response> => fetch(base + path, { method: 'DELETE', headers: { ...cookie(who), origin: base } });
+
 async function newChat(who = ALICE): Promise<string> {
   const r = await post(who, '/api/chats', {});
   expect(r.status).toBe(201);
@@ -573,6 +587,23 @@ async function readAll(chatId: string, messageId: string, who = ALICE): Promise<
     if (u.status !== 'streaming') return { text, last: u, calls };
   }
 }
+
+describe('раскрытие закрытого ответа (5.25, Т05.15, Т05.47)', () => {
+  it('один или следующие, раскрыть и закрыть обратно; негодное — 400, скрытая вещь — 409, без входа — 401', async () => {
+    store.disclosed = [];
+    const at = '/api/chats/c1/messages/m1/open';
+    expect(await (await post(ALICE, at)).json()).toEqual({ answers: 2 });
+    expect(await (await post(ALICE, at, { scope: 'following' })).json()).toEqual({ answers: 2 });
+    expect(await (await del(ALICE, at)).json()).toEqual({ answers: 1 });
+    expect((await del(ALICE, `${at}?scope=following`)).status).toBe(200);
+    expect(store.disclosed).toEqual([['open', 'alice', 'c1', 'm1', 'one'], ['open', 'alice', 'c1', 'm1', 'following'], ['close', 'alice', 'c1', 'm1', 'one'], ['close', 'alice', 'c1', 'm1', 'following']]);
+    for (const r of [await post(ALICE, at, { scope: 'all' }), await del(ALICE, `${at}?scope=all`)]) expect(r.status).toBe(400);
+    const hidden = await post(ALICE, '/api/chats/c1/messages/hidden/open');
+    expect([hidden.status, await hidden.json()]).toEqual([409, { error: 'hidden-source' }]);
+    expect([(await post(null, at)).status, (await del(null, at)).status, (await get(ALICE, at)).status]).toEqual([401, 401, 405]);
+    expect(store.disclosed).toHaveLength(5);
+  });
+});
 
 describe('чат: вход, наличие шва, методы', () => {
   it('без входа — 401 not-signed-in на все адреса', async () => {
@@ -1734,7 +1765,7 @@ class FakeMemory implements Memory {
   candidates: IndexCandidate[] = [];
   records = new Map<string, MemoryRecord>();
   reads: { reader: MemoryReader; ref: string }[] = [];
-  puts: { chatId: string; uptoSeq: number; text: string }[] = [];
+  puts: { chatId: string; uptoSeq: number; text: string; omitted?: readonly number[] }[] = [];
   candidateCalls = 0;
   async getSummary(_actor: JournalActor, chatId: string): Promise<MemoryResult<ChatSummary | null>> {
     return { ok: true, value: this.summaries.get(chatId) ?? null };
@@ -1742,13 +1773,13 @@ class FakeMemory implements Memory {
   async putSummary(
     _actor: JournalActor,
     chatId: string,
-    input: { uptoSeq: number; text: string; responder: SummaryResponder },
+    input: { uptoSeq: number; text: string; responder: SummaryResponder; omitted?: readonly number[] },
   ): Promise<MemoryResult<ChatSummary>> {
     const prev = this.summaries.get(chatId);
     if (prev && prev.uptoSeq > input.uptoSeq) return { ok: false, error: 'bad-summary' };
-    const v: ChatSummary = { chatId, uptoSeq: input.uptoSeq, text: input.text, responder: input.responder, updatedAt: new Date().toISOString() };
+    const v: ChatSummary = { chatId, uptoSeq: input.uptoSeq, text: input.text, omitted: input.omitted ?? [], responder: input.responder, updatedAt: new Date().toISOString() };
     this.summaries.set(chatId, v);
-    this.puts.push({ chatId, uptoSeq: input.uptoSeq, text: input.text });
+    this.puts.push({ chatId, uptoSeq: input.uptoSeq, text: input.text, ...(input.omitted?.length ? { omitted: input.omitted } : {}) });
     return { ok: true, value: v };
   }
   async indexCandidates(): Promise<IndexCandidate[]> {
@@ -1767,6 +1798,21 @@ class FakeMemory implements Memory {
   }
   noted: { chatId: string; messageId: string; via: string; refs: readonly string[]; requests: number }[] = [];
   noteFails = false;
+  closed: Forbidden | null = null;
+  async forbidden(): Promise<Forbidden | null> {
+    return this.closed;
+  }
+  readonly requests: { messageId: string; request: AnswerRequest }[] = [];
+  async noteRequest(_actor: ChatActor, messageId: string, request: AnswerRequest): Promise<boolean> {
+    this.requests.push({ messageId, request });
+    return true;
+  }
+  readonly checked: { messageId: string; used: string[] }[] = [];
+  checkFails = false;
+  async endCheck(_actor: ChatActor, messageId: string, used: readonly { id: string }[]): Promise<boolean> {
+    this.checked.push({ messageId, used: used.map((x) => x.id) });
+    return !this.checkFails;
+  }
   async noteSources(_actor: JournalActor, chatId: string, messageId: string, via: string, refs: readonly string[]): Promise<boolean> {
     this.noted.push({ chatId, messageId, via, refs, requests: models.requests.length });
     return !this.noteFails;
@@ -2178,7 +2224,34 @@ describe('память чата: индекс и инструмент get_record
     const at = { chatId, messageId: sent.agent.id };
     // Записи T2 нет — модель её не получила, источника нет.
     expect(memory.noted).toEqual([{ ...at, via: 'line', refs: [T1], requests: 0 }, { ...at, via: 'line', refs: [T1], requests: 1 }]);
+    // Прежних сообщений в запросе нет; у второго ответа — оба прежних (Т05.50).
+    expect(memory.requests).toEqual([{ messageId: sent.agent.id, request: { held: [], check: false } }]);
+    const next = await send(chatId, 'А срок?');
+    await readAll(chatId, next.agent.id);
+    expect(memory.requests.at(-1)).toEqual({ messageId: next.agent.id, request: { held: [[1, 1], [2, 2]], check: false } });
     expect(allText(must(models.requests[1]))).toContain('сумма 42 000');
+  });
+
+  it('закрытое кому-то из читателей: ответ сверяется с тем, что было в запросе; совпало — назван источник; закрытого нет — сверки нет (5.25, Т05.46)', async () => {
+    const chatId = await claudeChat();
+    models.scripts = [answer('Фонд отдела составил 1 240 000 гривен, у Петренко 86 000.'), answer('Готово: список задач на пятницу.'), answer('Напоминаю: 1 240 000.'), answer('По бумаге «Ведомость отдела.txt» всё верно.')];
+    const first = await send(chatId, 'Посчитай фонд');
+    await readAll(chatId, first.agent.id);
+    expect(memory.checked).toEqual([]);
+    memory.closed = { sources: [{ kind: 'file', id: 'f-1', title: 'Ведомость отдела.txt' }, { kind: 'unknown', id: 'u-1', title: null }], answers: [{ id: first.agent.id, seq: first.agent.seq, sources: ['f-1'] }] };
+    const sentTo: string[] = [];
+    for (const q of ['Что в пятницу?', 'Напомни', 'Всё сошлось?']) {
+      const s = await send(chatId, q);
+      await readAll(chatId, s.agent.id);
+      sentTo.push(s.agent.id);
+    }
+    await chats.idle();
+    expect(memory.requests.slice(1).map((r) => r.request.check)).toEqual([true, true, true]);
+    expect(memory.checked).toEqual([{ messageId: sentTo[0], used: [] }, { messageId: sentTo[1], used: ['f-1'] }, { messageId: sentTo[2], used: ['f-1'] }]);
+    // Название закрытого нужно только сверке: ни в одном запросе к модели и ни в одном сообщении, кроме ответа, где его назвала модель.
+    expect(models.requests).toHaveLength(4);
+    expect(JSON.stringify(models.requests)).not.toContain('Ведомость отдела');
+    expect(JSON.stringify((await listed(chatId)).filter((m) => m.id !== sentTo[2]))).not.toContain('Ведомость отдела');
   });
 
   it('опора не записалась — запрос к модели не уходит; прочитанное инструментом модель не получает (5.16)', async () => {
@@ -2407,6 +2480,26 @@ describe('память чата: пересказ длинного чата (Т0
     expect(must(memory.puts[0]).uptoSeq).toBeGreaterThan(2);
     expect(must(memory.summaries.get(chatId)).text).toBe('Новый пересказ: ZEBRA-17 и всё до окна.');
     expect(models.recorded.filter((e) => e.messageId === sent.agent.id)).toHaveLength(2);
+  });
+
+  it('чего в пересказе нет — закрытых ответов и скрытых вовсе, — записано с ним, и во втором куске прежние номера целы (#393)', async () => {
+    const chatId = await claudeChat();
+    await seedLong(chatId, 30, 3_000, 'кодовое слово ZEBRA-17');
+    await memory.putSummary(ALICE_ACTOR, chatId, { uptoSeq: 5, text: 'Старый пересказ.', omitted: [2], responder: { connectionId: 'conn-b', provider: 'anthropic', model: 'model-b' } });
+    memory.puts = [];
+    const read = store.readMessages.bind(store);
+    store.readMessages = async (...a) => {
+      const r = await read(...a);
+      if (!r.ok) return r;
+      return { ok: true, value: { ...r.value, messages: r.value.messages.filter((m) => m.seq !== 8).map((m) => (m.seq === 6 ? { ...m, parts: [], closed: true as const } : m)) } };
+    };
+    models.scripts = [answer('Ответ.'), answer('Новый пересказ.')];
+    const sent = await send(chatId, 'Вопрос?');
+    await readAll(chatId, sent.agent.id);
+    await chats.idle();
+    expect(memory.puts).toMatchObject([{ omitted: [2, 6, 8] }]);
+    const { request } = must(memory.requests.find((x) => x.messageId === sent.agent.id));
+    expect(request.held.slice(0, 2)).toEqual([[1, 1], [3, 5]]);
   });
 
   it('пересказ готов — ответ идёт сразу с ним, без запроса пересказа', async () => {
@@ -3367,7 +3460,7 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
         }),
       }));
 
-  const OWNER = { owner: true, readsFrom: 1, closedFrom: null };
+  const OWNER = { owner: true, readsFrom: 1, shut: new Set<number>() };
   const show = (t: ChatTask) => viewTask(t, OWNER, new Map());
   const tasks: Tasks = {
     async view(actor, chatId, below) {
@@ -3397,7 +3490,7 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
     },
     async finished(_actor, chatId, below) {
       const done = view(chatId).filter((t) => t.status === 'done' && (below === undefined || t.number < below)).reverse();
-      return { ok: true, value: { tasks: done.slice(0, 1).map((t) => ({ number: t.number, deliverable: t.doc.deliverable ?? '' })), more: done.length > 1 } };
+      return { ok: true, value: { tasks: done.slice(0, 1).map((t) => ({ number: t.number, deliverable: t.doc.deliverable ?? '', written: writingsOf(t.doc).filter((w) => w.text === t.doc.deliverable) })), more: done.length > 1 } };
     },
     async one(_actor, chatId, number, answerId) {
       return { ok: true, value: view(chatId, [number], answerId)[0] ?? null };
@@ -3506,6 +3599,32 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
     expect(m.parts).toContainEqual({ type: 'tool-result', callId: expect.any(String), isError: false, parts: [{ type: 'text', text: 'saved: T1 [awaiting-ok]' }] });
     // Модели в том же ответе — узел целиком.
     expect(results(must(models.requests[1]))[0]?.[1]).toContain('Plan:\n- T1.1');
+  });
+
+  it('записанное в задаче прежним ответом — опора нового: из запроса и из показанного инструментом; закрытое в задаче сверяется (5.25, Т05.46, Т05.50)', async () => {
+    await new Promise<void>((r) => server.close(() => r()));
+    const notes = new FakeMemory();
+    chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, tasks, memory: notes, pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
+    server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const chatId = await claudeChat();
+    models.scripts = [use(taskCall(OPEN)), answer('Записал.')];
+    await ask(chatId, 'x');
+    const doc = must(kept.get(chatId)?.get(1)).doc;
+    // Ответы 70–72 давно не в окне истории: их текст модель видит только в задачах.
+    const at = (seq: number, status: TaskDoc['status'], deliverable: string): TaskDoc => ({ ...doc, status, deliverable, writtenIn: { aim: 72, deliverable: seq } });
+    kept.set(chatId, new Map([[1, { version: 1, doc: at(70, 'done', 'смета на 5 512 300') }], [2, { version: 1, doc: at(71, 'done', 'вторая') }], [3, { version: 1, doc: at(70, 'filling', 'третья') }]]));
+    notes.closed = { sources: [{ kind: 'file', id: 'f-1', title: null }], answers: [{ id: 'm-70', seq: 70, sources: ['f-1'] }] };
+    notes.requests.length = 0;
+    models.scripts = [use(taskCall({ op: 'show', node: 'T1' })), answer('Там было 5 512 300.')];
+    const m = await ask(chatId, 'что в первой?');
+    expect(notes.requests).toEqual([
+      // Готовая T2 — одной строкой: из её ответов в запросе только 71.
+      { messageId: m.id, request: { held: [[1, 1], [2, 2], [71, 71], [72, 72], [70, 70]], check: true } },
+      { messageId: m.id, request: { held: [[72, 72], [70, 70]] } },
+    ]);
+    expect(notes.checked).toEqual([{ messageId: m.id, used: ['f-1'] }]);
   });
 
   it('действие без задачи «в работе» отклонено и не выполнено; с ней — выполнено в том же ответе', async () => {
@@ -3803,7 +3922,7 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
       personalOf: async () => new Set(),
       checked: async () => undefined,
     };
-    async function start(extra: { answerChecks?: AnswerCheck[]; showDrafts?: boolean; notifications?: Notifications; now?: () => number } = {}): Promise<void> {
+    async function start(extra: { answerChecks?: AnswerCheck[]; showDrafts?: boolean; notifications?: Notifications; now?: () => number; memory?: Memory; tasks?: undefined } = {}): Promise<void> {
       await new Promise<void>((r) => server.close(() => r()));
       chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, tasks, files, pollWaitMs: POLL_MS, flushMs: FLUSH_MS, ...extra });
       server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
@@ -4212,6 +4331,22 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
         expect(await store.listAgents(ALICE_ACTOR)).toHaveLength(agentsBefore);
         expect(must(seen.at(-1))).toContain('create_agent');
         expect(kept.get(chatId)?.get(1)?.doc.status).toBe('done');
+      });
+
+      it('названо сделанное прежним ответом — он в опоре нового (5.25, Т05.50); ничего не сделал — нет', async () => {
+        const recorded = new FakeMemory();
+        await start({ answerChecks: [once('no-foo', 'foo')], memory: recorded, tasks: undefined });
+        const chatId = await claudeChat();
+        const make: MessagePart = { type: 'tool-call', id: 'm-once', name: 'create_agent', args: { name: 'Помощник', prompt: 'Помогай.' } };
+        const heldOf = (id: string) => must(recorded.requests.find((r) => r.messageId === id)).request.held;
+        models.scripts = [answer('foo'), answer('foo'), answer('foo')];
+        const first = await put(chatId, 'x', []);
+        models.scripts = [use(make), answer('foo'), answer('foo'), answer('foo')];
+        const second = await again(chatId, first.id, 'x');
+        expect(heldOf(second.agent.id)).toEqual([]);
+        models.scripts = [answer('хорошо')];
+        const third = await again(chatId, second.agent.id, 'x');
+        expect(heldOf(third.agent.id)).toEqual([[4, 4]]);
       });
 
       it('длинные данные сделанного: модели — первые 300 знаков, сверяются целиком', async () => {

@@ -457,26 +457,26 @@ describe.skipIf(url === '')('память чата на настоящих Postg
       expect(await from(chat)).toBe(a.seq);
     });
 
-    it('из другого чата переходят все его источники, и дальше по цепочке; строкой индекса — как строка; вещь не файл — не источник', async () => {
+    it('из другого чата переходят все его источники, и дальше по цепочке; строкой индекса — как строка; прочитанная вещь не файл — как файл', async () => {
       const [a, b, c] = [await newChat(alice, {}), await newChat(alice, {}), await newChat(alice, {})];
       const f = await file(alice, a);
       const note = await thing(alice, 'заметка', 'personal');
       await memory.noteSources(alice, a, (await answered(alice, a)).id, 'line', []);
       const inB = await answered(alice, b);
       await memory.noteSources(alice, b, inB.id, 'read', [`chat:${a}`, `thing:${note}`, `chat:${b}`, 'мусор']);
-      expect(await sources(b)).toEqual([`chat:${a} read ${inB.seq}`, `file:${f} read ${inB.seq}`].sort());
+      expect(await sources(b)).toEqual([`chat:${a} read ${inB.seq}`, `file:${f} read ${inB.seq}`, `file:${note} read ${inB.seq}`].sort());
       const inC = await answered(alice, c);
       await memory.noteSources(alice, c, inC.id, 'line', [`chat:${b}`]);
-      expect(await sources(c)).toEqual([`chat:${a} line ${inC.seq}`, `chat:${b} line ${inC.seq}`, `file:${f} line ${inC.seq}`].sort());
+      expect(await sources(c)).toEqual([`chat:${a} line ${inC.seq}`, `chat:${b} line ${inC.seq}`, `file:${f} line ${inC.seq}`, `file:${note} line ${inC.seq}`].sort());
       // Чат удалён — прочитанное из него осталось.
       await admin.query('DELETE FROM "chat" WHERE "id" = $1', [b]);
-      expect(await sources(c)).toHaveLength(3);
+      expect(await sources(c)).toHaveLength(4);
     });
 
     it('ответы без записи: им приписаны личные файлы владельца, что уже были; ответы раньше первого файла открыты; следующая запись это закрепляет', async () => {
       const eve = await person('eve@example.invalid');
       const [chat, plain] = [await newChat(eve, {}), await newChat(eve, { title: 'Общий', personal: false })];
-      await answered(eve, plain);
+      const first = await answered(eve, plain);
       const early = await answered(eve, chat);
       const f = await file(eve, null);
       await file(bob, null);
@@ -484,8 +484,8 @@ describe.skipIf(url === '')('память чата на настоящих Postg
       const late = await answered(eve, chat);
       const expected = [`file:${f} read ${late.seq}`, `unknown:${chat} read ${early.seq}`].sort();
       expect([await sources(chat), await from(chat)]).toEqual([expected, late.seq]);
-      // Неличному чату личное не отдаётся: приписывать нечего.
-      expect(await sources(plain)).toEqual([]);
+      // Неличному чату личное не отдаётся: личных файлов ему не приписано, но что у него было, неизвестно (5.25).
+      expect([await sources(plain), await from(plain)]).toEqual([[`unknown:${plain} read ${first.seq}`], null]);
       const next = await answered(eve, chat);
       await memory.noteSources(eve, chat, next.id, 'line', []);
       expect(await sources(chat)).toEqual(expected);

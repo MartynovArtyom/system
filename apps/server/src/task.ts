@@ -1,7 +1,7 @@
 // Инструмент task (карточка 6.43; Т07.22–Т07.29; договор #315 7980874309, решения 7980895738 и 7980951000): модель ведёт
 // узел задачи, Система проверяет порядок полей и переходы (правила — packages/db/src/task-rules.ts) и отвечает, что не так.
 // Здесь же — вид узла в запросе к модели и запрет создавать, менять и отправлять, пока задача не «в работе».
-import { closedItem, currentPath, describeRead, doneItems, duringAnswer, mayAct, namedTasks, parseTaskRef, samePlan, TASK_LIMITS, type ChatTask, type JournalActor, type TaskItem, type TaskRead, type PersonField, type TaskRefusal, type Tasks } from '@system/db';
+import { closedItem, currentPath, describeRead, doneItems, duringAnswer, mayAct, namedTasks, parseTaskRef, samePlan, TASK_LIMITS, writingsOf, type ChatTask, type JournalActor, type TaskItem, type TaskRead, type PersonField, type TaskRefusal, type Tasks, type TaskWriting } from '@system/db';
 import type { ToolSpec } from '@system/models';
 
 export const TASK = 'task';
@@ -194,6 +194,10 @@ export function renderTasks(tasks: readonly ChatTask[], escape: Escape): string 
     .join('\n\n');
 }
 
+/** Записанное моделью, что показывает renderTasks: из какого оно ответа (5.25, Т05.50). */
+export const shownWritings = (tasks: readonly ChatTask[]): TaskWriting[] =>
+  tasks.flatMap((t) => (t.status === 'done' ? writingsOf({ ...t.doc, aim: null, doneWhen: null, result: null, decision: null, items: [], given: { ...t.doc.given, materials: [] } }) : writingsOf(t.doc)));
+
 /** Что модель видела в этом ответе: версии задач и сами задачи — для запрета действий. */
 export interface TaskSight {
   readonly seen: Map<number, number>;
@@ -246,6 +250,8 @@ export interface TaskToolResult {
   readonly text: string;
   readonly kept: string;
   readonly isError: boolean;
+  /** Записанное в задачах, которое пришло с этим результатом (5.25). */
+  readonly written?: readonly TaskWriting[];
 }
 
 const refusal = (text: string): TaskToolResult => ({ text, kept: text, isError: true });
@@ -265,13 +271,13 @@ async function lookUp(call: TaskCall, changes: unknown): Promise<TaskToolResult 
     const kept = `finished tasks: ${r.value.tasks.length}`;
     const lines = r.value.tasks.map((t) => doneLine(t.number, t.deliverable, call.escape));
     const more = r.value.more ? [`There are older ones: list with node T${r.value.tasks.at(-1)?.number ?? 1}.`] : [];
-    return { text: [kept, ...lines, ...more].join('\n'), kept, isError: false };
+    return { text: [kept, ...lines, ...more].join('\n'), kept, isError: false, written: r.value.tasks.flatMap((t) => t.written) };
   }
   const r = await call.tasks.one(call.actor, call.chatId, (ref as { number: number }).number, call.answerId);
   if (!r.ok) return refusal(NOT_HERE);
   if (r.value === null) return refusal(`refused: ${REFUSALS['unknown-node']}.`);
   look(call.sight, r.value);
-  return { text: renderTask(r.value, call.escape), kept: `shown: T${r.value.number} [${r.value.status}]`, isError: false };
+  return { text: renderTask(r.value, call.escape), kept: `shown: T${r.value.number} [${r.value.status}]`, isError: false, written: writingsOf(r.value.doc) };
 }
 
 export async function runTask(call: TaskCall, args: Readonly<Record<string, unknown>>): Promise<TaskToolResult> {
@@ -282,12 +288,12 @@ export async function runTask(call: TaskCall, args: Readonly<Record<string, unkn
     call.sight.unopened = null;
     for (const t of r.value) look(call.sight, t);
     const kept = `saved: ${r.value.map((t) => `T${t.number} [${t.status}]`).join(', ')}`;
-    return { text: `${kept}\n\n${r.value.map((t) => renderTask(t, call.escape)).join('\n\n')}`, kept, isError: false };
+    return { text: `${kept}\n\n${r.value.map((t) => renderTask(t, call.escape)).join('\n\n')}`, kept, isError: false, written: r.value.flatMap((t) => writingsOf(t.doc)) };
   }
   if (r.error === 'changed') {
     for (const t of r.value) look(call.sight, t);
     const kept = 'refused: the task has changed since you last saw it. Nothing was changed.';
-    return { text: `${kept} This is how it is now:\n\n${r.value.map((t) => renderTask(t, call.escape)).join('\n\n')}`, kept, isError: true };
+    return { text: `${kept} This is how it is now:\n\n${r.value.map((t) => renderTask(t, call.escape)).join('\n\n')}`, kept, isError: true, written: r.value.flatMap((t) => writingsOf(t.doc)) };
   }
   if (r.error === 'refused') {
     if (r.code === 'not-read') {
