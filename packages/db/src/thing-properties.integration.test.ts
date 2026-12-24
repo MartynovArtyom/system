@@ -83,7 +83,7 @@ describe.skipIf(url === '')('свойства вещи на настоящем P
   }
   /** Вещь Анны с этими категориями: ставит их Мастер. */
   async function thing(categoryIds: string[] = [], sharedWith: Person[] = [], visibility?: string): Promise<string> {
-    const t = await good(things.create(ann, { kind: 'artifact', title: 'Прайс', ...(visibility === undefined ? {} : { visibility }) }));
+    const t = await good(things.create(ann, { kind: 'project', title: 'Прайс', ...(visibility === undefined ? {} : { visibility }) }));
     if (categoryIds.length > 0) await good(things.update(master, t.id, { categoryIds }));
     for (const p of sharedWith) await good(things.share(ann, t.id, p.id));
     journal.records.length = 0;
@@ -224,7 +224,7 @@ describe.skipIf(url === '')('свойства вещи на настоящем P
     const t = await thing([], [bob]);
     const p = await propose(bob, t, staff);
     expect(p).toMatchObject({
-      source: 'person', by: bob, state: 'open', thing: { id: t, kind: 'artifact', title: 'Прайс' }, categories: [{ id: staff, path: 'Кадри' }],
+      source: 'person', by: bob, state: 'open', thing: { id: t, kind: 'project', title: 'Прайс' }, categories: [{ id: staff, path: 'Кадри' }],
       visibility: 'hidden', decidedAt: null, decidedBy: null, canAnswer: false,
     });
     expect([roleNames(p.seenNow), roleNames(p.seenAfter)]).toEqual([[], ['кадровик', 'керівник']]);

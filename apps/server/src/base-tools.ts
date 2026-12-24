@@ -102,6 +102,7 @@ const REFUSAL: Record<ProposeError, string> = {
   'bad-visibility': 'unknown visibility',
   'bad-kind': BAD_ARGS,
   'bad-title': BAD_ARGS,
+  'name-taken': BAD_ARGS,
   'bad-person': BAD_ARGS,
 };
 

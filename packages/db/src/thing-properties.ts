@@ -11,6 +11,7 @@ import {
   cleanIds,
   grants,
   journalNames,
+  mayAssign,
   mayWiden,
   moved,
   opens,
@@ -19,7 +20,6 @@ import {
   type Place,
   type SteppedThings,
   type Thing,
-  type ThingError,
   type ThingKind,
   type ThingPatch,
   type ThingResult,
@@ -144,6 +144,7 @@ export interface ThingPropertiesStore {
 }
 
 type Q = pg.Pool | pg.PoolClient;
+type Assigns = (categoryId: string) => boolean;
 
 interface Eyes {
   readonly access: Access;
@@ -251,12 +252,15 @@ export function createThingProperties(pool: pg.Pool, journal: Journal, things: T
     return opened ? (shut ? 'both' : 'wider') : shut ? 'narrower' : 'same';
   }
 
+  /** Какие категории человек ставит на эту вещь сам (Т16.32, Т16.49). */
+  const assignsOf = (tree: CategoryTree, t: Pick<Row, 'kind' | 'authorId'>, personId: string): Assigns => mayAssign(tree, t.kind, t.authorId === personId);
+
   /**
    * Вправе ли человек ответить: ему можно давать доступ к вещи (grants), а каждую категорию вправе присваивать он или
    * предложивший. Право предложившего — на сейчас, а не на день предложения. Система ставит категории сама.
    */
-  function mayAnswer(p: Pick<ProposalRow, 'source' | 'categoryIds'>, answers: boolean, tree: CategoryTree, proposer: CategoryTree | null): boolean {
-    return answers && p.categoryIds.every((c) => p.source !== 'person' || !tree.nodes.has(c) || tree.canAssign(c) || proposer?.canAssign(c) === true);
+  function mayAnswer(p: Pick<ProposalRow, 'source' | 'categoryIds'>, answers: boolean, tree: CategoryTree, mine: Assigns, proposer: Assigns | null): boolean {
+    return answers && p.categoryIds.every((c) => p.source !== 'person' || !tree.nodes.has(c) || mine(c) || proposer?.(c) === true);
   }
 
   /** Предложения к одной вещи глазами человека; недоступные ему отброшены. Вещь ему закрыта — нет ни одного, и его собственного. */
@@ -266,10 +270,10 @@ export function createThingProperties(pool: pg.Pool, journal: Journal, things: T
     const t = await rowOf(q, viewerId, access.master, thingId);
     if (t === null || !t.open) return [];
     const roles = await rolesOf(q);
-    const proposers = new Map<string, CategoryTree>();
-    for (const id of new Set(rows.flatMap((r) => (r.byId === null ? [] : [r.byId])))) proposers.set(id, (await eyesOf(q, id)).tree);
+    const proposers = new Map<string, Assigns>();
+    for (const id of new Set(rows.flatMap((r) => (r.byId === null ? [] : [r.byId])))) proposers.set(id, assignsOf((await eyesOf(q, id)).tree, t, id));
     return rows.flatMap((r): CategoryProposal[] => {
-      const may = mayAnswer(r, t.grants, tree, proposers.get(r.byId ?? '') ?? null);
+      const may = mayAnswer(r, t.grants, tree, assignsOf(tree, t, viewerId), proposers.get(r.byId ?? '') ?? null);
       if (!may && r.byId !== viewerId) return [];
       const state = r.expired ? 'expired' : r.state;
       const paths = may
@@ -347,18 +351,22 @@ export function createThingProperties(pool: pg.Pool, journal: Journal, things: T
     );
     const id = (made.rows[0] as { id: string }).id;
     const proposal = { source, categoryIds: [...add] };
-    const proposer = by === null ? null : tree;
+    const proposer = by === null ? null : assignsOf(tree, t, by.id);
+    const answers = async (personId: string): Promise<boolean> => {
+      const theirs = (await eyesOf(client, personId)).tree;
+      return mayAnswer(proposal, true, theirs, assignsOf(theirs, t, personId), proposer);
+    };
     const author: PersonRef = { id: t.authorId, email: t.authorEmail };
     // Отвечает автор. Не вправе он — все, кто вправе; порядок по id, чтобы замки уведомлений не встретились.
     let to: PersonRef[] = [];
-    if (mayAnswer(proposal, true, (await eyesOf(client, author.id)).tree, proposer)) to = [author];
+    if (await answers(author.id)) to = [author];
     else {
       const all = await client.query<PersonRef>(
         `SELECT u."id", u."email" FROM "user" u CROSS JOIN "thing" t WHERE t."id" = $1
            AND ${grants('t', 'u."id"', `EXISTS (SELECT 1 FROM "installation" i WHERE i."masterUserId" = u."id")`)} ORDER BY u."id"`,
         [t.id],
       );
-      for (const u of all.rows) if (mayAnswer(proposal, true, (await eyesOf(client, u.id)).tree, proposer)) to.push(u);
+      for (const u of all.rows) if (await answers(u.id)) to.push(u);
     }
     const categories = add.map((c) => ({ id: c, path: tree.up(c).map((n) => n.name).reverse().join(' / ') }));
     for (const person of to) {
@@ -393,7 +401,8 @@ export function createThingProperties(pool: pg.Pool, journal: Journal, things: T
       const own = t.authorId === actor.id;
       // Категории, которых на вещи нет, но поставить их на неё в принципе можно.
       const rest = [...tree.nodes.keys()].filter((c) => tree.visible(c) && !t.categoryIds.includes(c) && (own || tree.effectiveVisibility(c) !== 'personal'));
-      const alone = (c: string): boolean => tree.canAssign(c) && (free || !widens(tree, t, moved(tree, t, union(t, [c]))));
+      const mine = assignsOf(tree, t, actor.id);
+      const alone = (c: string): boolean => mine(c) && (free || !widens(tree, t, moved(tree, t, union(t, [c]))));
       const rows = await pool.query<ProposalRow>(
         `${PROPOSAL} AND p."thingId" = $1 AND ((p."state" = 'open' AND p."expiresAt" > now()) OR p."id" IN (
            SELECT m."id" FROM "agent_proposal" m WHERE m."thingId" = $1 AND m."source" = 'person' AND m."personId" = $2 ORDER BY m."createdAt" DESC, m."id" LIMIT $3))
@@ -412,7 +421,7 @@ export function createThingProperties(pool: pg.Pool, journal: Journal, things: T
           },
           seen: seenBy(t, roles, await circle(pool, tree, t.id, t)),
           can: {
-            addCategories: !rest.some((c) => tree.canAssign(c)) ? 'no' : free ? 'any' : 'not-widening',
+            addCategories: !rest.some(mine) ? 'no' : free ? 'any' : 'not-widening',
             removeCategories: free,
             visibility: owner,
             title: owner,
@@ -439,7 +448,7 @@ export function createThingProperties(pool: pg.Pool, journal: Journal, things: T
           return null;
         },
       });
-      if (!r.ok) return { ok: false, error: r.error as ThingError };
+      if (!r.ok) return r;
       if (circleNow === null) throw new Error('свойства: круг не посчитан');
       return { ok: true, value: { thing: r.value, circle: circleNow } };
     },
@@ -462,7 +471,7 @@ export function createThingProperties(pool: pg.Pool, journal: Journal, things: T
         // Своим «Личным» чужую вещь от коллег не закрывают — ни самому, ни через предложение (как в 5.1).
         if (t.authorId !== actor.id && add.some((c) => tree.effectiveVisibility(c) === 'personal')) return FORBIDDEN;
         const after = moved(tree, t, union(t, add));
-        if (add.every((c) => tree.canAssign(c)) && (mayWiden(access, tree, t) || !widens(tree, t, after))) return { ok: false, error: 'not-needed' };
+        if (add.every(assignsOf(tree, t, actor.id)) && (mayWiden(access, tree, t) || !widens(tree, t, after))) return { ok: false, error: 'not-needed' };
 
         const known = await same(client, 'person', actor.id, t.id, add);
         if (known.open !== null) return { ok: true, id: known.open, created: false };
@@ -502,8 +511,8 @@ export function createThingProperties(pool: pg.Pool, journal: Journal, things: T
         await client.query('SELECT 1 FROM "agent_proposal" WHERE "id" = $1 FOR UPDATE', [id]);
         const p = (await client.query<ProposalRow>(`${PROPOSAL} AND p."id" = $1 AND p."thingId" = $2`, [id, thingId])).rows[0];
         if (t === null || !t.open || p === undefined) return 'not-found';
-        const proposer = p.byId === null ? null : (await eyesOf(client, p.byId)).tree;
-        if (!mayAnswer(p, t.grants, tree, proposer)) return p.byId === actor.id ? 'forbidden' : 'not-found';
+        const proposer = p.byId === null ? null : assignsOf((await eyesOf(client, p.byId)).tree, t, p.byId);
+        if (!mayAnswer(p, t.grants, tree, assignsOf(tree, t, actor.id), proposer)) return p.byId === actor.id ? 'forbidden' : 'not-found';
         if (p.state !== 'open') return 'answered';
         if (p.expired) return 'expired';
         const close = (state: 'accepted' | 'declined', shown: Shown) =>

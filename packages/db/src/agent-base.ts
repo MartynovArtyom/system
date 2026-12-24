@@ -5,8 +5,8 @@
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { loadAccess, loadTree, type CategoryTree } from './access.js';
-import { openText } from './base.js';
 import { pathOf, shownOf, wider, type CategoryPath, type Circle, type Shown } from './circle.js';
+import { openText, wholeText } from './file-text.js';
 import { FILE_FORMAT_VERSION, FILE_LIMITS, SPACE_LOCK, usedBytes } from './files.js';
 import { isUuid, type FieldChange, type Journal, type JournalActor, type JournalRecord } from './journal.js';
 import { thingAllowed, type MemoryReader } from './memory.js';
@@ -380,13 +380,10 @@ export function createAgentBase(pool: pg.Pool, journal: Journal, things: Stepped
       if (t === null) return null;
       let text: string | null = null;
       if (t.mime !== null) {
-        const r = await pool.query<{ text: string | null; textSealed: Buffer | null }>(`SELECT left("text", $2) AS "text", "textSealed" FROM "file_text" WHERE "id" = $1`, [t.id, PROPOSAL_LIMITS.text + 1]);
-        const row = r.rows[0];
-        text = row?.text ?? null;
-        if (row?.textSealed && t.sealedKey !== null) {
-          if (!keys) throw new KeysUnavailableError('не подключено');
-          text = openText(row.textSealed, Buffer.from(await keys.decryptPersonal(reader.actor.id, new Uint8Array(t.sealedKey))), t.id);
-        }
+        if (t.sealedKey !== null && !keys) throw new KeysUnavailableError('не подключено');
+        // Текст прежнего вида модели не отдаётся (5.20): в таблицах съезжали столбцы.
+        const key = t.sealedKey !== null && keys ? Buffer.from(await keys.decryptPersonal(reader.actor.id, new Uint8Array(t.sealedKey))) : null;
+        text = await wholeText(pool, t.id, key, PROPOSAL_LIMITS.text + 1);
       }
       const { tree } = await eyes(pool, reader.actor.id);
       return {

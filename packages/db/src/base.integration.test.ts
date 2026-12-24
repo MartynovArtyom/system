@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { openText, sealText } from './base.js';
+import { openText, sealText } from './file-text.js';
 import { CHAT_SEARCH_LIMITS, withinLimits } from './chat-search.js';
 import { openDatabase, PERSONAL_CLOSED, type Base, type BaseItem, type BaseMessageItem, type BasePage, type BaseQuery, type Chats, type Database, type Files, type PersonalKeys, type Roles, type Things } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
@@ -393,8 +393,8 @@ describe.skipIf(url === '')('база знаний на настоящих Postg
     const own = await chat(ann, 'моє', true);
     const mine = await file(ann, 'особисте.docx', 'моя таємниця', { chat: own });
     journal.records.length = 0;
-    expect(await good(files.text(bob, shared))).toEqual({ state: 'ready', text: 'рядок один\nрядок два' });
-    expect(await good(files.text(ann, mine))).toEqual({ state: 'ready', text: 'моя таємниця' });
+    expect(await good(files.text(bob, shared))).toEqual({ state: 'ready', text: 'рядок один\nрядок два', why: null });
+    expect(await good(files.text(ann, mine))).toEqual({ state: 'ready', text: 'моя таємниця', why: null });
     expect(journal.records).toEqual([
       expect.objectContaining({ action: 'file.downloaded', person: { id: bob.id, label: bob.email }, object: { type: 'thing', id: shared }, change: expect.objectContaining({ title: { after: 'виписка.docx' } }) }),
       expect.objectContaining({ action: 'file.downloaded', person: { id: ann.id, label: ann.email }, object: { type: 'thing', id: mine }, change: expect.not.objectContaining({ title: expect.anything() }) }),
@@ -413,9 +413,9 @@ describe.skipIf(url === '')('база знаний на настоящих Postg
     journal.records.length = 0;
     const waiting = await file(master, 'чекає.docx', null, { visibility: 'public', categoryIds: [sales] });
     journal.records.length = 0;
-    expect(await good(files.text(bob, waiting))).toEqual({ state: 'pending', text: null });
-    await base.saveText(waiting, null, false, null);
-    expect(await good(files.text(bob, waiting))).toEqual({ state: 'none', text: null });
+    expect(await good(files.text(bob, waiting))).toEqual({ state: 'pending', text: null, why: null });
+    await base.saveText(waiting, null, false, null, { why: 'old-format' });
+    expect(await good(files.text(bob, waiting))).toEqual({ state: 'none', text: null, why: 'old-format' });
     expect(journal.records).toEqual([]);
     await good(files.remove(master, shared));
     expect(await files.text(bob, shared)).toEqual({ ok: false, error: 'not-found' });
@@ -440,6 +440,10 @@ describe.skipIf(url === '')('база знаний на настоящих Postg
     expect(await base.nextPendingText(null, true)).toEqual({ id: waiting, source: 'locked' });
     expect(await base.nextPendingText(null, false)).toBeNull();
     expect(await base.hasPendingText()).toBe(true);
+    // Модели личное сейчас не отдать: ждёт, а не «текста нет»; просьба разобрать тоже ждёт.
+    expect(await files.textInfo(ann, own, [sealed])).toEqual(new Map([[sealed, { state: 'pending', why: null, table: false, chars: 0 }]]));
+    expect(await files.modelText(ann, own, sealed)).toBeNull();
+    expect(await base.pendingText(waiting)).toBe('waiting');
     const opened = await keys.open(code, master);
     expect(opened.ok).toBe(true);
     expect((await page(ann, { q: 'замокслово' })).personal).toBe('ok');
@@ -467,6 +471,107 @@ describe.skipIf(url === '')('база знаний на настоящих Postg
     expect(await base.saveText(cut, 'я'.repeat(1_000_001), false, null)).toBe('truncated');
     const n = await admin.query<{ n: number }>('SELECT "chars" AS n FROM "file_text" WHERE "id" = $1', [cut]);
     expect(n.rows[0]?.n).toBeLessThanOrEqual(1_000_000);
+  });
+
+  it('текст для модели: состояние, причина, таблица и длина — только по файлам этого чата, открытым человеку', async () => {
+    const own = await chat(ann, 'для модели', true);
+    const open = await chat(ann, 'общий', false);
+    const sheet = await file(ann, 'смета.xlsx', null, { chat: open });
+    const old = await file(ann, 'старый.doc', null, { chat: open });
+    const waits = await file(ann, 'ждёт.xlsx', null, { chat: open });
+    const mine = await file(ann, 'моё.txt', 'личное 🙂', { chat: own });
+    await base.saveText(sheet, '## Sheet "Смета"', true, null, { table: true });
+    await base.saveText(old, null, false, null, { why: 'old-format' });
+    const all = [sheet, old, waits, mine];
+    expect(await files.textInfo(ann, open, [...all, sheet.toUpperCase()])).toEqual(
+      new Map([
+        [sheet, { state: 'truncated', why: null, table: true, chars: 16 }],
+        [old, { state: 'none', why: 'old-format', table: false, chars: 0 }],
+        [waits, { state: 'pending', why: null, table: false, chars: 0 }],
+      ]),
+    );
+    expect(await files.textInfo(ann, own, all)).toEqual(new Map([[mine, { state: 'ready', why: null, table: false, chars: 9 }]]));
+    expect([await files.modelText(ann, open, sheet), await files.modelText(ann, own, mine)]).toEqual(['## Sheet "Смета"', 'личное 🙂']);
+    expect([await files.modelText(ann, open, old), await files.modelText(ann, open, waits), await files.modelText(ann, open, mine)]).toEqual([null, null, null]);
+    for (const who of [bob, eve]) {
+      expect((await files.textInfo(who, open, all)).size + (await files.textInfo(who, own, all)).size).toBe(0);
+      expect(await files.modelText(who, own, mine)).toBeNull();
+    }
+    expect((await files.textInfo(master, own, all)).size).toBe(0);
+    await good(files.remove(ann, sheet));
+    expect((await files.textInfo(ann, open, all)).has(sheet)).toBe(false);
+    expect(await files.modelText(ann, open, sheet)).toBeNull();
+    expect(await base.pendingText(sheet)).toBe('done');
+    await base.saveText(waits, null, false, null);
+  });
+
+  it('чтение текста кусками: смещения как в JavaScript, и с эмодзи, и у личного; чужому — null; каждое открытие в журнале', async () => {
+    const memory = db.openMemory(journal, keys);
+    const own = await chat(ann, 'куски', true);
+    const agentId = (await chats.defaultAgent(ann)).id;
+    const smile = 'аб🙂вг🙂де';
+    const plain = await file(ann, 'ровный.txt', 'абвгде', { chat: await chat(ann, 'неличный', false) });
+    const emoji = await file(ann, 'эмодзи.txt', smile, { chat: own });
+    const shared = await file(master, 'общий-эмодзи.txt', smile, { visibility: 'public', categoryIds: [sales] });
+    const reader = (who: Person) => ({ actor: who, agentId, chatId: own });
+    for (const [who, id, text] of [[ann, plain, 'абвгде'], [ann, emoji, smile], [bob, shared, smile]] as const) {
+      journal.records.length = 0;
+      const opened = await memory.openFileText(reader(who), id);
+      expect(opened?.info).toEqual({ state: 'ready', why: null, table: false, chars: text.length });
+      expect(journal.records.map((x) => x.action)).toEqual(['memory.read']);
+      expect([opened?.file.id, opened?.key?.length ?? null]).toEqual([id, id === emoji ? 32 : null]);
+      for (const [from, n] of [[0, 3], [3, 2], [2, 100], [text.length, 5], [text.length - 1, 1], [0, 0], [-1, 5], [1.5, 2]] as const) {
+        expect(await opened?.read(from, n)).toBe(from < 0 || !Number.isInteger(from) ? '' : text.slice(from, from + n));
+      }
+    }
+    expect(await memory.openFileText(reader(bob), emoji)).toBeNull();
+    const none = await file(master, 'скан.pdf', null, { visibility: 'public', categoryIds: [sales] });
+    expect(await (await memory.openFileText(reader(bob), none))?.read(0, 10)).toBe('');
+    await base.saveText(none, null, false, null);
+    expect((await memory.openFileText(reader(bob), none))?.info).toEqual({ state: 'none', why: 'unreadable', table: false, chars: 0 });
+  });
+
+  it('прежний вид: поиск и читалка отдают старый текст, модель ждёт; переразбор заменяет один раз; PDF и текст не трогаются', async () => {
+    const own = await chat(ann, 'старый вид', false);
+    const before = async (name: string, mime: string, text: string | null): Promise<string> => {
+      const id = await file(ann, name, null, { chat: own });
+      await admin.query('UPDATE "file" SET "mime" = $2 WHERE "id" = $1', [id, mime]);
+      await base.saveText(id, text, false, null);
+      await admin.query('UPDATE "file_text" SET "view" = 1, "why" = NULL, "isTable" = false WHERE "id" = $1', [id]);
+      return id;
+    };
+    expect(await base.hasPendingText()).toBe(false);
+    const pdf = await before('старое.pdf', 'application/pdf', 'портативный');
+    expect(await base.hasPendingText()).toBe(false);
+    const sheet = await before('старая.xlsx', 'application/zip', 'прежнийвид');
+    const none = await before('старая.doc', 'application/octet-stream', null);
+    expect(await ids(ann, { q: 'прежнийвид' })).toEqual([sheet]);
+    expect(await good(files.text(ann, sheet))).toEqual({ state: 'ready', text: 'прежнийвид', why: null });
+    const info = await files.textInfo(ann, own, [pdf, sheet, none]);
+    expect([info.get(pdf)?.state, info.get(sheet)?.state, info.get(none)?.state]).toEqual(['ready', 'pending', 'pending']);
+    expect(await files.modelText(ann, own, sheet)).toBeNull();
+    expect(await base.pendingText(sheet)).toMatchObject({ id: sheet, mime: 'application/zip', key: null });
+    expect(await base.pendingText(pdf)).toBe('done');
+    const waiting = new Set<string>();
+    for (let next = await base.nextPendingText(null, true); next !== null; next = await base.nextPendingText(next.id, true)) waiting.add(next.id);
+    expect(waiting).toEqual(new Set([sheet, none]));
+    await base.saveText(sheet, 'новыйвид', false, null, { table: true });
+    await base.saveText(none, null, false, null, { why: 'old-format' });
+    await base.saveText(sheet, 'ещёраз', false, null);
+    expect([await ids(ann, { q: 'прежнийвид' }), await ids(ann, { q: 'новыйвид' }), await ids(ann, { q: 'ещёраз' })]).toEqual([[], [sheet], []]);
+    expect(await files.textInfo(ann, own, [sheet, none])).toEqual(
+      new Map([
+        [sheet, { state: 'ready', why: null, table: true, chars: 8 }],
+        [none, { state: 'none', why: 'old-format', table: false, chars: 0 }],
+      ]),
+    );
+    expect(await base.hasPendingText()).toBe(false);
+    // Файл ещё на проверке — просьба ждёт; в карантине — разбирать нечего.
+    const t = await good(files.beginUpload(ann, own, 'проверка.txt'));
+    const checking = await good(files.register(ann, t, { sizeBytes: 5, mime: 'text/plain' }));
+    expect(await base.pendingText(checking.id)).toBe('waiting');
+    await admin.query(`UPDATE "file" SET "state" = 'quarantined' WHERE "id" = $1`, [checking.id]);
+    expect([await base.pendingText(checking.id), await base.pendingText('не-id')]).toEqual(['done', 'done']);
   });
 
   it('загрузка прямо в базу: право роли, категории и видимость роли; журнал; право сняли за время приёма — отказ', async () => {

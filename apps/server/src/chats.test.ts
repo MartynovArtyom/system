@@ -1749,6 +1749,9 @@ class FakeMemory implements Memory {
   async openFile(): Promise<ReadableFile | null> {
     return null;
   }
+  async openFileText(): Promise<null> {
+    return null;
+  }
   noted: { chatId: string; messageId: string; via: string; refs: readonly string[]; requests: number }[] = [];
   noteFails = false;
   async noteSources(_actor: JournalActor, chatId: string, messageId: string, via: string, refs: readonly string[]): Promise<boolean> {
