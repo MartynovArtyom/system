@@ -150,6 +150,36 @@ describe('расход не теряется при сбое записи (3.34)
     }
   });
 
+  it('очередь полна: новые ответы не начинаются и без лимита; ни одна строка не потеряна; место появилось — снова можно (3.35)', async () => {
+    const b = book(null);
+    const debts = make(b, { limits: { max: 3 } });
+    b.mode = 'fail';
+    for (let i = 0; i < 2; i += 1) await failed(debts, input());
+    expect(await gate(debts)).toMatchObject({ ok: true });
+    await failed(debts, input());
+    for (const id of ['c1', 'c2']) await expect(gate(debts, id)).rejects.toMatchObject(UNAVAILABLE);
+    // Ответ, который уже шёл, дописывает свой расход и сверх предела.
+    await failed(debts, input());
+    b.mode = 'ok';
+    // Проверка пишет по одной строке: одной мало — ещё отказ, следующая проходит.
+    await expect(gate(debts)).rejects.toMatchObject(UNAVAILABLE);
+    expect(await gate(debts)).toMatchObject({ ok: true });
+    await vi.advanceTimersByTimeAsync(SPEND_DEBT.maxMs);
+    expect(b.rows.size).toBe(4);
+  });
+
+  it('очередь полна, первый долг не проходит никогда: проверка берёт следующий (3.35)', async () => {
+    const b = book(null);
+    const debts = make({ ...b, connections: { ...b.connections, recordSpend: async (who, x) => (x.model === 'bad' || b.mode === 'fail' ? Promise.reject(Object.assign(new Error('нет'), { code: '53100' })) : b.connections.recordSpend(who, x)) } }, { limits: { max: 2, firstMs: 3_600_000 } });
+    b.mode = 'fail';
+    await failed(debts, input({ model: 'bad' }));
+    await failed(debts, input());
+    b.mode = 'ok';
+    await expect(gate(debts)).rejects.toMatchObject(UNAVAILABLE);
+    expect(await gate(debts)).toMatchObject({ ok: true });
+    expect(b.rows.size).toBe(1);
+  });
+
   it('база записала, а ответ о записи потерялся: второй строки нет', async () => {
     const b = book();
     b.mode = 'written-but-failed';
