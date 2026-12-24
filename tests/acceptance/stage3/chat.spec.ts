@@ -6630,6 +6630,22 @@ async function attach(page: Page, files: ReturnType<typeof pick>[]): Promise<voi
   await expect(page.locator('[data-testid="chat-attachment"][data-state="uploading"]'), 'файлы не загрузились').toHaveCount(0, { timeout: 20_000 });
 }
 
+/** Отправить кнопкой поле с файлами. Предел отправок (30 в минуту на человека) — не предмет этих тестов: 429 — подождать и нажать ещё раз. */
+async function clickSend(page: Page, chatId: string): Promise<void> {
+  const send = async () => {
+    const sent = page.waitForResponse((r) => new URL(r.url()).pathname === chatMessagesApi(chatId) && r.request().method() === 'POST', { timeout: 10_000 });
+    await page.getByTestId('chat-send').click();
+    return (await sent).status();
+  };
+  let status = await send();
+  if (status === 429) {
+    test.info().setTimeout(test.info().timeout + 70_000);
+    await page.waitForTimeout(65_000);
+    status = await send();
+  }
+  expect(status, 'сообщение с экрана не отправлено').toBe(202);
+}
+
 test('Т16.11, Т04.05: файл, приложенный на экране чата, уходит в сообщении и без слов, остаётся после перезагрузки и скачивается со своей страницы теми же байтами', async ({ browser, page }) => {
   test.setTimeout(90_000);
   await masterWithStub(page, browser, stubA, FAST_MODEL);
@@ -6637,7 +6653,7 @@ test('Т16.11, Т04.05: файл, приложенный на экране ча�
   await page.goto(chatPage(chatId));
   const file = pick(`Экран ${rand()}.txt`);
   await attach(page, [file]);
-  await page.getByTestId('chat-send').click();
+  await clickSend(page, chatId);
   const said = messages(page, 'person').last().getByTestId('chat-message-file');
   await expect(said, 'в отправленном сообщении нет файла').toContainText(file.name, { timeout: 10_000 });
   await expect(attached(page), 'после отправки файл остался в поле').toHaveCount(0);
@@ -6673,7 +6689,7 @@ test('Т04.05: пустой и одиннадцатый файл не прикл
   const id = await dropped.getAttribute('data-id');
   await dropped.getByTestId('chat-attachment-remove').click();
   await expect(attached(page), 'крестик не убрал файл').toHaveCount(9);
-  await page.getByTestId('chat-send').click();
+  await clickSend(page, chatId);
   await expect(messages(page, 'person').last().getByTestId('chat-message-file'), 'отправлены не те файлы').toHaveCount(9, { timeout: 10_000 });
   await expect.poll(async () => (await browserFetch(page, fileApi(id ?? ''))).status, { message: 'убранный файл остался в базе' }).toBe(404);
 });
