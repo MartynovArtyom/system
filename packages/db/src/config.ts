@@ -36,6 +36,8 @@ export function toPoolConfig(config: DatabaseConfig): PoolConfig {
     connectionTimeoutMillis: 3000,
     max: 10,
     application_name: 'system',
+    // Запросы короткие и частые, а условия прав длинные: компиляция перед запуском (JIT) стоит секунды и не окупается (0.20).
+    options: '-c jit=off',
   };
   if ('connectionString' in config) return { ...common, connectionString: config.connectionString };
   return { ...common, host: config.host, port: config.port, user: config.user, password: config.password, database: config.database };
