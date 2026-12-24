@@ -6,7 +6,7 @@
 import { createHash } from 'node:crypto';
 import type pg from 'pg';
 import { createAccessRequests } from './access-requests.js';
-import { closedAnswersOf, DEFAULT_HIDE, isHideAnswers, namedByLine, type ClosedFrom, type HideAnswers } from './answer-sources.js';
+import { DEFAULT_HIDE, firstShut, isHideAnswers, namedByLine, shutAnswers, type HideAnswers, type ShutAnswer } from './answer-sources.js';
 import { loadAccess, loadTree, lockAccess } from './access.js';
 import { SEALED_CHAT_TITLE } from './chats.js';
 import { changeOf, circleOf, rolesOf, seenBy, type ChangedCircle, type Circle, type PersonRef, type Seen } from './circle.js';
@@ -223,15 +223,16 @@ export function createPersonalChats(pool: pg.Pool, journal: Journal, keys?: Pers
 
   /** Ответы агента с номера border: сколько закроется людям readers. Закрытое хотя бы одному считается закрытым. */
   async function closingOf(client: pg.PoolClient, chatId: string, border: number, readers: readonly string[]): Promise<Closing> {
-    const closed: ClosedFrom = await closedAnswersOf(client, chatId, readers);
-    const r = await client.query<{ total: number; read: number; any: number; unknown: number }>(
-      `SELECT count(*)::int AS "total", count(*) FILTER (WHERE m."seq" >= $3)::int AS "read", count(*) FILTER (WHERE m."seq" >= $4)::int AS "any", count(*) FILTER (WHERE m."seq" >= $5)::int AS "unknown"
-         FROM "chat_message" m WHERE m."chatId" = $1 AND m."role" = 'agent' AND m."seq" >= $2`,
-      [chatId, border, closed.read, closed.any, closed.unknown],
-    );
-    const { total, read, any, unknown } = r.rows[0] as { total: number; read: number; any: number; unknown: number };
+    const of = async (hide: HideAnswers): Promise<ReadonlyMap<string, ShutAnswer>> => {
+      const all = (await shutAnswers(client, [chatId], readers, hide)).get(chatId.toLowerCase()) ?? new Map<string, ShutAnswer>();
+      return new Map([...all].filter(([, a]) => a.seq >= border));
+    };
+    const [usual, strict] = [await of('read'), await of('any')];
+    const r = await client.query<{ n: number }>(`SELECT count(*)::int AS "n" FROM "chat_message" m WHERE m."chatId" = $1 AND m."role" = 'agent' AND m."seq" >= $2`, [chatId, border]);
+    const total = r.rows[0]?.n ?? 0;
+    const [read, any, unknown] = [usual.size, strict.size, [...usual.values()].filter((a) => a.unknown).length];
     // Все открытые ответы закрыты и при «обычно» — называть уже нечего.
-    const mentioned = read === total ? { files: 0, chats: 0 } : await namedByLine(client, chatId, readers, closed.read);
+    const mentioned = read === total ? { files: 0, chats: 0 } : await namedByLine(client, chatId, readers, firstShut(usual));
     return { answers: { total, hidden: { read, any }, unknown }, mentioned };
   }
 
@@ -334,6 +335,8 @@ export function createPersonalChats(pool: pg.Pool, journal: Journal, keys?: Pers
       // Чат снова весь личный; откроют опять — выбирать заново.
       await setBorder(client, row, 1);
       await client.query('UPDATE "chat" SET "hideAnswers" = NULL, "sharedFrom" = NULL WHERE "id" = $1', [row.id]);
+      // И раскрытые ответы: круг при следующем открытии другой, решают заново.
+      await client.query('DELETE FROM "chat_answer_opened" WHERE "messageId" IN (SELECT "id" FROM "chat_message" WHERE "chatId" = $1)', [row.id]);
       // Название снова есть в базе только шифротекстом, и в запросах доступа к этому чату тоже.
       await client.query('UPDATE "access_request" SET "title" = $2 WHERE "thingId" = $1', [row.id, SEALED_CHAT_TITLE]);
       await client.query(`UPDATE "thing" SET "personalOrigin" = true, "visibility" = 'personal', "visibilityFrom" = NULL, "title" = $2 WHERE "id" = $1`, [row.id, SEALED_CHAT_TITLE]);

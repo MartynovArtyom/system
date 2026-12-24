@@ -264,6 +264,8 @@ export {
 } from './categories.js';
 export { MAX_ROLE_NAME, type BuiltinRole, type PersonRights, type Role, type RoleError, type RoleResult, type RoleRights, type Roles } from './roles.js';
 export {
+  OPEN_SCOPES,
+  type OpenScope,
   DEFAULT_AGENT_NAME,
   MAX_AGENT_PROMPT,
   MAX_PAGE as MAX_CHAT_PAGE,
@@ -393,11 +395,11 @@ export {
   type MemoryRef,
   type MemoryResult,
 } from './memory.js';
-export { HIDE_ANSWERS, personalFileFrom, type AnswerSource, type HideAnswers, type SourceVia } from './answer-sources.js';
+export { HIDE_ANSWERS, personalFileFrom, type AnswerRequest, type AnswerSource, type Forbidden, type HideAnswers, type SourceVia } from './answer-sources.js';
 export { describeRead, isRead, mergeRead, UNSTATED_IS_WHOLE, type FileRead, type ReadNeed } from './task-reading.js';
 export { EDITABLE, EditMalformed, editReason, editToChanges, viewTask, type EditReason, type TaskReader, type TaskView } from './task-view.js';
 export { FINISHED_PAGE, TASK_FORMAT_VERSION, type FinishedTasks, type ChatTask, type TaskChange, type TaskChangeResult, type TaskEditResult, type Tasks, type TasksView } from './tasks.js';
-export { acceptClosed, applyTaskChanges, closedItem, doneItems, currentPath, duringAnswer, mayAct, namedTasks, parseTaskRef, samePlan, TASK_LIMITS, TASK_STATUSES, TaskRefused, unreadMaterials, untilAccepted, withRead, type PersonField, type TaskRead, type TaskDoc, type TaskItem, type TaskRefusal, type TaskStatus } from './task-rules.js';
+export { acceptClosed, applyTaskChanges, closedItem, doneItems, currentPath, duringAnswer, mayAct, namedTasks, parseTaskRef, samePlan, TASK_LIMITS, TASK_STATUSES, TaskRefused, unreadMaterials, untilAccepted, withRead, writingsOf, type PersonField, type TaskRead, type TaskDoc, type TaskItem, type TaskRefusal, type TaskStatus, type TaskWriting } from './task-rules.js';
 export {
   createPersonalKeys,
   PersonalClosedError,

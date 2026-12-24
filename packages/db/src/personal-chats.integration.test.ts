@@ -6,13 +6,15 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import pg from 'pg';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { CLOSING } from './answer-sources.js';
 import {
   openDatabase, PersonalClosedError, SEALED_CHAT_TITLE,
   type AccessRequests, type Base, type Chats, type Database, type Files, type Memory, type OpeningHistory, type OpeningNotice, type PersonalChatResult, type PersonalChats, type PersonalKeys,
   type Roles, type StoredFile, type Tasks, type ThingPropertiesStore, type Things,
 } from './index.js';
 import { openPlaces } from './chats.js';
+import { CLOSED_FIELD } from './task-view.js';
 import { memoryJournal } from './memory-journal.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
@@ -655,11 +657,12 @@ describe.skipIf(url === '')('личный чат на настоящих Postgre
     /** Чат без сообщений: в нём у каждого ответа есть запись, на что он опирался. */
     const empty = async (owner: Person = ann, title = TITLE): Promise<string> => (await good(chats.createChat(owner, { title, personal: true }))).id;
     /** Ответ агента и что он получил: прочитанное и строки памяти. */
-    async function answer(id: string, o: { read?: string[]; line?: string[]; text?: string; owner?: Person } = {}): Promise<string> {
+    async function answer(id: string, o: { read?: string[]; line?: string[]; text?: string; owner?: Person; held?: [number, number][] } = {}): Promise<string> {
       const owner = o.owner ?? ann;
       const m = await good(chats.appendMessage(owner, id, { role: 'agent', parts: [{ type: 'text', text: o.text ?? 'ответ' }], responder: { connectionId: null, provider: 'anthropic', model: 'm-1' } }));
       expect(await memory.noteSources(owner, id, m.id, 'line', o.line ?? [])).toBe(true);
       if (o.read) expect(await memory.noteSources(owner, id, m.id, 'read', o.read)).toBe(true);
+      if (o.held) expect(await memory.noteRequest(owner, m.id, { held: o.held })).toBe(true);
       return m.id;
     }
     const shutTo = async (who: Person, id: string): Promise<number[]> =>
@@ -743,20 +746,22 @@ describe.skipIf(url === '')('личный чат на настоящих Postgre
       expect((await good(chats.getMessage(ann, a, shut))).parts).toEqual([{ type: 'text', text: HIDDEN }]);
     });
 
-    it('личный файл: прочитанный закрывает при любом выборе, строка о нём — только при «строго»; рабочий не закрывает', async () => {
+    it('личный файл: прочитанный закрывает при любом выборе, строка о нём — только при «строго»; рабочий — кому он закрыт', async () => {
       const elsewhere = await empty();
       const [mine, other] = [await upload(elsewhere, 'анализы.txt'), await work(elsewhere)];
       const a = await empty();
-      await answer(a, { read: [`file:${other.id}`] });
+      await answer(a);
       await answer(a, { line: [`thing:${mine.id}`] });
       expect(await ask(a)).toMatchObject({ answers: { total: 2, hidden: { read: 0, any: 1 }, unknown: 0 }, mentioned: { files: 1, chats: 0 } });
       await answer(a, { read: [`file:${mine.id}`] });
       expect(await ask(a)).toMatchObject({ answers: { total: 3, hidden: { read: 1, any: 2 }, unknown: 0 }, mentioned: { files: 1, chats: 0 } });
       await openAs(a, undefined);
       expect(await shutTo(bob, a)).toEqual([3]);
-      // Файл стал рабочим — закрывать из-за него нечего.
+      // Файл стал рабочим: закрыт тем, кто его не открывает (Т05.14), Мастеру открыт.
       await good(files.answerOrigin(ann, [mine.id], 'work'));
-      expect(await shutTo(bob, a)).toEqual([]);
+      expect([await shutTo(bob, a), await shutTo(master, a)]).toEqual([[3], []]);
+      await answer(a, { read: [`file:${other.id}`] });
+      expect([await shutTo(bob, a), await shutTo(master, a)]).toEqual([[3, 4], []]);
     });
 
     it('ответ без записи закрыт при любом выборе вместе со всеми после него, и числа его считают', async () => {
@@ -802,15 +807,17 @@ describe.skipIf(url === '')('личный чат на настоящих Postgre
       expect(await shutTo(bob, a)).toEqual([2]);
     });
 
-    it('Б открыт только с нового сообщения — он закрыт; чат, который личным не был, не закрывает', async () => {
+    it('Б открыт только с нового сообщения — он закрыт; обычный чат закрывает тем, кто его не читает (Т05.14)', async () => {
       const [a, b, plain] = [await empty(), await empty(), (await good(chats.createChat(ann, { title: 'Общий', personal: false }))).id];
-      await answer(a, { read: [`chat:${plain}`] });
+      await answer(a);
       await answer(a, { read: [`chat:${b}`] });
       await say(b, 'прежнее');
       await open(b, 'public', ann, 'new');
       expect((await ask(a)).answers.hidden).toEqual({ read: 1, any: 1 });
       await open(b, 'public', ann, 'all');
       expect((await ask(a)).answers.hidden).toEqual({ read: 0, any: 0 });
+      await answer(a, { read: [`chat:${plain}`] });
+      expect((await ask(a)).answers.hidden).toEqual({ read: 1, any: 1 });
     });
 
     it('«только новое»: прежних ответов нет в числах; открыли прежнее — выбор делают с ними', async () => {
@@ -837,13 +844,394 @@ describe.skipIf(url === '')('личный чат на настоящих Postgre
       expect((await good(memory.getSummary(ann, a)))?.text).toBe(HIDDEN);
     });
 
-    it('чужой чат в опоре записывается только сам: его источников и ответов без записи он не приносит', async () => {
-      const his = await empty(bob);
-      await good(chats.appendMessage(bob, his, { role: 'agent', parts: [] }));
+    it('чужой чат приносит в опору и свои источники (5.25)', async () => {
+      const his = (await good(chats.createChat(bob, { title: 'Чат Боба', personal: false }))).id;
+      const f = await upload(his, 'закупки.txt', bob);
+      await answer(his, { owner: bob });
       const a = await empty();
       await answer(a, { read: [`chat:${his}`] });
-      const kinds = await admin.query<{ kind: string; sourceId: string }>('SELECT "kind", "sourceId" FROM "chat_source" WHERE "chatId" = $1', [a]);
-      expect(kinds.rows.filter((r) => r.kind !== 'agent')).toEqual([{ kind: 'chat', sourceId: his }]);
+      const kinds = await admin.query<{ ref: string }>(`SELECT "kind" || ':' || "sourceId" AS "ref" FROM "chat_source" WHERE "chatId" = $1 AND "kind" <> 'agent'`, [a]);
+      expect(kinds.rows.map((r) => r.ref).sort()).toEqual([`chat:${his}`, `file:${f.id}`].sort());
+    });
+
+    describe('обычный общий чат (5.25, #393; Т05.14–Т05.17)', () => {
+      const SECRET = 'ведомость недостач';
+      afterEach(() => {
+        CLOSING.shared = 'own';
+      });
+      const allow = async (id: string, ...who: Person[]): Promise<void> => {
+        for (const w of who) await admin.query('INSERT INTO "thing_access" ("thingId", "userId") VALUES ($1, $2)', [id, w.id]);
+      };
+      const deny = (id: string, who: Person) => admin.query('DELETE FROM "thing_access" WHERE "thingId" = $1 AND "userId" = $2', [id, who.id]);
+      const plain = async (owner: Person, ...readers: Person[]): Promise<string> => {
+        const { id } = await good(chats.createChat(owner, { title: 'Закупки', personal: false }));
+        await allow(id, ...readers);
+        return id;
+      };
+      /** Неличный файл Энн, видный названием, вне общего чата. */
+      const work = async (...readers: Person[]): Promise<string> => {
+        const f = await upload(await plain(ann));
+        await admin.query(`UPDATE "thing" SET "visibility" = 'public' WHERE "id" = $1`, [f.id]);
+        await allow(f.id, ...readers);
+        return f.id;
+      };
+
+      it('два читателя с разным доступом к файлу: закрыто тому, кому закрыт файл, с этого ответа; доступ дали и забрали — считается при показе', async () => {
+        const [c, f] = [await plain(ann, bob, kim), await work(bob)];
+        await answer(c);
+        await say(c, 'слова человека');
+        await answer(c, { read: [`file:${f}`], text: SECRET });
+        await answer(c);
+        expect([await shutTo(ann, c), await shutTo(bob, c), await shutTo(kim, c)]).toEqual([[], [], [3, 4]]);
+        const seen = await good(chats.readMessages(kim, c, { limit: 100 }));
+        expect(JSON.stringify(seen)).not.toContain(SECRET);
+        await allow(f, kim);
+        expect(await shutTo(kim, c)).toEqual([]);
+        await deny(f, bob);
+        expect(await shutTo(bob, c)).toEqual([3, 4]);
+      });
+
+      it('цепочка (включает 5.27): закрыт ответ, у которого в запросе лежал закрытый, и дальше; без записи о запросе — закрыт; остальные открыты (Т05.50)', async () => {
+        CLOSING.shared = 'chain';
+        const [c, f] = [await plain(ann, bob, kim), await work(bob)];
+        expect(await memory.forbidden(ann, c)).toBeNull();
+        const ids = [await answer(c, { read: [`file:${f}`] })];
+        for (const held of [[], [[1, 1]], [[2, 2]], [[2, 3]], undefined, [[2, 2], [4, 4]]] as ([number, number][] | undefined)[]) ids.push(await answer(c, held ? { held } : {}));
+        expect([await shutTo(kim, c), await shutTo(bob, c)]).toEqual([[1, 3, 5, 6], []]);
+        expect(await memory.forbidden(ann, c)).toEqual({ sources: [{ kind: 'file', id: f, title: expect.any(String) as string }], answers: [1, 3, 5, 6].map((seq) => ({ id: ids[seq - 1], seq, sources: [f] })) });
+        expect(await memory.forbidden(bob, c)).toBeNull();
+        // Прежний ответ прочитан инструментом: запись дополняется, чужая и негодная — нет.
+        expect(await memory.noteRequest(bob, ids[1] ?? '', { held: [[1, 1]] })).toBe(false);
+        expect(await memory.noteRequest(ann, ids[1] ?? '', { held: [[0, 1]] })).toBe(false);
+        expect(await shutTo(kim, c)).toEqual([1, 3, 5, 6]);
+        await memory.noteRequest(ann, ids[1] ?? '', { held: [[1, 1]] });
+        expect(await shutTo(kim, c)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+      });
+
+      it('опора — раскрытый ответ: новый открыт, и после «закрыть обратно», и тому, кто потерял доступ позже; следующие — по обычному правилу (Т05.52)', async () => {
+        CLOSING.shared = 'chain';
+        const [c, f] = [await plain(ann, bob, kim), await work(bob)];
+        const one = await answer(c, { read: [`file:${f}`], held: [] });
+        const two = await answer(c, { held: [[1, 1]] });
+        await good(chats.openAnswer(ann, c, one, 'one'));
+        // 3 — только раскрытый; 4 — файл прочитан снова; 5 — ещё и закрытый второй; 6 — опора не записана.
+        const three = await answer(c, { held: [[1, 1]] });
+        await answer(c, { read: [`file:${f}`], held: [[1, 1]] });
+        await answer(c, { held: [[1, 3]] });
+        await answer(c);
+        expect([await shutTo(kim, c), await shutTo(bob, c)]).toEqual([[2, 4, 5, 6], []]);
+        expect((await memory.forbidden(ann, c))?.answers.map((a) => a.seq)).toEqual([2, 4, 5, 6]);
+        // Пока ответ писался, раскрыли второй: получен он был ещё закрытым.
+        const late = await answer(c, { held: [[2, 2]] });
+        await good(chats.openAnswer(ann, c, two, 'one'));
+        await memory.noteRequest(ann, late, { held: [[1, 2]] });
+        expect(await shutTo(kim, c)).toEqual([4, 5, 6, 7]);
+        await good(chats.closeAnswer(ann, c, one, 'following'));
+        await answer(c, { held: [[1, 1]] });
+        await answer(c, { held: [[3, 3]] });
+        expect(await shutTo(kim, c)).toEqual([1, 2, 4, 5, 6, 7, 8]);
+        // Дочитал закрытый: прежняя отметка остаётся, новый закрывает.
+        const third = async (): Promise<boolean> => (await shutTo(kim, c)).includes(3);
+        expect(await third()).toBe(false);
+        await deny(f, bob);
+        expect(await shutTo(bob, c)).toEqual([1, 2, 4, 5, 6, 7, 8]);
+        await memory.noteRequest(ann, three, { held: [[2, 2]] });
+        expect(await third()).toBe(true);
+      });
+
+      it('источник раскрытого стал скрытой вещью: закрыт и он, и тот, кто на него опирался (Т05.28, Т05.52)', async () => {
+        CLOSING.shared = 'chain';
+        const [c, f] = [await plain(ann, bob, kim), await work(bob)];
+        await good(chats.openAnswer(ann, c, await answer(c, { read: [`file:${f}`], held: [] }), 'one'));
+        const next = await answer(c, { held: [[1, 1]] });
+        expect(await shutTo(kim, c)).toEqual([]);
+        await admin.query(`UPDATE "thing" SET "visibility" = 'hidden' WHERE "id" = $1`, [f]);
+        expect(await chats.getMessage(kim, c, next)).toEqual({ ok: false, error: 'not-found' });
+      });
+
+      it('добавили человека без прав: закрыто то, что опиралось на закрытое ему, хотя тогда закрытого не было ни у кого', async () => {
+        CLOSING.shared = 'chain';
+        const [c, f] = [await plain(ann, bob), await work(bob)];
+        for (const o of [{ held: [] }, { read: [`file:${f}`], held: [[1, 1]] }, { held: [[1, 1]] }, { held: [[1, 3]] }] as { read?: string[]; held: [number, number][] }[]) await answer(c, o);
+        expect(await memory.forbidden(ann, c)).toBeNull();
+        await allow(c, kim);
+        expect([await shutTo(kim, c), await shutTo(bob, c)]).toEqual([[2, 4], []]);
+        // Сейчас, до 5.27: только прочитавший сам.
+        CLOSING.shared = 'own';
+        expect(await shutTo(kim, c)).toEqual([2]);
+      });
+
+      it('сверка текста: пока идёт — закрыт; ничего не нашла — открыт; нашла — закрыт тем, кому закрыт найденный источник', async () => {
+        const [c, f, g] = [await plain(ann, bob, kim), await work(bob), await work(bob, kim)];
+        await answer(c, { read: [`file:${f}`, `file:${g}`] });
+        const [two, three] = [await answer(c, { held: [] }), await answer(c, { held: [] })];
+        for (const id of [two, three]) await memory.noteRequest(ann, id, { held: [], check: true });
+        expect(await shutTo(kim, c)).toEqual([1, 2, 3]);
+        expect(await memory.endCheck(bob, two, [])).toBe(false);
+        expect(await memory.endCheck(ann, two, [])).toBe(true);
+        expect(await memory.endCheck(ann, three, [{ kind: 'file', id: f }])).toBe(true);
+        expect([await shutTo(kim, c), await shutTo(bob, c)]).toEqual([[1, 3], []]);
+      });
+
+      it('план: записанное в закрытом ответе закрыто тому же читателю; у спросившего забрали доступ — закрыто и ему, и в запрос не идёт (Т07.31, Т05.48)', async () => {
+        const c = await plain(bob, ann, kim);
+        const f = await work(bob);
+        const plan = async (aim: string, o: { read?: string[] } = {}): Promise<void> => {
+          const messageId = await say(c, aim, bob);
+          const answerId = await answer(c, { ...o, held: [], owner: bob });
+          const input = { messageId, answerId, seen: new Map(), reading: { read: new Map(), unreadable: new Set<string>() }, changes: [{ op: 'open', aim, deliverable: `${aim}: ${SECRET}` }] };
+          expect(await tasks.change(bob, c, input)).toMatchObject({ ok: true });
+        };
+        await plan('открытая');
+        await plan('по файлу', { read: [`file:${f}`] });
+        await plan('снова открытая');
+        const aims = async (who: Person): Promise<(string | null)[]> => {
+          const r = await tasks.view(who, c);
+          if (!r.ok) throw new Error(r.error);
+          return r.value.tasks.map((t) => t.aim);
+        };
+        const asked = async (): Promise<(string | null)[]> => (await good(tasks.current(bob, c))).map((t) => t.doc.aim);
+        const all = ['открытая', 'по файлу', 'снова открытая'];
+        expect([await aims(ann), await aims(kim), await aims(bob), await asked()]).toEqual([all, ['открытая', null, 'снова открытая'], all, all]);
+        await deny(f, bob);
+        expect([await aims(bob), await aims(ann)]).toEqual([['открытая', null, 'снова открытая'], all]);
+        expect(await asked()).toEqual(['открытая', CLOSED_FIELD, 'снова открытая']);
+        // Инструмент и правка человека закрытого не показывают; записанное в базе цело.
+        expect(await tasks.one(bob, c, 2)).toMatchObject({ ok: true, value: { doc: { deliverable: CLOSED_FIELD } } });
+        const fixed = await tasks.edit(bob, c, 2, 1, [{ op: 'set', path: '', doneWhen: 'подписана' }]);
+        expect(fixed).toMatchObject({ ok: true, value: { aim: null, deliverable: null } });
+        expect(JSON.stringify(fixed)).not.toContain(SECRET);
+        await allow(f, bob);
+        expect(await aims(bob)).toEqual(all);
+      });
+
+      it('источник — скрытая вещь: читателю нет и места ответа, ни в ленте, ни по ссылке; страницы полные (Т05.28)', async () => {
+        const [c, f] = [await plain(ann, bob, kim), await work(bob)];
+        await answer(c, { text: OPEN });
+        const id = await answer(c, { read: [`file:${f}`], text: SECRET });
+        await say(c, 'дальше');
+        await admin.query(`UPDATE "thing" SET "visibility" = 'hidden' WHERE "id" = $1`, [f]);
+        expect((await good(chats.readMessages(kim, c, { limit: 2 }))).messages.map((m) => m.seq)).toEqual([3, 1]);
+        expect((await good(chats.readMessages(kim, c, { after: 1 }))).messages.map((m) => m.seq)).toEqual([3]);
+        expect(await chats.getMessage(kim, c, id)).toEqual({ ok: false, error: 'not-found' });
+        expect(await chats.readMessages(kim, c, { around: id })).toEqual({ ok: false, error: 'not-found' });
+        expect((await good(chats.readMessages(bob, c))).messages).toHaveLength(3);
+      });
+
+      it('строка о закрытом файле ответ не закрывает; Мастер файл открывает — ответ ему открыт', async () => {
+        const [c, f] = [await plain(ann, kim, master), await work()];
+        await answer(c, { line: [`thing:${f}`] });
+        expect(await shutTo(kim, c)).toEqual([]);
+        await answer(c, { read: [`file:${f}`] });
+        expect([await shutTo(kim, c), await shutTo(master, c)]).toEqual([[2], []]);
+      });
+
+      it('файл в корзине закрывает только тем, кто его не открывал; стёртый — всем, кроме спросившего', async () => {
+        const [c, f] = [await plain(ann, bob, kim), await work(bob)];
+        await answer(c, { read: [`file:${f}`] });
+        await admin.query('UPDATE "thing" SET "deletedAt" = now() WHERE "id" = $1', [f]);
+        expect([await shutTo(bob, c), await shutTo(kim, c)]).toEqual([[], [1]]);
+        await admin.query('DELETE FROM "thing" WHERE "id" = $1', [f]);
+        expect([await shutTo(ann, c), await shutTo(bob, c)]).toEqual([[], [1]]);
+      });
+
+      it('вещь, которая не файл: прочитана — закрывает, как файл; строкой не записывается', async () => {
+        const c = await plain(ann, bob, kim);
+        const r = await admin.query<{ id: string }>(`INSERT INTO "thing" ("kind", "title", "authorId", "type", "visibility") VALUES ('artifact', 'Прайс', $1, 'document', 'public') RETURNING "id"`, [ann.id]);
+        const t = r.rows[0]?.id ?? '';
+        await allow(t, bob);
+        await answer(c, { line: [`thing:${t}`] });
+        expect(await shutTo(kim, c)).toEqual([]);
+        await answer(c, { read: [`thing:${t}`] });
+        expect([await shutTo(bob, c), await shutTo(kim, c)]).toEqual([[], [2]]);
+      });
+
+      it('чужой чат: не читает его или в нём закрыт источник — закрыто; закрытое в чужом чате агенту тоже не отдаётся', async () => {
+        const f = await work();
+        const his = await plain(ann, bob, kim);
+        await answer(his, { text: OPEN });
+        await answer(his, { read: [`file:${f}`], text: SECRET });
+        // Боб читает чат Энн, но не файл: агент Боба получает только открытое Бобу, и пересказ с закрытым — тоже нет.
+        const reader = { actor: bob, agentId: (await chats.defaultAgent(bob)).id };
+        const got = async (): Promise<string> => (await memory.readRecord(reader, `chat:${his}`))?.text ?? '';
+        expect([(await got()).includes(OPEN), (await got()).includes(SECRET)]).toEqual([true, false]);
+        await good(memory.putSummary(ann, his, { uptoSeq: 2, text: SECRET, responder: { connectionId: null, provider: 'anthropic', model: 'm' } }));
+        expect(await good(memory.getSummary(bob, his))).toBeNull();
+        expect([(await got()).includes(OPEN), (await got()).includes(SECRET)]).toEqual([true, false]);
+
+        const c = await plain(ann, bob, kim, master);
+        await answer(c, { read: [`chat:${his}`] });
+        expect([await shutTo(kim, c), await shutTo(master, c)]).toEqual([[1], [1]]);
+        await allow(f, kim);
+        expect(await shutTo(kim, c)).toEqual([]);
+        await deny(his, kim);
+        expect(await shutTo(kim, c)).toEqual([1]);
+      });
+
+      it('ответ обычного чата без записи закрыт вместе со следующими', async () => {
+        const c = await plain(ann, kim);
+        await good(chats.appendMessage(ann, c, { role: 'agent', parts: [] }));
+        await answer(c);
+        expect([await shutTo(kim, c), await shutTo(ann, c)]).toEqual([[1, 2], []]);
+      });
+
+      it('поиск: закрытый ответ не находится, открытый спросившим — находится', async () => {
+        const [c, f] = [await plain(ann, bob, kim), await work(bob)];
+        const id = await answer(c, { read: [`file:${f}`], text: SECRET });
+        expect([(await found(bob, SECRET)).includes(id), (await found(kim, SECRET)).includes(id)]).toEqual([true, false]);
+        await good(chats.openAnswer(ann, c, id, 'one'));
+        expect((await found(kim, SECRET)).includes(id)).toBe(true);
+      }, 20_000);
+
+      it('«анблюр»: только спросивший и только этот ответ; запись в журнале без текста; повтор не пишет', async () => {
+        const [c, f] = [await plain(ann, bob, kim, master), await work(bob)];
+        const id = await answer(c, { read: [`file:${f}`], text: SECRET });
+        await answer(c);
+        const asks = await say(c, 'вопрос');
+        for (const who of [bob, kim, master]) expect(await chats.openAnswer(who, c, id, 'one')).toEqual({ ok: false, error: 'not-found' });
+        expect(await chats.openAnswer(ann, c, asks, 'one')).toEqual({ ok: false, error: 'not-found' });
+        expect(await shutTo(kim, c)).toEqual([1, 2]);
+        journal.records.length = 0;
+        await good(chats.openAnswer(ann, c, id, 'one'));
+        await good(chats.openAnswer(ann, c, id, 'one'));
+        expect(journal.records.map((r) => [r.action, r.person?.id, r.place])).toEqual([['chat.answer-opened', ann.id, { chatId: c, messageId: id }]]);
+        expect(JSON.stringify(journal.records)).not.toMatch(new RegExp(`${SECRET}|${f}`));
+        expect(await shutTo(kim, c)).toEqual([2]);
+        expect(JSON.stringify(await good(chats.getMessage(kim, c, id)))).toContain(SECRET);
+        // Сам файл от этого не открылся.
+        expect((await files.get(kim, f)).ok).toBe(false);
+      });
+
+      it('раскрыть и следующие, закрытые по той же причине; закрыть обратно; спросивший видит пометки, читатель — нет (Т05.47)', async () => {
+        CLOSING.shared = 'chain';
+        const [c, f, g] = [await plain(ann, bob, kim), await work(bob), await work(bob)];
+        await answer(c, { read: [`file:${f}`] });
+        const two = await answer(c, { read: [`file:${f}`], held: [] });
+        await answer(c, { held: [[2, 2]] });
+        await answer(c, { held: [] });
+        await answer(c, { read: [`file:${g}`], held: [[2, 2]] });
+        const marks = async (who: Person): Promise<unknown[]> => (await good(chats.readMessages(who, c))).messages.map((m) => m.forOthers).reverse();
+        expect([await marks(ann), await marks(kim)]).toEqual([['closed', 'closed', 'closed', undefined, 'closed'], [undefined, undefined, undefined, undefined, undefined]]);
+        journal.records.length = 0;
+        expect(await good(chats.openAnswer(ann, c, two, 'following'))).toEqual({ answers: 2 });
+        expect([await shutTo(kim, c), await marks(ann)]).toEqual([[1, 5], ['closed', 'opened', 'opened', undefined, 'closed']]);
+        for (const who of [bob, kim]) expect(await chats.closeAnswer(who, c, two, 'one')).toEqual({ ok: false, error: 'not-found' });
+        expect(await good(chats.closeAnswer(ann, c, two, 'one'))).toEqual({ answers: 1 });
+        expect(await shutTo(kim, c)).toEqual([1, 2, 5]);
+        expect([await good(chats.closeAnswer(ann, c, two, 'following')), await good(chats.closeAnswer(ann, c, two, 'following'))]).toEqual([{ answers: 1 }, { answers: 0 }]);
+        expect(await shutTo(kim, c)).toEqual([1, 2, 3, 5]);
+        expect(journal.records.map((r) => [r.action, r.change])).toEqual([['chat.answer-opened', { answers: { after: 2 } }], ['chat.answer-closed', { answers: { after: 1 } }], ['chat.answer-closed', { answers: { after: 1 } }]]);
+      });
+
+      it('ответ по скрытой вещи раскрыть нельзя; раскрытый до этого читателю тоже не виден (Т05.28)', async () => {
+        const [c, f] = [await plain(ann, bob, kim), await work(bob)];
+        const id = await answer(c, { read: [`file:${f}`] });
+        await good(chats.openAnswer(ann, c, id, 'one'));
+        await admin.query(`UPDATE "thing" SET "visibility" = 'hidden' WHERE "id" = $1`, [f]);
+        expect(await chats.getMessage(kim, c, id)).toEqual({ ok: false, error: 'not-found' });
+        expect((await good(chats.getMessage(ann, c, id))).forOthers).toBe('hidden');
+        expect(await chats.openAnswer(ann, c, id, 'following')).toEqual({ ok: false, error: 'hidden-source' });
+      });
+
+      it('у спросившего забрали доступ к источнику: ответ закрыт и ему, раскрыть нельзя, поиск и пересказ — тоже нет; вернули — открыт (8005068671)', async () => {
+        const f = await upload(await plain(bob), 'смета.txt', bob);
+        await admin.query(`UPDATE "thing" SET "visibility" = 'public' WHERE "id" = $1`, [f.id]);
+        await allow(f.id, ann, kim);
+        const c = await plain(ann, bob, kim);
+        await answer(c, { text: OPEN, held: [] });
+        const id = await answer(c, { read: [`file:${f.id}`], text: SECRET, held: [[1, 1]] });
+        await good(memory.putSummary(ann, c, { uptoSeq: 2, text: SECRET, responder: { connectionId: null, provider: 'anthropic', model: 'm' } }));
+        expect([await shutTo(ann, c), (await found(ann, SECRET)).includes(id)]).toEqual([[], true]);
+        await deny(f.id, ann);
+        expect([await shutTo(ann, c), await shutTo(bob, c), await shutTo(kim, c)]).toEqual([[2], [], []]);
+        expect(JSON.stringify([await chats.readMessages(ann, c), await chats.getMessage(ann, c, id), await memory.getSummary(ann, c)])).not.toContain(SECRET);
+        expect((await found(ann, SECRET)).includes(id)).toBe(false);
+        expect(await chats.openAnswer(ann, c, id, 'one')).toEqual({ ok: false, error: 'closed-to-you' });
+        // Новый пересказ без закрытого ответа встаёт на место прежнего, и с меньшим номером; с ним, но без отметки — не отдаётся.
+        const by = { connectionId: null, provider: 'anthropic' as const, model: 'm' };
+        const index = async (): Promise<string> => JSON.stringify((await memory.indexCandidates(ann)).filter((e) => e.ref === `chat:${c}`));
+        expect(await index()).not.toContain(SECRET);
+        expect(await memory.putSummary(ann, c, { uptoSeq: 2, text: SECRET, responder: by })).toEqual({ ok: false, error: 'not-found' });
+        expect(await memory.putSummary(ann, c, { uptoSeq: 1, text: 'без закрытого', omitted: [2], responder: by })).toEqual({ ok: false, error: 'bad-summary' });
+        expect((await good(memory.putSummary(ann, c, { uptoSeq: 1, text: 'только первое', responder: by }))).text).toBe('только первое');
+        expect(await good(memory.putSummary(ann, c, { uptoSeq: 2, text: 'без закрытого', omitted: [2], responder: by }))).toMatchObject({ uptoSeq: 2, omitted: [2] });
+        expect(await good(memory.getSummary(ann, c))).toMatchObject({ text: 'без закрытого', omitted: [2] });
+        expect(await index()).toContain('без закрытого');
+        await allow(f.id, ann);
+        expect(await shutTo(ann, c)).toEqual([]);
+        // Стёртого файла и ответа без записи он не теряет.
+        await admin.query('DELETE FROM "thing" WHERE "id" = $1', [f.id]);
+        await good(chats.appendMessage(ann, c, { role: 'agent', parts: [] }));
+        expect([await shutTo(ann, c), await shutTo(kim, c)]).toEqual([[], [2, 3]]);
+      }, 20_000);
+
+      it('раскрыл, а доступ забрали потом: ответ открыт всем и ему; закрыть обратно можно, раскрыть снова — когда доступ вернут (Т05.51)', async () => {
+        const f = await upload(await plain(bob), 'смета.txt', bob);
+        await admin.query(`UPDATE "thing" SET "visibility" = 'public' WHERE "id" = $1`, [f.id]);
+        await allow(f.id, ann);
+        const c = await plain(ann, bob, kim);
+        const id = await answer(c, { read: [`file:${f.id}`], text: SECRET, held: [] });
+        await answer(c, { read: [`file:${f.id}`], held: [] });
+        const all = async (): Promise<number[][]> => [await shutTo(ann, c), await shutTo(bob, c), await shutTo(kim, c)];
+        await good(chats.openAnswer(ann, c, id, 'one'));
+        await deny(f.id, ann);
+        expect(await all()).toEqual([[2], [], [2]]);
+        expect(JSON.stringify(await chats.getMessage(ann, c, id))).toContain(SECRET);
+        // Через раскрытый ответ не раскрыть и следующий: он закрыт самому спросившему.
+        expect(await good(chats.openAnswer(ann, c, id, 'following'))).toEqual({ answers: 0 });
+        expect(await good(chats.closeAnswer(ann, c, id, 'one'))).toEqual({ answers: 1 });
+        expect(await all()).toEqual([[1, 2], [], [1, 2]]);
+        for (const scope of ['one', 'following'] as const) expect(await chats.openAnswer(ann, c, id, scope)).toEqual({ ok: false, error: 'closed-to-you' });
+        await allow(f.id, ann);
+        expect(await good(chats.openAnswer(ann, c, id, 'following'))).toEqual({ answers: 2 });
+        expect(await all()).toEqual([[], [], []]);
+      });
+
+      it('личный чат, пока его никому не открыли, автору ничего не закрывает; открыли — закрывает то, к чему доступ забрали', async () => {
+        const f = await upload(await plain(bob), 'смета.txt', bob);
+        await admin.query(`UPDATE "thing" SET "visibility" = 'public' WHERE "id" = $1`, [f.id]);
+        await allow(f.id, ann);
+        const c = await empty();
+        await answer(c, { read: [`file:${f.id}`], held: [] });
+        await answer(c, { held: [] });
+        await deny(f.id, ann);
+        expect(await shutTo(ann, c)).toEqual([]);
+        await openAs(c, undefined);
+        expect([await shutTo(ann, c), await shutTo(bob, c), await shutTo(kim, c)]).toEqual([[1], [], [1, 2]]);
+      });
+
+      it('журнал не записался — ответ не открыт', async () => {
+        const [c, f] = [await plain(ann, kim), await work()];
+        const id = await answer(c, { read: [`file:${f}`] });
+        journal.down = true;
+        await expect(chats.openAnswer(ann, c, id, 'one')).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+        journal.down = false;
+        expect(await shutTo(kim, c)).toEqual([1]);
+      });
+
+      it('открытый личный чат: до открытия закрыто всё с первого закрытого, после — по записи о запросе', async () => {
+        const { a, b } = await example();
+        await openAs(a, undefined);
+        await answer(a, { held: [] });
+        await answer(a);
+        await answer(a, { read: [`chat:${b}`] });
+        expect(await shutTo(bob, a)).toEqual([7, 8, 9, 10, 12, 13]);
+        const tenth = (await good(chats.readMessages(ann, a, { limit: 100 }))).messages.find((m) => m.seq === 10)?.id ?? '';
+        await memory.noteRequest(ann, tenth, { held: [] });
+        expect(await shutTo(bob, a)).toContain(10);
+      });
+
+      it('открытый личный чат: раскрытый ответ виден, возврат «личное» раскрытие стирает', async () => {
+        const { a } = await example();
+        const seventh = (await good(chats.readMessages(ann, a, { limit: 100 }))).messages.find((m) => m.seq === 7)?.id ?? '';
+        expect(await chats.openAnswer(ann, a, seventh, 'one')).toEqual({ ok: false, error: 'not-found' });
+        await openAs(a, undefined);
+        await good(chats.openAnswer(ann, a, seventh, 'one'));
+        expect(await shutTo(bob, a)).toEqual([8, 9, 10]);
+        done(await personal.setVisibility(ann, a, 'personal', undefined));
+        await openAs(a, undefined);
+        expect(await shutTo(bob, a)).toEqual([7, 8, 9, 10]);
+      });
     });
 
     it('граница открытия (sharedFrom): номер первого сообщения после открытия; повторная смена её не двигает, возврат стирает', async () => {

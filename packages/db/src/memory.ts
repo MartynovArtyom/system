@@ -4,7 +4,7 @@
 // Пересказ личного чата — шифротекст ключом владельца; при запертом хранилище он молча не попадает ни в индекс,
 // ни в ответ инструмента (правка 3), ответ в чате идёт.
 import type pg from 'pg';
-import { closedToReader, noteSources, type SourceVia } from './answer-sources.js';
+import { closedToReader, forbiddenIn, endCheck, noteRequest, type AnswerRequest, type AnswerSource, type Forbidden, noteSources, type ShutAnswer, type SourceVia } from './answer-sources.js';
 import { PENDING_TEXT, textInfos, textReader, type FileTextInfo } from './file-text.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
@@ -46,6 +46,8 @@ export interface ChatSummary {
   readonly chatId: string;
   readonly uptoSeq: number;
   readonly text: string;
+  /** Номера сообщений до uptoSeq, которых в пересказе нет (5.25). */
+  readonly omitted: readonly number[];
   readonly responder: Responder;
   readonly updatedAt: string;
 }
@@ -83,8 +85,8 @@ export interface MemoryReader {
 export interface Memory {
   /** Пересказ чата, если человек открывает чат; пересказа нет — null. Запертое хранилище личного — как у чатов (3.1). */
   getSummary(actor: JournalActor, chatId: string): Promise<MemoryResult<ChatSummary | null>>;
-  /** Записать пересказ, заменив прежний (Т07.09). Только владелец чата; uptoSeq не назад. */
-  putSummary(actor: JournalActor, chatId: string, input: { uptoSeq: number; text: string; responder: Responder }): Promise<MemoryResult<ChatSummary>>;
+  /** Записать пересказ, заменив прежний (Т07.09). Только владелец чата; uptoSeq не назад. omitted — номера сообщений до uptoSeq, не вошедших ни в этот пересказ, ни в прежний, по которому он сделан. */
+  putSummary(actor: JournalActor, chatId: string, input: { uptoSeq: number; text: string; responder: Responder; omitted?: readonly number[] }): Promise<MemoryResult<ChatSummary>>;
   /**
    * Кандидаты в индекс памяти: вещи, которые человек открывает, и его другие чаты — с пересказом или без него
    * (название и начало первого сообщения человека, 3.25). exceptChatId — текущий чат: сам он не кандидат; если это не личный чат человека (или он не задан) — без личного (Т05.26).
@@ -112,6 +114,12 @@ export interface Memory {
    * До отправки запроса: нет true — содержимое модели не отдаётся.
    */
   noteSources(actor: JournalActor, chatId: string, messageId: string, via: SourceVia, refs: readonly string[]): Promise<boolean>;
+  /** Что в своём чате закрыто кому-то из читателей и в новый ответ не переносится (5.25, Т05.46); null — ничего. */
+  forbidden(actor: JournalActor, chatId: string): Promise<Forbidden | null>;
+  /** Какие прежние сообщения чата ушли модели для своего ответа (Т05.50); без записи — считается, что все. */
+  noteRequest(actor: JournalActor, messageId: string, request: AnswerRequest): Promise<boolean>;
+  /** Сверка своего ответа закончена; used — закрытое, которое она в нём нашла. */
+  endCheck(actor: JournalActor, messageId: string, used: readonly Pick<AnswerSource, 'kind' | 'id'>[]): Promise<boolean>;
 }
 
 /** Что нужно серверу, чтобы прочитать байты файла; key — у личного. */
@@ -137,6 +145,7 @@ interface SummaryRow {
   provider: ModelProvider | null;
   model: string | null;
   updatedAt: Date;
+  omitted: string[];
 }
 
 /** Убрать управляющие символы и лишние пробелы; не длиннее max знаков. */
@@ -226,19 +235,28 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
   async function summaryRow(q: pg.Pool | pg.PoolClient, chatId: string): Promise<SummaryRow | null> {
     const r = await q.query<SummaryRow>(
       `SELECT s."chatId", c."ownerId", c."personal", s."uptoSeq", s."sealed", s."text", s."connectionId", s."provider",
-              s."model", s."updatedAt"
+              s."model", s."updatedAt", s."omitted"
          FROM "chat_summary" s JOIN "chat" c ON c."id" = s."chatId" WHERE s."chatId" = $1`,
       [chatId],
     );
     return r.rows[0] ?? null;
   }
 
+  const owns = async (ownerId: string, chatId: string): Promise<boolean> =>
+    isUuid(chatId) && (await pool.query('SELECT 1 FROM "chat" WHERE "id" = $1 AND "ownerId" = $2', [chatId, ownerId])).rowCount === 1;
+
+  /** Закрытые человеку ответы чата. */
+  const shutIn = async (viewerId: string, chatId: string) => (await closedToReader(pool, viewerId, [chatId])).get(chatId);
+
+  /** Вошёл ли в пересказ закрытый ответ. */
+  const holdsShut = (summary: Pick<SummaryRow, 'uptoSeq' | 'omitted'>, shut: ReadonlyMap<string, ShutAnswer> | undefined): boolean =>
+    [...(shut?.values() ?? [])].some((a) => a.seq <= summary.uptoSeq && !summary.omitted.map(Number).includes(a.seq));
+
   /** Читает ли человек всё, из чего собран пересказ: ни закрытой прежней части (Т05.34), ни закрытых ответов (Т05.33, Т05.39). */
-  async function wholeFor(viewerId: string, chatId: string, uptoSeq: number): Promise<boolean> {
+  async function wholeFor(viewerId: string, chatId: string, summary: Pick<SummaryRow, 'uptoSeq' | 'omitted'>): Promise<boolean> {
     const r = await pool.query<{ from: string }>(`SELECT ${historyFrom('c', '$2::uuid')} AS "from" FROM "chat" c WHERE c."id" = $1`, [chatId, viewerId]);
     if (Number(r.rows[0]?.from ?? 0) !== 1) return false;
-    const closed = (await closedToReader(pool, viewerId, [chatId])).get(chatId);
-    return closed === undefined || closed > uptoSeq;
+    return !holdsShut(summary, await shutIn(viewerId, chatId));
   }
 
   /** Текст пересказа: личный — расшифровать (ошибки хранилища — наружу). */
@@ -252,6 +270,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     chatId: row.chatId,
     uptoSeq: row.uptoSeq,
     text,
+    omitted: row.omitted.map(Number),
     responder: { connectionId: row.connectionId, provider: row.provider, model: row.model },
     updatedAt: row.updatedAt.toISOString(),
   });
@@ -267,9 +286,9 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
 
   /**
    * Запись чата без пересказа (3.25): его последние сообщения, от старых к новым, до max знаков. Самое старое из
-   * вошедших режется с начала. Идущий ответ не берётся. Сообщений с текстом нет — пустая строка.
+   * вошедших режется с начала. Идущий ответ и закрытые читающему ответы shut не берутся. Сообщений с текстом нет — пустая строка.
    */
-  async function lastMessages(chat: { id: string; ownerId: string }, max: number): Promise<string> {
+  async function lastMessages(chat: { id: string; ownerId: string }, max: number, shut: readonly string[]): Promise<string> {
     const lines: string[] = [];
     let left = max;
     let before: string | null = null;
@@ -277,8 +296,9 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       const page: pg.QueryResult<{ seq: string; role: string; sealed: Buffer | null; parts: unknown }> = await pool.query(
         `SELECT m."seq", m."role", m."sealed", m."parts" FROM "chat_message" m
           WHERE m."chatId" = $1 AND m."replacedBy" IS NULL AND m."role" IN ('person', 'agent') AND m."status" <> 'streaming' AND ($2::bigint IS NULL OR m."seq" < $2::bigint)
+            AND NOT (m."id" = ANY($4::uuid[]))
           ORDER BY m."seq" DESC LIMIT $3`,
-        [chat.id, before, MEMORY_LIMITS.recordPage],
+        [chat.id, before, MEMORY_LIMITS.recordPage, shut],
       );
       const opened = await unsealMany(chat.ownerId, page.rows.flatMap((r) => (r.sealed !== null ? [r.sealed] : [])));
       let i = 0;
@@ -351,7 +371,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       const chat = await openChat(pool, actor, chatId);
       if (!chat) return { ok: false, error: 'not-found' };
       const row = await summaryRow(pool, chat.id);
-      if (!row || (chat.ownerId !== actor.id && !(await wholeFor(actor.id, chat.id, row.uptoSeq)))) return { ok: true, value: null };
+      if (!row || !(await wholeFor(actor.id, chat.id, row))) return { ok: true, value: null };
       const text = await summaryText(row);
       return { ok: true, value: text === null ? null : toSummary(row, text) };
     },
@@ -359,9 +379,14 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     async putSummary(actor, chatId, input) {
       const text = cleanSummary(input.text);
       if (text === null || !Number.isSafeInteger(input.uptoSeq) || input.uptoSeq < 1) return { ok: false, error: 'bad-summary' };
+      const omitted = [...new Set(input.omitted ?? [])].sort((a, b) => a - b);
+      if (!omitted.every((n) => Number.isSafeInteger(n) && n > 0 && n <= input.uptoSeq)) return { ok: false, error: 'bad-summary' };
       const before = await openChat(pool, actor, chatId);
       if (!before) return { ok: false, error: 'not-found' };
       if (before.ownerId !== actor.id) return { ok: false, error: 'forbidden' };
+      // Пересказ, куда вошло закрытое и самому автору, ему не отдаётся; новый, без закрытого, заменяет его и при меньшем номере.
+      const old = await summaryRow(pool, before.id);
+      const unusable = old !== null && !(await wholeFor(actor.id, before.id, old)) ? old.uptoSeq : null;
       // Шифр личного — до транзакции: при запертом хранилище ничего не пишется (как сообщения 3.1).
       const sealed = before.personal ? await seal(before.ownerId, { text }) : null;
       const client = await pool.connect();
@@ -380,13 +405,13 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         }
         // Пересказ не уходит назад: более старый (гонка двух пересказов) не заменяет новый.
         await client.query(
-          `INSERT INTO "chat_summary" ("chatId", "uptoSeq", "formatVersion", "sealed", "text", "connectionId", "provider", "model")
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+          `INSERT INTO "chat_summary" ("chatId", "uptoSeq", "formatVersion", "sealed", "text", "connectionId", "provider", "model", "omitted")
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
            ON CONFLICT ("chatId") DO UPDATE SET
              "uptoSeq" = EXCLUDED."uptoSeq", "formatVersion" = EXCLUDED."formatVersion", "sealed" = EXCLUDED."sealed",
              "text" = EXCLUDED."text", "connectionId" = EXCLUDED."connectionId", "provider" = EXCLUDED."provider",
-             "model" = EXCLUDED."model", "updatedAt" = now()
-           WHERE "chat_summary"."uptoSeq" <= EXCLUDED."uptoSeq"`,
+             "model" = EXCLUDED."model", "omitted" = EXCLUDED."omitted", "updatedAt" = now()
+           WHERE "chat_summary"."uptoSeq" <= EXCLUDED."uptoSeq" OR "chat_summary"."uptoSeq" = $10`,
           [
             chat.id,
             input.uptoSeq,
@@ -396,6 +421,8 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
             input.responder.connectionId,
             input.responder.provider,
             input.responder.model,
+            omitted,
+            unusable,
           ],
         );
         await client.query('COMMIT');
@@ -406,7 +433,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         client.release();
       }
       const row = await summaryRow(pool, before.id);
-      if (!row) return { ok: false, error: 'not-found' };
+      if (!row || !(await wholeFor(actor.id, before.id, row))) return { ok: false, error: 'not-found' };
       const stored = await summaryText(row);
       return stored === null ? { ok: false, error: 'not-found' } : { ok: true, value: toSummary(row, stored) };
     },
@@ -442,11 +469,13 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         at: Date;
         summarySealed: Buffer | null;
         summaryText: string | null;
+        upto: number | null;
+        omitted: string[] | null;
         firstSealed: Buffer | null;
         firstText: string | null;
       }>(
         `SELECT c."id" AS "chatId", c."personal", t."title" AS "plainTitle", c."titleSealed",
-                coalesce(c."lastMessageAt", c."createdAt") AS "at", s."sealed" AS "summarySealed", s."text" AS "summaryText",
+                coalesce(c."lastMessageAt", c."createdAt") AS "at", s."sealed" AS "summarySealed", s."text" AS "summaryText", s."uptoSeq" AS "upto", s."omitted",
                 CASE WHEN octet_length(f."sealed") <= $5 THEN f."sealed" END AS "firstSealed",
                 left(jsonb_path_query_first(f."parts", '$.parts[*] ? (@.type == "text").text') #>> '{}', 1000) AS "firstText"
            FROM "chat" c JOIN "thing" t ON t."id" = c."id"
@@ -460,6 +489,9 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
           ORDER BY coalesce(c."lastMessageAt", c."createdAt") DESC, c."id" LIMIT $3`,
         [actor.id, except, MEMORY_LIMITS.chatCandidates, personal, MEMORY_LIMITS.firstSealedMax],
       );
+      // Пересказ, куда вошёл ответ, закрытый и автору (доступ к источнику забрали), в индекс не идёт.
+      const shut = await closedToReader(pool, actor.id, chats.rows.filter((r) => r.upto !== null).map((r) => r.chatId));
+      for (const r of chats.rows) if (r.upto !== null && holdsShut({ uptoSeq: r.upto, omitted: r.omitted ?? [] }, shut.get(r.chatId))) [r.summarySealed, r.summaryText] = [null, null];
       const add = (r: { chatId: string; at: Date }, title: string, summary: string | null, first: string): void => {
         const line = oneLine(summary ?? first, MEMORY_LIMITS.lineMax);
         out.push({ ref: `chat:${r.chatId}`, title: oneLine(title, 300), line, ...(summary !== null ? { text: summary } : {}), at: r.at.toISOString() });
@@ -493,6 +525,11 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       return { ...opened, info, read: info.chars === 0 ? () => Promise.resolve('') : textReader(pool, opened.file.id, opened.key) };
     },
 
+    async forbidden(actor, chatId) {
+      return (await owns(actor.id, chatId)) ? forbiddenIn(pool, chatId) : null;
+    },
+    noteRequest: (actor, messageId, request) => noteRequest(pool, actor.id, messageId, request),
+    endCheck: (actor, messageId, used) => endCheck(pool, actor.id, messageId, used),
     noteSources: (actor, chatId, messageId, via, refs) => noteSources(pool, actor, chatId, messageId, via, refs),
 
     async chatsToSummarize(actor, options) {
@@ -548,11 +585,14 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       let record: MemoryRecord | null = null;
       if (chat && (!chat.personal || (personal && chat.ownerId === reader.actor.id))) {
         try {
-          const row = await summaryRow(pool, chat.id);
+          const found = await summaryRow(pool, chat.id);
+          const shut = await shutIn(reader.actor.id, chat.id);
+          // Пересказ, куда вошёл закрытый этому человеку ответ, не отдаётся: вместо него — открытые сообщения (5.25).
+          const row = found !== null && holdsShut(found, shut) ? null : found;
           const summary = row ? await summaryText(row) : null;
           const title = await chatTitle(chat);
           const head = `Title: ${title}\n${summary !== null ? 'Kind: chat summary\nSummary:' : 'Kind: chat\nLast messages:'}\n`;
-          const text = summary ?? (row ? '' : await lastMessages(chat, MEMORY_LIMITS.recordMax - [...head].length));
+          const text = summary ?? (row ? '' : await lastMessages(chat, MEMORY_LIMITS.recordMax - [...head].length, [...(shut?.keys() ?? [])]));
           if (text !== '') record = { ref: `chat:${chat.id}`, title, text: [...(head + text)].slice(0, MEMORY_LIMITS.recordMax).join('') };
         } catch (err) {
           if (!vaultShut(err)) throw err;

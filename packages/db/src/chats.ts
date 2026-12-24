@@ -7,8 +7,8 @@
 // открытым текстом в базе не лежит. Хранилище заперто — PersonalClosedError, ключа нет — PersonalAbsentError,
 // хранилище не отвечает — KeysUnavailableError (те же ошибки шва, что у 2.4).
 import type pg from 'pg';
-import { closedToReader, DEFAULT_HIDE, noteAgentSources, type HideAnswers } from './answer-sources.js';
-import { isUuid, type JsonValue, type Journal, type JournalActor, type FieldChange } from './journal.js';
+import { closedToReader, DEFAULT_HIDE, noteAgentSources, shutToOthers, type HideAnswers, type ShutAnswer } from './answer-sources.js';
+import { isUuid, type JsonValue, type Journal, type JournalAction, type JournalActor, type FieldChange } from './journal.js';
 import { KeysUnavailableError, type PersonalKeys } from './personal-key.js';
 import { decodeCursor, encodeCursor } from './cursor.js';
 import { LIMIT_PERIODS, type LimitPeriod } from './llm-spend.js';
@@ -190,6 +190,8 @@ export interface ChatMessage {
   readonly continued: boolean;
   /** Ответ закрыт тому, кто читает (Т05.33, Т05.39): ни частей, ни модели, ни итога. */
   readonly closed?: true;
+  /** Только спросившему (Т05.15, Т05.47): ответ закрыт кому-то из читателей, раскрыт им или по скрытой вещи (раскрыть нельзя). */
+  readonly forOthers?: 'closed' | 'opened' | 'hidden';
   readonly createdAt: Date;
   readonly updatedAt: Date;
 }
@@ -314,7 +316,15 @@ export type ChatError =
   | 'bad-model'
   | 'bad-prompt'
   | 'unknown-connection'
-  | 'system-agent';
+  | 'system-agent'
+  | OpenRefusal;
+
+/** Почему ответ не раскрыть: источник — скрытая вещь (Т05.28); он закрыт и самому спросившему. */
+export type OpenRefusal = 'hidden-source' | 'closed-to-you';
+
+/** Раскрыть один ответ или его и следующие, закрытые по той же причине (Т05.47). */
+export const OPEN_SCOPES = ['one', 'following'] as const;
+export type OpenScope = (typeof OPEN_SCOPES)[number];
 
 /** Выбор модели чата на входе шва (проверяется здесь же). */
 export interface ModelChoiceInput {
@@ -397,6 +407,14 @@ export interface Chats {
    * их число. Каждый такой ответ — уведомление answer.failed владельцу чата (4.1). Содержимое не читает и не расшифровывает (работает при запертом хранилище), в журнал не пишет.
    */
   interruptStreaming(): Promise<number>;
+  /**
+   * Открыть свой ответ всем читателям чата («анблюр», Т05.15, Т05.17): только спросивший, а это владелец чата. Запись в журнал — в
+   * той же транзакции: не записалось — не открыто. Повтор ничего не меняет. Чужой чат, не ответ агента, ответ ещё пишется — not-found;
+   * источник — скрытая вещь — hidden-source (Т05.28); доступ к источнику забрали у самого спросившего — closed-to-you. answers — сколько ответов изменилось; следующие — уже написанные.
+   */
+  openAnswer(actor: JournalActor, chatId: string, messageId: string, scope: OpenScope): Promise<ChatResult<{ readonly answers: number }>>;
+  /** Закрыть раскрытое обратно; following — и всё раскрытое после него. */
+  closeAnswer(actor: JournalActor, chatId: string, messageId: string, scope: OpenScope): Promise<ChatResult<{ readonly answers: number }>>;
   /**
    * История страницами от новых к старым: before — seq, раньше которого брать; after — seq, позже которого (страница
    * сразу после него, 3.16); around — id сообщения этого чата, окно вокруг него (3.16, переход из журнала). Сообщения
@@ -1011,9 +1029,9 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     return { sealed, parts: null };
   }
 
-  /** closedFrom — с какого ответа агента чат закрыт читающему: такие ответы не расшифровываются. */
-  async function messagesOf(chat: ChatRow, rows: MessageRow[], closedFrom: number | null = null): Promise<ChatMessage[]> {
-    const shut = (r: MessageRow): boolean => closedFrom !== null && r.role === 'agent' && Number(r.seq) >= closedFrom;
+  /** closed — закрытые читающему ответы: они не расшифровываются. */
+  async function messagesOf(chat: ChatRow, rows: MessageRow[], closed?: ReadonlyMap<string, ShutAnswer>): Promise<ChatMessage[]> {
+    const shut = (r: MessageRow): boolean => closed?.has(r.id) === true;
     const sealedRows = rows.filter((r) => r.sealed !== null && !shut(r));
     const opened = await unsealMany(chat.ownerId, sealedRows.map((r) => r.sealed as Buffer));
     const byId = new Map(sealedRows.map((r, i) => [r.id, opened[i]]));
@@ -1041,6 +1059,37 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       [connectionId, ownerId],
     );
     return r.rows[0]?.provider ?? null;
+  }
+
+  /** Раскрыть или закрыть обратно свой ответ. Чужому и о ещё личном чате — как о несуществующем: не говорится и того, что ответ закрыт. */
+  function changeOpened(
+    actor: JournalActor,
+    chatId: string,
+    messageId: string,
+    change: (client: pg.PoolClient, chat: ChatRow, answer: { id: string; seq: string }) => Promise<OpenRefusal | { action: JournalAction; answers: number }>,
+  ): Promise<ChatResult<{ answers: number }>> {
+    return inTransaction(async (client): Promise<ChatResult<{ answers: number }>> => {
+      const chat = isUuid(messageId) ? await lookupChat(client, actor, chatId, true) : null;
+      if (!chat || chat.ownerId !== actor.id || chat.closed) return { ok: false, error: 'not-found' };
+      const r = await client.query<{ id: string; seq: string }>(`SELECT m."id", m."seq" FROM "chat_message" m WHERE m."id" = $1 AND m."chatId" = $2 AND m."role" = 'agent' AND m."status" <> 'streaming'`, [messageId, chat.id]);
+      const answer = r.rows[0];
+      if (!answer) return { ok: false, error: 'not-found' };
+      const done = await change(client, chat, answer);
+      if (typeof done === 'string') return { ok: false, error: done };
+      // Без текста и без источника: журнал читает и Мастер.
+      if (done.answers > 0) await journal.record({ action: done.action, person: person(actor), object: { type: 'thing', id: chat.id }, place: { chatId: chat.id, messageId: answer.id }, change: { answers: { after: done.answers } } });
+      return { ok: true, value: { answers: done.answers } };
+    });
+  }
+
+  /** Свой ответ, закрытый кому-то из читателей, или уже раскрытый: пометка спросившему. */
+  async function markedForOwner(actor: JournalActor, chat: ChatRow, messages: ChatMessage[]): Promise<ChatMessage[]> {
+    if (chat.ownerId !== actor.id || chat.closed) return messages;
+    const shut = await shutToOthers(pool, chat.id);
+    return messages.map((m) => {
+      const a = shut.get(m.id);
+      return a === undefined ? m : { ...m, forOthers: a.absent ? 'hidden' : a.opened ? 'opened' : 'closed' };
+    });
   }
 
   return {
@@ -1503,8 +1552,35 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       ]);
       const row = r.rows[0];
       if (!row) return { ok: false, error: 'not-found' };
-      const [message] = await messagesOf(chat, [row], (await closedToReader(pool, actor.id, [chat.id])).get(chat.id) ?? null);
+      const closed = (await closedToReader(pool, actor.id, [chat.id])).get(chat.id);
+      if (closed?.get(row.id)?.absent) return { ok: false, error: 'not-found' };
+      const [message] = await markedForOwner(actor, chat, await messagesOf(chat, [row], closed));
       return { ok: true, value: message as ChatMessage };
+    },
+
+    async openAnswer(actor, chatId, messageId, scope) {
+      return changeOpened(actor, chatId, messageId, async (client, chat, answer) => {
+        const shut = await shutToOthers(client, chat.id);
+        const target = shut.get(answer.id);
+        if (target?.absent) return 'hidden-source';
+        // Открыть другим может спросивший, пока права есть у него самого.
+        const lost = (await closedToReader(client, actor.id, [chat.id])).get(chat.id);
+        if (lost?.has(answer.id)) return 'closed-to-you';
+        const same = (a: ShutAnswer): boolean => a.seq > Number(answer.seq) && !a.absent && a.sources.length > 0 && a.sources.every((s) => target?.sources.includes(s));
+        const ids = [answer.id, ...(scope === 'following' ? [...shut].filter(([id, a]) => same(a) && lost?.has(id) !== true).map(([id]) => id) : [])];
+        const r = await client.query('INSERT INTO "chat_answer_opened" ("messageId") SELECT unnest($1::uuid[]) ON CONFLICT DO NOTHING', [ids]);
+        return { action: 'chat.answer-opened', answers: r.rowCount ?? 0 };
+      });
+    },
+
+    async closeAnswer(actor, chatId, messageId, scope) {
+      return changeOpened(actor, chatId, messageId, async (client, chat, answer) => {
+        const r = await client.query(
+          `DELETE FROM "chat_answer_opened" o USING "chat_message" m WHERE m."id" = o."messageId" AND m."chatId" = $1 AND (m."id" = $2 OR ($3 AND m."seq" > $4))`,
+          [chat.id, answer.id, scope === 'following', answer.seq],
+        );
+        return { action: 'chat.answer-closed', answers: r.rowCount ?? 0 };
+      });
     },
 
     async interruptStreaming() {
@@ -1546,18 +1622,20 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       if (!chat) return { ok: false, error: 'not-found' };
       // Закрытой прежней части для этого человека как будто нет: ни сообщений, ни страниц (Т05.34).
       const first = readsFrom(chat);
-      const closedFrom = (await closedToReader(pool, actor.id, [chat.id])).get(chat.id) ?? null;
+      const closed = (await closedToReader(pool, actor.id, [chat.id])).get(chat.id);
+      // Ответа по скрытой вещи для читателя нет вовсе (Т05.28).
+      const absent = [...(closed ?? [])].filter(([, a]) => a.absent).map(([id]) => id);
       const newer = async (from: number, count: number): Promise<{ rows: MessageRow[]; more: boolean }> => {
         const n = await pool.query<MessageRow>(
-          `SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m WHERE m."chatId" = $1 AND ${SHOWN} AND m."seq" > $2 ORDER BY m."seq" ASC LIMIT $3`,
-          [chatId, Math.max(from, first - 1), count + 1],
+          `SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m WHERE m."chatId" = $1 AND ${SHOWN} AND m."seq" > $2 AND NOT (m."id" = ANY($4::uuid[])) ORDER BY m."seq" ASC LIMIT $3`,
+          [chatId, Math.max(from, first - 1), count + 1, absent],
         );
         return { rows: n.rows.slice(0, count), more: n.rows.length > count };
       };
       const older = async (upto: number, count: number): Promise<{ rows: MessageRow[]; more: boolean }> => {
         const o = await pool.query<MessageRow>(
-          `SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m WHERE m."chatId" = $1 AND ${SHOWN} AND m."seq" <= $2 AND m."seq" >= $4 ORDER BY m."seq" DESC LIMIT $3`,
-          [chatId, upto, count + 1, first],
+          `SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m WHERE m."chatId" = $1 AND ${SHOWN} AND m."seq" <= $2 AND m."seq" >= $4 AND NOT (m."id" = ANY($5::uuid[])) ORDER BY m."seq" DESC LIMIT $3`,
+          [chatId, upto, count + 1, first, absent],
         );
         return { rows: o.rows.slice(0, count), more: o.rows.length > count };
       };
@@ -1570,7 +1648,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         return {
           ok: true,
           value: {
-            messages: await messagesOf(chat, rows, closedFrom),
+            messages: await markedForOwner(actor, chat, await messagesOf(chat, rows, closed)),
             nextBefore: bottom && Number(bottom.seq) > first ? Number(bottom.seq) : null,
             nextAfter: n.more && top ? Number(top.seq) : null,
           },
@@ -1583,7 +1661,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
           [around, chatId, first],
         );
         const target = t.rows[0];
-        if (!target) return { ok: false, error: 'not-found' };
+        if (!target || absent.includes(around.toLowerCase()) || absent.includes(target.id)) return { ok: false, error: 'not-found' };
         const seq = Number(target.seq);
         // Окно: половина новее цели, остальное — цель и старше.
         const n = await newer(seq, Math.floor((limit - 1) / 2));
@@ -1594,7 +1672,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         return {
           ok: true,
           value: {
-            messages: await messagesOf(chat, rows, closedFrom),
+            messages: await markedForOwner(actor, chat, await messagesOf(chat, rows, closed)),
             nextBefore: o.more && bottom ? Number(bottom.seq) : null,
             nextAfter: n.more ? Number(top?.seq ?? seq) : null,
             focus: target.id,
@@ -1603,12 +1681,12 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       }
       const r = await pool.query<MessageRow>(
         `SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m
-         WHERE m."chatId" = $1 AND ${SHOWN} AND ($2::bigint IS NULL OR m."seq" < $2) AND m."seq" >= $4
+         WHERE m."chatId" = $1 AND ${SHOWN} AND ($2::bigint IS NULL OR m."seq" < $2) AND m."seq" >= $4 AND NOT (m."id" = ANY($5::uuid[]))
          ORDER BY m."seq" DESC LIMIT $3`,
-        [chatId, before ?? null, limit + 1, first],
+        [chatId, before ?? null, limit + 1, first, absent],
       );
       const rows = r.rows.slice(0, limit);
-      const messages = await messagesOf(chat, rows, closedFrom);
+      const messages = await markedForOwner(actor, chat, await messagesOf(chat, rows, closed));
       const last = rows[rows.length - 1];
       return { ok: true, value: { messages, nextBefore: r.rows.length > limit && last ? Number(last.seq) : null } };
     },

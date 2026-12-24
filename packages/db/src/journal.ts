@@ -85,6 +85,8 @@ export const JOURNAL_ACTIONS = [
   'category.proposal-declined',
   'chat.shared',
   'chat.made-personal',
+  'chat.answer-opened',
+  'chat.answer-closed',
   'file.origin-answered',
 ] as const;
 export type JournalAction = (typeof JOURNAL_ACTIONS)[number];

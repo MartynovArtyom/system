@@ -2,14 +2,14 @@
 // отдельно от переписки, одна строка на задачу. Содержимое у личного чата — шифротекст ключом владельца. Слова человека не
 // копируются: в узле ссылка на сообщение, текст подставляет Система. Правила порядка и переходов — task-rules.ts.
 import type pg from 'pg';
-import { closedToReader, personalFileFrom } from './answer-sources.js';
+import { closedToReader } from './answer-sources.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { decodeContent, openTranscripts } from './chats.js';
 import { KeysUnavailableError, openSealedNames, type PersonalKeys } from './personal-key.js';
 import { historyFrom } from './things.js';
-import { acceptClosed, applyTaskChanges, duringAnswer, namedTasks, TaskRefused, untilAccepted, withRead, type TaskRead, type TaskDoc, type TaskRefusal, type TaskStatus } from './task-rules.js';
+import { acceptClosed, applyTaskChanges, duringAnswer, namedTasks, TaskRefused, untilAccepted, withRead, type TaskRead, type TaskDoc, type TaskRefusal, type TaskStatus, type TaskWriting } from './task-rules.js';
 
-import { editedPlaces, EditMalformed, editReason, editToChanges, viewTask, type EditReason, type MaterialFiles, type TaskReader, type TaskView } from './task-view.js';
+import { editedPlaces, EditMalformed, editReason, editToChanges, viewTask, withoutClosed, type EditReason, type MaterialFiles, type TaskReader, type TaskView } from './task-view.js';
 
 export const TASK_FORMAT_VERSION = 1;
 
@@ -18,7 +18,7 @@ export const FINISHED_PAGE = 50;
 
 /** Готовые задачи, новые первыми; more — есть и старше. */
 export interface FinishedTasks {
-  readonly tasks: readonly { readonly number: number; readonly deliverable: string }[];
+  readonly tasks: readonly { readonly number: number; readonly deliverable: string; readonly written: readonly TaskWriting[] }[];
   readonly more: boolean;
 }
 
@@ -206,7 +206,7 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     );
   }
 
-  async function toTasks(chat: OwnChat, items: readonly { number: number; version: number; doc: TaskDoc }[]): Promise<ChatTask[]> {
+  async function withWords(chat: OwnChat, items: readonly { number: number; version: number; doc: TaskDoc }[]): Promise<ChatTask[]> {
     const said = await texts(chat, items.flatMap((i) => i.doc.given.messages));
     return items
       .map(({ number, version, doc }) => ({
@@ -219,6 +219,18 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       .sort((a, b) => a.number - b.number);
   }
 
+  /** Задачи для модели: без того, что закрыто спросившему (5.25). */
+  async function toTasks(chat: OwnChat, items: readonly { number: number; version: number; doc: TaskDoc }[]): Promise<ChatTask[]> {
+    if (items.length === 0) return [];
+    const shut = await shutFor(chat.ownerId, chat.id);
+    return withWords(chat, items.map((i) => ({ ...i, doc: withoutClosed(i.doc, shut) })));
+  }
+
+  /** Номера ответов чата, закрытых этому человеку; спросившему — те, доступ к опоре которых у него забрали. */
+  async function shutFor(personId: string, chatId: string): Promise<ReadonlySet<number>> {
+    return new Set([...((await closedToReader(pool, personId, [chatId])).get(chatId)?.values() ?? [])].map((a) => a.seq));
+  }
+
   /** Чат, переписка которого человеку открыта, и что в плане от него закрыто. null в reader — закрыт весь план. */
   async function readerOf(actorId: string, chatId: string): Promise<{ chat: OwnChat; reader: TaskReader | null } | null> {
     if (!(await openTranscripts(pool, actorId, [chatId])).has(chatId)) return null;
@@ -228,11 +240,9 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     );
     const chat = r.rows[0];
     if (!chat) return null;
-    if (chat.ownerId === actorId) return { chat, reader: { owner: true, readsFrom: 1, closedFrom: null } };
     try {
-      // Место узла закрыто с того же ответа, что и переписка (Т07.31, Т05.39, Т05.43).
-      const closedFrom = chat.personal ? ((await closedToReader(pool, actorId, [chat.id])).get(chat.id) ?? null) : await personalFileFrom(pool, chat.id);
-      return { chat, reader: { owner: false, readsFrom: Number(chat.readsFrom), closedFrom } };
+      // Место узла закрыто вместе с ответом, в котором записано (Т07.31, Т05.39, Т05.43).
+      return { chat, reader: { owner: chat.ownerId === actorId, readsFrom: Number(chat.readsFrom), shut: await shutFor(actorId, chat.id) } };
     } catch (err) {
       // Историю чата не проверить — закрыто всё: личное открыться не должно (Т07.31).
       console.error(`задача: опору чата не проверить, план закрыт (${err instanceof Error ? err.name : 'ошибка'})`);
@@ -278,7 +288,7 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
 
   async function rowsToTasks(chat: OwnChat, rows: readonly TaskRow[]): Promise<ChatTask[]> {
     const docs = await docsOf(chat, rows);
-    return toTasks(chat, [...docs].map(([number, { row, doc }]) => ({ number, version: row.version, doc })));
+    return withWords(chat, [...docs].map(([number, { row, doc }]) => ({ number, version: row.version, doc })));
   }
 
   return {
@@ -323,7 +333,7 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       const chat = await ownChat(pool, actor.id, chatId);
       if (!chat) return { ok: false, error: 'not-found' };
       const load = async (): Promise<TaskRow | undefined> => (await pool.query<TaskRow>(`SELECT ${COLUMNS} FROM "chat_task" WHERE "chatId" = $1 AND "number" = $2::int`, [chat.id, number])).rows[0];
-      const own: TaskReader = { owner: true, readsFrom: 1, closedFrom: null };
+      const own: TaskReader = { owner: true, readsFrom: 1, shut: await shutFor(actor.id, chat.id) };
       const show = async (t: ChatTask): Promise<TaskView> => viewTask(t, own, await filesOf(chat, own, [t]), (await waitingFor(chat, own, [t])).has(number));
       const changed = async (row: TaskRow): Promise<TaskEditResult> => ({ ok: false, error: 'changed', value: await show((await rowsToTasks(chat, [row]))[0] as ChatTask) });
       const row = await load();
@@ -392,7 +402,13 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         [chat.id, before ?? null, FINISHED_PAGE + 1],
       );
       const docs = await docsOf(chat, r.rows.slice(0, FINISHED_PAGE));
-      return { ok: true, value: { tasks: [...docs].map(([number, { doc }]) => ({ number, deliverable: doc.deliverable ?? '' })), more: r.rows.length > FINISHED_PAGE } };
+      const shut = docs.size === 0 ? new Set<number>() : await shutFor(chat.ownerId, chat.id);
+      const line = (doc: TaskDoc): { deliverable: string; written: readonly TaskWriting[] } => {
+        const { deliverable, writtenIn, byPerson } = withoutClosed(doc, shut);
+        const seq = writtenIn.deliverable;
+        return { deliverable: deliverable ?? '', written: deliverable === null || (seq === undefined && (byPerson ?? []).includes('deliverable')) ? [] : [{ seq: seq ?? null, text: deliverable }] };
+      };
+      return { ok: true, value: { tasks: [...docs].map(([number, { doc }]) => ({ number, ...line(doc) })), more: r.rows.length > FINISHED_PAGE } };
     },
 
     async one(actor, chatId, number, answerId) {

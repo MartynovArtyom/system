@@ -129,6 +129,25 @@ export interface TaskRead {
   readonly unreadable: ReadonlySet<string>;
 }
 
+/** Записанное моделью в узле: в каком ответе (null — не известно) и что. Слова, вписанные человеком, и текст по умолчанию — не её. */
+export interface TaskWriting {
+  readonly seq: number | null;
+  readonly text: string;
+}
+
+export function writingsOf(doc: TaskDoc): TaskWriting[] {
+  const of = (node: TaskItem | TaskDoc): TaskWriting[] => [
+    ...(['aim', 'deliverable', 'doneWhen', 'result', 'decision'] as const).flatMap((f): TaskWriting[] => {
+      const text = (node as Partial<TaskDoc>)[f] ?? null;
+      const seq = node.writtenIn[f];
+      if (text === null || (f === 'doneWhen' && text === DEFAULT_DONE_WHEN) || (seq === undefined && (node.byPerson ?? []).includes(f))) return [];
+      return [{ seq: seq ?? null, text }];
+    }),
+    ...node.items.flatMap(of),
+  ];
+  return [...of(doc), ...doc.given.materials.map((m) => ({ seq: m.writtenIn, text: m.scope }))];
+}
+
 /** Материалы, не прочитанные в записанном объёме. */
 export const unreadMaterials = (doc: TaskDoc, reading: TaskRead): TaskMaterial[] =>
   withRead(doc.given.materials, reading).filter((m) => !reading.unreadable.has(m.fileId) && !isRead(m.need, m.read));

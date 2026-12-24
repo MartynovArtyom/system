@@ -51,15 +51,13 @@ const MICROS = `(extract(epoch FROM m."createdAt") * 1000000)::bigint`;
 /** Что ищем: слова человека и агента. Ответ, который ещё пишется, — нет: отрывок устарел бы сразу. Заменённое (6.48) не читает никто. */
 const SEARCHED = `m."role" IN ('person', 'agent') AND m."status" <> 'streaming' AND m."replacedBy" IS NULL`;
 
-/** Чат, в котором человек ищет, и что в нём ему открыто (Т05.40): сообщения с from, ответы агента — раньше closedFrom. */
+/** Чат, в котором человек ищет, и что в нём ему открыто (Т05.40): сообщения с from, кроме закрытых ответов shut. */
 export interface SearchedChat {
   readonly id: string;
   readonly from: number;
-  readonly closedFrom: number | null;
+  readonly shut: readonly string[];
 }
 
-/** Условие на сообщение m и открытую часть b его чата. */
-const READABLE = `m."seq" >= b."from" AND (b."closed" IS NULL OR m."role" <> 'agent' OR m."seq" < b."closed")`;
 
 /**
  * Чаты, в которых человек ищет: открывает по правилу вещей и вправе читать переписку (openTranscripts) — свои, выданные и
@@ -71,7 +69,7 @@ export async function searchableChats(client: pg.PoolClient, viewerId: string, w
   const ids = [...(await openTranscripts(client, viewerId, r.rows.map((x) => x.id)))];
   const from = await client.query<{ id: string; from: string }>(`SELECT c."id", ${historyFrom('c', '$2::uuid')} AS "from" FROM "chat" c WHERE c."id" = ANY($1::uuid[])`, [ids, viewerId]);
   const closed = await closedToReader(client, viewerId, ids);
-  return from.rows.map((x) => ({ id: x.id, from: Number(x.from), closedFrom: closed.get(x.id) ?? null }));
+  return from.rows.map((x) => ({ id: x.id, from: Number(x.from), shut: [...(closed.get(x.id)?.keys() ?? [])] }));
 }
 
 /** Место сообщения для следующей страницы; не ищется в нём, чужое или нет такого — null. */
@@ -80,7 +78,7 @@ export async function messagePlace(client: pg.PoolClient, viewerId: string, mast
   const m = r.rows[0];
   if (m === undefined) return null;
   const [chat] = await searchableChats(client, viewerId, 't."id" = $3', [viewerId, master, m.chatId]);
-  const readable = chat !== undefined && Number(m.seq) >= chat.from && (chat.closedFrom === null || m.role !== 'agent' || Number(m.seq) < chat.closedFrom);
+  const readable = chat !== undefined && Number(m.seq) >= chat.from && !chat.shut.includes(id);
   return readable ? { at: BigInt(m.at), id } : null;
 }
 
@@ -94,12 +92,12 @@ export async function messageSpots(
   const r = await client.query<{ id: string; at: string; personal: boolean; bytes: number; ownerId: string }>(
     `SELECT m."id", ${MICROS}::text AS "at", m."sealed" IS NOT NULL AS "personal",
             coalesce(octet_length(m."sealed"), pg_column_size(m."parts")) AS "bytes", c."ownerId"
-       FROM "chat_message" m JOIN unnest($1::uuid[], $6::bigint[], $7::bigint[]) AS b("id", "from", "closed") ON b."id" = m."chatId" JOIN "chat" c ON c."id" = m."chatId"
-      WHERE ${READABLE} AND ${SEARCHED}
+       FROM "chat_message" m JOIN unnest($1::uuid[], $6::bigint[]) AS b("id", "from") ON b."id" = m."chatId" JOIN "chat" c ON c."id" = m."chatId"
+      WHERE m."seq" >= b."from" AND NOT (m."id" = ANY($7::uuid[])) AND ${SEARCHED}
         AND ($2::timestamptz IS NULL OR m."createdAt" >= $2) AND ($3::timestamptz IS NULL OR m."createdAt" < $3)
         AND ($4::bigint IS NULL OR ${MICROS} < $4 OR (${MICROS} = $4 AND m."id" > $5::uuid))
       ORDER BY m."createdAt" DESC, m."id" LIMIT ${CHAT_SEARCH_LIMITS.messages + 1}`,
-    [chats.map((c) => c.id), o.from ?? null, o.to ?? null, o.start === null ? null : String(o.start.at), o.start?.id ?? null, chats.map((c) => c.from), chats.map((c) => c.closedFrom)],
+    [chats.map((c) => c.id), o.from ?? null, o.to ?? null, o.start === null ? null : String(o.start.at), o.start?.id ?? null, chats.map((c) => c.from), chats.flatMap((c) => c.shut)],
   );
   return r.rows.map((x) => ({ id: x.id, at: BigInt(x.at), personal: x.personal, bytes: x.bytes, ownerId: x.ownerId }));
 }

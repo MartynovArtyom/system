@@ -4,6 +4,7 @@
 // (ModelGateway); здесь только HTTP, ход ответа в памяти сервера и пределы.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  OPEN_SCOPES,
   KEYS_UNAVAILABLE,
   PERSONAL_ABSENT,
   PERSONAL_CLOSED,
@@ -43,6 +44,7 @@ import {
   withRead,
   type FileRead,
   type Tasks,
+  type TaskWriting,
   type Notifications,
   type Proposal,
   type ProviderUsage,
@@ -52,6 +54,7 @@ import {
 import { attachmentsRefused, isModelError, type FinishReason, type ModelMessage, type ToolSpec, type Usage as ModelUsage } from '@system/models';
 import type { WhoAmI } from './auth.js';
 import { UPLOAD_LIMITS, type ChatFiles, type OutwardState } from './files.js';
+import { checkMaterial, retoldRanges, taskRanges, usedIn, withTasks, type CheckMaterial } from './closed-check.js';
 import { HttpError, readJson, seamThrown, sendJson } from './http.js';
 import { limitJson, type LlmService } from './llm-connections.js';
 import {
@@ -78,7 +81,7 @@ import { BASE_TOOLS, BASE_UNAVAILABLE, baseNotes, CHANGE_THING, GET_THING, isBas
 import { takeNotificationsLimit } from './notifications.js';
 import { attachedFile, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_NOT_UPLOADED, FILE_READABLE, buildRequest, buildSummaryRequest, escapeSlot, modelFamily, modelHasTools, type PromptSlots, type RequestPart } from './prompt.js';
 import { attachedIds, attachmentChars, isAttachment, partsWithFiles, unreadFiles, withoutAttachments, type AttachmentPart, type PlacedFile } from './attachments.js';
-import { actionAllowed, closedItemsIn, endsWithQuestion, NO_TASK_AT_WORK, editedByPerson, goOnNote, look, nextItemRef, renderTasks, runTask, sightOf, TASK, TASK_CALLS_PER_ANSWER, TASK_TOOL, TOO_MANY_TASK_CALLS, type TaskSight } from './task.js';
+import { actionAllowed, closedItemsIn, endsWithQuestion, NO_TASK_AT_WORK, editedByPerson, goOnNote, look, nextItemRef, renderTasks, runTask, sightOf, TASK, TASK_CALLS_PER_ANSWER, TASK_TOOL, TOO_MANY_TASK_CALLS, shownWritings, type TaskSight } from './task.js';
 import { badFileCall, FILE_TOOLS, NOT_TEXT, parseFileCall, readSpan, READ_FILE, READ_FILE_TOOL, SEARCH_FILE, SEARCH_FILE_TOOL } from './file-tools.js';
 import { TEXTUAL } from './file-type.js';
 import { ALREADY_DONE, alreadyDone, brokenRules, readingCheck, REDO_MAX, redoNote, retryable, retryNote, retryTarget, SHOW_DRAFTS, shownRules, toBeChecked, callsIn, type AnswerCheck, type Attempt, type MadeCall, type Violation } from './redo.js';
@@ -485,6 +488,8 @@ interface Run {
   /** Итог для базы и его запись: идёт или прошла. */
   finalPatch: Parameters<Chats['updateMessage']>[2] | undefined;
   saving: Promise<boolean> | undefined;
+  /** Закрытое, которое было в запросе (5.25): с ним сверяется готовый ответ. */
+  closedCheck?: CheckMaterial | undefined;
 }
 
 const toolResult = (callId: string, isError: boolean, text: string): MessagePart => ({ type: 'tool-result', callId, isError, parts: [{ type: 'text', text }] });
@@ -671,6 +676,7 @@ const ID = '([0-9A-Za-z-]{1,64})';
 const CHAT_RE = new RegExp(`^${CHATS_API}/${ID}$`);
 const MESSAGES_RE = new RegExp(`^${CHATS_API}/${ID}/messages$`);
 const UPDATES_RE = new RegExp(`^${CHATS_API}/${ID}/messages/${ID}/updates$`);
+const OPEN_RE = new RegExp(`^${CHATS_API}/${ID}/messages/${ID}/open$`);
 const STOP_RE = new RegExp(`^${CHATS_API}/${ID}/stop$`);
 const MODEL_RE = new RegExp(`^${CHATS_API}/${ID}/model$`);
 const TASKS_RE = new RegExp(`^${CHATS_API}/${ID}/tasks$`);
@@ -724,6 +730,8 @@ interface Summarizing {
 interface SummaryText {
   readonly text: string;
   readonly uptoSeq: number;
+  /** Номера сообщений до uptoSeq, которых в пересказе нет (5.25). */
+  readonly omitted: readonly number[];
 }
 
 /** Поле запроса, к которому относится отказ шва. */
@@ -741,6 +749,7 @@ const FIELD: Partial<Record<ChatError, string>> = {
 function storeFail(error: ChatError): never {
   if (error === 'not-found' || error === 'forbidden' || error === 'bad-agent') throw new HttpError(404, NOT_FOUND);
   if (error === 'system-agent') throw new HttpError(409, { error: 'system-agent' });
+  if (error === 'hidden-source' || error === 'closed-to-you') throw new HttpError(409, { error });
   if (error === 'unknown-connection') throw new HttpError(400, { error: 'unknown-connection', field: 'connectionId' });
   throw new HttpError(400, { error: 'bad-request', field: FIELD[error] ?? 'body' });
 }
@@ -1016,6 +1025,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       // Событие (4.1): код и данные, фразу собирает экран.
       event: m.event,
       createdAt: m.createdAt.toISOString(),
+      // Только спросившему: закрыт кому-то из читателей, раскрыт или раскрыть нельзя (Т05.47).
+      ...(m.forOthers !== undefined ? { forOthers: m.forOthers } : {}),
     };
   }
 
@@ -1187,12 +1198,25 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   async function finish(run: Run): Promise<boolean> {
     run.markEnded();
     const saved = await save(run);
+    await checkClosed(run);
     // Порознь: следующая отправка ждёт расход (3.33), а уведомление может писаться дольше.
     await Promise.all([tellFinished(run), recordSpend(run).finally(run.markSpent)]);
     setTimeout(() => {
       if (runs.get(run.messageId) === run) runs.delete(run.messageId);
     }, KEEP_FINISHED_MS).unref();
     return saved;
+  }
+
+  /** Сверить законченный ответ с закрытым (Т05.46). Не вышло — отметка «сверяется» остаётся, и читателям без прав ответ закрыт. */
+  async function checkClosed(run: Run): Promise<void> {
+    const material = run.closedCheck;
+    if (material === undefined || !options.memory) return;
+    try {
+      if (!(await options.memory.endCheck(run.owner, run.messageId, usedIn(run.text, material)))) throw new Error('ответ не найден');
+      run.closedCheck = undefined;
+    } catch (err) {
+      console.error(`чат: ответ не сверен с закрытым (${String(codeOf(err) ?? 'ошибка')})`);
+    }
   }
 
   /**
@@ -1273,6 +1297,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
               { tasks: options.tasks, actor: run.owner, chatId: run.chatId, answerId: run.messageId, messageId: run.personMessageId, sight: run.tasks, reading: run.reading, escape: escaperOf(run.target) },
               call.args,
             );
+            // Записанное в задаче прежними ответами (Т05.50) — до того, как оно уйдёт модели; не записалось — модель его не получит.
+            const written = r.written ?? [];
+            if (written.length > 0 && options.memory && !(await options.memory.noteRequest(run.owner, run.messageId, { held: taskRanges(written) }))) throw new Error('опора ответа не записана');
+            if (run.closedCheck !== undefined) run.closedCheck = withTasks(run.closedCheck, written);
             text = r.text;
             notify(run);
             keptText = r.kept;
@@ -1763,8 +1791,14 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const memory = options.memory;
     if (!memory) return null;
     const prev = await memory.getSummary(actor, chatId);
-    let current = prev.ok && prev.value !== null ? { text: prev.value.text, uptoSeq: prev.value.uptoSeq } : null;
-    const items = await summaryItems(actor, chatId, await messagesBetween(actor, chatId, current?.uptoSeq ?? 0, upto + 1));
+    let current: SummaryText | null = prev.ok ? prev.value : null;
+    const messages = await messagesBetween(actor, chatId, current?.uptoSeq ?? 0, upto + 1);
+    const items = await summaryItems(actor, chatId, messages);
+    // Номера, которых в пересказе нет (5.25): закрытые и самому человеку (приходят пустыми или не приходят вовсе), оборванные.
+    const closed = new Set(messages.filter((m) => m.closed).map((m) => m.seq));
+    const told = new Set(items.map((m) => m.seq).filter((n) => !closed.has(n)));
+    const omitted = [...(current?.omitted ?? [])];
+    let next = (current?.uptoSeq ?? 0) + 1;
     let i = 0;
     for (let chunk = 0; chunk < (work.maxChunks ?? COMPRESS.maxChunks) && i < items.length; chunk += 1) {
       const part: HistoryItem[] = [];
@@ -1803,13 +1837,15 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         break;
       }
       const last = part[part.length - 1] as HistoryItem;
+      for (; next <= last.seq; next += 1) if (!told.has(next)) omitted.push(next);
       const put = await memory.putSummary(actor, chatId, {
         uptoSeq: last.seq,
         text: summary,
+        omitted,
         responder: { connectionId: target.connectionId, provider: target.provider, model: target.model },
       });
       if (!put.ok) break;
-      current = { text: put.value.text, uptoSeq: put.value.uptoSeq };
+      current = put.value;
     }
     return current;
   }
@@ -1932,10 +1968,11 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     let history: readonly HistoryItem[] = full;
     let tools: readonly ToolSpec[] | undefined;
     let shown: readonly string[] = [];
+    let retold: SummaryText | null = null;
     if (memory && overThreshold(full, input.more)) {
       const start = windowStart(full);
       const got = await memory.getSummary(run.owner, input.chat.id);
-      let summary = got.ok && got.value !== null ? { text: got.value.text, uptoSeq: got.value.uptoSeq } : null;
+      let summary: SummaryText | null = got.ok ? got.value : null;
       if (summary === null) {
         // Пересказ уже идёт (после прошлого ответа или из прежних чатов) — ждём его, второго не начинаем (3.25).
         const job =
@@ -1950,6 +1987,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         const from = historyFrom(full, summary.uptoSeq);
         history = historyAfter(await sinceSummary(run.owner, input.chat.id, from - 1, input.page, full, run.target, input.files));
         slots.historySummary = summary.text;
+        retold = summary;
       }
     }
     const generic = !modelHasTools(run.target.provider, run.target.model);
@@ -1968,6 +2006,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     // Чтение больших файлов (5.4) — тоже всегда, а не только когда файл есть: набор инструментов — начало запроса (З10).
     if (!generic && options.files) tools = [...(tools ?? []), READ_FILE_TOOL, SEARCH_FILE_TOOL];
     // Задачи чата (6.43, Т07.29) — целиком в каждый запрос; пересказ идёт в дополнение. Инструмент — всегда, как и остальные.
+    let written: readonly TaskWriting[] = [];
     if (!generic && options.tasks) {
       const current = await options.tasks.current(run.owner, input.chat.id);
       if (current.ok) {
@@ -1980,6 +2019,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
           for (const id of m.closedFiles ?? []) run.reading.unreadable.add(id);
         }
         slots.tasks = renderTasks(current.value, escaperOf(run.target));
+        written = shownWritings(current.value);
         tools = [...(tools ?? []), TASK_TOOL];
       }
     }
@@ -1994,6 +2034,16 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (run.agentPrompt !== null) slots.agent = run.agentPrompt;
     // Опора ответа (5.16, Т05.33) — до запроса: не записалась — запрос не уходит.
     await noteSources(run, 'line', input.about === null ? shown : [...shown, `thing:${input.about.id}`]);
+    // Файлы сообщения, на которое ответ, он прочитал сам: их текст ставит Система (5.25).
+    const given = input.files.map((f) => `file:${f.fileId}`);
+    if (given.length > 0) await noteSources(run, 'read', given);
+    // Прежние сообщения запроса, сами, в пересказе и в задачах (Т05.50); заменённые ответы — если модели названо сделанное ими (6.48).
+    const doneBy = (input.attempts ?? []).filter((m) => doneCalls([m]).length > 0);
+    const held = [...doneBy.map((m) => [m.seq, m.seq] as const), ...(retold !== null ? retoldRanges(retold) : []), ...history.map((m) => [m.seq, m.seq] as const), ...taskRanges(written)];
+    // Есть закрытое кому-то из читателей — готовый ответ сверяется с ним, до того читателям он закрыт (Т05.46).
+    const forbidden = memory ? await memory.forbidden(run.owner, input.chat.id) : null;
+    if (forbidden !== null) run.closedCheck = withTasks(checkMaterial({ forbidden, history, page: input.page, asked: input.text, summary: retold }), written);
+    if (memory && !(await memory.noteRequest(run.owner, run.messageId, { held, check: forbidden !== null }))) throw new Error('опора ответа не записана');
     const built = buildRequest({
       target: { provider: run.target.provider, model: run.target.model },
       history: history.map((m) => ({ role: m.role, parts: partsWithFiles(m.text, m.files ?? []) })),
@@ -2010,7 +2060,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   function withNote(messages: ModelRequest['messages'], attempts: readonly ChatMessage[]): ModelRequest['messages'] {
     const last = messages[messages.length - 1];
     if (last === undefined) return messages;
-    const done = attemptCalls(attempts).filter((c) => c.ok && c.name !== TASK && changesThings(c.name));
+    const done = doneCalls(attempts);
     // Последняя попытка могла сорваться: что было не так, говорит последний непринятый ответ.
     const refused = [...attempts].reverse().find((m) => m.outcome?.notAccepted !== undefined);
     const note = retryNote(refused?.outcome?.notAccepted ?? [], done);
@@ -2019,6 +2069,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
 
   /** Сделанное всеми попытками, по порядку. Предложение (5.10) не в счёт: его карточка ушла вместе с прежним ответом, и новому можно предложить снова. */
   const attemptCalls = (attempts: readonly ChatMessage[]): MadeCall[] => attempts.flatMap((m) => callsIn(m.parts)).filter((c) => !PROPOSING_TOOLS.has(c.name));
+
+  /** Сделанное, которое названо модели: повторять нельзя. */
+  const doneCalls = (attempts: readonly ChatMessage[]): MadeCall[] => attemptCalls(attempts).filter((c) => c.ok && c.name !== TASK && changesThings(c.name));
 
   // ---- Обработчики ----
 
@@ -2731,6 +2784,18 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       // Тело не нужно, но изменяющий запрос принимается только как JSON со своего Origin.
       await readJson(req);
       return stop(res, actor, st[1] ?? '');
+    }
+
+    // Раскрыть свой закрытый ответ и закрыть обратно (Т05.15, Т05.47).
+    const op = OPEN_RE.exec(path);
+    if (op) {
+      allow(method, ['POST', 'DELETE']);
+      const actor = await signedIn(req);
+      const open = method === 'POST';
+      const asked = open ? (await readJson(req))['scope'] : (new URL(req.url ?? '', 'http://x').searchParams.get('scope') ?? undefined);
+      const scope = OPEN_SCOPES.find((v) => v === (asked ?? 'one')) ?? badRequest('scope');
+      const [chatId, messageId] = [op[1] ?? '', op[2] ?? ''];
+      return sendJson(res, 200, ok(await (open ? store().openAnswer(actor, chatId, messageId, scope) : store().closeAnswer(actor, chatId, messageId, scope))));
     }
 
     const pr = PROPOSAL_RE.exec(path);
