@@ -353,6 +353,15 @@ export interface MessagePage {
   readonly focus?: string;
 }
 
+/** Что в чате закрыто смотрящему (5.35): по перемене открытая страница узнаёт, что ленту пора перечитать. */
+export interface ClosedView {
+  readonly own: boolean;
+  /** С какого сообщения чат ему открыт. */
+  readonly from: number;
+  /** Закрытые ему ответы; absent — ответа для него нет вовсе (Т05.28). */
+  readonly answers: ReadonlyMap<string, { readonly absent: boolean }>;
+}
+
 export interface ChatPage {
   readonly chats: Chat[];
   readonly nextCursor: string | null;
@@ -426,13 +435,17 @@ export interface Chats {
   /**
    * История страницами от новых к старым: before — seq, раньше которого брать; after — seq, позже которого (страница
    * сразу после него, 3.16); around — id сообщения этого чата, окно вокруг него (3.16, переход из журнала). Сообщения
-   * нет в этом чате — not-found, как нет чата. Вместе before, after и around не задаются — bad-cursor.
+   * нет в этом чате — not-found, как нет чата. Вместе before, after и around не задаются — bad-cursor. only — только эти сообщения (5.35).
    */
   readMessages(
     actor: JournalActor,
     chatId: string,
-    options?: { readonly before?: number; readonly after?: number; readonly around?: string; readonly limit?: number },
+    options?: { readonly before?: number; readonly after?: number; readonly around?: string; readonly limit?: number; readonly only?: readonly string[] },
   ): Promise<ChatResult<MessagePage>>;
+  /** Что в чате закрыто смотрящему; переписку он не читает — null, как у чата, которого нет. */
+  closedView(actor: { readonly id: string; readonly email: string }, chatId: string): Promise<ClosedView | null>;
+  /** Какие из чатов among опирались на вещи и чаты ids: им закрытое могло поменяться (5.35). */
+  relyingOn(ids: readonly string[], among: readonly string[]): Promise<string[]>;
   /**
    * Каким из чатов человек читает переписку (3.16, договор #229): то же правило, что у адреса сообщений — владелец и
    * тот, кому чат выдан поимённо (5.5, Т11.32). По нему же журнал решает, открыто ли место записи.
@@ -1625,9 +1638,28 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       await journal.record({ action: 'chat.opened', person: person(actor), object: { type: 'thing', id: chatId }, place: { chatId }, change: { owner: { after: chat.email } } });
     },
 
+    async closedView(actor, chatId) {
+      if (!(await openTranscripts(pool, actor.id, [chatId])).has(chatId.toLowerCase())) return null;
+      const chat = await lookupChat(pool, actor, chatId);
+      if (!chat) return null;
+      return { own: chat.ownerId === actor.id, from: readsFrom(chat), answers: (await closedToReader(pool, actor.id, [chat.id])).get(chat.id) ?? new Map<string, ShutAnswer>() };
+    },
+
+    async relyingOn(ids, among) {
+      const [things, chats] = [ids.filter(isUuid), among.filter(isUuid)];
+      if (things.length === 0 || chats.length === 0) return [];
+      const r = await pool.query<{ id: string }>(
+        `SELECT s."chatId" AS "id" FROM "chat_source" s WHERE s."chatId" = ANY($2::uuid[]) AND s."sourceId" = ANY($1::uuid[])
+         UNION SELECT m."chatId" FROM "chat_answer_source" a JOIN "chat_message" m ON m."id" = a."messageId" WHERE m."chatId" = ANY($2::uuid[]) AND a."sourceId" = ANY($1::uuid[])`,
+        [things, chats],
+      );
+      return r.rows.map((x) => x.id);
+    },
+
     async readMessages(actor, chatId, options = {}) {
       const limit = pageLimit(options.limit);
       const { before, after, around } = options;
+      const only = options.only?.filter(isUuid) ?? null;
       const cursors = [before, after, around].filter((x) => x !== undefined).length;
       if (cursors > 1) return { ok: false, error: 'bad-cursor' };
       if (before !== undefined && !(Number.isSafeInteger(before) && before > 0)) return { ok: false, error: 'bad-cursor' };
@@ -1696,9 +1728,9 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       }
       const r = await pool.query<MessageRow>(
         `SELECT ${MESSAGE_COLUMNS} FROM "chat_message" m
-         WHERE m."chatId" = $1 AND ${SHOWN} AND ($2::bigint IS NULL OR m."seq" < $2) AND m."seq" >= $4 AND NOT (m."id" = ANY($5::uuid[]))
+         WHERE m."chatId" = $1 AND ${SHOWN} AND ($2::bigint IS NULL OR m."seq" < $2) AND m."seq" >= $4 AND NOT (m."id" = ANY($5::uuid[])) AND ($6::uuid[] IS NULL OR m."id" = ANY($6::uuid[]))
          ORDER BY m."seq" DESC LIMIT $3`,
-        [chatId, before ?? null, limit + 1, first, absent],
+        [chatId, before ?? null, limit + 1, first, absent, only],
       );
       const rows = r.rows.slice(0, limit);
       const messages = await markedForOwner(actor, chat, await messagesOf(chat, rows, closed));

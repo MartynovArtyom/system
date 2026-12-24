@@ -6,6 +6,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHandler } from './app.js';
+import type { Routes } from './routes.js';
 import { buildRequest, FILE_IS_DATA, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_NOT_UPLOADED, FILE_READABLE, FILE_REFUSED, SUMMARY_MARK, SUMMARY_OUTPUT_UNITS } from './prompt.js';
 import { closedAnswerLine, closedFileLine, CLOSED_NOTE, RECALL, RECALL_REFUSED, TOO_MANY_RECALLS } from './closed-recall.js';
 import { SKILL_LIMITS } from './skill-use.js';
@@ -44,6 +45,7 @@ import {
   type ChatPage,
   type ChatResult,
   type Chats,
+  type ClosedView,
   type LimitPeriod,
   type MessagePage,
   type MessagePart,
@@ -328,12 +330,12 @@ class FakeStore implements Chats {
   async readMessages(
     actor: ChatActor,
     chatId: string,
-    options: { readonly before?: number; readonly after?: number; readonly around?: string; readonly limit?: number } = {},
+    options: { readonly before?: number; readonly after?: number; readonly around?: string; readonly limit?: number; readonly only?: readonly string[] } = {},
   ): Promise<ChatResult<MessagePage>> {
     if (!this.chatOf(actor, chatId)) return fail('not-found');
     this.seal();
     const limit = options.limit ?? 50;
-    const mine = this.messages.filter((m) => m.chatId === chatId && !this.replaced.has(m.id)).sort((a, b) => b.seq - a.seq);
+    const mine = this.messages.filter((m) => m.chatId === chatId && !this.replaced.has(m.id) && (options.only?.includes(m.id) ?? true)).sort((a, b) => b.seq - a.seq);
     // Переход из журнала (3.16): окно вокруг сообщения и страница новее — как шов.
     if (options.around !== undefined) {
       const target = mine.find((m) => m.id === (this.replaced.get(options.around as string) ?? options.around));
@@ -362,6 +364,17 @@ class FakeStore implements Chats {
   /** Чтение переписки — только владелец (правило 3.16, как в шве). */
   async transcriptOpen(actor: { readonly id: string }, chatIds: readonly string[]): Promise<ReadonlySet<string>> {
     return new Set(this.chats.filter((c) => c.ownerId === actor.id && chatIds.includes(c.id)).map((c) => c.id));
+  }
+  /** Что закрыто человеку (5.35): id ответа → нет ли его для него вовсе. */
+  shutFor = new Map<string, Map<string, { absent: boolean }>>();
+  async closedView(actor: ChatActor, chatId: string): Promise<ClosedView | null> {
+    if (!(await this.transcriptOpen(actor, [chatId])).has(chatId)) return null;
+    return { own: this.chatOf(actor, chatId) !== undefined, from: 1, answers: this.shutFor.get(actor.id) ?? new Map<string, { absent: boolean }>() };
+  }
+  /** Чаты, чьи ответы опирались на вещь. */
+  relying = new Map<string, string[]>();
+  async relyingOn(ids: readonly string[], among: readonly string[]): Promise<string[]> {
+    return ids.flatMap((id) => this.relying.get(id) ?? []).filter((id) => among.includes(id));
   }
   readonly opened: string[] = [];
   journalDown = false;
@@ -1307,7 +1320,7 @@ describe('3.16: переход к месту в переписке (Т13.05)', (
     expect(after.messages.map((m) => m.seq)).toEqual([6, 5]);
     expect(after.nextAfter).toBeNull();
     // Обычная страница без курсоров отвечает как прежде — без новых полей.
-    expect(Object.keys(await page('?limit=2')).sort()).toEqual(['canSend', 'messages', 'nextBefore']);
+    expect(Object.keys(await page('?limit=2')).sort()).toEqual(['canSend', 'mark', 'messages', 'nextBefore']);
     for (const q of [`?around=${ids[1]}&before=3`, '?after=2&before=3', '?after=-1', '?after=x']) {
       expect((await get(ALICE, `/api/chats/${chatId}/messages${q}`)).status, q).toBe(400);
     }
@@ -2350,7 +2363,7 @@ describe('память чата: индекс и инструмент get_record
       models.scripts = [answer('Всё готово.')];
       const { id } = (await send(chatId, 'Как дела?')).agent;
       await readAll(chatId, id);
-      expect(await seen(BOB, id)).toEqual(['streaming', shut]);
+      expect(await seen(BOB, id)).toEqual(['streaming', []]);
       release();
       await chats.idle();
       expect(await seen(BOB, id)).toEqual(['done', text]);
@@ -2367,7 +2380,7 @@ describe('память чата: индекс и инструмент get_record
       expect(await seen(BOB, id)).toEqual(['done', shut]);
     });
 
-    it('агент ещё пишет — читатель не ждёт: ответ закрыт и идёт', async () => {
+    it('агент ещё пишет — читатель не ждёт: ответ идёт', async () => {
       const { chatId, release, seen } = await sharedChat();
       models.delayMs = 100;
       models.scripts = [() => ({ chunks: ['Всё ', 'готово.'], end: DONE })];
@@ -2376,6 +2389,294 @@ describe('память чата: индекс и инструмент get_record
       release();
       await chats.idle();
       expect(await seen(BOB, id)).toEqual(['done', text]);
+    });
+  });
+
+  describe('«что нового» в открытом чате (5.35, Т05.53)', () => {
+    interface News {
+      mark: string;
+      reload: boolean;
+      messages: ListedMessage[];
+      writing: string[];
+    }
+    const DONE_TEXT = [{ type: 'text', text: 'Всё готово.' }];
+    const newsAt = (who: string, chatId: string, mark: string) => get(who, `/api/chats/${chatId}/news?after=${encodeURIComponent(mark)}`);
+    const news = async (who: string, chatId: string, mark: string): Promise<News> => {
+      const r = await newsAt(who, chatId, mark);
+      expect(r.status).toBe(200);
+      return (await r.json()) as News;
+    };
+    const feed = async (who: string, chatId: string, query = ''): Promise<{ mark?: string; messages: ListedMessage[] }> => (await (await get(who, `/api/chats/${chatId}/messages${query}`)).json()) as { mark?: string; messages: ListedMessage[] };
+    const markOf = async (who: string, chatId: string): Promise<string> => must((await feed(who, chatId)).mark);
+    const waits = async (p: Promise<unknown>): Promise<boolean> => (await Promise.race([p, sleep(80).then(() => 'ждёт')])) === 'ждёт';
+    /** Спрашивать, пока не придёт нужное; что пришло — по порядку. */
+    async function until(who: string, chatId: string, mark: string, ready: (n: News) => boolean): Promise<News[]> {
+      const got: News[] = [];
+      for (;;) {
+        const n = await news(who, chatId, got.at(-1)?.mark ?? mark);
+        got.push(n);
+        if (ready(n)) return got;
+        if (got.length > 30) throw new Error('не пришло');
+      }
+    }
+    const steps = (got: News[], id: string) => got.flatMap((n) => n.messages.filter((m) => m.id === id).map((m) => [m.status, m.parts]));
+
+    /** Чат Алисы, открытый Бобу; readers — кому он открыт сейчас. */
+    async function shared(more: { saveWaitMs?: number } = {}): Promise<{ chatId: string; readers: Set<string> }> {
+      await withMemory(more);
+      const chatId = await claudeChat();
+      const readers = new Set(['alice', 'bob']);
+      const alice = { id: 'alice', email: 'alice' };
+      const [read, chatOf] = [store.readMessages.bind(store), store.getChat.bind(store)];
+      store.getChat = async (_a, id) => chatOf(alice, id);
+      store.transcriptOpen = async (a, ids) => new Set(readers.has(a.id) ? ids.filter((id) => id === chatId) : []);
+      // Как в шве: закрытый приходит пустым, скрытого нет вовсе.
+      store.readMessages = async (actor, id, o) => {
+        if (!readers.has(actor.id)) return { ok: false, error: 'not-found' };
+        const [r, shut] = [await read(alice, id, o), store.shutFor.get(actor.id)];
+        if (!r.ok) return r;
+        return { ok: true, value: { ...r.value, messages: r.value.messages.filter((m) => shut?.get(m.id)?.absent !== true).map((m) => (shut?.has(m.id) ? { ...m, parts: [], outcome: null, closed: true as const } : m)) } };
+      };
+      return { chatId, readers };
+    }
+    const slowly = (): void => {
+      models.delayMs = 120;
+      models.scripts = [() => ({ chunks: ['Всё ', 'готово.'], end: DONE })];
+    };
+
+    it('участник получает сообщение, «Пишет…» и готовый ответ; пока ответ идёт, текста нет ни здесь, ни в ленте', async () => {
+      const { chatId } = await shared();
+      slowly();
+      const mark = await markOf(BOB, chatId);
+      const first = news(BOB, chatId, mark);
+      expect(await waits(first)).toBe(true);
+      const { person, agent } = await send(chatId, 'Как дела?');
+      const began = await first;
+      expect(began).toMatchObject({ reload: false, writing: [agent.id] });
+      expect(steps([began], person.id)).toEqual([['done', [{ type: 'text', text: 'Как дела?' }]]]);
+      expect(steps([began], agent.id)).toEqual([['streaming', []]]);
+      for (;;) {
+        const u = await poll(chatId, agent.id, 0);
+        expect(u.status).toBe('streaming');
+        if (u.text !== '') break;
+        await sleep(10);
+      }
+      const mid = must((await feed(BOB, chatId)).messages.find((m) => m.id === agent.id));
+      expect([mid.status, mid.parts]).toEqual(['streaming', []]);
+      const rest = await until(BOB, chatId, began.mark, (n) => n.messages.some((m) => m.status === 'done'));
+      expect(steps(rest, agent.id)).toEqual([['done', DONE_TEXT]]);
+      expect(rest.at(-1)).toMatchObject({ reload: false, writing: [] });
+      // Запись журнала — одно «открыл чат», а не на каждый запрос.
+      expect(store.opened).toEqual([`bob ${chatId}`]);
+    });
+
+    it('закрытый ответ приходит заглушкой и ленту перечитывать не велит; ответа по скрытой вещи нет: «Пишет…» просто уходит', async () => {
+      const { chatId } = await shared();
+      for (const absent of [false, true]) {
+        slowly();
+        const mark = await markOf(BOB, chatId);
+        const { agent } = await send(chatId, 'Что в файле?');
+        store.shutFor.set('bob', new Map([...(store.shutFor.get('bob') ?? []), [agent.id, { absent }]]));
+        const got = await until(BOB, chatId, mark, (n) => n.writing.length === 0 && n.messages.every((m) => m.role === 'agent'));
+        expect(got.map((n) => n.reload)).toEqual(got.map(() => false));
+        if (absent) expect(JSON.stringify(got)).not.toContain(agent.id);
+        else expect(steps(got, agent.id)).toEqual([['streaming', []], ['done', [{ type: 'closed-answer' }]]]);
+        expect(JSON.stringify(got)).not.toContain('готово');
+      }
+    });
+
+    it('сверка ещё идёт — у участника всё ещё «Пишет…»; закончилась — приходит итог (5.34)', async () => {
+      const { chatId } = await shared();
+      memory.closed = { sources: [{ kind: 'file', id: 'f-1', title: null }], answers: [] };
+      let release = (): void => undefined;
+      const gate = new Promise<void>((r) => (release = r));
+      const end = memory.endCheck.bind(memory);
+      memory.endCheck = async (...a) => (await gate, end(...a));
+      models.scripts = [answer('Всё готово.')];
+      const mark = await markOf(BOB, chatId);
+      const { agent } = await send(chatId, 'Как дела?');
+      await readAll(chatId, agent.id);
+      const n = await news(BOB, chatId, mark);
+      expect([n.writing, steps([n], agent.id)]).toEqual([[agent.id], [['streaming', []]]]);
+      const next = news(BOB, chatId, n.mark);
+      expect(await waits(next)).toBe(true);
+      release();
+      expect([(await next).writing, steps([await next], agent.id)]).toEqual([[], [['done', DONE_TEXT]]]);
+    });
+
+    it('раскрыли, закрыли обратно, заменили сообщение — перечитать ленту; владельцу об этом не говорится', async () => {
+      const { chatId } = await shared();
+      models.scripts = [answer('Всё готово.')];
+      const { agent } = await send(chatId, 'Как дела?');
+      await readAll(chatId, agent.id);
+      await chats.idle();
+      for (const act of [() => post(ALICE, `/api/chats/${chatId}/messages/${agent.id}/open`), () => del(ALICE, `/api/chats/${chatId}/messages/${agent.id}/open`)]) {
+        const [his, own] = [news(BOB, chatId, await markOf(BOB, chatId)), news(ALICE, chatId, await markOf(ALICE, chatId))];
+        await sleep(30);
+        expect((await act()).status).toBe(200);
+        expect((await his).reload).toBe(true);
+        expect(await own).toMatchObject({ reload: false, messages: [], writing: [] });
+      }
+    });
+
+    it('доступ к чату забрали, пока страница ждала, — 404 и ничего нового; ожидание будит сама перемена прав', async () => {
+      const { chatId, readers } = await shared();
+      const mark = await markOf(BOB, chatId);
+      for (const wake of [() => chats.rightsChanged([chatId]), () => chats.rightsChanged(null), async () => void (await send(chatId, 'Уже без Боба'))]) {
+        readers.add('bob');
+        const waiting = newsAt(BOB, chatId, await markOf(BOB, chatId));
+        await sleep(30);
+        readers.delete('bob');
+        const from = Date.now();
+        await wake();
+        const r = await waiting;
+        expect([r.status, await r.json()]).toEqual([404, { error: 'not-found' }]);
+        expect(Date.now() - from).toBeLessThan(POLL_MS - 50);
+      }
+      expect((await newsAt(BOB, chatId, mark)).status).toBe(404);
+      expect((await newsAt(BOB, 'нет-такого', mark)).status).toBe(404);
+    });
+
+    it('вышел, пока ждал, — 401', async () => {
+      await shared();
+      const chatId = must(store.chats.at(-1)).id;
+      const mark = await markOf(BOB, chatId);
+      let out = false;
+      const routes = createChatRoutes({ whoAmI: async (req) => (out ? null : stubWhoAmI(req)), store, models, memory, pollWaitMs: POLL_MS });
+      const other = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats: routes }));
+      await new Promise<void>((r) => other.listen(0, '127.0.0.1', r));
+      try {
+        const at = `http://127.0.0.1:${(other.address() as AddressInfo).port}`;
+        const fresh = must(((await (await get(BOB, `/api/chats/${chatId}/messages`, at)).json()) as { mark?: string }).mark);
+        // Отметка другого запуска сервера: что было, неизвестно — перечитать.
+        expect(await (await get(BOB, `/api/chats/${chatId}/news?after=${mark}`, at)).json()).toMatchObject({ reload: true, messages: [] });
+        const waiting = get(BOB, `/api/chats/${chatId}/news?after=${fresh}`, at);
+        await sleep(30);
+        out = true;
+        await routes.rightsChanged(null);
+        expect((await waiting).status).toBe(401);
+      } finally {
+        await new Promise<void>((r) => other.close(() => r()));
+      }
+    });
+
+    it('забрали доступ к файлу или вещи — «перечитай» сразу и участнику, и самому владельцу, пока ничего не идёт; других чатов не будит; без имени и причины', async () => {
+      const { chatId } = await shared();
+      models.scripts = [answer('Всё готово.')];
+      const { agent } = await send(chatId, 'Что в файле?');
+      await readAll(chatId, agent.id);
+      await chats.idle();
+      store.relying.set('f-1', [chatId]);
+      const waiting = await Promise.all([ALICE, BOB].map(async (who) => ({ who, n: news(who, chatId, await markOf(who, chatId)) })));
+      await sleep(30);
+      for (const who of ['alice', 'bob']) store.shutFor.set(who, new Map([[agent.id, { absent: false }]]));
+      await chats.rightsChanged(['другая']);
+      for (const { n } of waiting) expect(await waits(n)).toBe(true);
+      const from = Date.now();
+      await chats.rightsChanged(['f-1']);
+      for (const { n } of waiting) {
+        const got = await n;
+        expect(got).toEqual({ mark: got.mark, reload: true, messages: [], writing: [] });
+      }
+      expect(Date.now() - from).toBeLessThan(100);
+      // Перечитал — больше не велено, пока снова не изменится; без события перемена видна в конце ожидания, и со старой отметкой — сразу.
+      const mark = await markOf(BOB, chatId);
+      expect((await news(BOB, chatId, mark)).reload).toBe(false);
+      const quiet = news(BOB, chatId, mark);
+      await sleep(30);
+      store.shutFor.clear();
+      expect((await quiet).reload).toBe(true);
+      expect((await news(BOB, chatId, mark)).reload).toBe(true);
+    });
+
+    it('ответ появился на открытой странице спросившего, потом доступ к его опоре забрали — «перечитай», хотя страница ленту с тех пор не читала', async () => {
+      const { chatId } = await shared();
+      const mark = await markOf(ALICE, chatId);
+      models.scripts = [answer('Всё готово.')];
+      const { agent } = await send(chatId, 'Что в файле?');
+      await readAll(chatId, agent.id);
+      await chats.idle();
+      const waiting = news(ALICE, chatId, mark);
+      expect(await waits(waiting)).toBe(true);
+      store.shutFor.set('alice', new Map([[agent.id, { absent: false }]]));
+      await chats.rightsChanged(null);
+      expect((await waiting).reload).toBe(true);
+      // И когда страница в тот миг не ждала.
+      expect((await news(ALICE, chatId, mark)).reload).toBe(true);
+    });
+
+    it('права меняют другим адресом Системы — ждущая страница узнаёт сразу; отказ в правах и чтение не будят', async () => {
+      const { chatId } = await shared();
+      const real = chats.rightsChanged;
+      const told: unknown[] = [];
+      chats.rightsChanged = async (ids) => (told.push(ids), real(ids));
+      const routes: Routes = (_req, res, path) => {
+        if (!path.startsWith('/api/things/')) return false;
+        res.writeHead(path.endsWith('/denied') ? 403 : 204);
+        res.end();
+        return true;
+      };
+      const other = createServer(createHandler(SHA, async () => true, routes, { whoAmI: stubWhoAmI, chats }));
+      await new Promise<void>((r) => other.listen(0, '127.0.0.1', r));
+      try {
+        const at = `http://127.0.0.1:${(other.address() as AddressInfo).port}`;
+        const call = (path: string, method: string) => fetch(at + path, { method, headers: { ...cookie(ALICE), origin: at } });
+        await call('/api/things/f-1/access/denied', 'DELETE');
+        await call('/api/things/f-1', 'GET');
+        expect(told).toEqual([]);
+        store.relying.set('f-1', [chatId]);
+        const waiting = news(BOB, chatId, await markOf(BOB, chatId));
+        await sleep(30);
+        store.shutFor.set('bob', new Map([['ответ', { absent: false }]]));
+        const from = Date.now();
+        expect((await call('/api/things/f-1/access/bob', 'DELETE')).status).toBe(204);
+        expect([(await waiting).reload, told]).toEqual([true, [['f-1']]]);
+        expect(Date.now() - from).toBeLessThan(POLL_MS - 50);
+      } finally {
+        await new Promise<void>((r) => other.close(() => r()));
+      }
+    });
+
+    it('отметка — на любой странице, где показан конец; на прочих её нет; негодная — 400, без входа — 401, другой метод — 405', async () => {
+      const { chatId } = await shared();
+      for (let i = 0; i < 3; i += 1) {
+        models.scripts = [answer('Да.')];
+        await readAll(chatId, (await send(chatId, `вопрос ${i}`)).agent.id);
+      }
+      await chats.idle();
+      const has = async (q: string): Promise<boolean> => (await feed(BOB, chatId, q)).mark !== undefined;
+      const first = must((await feed(BOB, chatId)).messages.at(-1));
+      expect([await has('?limit=2'), await has('?after=4'), await has('?after=1&limit=2'), await has('?before=5'), await has(`?around=${first.id}&limit=3`), await has(`?around=${first.id}`)]).toEqual([true, true, false, false, false, true]);
+      const at = `/api/chats/${chatId}/news`;
+      expect([(await get(BOB, at)).status, (await get(BOB, `${at}?after=1`)).status, (await get(null, at)).status, (await post(ALICE, at)).status]).toEqual([400, 400, 401, 405]);
+    });
+
+    it('больше восьми страниц одного человека сразу не ждут — 429; ушли — место свободно; ход своего ответа считается отдельно', async () => {
+      const { chatId } = await shared();
+      const mark = await markOf(ALICE, chatId);
+      const gone = new AbortController();
+      const pages = Array.from({ length: 8 }, () => fetch(`${base}/api/chats/${chatId}/news?after=${mark}`, { headers: cookie(ALICE), signal: gone.signal }).catch(() => null));
+      await sleep(60);
+      const ninth = await newsAt(ALICE, chatId, mark);
+      expect([ninth.status, ninth.headers.get('retry-after')]).toEqual([429, '1']);
+      expect(await waits(news(BOB, chatId, await markOf(BOB, chatId)))).toBe(true);
+      slowly();
+      const { agent } = await send(chatId, 'Как дела?');
+      expect((await readAll(chatId, agent.id)).last.status).toBe('done');
+      gone.abort();
+      await Promise.all(pages);
+      await sleep(30);
+      expect((await newsAt(ALICE, chatId, mark)).status).toBe(200);
+    });
+
+    it('запросов больше предела — 429 с Retry-After', async () => {
+      const { chatId } = await shared();
+      const { max } = CHAT_LIMITS.news;
+      const codes: number[] = [];
+      for (let i = 0; i < max; i += 50) codes.push(...(await Promise.all(Array.from({ length: 50 }, () => newsAt(BOB, chatId, 'негодная')))).map((r) => r.status));
+      expect(new Set(codes)).toEqual(new Set([400]));
+      const r = await newsAt(BOB, chatId, 'негодная');
+      expect([r.status, Number(r.headers.get('retry-after')) > 0]).toEqual([429, true]);
     });
   });
 
