@@ -8,12 +8,13 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, type Browser, type Page, type Request } from '@playwright/test';
+import { chromium, type Browser, type Page } from '@playwright/test';
 import { build } from 'vite';
 import type { LlmConnections, PersonalKeys } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
+import { explained, trace, type Trace } from './crawl-trace';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/desk', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/cabinet/settings/models', '/system', '/system/appearance', '/system/roles', '/system/access', '/system/access/categories'];
@@ -153,7 +154,7 @@ const ALL_PINNED = ['cabinet', 'knowledge', 'system', 'desk', 'comp', 'shelf', '
 let userSeq = 0;
 
 /** Каждый проход начинается с нового человека: состояние сервера не тянется от прошлого клика. */
-async function open(page: Page, role: string, seed: Seed, url: string, path: string[]): Promise<void> {
+async function open(page: Page, traced: Trace, role: string, seed: Seed, url: string, path: string[]): Promise<void> {
   const value = `${role}:u${++userSeq}`;
   await page.context().addCookies([{ name: 'system-stub-user', value, url: base }]);
   if (seed === 'full') {
@@ -163,11 +164,13 @@ async function open(page: Page, role: string, seed: Seed, url: string, path: str
     });
     expect(res.ok()).toBe(true);
   }
-  await page.goto(base + url);
-  await page.waitForSelector('main');
-  for (const key of path) {
-    await clickByKey(page, key);
-    await quiet(page);
+  await explained(page, traced, url, 'открытие страницы', async () => {
+    await page.goto(base + url);
+    await page.waitForSelector('main');
+  });
+  for (const [i, key] of path.entries()) {
+    await explained(page, traced, url, `нажатие ${path.slice(0, i + 1).join(' > ')}`, () => clickByKey(page, key));
+    await quiet(page, traced);
   }
 }
 
@@ -181,13 +184,11 @@ async function clickByKey(page: Page, key: string): Promise<void> {
   await page.waitForTimeout(20);
 }
 
-const inFlight = new WeakMap<Page, Set<Request>>();
-
 /** Клик на пути к проверяемому элементу сработал: запросов в пути нет. Иначе снимок «до» видит экран без строки «Повернути», и её кнопка кажется мёртвой. */
-async function quiet(page: Page): Promise<void> {
+async function quiet(page: Page, traced: Trace): Promise<void> {
   const until = Date.now() + SETTLE_MS;
   for (let calm = 0; calm < 3 && Date.now() < until; ) {
-    calm = (inFlight.get(page)?.size ?? 0) === 0 ? calm + 1 : 0;
+    calm = traced.inFlight.size === 0 ? calm + 1 : 0;
     // Ждать в самой странице: под нагрузкой ей нужно время, чтобы разобрать ответ и послать следующий запрос.
     await page.evaluate(() => new Promise<void>((r) => window.setTimeout(() => window.setTimeout(r, 10), 10))).catch(() => undefined);
   }
@@ -242,19 +243,7 @@ async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicke
   });
   const page = await context.newPage();
   page.setDefaultTimeout(5_000);
-  const going = new Set<Request>();
-  inFlight.set(page, going);
-  page.on('request', (r) => going.add(r));
-  page.on('requestfinished', (r) => going.delete(r));
-  page.on('requestfailed', (r) => going.delete(r));
-  // О запросах, оборванных переходом на другой адрес, Playwright не сообщает: без очистки один такой «в пути» навсегда, и каждый quiet() ждёт до предела.
-  let leaving = false;
-  page.on('request', (r) => (leaving ||= r.isNavigationRequest() && r.frame() === page.mainFrame()));
-  page.on('framenavigated', (f) => {
-    if (f !== page.mainFrame() || !leaving) return;
-    leaving = false;
-    going.clear();
-  });
+  const traced = trace(page);
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
   const dead: string[] = [];
@@ -265,7 +254,7 @@ async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicke
   const queue: { url: string; path: string[] }[] = START.map((url) => ({ url, path: [] }));
 
   for (let item = queue.shift(); item !== undefined; item = queue.shift()) {
-    await open(page, role, seed, item.url, item.path);
+    await open(page, traced, role, seed, item.url, item.path);
     const list = await controls(page);
     const keys = new Set(list.map((c) => kind(c.key)));
     const stateKey = `${item.url}|${[...keys].sort().join(',')}`;
@@ -273,7 +262,7 @@ async function crawl(role: string, seed: Seed): Promise<{ dead: string[]; clicke
     seen.add(stateKey);
     if (process.env['CRAWL_LOG']) console.error(`[crawl] ${role}/${seed} ${item.url} ${item.path.join('>')} · ${list.length} элементов · очередь ${queue.length}`);
     for (const c of list) {
-      await open(page, role, seed, item.url, item.path);
+      await open(page, traced, role, seed, item.url, item.path);
       const before = await snapshot(page);
       clicked++;
       try {
@@ -326,9 +315,12 @@ describe('телефон (Э99, Т04.31, карточка 1.7)', () => {
     try {
       await context.addCookies([{ name: 'system-stub-user', value: 'master:phone', url: base }]);
       const page = await context.newPage();
+      const traced = trace(page);
       for (const url of START) {
-        await page.goto(base + url);
-        await page.waitForSelector('main');
+        await explained(page, traced, url, 'открытие страницы', async () => {
+          await page.goto(base + url);
+          await page.waitForSelector('main');
+        });
         const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
         expect(overflow, url).toBeLessThanOrEqual(1);
         expect(await page.getByTestId('corridor').isVisible(), url).toBe(false);
@@ -365,9 +357,12 @@ describe('телефон (Э99, Т04.31, карточка 1.7)', () => {
     try {
       await context.addCookies([{ name: 'system-stub-user', value: 'master:tablet', url: base }]);
       const page = await context.newPage();
+      const traced = trace(page);
       for (const url of START) {
-        await page.goto(base + url);
-        await page.waitForSelector('main');
+        await explained(page, traced, url, 'открытие страницы', async () => {
+          await page.goto(base + url);
+          await page.waitForSelector('main');
+        });
         const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
         expect(overflow, url).toBeLessThanOrEqual(1);
         expect(await page.getByTestId('corridor').isVisible(), url).toBe(true);
