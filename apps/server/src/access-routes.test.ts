@@ -156,7 +156,7 @@ describe('адреса ролей и категорий', () => {
     server = createServer(
       createHandler(SHA, async () => true, createRoutes({ auth, people: {} as People, webRoot: '/nonexistent', things: things.seam, roles: roles.seam }), {
         whoAmI: async () => ({ id: USER_ID, role: 'employee' }),
-        rightsOf: async () => ({ roleId: OTHER, createCategories: false, assignCategories: false, grantAccess, upload: [] }),
+        rightsOf: async () => ({ roleId: OTHER, createCategories: false, assignCategories: false, grantAccess, createSkills: true, upload: [] }),
       }),
     );
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -168,7 +168,7 @@ describe('адреса ролей и категорий', () => {
       canOpenSystem: false,
       language: 'en',
       roleId: OTHER,
-      rights: { createCategories: false, assignCategories: false, grantAccess: true, upload: [] },
+      rights: { createCategories: false, assignCategories: false, grantAccess: true, createSkills: true, upload: [] },
     });
     for (const path of ['/api/appearance', '/api/system/jobs', '/api/system/backups', '/api/system/backups/target', '/api/system/personal-key', '/api/system/login-settings', '/api/people']) {
       expect((await call('GET', path)).status, path).toBe(403);

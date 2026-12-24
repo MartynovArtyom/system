@@ -154,6 +154,12 @@ export const thingAllowed = (t: string, viewer: string, personal: boolean): stri
     ? `((${t}."visibility" <> 'personal' AND NOT ${t}."personalOrigin") OR ${t}."authorId" = ${viewer})`
     : `(${t}."visibility" <> 'personal' AND NOT ${t}."personalOrigin")`;
 
+/**
+ * Вещи, которых нет в индексе памяти и в get_record: чат идёт своим пересказом, агент записью не бывает, а у скилла запись
+ * показала бы одно имя, и под ответом стояло бы «использовано» без текста (решение 7986387712). Скилл агент берёт сам — 6.2.
+ */
+const NOT_RECORDS = `('chat', 'agent', 'skill')`;
+
 export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKeys): Memory {
   const person = (actor: JournalActor) => ({ id: actor.id, label: actor.email });
 
@@ -366,7 +372,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       const things = await pool.query<{ id: string; title: string; kind: string; type: string; subtype: string | null; createdAt: Date; nameSealed: Buffer | null }>(
         `SELECT t."id", t."title", t."kind", t."type", t."subtype", t."createdAt", f."nameSealed"
            FROM "thing" t LEFT JOIN "file" f ON f."id" = t."id"
-          WHERE t."kind" NOT IN ('chat', 'agent') AND ${opens('t', '$1', '$2')} AND ${thingAllowed('t', '$1', personal)}
+          WHERE t."kind" NOT IN ${NOT_RECORDS} AND ${opens('t', '$1', '$2')} AND ${thingAllowed('t', '$1', personal)}
           ORDER BY t."createdAt" DESC, t."id" LIMIT $3`,
         [actor.id, master, MEMORY_LIMITS.thingCandidates],
       );
@@ -488,7 +494,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         const r = await pool.query<{ id: string; title: string; kind: string; type: string; subtype: string | null; createdAt: Date; nameSealed: Buffer | null; mime: string | null }>(
           `SELECT t."id", t."title", t."kind", t."type", t."subtype", t."createdAt", f."nameSealed", f."mime"
              FROM "thing" t LEFT JOIN "file" f ON f."id" = t."id"
-            WHERE t."id" = $1 AND t."kind" NOT IN ('chat', 'agent') AND ${opens('t', '$2', '$3')} AND ${thingAllowed('t', '$2', personal)}`,
+            WHERE t."id" = $1 AND t."kind" NOT IN ${NOT_RECORDS} AND ${opens('t', '$2', '$3')} AND ${thingAllowed('t', '$2', personal)}`,
           [parsed.id, reader.actor.id, master],
         );
         const row = r.rows[0];

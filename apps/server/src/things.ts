@@ -2,7 +2,7 @@
 // Договор адресов — в карточке #125 (и уточнение тимлида 7699443350). Право решает ядро (@system/db, Things):
 // здесь только вход, разбор запроса и перевод ответа шва в HTTP.
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { AccessRequests, Auth, CategoryProposal, CategoryProposalFailure, Thing, ThingError, ThingListItem, ThingProperties, ThingPropertiesStore, Things } from '@system/db';
+import type { AccessRequests, Auth, CategoryProposal, CategoryProposalFailure, Thing, ThingError, ThingFailure, ThingListItem, ThingProperties, ThingPropertiesStore, Things } from '@system/db';
 import { accessRequestJson, failRequest } from './access-requests.js';
 import { HttpError, readJson, requestHeaders, seamThrown, sendJson } from './http.js';
 
@@ -46,11 +46,19 @@ const STATUS: Record<ThingError, number> = {
   forbidden: 403,
   'upload-forbidden': 403,
   'widens-access': 403,
+  'name-taken': 409,
 };
 
-function fail(error: ThingError): never {
+export function failThing({ error, suggestion }: ThingFailure): never {
   if (error === 'not-found') throw new HttpError(404, NOT_FOUND);
-  throw new HttpError(STATUS[error], { error });
+  throw new HttpError(STATUS[error], { error, ...(suggestion === undefined ? {} : { suggestion }) });
+}
+
+/** Отказ на чтение: закрытая вещь, видная названием, — экрану, что закрыто и просил ли уже человек (Т11.24). */
+export async function failThingRead(requests: AccessRequests | undefined, actor: { id: string; email: string }, id: string, failure: ThingFailure): Promise<never> {
+  const closed = failure.error === 'forbidden' && requests ? await requests.closed(actor, id) : null;
+  if (closed) throw new HttpError(403, { error: 'forbidden', thing: closed.thing, request: closed.request && accessRequestJson(closed.request) });
+  failThing(failure);
 }
 
 const proposalJson = (p: CategoryProposal) => ({
@@ -156,13 +164,6 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
     return options.properties;
   }
 
-  /** Отказ на чтение: закрытая вещь, видная названием, — экрану, что закрыто и просил ли уже человек (Т11.24). */
-  async function failRead(actor: { id: string; email: string }, id: string, error: ThingError): Promise<never> {
-    const closed = error === 'forbidden' && options.requests ? await options.requests.closed(actor, id) : null;
-    if (closed) throw new HttpError(403, { error: 'forbidden', thing: closed.thing, request: closed.request && accessRequestJson(closed.request) });
-    fail(error);
-  }
-
   return async (req, res, path, method) => {
     if (path === THINGS_API) {
       allow(method, ['GET', 'POST']);
@@ -177,7 +178,7 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
       const body = await readJson(req);
       const input = pick(body, ['kind', 'title', 'visibility', 'categoryIds'] as const);
       const r = await store().create(actor, { kind: input.kind, title: input.title, ...input });
-      if (!r.ok) fail(r.error);
+      if (!r.ok) failThing(r);
       sendJson(res, 201, thingJson(r.value));
       return true;
     }
@@ -211,7 +212,7 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
       allow(method, ['GET']);
       const actor = await signedIn(req);
       const r = await properties().get(actor, about[1] ?? '');
-      if (!r.ok) return failRead(actor, about[1] ?? '', r.error);
+      if (!r.ok) return failThingRead(options.requests, actor, about[1] ?? '', r);
       sendJson(res, 200, propertiesJson(r.value));
       return true;
     }
@@ -252,7 +253,7 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
       const actor = await signedIn(req);
       const [, id = '', personId = ''] = access;
       const r = method === 'PUT' ? await store().share(actor, id, personId) : await store().unshare(actor, id, personId);
-      if (!r.ok) fail(r.error);
+      if (!r.ok) failThing(r);
       res.writeHead(204, { 'Cache-Control': 'no-store' });
       res.end();
       return true;
@@ -265,7 +266,7 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
       if (method === 'GET') {
         const actor = await signedIn(req);
         const r = await store().get(actor, id);
-        if (!r.ok) return failRead(actor, id, r.error);
+        if (!r.ok) return failThingRead(options.requests, actor, id, r);
         sendJson(res, 200, thingJson(r.value));
         return true;
       }
@@ -275,12 +276,12 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
       const patch = pick(body, ['title', 'visibility', 'categoryIds'] as const);
       if (options.properties) {
         const r = await options.properties.update(actor, id, patch).catch(seamThrown);
-        if (!r.ok) fail(r.error);
+        if (!r.ok) failThing(r);
         sendJson(res, 200, { ...thingJson(r.value.thing), circle: r.value.circle });
         return true;
       }
       const r = await store().update(actor, id, patch).catch(seamThrown);
-      if (!r.ok) fail(r.error);
+      if (!r.ok) failThing(r);
       sendJson(res, 200, thingJson(r.value));
       return true;
     }
