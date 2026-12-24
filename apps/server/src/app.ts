@@ -115,6 +115,15 @@ export interface HandlerOptions {
 /** Отказ поставщика модели: его подробности в лог не идут. */
 const isModelErrorLike = (err: unknown): boolean => (err as { code?: unknown } | null)?.code === 'MODEL_ERROR';
 
+/** Адреса, которыми меняют права на вещи; после своей вещи в адресе — её id. */
+const RIGHTS_PATHS = /^\/api\/(?:(?:things|skills|base)\/([0-9A-Za-z-]{1,64})|files|categories|people|access-requests|system\/roles|chats\/[^/]+\/proposals)(?:\/|$)/;
+
+/** Чьи права мог изменить запрос (5.35): id вещи; null — чьи угодно; undefined — ничьи. */
+export function rightsTouched(path: string, method: string): readonly string[] | null | undefined {
+  const m = method === 'GET' || method === 'HEAD' ? null : RIGHTS_PATHS.exec(path);
+  return m === null ? undefined : m[1] === undefined ? null : [m[1]];
+}
+
 interface Ctx {
   version: string;
   whoAmI: WhoAmI;
@@ -330,6 +339,14 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     // Карточка 2.14: заголовки защиты на любой ответ и проверка Origin изменяющих запросов к API — до всех обработчиков.
     setSecurityHeaders(req, res);
     if (refuseForeignOrigin(req, res, path, method)) return;
+
+    // Права изменились — открытые страницы чатов узнают об этом сразу (5.35). Не вышло — узнают следующим своим запросом.
+    const touched = rightsTouched(path, method);
+    if (touched !== undefined) {
+      res.once('finish', () => {
+        if (res.statusCode >= 200 && res.statusCode < 300) chatRoute.rightsChanged(touched).catch(() => console.error('чат: открытым страницам не сказано о перемене прав'));
+      });
+    }
 
     // Вход, установщик, восстановление и статика интерфейса (карточка 1.3).
     if (routes?.(req, res, path, method)) return;

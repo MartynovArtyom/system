@@ -294,6 +294,7 @@ export {
   type FilePart,
   type MessageErrorReason,
   type MessagePage,
+  type ClosedView,
   type MessagePart,
   type MessagePatch,
   type MessageRef,
