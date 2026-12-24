@@ -87,8 +87,8 @@ import { BASE_TOOLS, BASE_UNAVAILABLE, baseNotes, CHANGE_THING, GET_THING, isBas
 import { takeNotificationsLimit } from './notifications.js';
 import { attachedFile, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_NOT_UPLOADED, FILE_READABLE, buildRequest, buildSummaryRequest, escapeSlot, modelFamily, modelHasTools, type PromptSlots, type RequestPart } from './prompt.js';
 import { attachedIds, attachmentChars, fitsAlone, isAttachment, partsWithFiles, unreadFiles, withoutAttachments, type AttachmentPart, type PlacedFile } from './attachments.js';
-import { runTakeSkill, renderSkills, SKILL_LIMITS, skillSight, TAKE_SKILL, TAKE_SKILL_TOOL, type SkillSight } from './skill-use.js';
-import { actionAllowed, closedItemsIn, endsWithQuestion, NO_TASK_AT_WORK, editedByPerson, goOnNote, look, nextItemRef, renderTask, renderTasks, runTask, sightOf, TASK, taskAtWork, TASK_CALLS_PER_ANSWER, TASK_TOOL, TOO_MANY_TASK_CALLS, shownWritings, type TaskSight } from './task.js';
+import { runTakeSkill, renderSkills, SKILL_LIMITS, skillSight, TAKE_SKILL, TAKE_SKILL_TOOL, nodeSkills, workSkills, type SkillSight } from './skill-use.js';
+import { actionAllowed, closedItemsIn, endsWithQuestion, NO_TASK_AT_WORK, editedByPerson, goOnNote, look, nextItemRef, renderTask, renderTasks, runTask, sightOf, TASK, taskAtWork, TASK_CALLS_PER_ANSWER, TASK_TOOL, TOO_MANY_TASK_CALLS, shownWritings, taskForSkill, type TaskSight } from './task.js';
 import { CLOSED_NOTE, closedFileLine, closedAnswerLine, closedParts, hasClosedLine, heldRanges, hidePlace, parseRecall, RECALL, RECALL_CLOSED, RECALL_CLOSED_TOOL, RECALL_REFUSED, recalledAnswer, summaryHoldsClosed, TOO_MANY_RECALLS, type ClosedParts } from './closed-recall.js';
 import { badFileCall, FILE_TOOLS, NOT_TEXT, parseFileCall, readSpan, READ_FILE, READ_FILE_TOOL, SEARCH_FILE, SEARCH_FILE_TOOL } from './file-tools.js';
 import { TEXTUAL } from './file-type.js';
@@ -1376,6 +1376,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
             notify(run);
             keptText = r.kept;
             isError = r.isError;
+            if (!isError) await keepSkills(run);
           } catch (err) {
             console.error(`чат: инструмент ${TASK} не выполнен (${String(codeOf(err) ?? 'ошибка')})`);
             text = 'cannot save the task now';
@@ -1413,6 +1414,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
           text = r.text;
           keptText = r.kept;
           isError = r.isError;
+          if (!isError) await keepSkills(run);
         } catch (err) {
           // Не записалось у ответа или в журнал: текста скилла модель не получает.
           console.error(`чат: инструмент ${TAKE_SKILL} не выполнен (${String(codeOf(err) ?? 'ошибка')})`);
@@ -1593,6 +1595,28 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       notify(run);
     } catch (err) {
       console.error(`чат: прочитанное не записано в задачу (${String(codeOf(err) ?? 'ошибка')})`);
+    }
+  }
+
+  /**
+   * Взятые скиллы — в узел задачи (6.53): со следующего ответа их ставит Система. Задачи ещё нет — ждут её до конца
+   * ответа. Не записалось — ответ цел: агент возьмёт скилл снова, в лог причина.
+   */
+  async function keepSkills(run: Run): Promise<void> {
+    if (!options.tasks) return;
+    try {
+      for (;;) {
+        const [skill] = run.skills.unbound;
+        const task = taskForSkill(run.tasks);
+        if (skill === undefined || task === null) return;
+        const bound = await options.tasks.bindSkill(run.owner, run.chatId, run.messageId, run.tasks.seen, task.number, skill);
+        // Задачу изменили в другом месте: агент перечитает её, и запись пройдёт после этого.
+        if (bound === null) return;
+        run.skills.unbound.shift();
+        for (const t of bound) look(run.tasks, t);
+      }
+    } catch (err) {
+      console.error(`чат: скилл не записан в задачу (${String(codeOf(err) ?? 'ошибка')})`);
     }
   }
 
@@ -2215,8 +2239,11 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     // Скиллы, открытые человеку (6.51, Т07.12). Инструмент — всегда, как и остальные; нет скиллов — нет и списка.
     if (!generic && options.skills) {
       const offers = await options.skills.offers(run.owner);
-      run.skills = skillSight(offers);
-      slots.skills = renderSkills(input.text, offers);
+      // Скиллы идущей работы (6.53) ставит сама Система; записано у ответа до запроса.
+      const placed = await options.skills.place({ actor: run.owner, agentId: run.agentId, chatId: input.chat.id, messageId: run.messageId }, nodeSkills(run.tasks.tasks.values()));
+      run.skills = skillSight(offers, placed);
+      slots.taskSkills = workSkills(placed.node);
+      slots.skills = renderSkills(input.text, offers.filter((o) => !run.skills.put.has(o.id)));
       slots.skillTool = true;
       tools = [...(tools ?? []), TAKE_SKILL_TOOL];
     }

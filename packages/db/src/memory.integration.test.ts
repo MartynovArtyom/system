@@ -663,6 +663,27 @@ describe.skipIf(url === '')('память чата на настоящих Postg
       expect(await rows(at)).toHaveLength(1);
     });
 
+    it('скиллы идущей работы (6.53): ставится нынешняя версия, по порядку, пока помещается; закрытый и удалённый пропущены; записано до выдачи', async () => {
+      const [a, b, closed, gone, big] = [await given('А', 'public', { text: 'а'.repeat(60_000) }), await given('Б'), await given('В', 'hidden'), await given('Г'), await given('Д', 'public', { text: 'д'.repeat(50_000) })];
+      await edit(b, 'Новый Б');
+      await admin.query('DELETE FROM "thing_access" WHERE "thingId" = $1', [closed]);
+      await admin.query('UPDATE "thing" SET "deletedAt" = now() WHERE "id" = $1', [gone]);
+      const node = [a, closed, gone, big, b, a].map((skillId) => ({ skillId, how: 'chosen' as const, task: { number: 2, item: [1] } }));
+      const at = await answered(alice, shared);
+      const put = await skills.place(by(alice, shared, at), node);
+      expect(put.node.map((x) => [x.id, x.version, x.owner])).toEqual([[a, 1, bob.email], [b, 2, bob.email]]);
+      expect(put.chars).toBe(60_007);
+      const row = (skillId: string, version: number) => ({ skillId, version, how: 'chosen', task: 2, item: [1] });
+      expect(await rows(at)).toEqual([row(a, 1), row(b, 2)]);
+      const next = await answered(alice, shared);
+      journal.down = true;
+      await expect(skills.place(by(alice, shared, next), node)).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+      journal.down = false;
+      expect(await rows(next)).toEqual([]);
+      await expect(skills.place(by(bob, shared, next), node)).rejects.toThrow('ответа нет');
+      expect(await skills.place(by(alice, shared, next), [])).toEqual({ node: [], chars: 0 });
+    });
+
     it('под ответом — только спросившему: открытый с названием, закрытый без него, скрытого нет вовсе, удалённый — «удалён»; остальным — ничего', async () => {
       const [open, closed, hidden, gone, secret] = [await given('А'), await given('Б'), await given('В'), await given('Г'), await given('Д')];
       const at = await answered(alice, shared);

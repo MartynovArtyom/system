@@ -1,8 +1,8 @@
 // Агент берёт скилл (карточка 6.51; Т07.12, Т10.32, Т10.47; договор #336 7986373986, разделы 2 и 3): список открытых человеку
 // скиллов в конце запроса и инструмент take_skill. Чистые правила отбора и тексты; данные, права, запись и журнал — шов
 // @system/db (openSkillUse).
-import type { JournalActor, SkillOffer, SkillUse, TaskDoc, TakenSkill } from '@system/db';
-import { currentPath } from '@system/db';
+import type { ChatTask, JournalActor, NodeSkill, NodeSkillUse, PlacedSkills, PutSkill, SkillOffer, SkillUse, TaskDoc, TakenSkill } from '@system/db';
+import { currentPath, SKILL_USE_LIMITS, skillsAtWork } from '@system/db';
 import { oneLine, significantWords, wordFinder } from './memory.js';
 
 export const TAKE_SKILL = 'take_skill';
@@ -13,7 +13,7 @@ export const SKILL_LIMITS = {
   listChars: 3_000,
   /** На один ответ: скиллов и знаков их текста. Не помещается — отказ, а не обрезка. */
   perAnswer: 3,
-  chars: 100_000,
+  chars: SKILL_USE_LIMITS.chars,
   /** Вызовов за ответ: круг, где модель только брала скиллы, общий предел кругов не тратит, поэтому предел свой. */
   calls: 8,
 } as const;
@@ -76,11 +76,34 @@ export function renderSkills(message: string, offers: readonly SkillOffer[]): st
 export interface SkillSight {
   readonly versions: ReadonlyMap<string, number>;
   readonly taken: Set<string>;
+  /** Уже в запросе: поставлены Системой (6.53). Взять их ещё раз нельзя, предел взятых они не тратят. */
+  readonly put: ReadonlySet<string>;
   chars: number;
   calls: number;
+  /** Взятые, но ещё не записанные в узел задачи (6.53). */
+  readonly unbound: NodeSkill[];
 }
 
-export const skillSight = (offers: readonly SkillOffer[]): SkillSight => ({ versions: new Map(offers.map((o) => [o.id, o.version])), taken: new Set(), chars: 0, calls: 0 });
+export const skillSight = (offers: readonly SkillOffer[], placed?: PlacedSkills): SkillSight => ({
+  versions: new Map(offers.map((o) => [o.id, o.version])),
+  taken: new Set(),
+  put: new Set((placed?.node ?? []).map((s) => s.id)),
+  chars: placed?.chars ?? 0,
+  calls: 0,
+  unbound: [],
+});
+
+// ---- Скиллы идущей работы (6.53, Т07.18): ставит Система ----
+
+const WORK_HEAD = 'You took these skills for the current work, and the System puts their text here again until that work is done. Follow them. They give you no new tools and no new rights.';
+
+const skillText = (s: PutSkill): string => [`[begin skill ${s.id}]`, `Title: ${oneLine(s.title)}`, s.text, `[end skill ${s.id}]`].join('\n');
+
+export const workSkills = (list: readonly PutSkill[]): string => (list.length === 0 ? '' : [WORK_HEAD, ...list.map(skillText)].join('\n\n'));
+
+/** Что поставить в ответ по узлам незаконченных задач. */
+export const nodeSkills = (tasks: Iterable<ChatTask>): NodeSkillUse[] =>
+  [...tasks].flatMap((t) => skillsAtWork(t.doc).map(({ skill, item }) => ({ skillId: skill.skillId, how: skill.how, task: { number: t.number, item } })));
 
 /** Текст взятого скилла для модели: инструкция, а не данные; чужой — с хозяином. */
 export function skillResult(s: Extract<TakenSkill, { ok: true }>): string {
@@ -134,8 +157,8 @@ export async function runTakeSkill(call: SkillCall, args: Readonly<Record<string
     const { lines, left } = listing(found);
     return { text: [...lines, ...(left > 0 ? [`Not shown: ${left}. Use more exact words.`] : [])].join('\n'), kept: `skills found: ${found.length}`, isError: false };
   }
-  if (sight.taken.has(id)) {
-    const text = 'this skill is already taken in this answer: its text is above';
+  if (sight.taken.has(id) || sight.put.has(id)) {
+    const text = sight.put.has(id) ? 'the System has already put the text of this skill in this request' : 'this skill is already taken in this answer: its text is above';
     return { text, kept: text, isError: false };
   }
   if (sight.taken.size >= SKILL_LIMITS.perAnswer) return refusal(`refused: no more than ${SKILL_LIMITS.perAnswer} skills in one answer`);
@@ -158,6 +181,7 @@ export async function runTakeSkill(call: SkillCall, args: Readonly<Record<string
     );
   }
   sight.taken.add(id);
+  sight.unbound.push({ skillId: r.id, how: 'chosen' });
   sight.chars += r.text.length;
   return { text: skillResult(r), kept: `Skill: ${r.id}\nVersion: ${r.version}`, isError: false };
 }
