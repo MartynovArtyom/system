@@ -28,9 +28,11 @@ import {
   stopChat,
   type Agent,
   type AnswerCut,
+  type AnswerScope,
   type Chat,
   type ChatMessage,
   type FileUnread,
+  type ForOthers,
   type Proposal,
   type ClosedThing,
   type FilePart,
@@ -43,6 +45,7 @@ import {
 } from "./api";
 import { AccessRequestCard, isAccessEvent, NoAccess } from "./access-request";
 import { AgentsBlock, agentPath } from "./agents";
+import { AnswerForOthers, ClosedAnswer } from "./answer-access";
 import { useApp } from "./app-context";
 import { FilesUnread, helpsAnotherModel } from "./files-unread";
 import { AttachButton, AttachmentList, FilesNotSent, MessageFile, useAttachments } from "./attachments";
@@ -169,9 +172,13 @@ interface Msg {
   filesNotSent?: string[];
   /** Предложения агента под ответом (5.13): приходят, как и созданные агенты, только в истории. */
   proposals?: Proposal[];
+  /** Ответ закрыт от смотрящего (5.32): пришло только место, без текста и причины. */
+  closed?: boolean;
+  /** Спросившему: закрыт ли ответ от читателей чата (5.32); приходит только в истории. */
+  forOthers?: ForOthers;
 }
 
-const toMsg = (m: ChatMessage): Msg => ({
+const openMsg = (m: ChatMessage): Msg => ({
   id: m.id,
   seq: m.seq,
   role: m.role,
@@ -190,8 +197,14 @@ const toMsg = (m: ChatMessage): Msg => ({
   ...(m.filesUnread ? { filesUnread: m.filesUnread } : {}),
   ...(m.filesNotSent ? { filesNotSent: m.filesNotSent } : {}),
   ...(m.proposals ? { proposals: m.proposals } : {}),
+  ...(m.forOthers ? { forOthers: m.forOthers } : {}),
   createdAt: m.createdAt,
 });
+
+/** У закрытого ответа остаётся только место: что бы ни пришло рядом, на экран оно не попадёт. */
+const closedMsg = ({ id, seq, role, status, position, createdAt }: ChatMessage): Msg => ({ id, seq, role, status, position, createdAt, error: null, text: "", model: null, provider: null, closed: true });
+
+const toMsg = (m: ChatMessage): Msg => (m.parts.some((p) => p.type === "closed-answer") ? closedMsg(m) : openMsg(m));
 
 /** Добавить сообщения, которых ещё нет: одно и то же может прийти и ответом на отправку, и догрузкой. */
 const addNew = (prev: Msg[], more: Msg[]): Msg[] =>
@@ -725,12 +738,34 @@ function ChatPane({
             ...(fresh.memoryUsed ? { memoryUsed: fresh.memoryUsed } : {}),
             ...(fresh.agentsCreated ? { agentsCreated: fresh.agentsCreated } : {}),
             ...(fresh.proposals ? { proposals: fresh.proposals } : {}),
+            ...(fresh.forOthers ? { forOthers: fresh.forOthers } : {}),
           }));
       } catch (err) {
         signedOut(err);
       }
     },
     [id, patch],
+  );
+
+  /** Ответ раскрыли или закрыли обратно: перечитать его, а при «и следующие» — всё показанное после него. */
+  const rereadAccess = useCallback(
+    async ({ id: msgId, seq, forOthers }: Msg, scope: AnswerScope): Promise<void> => {
+      const last = scope === "one" ? seq : Math.max(seq, ...msgs.map((m) => m.seq));
+      let after: number | null = seq - 1;
+      try {
+        while (after !== null && after < last && !alive.current.signal.aborted) {
+          const page: MessagesPage = await getMessages(id, { after }, scope === "one" ? 1 : undefined);
+          const fresh = new Map(page.messages.map((m) => [m.id, toMsg(m)]));
+          // Идущий ответ ведёт follow: его текст и позиция новее страницы.
+          setMsgs((prev) => prev.map((m) => (m.status === "streaming" ? m : (fresh.get(m.id) ?? m))));
+          after = page.nextAfter ?? null;
+        }
+      } catch (err) {
+        // Действие уже записано, не дошло только перечитывание: показать хотя бы этот ответ по-новому.
+        if (!signedOut(err)) patch(msgId, (m) => ({ ...m, forOthers: forOthers === "closed" ? "opened" : "closed" }));
+      }
+    },
+    [id, msgs, patch],
   );
 
   const rereadUntilDone = useCallback(
@@ -1226,6 +1261,7 @@ function ChatPane({
             canRaise={m.id === lastAgentId && !readOnly && canRaiseLimit(m, chat, conns)}
             fileNames={fileNames}
             foreign={readOnly}
+            onAccessChanged={(scope) => rereadAccess(m, scope)}
             focus={m.id === focusId}
           />
         ))}
@@ -1382,6 +1418,7 @@ function MessageView({
   onSwitch,
   canRaise,
   foreign,
+  onAccessChanged,
   focus = false,
   fileNames,
 }: {
@@ -1393,6 +1430,8 @@ function MessageView({
   canRaise: boolean;
   /** Чат другого человека: его слова подписаны автором, а не «Вы». */
   foreign: boolean;
+  /** Свой ответ раскрыт читателям или закрыт обратно (5.32). */
+  onAccessChanged: (scope: AnswerScope) => Promise<void>;
   /** Сообщение, к которому перешли из журнала (3.16): подсвечено. */
   focus?: boolean;
   /** Имена файлов показанной переписки: сервер называет непринятые файлы по id. */
@@ -1434,6 +1473,9 @@ function MessageView({
           )}
           {system && m.createdAt && <p className="hint chat-event-time">{dateTime(m.createdAt, lang)}</p>}
         </div>
+      ) : m.closed ? (
+        // Пока ответ идёт, он закрыт до сверки (Т05.46) и может открыться: видно только «Пишет…».
+        m.status !== "streaming" && <ClosedAnswer own={!foreign} />
       ) : agent ? (
         <div className="chat-text md" data-testid="chat-message-text">
           <Markdown text={m.text} />
@@ -1466,7 +1508,7 @@ function MessageView({
         <FilesNotSent ids={m.filesNotSent} names={fileNames} answered={m.status === "done"} />
       )}
       {agent && m.filesUnread && <FilesUnread files={m.filesUnread} names={fileNames} />}
-      {agent && m.status === "stopped" && (
+      {agent && m.status === "stopped" && !m.closed && (
         <p className="hint">{tr("chatStopped")}</p>
       )}
       {reason && (
@@ -1539,6 +1581,9 @@ function MessageView({
         <p className="hint chat-model" data-testid="chat-message-model">
           {tr("chatModel")}: {m.model}
         </p>
+      )}
+      {agent && m.forOthers && (
+        <AnswerForOthers chatId={chatId} messageId={m.id} state={m.forOthers} onChanged={onAccessChanged} />
       )}
     </article>
   );

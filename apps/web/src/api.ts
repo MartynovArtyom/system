@@ -423,8 +423,14 @@ export interface ChatMessage {
   filesNotSent?: string[];
   /** Что агент предлагает сделать с вещами базы (5.10); только тому, кто отвечает. */
   proposals?: Proposal[];
+  /** Только спросившему в чате, открытом другим: ответ закрыт кому-то из читателей (5.15); нет поля — читают все. */
+  forOthers?: ForOthers;
   createdAt: string;
 }
+/** closed — кому-то закрыт; opened — спросивший раскрыл; hidden — раскрыть нельзя: опора из скрытой вещи. */
+export type ForOthers = 'closed' | 'opened' | 'hidden';
+/** one — этот ответ; following — и следующие, закрытые по той же причине (у закрытия обратно — и раскрытые после него). */
+export type AnswerScope = 'one' | 'following';
 /** reason — код из договора #326 7983768417; незнакомый показывается без объяснения. */
 export interface FileUnread {
   fileId: string;
@@ -492,6 +498,11 @@ export const getMessages = (id: string, cursor?: number | MessagesCursor, limit?
   if (limit !== undefined) params.set('limit', String(limit));
   const qs = params.toString();
   return call(`${chatOne(id)}/messages${qs ? `?${qs}` : ''}`);
+};
+/** Раскрыть свой ответ всем читателям чата или закрыть обратно (Т05.15, Т05.47). */
+export const answerForOthers = (chatId: string, messageId: string, open: boolean, scope: AnswerScope): Promise<{ answers: number }> => {
+  const path = `${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/open`;
+  return open ? send('POST', path, { scope }) : call(`${path}?scope=${scope}`, { method: 'DELETE' });
 };
 export const sendMessage = (
   id: string,
