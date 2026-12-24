@@ -7985,3 +7985,198 @@ test('Т07.14, Т07.38, Т07.36: включённый человеком ски�
     expect((await agentsOf(asker)).some((a) => a.name === `Второй ${m}`), 'агент не создан').toBe(true);
   });
 });
+
+// --- Сообщение во время ответа ждёт на сервере (6.63) ---
+// Договор — #367, 7994879236 (раздел 7) с дополнением 7995371141; решения — 7994930511, 7994953532, 7995310404. Объём — #197, 7994918717.
+// Перезапуск с ждущими, гонка «Не отправлять» с уходом, шифрование в базе и двое в одном чате — тесты разработчика: первых трёх
+// отсюда не увидеть, писать в чат пока может только его хозяин. Экран — своя карточка.
+
+/** Отвечает около трёх секунд: за это время успевают написать ещё. Инструменты — как у семейства gpt. */
+const QUEUE_STUB = 'gpt-queue';
+type WaitingMessage = { id: string; text: string; files?: Array<{ fileId: string; name: string }>; held?: boolean; problem?: string };
+
+/** Мастер с медленной моделью и новый чат. */
+async function queueChat(page: Page, browser: Browser): Promise<string> {
+  stubA.addModel(QUEUE_STUB, { steps: 12 });
+  await masterSharing(page, browser, QUEUE_STUB);
+  return createChatApi(page);
+}
+
+const sendWaiting = (page: Page, chatId: string, text: string, files: string[] = []) =>
+  withProviderBudget(page, () => browserFetch(page, chatMessagesApi(chatId), { method: 'POST', ...json({ text, files, wait: true }) }));
+
+/** Отправить во время ответа: сообщение принято ждать. Вернуть его id. */
+async function putWaiting(page: Page, chatId: string, text: string, files: string[] = []): Promise<string> {
+  const res = await sendWaiting(page, chatId, text, files);
+  expect(res.status, `сообщение во время ответа не принято (${res.text.slice(0, 200)})`).toBe(202);
+  const { waiting } = parse<{ waiting?: { id: string } }>(res);
+  expect(waiting?.id, `сообщение не ждёт: ответ уже закончился? (${res.text.slice(0, 200)})`).toBeTruthy();
+  return waiting!.id;
+}
+
+async function waitingIn(page: Page, chatId: string): Promise<WaitingMessage[]> {
+  const res = await messagesPage(page, chatId, 'limit=50');
+  expect(res.status, 'лента не читается').toBe(200);
+  return parse<{ waiting?: WaitingMessage[] }>(res).waiting ?? [];
+}
+
+/** Дождаться, что ждущих нет и чат свободен; лента: кто и что сказал. */
+async function feedAfterQueue(page: Page, chatId: string): Promise<EditedMessage[]> {
+  await expect.poll(async () => (await waitingIn(page, chatId)).length, { message: 'ждущие сообщения не ушли', timeout: 30_000 }).toBe(0);
+  await waitIdle(page, chatId);
+  return feedOf(page, chatId);
+}
+const saidBy = (feed: EditedMessage[]) => feed.map((x) => (x.role === 'agent' ? 'agent' : textOf(x)));
+const waitingApi = (chatId: string, id: string) => `${CHATS_API}/${chatId}/waiting/${id}`;
+
+/** Отправить и не ждать конца ответа; id ответа. */
+async function sendForIdNow(page: Page, chatId: string, text: string): Promise<string> {
+  const res = await sendWithinLimit(page, chatId, text);
+  expect(res.status, `сообщение не отправлено (${res.text.slice(0, 200)})`).toBe(202);
+  return parse<Sent>(res).agent.id;
+}
+
+test('Т05.45: написанное во время ответа ждёт на сервере — в переписке и в запросе к модели его нет; агент закончил — ждавшие ушли по порядку и получили один ответ; без «ждать» чат по-прежнему занят', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  const chatId = await queueChat(page, browser);
+  const m = rand();
+  const [first, second, third] = [`первое ${m}`, `второе ${m}`, `третье ${m}`];
+  const since = stubA.completions().length;
+  await sendForIdNow(page, chatId, first);
+  const ids = [await putWaiting(page, chatId, second), await putWaiting(page, chatId, third)];
+  const busy = await sendApi(page, chatId, `четвёртое ${m}`);
+  expect({ status: busy.status, error: parse<{ error?: string }>(busy).error }, 'без «ждать» занятый чат принял сообщение').toEqual({ status: 409, error: 'busy' });
+  expect((await waitingIn(page, chatId)).map((w) => [w.id, w.text]), 'ждущие стоят не по порядку').toEqual([[ids[0], second], [ids[1], third]]);
+  expect(saidBy(await feedOf(page, chatId)), 'ждущее попало в переписку до конца ответа').toEqual([first, 'agent']);
+
+  const feed = await feedAfterQueue(page, chatId);
+  expect(saidBy(feed), 'ждавшие ушли не по порядку или не с одним ответом').toEqual([first, 'agent', second, third, 'agent']);
+  expect(feed.slice(2, 4).map((x) => x.id), 'у ушедшего сообщения другой id').toEqual(ids);
+  expect(feed.at(-1)!.status, 'ответ на ждавшие не завершён').toBe('done');
+  const calls = answerCalls(stubA, since);
+  expect(calls.length, 'модель спросили не дважды').toBe(2);
+  for (const text of [second, third]) expect(calls.map((c) => c.raw.includes(text)), `«${text}» ушло модели не вместе со вторым запросом`).toEqual([false, true]);
+
+  const idle = await sendWaiting(page, chatId, `в свободный чат ${m}`);
+  expect(idle.status, 'свободный чат не принял сообщение с «ждать»').toBe(202);
+  expect(parse<Partial<Sent>>(idle).agent?.id, 'в свободном чате сообщение поставлено ждать').toBeTruthy();
+  await waitIdle(page, chatId);
+});
+
+test('Т05.45: «Не отправлять» возвращает текст и файл и убирает сообщение — модель и переписка его не увидят; остальные уходят; ушедшее уже не вернуть', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  const chatId = await queueChat(page, browser);
+  const m = rand();
+  const [cancelled, kept] = [`передумал ${m}`, `остаётся ${m}`];
+  const since = stubA.completions().length;
+  await sendForIdNow(page, chatId, `начало ${m}`);
+  const file = await uploadOk(page, chatId, `Смета ${m}.txt`, Buffer.from(`смета ${m}`));
+  const gone = await putWaiting(page, chatId, cancelled, [file.id]);
+  const stays = await putWaiting(page, chatId, kept);
+  const back = await browserFetch(page, waitingApi(chatId, gone), { method: 'DELETE' });
+  expect(back.status, `«Не отправлять» не принято (${back.text.slice(0, 200)})`).toBe(200);
+  expect(parse(back), 'вернулось не то, что писал человек').toMatchObject({ text: cancelled, files: [{ fileId: file.id, name: file.name }] });
+  expect((await browserFetch(page, waitingApi(chatId, gone), { method: 'DELETE' })).status, 'снятое сообщение снимается второй раз').toBe(404);
+
+  expect(saidBy(await feedAfterQueue(page, chatId)), 'в переписке не то, что осталось').toEqual([`начало ${m}`, 'agent', kept, 'agent']);
+  expect(answerCalls(stubA, since).some((c) => c.raw.includes(cancelled)), 'снятое сообщение ушло модели').toBe(false);
+  expect((await browserFetch(page, waitingApi(chatId, stays), { method: 'DELETE' })).status, 'ушедшее сообщение удалось снять').toBe(404);
+});
+
+test('Т05.45: «Стоп» и сбой ответа отпускают ждущее сообщение — оно уходит само', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  const chatId = await queueChat(page, browser);
+  const m = rand();
+  await sendForIdNow(page, chatId, `остановлю ${m}`);
+  await putWaiting(page, chatId, `после стопа ${m}`);
+  expect((await browserFetch(page, chatStopApi(chatId), { method: 'POST', ...json({}) })).status, '«Стоп» не принят').toBeLessThan(300);
+  const stopped = await feedAfterQueue(page, chatId);
+  expect(saidBy(stopped), 'после «Стоп» ждущее не ушло').toEqual([`остановлю ${m}`, 'agent', `после стопа ${m}`, 'agent']);
+  expect(stopped.filter((x) => x.role === 'agent').map((x) => x.status), 'остановлен не тот ответ').toEqual(['stopped', 'done']);
+
+  stubA.failCompletions('server-error', { afterMs: 2_000 });
+  try {
+    await sendForIdNow(page, chatId, `сломается ${m}`);
+    await putWaiting(page, chatId, `после сбоя ${m}`);
+  } finally {
+    // Отказ уже назначен идущему запросу; следующий — обычный.
+    await page.waitForTimeout(500);
+    stubA.failCompletions(null);
+  }
+  const failed = (await feedAfterQueue(page, chatId)).slice(4);
+  expect(failed.find((x) => x.role === 'agent')?.status, 'подготовка: первый ответ не закончился ошибкой').toBe('error');
+  expect(saidBy(failed), 'после сбоя ждущее не ушло').toEqual([`сломается ${m}`, 'agent', `после сбоя ${m}`, 'agent']);
+  expect(failed.at(-1)!.status, 'ответ на ждавшее не завершён').toBe('done');
+});
+
+test('Т05.45, Т07.20: ответ не принят — ждущее сообщение придержано; человек отправляет его сам — уходит; следующий запрос взамен принят — придержанное уходит само', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await queueChat(page, browser);
+  for (const way of ['отправил сам', 'новый ответ принят'] as const) {
+    const m = rand();
+    const chatId = await createChatApi(page);
+    const book = await bookFor(page, chatId, m);
+    stubA.queueToolCalls([readingTask(m, book, CHAPTER), readPiece(book, 0)]);
+    const res = await sendFiles(page, chatId, firstRequest(m), [book.id]);
+    expect(res.status, `сообщение не отправлено (${res.text.slice(0, 200)})`).toBe(202);
+    const { id } = parse<Sent>(res).agent;
+    const waiting = `потом ${m}`;
+    const waitingId = await putWaiting(page, chatId, waiting);
+    await waitAgent(page, chatId, id, 60_000);
+    expect((await replyOf(page, chatId, id)).notAccepted, 'подготовка: ответ не отмечен непринятым').toEqual(NOT_READ);
+    await expect.poll(async () => (await waitingIn(page, chatId)).map((w) => [w.id, w.held ?? false]), { message: `${way}: ждущее не придержано`, timeout: 15_000 }).toEqual([[waitingId, true]]);
+    await waitIdle(page, chatId);
+    expect(saidBy(await feedOf(page, chatId)), `${way}: придержанное попало в переписку`).toEqual([firstRequest(m), 'agent']);
+
+    if (way === 'отправил сам') {
+      const sent = await withProviderBudget(page, () => browserFetch(page, `${CHATS_API}/${chatId}/waiting/send`, { method: 'POST', ...json({}) }));
+      expect(sent.status, `«Отправить» не принято (${sent.text.slice(0, 200)})`).toBe(202);
+      expect(saidBy(await feedAfterQueue(page, chatId)), 'придержанное по «Отправить» не ушло').toEqual([firstRequest(m), 'agent', waiting, 'agent']);
+    } else {
+      const text = `Перескажи главу целиком ${m}`;
+      stubA.queueToolCalls([readPiece(book, PIECE), taskCall(toStatus('T1', 'done'))]);
+      const again = await sendInstead(page, chatId, id, text, [book]);
+      expect(again.status, `запрос взамен не принят (${again.text.slice(0, 200)})`).toBe(202);
+      expect(saidBy(await feedAfterQueue(page, chatId)), 'новый ответ принят, а придержанное не ушло').toEqual([text, 'agent', waiting, 'agent']);
+    }
+  }
+});
+
+test('Т05.45: ждущее не может уйти — модели больше нет: оно остаётся с причиной и само не уходит, а со следующим сообщением человека уходит первым', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(QUEUE_STUB, { steps: 12 });
+  const { conn } = await masterWithKey(page, browser, QUEUE_STUB);
+  const chatId = await createChatApi(page);
+  const m = rand();
+  const [stuck, next] = [`застряло ${m}`, `следующее ${m}`];
+  await sendForIdNow(page, chatId, `начало ${m}`);
+  const id = await putWaiting(page, chatId, stuck);
+  expect((await browserFetch(page, `${LLM_CONNECTIONS_API}/${conn.id}`, { method: 'DELETE' })).status, 'подключение не удалено').toBeLessThan(300);
+  await expect.poll(async () => (await waitingIn(page, chatId)).map((w) => [w.id, w.problem]), { message: 'у ждущего нет причины', timeout: 30_000 }).toEqual([[id, expect.stringMatching(/^no-(model|connection)$/)]]);
+
+  await connectStub(page, stubA, QUEUE_STUB);
+  await page.waitForTimeout(3_000);
+  expect((await waitingIn(page, chatId)).map((w) => w.id), 'модель вернулась — и сообщение ушло без человека').toEqual([id]);
+  const sent = await sendWaiting(page, chatId, next);
+  expect(sent.status, `следующее сообщение не принято (${sent.text.slice(0, 200)})`).toBe(202);
+  expect(saidBy(await feedAfterQueue(page, chatId)).slice(2), 'застрявшее ушло не перед следующим').toEqual([stuck, next, 'agent']);
+});
+
+test('Т05.45: ждать могут не больше десяти сообщений; лишнее не принято, предел назван, прежние на месте', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  const long = 'gpt-queue-long';
+  stubA.addModel(long, { steps: 60 });
+  await masterSharing(page, browser, long);
+  const chatId = await createChatApi(page);
+  const m = rand();
+  await sendForIdNow(page, chatId, `начало ${m}`);
+  const ids: string[] = [];
+  for (let i = 1; i <= 10; i++) ids.push(await putWaiting(page, chatId, `${i} ждёт ${m}`));
+  const extra = await sendWaiting(page, chatId, `лишнее ${m}`);
+  expect(extra.status, `одиннадцатое ждущее принято (${extra.text.slice(0, 200)})`).toBe(409);
+  expect(parse(extra), 'предел не назван').toMatchObject({ error: 'too-many-waiting', limit: { count: 10 } });
+  expect((await waitingIn(page, chatId)).map((w) => w.id), 'после отказа ждут не прежние десять').toEqual(ids);
+  for (const id of ids) await browserFetch(page, waitingApi(chatId, id), { method: 'DELETE' });
+  await browserFetch(page, chatStopApi(chatId), { method: 'POST', ...json({}) });
+  await waitIdle(page, chatId);
+});
