@@ -8,7 +8,7 @@
 // В CI проверку запускает тест packages/db/src/seam.test.ts (идёт в «Модульные тесты»).
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
@@ -155,17 +155,19 @@ export function migrationViolations(path, source) {
   return out;
 }
 
-/** Все нарушения по списку файлов {path, read()}. */
+/** Все нарушения по списку файлов {path, read()}. read() вернул null — файла нет или он не читается: пропускается. */
 export function checkFiles(files) {
   const out = [];
   for (const f of files) {
-    if (migrationDir(f.path) !== undefined) {
-      out.push(...migrationViolations(f.path, f.read()));
-    } else if (f.path.endsWith('.sql') && !f.path.startsWith(SEAM_DIR)) {
-      out.push(`${f.path}: файл SQL вне ${SEAM_DIR}`);
-    } else if (CODE_EXT.test(f.path) && !isExempt(f.path) && !f.path.endsWith('.d.ts') && !f.path.endsWith('.d.mts')) {
-      out.push(...codeViolations(f.path, f.read()));
-    }
+    const migration = migrationDir(f.path) !== undefined;
+    const sql = !migration && f.path.endsWith('.sql') && !f.path.startsWith(SEAM_DIR);
+    const code = CODE_EXT.test(f.path) && !isExempt(f.path) && !f.path.endsWith('.d.ts') && !f.path.endsWith('.d.mts');
+    if (!migration && !sql && !code) continue;
+    const source = f.read();
+    if (source === null) continue;
+    if (migration) out.push(...migrationViolations(f.path, source));
+    else if (sql) out.push(`${f.path}: файл SQL вне ${SEAM_DIR}`);
+    else out.push(...codeViolations(f.path, source));
   }
   return out;
 }
@@ -180,13 +182,18 @@ export function repoFiles(root) {
 }
 
 export function checkRepo(root) {
-  return checkFiles(repoFiles(root).filter((f) => {
-    try {
-      return statSync(join(root, f.path)).isFile();
-    } catch {
-      return false; // удалён в рабочей копии
-    }
-  }));
+  return checkFiles(
+    repoFiles(root).map(({ path, read }) => ({
+      path,
+      read: () => {
+        try {
+          return read();
+        } catch {
+          return null; // удалён в рабочей копии
+        }
+      },
+    })),
+  );
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

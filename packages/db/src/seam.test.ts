@@ -1,6 +1,8 @@
 // Тест проверки шва (карточка 1.1, п. 3): сама проверка — scripts/check-db-seam.mjs.
 // Первый тест прогоняет её по всему репозиторию: нарушение шва валит «Модульные тесты» в CI.
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -13,6 +15,46 @@ describe('репозиторий', () => {
     expect(checkRepo(ROOT)).toEqual([]);
     // Разбор всего кода: обычно 2–3 с, на медленной машине робота бывало 6,5 с (карточка 0.18).
   }, 20_000);
+
+  it('файл, которого в рабочей копии нет или который не читается, пропускается, остальные проверяются (карточка 0.18)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'seam-'));
+    try {
+      const bad = "import pg from 'pg';\n";
+      mkdirSync(join(root, 'apps'));
+      for (const name of ['ok.ts', 'gone.ts']) writeFileSync(join(root, 'apps', name), bad);
+      for (const name of ['ok.sql', 'gone.sql']) writeFileSync(join(root, 'apps', name), 'SELECT 1;\n');
+      // Ссылка в никуда: под git файл есть, прочитать его нельзя.
+      for (const name of ['broken.ts', 'broken.sql']) symlinkSync('nowhere', join(root, 'apps', name));
+      execFileSync('git', ['init', '-q'], { cwd: root });
+      execFileSync('git', ['add', '.'], { cwd: root });
+      for (const name of ['gone.ts', 'gone.sql']) rmSync(join(root, 'apps', name));
+      expect(checkRepo(root)).toEqual([expect.stringMatching(/^apps\/ok\.sql: файл SQL/), expect.stringMatching(/^apps\/ok\.ts:1: клиент базы «pg»/)]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('читает только то, что проверяет, и по одному разу (карточка 0.18)', () => {
+    const read: string[] = [];
+    const file = (path: string, source: string) => ({
+      path,
+      read: () => {
+        read.push(path);
+        return source;
+      },
+    });
+    const migration = 'packages/db/migrations/1000_x.sql';
+    const files = [
+      file('packages/db/src/pool.ts', "import pg from 'pg';"),
+      file('scripts/check-db-seam.mjs', "import pg from 'pg';"),
+      file('apps/web/logo.png', 'x'),
+      file('apps/server/src/x.d.ts', "import pg from 'pg';"),
+      file('apps/server/src/x.ts', 'export const a = 1;'),
+      file(migration, '-- Up Migration\nCREATE TABLE t (a int);\n'),
+    ];
+    expect(checkFiles(files)).toEqual([]);
+    expect(read).toEqual(['apps/server/src/x.ts', migration]);
+  });
 });
 
 describe('клиент базы вне packages/db', () => {
