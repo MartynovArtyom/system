@@ -30,6 +30,7 @@ import { dateTime } from './llm-limits';
 import { fill, sizeText } from './notification-text';
 import { signedOut } from './notifications-context';
 import { goBack } from './router';
+import { TypeAsk } from './type-ask';
 import { canView, thingAddress, thingFail, watchFile, type ThingFail } from './thing-model';
 
 type Load =
@@ -99,6 +100,9 @@ function ThingPage({ thing, given }: { thing: Thing; given: FileCard | null }): 
     () => (processing ? watchFile(thing.id, (state) => setFile((f) => (f ? { ...f, state: state ?? 'failed' } : f))) : undefined),
     [thing.id, processing],
   );
+  // Список доступа открыт тем, кто вправе менять вещь: отдельного признака сервер не даёт (решение 3, #280).
+  const [grants, setGrants] = useState(false);
+  const onGrants = useCallback(() => setGrants(true), []);
   const [card, setCard] = useState<BaseCard | null>(null);
   useEffect(() => {
     let alive = true;
@@ -122,10 +126,13 @@ function ThingPage({ thing, given }: { thing: Thing; given: FileCard | null }): 
       <p className="hint" data-testid="thing-meta">
         {facts.join(' · ')}
       </p>
-      {file && <FileActions file={file} canDelete={owner} read={card !== null && isReadable(card)} />}
+      {file && (
+        <FileActions file={file} canDelete={owner} read={card !== null && isReadable(card)} />
+      )}
       {card && <Properties card={card} />}
+      {file?.state === 'ready' && card && (owner || grants) && <TypeAsk card={card} />}
       {thing.kind === 'chat' && <Link to={thingAddress(thing)}>{tr('thingOpenChat')}</Link>}
-      <Grants thingId={thing.id} owner={owner} />
+      <Grants thingId={thing.id} owner={owner} onVisible={onGrants} />
     </article>
   );
 }
@@ -243,7 +250,7 @@ function FileActions({ file, canDelete, read }: { file: FileCard; canDelete: boo
 }
 
 /** Кому дан доступ. Видно тем, кто вправе его давать; остальным блока нет (решение 7945596812). */
-function Grants({ thingId, owner }: { thingId: string; owner: boolean }): ReactNode {
+function Grants({ thingId, owner, onVisible }: { thingId: string; owner: boolean; onVisible: () => void }): ReactNode {
   const { tr, lang } = useApp();
   const [grants, setGrants] = useState<ThingGrant[] | null>(null);
   const [fail, setFail] = useState<ThingFail | null>(null);
@@ -252,7 +259,11 @@ function Grants({ thingId, owner }: { thingId: string; owner: boolean }): ReactN
   useEffect(() => {
     let alive = true;
     getThingGrants(thingId).then(
-      (list) => alive && setGrants(list),
+      (list) => {
+        if (!alive) return;
+        setGrants(list);
+        onVisible();
+      },
       (err: unknown) => {
         if (!alive || signedOut(err)) return;
         if (!(err instanceof ApiError && (err.status === 403 || err.status === 404))) setFail(thingFail(err));
@@ -261,7 +272,7 @@ function Grants({ thingId, owner }: { thingId: string; owner: boolean }): ReactN
     return () => {
       alive = false;
     };
-  }, [thingId]);
+  }, [thingId, onVisible]);
 
   const revoke = async (personId: string): Promise<void> => {
     setBusy(true);

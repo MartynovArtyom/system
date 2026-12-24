@@ -31,6 +31,7 @@ import {
   type Chat,
   type ChatMessage,
   type FileUnread,
+  type Proposal,
   type ClosedThing,
   type FilePart,
   type ModelSource,
@@ -67,6 +68,7 @@ import {
 } from "./chat-model";
 import { capped, eventLink, eventText } from "./notification-text";
 import { signedOut, useNotifications, useVisible } from "./notifications-context";
+import { ProposalCard } from "./proposal";
 import { navigate, replace, useSearch } from "./router";
 
 export const COMP_PATH = "/cabinet/comp";
@@ -165,6 +167,8 @@ interface Msg {
   /** Файлы сообщения и те, что поставщик не принял (5.7). */
   files?: FilePart[];
   filesNotSent?: string[];
+  /** Предложения агента под ответом (5.13): приходят, как и созданные агенты, только в истории. */
+  proposals?: Proposal[];
 }
 
 const toMsg = (m: ChatMessage): Msg => ({
@@ -185,6 +189,7 @@ const toMsg = (m: ChatMessage): Msg => ({
   ...(m.cut ? { cut: m.cut } : {}),
   ...(m.filesUnread ? { filesUnread: m.filesUnread } : {}),
   ...(m.filesNotSent ? { filesNotSent: m.filesNotSent } : {}),
+  ...(m.proposals ? { proposals: m.proposals } : {}),
   createdAt: m.createdAt,
 });
 
@@ -719,6 +724,7 @@ function ChatPane({
             ...m,
             ...(fresh.memoryUsed ? { memoryUsed: fresh.memoryUsed } : {}),
             ...(fresh.agentsCreated ? { agentsCreated: fresh.agentsCreated } : {}),
+            ...(fresh.proposals ? { proposals: fresh.proposals } : {}),
           }));
       } catch (err) {
         signedOut(err);
@@ -1213,6 +1219,7 @@ function ChatPane({
           <MessageView
             key={m.id}
             m={m}
+            chatId={id}
             onSwitch={
               m.id === lastAgentId && !readOnly ? () => setPickerOpen(true) : undefined
             }
@@ -1371,6 +1378,7 @@ export function canRaiseLimit(
 
 function MessageView({
   m,
+  chatId,
   onSwitch,
   canRaise,
   foreign,
@@ -1378,6 +1386,7 @@ function MessageView({
   fileNames,
 }: {
   m: Msg;
+  chatId: string;
   /** Только у последнего ответа агента: открыть выбор модели. */
   onSwitch?: (() => void) | undefined;
   /** Последний ответ, и лимит, который его остановил, исчерпан до сих пор: рядом «Поднять лимит». */
@@ -1490,6 +1499,7 @@ function MessageView({
           )}
         </div>
       )}
+      {agent && m.proposals?.map((p) => <ProposalCard key={p.id} chatId={chatId} given={p} />)}
       {agent && m.agentsCreated && m.agentsCreated.length > 0 && (
         <p className="chat-agents-created" data-testid="chat-message-agents-created">
           {tr("chatAgentsCreated")}{" "}

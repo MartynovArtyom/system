@@ -421,6 +421,8 @@ export interface ChatMessage {
   filesUnread?: FileUnread[];
   /** Файлы, которые поставщик не принял: ответ дан без них (5.4). */
   filesNotSent?: string[];
+  /** Что агент предлагает сделать с вещами базы (5.10); только тому, кто отвечает. */
+  proposals?: Proposal[];
   createdAt: string;
 }
 /** reason — код из договора #326 7983768417; незнакомый показывается без объяснения. */
@@ -495,13 +497,15 @@ export const sendMessage = (
   id: string,
   text: string,
   files: readonly string[] = [],
+  /** О какой вещи сообщение (5.10): просьба сменить тип. */
+  about?: string,
 ): Promise<{
   person: { id: string; seq: number };
   agent: { id: string; seq: number; status: MessageStatus; errorReason?: string | null; provider: string | null; model: string | null; event?: SystemEvent | null };
   /** Лимит достигнут (3.9): ответ 202, у агента limit-reached, здесь — лимит на сейчас; scope — чей (3.10). */
   limit?: ChatLimit;
 }> =>
-  postJson(`${chatOne(id)}/messages`, { text, ...(files.length > 0 ? { files } : {}) });
+  postJson(`${chatOne(id)}/messages`, { text, ...(files.length > 0 ? { files } : {}), ...(about === undefined ? {} : { about }) });
 /** away — вкладка скрыта: человек в чат не смотрит, и готовый ответ станет уведомлением (4.1, п. 4). */
 export const getMessageUpdates = (chatId: string, messageId: string, after: number, away: boolean, signal?: AbortSignal): Promise<MessageUpdate> =>
   call<MessageUpdate>(`${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/updates?after=${after}${away ? '&away=1' : ''}`, signal ? { signal } : undefined);
@@ -849,3 +853,40 @@ export const getBaseText = (id: string): Promise<BaseText> => call(`${baseOne(id
 /** Подтипы документов: коробочные и добавленные Мастером. */
 export const getSubtypes = async (): Promise<Subtype[]> =>
   (await call<{ items: { code: string; subtypes: Subtype[] }[] }>('/api/types')).items.find((x) => x.code === 'document')?.subtypes ?? [];
+
+const SUBTYPES_API = '/api/system/types/document/subtypes';
+export const postSubtype = (names: Subtype['names']): Promise<Subtype> => send('POST', SUBTYPES_API, { names });
+export const patchSubtype = (code: string, names: Partial<Subtype['names']>): Promise<Subtype> => send('PATCH', `${SUBTYPES_API}/${encodeURIComponent(code)}`, { names });
+
+/** Предложение агента (карточка 5.13; сервер 5.10 — #272): все поля собирает сервер, слов модели в них нет. */
+export interface Audience {
+  /** Мастер открывает всё, кроме личного. */
+  master: boolean;
+  roles: { id: string; name: string; builtin: Role['builtin'] }[];
+  /** Со сколькими людьми вещью поделились. */
+  people: number;
+  /** Остальные видят её название. */
+  title: boolean;
+}
+export interface CategoryPath {
+  id: string;
+  path: string;
+}
+export interface Proposal {
+  id: string;
+  kind: 'put' | 'change';
+  state: 'open' | 'accepted' | 'declined' | 'expired';
+  /** null — вещи больше нет или она человеку закрыта. */
+  thing: { id: string; kind: string; title: string; type: string; subtype: string | null } | null;
+  categories: CategoryPath[];
+  categoriesNow: CategoryPath[];
+  visibility: CategoryVisibility;
+  seenNow: Audience;
+  seenAfter: Audience;
+  expiresAt: string;
+  /** Что получилось: сама вещь или её рабочая копия. */
+  resultId: string | null;
+}
+export type ProposalAnswer = { answer: 'no' } | { answer: 'yes'; categoryIds?: string[]; visibility?: CategoryVisibility };
+export const answerProposal = async (chatId: string, id: string, answer: ProposalAnswer): Promise<Proposal> =>
+  (await postJson<{ proposal: Proposal }>(`${chatOne(chatId)}/proposals/${encodeURIComponent(id)}`, answer)).proposal;
