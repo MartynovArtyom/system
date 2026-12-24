@@ -21,6 +21,11 @@ export const SPEND_DEBT = {
   finishMs: 5_000,
   /** Не записывается дольше — знает Мастер. */
   stuckMs: 5 * 60_000,
+  /**
+   * Столько незаписанных строк — и новые ответы не начинаются ни на одном подключении (3.35). Без предела очередь росла бы, когда
+   * лимита у подключения нет, а не пишется одна таблица расхода. Уже идущие ответы свой расход добавляют и сверх него: он не теряется.
+   */
+  max: 10_000,
 };
 export type SpendDebtLimits = { readonly [K in keyof typeof SPEND_DEBT]: (typeof SPEND_DEBT)[K] };
 
@@ -77,8 +82,9 @@ export function createSpendDebts(connections: Pick<LlmConnections, 'recordSpend'
     debt.attempt ??= (async () => {
       try {
         const r = await connections.recordSpend(debt.actor, debt.input);
-        // Подключения нет — его учёта тоже: писать некуда (3.9). Иначе — записано.
+        // Пока долг ещё в очереди: был просрочен — Мастер узнает и о записанном.
         noteStuck();
+        // Записано. Или подключения уже нет — его учёта тоже: писать некуда (3.9).
         debts.delete(debt);
         return r;
       } finally {
@@ -116,6 +122,23 @@ export function createSpendDebts(connections: Pick<LlmConnections, 'recordSpend'
     timer.unref();
   }
 
+  /** В конец: непроходящий долг не заслоняет остальные. */
+  function toEnd(debt: Debt): void {
+    if (debts.delete(debt)) debts.add(debt);
+  }
+
+  /** Очередь полна: есть ли место после попытки записать одну строку. */
+  async function room(): Promise<boolean> {
+    const debt = late()[0] ?? [...debts][0];
+    if (debts.size < limits.max || debt === undefined) return true;
+    try {
+      await write(debt);
+    } catch {
+      toEnd(debt);
+    }
+    return debts.size < limits.max;
+  }
+
   async function background(): Promise<void> {
     let failures = 0;
     for (const debt of late()) {
@@ -125,7 +148,7 @@ export function createSpendDebts(connections: Pick<LlmConnections, 'recordSpend'
         failures = 0;
       } catch (err) {
         failures += 1;
-        if (debts.delete(debt)) debts.add(debt); // В конец: непроходящий долг не заслоняет остальные.
+        toEnd(debt);
         log(`учёт расхода: не записан, повторю (${codeOf(err)}); ждут записи: ${late().length}`);
         if (failures >= limits.failuresInRow) break;
       }
@@ -158,7 +181,9 @@ export function createSpendDebts(connections: Pick<LlmConnections, 'recordSpend'
       // Долги — до чтения суммы: записанный во время чтения в неё мог не попасть.
       const owed = [...debts].filter((d) => d.input.connectionId.toLowerCase() === id.toLowerCase());
       const gate = await connections.spendStatus(actor, id, model, at);
-      if (owed.length === 0 || !gate.ok || gate.value.limit === null || gate.value.limit.reached) return gate;
+      if (!gate.ok || gate.value.limit?.reached) return gate;
+      if (!(await room())) throw new HttpError(503, { error: 'unavailable' });
+      if (owed.length === 0 || gate.value.limit === null) return gate;
       for (const debt of owed.filter((d) => debts.has(d))) {
         try {
           await write(debt);
