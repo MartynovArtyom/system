@@ -1,12 +1,13 @@
 // Файлы, вещи и запросы доступа без экрана (карточка 5.7): адреса, состояние файла, причины отказа.
 // Право и проверку решает сервер (5.2, 5.5, 5.8); здесь — только то, что показать.
 import { ApiError, getFile, NotSignedIn, type FileState } from './api';
+import { skillPath } from './skill-model';
 
 export const THING_PREFIX = '/home/things/';
 export const thingPath = (id: string): string => THING_PREFIX + encodeURIComponent(id);
-/** Где человек открывает вещь: чат — в чате, остальное — на странице вещи. */
+/** Где человек открывает вещь: чат — в чате, скилл — в его карточке (6.56), остальное — на странице вещи. */
 export const thingAddress = (thing: { id: string; kind: string }): string =>
-  thing.kind === 'chat' ? `/cabinet/comp/chats/${encodeURIComponent(thing.id)}` : thingPath(thing.id);
+  thing.kind === 'chat' ? `/cabinet/comp/chats/${encodeURIComponent(thing.id)}` : thing.kind === 'skill' ? skillPath(thing.id) : thingPath(thing.id);
 
 /** Что браузер показывает сам (тот же список, что VIEWABLE сервера); остальное только скачивается. */
 const VIEWABLE: readonly string[] = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf', 'text/plain'];

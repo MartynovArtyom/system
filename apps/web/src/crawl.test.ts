@@ -17,7 +17,7 @@ import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 import { explained, trace, type Trace } from './crawl-trace';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
-const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/desk', '/cabinet/comp', '/cabinet/shelf', '/cabinet/settings', '/cabinet/settings/models', '/system', '/system/appearance', '/system/roles', '/system/access', '/system/access/categories', '/system/types', '/home/things/a1000000-0000-4000-8000-000000000001', '/home/things/a1000000-0000-4000-8000-000000000002', '/home/things/a1000000-0000-4000-8000-000000000003', '/home/knowledge', '/home/knowledge/read', '/home/knowledge/read/a1000000-0000-4000-8000-000000000001'];
+const START = ['/home', '/home/tiles', '/cabinet', '/cabinet/desk', '/cabinet/comp', '/cabinet/shelf', '/cabinet/shelf/new-skill', '/cabinet/shelf/skills/c1000000-0000-4000-8000-000000000001', '/cabinet/shelf/skills/c1000000-0000-4000-8000-000000000002', '/cabinet/shelf/skills/c1000000-0000-4000-8000-000000000003', '/cabinet/settings', '/cabinet/settings/models', '/system', '/system/appearance', '/system/roles', '/system/access', '/system/access/categories', '/system/types', '/home/things/a1000000-0000-4000-8000-000000000001', '/home/things/a1000000-0000-4000-8000-000000000002', '/home/things/a1000000-0000-4000-8000-000000000003', '/home/knowledge', '/home/knowledge/read', '/home/knowledge/read/a1000000-0000-4000-8000-000000000001'];
 const CLICKABLE = 'a[href], button, [role="menuitem"]';
 
 /** Журнал с одной записью (карточка 2.2): у экрана Э87 есть что открыть. Право проверяют тесты сервера и ядра. */
@@ -293,6 +293,25 @@ async function crawlPage(errors: string[]): Promise<Page> {
       : path === '/api/base' ? { items: [item, closed], next: new URL(route.request().url()).searchParams.has('cursor') ? null : 'n', personal: 'ok' }
       : { ...item, chatId: null };
     return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+  });
+  // Скиллы на полке (6.56): …01 — свой, …02 — закрытый, виден названием, …03 — удалён или скрыт; и ещё одна страница.
+  await context.route(/\/api\/skills(\/.*)?(\?.*)?$/, (route) => {
+    const url = new URL(route.request().url());
+    const method = route.request().method();
+    const json = (status: number, body: unknown): Promise<void> => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+    const id = url.pathname.split('/')[3] ?? '';
+    const own = {
+      id: 'c1000000-0000-4000-8000-000000000001', kind: 'skill', title: 'Weekly report', author: { id: 'p-master', email: 'master@example.com' }, mine: true, canEdit: true,
+      visibility: 'hidden', categoryIds: ['f0000000-0000-4000-8000-000000000001'], updatedAt: '2026-12-22T08:00:00.000Z',
+    };
+    const full = { ...own, text: 'Be brief.', revision: 1, whenToUse: null };
+    if (id === '') {
+      if (method === 'POST') return json(201, full);
+      return json(200, { items: [own], next: url.searchParams.has('cursor') ? null : 'n' });
+    }
+    if (id.endsWith('2')) return json(403, { error: 'forbidden', thing: { id, kind: 'skill', title: 'Contracts' }, request: null });
+    if (id.endsWith('3')) return json(404, { error: 'not-found' });
+    return json(200, method === 'PATCH' ? { ...full, revision: 2 } : full);
   });
   const page = await context.newPage();
   page.setDefaultTimeout(5_000);
