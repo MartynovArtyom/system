@@ -342,6 +342,14 @@ describe.skipIf(url === '')('агент и база на настоящих Post
     expect(await agent.thing(await place(bob, own), f)).toMatchObject({ personal: true, text: 'секрет', more: false });
   });
 
+  it('текст документа, разобранный прежним видом, агент не получает, пока его не разобрали заново (5.20)', async () => {
+    const f = await file(bob, work, 'таблица.xlsx', 'колонки', 'application/zip');
+    const at = await place(bob, work);
+    expect(await agent.thing(at, f)).toMatchObject({ text: 'колонки' });
+    await admin.query('UPDATE "file_text" SET "view" = 1 WHERE "id" = $1', [f]);
+    expect(await agent.thing(at, f)).toMatchObject({ id: f, text: null, more: false });
+  });
+
   it('чужое, скрытое, удалённое, непроверенное и несуществующее — одинаковый отказ', async () => {
     const at = await place(bob, work);
     const foreign = (await good(things.create(master, { kind: 'record', title: 'чужа', categoryIds: [secret] }))).id;

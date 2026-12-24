@@ -1,5 +1,6 @@
 // Запуск разбора файла отдельным процессом (карточка 5.6, договор #268 7947819782, п. 4). В договоре — отдельный поток;
 // процесс строже: у потока общая с сервером память и общие права, а здесь сервер не страдает, что бы файл ни вызвал.
+import type { NoTextReason } from '@system/db';
 import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -17,13 +18,19 @@ export const EXTRACT_LIMITS = {
 
 /** Виды, из которых текст достаётся; остальное (картинка, архив, неизвестное) процесса не требует. */
 export const EXTRACTABLE = new Set(['text/plain', 'text/html', 'image/svg+xml', 'application/pdf', 'application/zip']);
+/** Начало обёртки OLE: в ней старые .doc, .xls и .ppt, и только ради них процессу отдаётся файл неизвестного вида. */
+export const OLE_START = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
+/** Коды выхода процесса, см. extract-child.ts. */
+const REASONS: Readonly<Record<number, NoTextReason>> = { 4: 'not-document', 5: 'old-format' };
 
 export interface Extracted {
   readonly text: string;
   readonly truncated: boolean;
+  /** Excel или таблица OpenDocument. */
+  readonly table: boolean;
 }
 
-export type Extractor = (mime: string, bytes: AsyncIterable<Uint8Array>, maxChars: number, signal?: AbortSignal) => Promise<Extracted | null>;
+export type Extractor = (mime: string, bytes: AsyncIterable<Uint8Array>, maxChars: number, signal?: AbortSignal) => Promise<Extracted | NoTextReason>;
 
 // Рядом с собранным кодом лежит .js; в тестах — исходник, Node снимает с него типы сам.
 const CHILD = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? './extract-child.ts' : './extract-child.js', import.meta.url));
@@ -38,7 +45,7 @@ async function rssOf(pid: number): Promise<number> {
   }
 }
 
-/** Текст файла; null — текста нет, файл повреждён или разбор вышел за пределы. Сбой самого запуска — исключение. */
+/** Текст файла или почему его нет: повреждён, пуст, вышел за пределы — unreadable. Сбой самого запуска — исключение. */
 export function createExtractor(limits: { readonly ms: number; readonly heapMb: number; readonly rss: number } = EXTRACT_LIMITS, program: string = CHILD): Extractor {
   return async (mime, bytes, maxChars, signal) => {
     signal?.throwIfAborted();
@@ -94,11 +101,11 @@ export function createExtractor(limits: { readonly ms: number; readonly heapMb: 
       const code = await done;
       signal?.throwIfAborted();
       const answer = Buffer.concat(out);
-      if (over) return null;
+      if (over) return 'unreadable';
       if (answer[0] !== 0x52) throw new Error(`разбор файла: процесс не запустился (код ${code})`);
-      if (code !== 0) return null;
+      if (code !== 0) return REASONS[code ?? 0] ?? 'unreadable';
       const r = JSON.parse(answer.toString('utf8', 1)) as Extracted;
-      return r.text.trim() === '' ? null : r;
+      return r.text.trim() === '' ? 'unreadable' : r;
     } finally {
       clearTimeout(deadline);
       clearInterval(watch);
