@@ -413,6 +413,15 @@ const dict = {
   'action.agent.changed': { en: 'Agent changed', uk: 'Агента змінено' },
   // Обращение модели к инструменту «достать запись» (3.13, Т07.03): ссылка на запись и итог, без содержания.
   'action.memory.read': { en: 'Agent read a memory record', uk: 'Агент прочитав запис пам’яті' },
+  // Скилл в ответе агента (карточка 6.51)
+  'action.skill.taken': { en: 'Agent used a skill', uk: 'Агент застосував скіл' },
+  'field.how': { en: 'How it was chosen', uk: 'Як обрано' },
+  'field.chat': { en: 'Chat', uk: 'Чат' },
+  'value.chosen': { en: 'by the agent', uk: 'агентом' },
+  'value.prescribed': { en: 'required by the person', uk: 'вимога людини' },
+  'value.mode': { en: 'by the chat mode', uk: 'режимом чату' },
+  'value.always': { en: 'always on', uk: 'завжди увімкнено' },
+  'value.here': { en: 'turned on in the chat', uk: 'увімкнено в чаті' },
   'action.file.uploaded': { en: 'File uploaded', uk: 'Файл завантажено' },
   'action.file.downloaded': { en: 'File downloaded or opened', uk: 'Файл скачано або відкрито' },
   'action.file.deleted': { en: 'File deleted', uk: 'Файл видалено' },

@@ -15,6 +15,9 @@ import { LIMIT_PERIODS, type LimitPeriod } from './llm-spend.js';
 import { advanceRead, NOTIFICATIONS_SYSTEM, UNREAD_SQL, type MessageEvent } from './notifications.js';
 import { historyFrom, isMasterSql, MAX_TITLE, opens, readsTranscript } from './things.js';
 
+/** На чей вопрос дан ответ m: последнее сообщение человека перед ним. Условие SQL. */
+export const ASKED_BY = `(SELECT p."authorId" FROM "chat_message" p WHERE p."chatId" = m."chatId" AND p."role" = 'person' AND p."seq" < m."seq" ORDER BY p."seq" DESC LIMIT 1)`;
+
 /** Версия формата содержимого сообщения. Новая часть или поле — новая версия миграцией в два шага (решение этапа 3). */
 export const MESSAGE_FORMAT_VERSION = 1;
 /**

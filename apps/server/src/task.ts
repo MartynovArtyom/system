@@ -325,6 +325,12 @@ export async function runTask(call: TaskCall, args: Readonly<Record<string, unkn
   return refusal(NOT_HERE);
 }
 
+/** Единственная задача «в работе»: для неё берётся скилл (6.51). Нет или их несколько — null: гадать нельзя. */
+export function taskAtWork(sight: TaskSight): ChatTask | null {
+  const working = [...sight.tasks.values()].filter((t) => t.doc.status === 'working');
+  return working.length === 1 ? (working[0] as ChatTask) : null;
+}
+
 /** Можно ли выполнить инструмент, который создаёт, меняет или отправляет (Т07.28). */
 export const actionAllowed = (sight: TaskSight): boolean => mayAct([...sight.tasks.values()].map((t) => t.doc));
 

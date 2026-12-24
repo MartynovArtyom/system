@@ -702,6 +702,7 @@ export async function startServer(
     models: createModelGateway({ ...llmConnections, ...spendDebts }, createLlmService(llmConnections), { providerLimit }),
     memory,
     tasks: db.openTasks(journal, personalKeys),
+    skills: db.openSkillUse(journal),
     notifications,
     notificationsLimit,
     files: createChatFiles(fileSeam, fileStore, memory),

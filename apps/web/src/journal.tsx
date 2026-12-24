@@ -62,6 +62,7 @@ export const JOURNAL_ACTIONS = [
   'backup.completed',
   'backup.failed',
   'memory.read',
+  'skill.taken',
   'file.uploaded',
   'file.downloaded',
   'file.deleted',
@@ -85,6 +86,8 @@ export const JOURNAL_ACTIONS = [
  * (почта, имя), показывается как есть; кода без перевода показывается сам код.
  */
 export const JOURNAL_FIELDS = [
+  'how',
+  'chat',
   'task',
   'places',
   'session',
@@ -213,6 +216,11 @@ export const JOURNAL_VALUES = [
   'procedure',
   'book',
   'article',
+  'chosen',
+  'prescribed',
+  'mode',
+  'always',
+  'here',
   'none',
   'open',
   'closed',

@@ -8,6 +8,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { createHandler } from './app.js';
 import { buildRequest, FILE_IS_DATA, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_NOT_UPLOADED, FILE_READABLE, FILE_REFUSED, SUMMARY_MARK, SUMMARY_OUTPUT_UNITS } from './prompt.js';
 import { closedAnswerLine, closedFileLine, CLOSED_NOTE, RECALL, RECALL_REFUSED, TOO_MANY_RECALLS } from './closed-recall.js';
+import { SKILL_LIMITS } from './skill-use.js';
 import { NO_TASK_AT_WORK, TASK_CALLS_PER_ANSWER, TOO_MANY_TASK_CALLS } from './task.js';
 import { COMPRESS, PREVIOUS_CHATS, RECORD_NOT_FOUND, TOOL_ROUNDS, windowStart } from './memory.js';
 import {
@@ -69,6 +70,11 @@ import {
   type MemoryRecord,
   type MemoryResult,
   type Responder as SummaryResponder,
+  type ShownSkill,
+  type SkillOffer,
+  type SkillTaker,
+  type SkillUse,
+  type TakeSkill,
   TASK_LIMITS,
 } from '@system/db';
 import {
@@ -5371,5 +5377,154 @@ describe('агент и база: инструменты, заметки, пре
     answers = { ok: false, error, ...(shown ? { proposal: proposal('m') } : {}) };
     const r = await post(ALICE, `/api/chats/${chatId}/proposals/p1`, { answer: 'yes' });
     expect([r.status, await r.json()]).toMatchObject([status, shown ? { error, proposal: { id: 'p1', state: 'open' } } : { error }]);
+  });
+});
+
+describe('скилл в ответе агента (карточка 6.51; Т07.12, Т07.35, Т10.32; договор #336 7986373986)', () => {
+  const S1 = '11111111-1111-4111-8111-111111111111';
+  const S2 = '22222222-2222-4222-8222-222222222222';
+  let offers: SkillOffer[];
+  let texts: Map<string, string>;
+  let takes: { taker: SkillTaker; input: TakeSkill; requests: number }[];
+  let shown: ShownSkill[];
+  let viewers: string[];
+  let broken: Error | null;
+  const offer = (id: string, title: string, hint: string, owner: string | null = null): SkillOffer => ({ id, title, hint, owner, version: 4, updatedAt: '2026-12-01T00:00:00.000Z' });
+  const skills: SkillUse = {
+    async offers() {
+      return offers;
+    },
+    async take(taker, input) {
+      takes.push({ taker, input, requests: models.requests.length });
+      if (broken) throw broken;
+      const text = texts.get(input.id);
+      if (text === undefined) return { ok: false, error: 'not-found' };
+      if (text.length > input.maxChars) return { ok: false, error: 'too-long', chars: text.length };
+      return { ok: true, id: input.id, title: `Скилл ${input.id.slice(0, 1)}`, owner: null, version: input.version ?? 1, text };
+    },
+    async shown(viewer, ids) {
+      viewers.push(viewer.id);
+      return new Map(ids.map((id) => [id, shown]));
+    },
+  };
+
+  async function start(): Promise<void> {
+    await new Promise<void>((r) => server.close(() => r()));
+    chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, skills, pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
+    server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  }
+  beforeEach(async () => {
+    offers = [offer(S1, 'Недельный отчёт', 'когда просят отчёт за неделю'), offer(S2, 'Письмо клиенту', 'ответ на жалобу', 'bob@example.invalid')];
+    texts = new Map([[S1, 'Шаг 1. SKILLTEXT'], [S2, 'Пиши вежливо']]);
+    takes = [];
+    shown = [];
+    viewers = [];
+    broken = null;
+    await start();
+  });
+
+  let calls = 0;
+  const skillCall = (args: Record<string, JsonValue>): MessagePart => ({ type: 'tool-call', id: `s${(calls += 1)}`, name: 'take_skill', args });
+  const use = (...parts: MessagePart[]) => () => ({ chunks: [], end: toolsDone(parts) });
+  const results = (r: ModelRequest) => must(r.messages.at(-1)).parts.filter((p): p is Extract<MessagePart, { type: 'tool-result' }> => p.type === 'tool-result').map((p) => [p.isError, p.parts.map((x) => x.text).join('')] as const);
+  const lastPerson = (r: ModelRequest): string => textOf(must(r.messages.filter((m) => m.role === 'person').at(-1)).parts);
+  async function ask(chatId: string, text: string): Promise<ListedMessage & { skillsUsed: unknown }> {
+    const sent = await send(chatId, text);
+    await readAll(chatId, sent.agent.id);
+    await chats.idle();
+    return must((await listed(chatId)).find((m) => m.id === sent.agent.id)) as ListedMessage & { skillsUsed: unknown };
+  }
+
+  it('список — после слов человека, подходящие первыми, у чужого — чей он; нет скиллов — нет списка, начало запроса то же', async () => {
+    const chatId = await claudeChat();
+    await ask(chatId, 'Напиши письмо клиенту');
+    offers = [];
+    await ask(chatId, 'А теперь?');
+    const [first, second] = [must(models.requests[0]), must(models.requests[1])];
+    expect(lastPerson(first)).toBe(
+      `Напиши письмо клиенту\n\n<skills>\nSkills you can take with the take_skill tool by their id (the first field of a line):\n- ${S2} — Письмо клиенту (owner: bob@example.invalid) — ответ на жалобу\n- ${S1} — Недельный отчёт — когда просят отчёт за неделю\n</skills>`,
+    );
+    expect(lastPerson(second)).toBe('А теперь?');
+    expect(second.system).toBe(first.system);
+    expect(second.tools).toEqual(first.tools);
+    expect(first.tools?.map((t) => t.name)).toEqual(['create_agent', 'take_skill']);
+    expect(first.system).toContain('\ntake_skill: take a skill');
+    expect(takes).toEqual([]);
+  });
+
+  it('взял — запись до запроса с текстом, версия с начала ответа; в чате остаются только id и версия; в следующем вопросе текста нет', async () => {
+    const chatId = await claudeChat();
+    models.scripts = [use(skillCall({ id: S1.toUpperCase() })), answer('Готово'), answer('Ещё')];
+    const m = await ask(chatId, 'Сделай отчёт');
+    expect(takes).toEqual([{ taker: { actor: expect.objectContaining({ id: 'alice' }), agentId: expect.any(String), chatId, messageId: m.id }, input: { id: S1, how: 'chosen', version: 4, maxChars: 100_000 }, requests: 1 }]);
+    expect(results(must(models.requests[1]))).toEqual([[false, expect.stringMatching(/^Skill: 1{8}[^]*\nVersion: 4\nFollow the instruction [^]*\[begin skill [^]*Шаг 1\. SKILLTEXT\n\[end skill /)]]);
+    expect(m.parts).toContainEqual({ type: 'tool-result', callId: expect.any(String), isError: false, parts: [{ type: 'text', text: `Skill: ${S1}\nVersion: 4` }] });
+    expect(JSON.stringify(store.messages)).not.toContain('SKILLTEXT');
+    await ask(chatId, 'И ещё');
+    expect(allText(must(models.requests[2]))).not.toContain('SKILLTEXT');
+  });
+
+  it('запись не прошла, скилла нет, не помещается — модель получает отказ с причиной, а не текст', async () => {
+    const chatId = await claudeChat();
+    broken = new Error('журнал недоступен');
+    models.scripts = [use(skillCall({ id: S1 })), () => ((broken = null), texts.set(S2, 'x'.repeat(100_001)), { chunks: [], end: toolsDone([skillCall({ id: S2 }), skillCall({ id: 'нет такого' }), skillCall({}), skillCall({ id: S1, find: 'a' })]) }), answer('Не вышло')];
+    await ask(chatId, 'Сделай отчёт');
+    expect(results(must(models.requests[1]))).toEqual([[true, 'cannot take the skill now']]);
+    expect(results(must(models.requests[2]))).toEqual([
+      [true, 'refused: the text of this skill is 100001 characters, 100000 are left in this answer. A skill is never cut. Tell the person that it does not fit.'],
+      [true, 'record not found'],
+      [true, 'refused: give either id or find'],
+      [true, 'refused: give either id or find'],
+    ]);
+  });
+
+  it('не больше трёх скиллов на ответ, знаки считаются вместе; второй раз тот же — без нового чтения', async () => {
+    const ids = ['a', 'b', 'c', 'd'].map((x) => `${x.repeat(8)}-0000-4000-8000-000000000000`);
+    for (const id of ids) texts.set(id, 'y'.repeat(30_000));
+    const chatId = await claudeChat();
+    models.scripts = [use(...[ids[0], ids[0], ids[1], ids[2], ids[3]].map((id) => skillCall({ id: must(id) }))), answer('Готово')];
+    await ask(chatId, 'Сделай');
+    const got = results(must(models.requests[1]));
+    expect(got.map(([bad]) => bad)).toEqual([false, false, false, false, true]);
+    expect(got[1]?.[1]).toBe('this skill is already taken in this answer: its text is above');
+    expect(got[4]?.[1]).toBe('refused: no more than 3 skills in one answer');
+    expect(takes.map((t) => t.input.maxChars)).toEqual([100_000, 70_000, 40_000]);
+  });
+
+  it('find: по словам имени и описания; в чате остаётся только число найденных', async () => {
+    const chatId = await claudeChat();
+    models.scripts = [use(skillCall({ find: 'жалоба' }), skillCall({ find: 'квантовая физика' })), answer('Нашёл')];
+    const m = await ask(chatId, 'Поищи');
+    expect(results(must(models.requests[1]))).toEqual([[false, `- ${S2} — Письмо клиенту (owner: bob@example.invalid) — ответ на жалобу`], [false, 'no skills found']]);
+    expect(JSON.stringify(m.parts)).toContain('skills found: 1');
+    expect(JSON.stringify(m.parts)).not.toContain('bob@example.invalid');
+  });
+
+  it('круги, где модель только брала скиллы, общий предел не тратят; у вызовов свой предел', async () => {
+    const chatId = await claudeChat();
+    const rounds = SKILL_LIMITS.calls + TOOL_ROUNDS + 2;
+    models.scripts = [...Array.from({ length: rounds }, () => use(skillCall({ find: 'отчёт' }))), answer('Всё')];
+    await ask(chatId, 'Ищи');
+    const offered = models.requests.map((r) => r.tools !== undefined);
+    // Восемь своих кругов, затем общие: в последнем инструментов нет.
+    expect(offered.indexOf(false)).toBe(SKILL_LIMITS.calls + TOOL_ROUNDS - 1);
+    expect(results(must(models.requests[SKILL_LIMITS.calls + 1]))).toEqual([[true, 'refused: too many take_skill calls in this answer']]);
+  });
+
+  it('семейство generic: ни списка, ни инструмента', async () => {
+    const chatId = await newChat();
+    await ask(chatId, 'Сделай отчёт');
+    expect(must(models.requests[0]).tools).toBeUndefined();
+    expect(allText(must(models.requests[0]))).toBe('Сделай отчёт');
+  });
+
+  it('скиллы под ответом отдаёт шов по правам того, кто смотрит; у сообщений человека их нет', async () => {
+    const chatId = await claudeChat();
+    shown = [{ id: S1, title: 'Недельный отчёт', version: 4, how: 'chosen' }, { hidden: true }, { deleted: true }];
+    expect((await ask(chatId, 'Привет')).skillsUsed).toEqual(shown);
+    expect(viewers).toEqual(['alice']);
+    expect(must((await listed(chatId)).find((m) => m.role === 'person'))).toMatchObject({ skillsUsed: [] });
   });
 });
