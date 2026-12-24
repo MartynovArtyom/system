@@ -2,8 +2,8 @@ import { readFileSync } from 'node:fs';
 import { request as playwrightRequest, type Browser, type Locator, type Page } from '@playwright/test';
 import { expect, test } from '../../support/test';
 import { browserFetch, type BrowserResponse } from '../stage1/support/browser-api';
-import { baseUrl, ensureInstalled, readState, withMasterCredentials, writeState, type MasterState } from '../stage1/support/install';
-import { signInAsInvitedUser } from '../stage1/support/people';
+import { baseUrl, ensureInstalled, expectSignedIn, readState, submitLogin, withMasterCredentials, writeState, type MasterState } from '../stage1/support/install';
+import { newInvitedPerson, signInAsInvitedUser } from '../stage1/support/people';
 import { allowUpload, idOf, rolePerson } from '../stage5/support/roles';
 import { eicar } from '../stage5/support/threats';
 import { CABINET_COMP, CABINET_DESK, HOME, SYSTEM_SERVICES } from '../stage1/support/paths';
@@ -6630,6 +6630,22 @@ async function attach(page: Page, files: ReturnType<typeof pick>[]): Promise<voi
   await expect(page.locator('[data-testid="chat-attachment"][data-state="uploading"]'), 'файлы не загрузились').toHaveCount(0, { timeout: 20_000 });
 }
 
+/** Отправить кнопкой поле с файлами. Предел отправок (30 в минуту на человека) — не предмет этих тестов: 429 — подождать и нажать ещё раз. */
+async function clickSend(page: Page, chatId: string): Promise<void> {
+  const send = async () => {
+    const sent = page.waitForResponse((r) => new URL(r.url()).pathname === chatMessagesApi(chatId) && r.request().method() === 'POST', { timeout: 10_000 });
+    await page.getByTestId('chat-send').click();
+    return (await sent).status();
+  };
+  let status = await send();
+  if (status === 429) {
+    test.info().setTimeout(test.info().timeout + 70_000);
+    await page.waitForTimeout(65_000);
+    status = await send();
+  }
+  expect(status, 'сообщение с экрана не отправлено').toBe(202);
+}
+
 test('Т16.11, Т04.05: файл, приложенный на экране чата, уходит в сообщении и без слов, остаётся после перезагрузки и скачивается со своей страницы теми же байтами', async ({ browser, page }) => {
   test.setTimeout(90_000);
   await masterWithStub(page, browser, stubA, FAST_MODEL);
@@ -6637,7 +6653,7 @@ test('Т16.11, Т04.05: файл, приложенный на экране ча�
   await page.goto(chatPage(chatId));
   const file = pick(`Экран ${rand()}.txt`);
   await attach(page, [file]);
-  await page.getByTestId('chat-send').click();
+  await clickSend(page, chatId);
   const said = messages(page, 'person').last().getByTestId('chat-message-file');
   await expect(said, 'в отправленном сообщении нет файла').toContainText(file.name, { timeout: 10_000 });
   await expect(attached(page), 'после отправки файл остался в поле').toHaveCount(0);
@@ -6673,7 +6689,7 @@ test('Т04.05: пустой и одиннадцатый файл не прикл
   const id = await dropped.getAttribute('data-id');
   await dropped.getByTestId('chat-attachment-remove').click();
   await expect(attached(page), 'крестик не убрал файл').toHaveCount(9);
-  await page.getByTestId('chat-send').click();
+  await clickSend(page, chatId);
   await expect(messages(page, 'person').last().getByTestId('chat-message-file'), 'отправлены не те файлы').toHaveCount(9, { timeout: 10_000 });
   await expect.poll(async () => (await browserFetch(page, fileApi(id ?? ''))).status, { message: 'убранный файл остался в базе' }).toBe(404);
 });
@@ -8177,4 +8193,438 @@ test('Т05.45: ждать могут не больше десяти сообще
   for (const id of ids) await browserFetch(page, waitingApi(chatId, id), { method: 'DELETE' });
   await browserFetch(page, chatStopApi(chatId), { method: 'POST', ...json({}) });
   await waitIdle(page, chatId);
+});
+
+// --- Закрытое части читателей общего чата (5.27) ---
+// Карточка #396, список — 8005010758, решения тимлида — 8005057250, 8005068671; договор — 8005120967, 8005129514; правило — #393, 8004687004 и 8004931571. Закрыт ответ,
+// который опирался на закрытое читателю: файл своего сообщения, прочитанное инструментом, а для добавленного позже — и всё,
+// что лежало в запросе. Тело закрытого хоть одному читателю в запрос не кладётся. Общий чат снаружи получается одним путём:
+// автор открывает свой личный; ответы здесь написаны уже после этого, их судит правило общего чата (#393, 8004264276). Рабочий
+// файл, приложенный в таком чате, открыт всем его читателям (#290, п. 4), поэтому закрытый коллеге файл лежит в базе.
+// Пометка «5.27», а у тестов Т05.50, Т05.51, Т05.52, Т05.28 и у раскрытия — «5.25»: их закрывает уже она.
+
+/** Чат автора, открытый Мастеру и, если назван, коллеге; в нём один ответ, написанный до файла. */
+async function commonChat(master: Page, author: Page, connId: string, peerId?: string): Promise<string> {
+  await allowUpload(master, author);
+  const chatId = await createChatApi(author);
+  expect((await putChatModel(author, chatId, connId, GPT_STUB)).status, 'подготовка: модель с инструментами не выбрана').toBe(200);
+  const open = (confirm?: string) => (peerId ? giveAccess(author, chatId, peerId, { confirm }) : putVisibility(author, chatId, 'hidden', { confirm }));
+  const said = needsConfirm(await open(), 'hidden', 'подготовка: открыть чат');
+  expect((await open(said.confirm)).status, 'подготовка: чат не открыт').toBe(peerId ? 204 : 200);
+  await sendForId(author, chatId, `До файла ${rand()}`);
+  return chatId;
+}
+
+type Payroll = { fileId: string; secrets: string[] };
+/** Начало строки, которой в запросе заменён закрытый ответ. */
+const closedLine = (answerId: string) => `[Closed to some readers: answer ${answerId}.`;
+const RECALL = 'recall_closed';
+
+/** Загрузить автору в базу файл с суммой и именем, которых больше нигде нет: Мастер его открывает, коллега — только с доступом. */
+async function payroll(author: Page, visibility: 'public' | 'hidden' = 'public'): Promise<Payroll> {
+  const [name, sum] = [`zq${rand()}`, `${1_000_000 + Math.floor(Math.random() * 8_000_000)}`];
+  const res = await uploadToBase(author, `Зарплаты ${rand()}.txt`, Buffer.from(`Фонд оплаты ${sum}, больше всех получает ${name}`));
+  expect(res.status, `подготовка: файл не загружен в базу (${res.text.slice(0, 200)})`).toBe(201);
+  const { id } = parse<Uploaded>(res);
+  await expect.poll(() => fileState(author, id), { message: 'подготовка: файл не обработан', timeout: 60_000 }).toBe('ready');
+  // У «публичного» файла посторонний видит только название; «скрытый» — отдельное правило (Т05.28).
+  expect((await browserFetch(author, sharedThing(id), { method: 'PATCH', ...json({ visibility }) })).status, 'подготовка: видимость файла не поставлена').toBe(200);
+  return { fileId: id, secrets: [name, sum] };
+}
+
+type Told = { id: string; retold: string; asked: string; results: string };
+/** Вопрос, на который агент делает вызовы и отвечает своими словами с меткой retold; вернуть и то, что отдали инструменты. */
+async function askCalling(author: Page, chatId: string, calls: StubCalls): Promise<Told> {
+  const [retold, asked] = [`zr${rand()}`, `Что там по зарплатам? ${rand()}`];
+  const since = stubA.completions().length;
+  stubA.queueToolCalls(calls, `Один получает заметно больше остальных ${retold}`);
+  const id = await sendForId(author, chatId, asked);
+  const last = answerCalls(stubA, since).at(-1);
+  const results = (last?.messages ?? []).filter((m) => m.role === 'tool').map((m) => messageText(m.content)).join('\n');
+  return { id, retold, asked, results };
+}
+
+/** Агент читает файл о зарплатах инструментом и отвечает пересказом без суммы и имени. */
+async function askAboutPayroll(author: Page, chatId: string, file: Payroll, also: StubCalls = []): Promise<Told> {
+  const told = await askCalling(author, chatId, [{ name: 'read_file', args: { id: file.fileId } }, ...also]);
+  expect(told.results, 'подготовка: агент файл не прочитал').toContain(file.secrets[1]!);
+  return told;
+}
+
+/** Следующий вопрос автора, на который агент ничего не открывает; вернуть все запросы этого ответа одной строкой. */
+async function askPlain(author: Page, chatId: string): Promise<string> {
+  const since = stubA.completions().length;
+  await sendForId(author, chatId, `Спасибо ${rand()}`);
+  const calls = answerCalls(stubA, since);
+  expect(calls.length, 'запроса к модели нет').toBeGreaterThan(0);
+  return calls.map((c) => c.raw).join('\n');
+}
+
+test('Т05.46, Т05.16: в общем чате ответ по файлу закрыт читателю без прав и открыт тому, у кого они есть; ни файл, ни этот ответ в следующий запрос не попадают, поэтому следующий ответ открыт всем; поиск закрытого не находит', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const file = await payroll(author);
+    const { id: told, retold } = await askAboutPayroll(author, chatId, file);
+    const [fileId, secrets] = [file.fileId, [...file.secrets, retold]];
+    expect((await browserFetch(master, fileApi(fileId))).status, 'подготовка: рабочий файл закрыт Мастеру').toBe(200);
+    expect(await refusal(browserFetch(peer, fileApi(fileId))), 'подготовка: файл открыт коллеге').toEqual({ status: 403, error: 'forbidden' });
+    expect(await closedFor(peer, chatId, 'коллега'), 'ответ по закрытому коллеге файлу ему открыт').toEqual([false, true]);
+    for (const [who, reader] of [['Мастер', master], ['автор', author]] as const) expect(await closedFor(reader, chatId, who), `${who}: файл открыт, а ответ по нему закрыт`).toEqual([false, false]);
+
+    const next = await askPlain(author, chatId);
+    for (const word of secrets) expect(next.includes(word), 'закрытое коллеге ушло в следующий запрос').toBe(false);
+    expect(next, 'на месте закрытого ответа нет строки о нём').toContain(closedLine(told));
+    expect(await closedFor(peer, chatId, 'коллега'), 'закрыт и ответ, который на закрытое не опирался').toEqual([false, true, false]);
+    for (const [who, reader] of [['Мастер', master], ['автор', author]] as const) expect(await closedFor(reader, chatId, who), who).toEqual([false, false, false]);
+    const seen = await messagesPage(peer, chatId, 'limit=50');
+    for (const word of secrets) expect(seen.text.includes(word), 'коллеге ушёл текст закрытого').toBe(false);
+
+    // Файл, приложенный к вопросу и оставленный личным, закрыт всем, кроме автора; телом он уходит только в свой запрос.
+    const own = `zq${rand()}`;
+    const diary = await uploadOk(author, chatId, `Дневник ${rand()}.txt`, Buffer.from(`содержимое ${own}`));
+    await expect.poll(() => fileState(author, diary.id), { message: 'подготовка: файл не обработан', timeout: 60_000 }).toBe('ready');
+    const since = stubA.completions().length;
+    const sent = await sendFiles(author, chatId, 'Что в файле?', [diary.id]);
+    expect(sent.status, `сообщение с файлом не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
+    expect((await waitAgent(author, chatId, parse<Sent>(sent).agent.id)).status, 'ответ не завершён').toBe('done');
+    expect(answerCalls(stubA, since)[0]?.raw.includes(own), 'подготовка: текст файла модели не ушёл').toBe(true);
+    expect((await askPlain(author, chatId)).includes(own), 'текст прежнего личного файла снова ушёл в запрос').toBe(false);
+    expect(await closedFor(peer, chatId, 'коллега'), 'после личного файла').toEqual([false, true, false, true, false]);
+    expect(await closedFor(master, chatId, 'Мастер'), 'после личного файла').toEqual([false, false, false, true, false]);
+
+    const found = async (who: Page) => {
+      const res = await browserFetch(who, `/api/base?type=message&q=${encodeURIComponent(retold)}`);
+      expect(res.status, `поиск не ответил (${res.text.slice(0, 200)})`).toBe(200);
+      return parse<{ items: Array<{ chatId?: string }> }>(res).items.filter((i) => i.chatId === chatId).length;
+    };
+    expect(await found(author), 'автор не находит ответ по слову').toBe(1);
+    expect(await found(peer), 'поиск отдал коллеге закрытый ответ').toBe(0);
+  });
+});
+
+test('Т05.50: человеку без прав на файл, добавленному позже, закрыты ответ по файлу и все ответы, в запросе которых он лежал; ответ до файла ему открыт, прежнему читателю с правами — все', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId);
+    const file = await payroll(author);
+    const { retold } = await askAboutPayroll(author, chatId, file);
+    expect((await askPlain(author, chatId)).includes(retold), 'закрывать не от кого, а прежний ответ из запроса убран').toBe(true);
+    await askPlain(author, chatId);
+    expect(await closedFor(master, chatId, 'Мастер'), 'до нового человека').toEqual([false, false, false, false]);
+
+    // Новому человеку закрыты ответы — открытие предупреждает о нём снова (5.15: «новый человек в уже открытом чате»).
+    const said = needsConfirm(await giveAccess(author, chatId, peerId), 'hidden', 'добавить человека');
+    expect((await giveAccess(author, chatId, peerId, { confirm: said.confirm })).status, 'с подтверждением человек не добавлен').toBe(204);
+    expect(await closedFor(peer, chatId, 'новый человек'), 'закрыты не ответ по файлу и все, кто его видел').toEqual([false, true, true, true]);
+    const seen = await messagesPage(peer, chatId, 'limit=50');
+    for (const word of [...file.secrets, retold]) expect(seen.text.includes(word), 'новому человеку ушёл текст закрытого').toBe(false);
+    for (const [who, reader] of [['Мастер', master], ['автор', author]] as const) expect(await closedFor(reader, chatId, who), `${who}: из-за нового человека ответы закрылись`).toEqual([false, false, false, false]);
+  });
+});
+
+test('Т05.50: у читателя забрали доступ к файлу — ответ по нему и ответы, в запросе которых он лежал, закрылись ему, а другим нет; доступ вернули — открылись', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const file = await payroll(author);
+    const { fileId } = file;
+    expect((await giveAccess(author, fileId, peerId)).status, 'подготовка: файл коллеге не открыт').toBe(204);
+    await askAboutPayroll(author, chatId, file);
+    await askPlain(author, chatId);
+    expect(await closedFor(peer, chatId, 'коллега'), 'файл коллеге открыт, а ответы закрыты').toEqual([false, false, false]);
+
+    const taken = await browserFetch(author, `${sharedThing(fileId)}/access/${peerId}`, { method: 'DELETE' });
+    expect(taken.status, `доступ к файлу не забран (${taken.text.slice(0, 200)})`).toBe(204);
+    expect(await closedFor(peer, chatId, 'коллега'), 'доступ забрали, а ответы открыты').toEqual([false, true, true]);
+    expect(await closedFor(master, chatId, 'Мастер'), 'ответы закрылись и Мастеру').toEqual([false, false, false]);
+
+    expect((await giveAccess(author, fileId, peerId)).status, 'доступ к файлу не вернули').toBe(204);
+    expect(await closedFor(peer, chatId, 'коллега'), 'доступ вернули, а ответы закрыты').toEqual([false, false, false]);
+  });
+});
+
+test('Т05.46: агент открыл закрытый прежний ответ — пересказ своими словами закрыт читателю без прав и открыт тому, у кого они есть; ответ, для которого закрытое не открывали, открыт; закрытое через промежуточный ответ остаётся закрытым', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const file = await payroll(author);
+    const first = await askAboutPayroll(author, chatId, file);
+    const again = await askCalling(author, chatId, [{ name: RECALL, args: { id: first.id } }]);
+    expect(again.results, 'спросившему с правами инструмент не отдал его прежний ответ').toContain(first.retold);
+    expect(await closedFor(peer, chatId, 'коллега'), 'ответ, для которого агент открыл закрытое, открыт').toEqual([false, true, true]);
+
+    const plain = await askPlain(author, chatId);
+    for (const word of [...file.secrets, first.retold, again.retold]) expect(plain.includes(word), 'закрытое ушло в запрос без инструмента').toBe(false);
+    expect(await closedFor(peer, chatId, 'коллега'), 'закрыт ответ, для которого закрытое не открывали').toEqual([false, true, true, false]);
+
+    // Цепочка (#393, 8004931571): открыт только промежуточный ответ, первого и файла в запросе не было.
+    const chained = await askCalling(author, chatId, [{ name: RECALL, args: { id: again.id } }]);
+    expect(chained.results, 'инструмент не отдал промежуточный ответ').toContain(again.retold);
+    expect(chained.results.includes(first.retold), 'подготовка: вместе с промежуточным отдан и первый ответ').toBe(false);
+    expect(await closedFor(peer, chatId, 'коллега'), 'закрытое вышло через промежуточный ответ').toEqual([false, true, true, false, true]);
+    const seen = await messagesPage(peer, chatId, 'limit=50');
+    for (const word of [...file.secrets, first.retold, again.retold, chained.retold]) expect(seen.text.includes(word), 'коллеге ушёл текст закрытого').toBe(false);
+    for (const [who, reader] of [['Мастер', master], ['автор', author]] as const) expect(await closedFor(reader, chatId, who), `${who}: файл открыт, а ответы закрыты`).toEqual([false, false, false, false, false]);
+  });
+});
+
+test('Т05.46, Т05.51: у спросившего забрали доступ к файлу — прежнего ответа в запросе нет, инструмент отвечает отказом, и сам ответ закрыт ему, а тому, у кого права остались, открыт', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, connId }) => {
+    const authorId = await idOf(author);
+    const chatId = await commonChat(master, author, connId);
+    const file = await payroll(master);
+    expect((await giveAccess(master, file.fileId, authorId)).status, 'подготовка: файл автору не открыт').toBe(204);
+    const first = await askAboutPayroll(author, chatId, file);
+    expect(await closedFor(author, chatId, 'автор'), 'файл автору открыт, а ответ закрыт').toEqual([false, false]);
+    expect((await browserFetch(master, `${sharedThing(file.fileId)}/access/${authorId}`, { method: 'DELETE' })).status, 'доступ к файлу не забран').toBe(204);
+    // Раскрывает только спросивший (Т05.15), а ему ответ закрыт: пока доступ не вернут, не раскроет никто (Т05.51, #393, 8005911198).
+    await test.step('раскрыть такой ответ не может никто', async () => {
+      expect(await closedFor(author, chatId, 'автор'), 'доступ забрали, а ответ спросившему открыт').toEqual([false, true]);
+      const own = await openAnswer(author, chatId, first.id, 'one');
+      expect({ status: own.status, error: parse<{ error?: string }>(own).error }, 'спросивший без прав раскрыл ответ').toEqual({ status: 409, error: 'closed-to-you' });
+      expect((await openAnswer(master, chatId, first.id, 'one')).status, 'чужой ответ раскрыл Мастер').toBe(404);
+      expect(await closedFor(author, chatId, 'автор'), 'после отказов ответ открылся').toEqual([false, true]);
+    });
+
+    const plain = await askPlain(author, chatId);
+    for (const word of [...file.secrets, first.retold]) expect(plain.includes(word), 'закрытое спросившему ушло в его запрос').toBe(false);
+    expect(plain, 'на месте закрытого ответа нет строки о нём').toContain(closedLine(first.id));
+    const refused = await askCalling(author, chatId, [{ name: RECALL, args: { id: first.id } }]);
+    expect(refused.results, 'инструмент не отказал спросившему без прав').toContain('refused: not available');
+    for (const word of [...file.secrets, first.retold]) expect(refused.results.includes(word), 'в отказе текст закрытого').toBe(false);
+
+    // Что видит сам спросивший — решение координатора, не слова владельца (#396, 8005068671).
+    await test.step('ответ закрыт и самому спросившему', async () => {
+      expect(await closedFor(author, chatId, 'автор'), 'спросившему без прав его ответ по файлу открыт').toEqual([false, true, false, false]);
+    });
+    expect(await closedFor(master, chatId, 'Мастер'), 'у Мастера права есть, а ответы закрыты').toEqual([false, false, false, false]);
+  });
+});
+
+test('Т05.46: поле плана, записанное в закрытом ответе, в следующий запрос текстом не попадает и читателю без прав не отдаётся, а автор его видит', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const [aim, deliverable] = [`поднять оклад zp${rand()}`, `приказ zp${rand()}`];
+    const told = await askAboutPayroll(author, chatId, await payroll(author), [taskCall({ op: 'open', aim, deliverable }, toStatus('new', 'awaiting-ok'))]);
+    expect(refusedBy(told.results), `подготовка: задача не открыта (${told.results.slice(0, 300)})`).toBe(false);
+    expect(await readTask(author, chatId), 'автору его план не виден').toMatchObject({ aim, deliverable });
+
+    const next = await askPlain(author, chatId);
+    for (const word of [aim, deliverable]) expect(next.includes(word), 'поле плана из закрытого ответа ушло в запрос').toBe(false);
+    expect(next, 'на месте закрытого нет строки').toContain(closedLine(told.id));
+    for (const path of [chatTasksApi(chatId), chatTaskApi(chatId, 1)]) {
+      const res = await browserFetch(peer, path);
+      expect(res.status, `план не ответил коллеге (${res.text.slice(0, 200)})`).toBe(200);
+      for (const word of [aim, deliverable]) expect(res.text.includes(word), 'коллеге отдано поле плана из закрытого ответа').toBe(false);
+    }
+  });
+});
+
+test('Т05.46: в пересказ длинного чата закрытый ответ не входит — его нет ни в запросе пересказа, ни в следующем запросе, а слова человека есть', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const file = await payroll(author);
+    const told = await askAboutPayroll(author, chatId, file);
+    // Порог и окно — как в «длинный чат сжимается»: после семи таких кругов начало чата уходит в пересказ.
+    for (let i = 1; i <= 7; i++) expect((await sendAndWait(author, chatId, longText(`круг ${i}`))).status, `ответ круга ${i} не завершён`).toBe('done');
+    await expect.poll(() => summariesOf(stubA, told.asked).filter((c) => c.finished).length, { message: 'начало чата не пересказано', timeout: 30_000 }).toBeGreaterThanOrEqual(1);
+    for (const c of summariesOf(stubA, told.asked)) {
+      for (const word of [...file.secrets, told.retold]) expect(c.raw.includes(word), 'закрытое ушло в запрос пересказа').toBe(false);
+      expect(c.raw.includes(told.id), 'в запросе пересказа есть строка о закрытом ответе').toBe(false);
+    }
+    const next = await askPlain(author, chatId);
+    for (const word of [...file.secrets, told.retold]) expect(next.includes(word), 'закрытое ушло в запрос вместе с пересказом').toBe(false);
+  });
+});
+
+test('Т05.28: ответ по скрытому файлу читателю без прав не показывается совсем — ни текста, ни места, ни в поиске, и раскрыть его нельзя; тому, у кого права есть, он виден', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const file = await payroll(author, 'hidden');
+    const told = await askAboutPayroll(author, chatId, file);
+    const seen = await messagesPage(peer, chatId, 'limit=50');
+    expect(seen.status, `чат коллеге не открылся (${seen.text.slice(0, 200)})`).toBe(200);
+    for (const word of [...file.secrets, told.retold, told.id]) expect(seen.text.includes(word), 'коллеге видно, что ответ по скрытому файлу был').toBe(false);
+    expect(await closedFor(peer, chatId, 'коллега'), 'коллеге показан не один ответ до файла').toEqual([false]);
+    expect((await readAllMessages(peer, chatId)).filter((m) => m.role === 'person').map(textOf), 'слова человека коллеге закрыты').toContain(told.asked);
+    expect((await browserFetch(peer, messageUpdatesApi(chatId, told.id, 0))).status, 'ответ открывается по адресу').toBe(404);
+    const found = await browserFetch(peer, `/api/base?type=message&q=${encodeURIComponent(told.retold)}`);
+    expect(found.status, 'поиск не ответил').toBe(200);
+    expect(found.text.includes(chatId), 'поиск отдал коллеге ответ по скрытому файлу').toBe(false);
+    expect(await closedFor(master, chatId, 'Мастер'), 'Мастеру файл открыт, а ответ нет').toEqual([false, false]);
+
+    const opened = await openAnswer(author, chatId, told.id, 'one');
+    expect(opened.status, 'ответ по скрытому файлу раскрыт').toBe(409);
+    expect(parse<{ error?: string }>(opened).error, 'не сказано, почему ответ не раскрыть').toBe('hidden-source');
+    expect(await closedFor(peer, chatId, 'коллега'), 'после отказа ответ показан').toEqual([false]);
+  });
+});
+
+// --- Раскрытие закрытого ответа (5.25) ---
+// Карточка #393, договор — 8004321762, раздел 7, и адреса — 8005245514. Правило для ответов, написанных после открытия, включает 5.27, поэтому здесь
+// ответы, закрытые по 5.15: они написаны до открытия чата. Пометка «5.25».
+
+const answerOpenApi = (chatId: string, id: string) => `${CHATS_API}/${chatId}/messages/${id}/open`;
+function openAnswer(page: Page, chatId: string, id: string, scope: 'one' | 'following'): Promise<BrowserResponse> {
+  return browserFetch(page, answerOpenApi(chatId, id), { method: 'POST', ...json({ scope }) });
+}
+
+test('Т05.15, Т05.17, Т05.47: автор раскрывает закрытый ответ — один или вместе со следующими — и закрывает обратно; ни коллега, ни Мастер без прав раскрыть не могут; источник остаётся закрыт, в журнале запись без текста', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const { chatId, otherId, secret } = await chatOverChat(author, connId);
+    const said = needsConfirm(await giveAccess(author, chatId, peerId), 'hidden', 'поделиться');
+    expect((await giveAccess(author, chatId, peerId, { confirm: said.confirm })).status, 'с подтверждением не поделились').toBe(204);
+    const second = agentReplies(await readAllMessages(author, chatId))[1]!.id;
+    const now = (what: string) => closedFor(peer, chatId, what);
+    expect(await now('коллега'), 'подготовка: закрыты не второй и третий ответы').toEqual([false, true, true]);
+
+    for (const [who, reader] of [['коллега', peer], ['Мастер', master]] as const) {
+      expect((await openAnswer(reader, chatId, second, 'one')).status, `${who} без прав раскрыл ответ`).toBe(404);
+      expect(await now(who), `${who}: после отказа ответ открыт`).toEqual([false, true, true]);
+    }
+
+    const one = await openAnswer(author, chatId, second, 'one');
+    expect(one.status, `автор не раскрыл ответ (${one.text.slice(0, 200)})`).toBe(200);
+    expect(parse<{ answers?: number }>(one).answers, '«этот»: названо не одно раскрытие').toBe(1);
+    expect(await now('коллега'), '«этот»: открыт не один второй ответ').toEqual([false, false, true]);
+    expect((await messagesPage(peer, chatId, 'limit=50')).text.includes(secret), 'раскрытый ответ коллеге без текста').toBe(true);
+    expect(await closedFor(master, chatId, 'Мастер'), '«этот»: открылся не всем читателям').toEqual([false, false, true]);
+    expect((await browserFetch(peer, `${CHATS_API}/${otherId}`)).status, 'вместе с ответом открылся источник').toBe(404);
+
+    const back = await browserFetch(author, answerOpenApi(chatId, second), { method: 'DELETE' });
+    expect(back.status, `автор не закрыл ответ обратно (${back.text.slice(0, 200)})`).toBe(200);
+    expect(await now('коллега'), 'ответ не закрылся обратно').toEqual([false, true, true]);
+    const following = await openAnswer(author, chatId, second, 'following');
+    expect(following.status, `ответ со следующими не раскрыт (${following.text.slice(0, 200)})`).toBe(200);
+    expect(parse<{ answers?: number }>(following).answers, '«этот и следующие»: названы не два ответа').toBe(2);
+    expect(await now('коллега'), '«этот и следующие»: открыты не все').toEqual([false, false, false]);
+
+    const about: string[] = [];
+    for (const [action, n] of [['chat.answer-opened', 2], ['chat.answer-closed', 1]] as const) {
+      const journal = await browserFetch(master, `${JOURNAL_API}?action=${action}&pageSize=100`);
+      expect(journal.status, 'журнал не читается').toBe(200);
+      const own = parse<{ entries: unknown[] }>(journal).entries.map((e) => JSON.stringify(e)).filter((e) => e.includes(second) && e.includes(chatId));
+      expect(own.length, `${action}: записей об этом ответе не ${n}`).toBe(n);
+      about.push(...own);
+    }
+    const authorId = await idOf(author);
+    for (const e of about) {
+      expect(e.includes(authorId), 'в журнале не назван открывший').toBe(true);
+      expect(e.includes(secret), 'в журнале текст ответа').toBe(false);
+    }
+  });
+});
+
+test('Т05.51: ответ, который спросивший раскрыл до того, как у него забрали доступ к файлу, остаётся раскрытым для всех и для него; закрыть обратно он может, а раскрыть снова — только когда доступ вернут', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const authorId = await idOf(author);
+    const chatId = await commonChat(master, author, connId, peerId);
+    const file = await payroll(master);
+    const allow = async (what: string) => expect((await giveAccess(master, file.fileId, authorId)).status, what).toBe(204);
+    await allow('подготовка: файл автору не открыт');
+    const told = await askAboutPayroll(author, chatId, file);
+    const shutFor = async () => ({ peer: await closedFor(peer, chatId, 'коллега'), author: await closedFor(author, chatId, 'автор') });
+    expect(await shutFor(), 'подготовка: ответ закрыт не только коллеге').toEqual({ peer: [false, true], author: [false, false] });
+    expect((await openAnswer(author, chatId, told.id, 'one')).status, 'спросивший с правами не раскрыл ответ').toBe(200);
+    const open = { peer: [false, false], author: [false, false] };
+    expect(await shutFor(), 'после раскрытия').toEqual(open);
+
+    expect((await browserFetch(master, `${sharedThing(file.fileId)}/access/${authorId}`, { method: 'DELETE' })).status, 'доступ к файлу не забран').toBe(204);
+    expect(await refusal(browserFetch(author, fileApi(file.fileId))), 'подготовка: файл автору всё ещё открыт').toEqual({ status: 403, error: 'forbidden' });
+    expect(await shutFor(), 'доступ забрали — раскрытый раньше ответ закрылся').toEqual(open);
+
+    expect((await browserFetch(author, answerOpenApi(chatId, told.id), { method: 'DELETE' })).status, 'спросивший не закрыл ответ обратно').toBe(200);
+    const shut = { peer: [false, true], author: [false, true] };
+    expect(await shutFor(), 'закрытый обратно ответ виден').toEqual(shut);
+    const again = await openAnswer(author, chatId, told.id, 'one');
+    expect({ status: again.status, error: parse<{ error?: string }>(again).error }, 'без доступа ответ раскрыт снова').toEqual({ status: 409, error: 'closed-to-you' });
+    expect(await shutFor(), 'после отказа ответ открылся').toEqual(shut);
+
+    await allow('доступ к файлу не вернули');
+    expect((await openAnswer(author, chatId, told.id, 'one')).status, 'доступ вернули, а раскрыть нельзя').toBe(200);
+    expect(await shutFor(), 'после нового раскрытия').toEqual(open);
+  });
+});
+
+// Т05.52: ответ судят по тому, что было раскрыто, когда его писали. Объём — #252, 8014485695; договор — #393, 8013841697.
+
+/** Ещё один человек, которого в чате нет. */
+async function withOutsider(browser: Browser, fn: (reader: Page, readerId: string) => Promise<void>): Promise<void> {
+  const invited = await newInvitedPerson(browser, 'chat-reader');
+  const context = await browser.newContext();
+  try {
+    const reader = await context.newPage();
+    await submitLogin(reader, invited.email, invited.password);
+    await expectSignedIn(reader);
+    await fn(reader, await idOf(reader));
+  } finally {
+    await context.close();
+  }
+}
+
+test('Т05.52: ответ, который опирался только на раскрытый ответ, открыт всем читателям чата; раскрытый закрыли обратно — он остаётся открытым, и добавленному позже тоже, а следующий ответ, который опёрся на тот же, закрыт', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const told = await askAboutPayroll(author, chatId, await payroll(author));
+    expect(await closedFor(peer, chatId, 'коллега'), 'подготовка: ответ по файлу коллеге открыт').toEqual([false, true]);
+    expect((await openAnswer(author, chatId, told.id, 'one')).status, 'подготовка: ответ не раскрыт').toBe(200);
+
+    expect(await askPlain(author, chatId), 'подготовка: раскрытого ответа нет в запросе').toContain(told.retold);
+    for (const [who, reader] of [['коллега', peer], ['Мастер', master], ['автор', author]] as const) expect(await closedFor(reader, chatId, who), `${who}: закрыт ответ, который опирался только на раскрытый`).toEqual([false, false, false]);
+
+    expect((await browserFetch(author, answerOpenApi(chatId, told.id), { method: 'DELETE' })).status, 'подготовка: ответ не закрыт обратно').toBe(200);
+    expect(await closedFor(peer, chatId, 'коллега'), 'раскрытый закрыли — изменился не он один').toEqual([false, true, false]);
+
+    // Закрытого обратно в запросе может не быть, поэтому агент открывает его сам.
+    const since = stubA.completions().length;
+    await askCalling(author, chatId, [{ name: RECALL, args: { id: told.id } }]);
+    expect(answerCalls(stubA, since).some((c) => c.raw.includes(told.retold)), 'подготовка: новый ответ на закрытый обратно не опирался').toBe(true);
+    const after = [false, true, false, true];
+    expect(await closedFor(peer, chatId, 'коллега'), 'открыт ответ, который опёрся на закрытый обратно').toEqual(after);
+
+    await withOutsider(browser, async (late, lateId) => {
+      // Ему закрыто не больше, чем коллеге, поэтому подтверждения не просят (договор 5.15).
+      expect((await giveAccess(author, chatId, lateId)).status, 'человек не добавлен').toBe(204);
+      expect(await closedFor(late, chatId, 'добавленный позже'), 'добавленный позже видит не то же, что остальные').toEqual(after);
+      expect(await closedFor(peer, chatId, 'коллега'), 'из-за нового человека у коллеги что-то изменилось').toEqual(after);
+    });
+    for (const [who, reader] of [['Мастер', master], ['автор', author]] as const) expect(await closedFor(reader, chatId, who), `${who}: файл открыт, а ответы закрыты`).toEqual([false, false, false, false]);
+  });
+});
+
+test('Т05.52, Т05.46: прежний ответ по файлу раскрыт, но для нового ответа агент сам открыл файл — новый закрыт тому, у кого нет прав на файл, и открыт тем, у кого они есть', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const file = await payroll(author);
+    const told = await askAboutPayroll(author, chatId, file);
+    expect((await openAnswer(author, chatId, told.id, 'one')).status, 'подготовка: ответ не раскрыт').toBe(200);
+    expect(await closedFor(peer, chatId, 'коллега'), 'подготовка: раскрытый ответ коллеге закрыт').toEqual([false, false]);
+
+    const again = await askAboutPayroll(author, chatId, file);
+    expect(await closedFor(peer, chatId, 'коллега'), 'агент сам открыл закрытый файл, а ответ открыт').toEqual([false, false, true]);
+    const seen = await messagesPage(peer, chatId, 'limit=50');
+    for (const word of [...file.secrets, again.retold]) expect(seen.text.includes(word), 'коллеге ушёл текст закрытого').toBe(false);
+    for (const [who, reader] of [['Мастер', master], ['автор', author]] as const) expect(await closedFor(reader, chatId, who), `${who}: файл открыт, а ответ по нему закрыт`).toEqual([false, false, false]);
+  });
 });

@@ -876,7 +876,7 @@ test('Т11.16, Т11.17: роль с правом давать доступ ви�
   });
 });
 
-type Event = { id: string; code?: string; params?: Record<string, unknown> };
+type Event = { id: string; messageId?: string; code?: string; params?: Record<string, unknown> };
 const eventsOf = async (page: Page): Promise<Event[]> => {
   const res = await browserFetch(page, `${NOTIFICATIONS_API}?kind=system&limit=100`);
   expect(res.status, 'уведомления не читаются').toBe(200);
@@ -932,12 +932,16 @@ test('Т17.19, Т17.04, Т17.08, Т17.24: событие о закрытом ф�
     for (const [kind, name, upload] of uploads) {
       const seen = new Set((await eventsOf(master.page)).map((e) => e.id));
       const { id } = await upload(name);
-      await expect
-        .poll(async () => (await eventsOf(master.page)).some((e) => !seen.has(e.id) && e.code === 'security.file-blocked'), { message: `${kind} файл: Мастеру нет события`, timeout: 60_000 })
-        .toBe(true);
+      // Соседний файл тестов в это же время ловит свои файлы: берём событие о своём, а не последнее.
+      const own = async () =>
+        (await eventsOf(master.page)).find((e) => !seen.has(e.id) && e.code === 'security.file-blocked' && (kind === 'обычный' ? e.params?.['name'] === name : e.params?.['personal'] === true));
+      await expect.poll(async () => (await own()) !== undefined, { message: `${kind} файл: Мастеру нет события`, timeout: 60_000 }).toBe(true);
+      const messageId = (await own())?.messageId;
+      expect(messageId, `${kind} файл: событие без сообщения в чате`).toBeTruthy();
       await master.page.goto(chatPage(home));
-      await expect(blocked.last(), `${kind} файл: события нет в чате уведомлений`).toBeVisible({ timeout: 15_000 });
-      const text = () => blocked.last().innerText();
+      const event = master.page.locator(`[data-testid="chat-message"][data-id="${messageId}"]`).getByTestId('chat-event');
+      await expect(event, `${kind} файл: события нет в чате уведомлений`).toBeVisible({ timeout: 15_000 });
+      const text = () => event.innerText();
       if (kind === 'обычный') await expect.poll(text, { message: 'обычный файл в событии не назван' }).toContain(name);
       else await expect.poll(async () => (await blocked.allInnerTexts()).some((t) => t.includes(name) || t.includes(id)), { message: 'личный файл назван в событии' }).toBe(false);
       expect(await text(), `${kind} файл: на экране код события или пустое поле вместо слов`).not.toMatch(/security\.|undefined|\bnull\b/);
