@@ -1069,12 +1069,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     return tell('llm-limit.reached', (n) => n.limitReached(actor, target.connectionId, scope, limit));
   };
 
-  /** Ответ закончился не на глазах — уведомление (на глазах «прочитано» записано вместе с ним); сбой выданного ключа — его владельцу. */
-  async function tellFinished(run: Run): Promise<void> {
-    // Агент идёт по пунктам дальше (6.59): уведомление одно, о последнем ответе.
-    if (run.nextId === null && !run.watched && (run.status === 'done' || run.status === 'error')) {
-      await tell('answer', (n) => n.answerFinished(run.owner, run.chatId, run.messageId));
-    }
+  /** Сбой выданного ключа — его владельцу. Уведомление о самом ответе пишется вместе с ним, в save (4.4). */
+  async function tellKeyTrouble(run: Run): Promise<void> {
     const reason = run.errorReason;
     if (reason !== null && (KEY_TROUBLES as readonly string[]).includes(reason)) {
       await tell('llm-key.unavailable', (n) => n.keyTrouble(run.owner, run.target.connectionId, reason as KeyTrouble));
@@ -1147,6 +1143,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         parts,
         status: run.status,
         seen: run.watched,
+        // Не на глазах — уведомление той же записью (4.4). Агент идёт по пунктам дальше (6.59) — оно одно, о последнем ответе.
+        notify: !run.watched && run.nextId === null,
         ...(run.errorReason !== null ? { errorReason: run.errorReason } : {}),
         ...(run.usage !== undefined ? { usage: run.usage } : {}),
         ...outcomeOf(run),
@@ -1212,7 +1210,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const saved = await save(run);
     await checkClosed(run);
     // Порознь: следующая отправка ждёт расход (3.33), а уведомление может писаться дольше.
-    await Promise.all([tellFinished(run), recordSpend(run).finally(run.markSpent)]);
+    await Promise.all([tellKeyTrouble(run), recordSpend(run).finally(run.markSpent)]);
     setTimeout(() => {
       if (runs.get(run.messageId) === run) runs.delete(run.messageId);
     }, KEEP_FINISHED_MS).unref();

@@ -288,6 +288,11 @@ export interface MessagePatch {
   readonly outcome?: unknown;
   /** Ответ закончился (done или error) на глазах: «прочитано» — той же транзакцией, иначе список чатов мигнёт непрочитанным (4.1). */
   readonly seen?: boolean;
+  /**
+   * Ответ закончился (done или error) не на глазах: уведомление — той же транзакцией (4.4), иначе остановка сервера между двумя
+   * записями оставит непрочитанный ответ без уведомления. С остановленным и идущим не делает ничего.
+   */
+  readonly notify?: boolean;
 }
 
 /**
@@ -1534,6 +1539,13 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         );
         const saved = r.rows[0] as MessageRow;
         if (patch.seen === true && ended(nextStatus)) await advanceRead(client, chatId, actor.id, Number(saved.seq));
+        if (patch.notify === true && saved.role === 'agent' && ended(nextStatus)) {
+          await client.query(
+            `INSERT INTO "notification" ("recipientId", "kind", "code", "chatId", "messageId") VALUES ($1, 'answer', $2, $3, $4)
+             ON CONFLICT ("messageId") DO NOTHING`,
+            [actor.id, nextStatus === 'done' ? 'answer.ready' : 'answer.failed', chatId, messageId],
+          );
+        }
         return { ok: true, value: saved };
       });
       if (!updated.ok) return updated;
