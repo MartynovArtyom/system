@@ -237,29 +237,6 @@ export function CabinetScreen(): ReactNode {
   );
 }
 
-/** Э50 Полка: сохранённые скиллы — пока пустой список с местом для них (Т04.26). */
-export function ShelfScreen(): ReactNode {
-  const { tr } = useApp();
-  return (
-    <Page
-      testId="screen-shelf"
-      title={tr('shelfTitle')}
-      back={{ fallback: '/cabinet', crumbs: [{ label: CABINET, to: '/cabinet' }, { label: 'shelfTitle' }] }}
-    >
-      <section className="shelf" data-testid="shelf-skills">
-        <h2>{tr('shelfSkills')}</h2>
-        <ul className="list" data-testid="shelf-skills-list" />
-        <p className="empty" data-testid="shelf-skills-empty">
-          {tr('shelfSkillsEmpty')}
-        </p>
-      </section>
-      <Link to="/cabinet" testId="shelf-back-to-cabinet">
-        {tr('backToCabinet')}
-      </Link>
-    </Page>
-  );
-}
-
 /**
  * Ряд вкладок настроек (карточка 3.3, договор #185 7904791672): вкладка не уводит со страницы — заголовок и ряд
  * на месте, меняется только содержимое; переход по вкладке не добавляет шаг в историю («← Назад» — туда, откуда пришёл).

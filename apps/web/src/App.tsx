@@ -17,6 +17,8 @@ import { NotificationsProvider } from './notifications-context';
 import { INVITE_PREFIX, InviteScreen, PEOPLE_PATH, PeopleScreen } from './people/screens';
 import { KNOWLEDGE_PATH, READER_PATH } from './base-model';
 import { KnowledgeScreen } from './knowledge';
+import { NEW_SKILL_PATH, SHELF_PATH, SKILL_PREFIX } from './skill-model';
+import { NewSkillScreen, ShelfScreen, SkillScreen } from './skills';
 import { ReaderScreen } from './reader';
 import { replace, usePath } from './router';
 import { ROLE_PREFIX, ROLES_PATH, RolesScreen } from './roles';
@@ -25,7 +27,6 @@ import {
   CabinetScreen,
   HomeScreen,
   SettingsScreen,
-  ShelfScreen,
   StubScreen,
   SystemScreen,
   TilesScreen,
@@ -69,8 +70,10 @@ function route(path: string, me: Me): ReactNode {
       return <CompScreen />;
     case DESK_PATH:
       return <DeskScreen />;
-    case '/cabinet/shelf':
+    case SHELF_PATH:
       return <ShelfScreen />;
+    case NEW_SKILL_PATH:
+      return <NewSkillScreen />;
     case '/cabinet/settings':
       return <SettingsScreen />;
     case MODELS_PATH:
@@ -126,6 +129,10 @@ function route(path: string, me: Me): ReactNode {
   // Читалка (Э61, карточка 5.12): документ по адресу.
   if (path.startsWith(`${READER_PATH}/`) && path.length > READER_PATH.length + 1 && !path.slice(READER_PATH.length + 1).includes('/')) {
     return <ReaderScreen id={decodeURIComponent(path.slice(READER_PATH.length + 1))} />;
+  }
+  // Э51 карточка скилла (карточка 6.56).
+  if (path.startsWith(SKILL_PREFIX) && path.length > SKILL_PREFIX.length && !path.slice(SKILL_PREFIX.length).includes('/')) {
+    return <SkillScreen id={decodeURIComponent(path.slice(SKILL_PREFIX.length))} />;
   }
   if (path.startsWith('/stub/')) return <StubScreen name={path.slice('/stub/'.length)} />;
   return null;

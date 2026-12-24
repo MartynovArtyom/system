@@ -632,6 +632,8 @@ export interface RoleRights {
   grantAccess: boolean;
   /** Получать уведомления безопасности (карточка 5.8). */
   securityNotices?: boolean;
+  /** Создавать скиллы и артефакты (Т11.37; карточка 6.1). */
+  createSkills?: boolean;
 }
 export interface Role {
   id: string;
@@ -678,6 +680,8 @@ export interface Category {
   visibility: CategoryVisibility | null;
   own: boolean;
   canAssign: boolean;
+  /** Поставить на свой скилл, процесс или артефакт: права присваивать не нужно (Т16.49; карточка 6.1). */
+  canAssignOwn?: boolean;
   canCreateSub: boolean;
   canEdit: boolean;
 }
@@ -802,10 +806,14 @@ export async function openThing(id: string): Promise<{ thing: Thing } | { closed
   try {
     return { thing: await call<Thing>(thingOne(id)) };
   } catch (err) {
-    if (!(err instanceof ApiError) || (err.status !== 403 && err.status !== 404)) throw err;
-    const body = err.body as { thing?: ThingRef; request?: AccessRequest | null } | undefined;
-    return { closed: err.status === 403 && body?.thing ? { thing: body.thing, request: body.request ?? null } : null };
+    return { closed: closedThing(err) };
   }
+}
+/** Закрытая вещь из отказа; прочие отказы — исключением дальше. */
+function closedThing(err: unknown): ClosedThing | null {
+  if (!(err instanceof ApiError) || (err.status !== 403 && err.status !== 404)) throw err;
+  const body = err.body as { thing?: ThingRef; request?: AccessRequest | null } | undefined;
+  return err.status === 403 && body?.thing ? { thing: body.thing, request: body.request ?? null } : null;
 }
 export const askAccess = async (thingId: string): Promise<AccessRequest> =>
   (await postJson<{ request: AccessRequest }>(`${thingOne(thingId)}/access-requests`, {})).request;
@@ -815,6 +823,51 @@ const requestOne = (id: string): string => `/api/access-requests/${encodeURIComp
 export const getAccessRequest = async (id: string): Promise<AccessRequest> => (await call<{ request: AccessRequest }>(requestOne(id))).request;
 export const answerAccessRequest = async (id: string, answer: 'grant' | 'deny'): Promise<AccessRequest> =>
   (await postJson<{ request: AccessRequest }>(`${requestOne(id)}/${answer}`, {})).request;
+
+// Скиллы (карточка 6.56; сервер 6.1 — #292 7960010007, 7963018365).
+export interface SkillItem extends Thing {
+  author: Person;
+  mine: boolean;
+  /** Правит имя и текст. */
+  canEdit: boolean;
+  visibility: CategoryVisibility;
+  /** Только категории, которые смотрящий видит. */
+  categoryIds: string[];
+  updatedAt: string;
+}
+export interface Skill extends SkillItem {
+  text: string;
+  /** Номер правки: по нему сервер узнаёт, что скилл успели изменить. */
+  revision: number;
+  /** «Когда применять» (Т10.47). Поля нет — сервер старше 6.51. */
+  whenToUse?: string | null;
+}
+export interface SkillPatch {
+  revision: number;
+  title?: string;
+  text?: string;
+  whenToUse?: string;
+}
+const SKILLS_API = '/api/skills';
+const skillOne = (id: string): string => `${SKILLS_API}/${encodeURIComponent(id)}`;
+export const getSkills = (query: { mine: boolean; q: string; cursor: string | null }): Promise<{ items: SkillItem[]; next: string | null }> => {
+  const params = new URLSearchParams();
+  if (query.mine) params.set('mine', 'true');
+  if (query.q !== '') params.set('q', query.q);
+  if (query.cursor !== null) params.set('cursor', query.cursor);
+  return call(`${SKILLS_API}?${params.toString()}`);
+};
+/** Скилл; closed — как у вещи: 403 с названием и запросом, 404 — null. */
+export const openSkill = async (id: string): Promise<{ skill: Skill } | { closed: ClosedThing | null }> => {
+  try {
+    return { skill: await call<Skill>(skillOne(id)) };
+  } catch (err) {
+    return { closed: closedThing(err) };
+  }
+};
+export const postSkill = (input: { title: string; text: string; categoryIds: string[]; visibility?: CategoryVisibility; whenToUse?: string }): Promise<Skill> =>
+  send('POST', SKILLS_API, input);
+export const patchSkill = (id: string, patch: SkillPatch): Promise<Skill> => send('PATCH', skillOne(id), patch);
 
 // База знаний (карточка 5.12; сервер 5.6 — #268, типы 5.10 — #272, сообщения чатов 5.11 — #274).
 export type FileSource = 'chat-upload' | 'base-upload' | 'agent' | 'connector';

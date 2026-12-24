@@ -132,6 +132,7 @@ function ThingPage({ thing, given }: { thing: Thing; given: FileCard | null }): 
       {card && <Properties card={card} />}
       {file?.state === 'ready' && card && (owner || grants) && <TypeAsk card={card} />}
       {thing.kind === 'chat' && <Link to={thingAddress(thing)}>{tr('thingOpenChat')}</Link>}
+      {thing.kind === 'skill' && <Link to={thingAddress(thing)}>{tr('thingOpenSkill')}</Link>}
       <Grants thingId={thing.id} owner={owner} onVisible={onGrants} />
     </article>
   );
