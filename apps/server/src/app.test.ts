@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { AccessRequests, AgentBase, Auth, Base, Chats, Database, Files, Journal, Memory, Notifications, People, Roles, Tasks, Things, ThingTypes } from '@system/db';
+import type { AccessRequests, AgentBase, Auth, Base, Chats, Database, Files, Journal, Memory, Notifications, People, Roles, Tasks, ThingPropertiesStore, ThingTypes, Things } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler, migrateWithRetry, resolveVersion, startServer } from './app.js';
 
@@ -142,6 +142,7 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     openBase: () => ({ hasPendingText: async () => false }) as unknown as Base,
     openThingTypes: () => ({}) as unknown as ThingTypes,
     openAgentBase: () => ({}) as unknown as AgentBase,
+    openThingProperties: () => ({}) as unknown as ThingPropertiesStore,
     fileIds: async () => [],
     async close() {},
   };

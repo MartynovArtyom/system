@@ -81,6 +81,8 @@ export const JOURNAL_ACTIONS = [
   'agent.declined',
   'subtype.created',
   'subtype.changed',
+  'category.proposed',
+  'category.proposal-declined',
 ] as const;
 export type JournalAction = (typeof JOURNAL_ACTIONS)[number];
 
