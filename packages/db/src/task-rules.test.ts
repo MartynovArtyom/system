@@ -1,6 +1,6 @@
 // Правила узла задачи (карточка 6.43; Т07.23, Т07.24, Т07.26–Т07.28).
 import { describe, expect, it } from 'vitest';
-import { acceptClosed, applyTaskChanges, closedItem, currentPath, DEFAULT_DONE_WHEN, mayAct, samePlan, TASK_LIMITS, TaskRefused, untilAccepted, type TaskContext, type TaskDoc, type TaskRead } from './task-rules.js';
+import { acceptClosed, applyTaskChanges, bindSkill, closedItem, currentPath, DEFAULT_DONE_WHEN, mayAct, samePlan, skillsAtWork, TASK_LIMITS, TaskRefused, untilAccepted, type TaskContext, type TaskDoc, type TaskRead } from './task-rules.js';
 
 const FILE = '00000000-0000-4000-8000-0000000000f1';
 const NOTHING_READ: TaskRead = { read: new Map(), unreadable: new Set() };
@@ -228,5 +228,42 @@ describe('узел задачи: план', () => {
 
   it.each([[null], [[]], ['x'], [[{ op: 'drop' }]], [[{ op: 'open', extra: 1 }]], [[{ op: 'fill', node: 'T1' }]], [[{ op: 'status', node: 'new', status: 'done' }]], [[7]]])('негодный набор %j — отказ, а не сбой', (changes) => {
     expect(refusal(() => run(new Map(), changes))[1]).toMatch(/^(bad-change|unknown-node)$/);
+  });
+});
+
+describe('узел задачи: скиллы работы (карточка 6.53)', () => {
+  const use = (skillId: string) => ({ skillId, how: 'chosen' as const });
+  const now = (doc: TaskDoc) => skillsAtWork(doc).map((x) => [x.skill.skillId, x.item]);
+  const bound = (tasks: Map<number, TaskDoc>, skillId: string): Map<number, TaskDoc> => new Map([[1, bindSkill(one(tasks), use(skillId)) as TaskDoc]]);
+
+  it('работа не начата — скилл у задачи и действует до её конца; идёт — у текущего пункта и до его конца', () => {
+    const planned = bound(run(new Map(), [FILLED, PLAN]), 'a');
+    expect(one(planned).skills).toEqual([use('a')]);
+    const working = bound(bound(midway(), 'b'), 'a');
+    expect(one(working).items[1]?.skills).toEqual([use('b'), use('a')]);
+    expect(now(one(working))).toEqual([['b', [2]], ['a', [2]]]);
+    expect(now(one(run(working, [status('T1.2', 'done')], ctx('a3', 'x', 'm3'))))).toEqual([]);
+    expect(now({ ...one(planned), status: 'done' })).toEqual([]);
+  });
+
+  it('тот же скилл второй раз и четвёртый у одного узла не пишутся; задача не тронута', () => {
+    let tasks = midway();
+    for (const id of ['a', 'b', 'c']) tasks = bound(tasks, id);
+    const was = structuredClone(one(tasks));
+    expect(bindSkill(one(tasks), use('a'))).toBeNull();
+    expect(bindSkill(one(tasks), use('d'))).toBeNull();
+    expect(one(tasks)).toEqual(was);
+  });
+
+  it('незаконченный пункт исчез из плана — его скилл у задачи; оставшийся держит свой, у готового скилл уходит вместе с ним', () => {
+    const tasks = bound(midway(), 'b');
+    const gone = one(run(tasks, [{ op: 'plan', node: 'T1', items: [{ keep: 'T1.1' }, { keep: 'T1.3' }] }]));
+    expect(gone.skills).toEqual([use('b')]);
+    const kept = one(run(tasks, [{ op: 'plan', node: 'T1', items: [{ keep: 'T1.2' }, { keep: 'T1.3' }] }]));
+    expect([kept.skills, kept.items[0]?.skills]).toEqual([undefined, [use('b')]]);
+    const wiped = one(run(tasks, [{ op: 'fill', node: 'T1', deliverable: null }]));
+    expect([wiped.items, wiped.skills]).toEqual([[], [use('b')]]);
+    const done = run(tasks, [status('T1.2', 'done')], ctx('a3', 'x', 'm3'));
+    expect(one(run(done, [{ op: 'plan', node: 'T1', items: [{ keep: 'T1.1' }, { keep: 'T1.3' }] }])).skills).toBeUndefined();
   });
 });

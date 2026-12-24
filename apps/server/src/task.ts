@@ -331,6 +331,12 @@ export function taskAtWork(sight: TaskSight): ChatTask | null {
   return working.length === 1 ? (working[0] as ChatTask) : null;
 }
 
+/** Задача, к которой относится взятый скилл (6.53): «в работе», а пока такой нет — единственная незаконченная. */
+export function taskForSkill(sight: TaskSight): ChatTask | null {
+  const open = [...sight.tasks.values()].filter((t) => t.doc.status !== 'done');
+  return taskAtWork(sight) ?? (open.length === 1 ? (open[0] as ChatTask) : null);
+}
+
 /** Можно ли выполнить инструмент, который создаёт, меняет или отправляет (Т07.28). */
 export const actionAllowed = (sight: TaskSight): boolean => mayAct([...sight.tasks.values()].map((t) => t.doc));
 

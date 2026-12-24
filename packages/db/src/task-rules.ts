@@ -2,6 +2,7 @@
 // функции: без базы и часов. Порядок полей и переходы статусов проверяет Система, а не модель (Т07.28): набор изменений
 // применяется по порядку и целиком или не применяется вовсе.
 
+import type { SkillWay } from './skill-use.js';
 import { describeRead, isRead, mergeRead, type FileRead, type ReadNeed } from './task-reading.js';
 
 export const TASK_STATUSES = ['filling', 'asked', 'awaiting-ok', 'working', 'done'] as const;
@@ -15,6 +16,8 @@ export const TASK_LIMITS = {
   items: 30,
   /** Уровней пунктов под задачей. */
   depth: 3,
+  /** Скиллов у задачи или одного пункта (6.53). */
+  skills: 3,
   /** Изменений в одном вызове, материалов и пересланных кусков у задачи. */
   changes: 50,
   materials: 50,
@@ -71,7 +74,14 @@ interface NodeFields {
   closingIn?: string;
   /** Что человек поправил руками (6.45, Т07.31); агент переписал поле — его здесь больше нет. */
   byPerson?: PersonField[];
+  /** Скиллы, взятые для этого узла (6.53, Т07.14): Система ставит их в каждый ответ, пока узел не готов. */
+  skills?: NodeSkill[];
   items: TaskItem[];
+}
+
+export interface NodeSkill {
+  readonly skillId: string;
+  readonly how: SkillWay;
 }
 
 export type TaskItem = NodeFields;
@@ -190,6 +200,39 @@ function* below(node: NodeFields): Generator<TaskItem> {
     yield item;
     yield* below(item);
   }
+}
+
+/** Записать скилл узлу; есть или места нет — false. */
+function addSkill(node: NodeFields, skill: NodeSkill): boolean {
+  const had = node.skills ?? [];
+  if (had.length >= TASK_LIMITS.skills || had.some((s) => s.skillId === skill.skillId)) return false;
+  node.skills = [...had, skill];
+  return true;
+}
+
+/**
+ * Привязать взятый скилл (6.53): работа идёт — к текущему пункту, ещё не началась — ко всей задаче: какой пункт им
+ * закроют, пока неизвестно. null — менять нечего.
+ */
+export function bindSkill(doc: TaskDoc, skill: NodeSkill): TaskDoc | null {
+  const next = structuredClone(doc);
+  const path = next.status === 'working' ? currentPath(next) : [];
+  let node: NodeFields = next;
+  for (const n of path) node = node.items[n - 1] as TaskItem;
+  return addSkill(node, skill) ? next : null;
+}
+
+/** Скиллы, действующие сейчас: задачи и пунктов на пути к текущему. Готово — больше не ставятся. */
+export function skillsAtWork(doc: TaskDoc): { readonly skill: NodeSkill; readonly item: readonly number[] }[] {
+  if (doc.status === 'done') return [];
+  const out = (doc.skills ?? []).map((skill) => ({ skill, item: [] as number[] }));
+  let node: NodeFields = doc;
+  const path = currentPath(doc);
+  path.forEach((n, i) => {
+    node = node.items[n - 1] as TaskItem;
+    for (const skill of node.skills ?? []) if (!out.some((x) => x.skill.skillId === skill.skillId)) out.push({ skill, item: path.slice(0, i + 1) });
+  });
+  return out;
 }
 
 const depthOf = (node: NodeFields): number => (node.items.length === 0 ? 0 : 1 + Math.max(...node.items.map(depthOf)));
@@ -331,6 +374,12 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
       return { doc, chain };
     };
 
+    /** Пункты исчезли из плана: скиллы незаконченных переходят к задаче (6.53). */
+    const keepSkills = (doc: TaskDoc, before: readonly TaskItem[]): void => {
+      const left = new Set(below(doc));
+      for (const item of before) if (!left.has(item) && item.status !== 'done') for (const skill of item.skills ?? []) addSkill(doc, skill);
+    };
+
     /** Узел снова заполняется; законченное выше него тоже: готово только то, где готовы все пункты (Т07.26, Т07.27). */
     const reopen = (chain: readonly NodeFields[]): void => {
       const node = chain[chain.length - 1] as NodeFields;
@@ -401,6 +450,7 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
     const fill = (chain: readonly NodeFields[], isTask: boolean): void => {
       const node = chain[chain.length - 1] as NodeFields;
       const doc = chain[0] as TaskDoc;
+      const planned = [...below(doc)];
       let changed = false;
       const clearFrom = (from: 'aim' | 'deliverable' | 'doneWhen'): void => {
         if (from === 'aim') put(doc, 'aim', null);
@@ -440,6 +490,7 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
       if (change['result'] !== undefined) put(node, 'result', change['result'] === null ? null : text(change['result'], 'result'));
       if (change['decision'] !== undefined) put(node, 'decision', change['decision'] === null ? null : text(change['decision'], 'decision'));
       if (changed) {
+        keepSkills(doc, planned);
         for (const item of below(node)) item.status = 'filling';
         if (node.status !== 'filling') reopen(chain);
       }
@@ -485,6 +536,7 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
         if (doc.aim === null) return refuse('order', 'aim');
         if (node.deliverable === null) return refuse('order', 'deliverable');
         const before = JSON.stringify(node.items);
+        const planned = [...below(doc)].map((item) => ({ item, done: item.status === 'done' }));
         const base = String(change['node'] === 'new' ? `T${opened ?? 0}` : change['node']).trim().toUpperCase();
         const known = new Map<string, TaskItem>();
         const index = (items: readonly TaskItem[], prefix: string): void =>
@@ -532,6 +584,7 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
         };
         node.items = build(change['items'], []);
         place = undefined;
+        keepSkills(doc, planned.filter((x) => !x.done).map((x) => x.item));
         if ([...below(doc)].length > TASK_LIMITS.items) return refuse('too-many-items');
         if (depthOf(doc) > TASK_LIMITS.depth) return refuse('too-deep');
         if (JSON.stringify(node.items) !== before) {

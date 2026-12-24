@@ -7,7 +7,7 @@ import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { decodeContent, openTranscripts } from './chats.js';
 import { KeysUnavailableError, openSealedNames, type PersonalKeys } from './personal-key.js';
 import { historyFrom } from './things.js';
-import { acceptClosed, applyTaskChanges, duringAnswer, namedTasks, TaskRefused, untilAccepted, withRead, type TaskRead, type TaskDoc, type TaskRefusal, type TaskStatus, type TaskWriting } from './task-rules.js';
+import { acceptClosed, applyTaskChanges, duringAnswer, namedTasks, TaskRefused, untilAccepted, withRead, bindSkill, type TaskRead, type TaskDoc, type TaskRefusal, type TaskStatus, type TaskWriting, type NodeSkill } from './task-rules.js';
 
 import { editedPlaces, EditMalformed, editReason, editToChanges, viewTask, withoutClosed, type EditReason, type MaterialFiles, type TaskReader, type TaskView } from './task-view.js';
 
@@ -80,6 +80,11 @@ export interface Tasks {
    * Возвращает изменившиеся.
    */
   markRead(actor: { readonly id: string }, chatId: string, answerId: string, seen: ReadonlyMap<number, number>, reading: TaskRead): Promise<readonly ChatTask[]>;
+  /**
+   * Привязать взятый агентом скилл к задаче (6.53). seen — как у markRead. null — не записано: задача изменилась в другом
+   * месте; пусто — менять нечего.
+   */
+  bindSkill(actor: { readonly id: string }, chatId: string, answerId: string, seen: ReadonlyMap<number, number>, number: number, skill: NodeSkill): Promise<readonly ChatTask[] | null>;
   /** Ответ прошёл проверку: закрытое в нём становится «готово» (Т07.26). Возвращает изменившиеся. */
   accept(actor: { readonly id: string }, chatId: string, answerId: string): Promise<readonly ChatTask[]>;
   /** План для экрана: читает тот, кому открыта переписка (Т07.31). before — только готовые старше этого номера. */
@@ -433,6 +438,21 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       if (touched.size === 0) return [];
       const writes = await sealed(chat, touched, docs);
       return (await save(chat, writes)) === false ? toTasks(chat, writes.map((w) => seenIn(written(w), answerId))) : [];
+    },
+
+    async bindSkill(actor, chatId, answerId, seen, number, skill) {
+      const chat = await ownChat(pool, actor.id, chatId);
+      if (!chat) return [];
+      const r = await pool.query<TaskRow>(`SELECT ${COLUMNS} FROM "chat_task" WHERE "chatId" = $1 AND "number" = $2::int AND "status" <> 'done'`, [chat.id, number]);
+      const [row] = r.rows;
+      if (row === undefined) return [];
+      if (seen.get(number) !== row.version) return null;
+      const docs = await docsOf(chat, [row]);
+      // Глазами ответа: пункт, закрытый в нём, уже не текущий.
+      const next = bindSkill(duringAnswer((docs.get(number) as { doc: TaskDoc }).doc, answerId), skill);
+      if (next === null) return [];
+      const writes = await sealed(chat, new Map([[number, untilAccepted(next, answerId)]]), docs);
+      return (await save(chat, writes)) === false ? toTasks(chat, writes.map((w) => seenIn(written(w), answerId))) : null;
     },
 
     async accept(actor, chatId, answerId) {

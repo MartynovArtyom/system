@@ -15,6 +15,7 @@ import { COMPRESS, PREVIOUS_CHATS, RECORD_NOT_FOUND, TOOL_ROUNDS, windowStart } 
 import {
   acceptClosed,
   applyTaskChanges,
+  bindSkill,
   duringAnswer,
   editReason,
   editToChanges,
@@ -78,6 +79,7 @@ import {
   type SkillUse,
   type TakeSkill,
   TASK_LIMITS,
+  type NodeSkillUse,
 } from '@system/db';
 import {
   CHAT_LIMITS,
@@ -4258,6 +4260,15 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
       for (const [n, t] of touched) own.set(n, { version: t.version + 1, doc: { ...t.doc, given: { ...t.doc.given, materials: withRead(t.doc.given.materials, reading) } } });
       return view(chatId, touched.map(([n]) => n), answerId);
     },
+    async bindSkill(_actor, chatId, answerId, seen, number, skill) {
+      const own = kept.get(chatId)?.get(number);
+      if (own === undefined) return [];
+      if (seen.get(number) !== own.version) return null;
+      const doc = bindSkill(duringAnswer(own.doc, answerId), skill);
+      if (doc === null) return [];
+      kept.get(chatId)?.set(number, { version: own.version + 1, doc: untilAccepted(doc, answerId) });
+      return view(chatId, [number], answerId);
+    },
     async accept(_actor, chatId, answerId) {
       const own = kept.get(chatId) ?? new Map<number, { version: number; doc: TaskDoc }>();
       const done = [...own].flatMap(([n, t]) => {
@@ -4329,6 +4340,41 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
     expect(r.tools?.map((t) => t.name)).toEqual(['create_agent', 'task']);
     expect(r.system).toContain('\ntask: keep the record');
     expect(lastPerson(r)).toBe('Который час?');
+  });
+
+  it('взятый скилл записан в узел и со следующего ответа ставится Системой, пока пункт не готов; взят до открытия задачи — тоже (6.53)', async () => {
+    const S = '11111111-1111-4111-8111-111111111111';
+    const asked: (readonly NodeSkillUse[])[] = [];
+    const skills: SkillUse = {
+      offers: async () => [],
+      take: async (_taker, input) => ({ ok: true, id: input.id, title: 'Отчёт', owner: null, version: 1, text: 'SKILLTEXT' }),
+      shown: async () => new Map(),
+      async place(_taker, node) {
+        asked.push(node);
+        return { node: node.map((n) => ({ id: n.skillId, title: 'Отчёт', owner: null, version: 2, text: 'SKILLTEXT2' })), chars: 0 };
+      },
+    };
+    await new Promise<void>((r) => server.close(() => r()));
+    chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, tasks, skills, pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
+    server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const chatId = await claudeChat();
+    const take: MessagePart = { type: 'tool-call', id: 'k1', name: 'take_skill', args: { id: S } };
+    models.scripts = [use(take), use(taskCall(OPEN)), answer('начал'), use(take), answer('дальше'), use(taskCall(to('T1', 'awaiting-ok'), to('T1', 'working'), to('T1', 'done'))), answer('готово'), answer('привет')];
+    await ask(chatId, 'Сделай отчёт');
+    expect(must(kept.get(chatId)?.get(1)).doc.skills).toEqual([{ skillId: S, how: 'chosen' }]);
+    await ask(chatId, 'Дальше');
+    expect(asked).toEqual([[], [{ skillId: S, how: 'chosen', task: { number: 1, item: [] } }]]);
+    const r = must(models.requests[3]);
+    expect(lastPerson(r)).toContain('</tasks>\n\n<task-skills>\nYou took these skills');
+    expect(lastPerson(r)).toContain(`[begin skill ${S}]\nTitle: Отчёт\nSKILLTEXT2\n[end skill ${S}]`);
+    expect(r.system).not.toContain('SKILLTEXT');
+    // Уже в запросе: второй раз не берётся и не записывается.
+    expect(results(must(models.requests[4]))).toEqual([[false, 'the System has already put the text of this skill in this request']]);
+    await ask(chatId, 'Закрой');
+    await ask(chatId, 'Привет');
+    expect(asked.at(-1)).toEqual([]);
   });
 
   it('узел целиком в следующем запросе, после слов человека; начало запроса прежнее; слова человека не обрезаны и экранированы', async () => {
@@ -5692,6 +5738,9 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
   let broken: Error | null;
   const offer = (id: string, title: string, hint: string, owner: string | null = null): SkillOffer => ({ id, title, hint, owner, version: 4, updatedAt: '2026-12-01T00:00:00.000Z' });
   const skills: SkillUse = {
+    async place() {
+      return { node: [], chars: 0 };
+    },
     async offers() {
       return offers;
     },

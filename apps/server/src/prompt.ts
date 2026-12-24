@@ -47,6 +47,8 @@ export interface PromptSlots {
   readonly baseNotes?: string;
   /** Скиллы, открытые человеку (6.51, Т07.12): список в конце нового сообщения, между узлами задач и индексом памяти. */
   readonly skills?: string;
+  /** Скиллы идущей работы (6.53): в конце нового сообщения, рядом с узлом задачи. */
+  readonly taskSkills?: string;
   /** Модели выдан take_skill (6.51): его результат — инструкция, а не данные. */
   readonly skillTool?: boolean;
   /** Часть прежнего закрыта некоторым читателям чата (5.27): как с этим быть. Наш постоянный текст, тоже в конец сообщения. */
@@ -275,7 +277,7 @@ export function buildRequest(input: PromptInput): BuiltRequest {
   const family = modelFamily(input.target.provider, input.target.model);
   const sections = sectionsOf(family, input.slots ?? {});
   const said: readonly RequestPart[] = typeof input.message === 'string' ? [{ type: 'text', text: input.message }] : input.message;
-  const tail = [...tasksPart(family, input.slots?.tasks), ...tailPart(family, 'skills', 'Skills', input.slots?.skills), ...tailPart(family, 'closed-parts', 'Closed parts', input.slots?.closedNote), ...tailPart(family, 'base-notes', 'Base notes', input.slots?.baseNotes), ...tailPart(family, 'memory-index', 'Memory index', input.slots?.memoryIndex)];
+  const tail = [...tasksPart(family, input.slots?.tasks), ...tailPart(family, 'task-skills', 'Skills of the current work', input.slots?.taskSkills), ...tailPart(family, 'skills', 'Skills', input.slots?.skills), ...tailPart(family, 'closed-parts', 'Closed parts', input.slots?.closedNote), ...tailPart(family, 'base-notes', 'Base notes', input.slots?.baseNotes), ...tailPart(family, 'memory-index', 'Memory index', input.slots?.memoryIndex)];
   return {
     family,
     sections,
