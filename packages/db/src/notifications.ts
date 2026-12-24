@@ -23,6 +23,7 @@ export const SYSTEM_EVENTS = [
   'llm-access.revoked',
   'llm-key.unavailable',
   'llm-limit.reached',
+  'llm-spend.unrecorded',
   'security.sign-in-limit',
   'security.recovery-code',
   'security.file-blocked',
@@ -103,6 +104,11 @@ export interface Notifications {
     scope: 'person' | 'connection',
     limit: { readonly amount: number; readonly period: string; readonly periodStart: Date; readonly resetsAt: Date },
   ): Promise<void>;
+  /**
+   * Расход моделей не записывается в учёт дольше пяти минут (3.34) — только Мастеру, не чаще раза в сутки (UTC). since — с какого
+   * времени, requests — сколько запросов, recorded — пока уведомление ждало базу, всё уже записалось.
+   */
+  spendUnrecorded(since: Date, requests: number, recorded: boolean): Promise<void>;
   /** Сработал предел попыток входа — Мастеру, раз в час на вид. */
   signInLimit(kind: SignInLimitKind, email: string | null): Promise<void>;
   /**
@@ -447,6 +453,16 @@ export function createNotifications(pool: pg.Pool, journal: Journal, keys?: Pers
           },
           { key: `llm-limit:${connectionId}:${scope}:${actor.id}:${limit.period}:${limit.periodStart.toISOString()}:${limit.amount}`, within: 'ever' },
         );
+      });
+    },
+
+    async spendUnrecorded(since, requests, recorded) {
+      const day = new Date().toISOString().slice(0, 10);
+      await transaction(pool, async (client) => {
+        const r = await client.query<{ id: string; email: string }>('SELECT u."id", u."email" FROM "installation" i JOIN "user" u ON u."id" = i."masterUserId"');
+        for (const master of r.rows) {
+          await notifySystem(client, journal, master, 'llm-spend.unrecorded', { since: since.toISOString(), requests, recorded }, { key: `llm-spend-unrecorded:${day}`, within: 'ever' });
+        }
       });
     },
 

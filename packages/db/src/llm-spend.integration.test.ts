@@ -2,6 +2,7 @@
 // PostgreSQL: набор цен коробки, правка цен только Мастером с журналом, лимит с журналом, запрет модели без цены,
 // сумма расхода в периоде по UTC, оценка без расхода от поставщика, снимок цены. Ключ поставщика здесь не нужен:
 // подключения вставляются прямо в таблицу (шифрование ключа проверяет llm-connections.integration.test.ts).
+import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { openDatabase, type Database, type LlmConnections, type LlmPrices } from './index.js';
@@ -234,6 +235,47 @@ describe.skipIf(url === '')('учёт расхода, цены и лимит н�
     expect((await admin.query('SELECT 1 FROM "llm_spend" WHERE "connectionId" = $1', [id])).rowCount).toBe(1);
     await admin.query('DELETE FROM "llm_connection" WHERE "id" = $1', [id]);
     expect((await admin.query('SELECT 1 FROM "llm_spend" WHERE "connectionId" = $1', [id])).rowCount).toBe(0);
+  });
+
+  it('повтор с тем же номером второй строки не даёт; сообщения уже нет — строка без ссылки (3.34)', async () => {
+    const id = await connection(ANNA, 'openai');
+    const over = { id: randomUUID(), messageId: randomUUID(), usage: { input: 1_000_000, output: 0, extra: null } };
+    const first = await spend(id, 'openai', 'gpt-5.4-mini', over);
+    expect(first.ok && first.value.amount > 0).toBe(true);
+    expect(await spend(id, 'openai', 'gpt-5.4-mini', over)).toEqual(first);
+    const r = await admin.query('SELECT "id", "messageId" FROM "llm_spend" WHERE "connectionId" = $1', [id]);
+    expect(r.rows).toEqual([{ id: over.id, messageId: null }]);
+  });
+
+  it.each([1e30, Number.NaN, Number.POSITIVE_INFINITY, 9e15])('число расхода не помещается в учёт (%s): пишется оценка по знакам, лимит не заперт (3.34)', async (input) => {
+    const id = await connection(ANNA, 'openai');
+    const estimate = await spend(id, 'openai', 'gpt-5.4-mini', { inputChars: 300, outputChars: 30 });
+    expect(await spend(id, 'openai', 'gpt-5.4-mini', { usage: { input, output: 1, extra: null }, inputChars: 300, outputChars: 30 })).toEqual(
+      input === 9e15 ? { ok: true, value: { amount: expect.any(Number), estimated: false } } : estimate,
+    );
+  });
+
+  it('таблица учёта временно не принимает строки: запись — ошибка, лимит виден; позже тот же расход встаёт в свой период (3.34)', async () => {
+    const id = await connection(ANNA, 'openai');
+    await llm.setLimit(ANNA, id, { amount: 1_000_000, period: 'day' });
+    const at = new Date('2026-12-20T23:59:59Z');
+    const over = { id: randomUUID(), usage: { input: 1_000_000, output: 0, extra: null }, at };
+    const spentOn = async (day: Date) => {
+      const r = await llm.spendStatus(ANNA, id, 'gpt-5.4-mini', day);
+      return r.ok ? r.value.limit?.spent : null;
+    };
+    await admin.query(`CREATE FUNCTION refuse_spend() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'нет места' USING ERRCODE = '53100'; END $$`);
+    await admin.query('CREATE TRIGGER refuse_spend BEFORE INSERT ON "llm_spend" FOR EACH ROW EXECUTE FUNCTION refuse_spend()');
+    try {
+      await expect(spend(id, 'openai', 'gpt-5.4-mini', over)).rejects.toMatchObject({ code: '53100' });
+      expect(await spentOn(at)).toBe(0);
+    } finally {
+      await admin.query('DROP FUNCTION refuse_spend CASCADE');
+    }
+    const r = await spend(id, 'openai', 'gpt-5.4-mini', over);
+    expect(r.ok && r.value.amount > 0).toBe(true);
+    expect(await spentOn(at)).toBe(r.ok ? r.value.amount : null);
+    expect(await spentOn(new Date('2026-12-21T00:00:00Z'))).toBe(0);
   });
 
   it('расход в журнал не пишется', async () => {
