@@ -346,6 +346,8 @@ export interface ChatFiles {
   states(actor: JournalActor, ids: readonly string[]): Promise<Map<string, OutwardState>>;
   /** О каких из них этого человека ещё надо спросить «личное или рабочее» (5.15). */
   asks(actor: JournalActor, ids: readonly string[]): Promise<ReadonlySet<string>>;
+  /** Какие из файлов личные: не автору на их месте видно «здесь личный файл» (Т05.32). */
+  personalOf(ids: readonly string[]): Promise<ReadonlySet<string>>;
   /** Какие из них пойманы проверкой (5.8): модели они не уходят вовсе, даже названием. */
   caught(parts: readonly FilePart[]): Promise<ReadonlySet<string>>;
   /** Подождать, пока файлы проверятся, но не дольше срока; остановка ответа — раньше. */
@@ -437,6 +439,8 @@ export function createChatFiles(files: Files, store: FileStore, memory: Pick<Mem
     },
 
     asks: (actor, ids) => files.asks(actor, ids),
+
+    personalOf: (ids) => files.personalOf(ids),
 
     async caught(parts) {
       const states = await files.statesOf([...new Set(parts.map((p) => p.fileId))]);

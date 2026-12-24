@@ -2,9 +2,11 @@
 // Договор адресов — в карточке #125 (и уточнение тимлида 7699443350). Право решает ядро (@system/db, Things):
 // здесь только вход, разбор запроса и перевод ответа шва в HTTP.
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { AccessRequests, Auth, CategoryProposal, CategoryProposalFailure, Thing, ThingError, ThingFailure, ThingListItem, ThingProperties, ThingPropertiesStore, Things } from '@system/db';
+import { OPENING_HISTORIES } from '@system/db';
+import type { AccessRequests, Auth, CategoryProposal, CategoryProposalFailure, Thing, ThingError, ThingFailure, ThingListItem, ThingProperties, ThingPropertiesStore, Things, PersonalChatFailure, PersonalChats } from '@system/db';
 import { accessRequestJson, failRequest } from './access-requests.js';
 import { HttpError, readJson, requestHeaders, seamThrown, sendJson } from './http.js';
+import { RateLimiter, RULES } from './rate-limit.js';
 
 export const THINGS_API = '/api/things';
 
@@ -20,6 +22,10 @@ export interface ThingRoutesOptions {
   readonly requests?: AccessRequests;
   /** Свойства вещи и предложения категорий (карточка 5.14); без них их адреса отвечают 503. */
   readonly properties?: ThingPropertiesStore;
+  /** Личный чат: открыть с подтверждением и вернуть «личное» (карточка 5.15); без него видимость такого чата не меняется — 403. */
+  readonly personalChats?: PersonalChats;
+  /** Для тестов; по умолчанию — RULES.thingShare. */
+  readonly shareLimit?: RateLimiter;
 }
 
 export type ThingRoute = (req: IncomingMessage, res: ServerResponse, path: string, method: string) => Promise<boolean>;
@@ -110,6 +116,19 @@ function failProposal(r: CategoryProposalFailure): never {
   }
 }
 
+/** «Какие ответы закрыть» (Т05.43) принимается только там, где личный чат открывается или выбор меняют. */
+function badHide(): never {
+  throw new HttpError(400, { error: 'bad-request', field: 'hide' });
+}
+
+/** Отказ личного чата; без подтверждения — что откроется и кому, и строка, которой это подтверждают (Т05.27). */
+function failPersonal(r: PersonalChatFailure): never {
+  if (r.error === 'confirm-required') throw new HttpError(409, { error: r.error, ...r.notice });
+  if (r.error === 'answer-running') throw new HttpError(409, { error: r.error });
+  if (r.error === 'bad-hide') badHide();
+  failThing({ ok: false, error: r.error });
+}
+
 function allow(method: string, allowed: readonly string[]): void {
   if (!allowed.includes(method)) throw new HttpError(405, { error: 'method' }, { Allow: allowed.join(', ') });
 }
@@ -141,6 +160,7 @@ function pick<K extends string>(body: Record<string, unknown>, keys: readonly K[
 
 export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
   const { auth } = options;
+  const shareLimit = options.shareLimit ?? new RateLimiter(RULES.thingShare);
 
   /** Вошедший человек. Не вошёл — 401. */
   async function signedIn(req: IncomingMessage): Promise<{ id: string; email: string }> {
@@ -162,6 +182,33 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
   function properties(): ThingPropertiesStore {
     if (options.properties === undefined) throw new HttpError(503, { error: 'unavailable' });
     return options.properties;
+  }
+
+  /** Выдать доступ: личный чат — только с подтверждением, остальное сразу. */
+  async function share(actor: { id: string; email: string }, id: string, personId: string, confirm: unknown, hide: unknown): Promise<void> {
+    const opened = options.personalChats ? await options.personalChats.share(actor, id, personId, confirm, hide).catch(seamThrown) : null;
+    if (opened !== null) {
+      if (!opened.ok) failPersonal(opened);
+      return;
+    }
+    if (hide !== undefined) badHide();
+    const r = await store().share(actor, id, personId);
+    if (!r.ok) failThing(r);
+  }
+
+  /** То же по почте: id коллеги сотруднику взять негде. Ответ говорит, есть ли такой человек, поэтому попытки считаются. */
+  async function shareByEmail(actor: { id: string; email: string }, id: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!shareLimit.take(actor.id)) throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': String(shareLimit.retryAfterSeconds(actor.id)) });
+    const { email, confirm, hide } = await readJson(req);
+    const r = await store().grantee(actor, id, email);
+    if (!r.ok) {
+      if (r.error === 'bad-email') throw new HttpError(400, { error: 'bad-request', field: 'email' });
+      if (r.error === 'unknown-person') throw new HttpError(404, { error: r.error });
+      if (r.error === 'self') throw new HttpError(400, { error: r.error });
+      failThing({ ok: false, error: r.error });
+    }
+    await share(actor, id, r.value.person.id, confirm, hide);
+    sendJson(res, r.value.granted ? 200 : 201, { person: r.value.person });
   }
 
   return async (req, res, path, method) => {
@@ -197,8 +244,12 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
 
     const given = GRANTS_RE.exec(path);
     if (given) {
-      allow(method, ['GET']);
+      allow(method, ['GET', 'POST']);
       const actor = await signedIn(req);
+      if (method === 'POST') {
+        await shareByEmail(actor, given[1] ?? '', req, res);
+        return true;
+      }
       const r = await requests().grantsOf(actor, given[1] ?? '');
       if (!r.ok) failRequest(r);
       sendJson(res, 200, {
@@ -252,8 +303,20 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
       allow(method, ['PUT', 'DELETE']);
       const actor = await signedIn(req);
       const [, id = '', personId = ''] = access;
-      const r = method === 'PUT' ? await store().share(actor, id, personId) : await store().unshare(actor, id, personId);
-      if (!r.ok) failThing(r);
+      if (method === 'PUT') {
+        // Тело необязательно: в нём только подтверждение открыть личный чат и выбор, какие ответы закрыть.
+        const { confirm, hide } = req.headers['content-type'] === undefined || !options.personalChats ? {} : await readJson(req);
+        await share(actor, id, personId, confirm, hide);
+      }
+      if (method === 'DELETE') {
+        const r = await store().unshare(actor, id, personId);
+        if (!r.ok) failThing(r);
+        // Доступ забран у последнего: чат остаётся открытым Мастеру, автору предлагаем вернуть «личное» (Т05.31).
+        if (r.value.offerPersonal) {
+          sendJson(res, 200, { offer: 'personal' });
+          return true;
+        }
+      }
       res.writeHead(204, { 'Cache-Control': 'no-store' });
       res.end();
       return true;
@@ -274,6 +337,37 @@ export function createThingRoutes(options: ThingRoutesOptions): ThingRoute {
       const body = await readJson(req);
       // Имя личного файла шифруется (5.2): хранилище заперто — 423, как у личного чата.
       const patch = pick(body, ['title', 'visibility', 'categoryIds'] as const);
+      // Делая чат «публичным», человек сам выбирает, что открыть (Т05.34); 'all' открывает и прежнюю часть позже (Т05.36).
+      const history = OPENING_HISTORIES.find((x) => x === body['history']);
+      if (body['history'] !== undefined && (history === undefined || patch.visibility === undefined || (history === 'new' && patch.visibility !== 'public'))) {
+        throw new HttpError(400, { error: 'bad-request', field: 'history' });
+      }
+      const hide = body['hide'];
+      if (hide !== undefined && patch.visibility === undefined) {
+        // Сменить выбор у открытого чата — отдельным запросом (Т05.43).
+        if (Object.keys(patch).length > 0 || !options.personalChats) badHide();
+        const changed = await options.personalChats.setHide(actor, id, hide, body['confirm']).catch(seamThrown);
+        if (changed !== null && !changed.ok) failPersonal(changed);
+        const now = await store().get(actor, id);
+        if (!now.ok) failThing(now);
+        // Чат человек открывает, но личным он не был: выбирать нечего.
+        if (changed === null) badHide();
+        sendJson(res, 200, thingJson(now.value));
+        return true;
+      }
+      if (options.personalChats && (await options.personalChats.handles(actor, id, patch.visibility, history))) {
+        // Подтверждают ровно то, что показано: другие поля тем же запросом не меняются.
+        if (Object.keys(patch).length > 1) throw new HttpError(400, { error: 'bad-request', field: 'visibility' });
+        const changed = await options.personalChats.setVisibility(actor, id, patch.visibility, body['confirm'], history, hide).catch(seamThrown);
+        if (changed !== null) {
+          if (!changed.ok) failPersonal(changed);
+          const now = await store().get(actor, id);
+          if (!now.ok) failThing(now);
+          sendJson(res, 200, { ...thingJson(now.value), circle: changed.value });
+          return true;
+        }
+      }
+      if (hide !== undefined) badHide();
       if (options.properties) {
         const r = await options.properties.update(actor, id, patch).catch(seamThrown);
         if (!r.ok) failThing(r);

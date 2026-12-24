@@ -148,7 +148,7 @@ const chat = (over: Partial<Chat> = {}): Chat => ({
   connectionId: null,
   model: null,
   createdAt: new Date(),
-  lastMessageAt: null, system: null, unread: 0,
+  lastMessageAt: null, system: null, unread: 0, openFrom: null, hide: null,
   ...over,
 });
 const agent = (over: Partial<Agent> = {}): Agent => ({ id: 'agent-1', ownerId: ACTOR.id, name: 'agent', connectionId: null, model: null, isDefault: true, hasPrompt: false, system: null, createdAt: new Date(), ...over });

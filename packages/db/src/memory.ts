@@ -4,13 +4,13 @@
 // Пересказ личного чата — шифротекст ключом владельца; при запертом хранилище он молча не попадает ни в индекс,
 // ни в ответ инструмента (правка 3), ответ в чате идёт.
 import type pg from 'pg';
-import { noteSources, type SourceVia } from './answer-sources.js';
+import { closedToReader, noteSources, type SourceVia } from './answer-sources.js';
 import { PENDING_TEXT, textInfos, textReader, type FileTextInfo } from './file-text.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
 import type { ModelProvider, Responder } from './chats.js';
 import { withPersonalSubtypes } from './types.js';
-import { opens } from './things.js';
+import { historyFrom, opens } from './things.js';
 
 export const MEMORY_FORMAT_VERSION = 1;
 
@@ -233,6 +233,14 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     return r.rows[0] ?? null;
   }
 
+  /** Читает ли человек всё, из чего собран пересказ: ни закрытой прежней части (Т05.34), ни закрытых ответов (Т05.33, Т05.39). */
+  async function wholeFor(viewerId: string, chatId: string, uptoSeq: number): Promise<boolean> {
+    const r = await pool.query<{ from: string }>(`SELECT ${historyFrom('c', '$2::uuid')} AS "from" FROM "chat" c WHERE c."id" = $1`, [chatId, viewerId]);
+    if (Number(r.rows[0]?.from ?? 0) !== 1) return false;
+    const closed = (await closedToReader(pool, viewerId, [chatId])).get(chatId);
+    return closed === undefined || closed > uptoSeq;
+  }
+
   /** Текст пересказа: личный — расшифровать (ошибки хранилища — наружу). */
   async function summaryText(row: SummaryRow): Promise<string | null> {
     if (row.sealed === null) return cleanSummary(row.text);
@@ -296,7 +304,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
    */
   async function personalHere(actor: JournalActor, chatId: string | undefined): Promise<boolean> {
     if (chatId === undefined || !isUuid(chatId) || !isUuid(actor.id)) return false;
-    const r = await pool.query<{ personal: boolean }>('SELECT c."personal" FROM "chat" c WHERE c."id" = $1 AND c."ownerId" = $2', [chatId, actor.id]);
+    const r = await pool.query<{ personal: boolean }>('SELECT t."personalOrigin" AS "personal" FROM "chat" c JOIN "thing" t ON t."id" = c."id" WHERE c."id" = $1 AND c."ownerId" = $2', [chatId, actor.id]);
     return r.rows[0]?.personal === true;
   }
 
@@ -319,8 +327,9 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       const personal = await personalHere(reader.actor, reader.chatId);
       const r = await pool.query<{ id: string; mime: string; sizeBytes: string; sealedKey: Buffer | null; plainKey: Buffer | null }>(
         `SELECT f."id", f."mime", f."sizeBytes", f."sealedKey", f."plainKey" FROM "file" f JOIN "thing" t ON t."id" = f."id"
-          WHERE f."id" = $1 AND f."state" = 'ready' AND ${opens('t', '$2', '$3')} AND ${thingAllowed('t', '$2', personal)}`,
-        [id, reader.actor.id, await isMaster(pool, reader.actor.id)],
+          WHERE f."id" = $1 AND f."state" = 'ready' AND ${opens('t', '$2', '$3')} AND (${thingAllowed('t', '$2', personal)} OR f."chatId" = $4::uuid)`,
+        // Файл, приложенный к этому же чату, читается и в открытом: его и так видят те, кто читает чат (5.15).
+        [id, reader.actor.id, await isMaster(pool, reader.actor.id), reader.chatId !== undefined && isUuid(reader.chatId) ? reader.chatId : null],
       );
       const row = r.rows[0];
       if (row) {
@@ -342,7 +351,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       const chat = await openChat(pool, actor, chatId);
       if (!chat) return { ok: false, error: 'not-found' };
       const row = await summaryRow(pool, chat.id);
-      if (!row) return { ok: true, value: null };
+      if (!row || (chat.ownerId !== actor.id && !(await wholeFor(actor.id, chat.id, row.uptoSeq)))) return { ok: true, value: null };
       const text = await summaryText(row);
       return { ok: true, value: text === null ? null : toSummary(row, text) };
     },

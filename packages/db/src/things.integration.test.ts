@@ -182,7 +182,7 @@ describe.skipIf(url === '')('вещи и «кто открывает» на на
       const t = await thing(author, { visibility });
       expect(await things.share(author, t.id, colleague.id)).toEqual({ ok: true, value: undefined });
       expect(await view(colleague, t)).toBe('open');
-      expect(await things.unshare(author, t.id, colleague.id)).toEqual({ ok: true, value: undefined });
+      expect(await things.unshare(author, t.id, colleague.id)).toEqual({ ok: true, value: { offerPersonal: false } });
       expect(await view(colleague, t)).toBe(visibility === 'public' ? 'title' : 'none');
     }
   });
