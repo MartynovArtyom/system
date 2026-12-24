@@ -73,6 +73,7 @@ export const JOURNAL_ACTIONS = [
   'backup.completed',
   'backup.failed',
   'memory.read',
+  'skill.taken',
   'file.uploaded',
   'file.downloaded',
   'file.deleted',

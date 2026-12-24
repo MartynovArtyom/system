@@ -43,3 +43,4 @@
 1797414000000_shared_answers
 1797414500000_skill_versions
 1797414600000_master_versions
+1797414700000_answer_skills

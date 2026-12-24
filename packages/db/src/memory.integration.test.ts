@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { MEMORY_LIMITS, openDatabase, parseMemoryRef, PersonalClosedError, type Chats, type Database, type Memory, type PersonalKeys } from './index.js';
+import { MEMORY_LIMITS, openDatabase, parseMemoryRef, PersonalClosedError, type Chats, type Database, type Memory, type PersonalKeys, type SkillUse } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
@@ -543,6 +543,149 @@ describe.skipIf(url === '')('память чата на настоящих Postg
       expect((await admin.query('SELECT 1 FROM "chat_source" WHERE "chatId" = $1', [a])).rowCount).toBe(0);
       const both = await Promise.all(Array.from({ length: 10 }, (_, i) => (i % 2 ? memory.noteSources(alice, a, inA.id, 'read', [`chat:${b}`]) : memory.noteSources(alice, b, inB.id, 'read', [`chat:${a}`]))));
       expect(both.every(Boolean)).toBe(true);
+    });
+  });
+
+  describe('скиллы в ответах агента (карточка 6.51; Т07.12, Т07.35, Т10.32, Т10.47, Т13.23)', () => {
+    let skills: SkillUse;
+    const TEXT = 'Шаг 1. Собери цифры.\nШаг 2. Напиши отчёт.';
+
+    async function skill(author: Person, title: string, visibility: 'personal' | 'public' | 'hidden', input: { text?: string; when?: string } = {}): Promise<string> {
+      const r = await admin.query<{ id: string }>(
+        `INSERT INTO "thing" ("kind", "title", "authorId", "type", "visibility") VALUES ('skill', $1, $2, 'skill', $3) RETURNING "id"`,
+        [title, author.id, visibility],
+      );
+      const id = r.rows[0]?.id ?? '';
+      await admin.query('INSERT INTO "skill" ("id", "text", "revision", "whenToUse") VALUES ($1, $2, 1, $3)', [id, input.text ?? TEXT, input.when ?? null]);
+      await admin.query('INSERT INTO "skill_version" ("skillId", "number", "title", "text") VALUES ($1, 1, $2, $3)', [id, title, input.text ?? TEXT]);
+      return id;
+    }
+    /** Скилл Боба, которым он поделился с Алисой. */
+    async function given(title: string, visibility: 'public' | 'hidden' = 'public', input: { text?: string } = {}): Promise<string> {
+      const id = await skill(bob, title, visibility, input);
+      await admin.query('INSERT INTO "thing_access" ("thingId", "userId") VALUES ($1, $2)', [id, alice.id]);
+      return id;
+    }
+    async function edit(id: string, text: string): Promise<void> {
+      await admin.query('UPDATE "skill" SET "text" = $2, "revision" = 2 WHERE "id" = $1', [id, text]);
+      await admin.query('INSERT INTO "skill_version" ("skillId", "number", "title", "text") SELECT "id", 2, "title", $2 FROM "thing" WHERE "id" = $1', [id, text]);
+    }
+    async function answered(who: Person, chatId: string): Promise<string> {
+      await chats.appendMessage(who, chatId, { role: 'person', parts: [{ type: 'text', text: 'вопрос' }] });
+      const m = await chats.appendMessage(who, chatId, { role: 'agent', status: 'streaming', parts: [] });
+      if (!m.ok) throw new Error(m.error);
+      return m.value.id;
+    }
+    const by = (who: Person, chatId: string, messageId: string) => ({ actor: who, agentId, chatId, messageId });
+    const take = { how: 'chosen', maxChars: 100_000 } as const;
+    const rows = async (messageId: string) => (await admin.query('SELECT "skillId", "version", "how", "task", "item" FROM "answer_skill" WHERE "messageId" = $1', [messageId])).rows;
+
+    beforeAll(() => {
+      skills = db.openSkillUse(journal);
+    });
+
+    it('предлагаются свои и чужие открытые, у чужого — чей он; описание — «когда применять» или начало текста; свой личный — в любом чате, чужой — нигде', async () => {
+      const mine = await skill(alice, 'Мой отчёт', 'personal', { when: '  когда просят\nотчёт ' });
+      const open = await given('Открытый', 'hidden', { text: `  Начало\n\nтекста ${'слово '.repeat(100)}` });
+      const [hidden, titleOnly] = [await skill(bob, 'Скрытый', 'hidden'), await skill(bob, 'Видно только название', 'public')];
+      const bobs = await skill(bob, 'Личный Боба', 'personal');
+      const gone = await given('Удалённый');
+      await admin.query('UPDATE "thing" SET "deletedAt" = now() WHERE "id" = $1', [gone]);
+      const here = new Map((await skills.offers(alice)).map((o) => [o.id, o]));
+      expect(here.get(mine)).toMatchObject({ title: 'Мой отчёт', hint: 'когда просят отчёт', owner: null, version: 1 });
+      expect(here.get(open)).toMatchObject({ owner: bob.email, hint: expect.stringMatching(/^Начало текста слово .*…$/) });
+      expect([...(here.get(open)?.hint ?? '')]).toHaveLength(200);
+      for (const id of [hidden, titleOnly, bobs, gone]) expect(here.has(id)).toBe(false);
+      // Права — на каждом вызове; отказ один и тот же, записей нет.
+      const at = await answered(alice, shared);
+      for (const id of [hidden, titleOnly, bobs, gone, '00000000-0000-4000-8000-000000000999', 'не-uuid']) expect(await skills.take(by(alice, shared, at), { id, ...take })).toEqual({ ok: false, error: 'not-found' });
+      expect(await rows(at)).toEqual([]);
+      // Общий чат: личный скилл того, кто спросил, берётся; у коллеги под ответом о нём ничего.
+      expect(await skills.take(by(alice, shared, at), { id: mine, ...take })).toMatchObject({ ok: true, title: 'Мой отчёт' });
+      expect((await skills.shown(alice, [at])).get(at)).toMatchObject([{ id: mine }]);
+      expect((await skills.shown(bob, [at])).size).toBe(0);
+    });
+
+    it('чужой личный скилл и Мастер (Т07.57): агент его не берёт и не предлагает, пока хозяин не поделился', async () => {
+      const [id, work] = [await skill(bob, 'Личный Боба', 'personal'), await skill(bob, 'Рабочий Боба', 'hidden')];
+      const chat = await newChat(master, { title: 'Чат Мастера' });
+      const at = await answered(master, chat);
+      const offered = async () => (await skills.offers(master)).map((o) => o.id);
+      expect(await offered()).toContain(work);
+      expect(await offered()).not.toContain(id);
+      expect(await skills.take(by(master, chat, at), { id, ...take })).toEqual({ ok: false, error: 'not-found' });
+      expect(await rows(at)).toEqual([]);
+      await admin.query('INSERT INTO "thing_access" ("thingId", "userId") VALUES ($1, $2)', [id, master.id]);
+      expect(await offered()).toContain(id);
+      expect(await skills.take(by(master, chat, at), { id, ...take })).toMatchObject({ ok: true, owner: bob.email });
+    });
+
+    it('взятый записан у ответа и в журнал один раз; версия одна на ответ — та, что была в его начале; в следующем ответе новая', async () => {
+      const id = await given('Отчёт');
+      const at = await answered(alice, shared);
+      await edit(id, 'Новый текст');
+      journal.records.length = 0;
+      const first = await skills.take(by(alice, shared, at), { id, version: 1, task: { number: 3, item: [1, 2] }, ...take });
+      expect(first).toEqual({ ok: true, id, title: 'Отчёт', owner: bob.email, version: 1, text: TEXT });
+      expect(await skills.take(by(alice, shared, at), { id, version: 2, ...take })).toEqual(first);
+      expect(await rows(at)).toEqual([{ skillId: id, version: 1, how: 'chosen', task: 3, item: [1, 2] }]);
+      expect(journal.records).toEqual([
+        {
+          action: 'skill.taken',
+          person: { id: alice.id, label: alice.email },
+          via: { kind: 'agent', id: agentId },
+          object: { type: 'thing', id },
+          change: { version: { after: 1 }, how: { after: 'chosen' }, chat: { after: 'work' } },
+          place: { chatId: shared, messageId: at },
+        },
+      ]);
+      const next = await answered(alice, personal);
+      expect(await skills.take(by(alice, personal, next), { id, ...take })).toMatchObject({ ok: true, version: 2, text: 'Новый текст' });
+      // Личный чат отмечен: автору скилла это использование не показывается (Т13.23).
+      expect(journal.records.at(-1)?.change).toMatchObject({ chat: { after: 'personal' } });
+    });
+
+    it('не помещается, журнал недоступен, чужой ответ, сообщение не этого чата — текста нет и записи нет', async () => {
+      const id = await given('Длинный');
+      const at = await answered(alice, shared);
+      expect(await skills.take(by(alice, shared, at), { id, how: 'chosen', maxChars: TEXT.length - 1 })).toEqual({ ok: false, error: 'too-long', chars: TEXT.length });
+      journal.down = true;
+      await expect(skills.take(by(alice, shared, at), { id, ...take })).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+      journal.down = false;
+      expect(await skills.take(by(alice, personal, at), { id, ...take })).toEqual({ ok: false, error: 'not-found' });
+      for (const who of [bob, master]) expect(await skills.take(by(who, shared, at), { id, ...take })).toEqual({ ok: false, error: 'not-found' });
+      const said = await chats.appendMessage(alice, shared, { role: 'person', parts: [{ type: 'text', text: 'x' }] });
+      expect(said.ok && (await skills.take(by(alice, shared, said.value.id), { id, ...take }))).toEqual({ ok: false, error: 'not-found' });
+      expect(await rows(at)).toEqual([]);
+      // Два вызова сразу — одна запись.
+      const both = await Promise.all([1, 2].map(() => skills.take(by(alice, shared, at), { id, ...take })));
+      expect(both.map((r) => r.ok)).toEqual([true, true]);
+      expect(await rows(at)).toHaveLength(1);
+    });
+
+    it('под ответом — только спросившему: открытый с названием, закрытый без него, скрытого нет вовсе, удалённый — «удалён»; остальным — ничего', async () => {
+      const [open, closed, hidden, gone, secret] = [await given('А'), await given('Б'), await given('В'), await given('Г'), await given('Д')];
+      const at = await answered(alice, shared);
+      for (const id of [open, closed, hidden, gone, secret]) expect(await skills.take(by(alice, shared, at), { id, ...take })).toMatchObject({ ok: true });
+      await admin.query('DELETE FROM "thing_access" WHERE "thingId" = ANY($1::uuid[])', [[closed, hidden, secret]]);
+      await admin.query(`UPDATE "thing" SET "visibility" = 'personal' WHERE "id" = $1`, [closed]);
+      await admin.query(`UPDATE "thing" SET "visibility" = 'hidden' WHERE "id" = ANY($1::uuid[])`, [[hidden, secret]]);
+      await admin.query(`UPDATE "thing" SET "deletedAt" = now() WHERE "id" = ANY($1::uuid[])`, [[gone, secret]]);
+      expect((await skills.shown(alice, [at])).get(at)).toEqual([{ id: open, title: 'А', version: 1, how: 'chosen' }, { hidden: true }, { deleted: true }]);
+      // У остальных читателей нет ничего: и у Боба, чьи это скиллы, и у Мастера, который их открывает; даже когда чат им открыт.
+      await admin.query('INSERT INTO "thing_access" ("thingId", "userId") VALUES ($1, $2) ON CONFLICT DO NOTHING', [shared, bob.id]);
+      for (const who of [bob, master]) expect((await skills.shown(who, [at])).size).toBe(0);
+      // Спросил потом другой — у прежнего ответа спросивший прежний, у нового новый.
+      const said = await chats.appendMessage(alice, shared, { role: 'person', parts: [{ type: 'text', text: 'а мне?' }] });
+      await admin.query('UPDATE "chat_message" SET "authorId" = $2 WHERE "id" = $1', [said.ok ? said.value.id : null, bob.id]);
+      const next = await chats.appendMessage(alice, shared, { role: 'agent', status: 'streaming', parts: [] });
+      expect(next.ok && (await skills.take(by(alice, shared, next.value.id), { id: open, ...take })).ok).toBe(true);
+      expect([...(await skills.shown(bob, [at, next.ok ? next.value.id : ''])).keys()]).toEqual([next.ok ? next.value.id : '']);
+      expect([...(await skills.shown(alice, [at, next.ok ? next.value.id : ''])).keys()]).toEqual([at]);
+      // Вещь стёрта совсем: запись осталась, показывается «удалён».
+      await admin.query('DELETE FROM "thing" WHERE "id" = $1', [open]);
+      expect((await skills.shown(alice, [at, 'не-uuid'])).get(at)).toContainEqual({ deleted: true });
+      expect(await rows(at)).toHaveLength(5);
     });
   });
 

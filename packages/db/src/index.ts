@@ -14,6 +14,7 @@ import { createRoles, type Roles } from './roles.js';
 import { createAccessRequests, type AccessRequests } from './access-requests.js';
 import { createChats, openPlaces, type Chats } from './chats.js';
 import { createMemory, type Memory } from './memory.js';
+import { createSkillUse, type SkillUse } from './skill-use.js';
 import { createTasks, type Tasks } from './tasks.js';
 import { createNotifications, type Notifications } from './notifications.js';
 import { createFiles, listFileIds, type Files } from './files.js';
@@ -402,6 +403,7 @@ export {
 export { HIDE_ANSWERS, personalFileFrom, type AnswerRequest, type AnswerSource, type Forbidden, type HideAnswers, type SourceVia } from './answer-sources.js';
 export { describeRead, isRead, mergeRead, UNSTATED_IS_WHOLE, type FileRead, type ReadNeed } from './task-reading.js';
 export { EDITABLE, EditMalformed, editReason, editToChanges, viewTask, type EditReason, type TaskReader, type TaskView } from './task-view.js';
+export { SKILL_USE_LIMITS, SKILL_WAYS, type ShownSkill, type SkillOffer, type SkillTaker, type SkillUse, type SkillWay, type TakenSkill, type TakeSkill } from './skill-use.js';
 export { FINISHED_PAGE, TASK_FORMAT_VERSION, type FinishedTasks, type ChatTask, type TaskChange, type TaskChangeResult, type TaskEditResult, type Tasks, type TasksView } from './tasks.js';
 export { acceptClosed, applyTaskChanges, closedItem, DEFAULT_DONE_WHEN, doneItems, currentPath, duringAnswer, mayAct, namedTasks, parseTaskRef, samePlan, TASK_LIMITS, TASK_STATUSES, TaskRefused, unreadMaterials, untilAccepted, withRead, writingsOf, type PersonField, type TaskField, type TaskRead, type TaskDoc, type TaskItem, type TaskRefusal, type TaskStatus, type TaskWriting } from './task-rules.js';
 export {
@@ -551,6 +553,8 @@ export interface Database {
   openMemory(journal: Journal, keys?: PersonalKeys): Memory;
   /** Узлы задач в чатах (карточка 6.43); keys — содержимое у личных чатов. */
   openTasks(journal: Journal, keys?: PersonalKeys): Tasks;
+  /** Скиллы в ответах агента (карточка 6.51): что предложить, отдать текст и записать, показать под ответом. */
+  openSkillUse(journal: Journal): SkillUse;
   /** Уведомления и непрочитанное (карточка 4.1); keys — только названия личных чатов в списке. */
   openNotifications(journal: Journal, keys?: PersonalKeys): Notifications;
   /** Файлы (карточка 5.2): запись, право, ключ байтов, журнал. Байты — у сервера. */
@@ -748,6 +752,9 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
     },
     openTasks(journal, keys) {
       return createTasks(pool, journal, keys);
+    },
+    openSkillUse(journal) {
+      return createSkillUse(pool, journal);
     },
     openNotifications(journal, keys) {
       return createNotifications(pool, journal, keys);

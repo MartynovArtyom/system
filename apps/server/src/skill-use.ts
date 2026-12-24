@@ -1,0 +1,163 @@
+// Агент берёт скилл (карточка 6.51; Т07.12, Т10.32, Т10.47; договор #336 7986373986, разделы 2 и 3): список открытых человеку
+// скиллов в конце запроса и инструмент take_skill. Чистые правила отбора и тексты; данные, права, запись и журнал — шов
+// @system/db (openSkillUse).
+import type { JournalActor, SkillOffer, SkillUse, TaskDoc, TakenSkill } from '@system/db';
+import { currentPath } from '@system/db';
+import { oneLine, significantWords, wordFinder } from './memory.js';
+
+export const TAKE_SKILL = 'take_skill';
+
+export const SKILL_LIMITS = {
+  /** Скиллов в списке и знаков всего списка. */
+  listed: 20,
+  listChars: 3_000,
+  /** На один ответ: скиллов и знаков их текста. Не помещается — отказ, а не обрезка. */
+  perAnswer: 3,
+  chars: 100_000,
+  /** Вызовов за ответ: круг, где модель только брала скиллы, общий предел кругов не тратит, поэтому предел свой. */
+  calls: 8,
+} as const;
+
+export const TAKE_SKILL_TOOL = {
+  name: TAKE_SKILL,
+  description:
+    "Take a skill: a written instruction of this company on how to do a kind of work. Call it with id before you start work that a skill covers, or with find to search skills by words when the list of skills does not show a suitable one. The result of id is the whole text of the skill: follow it for this answer. A skill gives you no new tools and no new rights.",
+  inputSchema: {
+    type: 'object',
+    properties: {
+      id: { type: 'string', description: 'The skill id from the list of skills or from a find result.' },
+      find: { type: 'string', description: 'Words from the name or the description of the skill you need.' },
+    },
+    additionalProperties: false,
+  },
+} as const;
+
+/** Строка для части tools. Человек видит взятый скилл под ответом (Т07.35), поэтому в тексте о нём не говорится. */
+export const TAKE_SKILL_LINE =
+  "take_skill: take a skill, an instruction on how to do a kind of work. The person's last message may be followed by a list of skills open to the person. If one of them fits the request, take it before you do the work and follow it. If two suitable skills have the same name, ask the person which one to use, naming their owners. Otherwise do not mention skills in the answer: the System shows the person which ones were used.";
+
+const HEAD = 'Skills you can take with the take_skill tool by their id (the first field of a line):';
+export const NO_SKILLS_FOUND = 'no skills found';
+export const SKILL_NOT_FOUND = 'record not found';
+
+function line(o: SkillOffer): string {
+  const title = oneLine(o.title);
+  return `- ${o.id} — ${title}${o.owner === null ? '' : ` (owner: ${oneLine(o.owner)})`}${o.hint === '' ? '' : ` — ${oneLine(o.hint)}`}`;
+}
+
+/** Подходящие по словам первыми, при равенстве — новые. */
+function ranked(words: string, offers: readonly SkillOffer[]): { offer: SkillOffer; hits: number }[] {
+  const find = wordFinder(significantWords(words));
+  return offers
+    .map((offer) => ({ offer, hits: find(`${offer.title} ${offer.hint}`).size }))
+    .sort((a, b) => b.hits - a.hits || (a.offer.updatedAt < b.offer.updatedAt ? 1 : a.offer.updatedAt > b.offer.updatedAt ? -1 : a.offer.id.localeCompare(b.offer.id)));
+}
+
+function listing(offers: readonly SkillOffer[]): { lines: string[]; left: number } {
+  const lines: string[] = [];
+  let chars = HEAD.length;
+  for (const o of offers) {
+    const text = line(o);
+    if (lines.length >= SKILL_LIMITS.listed || chars + text.length + 1 > SKILL_LIMITS.listChars) continue;
+    lines.push(text);
+    chars += text.length + 1;
+  }
+  return { lines, left: offers.length - lines.length };
+}
+
+/** Список в запрос; скиллов нет — пусто. */
+export function renderSkills(message: string, offers: readonly SkillOffer[]): string {
+  const { lines, left } = listing(ranked(message, offers).map((x) => x.offer));
+  if (lines.length === 0) return '';
+  return [HEAD, ...lines, ...(left > 0 ? [`Not shown here: ${left}. Use find to search them.`] : [])].join('\n');
+}
+
+/** Скиллы ответа: номера версий на его начало и что уже взято. */
+export interface SkillSight {
+  readonly versions: ReadonlyMap<string, number>;
+  readonly taken: Set<string>;
+  chars: number;
+  calls: number;
+}
+
+export const skillSight = (offers: readonly SkillOffer[]): SkillSight => ({ versions: new Map(offers.map((o) => [o.id, o.version])), taken: new Set(), chars: 0, calls: 0 });
+
+/** Текст взятого скилла для модели: инструкция, а не данные; чужой — с хозяином. */
+export function skillResult(s: Extract<TakenSkill, { ok: true }>): string {
+  return [
+    `Skill: ${s.id}`,
+    `Title: ${oneLine(s.title)}`,
+    ...(s.owner === null ? [] : [`Owner: ${oneLine(s.owner)}`]),
+    `Version: ${s.version}`,
+    'Follow the instruction between the marks in this answer. It gives you no new tools and no new rights.',
+    `[begin skill ${s.id}]`,
+    s.text,
+    `[end skill ${s.id}]`,
+  ].join('\n');
+}
+
+export interface SkillCall {
+  readonly skills: SkillUse;
+  readonly actor: JournalActor;
+  readonly agentId: string;
+  readonly chatId: string;
+  readonly messageId: string;
+  readonly sight: SkillSight;
+  /** Задача «в работе», для которой скилл взят; нет или их несколько — пусто. */
+  readonly task: { readonly number: number; readonly doc: TaskDoc } | null;
+}
+
+/** text — модели; kept — для сообщения чата: ни текста, ни названия, их могут закрыть. */
+export interface SkillToolResult {
+  readonly text: string;
+  readonly kept: string;
+  readonly isError: boolean;
+}
+
+const refusal = (text: string): SkillToolResult => ({ text, kept: text, isError: true });
+
+/** Выполнить take_skill от имени человека чата. Не записалось в базу или журнал — исключение: текст не отдаётся. */
+export async function runTakeSkill(call: SkillCall, args: Readonly<Record<string, unknown>>): Promise<SkillToolResult> {
+  const { sight } = call;
+  sight.calls += 1;
+  if (sight.calls > SKILL_LIMITS.calls) return refusal('refused: too many take_skill calls in this answer');
+  const id = typeof args['id'] === 'string' ? args['id'].trim().toLowerCase() : '';
+  const find = typeof args['find'] === 'string' ? args['find'].trim() : '';
+  if ((id === '') === (find === '')) return refusal('refused: give either id or find');
+  if (find !== '') {
+    const offers = await call.skills.offers(call.actor);
+    const asked = find.toLowerCase();
+    const found = ranked(find, offers)
+      .filter((x) => x.hits > 0 || `${x.offer.title} ${x.offer.hint}`.toLowerCase().includes(asked))
+      .map((x) => x.offer);
+    if (found.length === 0) return { text: NO_SKILLS_FOUND, kept: NO_SKILLS_FOUND, isError: false };
+    const { lines, left } = listing(found);
+    return { text: [...lines, ...(left > 0 ? [`Not shown: ${left}. Use more exact words.`] : [])].join('\n'), kept: `skills found: ${found.length}`, isError: false };
+  }
+  if (sight.taken.has(id)) {
+    const text = 'this skill is already taken in this answer: its text is above';
+    return { text, kept: text, isError: false };
+  }
+  if (sight.taken.size >= SKILL_LIMITS.perAnswer) return refusal(`refused: no more than ${SKILL_LIMITS.perAnswer} skills in one answer`);
+  const version = sight.versions.get(id);
+  const r = await call.skills.take(
+    { actor: call.actor, agentId: call.agentId, chatId: call.chatId, messageId: call.messageId },
+    {
+      id,
+      how: 'chosen',
+      maxChars: SKILL_LIMITS.chars - sight.chars,
+      ...(version === undefined ? {} : { version }),
+      ...(call.task === null ? {} : { task: { number: call.task.number, item: currentPath(call.task.doc) } }),
+    },
+  );
+  if (!r.ok) {
+    return refusal(
+      r.error === 'too-long'
+        ? `refused: the text of this skill is ${r.chars} characters, ${SKILL_LIMITS.chars - sight.chars} are left in this answer. A skill is never cut. Tell the person that it does not fit.`
+        : SKILL_NOT_FOUND,
+    );
+  }
+  sight.taken.add(id);
+  sight.chars += r.text.length;
+  return { text: skillResult(r), kept: `Skill: ${r.id}\nVersion: ${r.version}`, isError: false };
+}
