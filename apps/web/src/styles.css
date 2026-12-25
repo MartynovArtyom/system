@@ -449,6 +449,7 @@ a.service-head { color: var(--text); text-decoration: none; box-sizing: border-b
 .thing-actions { flex-wrap: wrap; gap: 8px 12px; margin-top: 0; overflow-wrap: anywhere; }
 a.button, label.button { display: inline-flex; align-items: center; box-sizing: border-box; min-height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); color: var(--text); text-decoration: none; }
 a.button.primary { background: var(--accent); color: var(--surface); border-color: var(--accent); }
+.thing-make-personal { display: grid; gap: 4px; justify-items: start; margin-top: 12px; }
 .thing-access li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
 .no-access { border: 1px solid var(--border); border-radius: var(--radius-l); padding: 16px 20px; background: var(--surface); display: grid; gap: 12px; justify-items: start; max-width: 480px; margin: 24px auto; }
 .no-access > * { margin: 0; overflow-wrap: anywhere; }

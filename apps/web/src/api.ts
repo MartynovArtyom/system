@@ -850,6 +850,12 @@ export interface FileCard extends UploadedFile {
   authorId: string;
   chatId: string | null;
   ask?: boolean;
+  /** Личный файл: приходит только хозяину (5.26). */
+  personal?: boolean;
+  /** Личным не закрыт целиком: открыт через «Поделиться» (Т16.65) или показывает всем название (Т16.69); хозяин может вернуть. */
+  canMakePersonal?: boolean;
+  /** Название своего личного файла видят все, до «Поделиться» и после (Т16.69); нет поля — закрыто. Только хозяину. */
+  titleForAll?: boolean;
 }
 const FILES_API = '/api/files';
 export type FileOriginAnswer = 'personal' | 'work';
@@ -973,6 +979,7 @@ export interface HiddenAnswers {
   hidden: Record<HideAnswers, number>;
   unknown: number;
 }
+// У файла (5.26) приходят только visibility, seenAfter, named и confirm: считать в нём нечего.
 /** Что откроется и кому, если подтвердить (5.15, Т05.27); confirm: null — сначала выбрать, что открыть (Т05.34). */
 export interface OpeningNotice {
   visibility: 'public' | 'hidden';
@@ -982,6 +989,8 @@ export interface OpeningNotice {
   messages: number;
   files: number;
   personalFiles: number;
+  /** Файл отмечают «публичным»: название увидят все (Т16.69). */
+  titleForAll?: boolean;
   hide?: HideAnswers;
   answers?: HiddenAnswers;
   /** О скольких других личных чатах и личных файлах строка остаётся в открытых ответах. */
@@ -1002,8 +1011,9 @@ export const shareThing = (thingId: string, email: string, opening: Pick<Opening
   send('POST', `${thingOne(thingId)}/access`, { email, ...opening });
 const requestOne = (id: string): string => `/api/access-requests/${encodeURIComponent(id)}`;
 export const getAccessRequest = async (id: string): Promise<AccessRequest> => (await call<{ request: AccessRequest }>(requestOne(id))).request;
-export const answerAccessRequest = async (id: string, answer: 'grant' | 'deny'): Promise<AccessRequest> =>
-  (await postJson<{ request: AccessRequest }>(`${requestOne(id)}/${answer}`, {})).request;
+/** Дать доступ к личному файлу с открытым названием — то же «Поделиться»: без confirm сервер отвечает предупреждением (Т16.69). */
+export const answerAccessRequest = async (id: string, answer: 'grant' | 'deny', confirm?: string): Promise<AccessRequest> =>
+  (await postJson<{ request: AccessRequest }>(`${requestOne(id)}/${answer}`, confirm === undefined ? {} : { confirm })).request;
 
 // Скиллы (карточка 6.56; сервер 6.1 — #292 7960010007, 7963018365).
 export interface SkillItem extends Thing {
