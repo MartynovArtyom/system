@@ -11,6 +11,7 @@ import { fill } from './notification-text';
 import { signedOut } from './notifications-context';
 import { replace, useSearch } from './router';
 import { changedSkill, draftOf, NEW_SKILL_PATH, SHELF_PATH, SKILL_LIMITS, skillFail, skillPatch, skillPath, type SkillDraft, type SkillFail } from './skill-model';
+import { SkillAlways } from './skill-always';
 import { thingFail, type ThingFail } from './thing-model';
 
 const VISIBILITIES: readonly CategoryVisibility[] = ['public', 'hidden', 'personal'];
@@ -125,6 +126,11 @@ function SkillList({ mine, q }: { mine: boolean; q: string }): ReactNode {
             <Link to={skillPath(s.id)} className="base-item-title">
               {s.title}
             </Link>
+            {s.always === true && (
+              <span className="tag" data-testid="shelf-skill-always">
+                {tr('alwaysTag')}
+              </span>
+            )}
             <p className="hint">
               {[...(s.mine ? [] : [s.author.email]), tr(`categoryVisibility_${s.visibility}`), fill(lang, 'skillUpdated', { at: dateTime(s.updatedAt, lang) })].join(' · ')}
             </p>
@@ -406,6 +412,7 @@ function SkillPage({ skill, onSkill }: { skill: Skill; onSkill: (s: Skill) => vo
         />
       ) : (
         <>
+          <SkillAlways skill={skill} onSkill={onSkill} />
           {skill.whenToUse !== undefined && (
             <section>
               <h2>{tr('skillWhen')}</h2>

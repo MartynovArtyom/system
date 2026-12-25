@@ -386,6 +386,8 @@ export interface Chat {
   openFrom?: number | null;
   /** Какие ответы закрыты от читающих открытый чат (5.15, Т05.43); видит только автор. */
   hide?: HideAnswers;
+  /** Почему работа смотрящего здесь стоит (6.61). Нет в ответах до 6.61. */
+  skillStops?: SkillStop[];
 }
 /** Признак вещи, которую ведёт сама Система (4.1, #245 7944319771 п. 1). */
 export type SystemKind = 'notifications';
@@ -419,6 +421,8 @@ export interface ChatMessage {
   memoryUsed?: { ref: string; title: string }[];
   /** Скиллы, которые агент взял для ответа (6.51); скрытое от читателя сервер не отдаёт. */
   skillsUsed?: SkillUsed[];
+  /** Предписанные скиллы, без которых дан ответ (6.61). */
+  skillStop?: SkillStop[];
   /** Агенты, созданные в этом ответе по просьбе человека (3.14). */
   agentsCreated?: { id: string; name: string }[];
   /** Событие вместо текста (4.1); null — обычное сообщение. */
@@ -455,7 +459,16 @@ export type ForOthers = 'closed' | 'opened' | 'hidden';
 /** one — этот ответ; following — и следующие, закрытые по той же причине (у закрытия обратно — и раскрытые после него). */
 export type AnswerScope = 'one' | 'following';
 /** Закрытый читателю и удалённый скилл — без имени и id (6.52). */
-export type SkillUsed = { id: string; title: string } | { hidden: true } | { deleted: true };
+export type SkillUsed =
+  /** remove — спросивший может снять его в этом чате; removed — уже снят (6.61). */
+  { id: string; title: string; remove?: 'chat' | null; removed?: boolean } | { hidden: true } | { deleted: true };
+/** Предписанный скилл не поставлен, работа стоит (6.61). unavailable — вопрос чужой, о скилле не говорится; key — пока его можно снять. */
+export interface SkillStop {
+  key?: string;
+  title?: string;
+  state: 'closed' | 'deleted' | 'no-room' | 'unavailable';
+  source?: string;
+}
 /** reason — код из договора #326 7983768417; незнакомый показывается без объяснения. */
 export interface FileUnread {
   fileId: string;
@@ -1025,6 +1038,8 @@ export interface SkillItem extends Thing {
   /** Только категории, которые смотрящий видит. */
   categoryIds: string[];
   updatedAt: string;
+  /** Смотрящий отметил его себе «всегда» (6.61). */
+  always?: boolean;
 }
 export interface Skill extends SkillItem {
   text: string;
@@ -1032,6 +1047,11 @@ export interface Skill extends SkillItem {
   revision: number;
   /** «Когда применять» (Т10.47). Поля нет — сервер старше 6.51. */
   whenToUse?: string | null;
+  /** Сколько слов скилл добавит в запрос (6.61). Поля нет — отметок «всегда» сервер не знает. */
+  words?: number;
+  /** Поместится ли вместе с уже отмеченными. */
+  willFit?: boolean;
+  checks?: { title: string; everyAnswer: boolean }[];
 }
 export interface SkillPatch {
   revision: number;
@@ -1058,6 +1078,31 @@ export const openSkill = async (id: string): Promise<{ skill: Skill } | { closed
 };
 export const postSkill = (input: { title: string; text: string; categoryIds: string[]; visibility?: CategoryVisibility; whenToUse?: string }): Promise<Skill> =>
   send('POST', SKILLS_API, input);
+/** Своя отметка «всегда» (6.61, Т07.53); id нет у закрытого и удалённого, имя есть: отмечал он сам. */
+export interface AlwaysSkill {
+  key: string;
+  id?: string;
+  title: string;
+  owner?: string;
+  state: 'on' | 'closed' | 'deleted' | 'no-room';
+  words: number;
+}
+export interface AlwaysSkills {
+  items: AlwaysSkill[];
+  words: number;
+}
+const ALWAYS_API = `${SKILLS_API}/always`;
+export const getAlwaysSkills = (): Promise<AlwaysSkills> => call(ALWAYS_API);
+export const setAlways = async (id: string): Promise<{ warning?: string }> => {
+  const res = await checked(`${skillOne(id)}/always`, { method: 'PUT' });
+  return res.status === 204 ? {} : ((await res.json()) as { warning?: string });
+};
+export const removeAlways = (ref: string): Promise<void> => sendEmpty('DELETE', `${ALWAYS_API}/${encodeURIComponent(ref)}`);
+/** Снять скилл себе в этом чате и вернуть (Т07.35, Т07.56); ref — key или id. Ответ — свой список чата: по нему ключ сводится с id. */
+const switchSkill = async (method: 'PUT' | 'DELETE', chatId: string, ref: string): Promise<{ key: string; id?: string }[]> =>
+  ((await (await checked(`${chatOne(chatId)}/skills/${encodeURIComponent(ref)}/off`, { method })).json()) as { items: { key: string; id?: string }[] }).items;
+export const skipSkill = (chatId: string, ref: string) => switchSkill('PUT', chatId, ref);
+export const returnSkill = (chatId: string, ref: string) => switchSkill('DELETE', chatId, ref);
 export const patchSkill = (id: string, patch: SkillPatch): Promise<Skill> => send('PATCH', skillOne(id), patch);
 
 // База знаний (карточка 5.12; сервер 5.6 — #268, типы 5.10 — #272, сообщения чатов 5.11 — #274).

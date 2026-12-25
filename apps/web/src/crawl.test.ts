@@ -295,6 +295,7 @@ async function crawlPage(errors: string[]): Promise<Page> {
     return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
   });
   // Скиллы на полке (6.56): …01 — свой, …02 — закрытый, виден названием, …03 — удалён или скрыт; и ещё одна страница.
+  let unmarked = false;
   await context.route(/\/api\/skills(\/.*)?(\?.*)?$/, (route) => {
     const url = new URL(route.request().url());
     const method = route.request().method();
@@ -304,7 +305,16 @@ async function crawlPage(errors: string[]): Promise<Page> {
       id: 'c1000000-0000-4000-8000-000000000001', kind: 'skill', title: 'Weekly report', author: { id: 'p-master', email: 'master@example.com' }, mine: true, canEdit: true,
       visibility: 'hidden', categoryIds: ['f0000000-0000-4000-8000-000000000001'], updatedAt: '2026-12-22T08:00:00.000Z',
     };
-    const full = { ...own, text: 'Be brief.', revision: 1, whenToUse: null };
+    const full = { ...own, text: 'Be brief.', revision: 1, whenToUse: null, always: false, words: 2, willFit: true };
+    // «Всегда» для себя (6.57): одна своя отметка в настройках.
+    // Убранной нет только в следующем ответе: дальше обход начинает с начала, и отметка снова на месте.
+    if (id === 'always') {
+      const gone = unmarked;
+      unmarked = method === 'DELETE';
+      if (unmarked) return route.fulfill({ status: 204 });
+      return json(200, { items: gone ? [] : [{ key: own.id, id: own.id, title: own.title, state: 'on', words: 2 }], words: gone ? 0 : 2 });
+    }
+    if (url.pathname.endsWith('/always')) return route.fulfill({ status: 204 });
     if (id === '') {
       if (method === 'POST') return json(201, full);
       return json(200, { items: [own], next: url.searchParams.has('cursor') ? null : 'n' });
