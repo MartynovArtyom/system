@@ -552,3 +552,66 @@ button.as-link { border: 0; background: none; padding: 0; min-height: 0; color: 
   .skill-form .actions, .skill-changed .actions { flex-wrap: wrap; gap: 8px 12px; }
   .skill-form button, .skill-changed button, .shelf .button, .shelf button { min-height: 44px; }
 }
+
+/* Карточка 6.46: план задачи в чате. fold — строка над перепиской, side — панель справа. */
+.task-plan { border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); min-width: 0; overflow-wrap: anywhere; }
+.task-plan-toggle { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; width: 100%; padding: 8px 12px; border: 0; background: none; text-align: left; min-height: 44px; }
+.task-plan-toggle::before { content: '▸'; color: var(--text-muted); }
+.task-plan-toggle[aria-expanded='true']::before { content: '▾'; }
+.task-plan-note { margin: 0; padding: 8px 12px; color: var(--text-muted); }
+.task-plan-toggle + .task-plan-note { padding-top: 0; }
+.task-plan-name { font-weight: 600; }
+.task-plan-current { flex: 1 1 200px; min-width: 0; }
+.task-plan .task-plan-body:not([hidden]) { max-height: 40vh; overflow-y: auto; padding: 8px 12px 12px; border-top: 1px solid var(--border); }
+.task-plan-body > * + * { margin-top: 16px; }
+.task { display: grid; gap: 12px; min-width: 0; }
+.task + .task { border-top: 1px solid var(--border); padding-top: 16px; }
+.task > *, .task-form > *, .task-given > * { margin: 0; min-width: 0; }
+.task h4, .task-finished h3 { margin: 0; font-size: var(--fs-s); color: var(--text-muted); font-weight: 600; }
+.task-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.task-status.working, .task-status.asked, .task-status.awaiting-ok { color: var(--accent); border-color: var(--accent); }
+.task-given { display: grid; gap: 6px; }
+.task-given blockquote { padding: 4px 12px; border-left: 3px solid var(--border); white-space: pre-wrap; max-height: 160px; overflow-y: auto; }
+.task-materials, .task-items, .task-form-items, .task-finished ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.task-materials li { display: flex; flex-wrap: wrap; gap: 2px 12px; align-items: baseline; }
+.task-fields { display: grid; grid-template-columns: minmax(90px, 130px) minmax(0, 1fr); gap: 6px 12px; }
+.task-fields dt { color: var(--text-muted); }
+.task-fields dd { margin: 0; }
+.task-text { white-space: pre-wrap; }
+.task-items li { padding: 6px 8px; border-left: 3px solid var(--border); min-width: 0; }
+.task-items li[aria-current] { border-left-color: var(--accent); background: var(--bg); }
+.task-items .task-items { margin-top: 8px; }
+.task-item-line { display: flex; gap: 4px 8px; align-items: baseline; flex-wrap: wrap; }
+.task-item-line > [data-testid] { flex: 1 1 160px; min-width: 0; }
+.task-item-number { color: var(--text-muted); }
+.task-item-more { margin: 4px 0 0; color: var(--text-muted); }
+.task-blur { display: inline-block; width: 8em; max-width: 100%; height: 0.8em; border-radius: var(--radius-m); background: var(--text-muted); filter: blur(4px); opacity: 0.6; vertical-align: middle; }
+.task-form { display: grid; gap: 12px; }
+.task-form .field { max-width: none; }
+.task-form textarea { scroll-margin-bottom: 72px; font: inherit; width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); color: var(--text); resize: vertical; }
+.task-form fieldset { border: 1px solid var(--border); border-radius: var(--radius-m); padding: 8px 12px 12px; margin: 0; min-width: 0; display: grid; gap: 8px; }
+.task-form .actions { margin: 0; flex-wrap: wrap; gap: 8px; }
+/* «Сохранить» видно всегда: план длиннее своего окна. */
+.task-form .task-form-end { position: sticky; bottom: -12px; background: var(--surface); padding: 8px 0 12px; border-top: 1px solid var(--border); }
+.task-form-items .task-form-items { margin: 8px 0 0 16px; }
+.task-form .notice > :first-child { margin-top: 0; }
+.task-finished { display: grid; gap: 8px; }
+.task-finished .task { margin: 8px 0; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-m); }
+/* Строка плана и раскрытый план берут высоту у переписки: поле сообщения остаётся на экране. */
+@media (min-width: 641px) {
+  .chat:has(> .task-plan) > .chat-history { height: calc(100vh - 400px); }
+  .chat:has(> .task-plan[data-open='true']) > .chat-history { height: calc(60vh - 400px); min-height: 160px; }
+}
+@media (max-width: 640px) {
+  .task-plan button { min-height: 44px; min-width: 44px; }
+  /* На телефоне раскрытый план встаёт на место переписки, свернул — она вернулась. */
+  .page .chat > .task-plan[data-open='true'] { flex: 1 1 0; min-height: 200px; display: flex; flex-direction: column; }
+  .task-plan .task-plan-toggle { flex: none; }
+  .task-materials li { align-items: center; }
+  .task-materials a { display: inline-flex; align-items: center; }
+  .task-plan .task-plan-body:not([hidden]) { flex: 1 1 0; min-height: 0; max-height: none; }
+  .page .chat:has(> .task-plan[data-open='true']) > .chat-history { flex: none; height: 0; min-height: 0; padding: 0; visibility: hidden; }
+  .task-fields { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .task-fields dd { margin-bottom: 8px; }
+  .task-form-items .task-form-items { margin-left: 8px; }
+}

@@ -374,6 +374,8 @@ export interface Chat {
   modelSource?: ModelSource;
   /** Память и инструменты у модели, которая ответит сейчас (3.24); null — отвечать некому или чат уведомлений. */
   tools?: boolean | null;
+  /** Ведёт ли план модель, которая ответит сейчас (6.43, Т07.43); null — отвечать некому. */
+  plan?: 'on' | 'no-tools' | null;
   /** Непрочитанные сообщения агента и Системы, не больше 100 (4.1). Нет в ответах до 4.1. */
   unread?: number;
   /** Чат уведомлений (4.1); null — обычный чат. */
@@ -467,6 +469,8 @@ export interface MessageUpdate {
   /** Файлы, содержимого которых модель не получила и прочитать не может (5.17). */
   filesUnread?: FileUnread[];
   filesNotSent?: string[];
+  /** Растёт, когда изменился план чата (6.45). Нет в ответах до 6.45. */
+  tasksRevision?: number;
 }
 export const CHATS_API = '/api/chats';
 const chatOne = (id: string): string => `${CHATS_API}/${encodeURIComponent(id)}`;
@@ -543,9 +547,93 @@ export const sendMessage = (
 }> =>
   postJson(`${chatOne(id)}/messages`, { text, ...(files.length > 0 ? { files } : {}), ...(about === undefined ? {} : { about }) });
 /** away — вкладка скрыта: человек в чат не смотрит, и готовый ответ станет уведомлением (4.1, п. 4). */
-export const getMessageUpdates = (chatId: string, messageId: string, after: number, away: boolean, signal?: AbortSignal): Promise<MessageUpdate> =>
-  call<MessageUpdate>(`${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/updates?after=${after}${away ? '&away=1' : ''}`, signal ? { signal } : undefined);
+/** tasks — известное экрану число tasksRevision: другое у сервера — ответ приходит сразу (6.45). */
+export const getMessageUpdates = (chatId: string, messageId: string, after: number, away: boolean, signal?: AbortSignal, tasks?: number): Promise<MessageUpdate> =>
+  call<MessageUpdate>(
+    `${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/updates?after=${after}${away ? '&away=1' : ''}${tasks === undefined ? '' : `&tasks=${tasks}`}`,
+    signal ? { signal } : undefined,
+  );
 export const stopChat = (id: string): Promise<{ stopped: boolean; messageId: string | null }> => postJson(`${chatOne(id)}/stop`, {});
+
+// План задачи в чате (карточка 6.46; сервер 6.45 — #320, договор 7982128999).
+export type TaskStatus = 'filling' | 'asked' | 'awaiting-ok' | 'working' | 'done';
+interface TaskBody {
+  status: TaskStatus;
+  /** null — пусто; имя поля есть в closed — место закрыто от этого читателя. */
+  deliverable: string | null;
+  doneWhen: string | null;
+  /** Человек признака готовности не назвал. */
+  doneWhenDefault: boolean;
+  result: string | null;
+  /** Поля, которые человек поправил руками. */
+  byPerson: string[];
+  closed: string[];
+  items: TaskItem[];
+}
+export interface TaskItem extends TaskBody {
+  path: string;
+}
+export type TaskMaterial =
+  | { closed: true }
+  | {
+      closed: false;
+      fileId: string;
+      /** null — файла больше нет. */
+      name: string | null;
+      scope: string | null;
+      need: 'all' | { from: number; to: number } | null;
+      read: 'all' | { done: number; total: number } | null;
+    };
+export interface Task extends TaskBody {
+  number: number;
+  version: number;
+  current: string | null;
+  /** Какие поля человек вправе править; plan — пункты. */
+  editable: string[];
+  /** План новее последнего сообщения человека: агент его ждёт (Т07.48). */
+  waits?: boolean;
+  given: {
+    messages: { id: string; seq: number; text: string }[];
+    forwarded: { messageId: string; start: number; length: number }[];
+    materials: TaskMaterial[];
+  };
+  aim: string | null;
+}
+export interface FinishedTask {
+  number: number;
+  deliverable: string | null;
+  /** «Что отдать» закрыто от этого читателя. */
+  closed: boolean;
+}
+export interface TasksPage {
+  tasks: Task[];
+  finished: FinishedTask[];
+  more: boolean;
+  canEdit: boolean;
+  /** План закрыт от этого читателя целиком. */
+  closed: boolean;
+  /** Каким по счёту в идущем ответе стал этот план; ответ не идёт — 0. */
+  tasksRevision: number;
+}
+export interface PlanItemInput {
+  keep?: string;
+  deliverable?: string;
+  items?: PlanItemInput[];
+}
+export type TaskChange =
+  | { op: 'set'; path: string; aim?: string; deliverable?: string; doneWhen?: string | null }
+  | { op: 'plan'; path: ''; items: PlanItemInput[] };
+const tasksOf = (chatId: string): string => `${chatOne(chatId)}/tasks`;
+export const getTasks = (chatId: string, before?: number): Promise<TasksPage> => call(`${tasksOf(chatId)}${before === undefined ? '' : `?before=${before}`}`);
+export const getTask = (chatId: string, number: number): Promise<{ task: Task; canEdit: boolean }> => call(`${tasksOf(chatId)}/${number}`);
+export const patchTask = async (chatId: string, number: number, version: number, changes: TaskChange[]): Promise<Task> =>
+  (
+    await call<{ task: Task }>(`${tasksOf(chatId)}/${number}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version, changes }),
+    })
+  ).task;
 
 // Агенты (карточка 3.23, #238; сервер 3.14 — #227: договор 7927789034, решения 7927799579, 7928791536).
 // Подсказка приходит только в GET /api/agents/:id; при запертом хранилище — 423 (personal-closed) или 409 (not-created).

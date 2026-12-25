@@ -76,6 +76,7 @@ import { capped, eventLink, eventText } from "./notification-text";
 import { signedOut, useNotifications, useVisible } from "./notifications-context";
 import { ProposalCard } from "./proposal";
 import { navigate, replace, useSearch } from "./router";
+import { TaskPlan } from "./task-plan";
 import { SkillsUsed } from "./skills-used";
 
 export const COMP_PATH = "/cabinet/comp";
@@ -721,6 +722,12 @@ function ChatPane({
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const files = useAttachments(id);
+  // План задачи (6.46): перечитать, когда сервер назвал другое число tasksRevision и когда ответ закончен.
+  const [planTick, setPlanTick] = useState(0);
+  const planRevision = useRef<number | undefined>(undefined);
+  const onPlanRevision = useCallback((n: number) => {
+    planRevision.current = n === 0 ? undefined : n;
+  }, []);
   const [closedThing, setClosedThing] = useState<ClosedThing | null>(null);
   const shown = useRef(msgs);
   shown.current = msgs;
@@ -811,7 +818,11 @@ function ChatPane({
         while (!signal.aborted) {
           try {
             request = new AbortController();
-            const u = await getMessageUpdates(id, msgId, pos, document.visibilityState === "hidden", request.signal);
+            const u = await getMessageUpdates(id, msgId, pos, document.visibilityState === "hidden", request.signal, planRevision.current);
+            if (u.tasksRevision !== undefined && u.tasksRevision !== planRevision.current) {
+              planRevision.current = u.tasksRevision;
+              setPlanTick((n) => n + 1);
+            }
             failures = 0;
             pos = u.position;
             patch(msgId, (m) => ({
@@ -850,6 +861,9 @@ function ChatPane({
         document.removeEventListener("visibilitychange", onVisibility);
         if (signal.aborted) return;
         onActivity();
+        // Число считается, пока идёт ответ: у следующего ответа оно своё.
+        planRevision.current = undefined;
+        setPlanTick((n) => n + 1);
         await reread(msgId, seq);
       })();
     },
@@ -1174,6 +1188,8 @@ function ChatPane({
           ...(r.agent.event ? { event: r.agent.event } : {}),
         },
       ]));
+      // Сообщение пришло: «агент ждёт вас» у плана больше не верно (Т07.48).
+      setPlanTick((n) => n + 1);
       // Лимит достигнут (3.9: ответ 202): к поставщику запроса не было — следить не за чем.
       if (r.agent.status === "error") reloadConns();
       // Чат уведомлений: ответ готов сразу (событием), модель не зовут.
@@ -1281,6 +1297,7 @@ function ChatPane({
           }}
         />
       )}
+      {!chat?.system && <TaskPlan chatId={id} tick={planTick} noTools={chat?.plan === "no-tools"} onRevision={onPlanRevision} />}
       {focusMissing && (
         <p className="notice" role="status" data-testid="chat-focus-missing">
           {tr("chatFocusMissing")}
