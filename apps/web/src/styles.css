@@ -440,7 +440,7 @@ a.service-head { color: var(--text); text-decoration: none; box-sizing: border-b
 .chat-attachment-remove { margin-left: auto; flex: none; border: 0; background: none; min-width: 36px; min-height: 36px; padding: 0; }
 .chat-attach-error { margin: 0; overflow-wrap: anywhere; }
 .chat-text + .chat-files { margin-top: 8px; }
-.chat-files li { overflow-wrap: anywhere; }
+.chat-files li { overflow-wrap: anywhere; width: fit-content; max-width: 100%; }
 .access-request { display: grid; gap: 8px; justify-items: start; }
 .access-request > * { margin: 0; overflow-wrap: anywhere; }
 .thing-page { display: grid; gap: 16px; max-width: 720px; min-width: 0; }
@@ -638,3 +638,10 @@ button.as-link { border: 0; background: none; padding: 0; min-height: 0; color: 
 .chat-open ul { margin: 4px 0 12px; padding-left: 20px; }
 .chat-open-choice { display: flex; gap: 8px; align-items: flex-start; margin: 8px 0; }
 .chat-hide-count { display: block; }
+/* Карточка 5.24: «личное или рабочее». Кнопки одинаковые: ни одна не подсказана. */
+.file-origin { display: grid; gap: 8px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); text-align: left; }
+.file-origin p, .file-origin-done { margin: 0; }
+.file-origin-answers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
+.file-origin-answers > div { display: grid; gap: 4px; align-content: start; }
+.file-origin-answers button { width: 100%; }
+@media (max-width: 420px) { .file-origin-answers { grid-template-columns: 1fr; } }

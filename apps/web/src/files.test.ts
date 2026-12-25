@@ -94,6 +94,8 @@ interface FakeFile {
   state: FileState;
   authorId: string;
   deleted: boolean;
+  /** Спросить автора «личное или рабочее» (5.15); нет поля — вопроса нет. */
+  ask?: boolean;
 }
 
 class FakeFiles {
@@ -111,8 +113,10 @@ class FakeFiles {
   request: AccessRequest | null = null;
   grants: ThingGrant[] | null = [];
   /** Отказ на следующий запрос по виду; thing — пока не снят: страница читает вещь дважды (StrictMode в сборке тестов). */
-  fail: Partial<Record<'upload' | 'send' | 'remove' | 'ask' | 'answer' | 'thing' | 'revoke', { status: number; body: Record<string, unknown> } | undefined>> = {};
+  fail: Partial<Record<'upload' | 'send' | 'remove' | 'ask' | 'answer' | 'thing' | 'revoke' | 'origin', { status: number; body: Record<string, unknown> } | undefined>> = {};
   uploadState: FileState = 'ready';
+  /** Загруженное в чат ждёт ответа «личное или рабочее». */
+  uploadAsk = false;
   /** Загрузка ждёт, пока её отпустят. */
   hold: Promise<void> | null = null;
   notSent: string[] = [];
@@ -171,8 +175,8 @@ class FakeFiles {
         const no = failed('upload');
         if (no) return no;
         await this.hold;
-        const f = this.file(url.searchParams.get('name') ?? '', { sizeBytes: (body as Buffer).length, mime: 'text/plain', state: this.uploadState });
-        return json(201, { ...f, createdAt: AT });
+        const f = this.file(url.searchParams.get('name') ?? '', { sizeBytes: (body as Buffer).length, mime: 'text/plain', state: this.uploadState, ...(this.uploadAsk ? { ask: true } : {}) });
+        return json(201, { ...f, ask: undefined, createdAt: AT });
       }
       if (path.endsWith('/read')) return json(200, { unread: 0, counters: this.counters });
       if (path.endsWith('/messages') && method === 'POST') {
@@ -192,7 +196,7 @@ class FakeFiles {
           ...m,
           parts: (m['parts'] as { type: string; fileId?: string }[]).map((p) => {
             const f = this.files.find((x) => x.id === p.fileId);
-            return f ? { ...p, state: f.deleted ? null : f.state } : p;
+            return f ? { ...p, state: f.deleted ? null : f.state, ...(f.ask ? { ask: true } : {}) } : p;
           }),
         }));
         return json(200, { messages: withState.reverse(), nextBefore: null });
@@ -200,6 +204,15 @@ class FakeFiles {
       return json(200, { chat: { id: CHAT, agentId: 'a', title: 'Отчёты', personal: false, createdAt: AT, lastMessageAt: AT, runningMessageId: null, connectionId: null, model: null, system: this.system, canSend: this.canSend } });
     }
     if (path.startsWith('/api/base/')) return this.author ? json(200, { type: 'file', subtype: null, categoryIds: [], visibility: 'hidden', chatId: null, file: null, author: { id: 'p-x', email: this.author } }) : json(404, { error: 'not-found' });
+    if (path === '/api/files/origin') {
+      const no = failed('origin');
+      if (no) return no;
+      const { ids } = body as { ids: string[] };
+      const asked = this.files.filter((f) => ids.includes(f.id));
+      if (asked.some((f) => !f.ask)) return json(409, { error: 'answered' });
+      for (const f of asked) f.ask = false;
+      return route.fulfill({ status: 204 });
+    }
     if (path.startsWith('/api/files/')) {
       const f = this.files.find((x) => x.id === path.split('/')[3] && !x.deleted);
       if (!f) return json(404, { error: 'not-found' });
@@ -382,6 +395,92 @@ describe('файлы в чате', () => {
       await page.getByTestId('chat-send').click();
       await expect.poll(() => line.last().innerText()).toBe('The provider rejected the request with these files: фото.txt, 2 more. The answer was given without them.');
     });
+  });
+
+  it('«личное или рабочее»: один вопрос на все файлы сообщения, сразу после отправки и после перезагрузки; «рабочее» необратимо — сказано до нажатия (5.24, Т16.51, Т16.52)', async () => {
+    const fake = new FakeFiles();
+    fake.uploadAsk = true;
+    await run(fake, at, async (page) => {
+      await pick(page, txt('а.txt'), txt('б.txt'));
+      await expect.poll(() => page.getByTestId('chat-attachment').count()).toBe(2);
+      await page.getByTestId('chat-send').click();
+      const ask = page.getByTestId('file-origin');
+      await ask.waitFor();
+      await page.reload();
+      await ask.waitFor();
+      expect(await ask.count()).toBe(1);
+      expect(await ask.getAttribute('data-count')).toBe('2');
+      expect(await ask.innerText()).toContain('One answer for all: 2');
+      expect(await ask.innerText()).toContain('This cannot be undone');
+      expect(await ask.innerText()).toContain('closed as personal');
+      const answers = page.getByTestId('file-origin-answer');
+      const looks = await answers.evaluateAll((list) => list.map((b) => [b.className, getComputedStyle(b).backgroundColor].join()));
+      expect(looks[0]).toBe(looks[1]);
+      await page.locator('[data-testid="file-origin-answer"][data-value="work"]').click();
+      const done = page.getByTestId('file-origin-done');
+      await done.waitFor();
+      expect([await done.getAttribute('data-value'), await done.innerText()]).toEqual(['work', 'The files are for work, they are in the knowledge base.']);
+      expect(fake.last('POST', '/origin')?.body).toEqual({ ids: fake.files.map((f) => f.id), answer: 'work' });
+      expect(await ask.count()).toBe(0);
+      await page.reload();
+      await page.getByTestId('chat-message-file').first().waitFor();
+      expect((await ask.count()) + (await done.count())).toBe(0);
+    });
+  });
+
+  it('вопрос только о файлах без ответа: незагрузившийся и отвеченный не в счёт; отказ — словами, вопрос остаётся (5.24)', async () => {
+    const fake = new FakeFiles();
+    const files = [fake.file('а.pdf', { ask: true }), fake.file('б.pdf', { ask: true, state: 'failed' }), fake.file('в.pdf'), fake.file('г.pdf', { ask: true, state: 'processing' })];
+    fake.message('person', files.map(fake.part));
+    fake.message('person', [fake.part(files[2] as FakeFile)]);
+    await run(fake, at, async (page) => {
+      const ask = page.getByTestId('file-origin');
+      await ask.waitFor();
+      expect([await ask.count(), await ask.getAttribute('data-count')]).toEqual([1, '2']);
+      fake.fail.origin = { status: 423, body: { error: 'personal-closed' } };
+      await page.locator('[data-testid="file-origin-answer"][data-value="work"]').click();
+      await expect.poll(() => page.getByTestId('file-origin-error').getAttribute('data-error')).toBe('personal-closed');
+      expect(await ask.count()).toBe(1);
+      await page.locator('[data-testid="file-origin-answer"][data-value="personal"]').click();
+      await page.getByTestId('file-origin-done').waitFor();
+      expect(await page.getByTestId('file-origin-error').count()).toBe(0);
+      expect(fake.last('POST', '/origin')?.body).toEqual({ ids: [files[0]?.id, files[3]?.id], answer: 'personal' });
+    });
+  });
+
+  it('уже ответили в другой вкладке: ответ не записан, вопрос перечитан — о прочих остаётся, без них уходит (5.24)', async () => {
+    const fake = new FakeFiles();
+    const [a, b] = [fake.file('а.pdf', { ask: true }), fake.file('б.pdf', { ask: true })];
+    fake.message('person', [a, b].map(fake.part));
+    await run(fake, at, async (page) => {
+      const ask = page.getByTestId('file-origin');
+      await ask.waitFor();
+      a.ask = false;
+      await page.getByTestId('file-origin-answer').first().click();
+      await expect.poll(() => ask.getAttribute('data-count')).toBe('1');
+      expect(await page.getByTestId('file-origin-error').getAttribute('data-error')).toBe('answered');
+      b.ask = false;
+      await page.getByTestId('file-origin-answer').first().click();
+      await expect.poll(() => ask.count()).toBe(0);
+      expect(await page.getByTestId('file-origin-error').getAttribute('data-error')).toBe('answered');
+    });
+  });
+
+  it('тот же вопрос на странице файла — об одном; телефон, без боковой прокрутки (5.24)', async () => {
+    const fake = new FakeFiles();
+    const f = fake.file('Договор.pdf', { ask: true });
+    await run(fake, `/home/things/${f.id}`, async (page) => {
+      const ask = page.getByTestId('file-origin');
+      await ask.waitFor();
+      expect(await ask.getAttribute('data-count')).toBe('1');
+      expect(await ask.innerText()).toContain('Is this file personal or for work?');
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+      await page.locator('[data-testid="file-origin-answer"][data-value="personal"]').click();
+      const done = page.getByTestId('file-origin-done');
+      await done.waitFor();
+      expect(await done.innerText()).toBe('The file is personal.');
+      expect(await done.evaluate((x) => x === document.activeElement)).toBe(true);
+    }, { viewport: { width: 390, height: 844 } });
   });
 
   it('в чате уведомлений скрепки нет; удалённый файл в ленте без ссылки', async () => {

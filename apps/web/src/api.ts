@@ -474,6 +474,8 @@ export interface FilePart {
   mime: string;
   sizeBytes: number;
   state?: FileState | null;
+  /** Спросить автора, личный файл или рабочий (5.15, Т16.45); приходит только ему и только до ответа. */
+  ask?: boolean;
   text?: never;
 }
 /** Проверка наружу не названа: «обрабатывается» и «не загрузился» (5.8, Т17.24). */
@@ -847,8 +849,14 @@ export interface UploadedFile {
 export interface FileCard extends UploadedFile {
   authorId: string;
   chatId: string | null;
+  ask?: boolean;
 }
 const FILES_API = '/api/files';
+export type FileOriginAnswer = 'personal' | 'work';
+/** Один ответ на все файлы (5.15); хоть один уже не ждёт ответа — 409 answered, и не меняется ни один. */
+export const answerFileOrigin = async (ids: readonly string[], answer: FileOriginAnswer): Promise<void> => {
+  await checked(`${FILES_API}/origin`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids, answer }) });
+};
 const fileOne = (id: string): string => `${FILES_API}/${encodeURIComponent(id)}`;
 export const getFile = (id: string): Promise<FileCard> => call(fileOne(id));
 export const deleteFile = (id: string): Promise<void> => sendEmpty('DELETE', fileOne(id));

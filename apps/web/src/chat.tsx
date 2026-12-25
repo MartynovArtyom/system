@@ -54,6 +54,7 @@ import { AgentsBlock, agentPath } from "./agents";
 import { AnswerForOthers, ClosedAnswer } from "./answer-access";
 import { useApp } from "./app-context";
 import { FilesUnread, helpsAnotherModel } from "./files-unread";
+import { askedFiles, FileOrigin } from "./file-origin";
 import { AttachButton, AttachmentList, FilesNotSent, MessageFile, useAttachments } from "./attachments";
 import type { Key } from "./i18n";
 import { Link, Page } from "./layout";
@@ -847,6 +848,18 @@ function ChatPane({
     },
     [id, msgs, patch],
   );
+  /** Файлы сообщения — как их сейчас видит сервер. Не прочиталось — остаётся показанное: оно не хуже прежнего. */
+  const rereadFiles = useCallback(
+    async (msgId: string, seq: number): Promise<void> => {
+      try {
+        const fresh = (await getMessages(id, { after: seq - 1 }, 1)).messages.find((x) => x.id === msgId);
+        if (fresh) patch(msgId, (m) => ({ ...m, files: filesOf(fresh) }));
+      } catch (err) {
+        signedOut(err);
+      }
+    },
+    [id, patch],
+  );
 
   /** Догрузить ответы после этого сообщения: их начинает не отправка, а сам агент. */
   const goOn = useRef<(seq: number) => Promise<void>>(() => Promise.resolve());
@@ -1336,6 +1349,7 @@ function ChatPane({
       ]));
       // Сообщение пришло: «агент ждёт вас» у плана больше не верно (Т07.48).
       setPlanTick((n) => n + 1);
+      if (attached.length > 0) void rereadFiles(r.person.id, r.person.seq);
       // Лимит достигнут (3.9: ответ 202): к поставщику запроса не было — следить не за чем.
       if (r.agent.status === "error") reloadConns();
       // Чат уведомлений: ответ готов сразу (событием), модель не зовут.
@@ -1501,6 +1515,7 @@ function ChatPane({
             onAccept={m.canAccept && !running && !readOnly && edit === null ? () => void accept(m) : undefined}
             busy={sending}
             fileNames={fileNames}
+            onFiles={rereadFiles}
             foreign={readOnly}
             onAccessChanged={(scope) => rereadAccess(m, scope)}
             focus={m.id === focusId}
@@ -1684,6 +1699,7 @@ function MessageView({
   onAccessChanged,
   focus = false,
   fileNames,
+  onFiles,
 }: {
   m: Msg;
   chatId: string;
@@ -1704,6 +1720,8 @@ function MessageView({
   focus?: boolean;
   /** Имена файлов показанной переписки: сервер называет непринятые файлы по id. */
   fileNames: ReadonlyMap<string, string>;
+  /** Перечитать файлы сообщения: спрашивать ли о них «личное или рабочее», знает сервер (5.24). */
+  onFiles: (msgId: string, seq: number) => Promise<void>;
 }): ReactNode {
   const { tr, lang, me } = useApp();
   const eventLine = m.event && (
@@ -1765,6 +1783,7 @@ function MessageView({
           ))}
         </ul>
       )}
+      {m.files && m.files.length > 0 && <FileOrigin ids={askedFiles(m.files)} reread={() => onFiles(m.id, m.seq)} />}
       {m.personalFiles !== undefined && m.personalFiles > 0 && (
         <p className="hint" data-testid="chat-message-personal-file" data-count={m.personalFiles}>
           {tr("chatPersonalFile")}

@@ -25,6 +25,7 @@ import { useApp } from './app-context';
 import { isReadable, readerPath, typeText } from './base-model';
 import { isKey, type Key } from './i18n';
 import { forgetList } from './knowledge';
+import { askedFiles, FileOrigin } from './file-origin';
 import { Link, Page } from './layout';
 import { dateTime } from './llm-limits';
 import { fill, sizeText } from './notification-text';
@@ -104,6 +105,7 @@ function ThingPage({ thing, given }: { thing: Thing; given: FileCard | null }): 
   const [grants, setGrants] = useState(false);
   const onGrants = useCallback(() => setGrants(true), []);
   const [card, setCard] = useState<BaseCard | null>(null);
+  const [turn, setTurn] = useState(0);
   useEffect(() => {
     let alive = true;
     // Свойства — дополнение: не прочитались — страница работает без них. Тип ставится после обработки: тогда перечитать.
@@ -114,7 +116,16 @@ function ThingPage({ thing, given }: { thing: Thing; given: FileCard | null }): 
     return () => {
       alive = false;
     };
-  }, [thing.id, processing]);
+  }, [thing.id, processing, turn]);
+  // Ответ «рабочее» меняет и свойства: тип, категории.
+  const rereadFile = async (): Promise<void> => {
+    try {
+      setFile(await getFile(thing.id));
+      setTurn((n) => n + 1);
+    } catch (err) {
+      signedOut(err);
+    }
+  };
   const facts = [
     tr(kindKey(thing.kind)),
     ...(file ? [sizeText(file.sizeBytes, lang)] : []),
@@ -129,6 +140,7 @@ function ThingPage({ thing, given }: { thing: Thing; given: FileCard | null }): 
       {file && (
         <FileActions file={file} canDelete={owner} read={card !== null && isReadable(card)} />
       )}
+      {file && <FileOrigin ids={askedFiles([{ ...file, fileId: file.id }])} reread={rereadFile} />}
       {card && <Properties card={card} />}
       {file?.state === 'ready' && card && (owner || grants) && <TypeAsk card={card} />}
       {thing.kind === 'chat' && <Link to={thingAddress(thing)}>{tr('thingOpenChat')}</Link>}
