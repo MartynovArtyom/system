@@ -638,8 +638,6 @@ button.as-link { border: 0; background: none; padding: 0; min-height: 0; color: 
 .chat-open ul { margin: 4px 0 12px; padding-left: 20px; }
 .chat-open-choice { display: flex; gap: 8px; align-items: flex-start; margin: 8px 0; }
 .chat-hide-count { display: block; }
-.chat-closed-answer { display: grid; gap: 6px; margin: 0; }
-.chat-blur { display: block; height: 40px; max-width: 420px; border-radius: var(--radius-m); background: repeating-linear-gradient(to bottom, var(--border) 0 10px, transparent 10px 15px); filter: blur(4px); }
 /* Карточка 5.24: «личное или рабочее». Кнопки одинаковые: ни одна не подсказана. */
 .file-origin { display: grid; gap: 8px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); text-align: left; }
 .file-origin p, .file-origin-done { margin: 0; }
