@@ -8043,6 +8043,72 @@ test('Т07.35, Т07.39: «снять» отключает скилл челов�
   });
 });
 
+// Кто скиллом пользуется (6.71, #459; случаи — #508, 8071054859): признаки, которым нужен агент. Остальное — stage5/roles.spec.ts.
+/** Пометка «обновлён» у скилла и число уведомлений о его правке: уведомление пишется вместе с правкой. */
+async function toldAbout(page: Page, id: string): Promise<{ mark: boolean | undefined; notices: number }> {
+  const [card, events] = [await browserFetch(page, `${SKILLS_API}/${id}`), await browserFetch(page, `${NOTIFICATIONS_API}?kind=system&limit=100`)];
+  expect([card.status, events.status], 'скилл или уведомления не читаются').toEqual([200, 200]);
+  const { notifications } = parse<{ notifications: Array<{ code?: string; params?: { thing?: { id?: string } } }> }>(events);
+  return { mark: parse<{ updated?: boolean }>(card).updated, notices: notifications.filter((e) => e.code === 'skill.updated' && e.params?.thing?.id === id).length };
+}
+
+test('Т10.43, Т10.19: уведомление о правке скилла приходит тому, у кого он включён «в этом агенте», кто назвал его у сообщения и кому его взял агент; выключил или снял в этом чате до правки — уведомления нет', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ master, asker, askerId }) => {
+    const [here, named, taken, hereOff, takenOff] = [await makeSkill(master), await makeSkill(master), await makeSkill(master), await makeSkill(master), await makeSkill(master)];
+    const all = [here, named, taken, hereOff, takenOff];
+    for (const skill of all) await skillAccess(master, skill, askerId, 'PUT');
+    const chatId = await createChatApi(asker);
+    const inChat = (skill: SkillCard) => `${chatSkillsApi(chatId)}/${skill.id}`;
+
+    const { reply } = await askSkilled(asker, chatId, `возьми ${rand()}`, [takeSkill(taken.id), takeSkill(takenOff.id)]);
+    expect(reply.skillsUsed?.map((s) => [s.id, s.how]).sort(), 'подготовка: агент взял не оба скилла').toEqual([[taken.id, 'chosen'], [takenOff.id, 'chosen']].sort());
+    const since = stubA.completions().length;
+    const sent = await browserFetch(asker, `${CHATS_API}/${chatId}/messages`, { method: 'POST', ...json({ text: `с названным ${rand()}`, skills: [named.id] }) });
+    expect(sent.status, `сообщение со скиллом не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
+    const withNamed = (await answered(asker, chatId, parse<Sent>(sent).agent.id, since, [])).reply as SkillReply;
+    expect(withNamed.skillsUsed?.map((s) => [s.id, s.how]), 'подготовка: названный скилл не стоит под ответом').toEqual([[named.id, 'named']]);
+    for (const skill of [here, hereOff]) await setSkill(asker, inChat(skill), 'PUT');
+    await setSkill(asker, inChat(hereOff), 'DELETE');
+    await setSkill(asker, `${inChat(takenOff)}/off`, 'PUT');
+
+    for (const skill of all) await rewriteSkill(master, skill, `Поправлено ${rand()}`);
+    for (const [what, skill, notices] of [
+      ['включён «в этом агенте»', here, 1],
+      ['назван у сообщения', named, 1],
+      ['взял агент', taken, 1],
+      ['«в этом агенте» выключен до правки', hereOff, 0],
+      ['взятый агентом снят в этом чате', takenOff, 0],
+    ] as const) expect(await toldAbout(asker, skill.id), what).toEqual({ mark: true, notices });
+  });
+});
+
+test('Т10.43, Т13.23: в общем чате скилл взял агент для ответа одному — уведомление о правке только ему, у соседа по чату одна пометка; то, что скилл прочёл агент, пометку спросившему не снимает', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ master, asker, askerId }) => {
+    const peer = await rolePerson(browser);
+    try {
+      const peerId = await idOf(peer.page);
+      const skill = await makeSkill(master);
+      for (const id of [askerId, peerId]) await skillAccess(master, skill, id, 'PUT');
+      const chatId = await createChatApi(asker);
+      const { confirm } = needsConfirm(await giveAccess(asker, chatId, peerId), 'hidden', 'поделиться');
+      expect((await giveAccess(asker, chatId, peerId, { confirm })).status, 'подготовка: чат коллеге не открыт').toBe(204);
+      const { id, results } = await askSkilled(asker, chatId, `возьми ${rand()}`, [takeSkill(skill.id)]);
+      expect(results[0], 'подготовка: агент скилл не взял').toContain(skill.text);
+      expect((await readAllMessages(peer.page, chatId)).some((m) => m.id === id), 'подготовка: ответа у соседа нет').toBe(true);
+
+      const edited = await rewriteSkill(master, skill, `Поправлено ${rand()}`);
+      expect(await toldAbout(asker, skill.id), 'спросивший').toEqual({ mark: true, notices: 1 });
+      expect(await toldAbout(peer.page, skill.id), 'сосед по чату').toEqual({ mark: true, notices: 0 });
+      expect((await askSkilled(asker, chatId, `ещё раз ${rand()}`, [takeSkill(skill.id)])).results[0], 'агент взял не новую версию').toContain(edited.text);
+      expect((await toldAbout(asker, skill.id)).mark, 'агент прочёл скилл, и пометка пропала').toBe(true);
+    } finally {
+      await peer.context.close();
+    }
+  });
+});
+
 test('Т07.14, Т07.38, Т07.36: включённый человеком скилл ему закрыли — агент отвечает, но ничего не меняет, причина названа у чата и у ответа; сняли скилл в этом чате — работа идёт', async ({ browser, page }) => {
   test.setTimeout(150_000);
   await withAsker(page, browser, async ({ master, asker, askerId }) => {
