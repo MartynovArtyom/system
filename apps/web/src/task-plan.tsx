@@ -342,9 +342,9 @@ export function TaskPlan({ chatId, tick, noTools, onRevision }: TaskPlanProps): 
         {newest ? <Now task={newest} more={tasks.length - 1} /> : page && !page.closed && <span className="hint">{tr('taskNoOpen')}</span>}
       </button>
       {/* Видно и у свёрнутого плана: агент стоит, пока не вернут модель или не придёт сообщение. */}
-      {noTools && list.length > 0 && (
+      {noTools && (
         <p className="task-plan-note" data-testid="task-plan-no-tools">
-          {tr('taskNoTools')}
+          {tr(list.length > 0 ? 'taskNoTools' : 'taskNoPlan')}
         </p>
       )}
       {!noTools && page?.canEdit && list.some((t) => t.waits) && (

@@ -1,4 +1,4 @@
-// План задачи в чате (карточка 6.46; Т07.22, Т07.27, Т07.31). Сервера 6.45 ещё нет: адреса подменены по договору
+// План задачи в чате (карточка 6.46; Т07.22, Т07.27, Т07.31). Адреса плана подменены по договору
 // #320 7982128999; остальное — настоящий сервер с заглушкой входа и собранный интерфейс.
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
@@ -588,6 +588,18 @@ describe('план в чате: правка', () => {
     await fake.run(async (page) => {
       expect(await page.getByTestId('task-plan-no-tools').innerText()).toBe('The model of this chat does not keep a plan.');
       expect(await page.getByTestId('task-plan').count()).toBe(0);
+    });
+  });
+
+  it('модель без инструментов, открытых задач нет, готовые есть: у плана сказано, что модель его не ведёт', async () => {
+    const fake = new FakeTasks();
+    fake.plan = 'no-tools';
+    fake.page = { ...fake.page, tasks: [], finished: [{ number: 2, deliverable: 'Письмо', closed: false }] };
+    await fake.run(async (page) => {
+      const note = page.getByTestId('task-plan-no-tools');
+      await note.waitFor();
+      expect(await page.getByTestId('task-plan').getAttribute('data-open')).toBe('false');
+      expect(await note.innerText()).toBe('The model of this chat does not keep a plan.');
     });
   });
 
