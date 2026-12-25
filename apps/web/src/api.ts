@@ -492,6 +492,8 @@ export interface MessageUpdate {
   notAccepted?: Refusal[];
   canRetry?: boolean;
   checking?: boolean;
+  /** Следующий ответ, который агент начал сам: пункты плана идут подряд (6.59). */
+  nextMessageId?: string | null;
 }
 export const CHATS_API = '/api/chats';
 const chatOne = (id: string): string => `${CHATS_API}/${encodeURIComponent(id)}`;
