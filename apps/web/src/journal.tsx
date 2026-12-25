@@ -1,8 +1,8 @@
 // Э87 Журнал (карточка 2.2; Т13.03, Т13.04, Т13.07): лента, поиск, фильтры «кто», «что», «когда», запись справа.
 // Только просмотр: на экране нет действий правки, удаления и отката. «Объяснение» и ссылки в транскрипт — этап 3.
 // Договор data-testid с приёмочными тестами: #74, комментарии 7680251131 и 7680255927.
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { getJournal, type JournalEntry, type JournalFilters } from './api';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { getJournal, getSubtypes, type JournalEntry, type JournalFilters, type Subtype } from './api';
 import { useApp } from './app-context';
 import { isKey, type Key } from './i18n';
 import { CHAT_PREFIX } from './chat';
@@ -35,6 +35,7 @@ export const JOURNAL_ACTIONS = [
   'thing.created',
   'chat.model-changed',
   'chat.opened',
+  'chat.task-edited',
   'agent.changed',
   'thing.changed',
   'thing.access-granted',
@@ -61,9 +62,30 @@ export const JOURNAL_ACTIONS = [
   'backup.completed',
   'backup.failed',
   'memory.read',
+  'skill.taken',
+  'skill.always-on',
+  'skill.always-off',
+  'skill.here-on',
+  'skill.here-off',
+  'skill.skipped',
+  'skill.returned',
   'file.uploaded',
   'file.downloaded',
   'file.deleted',
+  'file.blocked',
+  'agent.proposed',
+  'agent.declined',
+  'subtype.created',
+  'subtype.changed',
+  'category.proposed',
+  'category.proposal-declined',
+  'chat.shared',
+  'chat.made-personal',
+  'chat.answer-opened',
+  'chat.answer-closed',
+  'file.origin-answered',
+  'file.shared',
+  'file.made-personal',
 ] as const;
 
 /**
@@ -72,6 +94,10 @@ export const JOURNAL_ACTIONS = [
  * (почта, имя), показывается как есть; кода без перевода показывается сам код.
  */
 export const JOURNAL_FIELDS = [
+  'how',
+  'chat',
+  'task',
+  'places',
   'session',
   'sessions',
   'master',
@@ -146,6 +172,12 @@ export const JOURNAL_FIELDS = [
   // Агент (3.14): подсказка — только отметка «есть / нет» (текст личный), источник переноса — id агента.
   'prompt',
   'source',
+  // Скилл (6.1): о тексте и «когда применять» — только отметка «задано / заменено / нет».
+  'text',
+  'when-to-use',
+  // Версия скилла (6.3): номер новой и той, чей текст вернули.
+  'version',
+  'restored-from',
   // Файл (5.2): тип и размер; файлы людей в копии.
   'mime',
   'sizeBytes',
@@ -155,12 +187,48 @@ export const JOURNAL_FIELDS = [
   'create-categories',
   'assign-categories',
   'grant-access',
+  'security-notices',
+  'create-skills',
   'upload-file',
   'upload-record',
   'upload-categories',
   'things-left',
+  // Файл не прошёл проверку (5.8): вид угрозы и название сигнатуры.
+  'threat',
+  'threat-name',
+  // Агент и база (5.10): номер предложения, тип и подтип вещи; названия подтипа.
+  'proposal',
+  'proposed-by',
+  'type',
+  'subtype',
+  'en',
+  'uk',
+  // Личный чат и файл из него (5.15): сколько открылось и сколько доступов снято; ответ «личное или рабочее».
+  'messages',
+  'files',
+  'accesses',
+  'history',
+  'hide',
+  'answers',
+  'origin',
 ] as const;
 export const JOURNAL_VALUES = [
+  'read',
+  'any',
+  'put',
+  'change',
+  'document',
+  'image',
+  'report',
+  'regulation',
+  'procedure',
+  'book',
+  'article',
+  'chosen',
+  'prescribed',
+  'mode',
+  'always',
+  'here',
   'none',
   'open',
   'closed',
@@ -217,8 +285,15 @@ export const JOURNAL_VALUES = [
   'missing',
   'role-master',
   'role-user',
+  'program',
+  'macro',
+  'archive',
+  'virus',
+  'work',
+  'all',
+  'new',
 ] as const;
-export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection', 'llm-price', 'role'] as const;
+export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection', 'llm-price', 'role', 'subtype'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */
 export const JOURNAL_SETTINGS = ['mail', 'login', 'login-google', 'login-microsoft', 'appearance', 'backup-target'] as const;
 export const JOURNAL_VIA = ['agent', 'process', 'system'] as const;
@@ -267,11 +342,18 @@ export function label(tr: Tr, kind: 'action' | 'field' | 'value' | 'object' | 'v
 
 const actionLabel = (tr: Tr, action: string): string => label(tr, 'action', action);
 
+/** Подтип документа в записи — код; человеку показывается его нынешнее название (5.13). */
+type SubtypeNames = ReadonlyMap<string, string> | null;
+const NO_NAMES: SubtypeNames = new Map();
+/** Названия ещё идут (null) — многоточие, а не код на долю секунды; названия нет — код. */
+const subtypeName = (code: string, subtypes: SubtypeNames): string => (subtypes === null ? '…' : (subtypes.get(code) ?? code));
+const named = (name: string, value: unknown, subtypes: SubtypeNames): unknown => (name === 'subtype' && typeof value === 'string' ? subtypeName(value, subtypes) : value);
+
 /** Объект записи: вид переводится; у настройки переводится и её код, у остальных id показывается как есть. */
-export function objectLabel(tr: Tr, object: { type: string; id: string | null }): string {
+export function objectLabel(tr: Tr, object: { type: string; id: string | null }, subtypes: SubtypeNames = NO_NAMES): string {
   const kind = label(tr, 'object', object.type);
   if (object.id === null || object.id === '') return kind;
-  return `${kind}: ${object.type === 'setting' ? label(tr, 'setting', object.id) : object.id}`;
+  return `${kind}: ${object.type === 'setting' ? label(tr, 'setting', object.id) : object.type === 'subtype' ? subtypeName(object.id, subtypes) : object.id}`;
 }
 
 /** Значение «было → стало»: код закрытого списка переводится, введённое человеком — как есть. */
@@ -329,7 +411,7 @@ function Place({ place }: { place: JournalEntry['place'] }): ReactNode {
   );
 }
 
-function Detail(props: { entry: JournalEntry }): ReactNode {
+function Detail(props: { entry: JournalEntry; subtypes: SubtypeNames }): ReactNode {
   const { tr, lang } = useApp();
   const e = props.entry;
   const fields = Object.entries(e.change);
@@ -352,7 +434,7 @@ function Detail(props: { entry: JournalEntry }): ReactNode {
         {e.object && (
           <>
             <dt>{tr('journalObject')}</dt>
-            <dd>{objectLabel(tr, e.object)}</dd>
+            <dd>{objectLabel(tr, e.object, props.subtypes)}</dd>
           </>
         )}
         <dt>{tr('journalChange')}</dt>
@@ -363,7 +445,7 @@ function Detail(props: { entry: JournalEntry }): ReactNode {
             <ul className="journal-fields">
               {fields.map(([name, c]) => (
                 <li key={name}>
-                  {label(tr, 'field', name)}: {showValue(tr, c.before)} → {showValue(tr, c.after)}
+                  {label(tr, 'field', name)}: {showValue(tr, named(name, c.before, props.subtypes))} → {showValue(tr, named(name, c.after, props.subtypes))}
                 </li>
               ))}
             </ul>
@@ -383,6 +465,8 @@ export function JournalScreen(): ReactNode {
   const [page, setPage] = useState(1);
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [selected, setSelected] = useState<string | null>(null);
+  const [types, setTypes] = useState<Subtype[] | null>(null);
+  const subtypes = useMemo(() => types && new Map(types.map((s) => [s.code, s.names[lang]])), [types, lang]);
   // Ответ на устаревший запрос (фильтр сменился, пока шёл прошлый) не показывается.
   const seq = useRef(0);
 
@@ -420,6 +504,16 @@ export function JournalScreen(): ReactNode {
   const dirty = JSON.stringify(toFilters(inputs)) !== JSON.stringify(applied);
   const filtered = Object.keys(applied).length > 0 || Object.values(inputs).some((v) => v !== '');
   const current = entries.find((e) => e.id === selected);
+  // Названия подтипов нужны только записи о подтипе: до неё не спрашиваются. Не прочитались — в записи останется код.
+  const asksNames = current !== undefined && (current.object?.type === 'subtype' || 'subtype' in current.change);
+  useEffect(() => {
+    if (!asksNames) return;
+    let on = true;
+    getSubtypes().then((list) => on && setTypes(list), () => on && setTypes((was) => was ?? []));
+    return () => {
+      on = false;
+    };
+  }, [asksNames]);
 
   return (
     <Page
@@ -514,7 +608,7 @@ export function JournalScreen(): ReactNode {
             </button>
           )}
         </section>
-        {current ? <Detail entry={current} /> : <p className="journal-pick hint">{tr('journalPick')}</p>}
+        {current ? <Detail entry={current} subtypes={subtypes} /> : <p className="journal-pick hint">{tr('journalPick')}</p>}
       </div>
     </Page>
   );

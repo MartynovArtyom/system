@@ -38,7 +38,8 @@ type Thing = {
 type ListItem = Partial<Thing> & { id: string; title: string; access: boolean };
 type Category = { id: string; name: string; parentId: string | null };
 
-const KINDS = ['record', 'file', 'chat', 'project', 'process', 'skill', 'artifact', 'agent'] as const;
+// Скилл общим адресом не создаётся (6.1, #292, решение 7960025159, п. 3): его тип проверяет stage5/roles.spec.ts.
+const KINDS = ['record', 'file', 'chat', 'project', 'process', 'artifact', 'agent'] as const;
 const JSON_TYPE = 'application/json';
 
 function uniqueTitle(prefix: string): string {

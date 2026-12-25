@@ -2,22 +2,26 @@
 // Т16.09–Т16.12, Т04.05; договор #250 7944301976, решение 7944321067, уточнения 7944461665).
 // Право, запись и журнал — шов files.ts (@system/db), байты — FileStore; здесь HTTP, порядок записи и пределы.
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { FILE_LIMITS, type FileError, type FilePart, type Files, type JobQueue, type JournalActor, type Memory, type MemoryReader, type ModelProvider, type StoredFile } from '@system/db';
+import { setTimeout as pause } from 'node:timers/promises';
+import { FILE_LIMITS, ORIGIN_ANSWERS, type FileError, type FilePart, type Files, type JobQueue, type JournalActor, type FileState, type Memory, type MemoryReader, type ModelProvider, type StoredFile, type UploadPlace } from '@system/db';
 import { attachable } from '@system/models';
 import { ATTACH_LIMITS, fitsAlone, neutralName, type AttachmentPart } from './attachments.js';
 import type { WhoAmI } from './auth.js';
-import { openBytes, sealBytes, sealedSize } from './file-cipher.js';
-import type { FileStore } from './file-store.js';
+import { sealBytes, sealedSize } from './file-cipher.js';
+import { plainBytes, type FileStore } from './file-store.js';
 import { TEXTUAL, VIEWABLE, typeDetector } from './file-type.js';
 import { FILE_LIMIT, fileToolError, NOT_TEXT, runFileCall, type FileCall, type FileToolResult } from './file-tools.js';
-import { HttpError, seamThrown, sendJson } from './http.js';
+import { HttpError, readJson, seamThrown, sendJson } from './http.js';
 import { RECORD_NOT_FOUND } from './memory.js';
 import { RateLimiter, RULES } from './rate-limit.js';
+import type { Quarantine } from './upload-quarantine.js';
 
 export const FILES_API = '/api/files';
 
 const ID = '([0-9A-Za-z-]{1,64})';
 const UPLOAD_RE = new RegExp(`^/api/chats/${ID}/files$`);
+/** Ответ «личное или рабочее» на файлы одного сообщения (5.15). */
+const ORIGIN_API = `${FILES_API}/origin`;
 const FILE_RE = new RegExp(`^${FILES_API}/${ID}$`);
 const CONTENT_RE = new RegExp(`^${FILES_API}/${ID}/content$`);
 
@@ -35,24 +39,24 @@ export const UPLOAD_LIMITS = {
   modelFileChars: 100_000,
   /** Знаков всех файлов в одном запросе к модели. */
   modelTotalChars: 200_000,
+  /** Столько ответ агента ждёт проверку приложенного файла; дальше файл уходит ссылкой (5.8, решение #265 7947538156, п. 3). */
+  checkWaitMs: 15_000,
 } as const;
 
 /** Задание уборки: файлы без записи и недописанные старше суток. */
 export const CLEANUP_JOB = 'files.cleanup';
 export const CLEANUP_AT_UTC = '04:30';
 const DAY_MS = 24 * 60 * 60_000;
-const STUCK_MS = 60 * 60_000;
-
-/** Проверка файла до того, как он станет виден другим. Карточка 5.8 подставит сюда свою. */
-export type FileCheck = (id: string) => Promise<'ready' | 'quarantined'>;
-const NO_CHECK: FileCheck = async () => 'ready';
 
 export interface FileRoutesOptions {
   readonly whoAmI: WhoAmI;
   /** Без шва и хранилища адреса отвечают 503. */
   readonly files?: Files | undefined;
   readonly store?: FileStore | undefined;
-  readonly check?: FileCheck;
+  /** Файл принят — проверить (5.8). */
+  readonly onUploaded?: (() => void) | undefined;
+  /** Файл назван рабочим — разобрать его текст заново, для общего поиска (5.15). */
+  readonly onWork?: (() => void) | undefined;
 }
 
 export type FileRoutes = (req: IncomingMessage, res: ServerResponse, path: string, method: string) => Promise<void>;
@@ -64,7 +68,10 @@ function fail(error: FileError): never {
   if (error === 'forbidden') throw new HttpError(403, { error: 'forbidden' });
   // Чат уведомлений (4.1) файлов не принимает: решение #250 7947105688.
   if (error === 'files-not-here') throw new HttpError(409, { error: 'files-not-here' });
+  if (error === 'answered') throw new HttpError(409, { error });
   if (error === 'no-space') throw new HttpError(507, { error: 'no-space' });
+  if (error === 'upload-forbidden') throw new HttpError(403, { error });
+  if (error === 'bad-visibility' || error === 'bad-category') throw new HttpError(400, { error });
   throw new HttpError(400, { error: 'bad-request', field: 'name' });
 }
 
@@ -72,8 +79,14 @@ function allow(method: string, allowed: readonly string[]): void {
   if (!allowed.includes(method)) throw new HttpError(405, { error: 'method' }, { Allow: allowed.join(', ') });
 }
 
-const uploadedJson = (f: StoredFile) => ({ id: f.id, name: f.name, sizeBytes: f.sizeBytes, mime: f.mime, state: f.state, createdAt: f.createdAt.toISOString() });
-const fileJson = (f: StoredFile) => ({ ...uploadedJson(f), authorId: f.authorId, source: f.source, chatId: f.chatId });
+export type OutwardState = 'processing' | 'ready' | 'failed';
+/**
+ * Состояние наружу (5.8): загрузивший видит «обрабатывается» и «не загрузился» — о проверке ответ не говорит (Т17.24).
+ */
+const OUTWARD: Record<FileState, OutwardState> = { checking: 'processing', ready: 'ready', quarantined: 'failed' };
+const uploadedJson = (f: StoredFile) => ({ id: f.id, name: f.name, sizeBytes: f.sizeBytes, mime: f.mime, state: OUTWARD[f.state], createdAt: f.createdAt.toISOString() });
+/** personal, canMakePersonal и titleForAll (5.26, Т16.64, Т16.65, Т16.69) приходят только хозяину: личный файл другим не виден, а остальные шов ставит только ему. */
+const fileJson = (f: StoredFile) => ({ ...uploadedJson(f), authorId: f.authorId, source: f.source, chatId: f.chatId, ask: f.ask, ...(f.personal ? { personal: true } : {}), ...(f.canMakePersonal ? { canMakePersonal: true } : {}), ...(f.titleForAll ? { titleForAll: true } : {}) });
 
 /** Имя для Content-Disposition: ASCII-замена и точное имя по RFC 5987. */
 export function disposition(kind: 'attachment' | 'inline', raw: string): string {
@@ -82,13 +95,6 @@ export function disposition(kind: 'attachment' | 'inline', raw: string): string 
   const plain = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\%]/g, '_');
   const exact = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
   return `${kind}; filename="${plain}"; filename*=UTF-8''${exact}`;
-}
-
-/** Байты файла открытым текстом; файла нет или размер не тот — null. */
-async function plainBytes(store: FileStore, access: { readonly file: Pick<StoredFile, 'id' | 'sizeBytes'>; readonly key: Buffer | null }): Promise<AsyncIterable<Uint8Array> | null> {
-  const { file, key } = access;
-  if ((await store.size(file.id)) !== (key === null ? file.sizeBytes : sealedSize(file.sizeBytes))) return null;
-  return key === null ? store.read(file.id) : openBytes(store.read(file.id), key, file.id);
 }
 
 /**
@@ -109,8 +115,14 @@ function refuseEarly(req: IncomingMessage): void {
   req.resume();
 }
 
+/** Видимость и категории загрузки в базу: ?visibility=…&categoryId=…&categoryId=…; не названы — решает роль. */
+function placeOf(params: URLSearchParams): UploadPlace {
+  const visibility = params.get('visibility');
+  const categoryIds = params.getAll('categoryId');
+  return { ...(visibility !== null ? { visibility } : {}), ...(categoryIds.length > 0 ? { categoryIds } : {}) };
+}
+
 export function createFileRoutes(options: FileRoutesOptions): FileRoutes {
-  const check = options.check ?? NO_CHECK;
   const limit = new RateLimiter(RULES.fileUpload);
   const uploading = new Map<string, number>();
 
@@ -125,7 +137,7 @@ export function createFileRoutes(options: FileRoutesOptions): FileRoutes {
     return { files: options.files, store: options.store };
   }
 
-  async function upload(req: IncomingMessage, res: ServerResponse, actor: JournalActor, chatId: string): Promise<void> {
+  async function upload(req: IncomingMessage, res: ServerResponse, actor: JournalActor, chatId: string | null): Promise<void> {
     const { files, store } = seam();
     if ((req.headers['content-type'] ?? '').split(';')[0]?.trim().toLowerCase() !== 'application/octet-stream') {
       throw new HttpError(415, { error: 'bytes-only' });
@@ -137,7 +149,8 @@ export function createFileRoutes(options: FileRoutesOptions): FileRoutes {
       const declared = req.headers['content-length'] === undefined ? null : Number(req.headers['content-length']);
       if (declared !== null && declared > FILE_LIMITS.fileMax) throw new HttpError(413, { error: 'too-large' });
       if (declared === 0) throw new HttpError(400, { error: 'empty-file' });
-      const begun = await files.beginUpload(actor, chatId, new URL(req.url ?? '/', 'http://localhost').searchParams.get('name'));
+      const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
+      const begun = chatId === null ? await files.beginBaseUpload(actor, params.get('name'), placeOf(params)) : await files.beginUpload(actor, chatId, params.get('name'));
       if (!begun.ok) fail(begun.error);
       const ticket = begun.value;
       // Размер не заявлен (тело кусками) — считаем по наибольшему.
@@ -174,9 +187,9 @@ export function createFileRoutes(options: FileRoutesOptions): FileRoutes {
         await store.remove(ticket.id).catch(() => undefined);
         throw err;
       }
-      const state = await check(file.id);
-      await files.settle(file.id, state);
-      sendJson(res, 201, uploadedJson({ ...file, state }));
+      // Файл уже на месте, но видит его только автор: другим и модели он откроется после проверки (Т17.14).
+      options.onUploaded?.();
+      sendJson(res, 201, uploadedJson(file));
     } finally {
       const n = (uploading.get(actor.id) ?? 1) - 1;
       if (n <= 0) uploading.delete(actor.id);
@@ -189,7 +202,7 @@ export function createFileRoutes(options: FileRoutesOptions): FileRoutes {
     const got = await files.access(actor, id);
     if (!got.ok) fail(got.error);
     const { file } = got.value;
-    const bytes = await plainBytes(store, got.value);
+    const bytes = await plainBytes(store, file, got.value.key);
     if (bytes === null) throw new HttpError(503, { error: 'file-missing' });
     const it = bytes[Symbol.asyncIterator]();
     // Первый кусок — до заголовков: испорченный личный файл отвечает ошибкой, а не пустым «200».
@@ -238,11 +251,33 @@ export function createFileRoutes(options: FileRoutesOptions): FileRoutes {
     }
   }
 
+  /** Личное это или рабочее — один ответ на все файлы сообщения (Т16.26, Т16.45). */
+  async function answerOrigin(req: IncomingMessage, res: ServerResponse, actor: JournalActor): Promise<void> {
+    const { ids, answer } = await readJson(req);
+    if (!Array.isArray(ids) || ids.length === 0 || ids.length > FILE_LIMITS.perMessage || !ids.every((x) => typeof x === 'string')) throw new HttpError(400, { error: 'bad-request', field: 'ids' });
+    const said = ORIGIN_ANSWERS.find((a) => a === answer);
+    if (said === undefined) throw new HttpError(400, { error: 'bad-request', field: 'answer' });
+    const r = await seam().files.answerOrigin(actor, ids as string[], said);
+    if (!r.ok) fail(r.error);
+    if (said === 'work') options.onWork?.();
+    res.writeHead(204, { 'Cache-Control': 'no-store' });
+    res.end();
+  }
+
   async function route(req: IncomingMessage, res: ServerResponse, path: string, method: string): Promise<void> {
     const up = UPLOAD_RE.exec(path);
     if (up) {
       allow(method, ['POST']);
       return upload(req, res, await signedIn(req), up[1] ?? '');
+    }
+    if (path === FILES_API) {
+      // Прямо в базу (Т16.09, карточка 5.6): право роли на загрузку, а не чат.
+      allow(method, ['POST']);
+      return upload(req, res, await signedIn(req), null);
+    }
+    if (path === ORIGIN_API) {
+      allow(method, ['POST']);
+      return answerOrigin(req, res, await signedIn(req));
     }
     const bytes = CONTENT_RE.exec(path);
     if (bytes) {
@@ -277,7 +312,7 @@ export function createFileRoutes(options: FileRoutesOptions): FileRoutes {
     } catch (err) {
       // Человек закрыл вкладку посреди загрузки: отвечать некому, следов на диске уже нет.
       if (req.errored || res.destroyed) return;
-      if (UPLOAD_RE.test(path)) refuseEarly(req);
+      if (UPLOAD_RE.test(path) || path === FILES_API) refuseEarly(req);
       seamThrown(err);
     }
   };
@@ -293,7 +328,8 @@ export interface ModelFile {
 
 /** Что нужно от файлов серверу чата. */
 export interface ChatFiles {
-  /** Части сообщения для этих файлов, в том же порядке; хоть один не из этого чата, закрыт или не готов — null. */
+  /** Части сообщения для этих файлов, в том же порядке; хоть один не из этого чата, закрыт или пойман — null.
+   * Свой файл, который ещё проверяется, приложить можно. */
   attach(actor: JournalActor, chatId: string, ids: readonly string[]): Promise<FilePart[] | null>;
   /**
    * Содержимое малых текстовых файлов чата для запроса к модели. parts — от самых новых: они первыми занимают общий
@@ -307,6 +343,18 @@ export interface ChatFiles {
   attachments(actor: JournalActor, chatId: string, provider: ModelProvider, parts: readonly FilePart[]): Promise<Map<string, AttachmentPart>>;
   /** Инструменты read_file и search_file (5.4). allowed — сколько знаков из файлов ещё можно отдать в этом ответе. */
   run(reader: MemoryReader, call: FileCall, allowed: number): Promise<FileToolResult>;
+  /** Состояния файлов ленты для этого человека (5.8); не открыт ему или удалён — id нет. */
+  states(actor: JournalActor, ids: readonly string[]): Promise<Map<string, OutwardState>>;
+  /** О каких из них этого человека ещё надо спросить «личное или рабочее» (5.15). */
+  asks(actor: JournalActor, ids: readonly string[]): Promise<ReadonlySet<string>>;
+  /** Какие из файлов личные: не автору на их месте видно «здесь личный файл» (Т05.32). */
+  personalOf(ids: readonly string[]): Promise<ReadonlySet<string>>;
+  /** Какие из файлов сообщений — личные файлы самого человека: экран ставит на них отметку (5.26, Т16.64). */
+  ownPersonal(actor: JournalActor, ids: readonly string[]): Promise<ReadonlySet<string>>;
+  /** Какие из них пойманы проверкой (5.8): модели они не уходят вовсе, даже названием. */
+  caught(parts: readonly FilePart[]): Promise<ReadonlySet<string>>;
+  /** Подождать, пока файлы проверятся, но не дольше срока; остановка ответа — раньше. */
+  checked(parts: readonly FilePart[], signal: AbortSignal): Promise<void>;
 }
 
 async function collect(bytes: AsyncIterable<Uint8Array>): Promise<Buffer> {
@@ -315,10 +363,10 @@ async function collect(bytes: AsyncIterable<Uint8Array>): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-export function createChatFiles(files: Files, store: FileStore, memory: Pick<Memory, 'openFile'>): ChatFiles {
+export function createChatFiles(files: Files, store: FileStore, memory: Pick<Memory, 'openFile'>, waitMs: number = UPLOAD_LIMITS.checkWaitMs): ChatFiles {
   return {
     async attach(actor, chatId, ids) {
-      const found = await files.ofChat(actor, chatId, ids);
+      const found = await files.ofChat(actor, chatId, ids, true);
       const out: FilePart[] = [];
       for (const id of ids) {
         const f = found.get(id.toLowerCase())?.file;
@@ -341,7 +389,7 @@ export function createChatFiles(files: Files, store: FileStore, memory: Pick<Mem
         // Та же граница для остатка общего предела — чтобы не читать файл зря.
         if (left <= 0 || access.file.sizeBytes > left * 3) continue;
         try {
-          const bytes = await plainBytes(store, access);
+          const bytes = await plainBytes(store, access.file, access.key);
           if (bytes === null) continue;
           const text = new TextDecoder('utf-8', { fatal: true }).decode(await collect(bytes));
           if (text.length > UPLOAD_LIMITS.modelFileChars || text.length > left) continue;
@@ -367,7 +415,7 @@ export function createChatFiles(files: Files, store: FileStore, memory: Pick<Mem
         const mime = access?.file.mime ?? '';
         if (!access || out.has(p.fileId) || out.size >= ATTACH_LIMITS.filesMax || access.file.sizeBytes > left || !attachable(provider, mime)) continue;
         try {
-          const bytes = await plainBytes(store, access);
+          const bytes = await plainBytes(store, access.file, access.key);
           if (bytes === null) continue;
           const data = await collect(bytes);
           left -= data.length;
@@ -385,8 +433,31 @@ export function createChatFiles(files: Files, store: FileStore, memory: Pick<Mem
       const access = await memory.openFile(reader, call.id);
       if (access === null) return fileToolError(RECORD_NOT_FOUND);
       if (!TEXTUAL.has(access.file.mime)) return fileToolError(NOT_TEXT);
-      const bytes = await plainBytes(store, access);
+      const bytes = await plainBytes(store, access.file, access.key);
       return bytes === null ? fileToolError(RECORD_NOT_FOUND) : runFileCall(call, bytes, allowed);
+    },
+
+    async states(actor, ids) {
+      return new Map([...(await files.statesFor(actor, ids))].map(([id, s]) => [id, OUTWARD[s]]));
+    },
+
+    asks: (actor, ids) => files.asks(actor, ids),
+
+    personalOf: (ids) => files.personalOf(ids),
+    ownPersonal: (actor, ids) => files.ownPersonal(actor, ids),
+
+    async caught(parts) {
+      const states = await files.statesOf([...new Set(parts.map((p) => p.fileId))]);
+      return new Set([...states].filter(([, s]) => s === 'quarantined').map(([id]) => id));
+    },
+
+    async checked(parts, signal) {
+      const until = Date.now() + waitMs;
+      const ids = parts.map((p) => p.fileId);
+      while (!signal.aborted && ids.length > 0) {
+        if (![...(await files.statesOf(ids)).values()].includes('checking') || Date.now() >= until) return;
+        await pause(250, undefined, { signal }).catch(() => undefined);
+      }
     },
   };
 }
@@ -394,11 +465,11 @@ export function createChatFiles(files: Files, store: FileStore, memory: Pick<Mem
 // ---- Уборка ----
 
 /**
- * Ночная уборка: файлы без записи в базе старше суток (загрузка оборвалась между диском и базой), недописанные и
- * файлы, застрявшие в проверке после перезапуска. Удалённые человеком файлы запись имеют и не трогаются (этап 10).
+ * Ночная уборка: файлы без записи в базе старше суток (загрузка оборвалась между диском и базой) и недописанные;
+ * байты пойманных, которые не успели переехать в карантин (5.8), переезжают. Удалённые человеком файлы запись имеют и не трогаются (этап 10).
  */
-export async function cleanupFiles(files: Files, store: FileStore, check: FileCheck = NO_CHECK, signal?: AbortSignal): Promise<{ orphans: number; unfinished: number }> {
-  for (const id of await files.stuck(STUCK_MS)) await files.settle(id, await check(id));
+export async function cleanupFiles(files: Files, store: FileStore, quarantine?: Quarantine, signal?: AbortSignal): Promise<{ orphans: number; unfinished: number }> {
+  if (quarantine) for (const id of await files.quarantinedIds()) await quarantine.take(id);
   // Список диска — раньше списка базы: файл, записанный между ними, в базе уже найдётся.
   const old = (await store.list()).filter((b) => Date.now() - b.changedAt > DAY_MS);
   const known = new Set(old.length > 0 ? await files.allIds() : []);
@@ -412,13 +483,15 @@ export async function cleanupFiles(files: Files, store: FileStore, check: FileCh
   return { orphans, unfinished: await store.dropUnfinished(DAY_MS) };
 }
 
-export function defineFileCleanup(queue: JobQueue, files: Files, store: FileStore): void {
+export function defineFileCleanup(queue: JobQueue, files: Files, store: FileStore, quarantine?: Quarantine, after?: () => Promise<void>): void {
   queue.define({
     name: CLEANUP_JOB,
     retryLimit: 1,
     handler: async (run) => {
-      const r = await cleanupFiles(files, store, NO_CHECK, run.signal);
+      const r = await cleanupFiles(files, store, quarantine, run.signal);
       if (r.orphans + r.unfinished > 0) console.log(`файлы: убрано без записи ${r.orphans}, недописанных ${r.unfinished}`);
+      // Дозревшие здесь файлы и те, чьи байты вернулись из копии, разбираются следом (5.6).
+      await after?.();
     },
   });
 }

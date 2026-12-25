@@ -3,8 +3,8 @@
 // подменены (шов проверяется в packages/db); ключ и адрес идут через настоящий createLlmService.
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { Agent, Chat, LlmConnection, LlmConnections, SpendGate, SpendInput } from '@system/db';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type { Agent, Chat, LlmConnection, LlmConnections, OpenSpend, SpendGate, SpendInput } from '@system/db';
 import { createModelGateway, type ModelEvent, type ModelGateway } from './chats.js';
 import { createLlmService } from './llm-connections.js';
 import { RateLimiter } from './rate-limit.js';
@@ -108,9 +108,11 @@ function connection(id: string, defaultModel: string | null, createdAt: number, 
 }
 
 /** Лимит и цена (3.9) — подмена шва: по подключению; записи расхода — как их передал слой моделей. */
-const spend: { gate: (id: string, model: string) => SpendGate; recorded: SpendInput[] } = {
+const spend: { gate: (id: string, model: string) => SpendGate; recorded: SpendInput[]; opened: OpenSpend[]; openFails: boolean } = {
   gate: () => ({ limit: null, priced: true, scope: 'connection' as const, hidden: false }),
   recorded: [],
+  opened: [],
+  openFails: false,
 };
 
 type DefaultFor = () => Promise<{ connectionId: string; provider: 'openai-compatible'; model: string }>;
@@ -129,6 +131,10 @@ function gateway(list: LlmConnection[], keyOf: (id: string) => string = () => 's
     },
     spendStatus: async (_actor: unknown, id: string, model: string) =>
       list.some((c) => c.id === id) ? { ok: true as const, value: spend.gate(id, model) } : { ok: false as const, error: 'not-found' as const },
+    openSpend: async (_actor: unknown, input: OpenSpend) => {
+      if (spend.openFails) throw Object.assign(new Error('нет места'), { code: '53100' });
+      spend.opened.push(input);
+    },
     recordSpend: async (_actor: unknown, input: SpendInput) => {
       spend.recorded.push(input);
       return { ok: true as const, value: { amount: 0, estimated: false } };
@@ -148,7 +154,7 @@ const chat = (over: Partial<Chat> = {}): Chat => ({
   connectionId: null,
   model: null,
   createdAt: new Date(),
-  lastMessageAt: null, system: null, unread: 0,
+  lastMessageAt: null, system: null, unread: 0, openFrom: null, hide: null,
   ...over,
 });
 const agent = (over: Partial<Agent> = {}): Agent => ({ id: 'agent-1', ownerId: ACTOR.id, name: 'agent', connectionId: null, model: null, isDefault: true, hasPrompt: false, system: null, createdAt: new Date(), ...over });
@@ -307,6 +313,27 @@ describe('лимит и учёт расхода через слой моделе
       status: 409,
       body: { error: 'no-connection' },
     });
+  });
+
+  it('start — отметка в базе с номером, record пишет с ним же; отметка не записалась — номер всё равно есть, запрос не держится (3.36)', async () => {
+    spend.recorded.length = 0;
+    const g = gateway([connection('c1', 'stub-fast', 1)]);
+    const target = { connectionId: 'c1', provider: 'openai-compatible' as const, model: 'stub-fast' };
+    const at = new Date('2026-12-24T10:00:00Z');
+    const id = await g.start(ACTOR, { target, messageId: 'm1', inputChars: 30, at });
+    expect(spend.opened).toEqual([{ id, connectionId: 'c1', provider: 'openai-compatible', model: 'stub-fast', messageId: 'm1', inputChars: 30, at }]);
+    expect(await g.start(ACTOR, { id, target, messageId: 'm1', inputChars: 20, at })).toBe(id);
+    await g.record(ACTOR, { id, target, messageId: 'm1', usage: null, inputChars: 20, outputChars: 1, refusedBeforeStream: false, at });
+    expect(spend.recorded).toMatchObject([{ id }]);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    spend.openFails = true;
+    try {
+      expect(await g.start(ACTOR, { target, messageId: 'm1', inputChars: 30, at })).toMatch(/^[0-9a-f-]{36}$/);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('53100'));
+    } finally {
+      spend.openFails = false;
+      log.mockRestore();
+    }
   });
 
   it('record — расход поставщика как есть; частичный — недостающее 0 (шов оценит его); ни входа, ни выхода — null', async () => {

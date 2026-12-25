@@ -1,8 +1,9 @@
 // Интеграционные тесты агентов, чатов и сообщений (карточка 3.1) на настоящих PostgreSQL и OpenBao.
 // OpenBao поднимается тем же образом и настройкой, что в docker-compose.yml (как в personal-key.integration.test.ts).
 // Нет docker — тест падает, а не пропускается.
+
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import pg from 'pg';
@@ -18,6 +19,7 @@ import {
   type Database,
   type MessagePart,
   type PersonalKeys,
+  WAITING_LIMITS,
 } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 
@@ -330,6 +332,47 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
     if (!other.ok) throw new Error(other.error);
     expect(await chats.getMessage(alice, other.value.id, m.value.id)).toEqual({ ok: false, error: 'not-found' });
     expect(await chats.getMessage(alice, aliceChat, 'не-id')).toEqual({ ok: false, error: 'not-found' });
+  });
+
+  it('знаки идущего запроса пишутся вместе с сообщением; чужому сообщению — нет (3.36)', async () => {
+    const m = await chats.appendMessage(alice, aliceChat, { role: 'agent', parts: [], status: 'streaming' });
+    if (!m.ok) throw new Error(m.error);
+    const c = await admin.query<{ id: string }>(`INSERT INTO "llm_connection" ("ownerId", "provider", "name", "keySealed", "keyLast4") VALUES ($1, 'openai', '3.36', '\\x00', '0000') RETURNING "id"`, [alice.id]);
+    const [mine, other] = [randomUUID(), randomUUID()];
+    for (const [id, messageId] of [[mine, m.value.id], [other, randomUUID()]]) {
+      await admin.query(`INSERT INTO "llm_spend_open" ("id", "spenderId", "connectionId", "messageId", "provider", "model", "inputChars", "startedAt", "updatedAt") VALUES ($1, $2, $3, $4, 'openai', 'm', 1, '2026-01-01', '2026-01-01')`, [id, alice.id, c.rows[0]?.id, messageId]);
+    }
+    const parts = [{ type: 'text', text: 'пять!' }];
+    for (const id of [other, mine]) expect((await chats.updateMessage(alice, m.value.id, { parts, spend: { id, outputChars: 5 } })).ok).toBe(true);
+    expect((await chats.updateMessage(alice, m.value.id, { parts, status: 'done' })).ok).toBe(true);
+    const rows = await admin.query('SELECT "id", "outputChars"::int AS n, "updatedAt" > \'2026-02-01\' AS fresh FROM "llm_spend_open" WHERE "id" = ANY($1)', [[mine, other]]);
+    expect(rows.rows).toEqual(expect.arrayContaining([{ id: mine, n: 5, fresh: true }, { id: other, n: 0, fresh: false }]));
+    await admin.query('DELETE FROM "llm_connection" WHERE "id" = $1', [c.rows[0]?.id]);
+  });
+
+  it('учёт расхода ждёт сообщение, а не держит начатый запрос: запись ответа рядом не встаёт намертво (3.36)', async () => {
+    const m = await chats.appendMessage(alice, aliceChat, { role: 'agent', parts: [], status: 'streaming' });
+    if (!m.ok) throw new Error(m.error);
+    const c = await admin.query<{ id: string }>(`INSERT INTO "llm_connection" ("ownerId", "provider", "name", "keySealed", "keyLast4") VALUES ($1, 'openai', '3.36', '\\x00', '0000') RETURNING "id"`, [alice.id]);
+    const connectionId = c.rows[0]?.id as string;
+    const llm = db.openLlmConnections(journal, undefined);
+    const entry = { id: randomUUID(), connectionId, messageId: m.value.id, provider: 'openai' as const, model: 'm', inputChars: 1, at: new Date() };
+    await llm.openSpend(alice, entry);
+    await admin.query('BEGIN');
+    await admin.query('SELECT 1 FROM "chat_message" WHERE "id" = $1 FOR UPDATE', [m.value.id]);
+    const recorded = llm.recordSpend(alice, { ...entry, usage: null, outputChars: 0 });
+    try {
+      await expect.poll(async () => Number((await admin.query(`SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`)).rows[0]?.n)).toBe(1);
+      // Строка начатого запроса свободна: updateMessage допишет её и отпустит сообщение.
+      expect((await admin.query('SELECT 1 FROM "llm_spend_open" WHERE "id" = $1 FOR UPDATE NOWAIT', [entry.id])).rowCount).toBe(1);
+    } finally {
+      await admin.query('COMMIT');
+    }
+    expect((await recorded).ok).toBe(true);
+    expect((await admin.query('SELECT 1 FROM "llm_spend_open" WHERE "id" = $1', [entry.id])).rowCount).toBe(0);
+    expect((await admin.query('SELECT "messageId" FROM "llm_spend" WHERE "id" = $1', [entry.id])).rows).toEqual([{ messageId: m.value.id }]);
+    expect((await chats.updateMessage(alice, m.value.id, { status: 'done' })).ok).toBe(true);
+    await admin.query('DELETE FROM "llm_connection" WHERE "id" = $1', [connectionId]);
   });
 
   it('старт сервера: идущие сообщения → ошибка interrupted, при запертом хранилище, без записи в журнал', async () => {
@@ -654,6 +697,17 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
       { status: 'done', outcome: { filesUnread: [{ fileId: FILE_ID, reason: 'другое' }] } },
       { status: 'done', outcome: { filesUnread: [{ fileId: 'не id', reason: 'kind' }] } },
       { status: 'done', outcome: { filesUnread: [{ fileId: FILE_ID, reason: 'kind', name: 'x' }] } },
+      // Переделки и невыполненные правила (6.44): счёт с единицы, коды — не текст; «не принят» — только законченный ответ.
+      { status: 'done', outcome: { redone: 0 } },
+      { status: 'done', outcome: { notAccepted: [] } },
+      { status: 'done', outcome: { notAccepted: ['not-read'] } },
+      { status: 'done', outcome: { notAccepted: [{ rule: 'Не код' }] } },
+      { status: 'done', outcome: { notAccepted: [{ rule: 'sign', text: 'есть таблица' }] } },
+      { status: 'done', outcome: { notAccepted: [{ rule: 'sign', skillId: FILE_ID }] } },
+      { status: 'done', outcome: { notAccepted: [{ rule: 'sign', version: 1 }] } },
+      { status: 'done', outcome: { notAccepted: [{ rule: 'sign', sign: 0 }] } },
+      { status: 'done', outcome: { notAccepted: [{ rule: 'sign', skillId: FILE_ID, version: 0, sign: 0 }] } },
+      { status: 'stopped', outcome: { notAccepted: [{ rule: 'not-read' }] } },
       // Снимок лимита — только у отказа limit-reached и только целиком.
       { status: 'done', outcome: { limit: LIMIT } },
       { status: 'error', errorReason: 'other', outcome: { limit: LIMIT } },
@@ -684,6 +738,8 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
       [{ status: 'done' }, { filesUnread: [{ fileId: FILE_ID, reason: 'no-room' }] }],
       [{ status: 'error', errorReason: 'other' }, { filesUnread: [{ fileId: FILE_ID, reason: 'kind-any' }] }],
       [{ status: 'error', errorReason: 'other' }, { filesNotSent: [FILE_ID] }],
+      [{ status: 'done' }, { redone: 2, notAccepted: [{ rule: 'not-read' }, { rule: 'sign', skillId: FILE_ID, version: 3, sign: 0 }] }],
+      [{ status: 'stopped' }, { redone: 1 }],
     ] as const) {
       expect(await chats.updateMessage(alice, await start(), { ...patch, outcome })).toMatchObject({ ok: true, value: { outcome } });
     }
@@ -691,6 +747,199 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
     const hidden = { ...LIMIT, amount: null, spent: null };
     expect(await chats.updateMessage(alice, midway, { status: 'error', errorReason: 'limit-reached', outcome: { limit: hidden } })).toMatchObject({ ok: true, value: { outcome: { limit: hidden } } });
     expect(await chats.appendMessage(alice, chat.value.id, { role: 'person', parts: [{ type: 'text', text: 'x' }], outcome: { cut: 'length' } })).toEqual({ ok: false, error: 'bad-outcome' });
+  });
+
+  it('отправка взамен непринятого (6.48, Т07.50): прежняя пара не читается, но остаётся; ссылка на неё ведёт к новой; пересказ с ней удалён', async () => {
+    const memory = db.openMemory(journal, keys);
+    const make = async (): Promise<string> => {
+      const c = await chats.createChat(alice);
+      if (!c.ok) throw new Error(c.error);
+      return c.value.id;
+    };
+    const say = (text: string) => ({ role: 'person', parts: [{ type: 'text', text }] });
+    const refusedAnswer = (text: string) => ({ role: 'agent', parts: [{ type: 'text', text }], outcome: { notAccepted: [{ rule: 'not-read' }] } });
+    const stream = { role: 'agent', status: 'streaming', parts: [] };
+    const add = async (chatId: string, message: Parameters<typeof chats.appendMessage>[2]): Promise<string> => {
+      const r = await chats.appendMessage(alice, chatId, message);
+      if (!r.ok) throw new Error(r.error);
+      return r.value.id;
+    };
+    const replace = async (chatId: string, answerId: string, text: string, edited: boolean, agent: Parameters<typeof chats.appendMessage>[2] = stream) => {
+      const r = await chats.replaceLast(alice, chatId, { answerId, edited, person: say(text), agent });
+      if (!r.ok) throw new Error(r.error);
+      return r.value;
+    };
+    const texts = async (chatId: string, options = {}) => {
+      const r = await chats.readMessages(alice, chatId, options);
+      if (!r.ok) throw new Error(r.error);
+      return { list: r.value.messages.map((m) => [m.role, m.parts.map((p) => (p.type === 'text' ? p.text : p.type)).join(''), m.edited]), focus: r.value.focus };
+    };
+    const responder = { connectionId: null, provider: null, model: null };
+    const summary = async (chatId: string, uptoSeq: number) => memory.putSummary(alice, chatId, { uptoSeq, text: `до ${uptoSeq}`, responder });
+
+    const chatId = await make();
+    await add(chatId, say('начало'));
+    await add(chatId, { role: 'agent', parts: [{ type: 'text', text: 'ответ' }] });
+    const asked = await add(chatId, say('раз'));
+    const first = await add(chatId, refusedAnswer('плохо'));
+    expect(await summary(chatId, 4)).toMatchObject({ ok: true });
+
+    const second = await replace(chatId, first, 'два', true, refusedAnswer('опять плохо'));
+    expect([second.person.seq, second.agent.seq]).toEqual([5, 6]);
+    expect(await memory.getSummary(alice, chatId)).toEqual({ ok: true, value: null });
+    expect((await texts(chatId)).list).toEqual([['agent', 'опять плохо', null], ['person', 'два', true], ['agent', 'ответ', null], ['person', 'начало', null]]);
+    // Пересказ, начатый до замены, прежнюю пару не вернёт; сделанный после — на месте.
+    expect(await summary(chatId, 4)).toEqual({ ok: false, error: 'replaced' });
+    expect(await summary(chatId, 2)).toMatchObject({ ok: true });
+
+    // Заменили и вторую: обе прежние указывают на последнюю, пересказ без них остаётся.
+    const third = await replace(chatId, second.agent.id, 'два', false);
+    expect(await memory.getSummary(alice, chatId)).toMatchObject({ ok: true, value: { uptoSeq: 2 } });
+    for (const id of [asked, first, second.person.id, second.agent.id, third.person.id]) expect((await texts(chatId, { around: id })).focus).toBe(third.person.id);
+    expect((await texts(chatId, { after: 2 })).list).toEqual([['agent', '', null], ['person', 'два', false]]);
+    expect((await texts(chatId, { before: 7 })).list).toHaveLength(2);
+    const prior = await chats.replacedAnswers(alice, chatId, third.person.id);
+    expect(prior.ok ? prior.value.map((m) => m.id) : prior.error).toEqual([first, second.agent.id]);
+    // Сообщения остаются, и остановка сервера связи не теряет.
+    await chats.interruptStreaming();
+    expect(await chats.getMessage(alice, chatId, first)).toMatchObject({ ok: true, value: { parts: [{ text: 'плохо' }] } });
+    expect((await texts(chatId)).list[0]).toEqual(['agent', '', null]);
+    // Запись о чате для других чатов — тоже без заменённого.
+    await admin.query('DELETE FROM "chat_summary" WHERE "chatId" = $1', [chatId]);
+    const record = await memory.readRecord({ actor: alice, agentId: null, chatId } as unknown as Parameters<typeof memory.readRecord>[0], `chat:${chatId}`);
+    expect(record?.text).toContain('Person: два');
+    expect(record?.text).not.toMatch(/раз|плохо/);
+
+    // Заменить можно только последний ответ своего чата, и только парой «человек — агент». Отказ ничего не пишет.
+    const other = await make();
+    const bobs = { answerId: third.agent.id, edited: false, person: say('x'), agent: stream };
+    expect(await chats.replaceLast(alice, chatId, { ...bobs, answerId: first })).toEqual({ ok: false, error: 'not-last' });
+    expect(await chats.replaceLast(alice, chatId, { ...bobs, answerId: third.person.id })).toEqual({ ok: false, error: 'not-last' });
+    expect(await chats.replaceLast(alice, other, bobs)).toEqual({ ok: false, error: 'not-last' });
+    expect(await chats.replaceLast(alice, chatId, { ...bobs, agent: say('x') })).toEqual({ ok: false, error: 'bad-role' });
+    expect(await chats.replaceLast(bob, chatId, bobs)).toMatchObject({ ok: false });
+    expect((await texts(chatId)).list).toHaveLength(4);
+    expect((await texts(other)).list).toHaveLength(0);
+  });
+
+  it('агент шёл по пунктам сам (6.59, Т07.49): признак хранится с начала ответа; взамен последнего ответа меняется только он', async () => {
+    const memory = db.openMemory(journal, keys);
+    const c = await chats.createChat(alice);
+    if (!c.ok) throw new Error(c.error);
+    const chatId = c.value.id;
+    const add = async (message: Parameters<typeof chats.appendMessage>[2]): Promise<string> => {
+      const r = await chats.appendMessage(alice, chatId, message);
+      if (!r.ok) throw new Error(r.error);
+      return r.value.id;
+    };
+    const part = (text: string) => [{ type: 'text', text }];
+    const stream = { role: 'agent', status: 'streaming', parts: [] };
+    const feed = async () => {
+      const r = await chats.readMessages(alice, chatId);
+      if (!r.ok) throw new Error(r.error);
+      return r.value.messages.map((m) => [m.parts.map((p) => (p.type === 'text' ? p.text : p.type)).join(''), m.status, m.continued]).reverse();
+    };
+    // У сообщения человека признака нет, даже если его прислали.
+    await add({ role: 'person', parts: part('ок'), continued: true });
+    await add({ role: 'agent', parts: part('раз') });
+    const second = await add({ ...stream, continued: true });
+    expect(await feed()).toEqual([['ок', 'done', false], ['раз', 'done', false], ['', 'streaming', true]]);
+    // Остановка сервера: признак остаётся.
+    await chats.interruptStreaming();
+    expect((await feed())[2]).toEqual(['', 'error', true]);
+
+    const responder = { connectionId: null, provider: null, model: null };
+    expect(await memory.putSummary(alice, chatId, { uptoSeq: 2, text: 'до 2', responder })).toMatchObject({ ok: true });
+    const r = await chats.replaceLast(alice, chatId, { answerId: second, edited: true, person: { role: 'person', parts: part('иначе') }, agent: { role: 'agent', parts: part('два') } });
+    if (!r.ok) throw new Error(r.error);
+    expect(await feed()).toEqual([['ок', 'done', false], ['раз', 'done', false], ['иначе', 'done', false], ['два', 'done', false]]);
+    // Пересказ принятого не тронут.
+    expect(await memory.getSummary(alice, chatId)).toMatchObject({ ok: true, value: { uptoSeq: 2 } });
+    const prior = await chats.replacedAnswers(alice, chatId, r.value.person.id);
+    expect(prior.ok ? prior.value.map((m) => m.id) : prior.error).toEqual([second]);
+  });
+
+  it('ждущие сообщения (6.63, Т05.45): до ухода их нет в чате и чужому не видно; уходят разом с теми же id; пределы; в личном — шифротекст', async () => {
+    const c = await chats.createChat(alice);
+    if (!c.ok) throw new Error(c.error);
+    const chatId = c.value.id;
+    const part = (text: string) => [{ type: 'text', text }];
+    const keep = async (text: string, who = alice): Promise<string> => {
+      const r = await chats.addWaiting(who, chatId, part(text));
+      if (!r.ok) throw new Error(r.error);
+      return r.value.id;
+    };
+    const list = async (who = alice) => {
+      const r = await chats.listWaiting(who, chatId);
+      return r.ok ? r.value.map((m) => [m.id, m.parts.map((p) => (p.type === 'text' ? p.text : p.type)).join(''), m.problem]) : r.error;
+    };
+    const feed = async () => {
+      const r = await chats.readMessages(alice, chatId);
+      if (!r.ok) throw new Error(r.error);
+      return r.value.messages.map((m) => [m.seq, m.id, m.role, m.parts.map((p) => (p.type === 'text' ? p.text : p.type)).join('')]).reverse();
+    };
+    const mine = async () => (await chats.waitingPeople()).filter((w) => w.chatId === chatId);
+    const stream = { role: 'agent', status: 'streaming', parts: [] };
+    await chats.appendMessage(alice, chatId, { role: 'person', parts: part('вопрос') });
+    const [a, b, d] = [await keep(`первое ${MARKER}`), await keep('второе'), await keep('третье')];
+    expect(await feed()).toHaveLength(1);
+    expect(await list()).toEqual([[a, `первое ${MARKER}`, null], [b, 'второе', null], [d, 'третье', null]]);
+    const raw = await admin.query<{ t: string }>(`SELECT row_to_json(x)::text || convert_from("sealed", 'UTF8') AS t FROM "chat_waiting" x`);
+    expect(raw.rows).toHaveLength(3);
+    expect(raw.rows.map((x) => x.t).join()).not.toContain(MARKER);
+    // Чужой: ни прочитать, ни убрать, ни отправить, ни положить своё.
+    for (const who of [bob, master]) {
+      expect(await list(who)).toBe('not-found');
+      expect(await chats.removeWaiting(who, chatId, a)).toEqual({ ok: false, error: 'not-found' });
+      expect(await chats.addWaiting(who, chatId, part('x'))).toEqual({ ok: false, error: 'not-found' });
+      expect(await chats.sendWaiting(who, chatId, { ids: [a], agent: stream })).toEqual({ ok: false, error: 'not-found' });
+    }
+    expect(await mine()).toEqual([{ chatId, person: { id: alice.id, email: alice.email } }]);
+
+    expect(await chats.removeWaiting(alice, chatId, b)).toMatchObject({ ok: true, value: { id: b, parts: part('второе') } });
+    expect(await chats.removeWaiting(alice, chatId, b)).toEqual({ ok: false, error: 'not-found' });
+    // Собрали на снятое — ничего не записано.
+    expect(await chats.sendWaiting(alice, chatId, { ids: [a, b, d], agent: stream })).toEqual({ ok: false, error: 'waiting-changed' });
+    expect(await feed()).toHaveLength(1);
+
+    const first = await chats.sendWaiting(alice, chatId, { ids: [a, d], agent: stream });
+    if (!first.ok) throw new Error(first.error);
+    expect(first.value).toEqual({ person: { id: d, seq: 3 }, agent: { id: expect.any(String), seq: 4 } });
+    expect((await feed()).slice(1)).toEqual([[2, a, 'person', `первое ${MARKER}`], [3, d, 'person', 'третье'], [4, first.value.agent.id, 'agent', '']]);
+    expect([await list(), await mine()]).toEqual([[], []]);
+    // Ушло один раз, сколько ни повторяй.
+    expect(await chats.sendWaiting(alice, chatId, { ids: [a, d], agent: stream })).toEqual({ ok: false, error: 'waiting-changed' });
+    expect(await chats.getMessage(alice, chatId, a)).toMatchObject({ ok: true, value: { authorId: alice.id, status: 'done' } });
+
+    // Вместе со следующим сообщением: последнее — новое. С причиной само не уходит.
+    const e = await keep('ждало');
+    await chats.setWaitingProblem(alice, chatId, 'no-model');
+    expect([await list(), await mine()]).toEqual([[[e, 'ждало', 'no-model']], []]);
+    const more = await chats.sendWaiting(alice, chatId, { ids: [e], person: { role: 'person', parts: part('новое') }, agent: stream });
+    if (!more.ok) throw new Error(more.error);
+    expect((await feed()).slice(4).map((m) => m[3])).toEqual(['ждало', 'новое', '']);
+    expect(more.value.person.seq).toBe(6);
+
+    // Вещь, о которой писали (5.10): хранится; удалили её — сообщение ждёт дальше без неё.
+    const thing = await chats.createChat(alice);
+    if (!thing.ok) throw new Error(thing.error);
+    const about = await chats.addWaiting(alice, chatId, part('о ней'), thing.value.id);
+    if (!about.ok) throw new Error(about.error);
+    const aboutOf = async () => ((r) => (r.ok ? r.value.map((m) => m.aboutId) : r.error))(await chats.listWaiting(alice, chatId));
+    expect(await aboutOf()).toEqual([thing.value.id]);
+    await admin.query('DELETE FROM "chat" WHERE "id" = $1', [thing.value.id]);
+    await admin.query('DELETE FROM "thing" WHERE "id" = $1', [thing.value.id]);
+    expect(await aboutOf()).toEqual([null]);
+    await chats.removeWaiting(alice, chatId, about.value.id);
+
+    // Пределы: знаки на все вместе; одиннадцатое.
+    await keep('x'.repeat(WAITING_LIMITS.chars - 5));
+    expect(await chats.addWaiting(alice, chatId, part('123456'))).toEqual({ ok: false, error: 'too-many-waiting' });
+    const many = await Promise.all(Array.from({ length: 12 }, () => chats.addWaiting(alice, chatId, [{ type: 'file', fileId: alice.id, name: 'a', mime: 'text/plain', sizeBytes: 1 }])));
+    expect(many.filter((r) => r.ok)).toHaveLength(WAITING_LIMITS.count - 1);
+    // Чат удалён — ждущих нет.
+    await admin.query('DELETE FROM "chat" WHERE "id" = $1', [chatId]);
+    expect((await admin.query('SELECT 1 FROM "chat_waiting" WHERE "chatId" = $1', [chatId])).rowCount).toBe(0);
   });
 
   it('агенты 3.14: хранилище заперто — агента с подсказкой не создать (ничего не записано), подсказку не прочитать; список работает', async () => {

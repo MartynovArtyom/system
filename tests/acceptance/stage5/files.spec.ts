@@ -6,7 +6,9 @@ import { baseUrl, ensureInstalled } from '../stage1/support/install';
 import { invitedPerson, masterPage, signInAsInvitedUser } from '../stage1/support/people';
 import { JOURNAL_API, THINGS_API } from '../stage2/support/paths';
 import { createChatApi, ensurePersonalKey, json, parse } from '../stage3/support/llm';
-import { fileApi, fileContentApi, readContent, uploadFile, uploadOk, type FileCard } from './support/files';
+import { NOTIFICATIONS_API } from '../stage3/support/paths';
+import { fileApi, fileContentApi, readContent, uploadFile, uploadOk, uploadToBase, type FileCard, type Uploaded } from './support/files';
+import { cleanDocx, disguisedProgram, eicar, macroDocx } from './support/threats';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -69,7 +71,7 @@ async function expectNoFile(page: Page, file: { id: string; name: string }, who:
   expect(list.text.includes(file.name), `${who}: имя закрытого файла есть в ответе списка`).toBe(false);
 }
 
-test('Т16.03, Т16.09, Т16.11, Т04.05: файл, загруженный в чат, сразу в базе — с автором, источником, датой и чатом; находится по имени вне чата и скачивается теми же байтами', async ({ browser, page }) => {
+test('Т16.03, Т16.09, Т16.11, Т04.05, Т17.14: файл, загруженный в чат, сразу в базе у автора, готов после обработки — с автором, источником, датой и чатом; находится по имени вне чата и скачивается теми же байтами', async ({ browser, page }) => {
   const master = await people(browser, page);
   try {
     const author = await myId(page);
@@ -83,13 +85,14 @@ test('Т16.03, Т16.09, Т16.11, Т04.05: файл, загруженный в ч
     expect(file.name, 'имя файла изменилось').toBe(name);
     expect(file.sizeBytes, 'размер не равен числу загруженных байт').toBe(bytes.length);
     expect(file.mime, 'тип простого текста определён неверно').toMatch(/^text\/plain\b/);
-    expect(file.state, 'загруженный файл не готов').toBe('ready');
+    // С 5.8 (#265, 7947538156, п. 3) файл сначала обрабатывается; автор работает с ним, не дожидаясь.
+    expect(file.state, 'загруженный файл не в обработке').toBe('processing');
 
     // Сразу, без ожидания: карточка, список вещей и содержимое.
     const got = await browserFetch(page, fileApi(file.id));
     expect(got.status, `карточка файла не открылась (${got.text.slice(0, 200)})`).toBe(200);
     const card = parse<FileCard>(got);
-    expect(card, 'карточка не совпадает с ответом на загрузку').toMatchObject(file);
+    expect({ ...card, state: file.state }, 'карточка не совпадает с ответом на загрузку').toMatchObject(file);
     expect(card.authorId, 'автор файла — не тот, кто загрузил').toBe(author);
     expect(card.source, 'источник файла — не загрузка в чат').toBe('chat-upload');
     expect(card.chatId, 'место рождения файла — не этот чат').toBe(chatId);
@@ -104,6 +107,7 @@ test('Т16.03, Т16.09, Т16.11, Т04.05: файл, загруженный в ч
     const content = await readContent(page, file.id);
     expect(content.status, 'файл не скачивается').toBe(200);
     expect(content.bytes.equals(bytes), 'скачанные байты отличаются от загруженных').toBe(true);
+    await settled(page, file.id, 'ready');
   } finally {
     await master.context.close();
   }
@@ -191,6 +195,16 @@ test('Т04.05: файл смотрят вне чата — картинка, PDF
   }
 });
 
+/** Дождаться конца обработки файла: 'ready' — годен, 'failed' — «файл не загрузился». */
+async function settled(page: Page, id: string, state: 'ready' | 'failed'): Promise<BrowserResponse> {
+  let last: BrowserResponse | undefined;
+  await expect
+    .poll(async () => parse<FileCard>((last = await browserFetch(page, fileApi(id)))).state, { message: `файл не дошёл до состояния ${state}`, timeout: 60_000, intervals: [500] })
+    .not.toBe('processing');
+  expect(parse<FileCard>(last!).state, 'обработка кончилась не тем состоянием').toBe(state);
+  return last!;
+}
+
 type FileEntry = {
   id?: string;
   action?: string;
@@ -233,6 +247,119 @@ test('Т16.11, Т16.13: удалённый автором файл пропад�
       expect(entry.place, `${action}: место записи — не закрытый чат`).toEqual({ open: false });
       expect(JSON.stringify(entry).includes(name), `${action}: в журнале имя личного файла`).toBe(false);
     }
+  } finally {
+    await master.context.close();
+  }
+});
+
+// --- Проверка загружаемых файлов (5.8) ---
+// Договор — #265, 7947521175; решение тимлида 7947538156. Объём — #252, 7947538523. Чаты только личные, поэтому и файлы
+// из них личные: имени в уведомлении и журнале нет. Роль с опцией securityNotices, недоступная проверка, карантин на
+// диске и файлы, загруженные до 5.8, — тесты разработчика.
+
+type Notice = { id: string; code?: string; params?: Record<string, unknown> };
+
+async function systemNotices(page: Page): Promise<Notice[]> {
+  const res = await browserFetch(page, `${NOTIFICATIONS_API}?kind=system&limit=100`);
+  expect(res.status, `уведомления не читаются (${res.text.slice(0, 200)})`).toBe(200);
+  return parse<{ notifications: Notice[] }>(res).notifications;
+}
+
+/** Слова, по которым рядовой человек узнал бы о проверке (Т17.08, Т17.24). */
+const TELLS = /virus|вірус|вирус|malware|threat|загроз|угроз|macro|макрос|quarantin|карантин|checking|scan|security|безпек|безопасн|blocked|заблок|перевірк|проверк/i;
+
+test('Т17.22, Т17.02, Т17.14, Т17.24: программа под видом документа, документ с макросом и файл с сигнатурой вируса не проходят — другие их не видят, автору только «не загрузился», Мастеру уведомление и запись в журнале без имени файла', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  const master = await people(browser, page);
+  try {
+    const { email } = await invitedPerson(browser);
+    const author = await myId(page);
+    const chatId = await createChatApi(page);
+    for (const [threat, ext, bytes] of [
+      ['program', 'pdf', disguisedProgram()],
+      ['macro', 'docx', macroDocx()],
+      ['virus', 'txt', eicar()],
+    ] as const) {
+      const seen = new Set((await systemNotices(master.page)).map((n) => n.id));
+      const secret = `Особое ${rand()}`;
+      const file = await uploadOk(page, chatId, `${secret}.${ext}`, bytes);
+      expect(file.state, `${threat}: загрузка сразу выдала итог`).toBe('processing');
+      await expectNoFile(master.page, file, `Мастер (${threat}, в обработке)`);
+
+      const card = await settled(page, file.id, 'failed');
+      await expectNoFile(master.page, file, `Мастер (${threat}, пойман)`);
+      for (const view of [false, true]) expect((await readContent(page, file.id, view)).status, `${threat}: байты пойманного файла отданы автору`).toBe(404);
+      const list = await found(page, secret);
+      // Тип файла — его свойство, а не слово о проверке.
+      for (const [what, text] of [['карточка', card.text], ['список', list.text]] as const) {
+        expect(text.replaceAll(file.mime, '').match(TELLS)?.[0], `${threat}: ${what} автора выдаёт проверку`).toBeUndefined();
+      }
+
+      let notice: Notice | undefined;
+      await expect
+        .poll(async () => (notice = (await systemNotices(master.page)).find((n) => !seen.has(n.id) && n.code === 'security.file-blocked' && n.params?.['threat'] === threat && n.params?.['personId'] === author)), {
+          message: `${threat}: Мастеру не пришло уведомление`,
+          timeout: 15_000,
+        })
+        .toBeTruthy();
+      expect(notice?.params, `${threat}: в уведомлении не те сведения`).toMatchObject({ personId: author, email, threat, mime: file.mime, sizeBytes: bytes.length, personal: true });
+      expect(Number.isNaN(Date.parse(String(notice?.params?.['at']))), `${threat}: в уведомлении нет времени`).toBe(false);
+      for (const trace of [secret, chatId]) expect(JSON.stringify(notice).includes(trace), `${threat}: в уведомлении имя или чат личного файла`).toBe(false);
+
+      const entries = await entriesOf(master.page, 'file.blocked', file.id);
+      expect(entries.length, `${threat}: в журнале не одна запись о случае`).toBe(1);
+      expect(entries[0]!.who, `${threat}: в записи не тот человек`).toBe(email);
+      expect(JSON.stringify(entries[0]).includes(threat), `${threat}: в записи нет вида угрозы`).toBe(true);
+      expect(JSON.stringify(entries[0]).includes(secret), `${threat}: в журнале имя личного файла`).toBe(false);
+    }
+    expect((await systemNotices(page)).filter((n) => n.code?.startsWith('security.')), 'загрузившему пришло уведомление безопасности').toEqual([]);
+    expect((await browserFetch(page, '/api/me')).status, 'загрузившего выкинули из Системы').toBe(200);
+    expect((await uploadFile(page, chatId, `После ${rand()}.txt`, Buffer.from('чистый текст', 'utf8'))).status, 'после пойманного файла загрузка закрыта').toBe(201);
+  } finally {
+    await master.context.close();
+  }
+});
+
+test('Т17.14, Т17.22: чистый файл проходит обработку сам — автор читает его, не дожидаясь, байты те же, уведомления о нём нет', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  const master = await people(browser, page);
+  try {
+    const author = await myId(page);
+    const seen = new Set((await systemNotices(master.page)).map((n) => n.id));
+    const chatId = await createChatApi(page);
+    for (const [ext, bytes] of [['docx', cleanDocx()], ['pdf', PDF], ['png', PNG]] as const) {
+      const file = await uploadOk(page, chatId, `Чистый ${rand()}.${ext}`, bytes);
+      expect(file.state, `.${ext}: файл не в обработке сразу после загрузки`).toBe('processing');
+      expect((await readContent(page, file.id)).bytes.equals(bytes), `.${ext}: пока файл в обработке, автор его не читает`).toBe(true);
+      await settled(page, file.id, 'ready');
+      expect((await readContent(page, file.id)).bytes.equals(bytes), `.${ext}: после обработки байты другие`).toBe(true);
+    }
+    const about = (await systemNotices(master.page)).filter((n) => !seen.has(n.id) && n.code === 'security.file-blocked' && n.params?.['personId'] === author);
+    expect(about, 'о чистом файле пришло уведомление').toEqual([]);
+  } finally {
+    await master.context.close();
+  }
+});
+
+// Обычный (не личный) файл до 5.6 получить нельзя: любой чат личный. Поэтому этот вид уведомления — под пометкой «5.6».
+test('Т17.22, Т17.19: пойманный файл, загруженный прямо в базу, не личный — Мастер видит в уведомлении и в журнале его имя; в базе его не находят', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  const master = await people(browser, page);
+  try {
+    const name = `Обычный ${rand()}.txt`;
+    const author = await myId(master.page);
+    const file = parse<Uploaded>(await uploadToBase(master.page, name, eicar()));
+    await settled(master.page, file.id, 'failed');
+    let notice: Notice | undefined;
+    await expect
+      .poll(async () => (notice = (await systemNotices(master.page)).find((n) => n.code === 'security.file-blocked' && n.params?.['name'] === name)), { message: 'нет уведомления с именем файла', timeout: 15_000 })
+      .toBeTruthy();
+    expect(notice?.params, 'в уведомлении не те сведения').toMatchObject({ personId: author, threat: 'virus', personal: false, name, sizeBytes: eicar().length });
+    const entries = await entriesOf(master.page, 'file.blocked', file.id);
+    expect(entries.length, 'в журнале не одна запись о случае').toBe(1);
+    expect(JSON.stringify(entries[0]).includes(name), 'в журнале нет имени обычного файла').toBe(true);
+    await expectNoFile(page, file, 'другой человек');
+    expect((await found(page, name)).items, 'пойманный файл находит другой человек').toEqual([]);
   } finally {
     await master.context.close();
   }

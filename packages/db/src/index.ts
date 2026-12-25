@@ -12,10 +12,14 @@ import { createAppearance, type AppearanceRepository } from './appearance.js';
 import { createThings, type Things } from './things.js';
 import { createRoles, type Roles } from './roles.js';
 import { createAccessRequests, type AccessRequests } from './access-requests.js';
-import { createChats, openTranscripts, type Chats } from './chats.js';
+import { createChats, openPlaces, type Chats } from './chats.js';
 import { createMemory, type Memory } from './memory.js';
+import { createPersonSkills, type PersonSkills } from './person-skills.js';
+import { createSkillUse, type SkillUse } from './skill-use.js';
+import { createTasks, type Tasks } from './tasks.js';
 import { createNotifications, type Notifications } from './notifications.js';
 import { createFiles, listFileIds, type Files } from './files.js';
+import { createBase, type Base } from './base.js';
 import { createPersonalKeys, type PersonalKeys, type PersonalKeysOptions } from './personal-key.js';
 export {
   KEY_TROUBLES,
@@ -56,7 +60,10 @@ export {
   type SharePerson,
   type ShareReport,
   type SpendGate,
+  type OpenSpend,
   type SpendInput,
+  type SpendLeftover,
+  type SpendRecovery,
 } from './llm-connections.js';
 export {
   LIMIT_PERIODS,
@@ -82,9 +89,45 @@ export {
 } from './llm-spend.js';
 import { createLlmPrices, type LlmPrices } from './llm-spend.js';
 import { createBackups, type Backups, type PgTools } from './backups.js';
-import { createLlmConnections, type LlmConnections } from './llm-connections.js';
+import { createAgentBase, type AgentBase } from './agent-base.js';
+import { createPersonalChats, type PersonalChats } from './personal-chats.js';
+import { createPersonalFiles, type PersonalFiles } from './personal-files.js';
+import { createThingProperties, type ThingPropertiesStore } from './thing-properties.js';
+import { createThingTypes, type ThingTypes } from './types.js';
+import { createSkills, type Skills } from './skills.js';
+import { createLlmConnections, createSpendRecovery, type LlmConnections, type SpendRecovery } from './llm-connections.js';
 import { QUEUE_MIGRATIONS_DIR, createJobQueue, migrateQueue, queueMigrated, type JobQueue, type JobQueueOptions } from './queue.js';
 
+export {
+  CATEGORY_PROPOSAL_LIMITS,
+  type CategoryProposal,
+  type CategoryProposalFailure,
+  type CategoryProposalResult,
+  type CategoryProposalSource,
+  type CategoryProposalState,
+  type ChangedCircle,
+  type CircleChange,
+  type Seen,
+  type ThingProperties,
+  type ThingPropertiesStore,
+} from './thing-properties.js';
+export {
+  SKILL_LIMITS,
+  type NewSkill,
+  type Skill,
+  type SkillError,
+  type SkillFailure,
+  type SkillItem,
+  type SkillPage,
+  type SkillPatch,
+  type SkillQuery,
+  type SkillResult,
+  type SkillVersion,
+  type SkillVersionItem,
+  type SkillVersionPage,
+  type Skills,
+} from './skills.js';
+export { type LineChange } from './line-diff.js';
 export { databaseConfigFromEnv, type DatabaseConfig } from './config.js';
 export {
   AUTH_BASE_PATH,
@@ -194,6 +237,7 @@ export {
   type SystemMarks,
   type Thing,
   type ThingError,
+  type ThingFailure,
   type ThingKind,
   type ThingListItem,
   type ThingPatch,
@@ -230,6 +274,8 @@ export {
 } from './categories.js';
 export { MAX_ROLE_NAME, type BuiltinRole, type PersonRights, type Role, type RoleError, type RoleResult, type RoleRights, type Roles } from './roles.js';
 export {
+  OPEN_SCOPES,
+  type OpenScope,
   DEFAULT_AGENT_NAME,
   MAX_AGENT_PROMPT,
   MAX_PAGE as MAX_CHAT_PAGE,
@@ -253,8 +299,13 @@ export {
   type FilePart,
   type MessageErrorReason,
   type MessagePage,
+  type ClosedView,
   type MessagePart,
   type MessagePatch,
+  type MessageRef,
+  type Replacement,
+  WAITING_LIMITS,
+  type WaitingMessage,
   type MessageRole,
   FILE_UNREAD_REASONS,
   type FileUnread,
@@ -262,6 +313,7 @@ export {
   type MessageCut,
   type MessageLimit,
   type MessageOutcome,
+  type NotAccepted,
   type MessageStatus,
   type ModelChoiceInput,
   type ModelProvider,
@@ -275,6 +327,9 @@ export {
   FILE_LIMITS,
   FILE_SOURCES,
   FILE_STATES,
+  FILE_THREATS,
+  ORIGIN_ANSWERS,
+  type OriginAnswer,
   SEALED_FILE_NAME,
   cleanFileName,
   type FileAccess,
@@ -282,10 +337,63 @@ export {
   type FileResult,
   type FileSource,
   type FileState,
+  type FileText,
+  type FileThreat,
+  type FileToCheck,
   type Files,
   type StoredFile,
+  type UncheckedFile,
+  type UploadPlace,
   type UploadTicket,
 } from './files.js';
+export {
+  BASE_LIMITS,
+  FILE_TEXT_STATES,
+  MESSAGE_TYPE,
+  type Base,
+  type BaseCard,
+  type BaseClosedItem,
+  type BaseItem,
+  type BaseMessageItem,
+  type BasePage,
+  type BaseQuery,
+  type BaseResult,
+  type FileTextState,
+  type PersonalScan,
+  type TextSource,
+} from './base.js';
+export { NO_TEXT_REASONS, TEXT_VIEW, type FileTextInfo, type NoTextReason } from './file-text.js';
+export {
+  FILE_TYPES,
+  SUBTYPE_LANGUAGES,
+  SUBTYPE_LIMITS,
+  isFileType,
+  type FileType,
+  type Subtype,
+  type SubtypeFailure,
+  type SubtypeLanguage,
+  type SubtypeResult,
+  type ThingTypes,
+} from './types.js';
+export {
+  PROPOSAL_LIMITS,
+  type AgentBase,
+  type AgentPlace,
+  type AgentThing,
+  type AnswerError,
+  type AnswerResult,
+  type Audience,
+  type CopyBytes,
+  type Proposal,
+  type ProposalAnswer,
+  type ProposalKind,
+  type ProposalState,
+  type ProposeError,
+  type ProposeResult,
+} from './agent-base.js';
+export type { CategoryPath } from './circle.js';
+export { OPENING_HISTORIES, type OpeningHistory, type OpeningNotice, type PersonalChatFailure, type PersonalChatResult, type PersonalChats } from './personal-chats.js';
+export { type FileOpeningNotice, type PersonalFileFailure, type PersonalFileResult, type PersonalFiles } from './personal-files.js';
 export {
   MEMORY_FORMAT_VERSION,
   MEMORY_LIMITS,
@@ -296,11 +404,34 @@ export {
   type MemoryError,
   type MemoryReader,
   type ReadableFile,
+  type ReadableText,
   type MemoryRecord,
   type MemoryRef,
   type MemoryResult,
 } from './memory.js';
-export type { AnswerSource, SourceVia } from './answer-sources.js';
+export { HIDE_ANSWERS, personalFileFrom, type AnswerRequest, type AnswerSource, type Forbidden, type HideAnswers, type SourceVia } from './answer-sources.js';
+export { describeRead, isRead, mergeRead, UNSTATED_IS_WHOLE, type FileRead, type ReadNeed } from './task-reading.js';
+export { EDITABLE, EditMalformed, editReason, editToChanges, viewTask, type EditReason, type TaskReader, type TaskView } from './task-view.js';
+export {
+  OWN_SKILL_STATES,
+  PERSON_SKILL_LIMITS,
+  type OwnSkill,
+  type OwnSkills,
+  type OwnSkillsResult,
+  type OwnSkillSource,
+  type OwnSkillState,
+  type PersonSkills,
+  type ShownStop,
+  type SkillLens,
+  type SkillMark,
+  type SkillStop,
+  type SkillStopSource,
+  type SkillStopState,
+} from './person-skills.js';
+export { countWords } from './words.js';
+export { SKILL_USE_LIMITS, SKILL_WAYS, type NodeSkillUse, type PlacedSkills, type PutSkill, type ShownSkill, type SkillOffer, type SkillTaker, type SkillUse, type SkillWay, type TakenSkill, type TakeSkill } from './skill-use.js';
+export { FINISHED_PAGE, TASK_FORMAT_VERSION, type FinishedTasks, type ChatTask, type TaskChange, type TaskChangeResult, type TaskEditResult, type Tasks, type TasksView } from './tasks.js';
+export { acceptClosed, applyTaskChanges, closedItem, DEFAULT_DONE_WHEN, doneItems, currentPath, duringAnswer, mayAct, namedTasks, parseTaskRef, samePlan, TASK_LIMITS, TASK_STATUSES, TaskRefused, unreadMaterials, untilAccepted, withRead, writingsOf, bindSkill, skillsAtWork, type PersonField, type TaskField, type TaskRead, type TaskDoc, type TaskItem, type TaskRefusal, type TaskStatus, type TaskWriting, type NodeSkill } from './task-rules.js';
 export {
   createPersonalKeys,
   PersonalClosedError,
@@ -446,10 +577,30 @@ export interface Database {
   openChats(journal: Journal, keys?: PersonalKeys): Chats;
   /** Память чата (3.13): пересказы, кандидаты индекса, записи для инструмента. */
   openMemory(journal: Journal, keys?: PersonalKeys): Memory;
+  /** Узлы задач в чатах (карточка 6.43); keys — содержимое у личных чатов. */
+  openTasks(journal: Journal, keys?: PersonalKeys): Tasks;
+  /** Скиллы в ответах агента (карточка 6.51): что предложить, отдать текст и записать, показать под ответом. */
+  openSkillUse(journal: Journal): SkillUse;
+  /** Отметки «всегда» и снятые человеком скиллы (карточка 6.61). */
+  openPersonSkills(journal: Journal): PersonSkills;
   /** Уведомления и непрочитанное (карточка 4.1); keys — только названия личных чатов в списке. */
   openNotifications(journal: Journal, keys?: PersonalKeys): Notifications;
   /** Файлы (карточка 5.2): запись, право, ключ байтов, журнал. Байты — у сервера. */
   openFiles(journal: Journal, keys?: PersonalKeys): Files;
+  /** База знаний (карточка 5.6): список, поиск по словам, карточка, текст файлов. keys — для своего личного. */
+  openBase(keys?: PersonalKeys): Base;
+  /** Типы и подтипы вещей (карточка 5.10): читают все, список правит Мастер. */
+  openThingTypes(journal: Journal): ThingTypes;
+  /** Агент и база (карточка 5.10): предложения агента, ответ человека, тип по просьбе. keys — для своих личных файлов. */
+  openAgentBase(journal: Journal, keys?: PersonalKeys): AgentBase;
+  /** Свойства вещи и предложения категорий (карточка 5.14). */
+  openThingProperties(journal: Journal, keys?: PersonalKeys): ThingPropertiesStore;
+  /** Скиллы (карточки 6.1 и 6.3): создать, открыть, исправить, версии и откат. */
+  openSkills(journal: Journal): Skills;
+  /** Открыть личный чат с подтверждением и вернуть «личное» (карточка 5.15). */
+  openPersonalChats(journal: Journal, keys?: PersonalKeys): PersonalChats;
+  /** Поделиться личным файлом с подтверждением и вернуть «личное» (карточка 5.26). */
+  openPersonalFiles(journal: Journal, keys?: PersonalKeys): PersonalFiles;
   /** id всех файлов без журнала и ключей: команде restore, чтобы донести недостающие байты. */
   fileIds(): Promise<string[]>;
   /**
@@ -457,6 +608,8 @@ export interface Database {
    * через хранилище keys (undefined — хранилище не настроено, шифрование отвечает KeysUnavailableError).
    */
   openLlmConnections(journal: Journal, keys: PersonalKeys | undefined): LlmConnections;
+  /** Расход, оборванный падением сервера (3.36): отметки всех людей, только для подъёма. */
+  openSpendRecovery(): SpendRecovery;
   /** Таблица цен моделей (карточка 3.9, Т02.40): читают все, правит Мастер (право «Система»). */
   openLlmPrices(journal: Journal): LlmPrices;
   /** Закрыть соединения. */
@@ -576,7 +729,7 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
     openJournal(journalOptions = {}) {
       // Место записи открывается по правилу чтения переписки (3.16, договор #229).
-      return openJournalStore(config, pool, isMasterViewer, journalOptions, log, (viewer, chatIds) => openTranscripts(pool, viewer.id, chatIds));
+      return openJournalStore(config, pool, isMasterViewer, journalOptions, log, (viewer, places) => openPlaces(pool, viewer.id, places));
     },
 
     openAuth(journal) {
@@ -619,6 +772,10 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
       return createLlmConnections(pool, journal, keys);
     },
 
+    openSpendRecovery() {
+      return createSpendRecovery(pool);
+    },
+
     openLlmPrices(journal) {
       return createLlmPrices(pool, journal);
     },
@@ -629,12 +786,50 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
     openMemory(journal, keys) {
       return createMemory(pool, journal, keys);
     },
+    openTasks(journal, keys) {
+      return createTasks(pool, journal, keys);
+    },
+    openPersonSkills(journal) {
+      return createPersonSkills(pool, journal);
+    },
+    openSkillUse(journal) {
+      return createSkillUse(pool, journal);
+    },
     openNotifications(journal, keys) {
       return createNotifications(pool, journal, keys);
     },
     openFiles(journal, keys) {
       return createFiles(pool, journal, keys);
     },
+
+    openBase(keys) {
+      return createBase(pool, keys);
+    },
+
+    openThingTypes(journal) {
+      return createThingTypes(pool, journal);
+    },
+
+    openPersonalChats(journal, keys) {
+      return createPersonalChats(pool, journal, keys);
+    },
+
+    openPersonalFiles(journal, keys) {
+      return createPersonalFiles(pool, journal, keys);
+    },
+
+    openThingProperties(journal, keys) {
+      return createThingProperties(pool, journal, createThings(pool, journal, keys));
+    },
+
+    openAgentBase(journal, keys) {
+      return createAgentBase(pool, journal, createThings(pool, journal, keys), keys);
+    },
+
+    openSkills(journal) {
+      return createSkills(pool, createThings(pool, journal));
+    },
+
     fileIds() {
       return listFileIds(pool);
     },

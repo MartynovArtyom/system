@@ -4,7 +4,7 @@
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, join, normalize, sep } from 'node:path';
-import { type AccessRequests, AUTH_BASE_PATH, INSTALL_PENDING_TTL_MS, LOGIN_PROVIDERS, SOCIAL_CALLBACK, SOCIAL_ERROR_CALLBACK, type Auth, type LoginProvider, type People, type Roles, type SignInLimitKind, type Things } from '@system/db';
+import { AUTH_BASE_PATH, INSTALL_PENDING_TTL_MS, LOGIN_PROVIDERS, SOCIAL_CALLBACK, SOCIAL_ERROR_CALLBACK, type AccessRequests, type Auth, type LoginProvider, type People, type Roles, type SignInLimitKind, type Skills, type ThingPropertiesStore, type Things, type PersonalChats, type PersonalFiles, type PersonSkills } from '@system/db';
 import {
   clientIp,
   HttpError,
@@ -19,6 +19,7 @@ import {
   readBody,
 } from './http.js';
 import { createPeopleRoutes, INVITE_PAGE_PREFIX, isPeoplePath, type SendInviteMail } from './people.js';
+import { createSkillRoutes, isSkillsPath } from './skills.js';
 import { createThingRoutes, isThingsPath } from './things.js';
 import { createCategoryRoutes, isCategoriesPath } from './categories.js';
 import { createAccessRequestRoutes, isAccessRequestsPath } from './access-requests.js';
@@ -74,6 +75,16 @@ export interface RoutesOptions {
   readonly roles?: Roles;
   /** Запросы доступа к вещам (карточка 5.5). */
   readonly accessRequests?: AccessRequests;
+  /** Свойства вещи и предложения категорий (карточка 5.14). */
+  readonly thingProperties?: ThingPropertiesStore;
+  /** Скиллы (карточка 6.1). */
+  readonly skills?: Skills;
+  /** Личный чат: открыть с подтверждением и вернуть «личное» (карточка 5.15). */
+  readonly personalChats?: PersonalChats;
+  /** Личный файл: поделиться с подтверждением и вернуть «личное» (карточка 5.26). */
+  readonly personalFiles?: PersonalFiles;
+  /** Отметки «всегда» (6.61). */
+  readonly personSkills?: PersonSkills;
   /** Отправка письма; подменяется только в тестах. */
   readonly send?: SendInviteMail;
   /** Папка собранного интерфейса (apps/web/dist): index.html и assets/. */
@@ -138,8 +149,17 @@ export function createRoutes(options: RoutesOptions): Routes {
     auth,
     ...(options.things ? { things: options.things } : {}),
     ...(options.accessRequests ? { requests: options.accessRequests } : {}),
+    ...(options.thingProperties ? { properties: options.thingProperties } : {}),
+    ...(options.personalChats ? { personalChats: options.personalChats } : {}),
+    ...(options.personalFiles ? { personalFiles: options.personalFiles } : {}),
   });
-  const accessRequestRoute = createAccessRequestRoutes({ auth, ...(options.accessRequests ? { requests: options.accessRequests } : {}) });
+  const skillRoute = createSkillRoutes({
+    auth,
+    ...(options.skills ? { skills: options.skills } : {}),
+    ...(options.personSkills ? { personSkills: options.personSkills } : {}),
+    ...(options.accessRequests ? { requests: options.accessRequests } : {}),
+  });
+  const accessRequestRoute = createAccessRequestRoutes({ auth, ...(options.accessRequests ? { requests: options.accessRequests } : {}), ...(options.personalFiles ? { personalFiles: options.personalFiles } : {}) });
   const categoryRoute = createCategoryRoutes({ auth, ...(options.things ? { categories: options.things } : {}) });
   const roleRoute = createRoleRoutes({ auth, ...(options.roles ? { roles: options.roles } : {}) });
 
@@ -254,6 +274,7 @@ export function createRoutes(options: RoutesOptions): Routes {
 
     if (await peopleRoute(req, res, path, method)) return;
     if (await thingRoute(req, res, path, method)) return;
+    if (await skillRoute(req, res, path, method)) return;
     if (await categoryRoute(req, res, path, method)) return;
     if (await roleRoute(req, res, path, method)) return;
     if (await accessRequestRoute(req, res, path, method)) return;
@@ -364,6 +385,7 @@ export function createRoutes(options: RoutesOptions): Routes {
       path.startsWith('/api/recover/') ||
       isPeoplePath(path) ||
       isThingsPath(path) ||
+      isSkillsPath(path) ||
       isCategoriesPath(path) ||
       isRolesPath(path) ||
       isAccessRequestsPath(path) ||

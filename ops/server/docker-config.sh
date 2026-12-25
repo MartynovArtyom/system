@@ -3,12 +3,14 @@
 # userns-remap переносит хранилище Docker в другую папку, а live-restore оставляет контейнеры работать без dockerd.
 # Вместе они дают сироту: старый контейнер держит порт сайта, но новый Docker его не видит. Поэтому сначала
 # снимаем контейнеры Системы и ссылку current (следующая выкатка соберёт версию заново), потом перезапускаем.
+# Исключение — раздел runtimes (среды запуска, gVisor): его Docker перечитывает на ходу, контейнеры не трогаем.
 set -Eeuo pipefail
 
 new="${1:?файл с новыми настройками}"
 target="${DAEMON_JSON:-/etc/docker/daemon.json}"
 ROOT="${SYSTEM_ROOT:-/srv/system}"
 # Отметка живёт, пока проверка после перезапуска не прошла: повторный запуск не примет сбой за готовое.
+# Слово reload внутри — не прошло только перечитывание runtimes.
 pending="$target.pending"
 
 die() { printf 'ОШИБКА: %s\n' "$*" >&2; exit 1; }
@@ -29,6 +31,27 @@ if [[ -e "$ROOT/deploy.lock" ]]; then
 fi
 
 systemctl start docker.service
+
+# Сравниваем смысл, а не байты: пакет runsc при каждом обновлении переписывает daemon.json в своём порядке ключей.
+others() { jq --exit-status --sort-keys --compact-output 'del(.runtimes)' "$1"; }
+if [[ ! -e "$pending" || "$(cat "$pending")" == reload ]] \
+  && wanted="$(others "$new")" && actual="$(others "$target" 2>/dev/null)" && [[ "$wanted" == "$actual" ]]; then
+  echo reload > "$pending"
+  install -m 0644 "$new" "$target"
+  systemctl reload docker.service
+  # Негодные настройки Docker при перечитывании молча пропускает, поэтому спрашиваем, что он принял.
+  for _ in $(seq 1 10); do
+    if docker info --format '{{json .Runtimes}}' | jq --exit-status --slurpfile new "$new" \
+      'def view: map_values({path, args: (.runtimeArgs // [])});
+      (($new[0].runtimes // {}) | view) as $want | (with_entries(select(.key | in($want))) | view) == $want' >/dev/null; then
+      rm -f "$pending"
+      echo "изменились только среды запуска: Docker перечитал настройки, контейнеры работают"; exit 0
+    fi
+    sleep 1
+  done
+  die "Docker не принял новые среды запуска, смотри: journalctl -u docker"
+fi
+
 running="$(docker ps --format '{{.Names}} {{.Label "com.docker.compose.project"}}')"
 foreign="$(awk 'NF && $2 != "system" && $1 != "system-candidate" {print $1}' <<<"$running")"
 [[ -z "$foreign" ]] || die "работают контейнеры не Системы, после перезапуска они стали бы сиротами: $foreign"
@@ -39,7 +62,7 @@ ours="$(docker ps --all --quiet --filter label=com.docker.compose.project=system
 ours+=" $(docker ps --all --quiet --filter 'name=^/?system-candidate$')"
 for id in $ours; do docker rm --force "$id" >/dev/null; done
 
-touch "$pending"
+: > "$pending" # не touch: прежнее слово reload здесь надо стереть
 install -m 0644 "$new" "$target"
 systemctl restart docker.service
 

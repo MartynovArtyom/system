@@ -18,6 +18,7 @@ import { journalOptionsFromEnv, type Database, type JobQueue, type LlmConnection
 import { canOpenSystem, nobody, whoAmIFromSession, type WhoAmI } from './auth.js';
 import { createRoutes, type Routes } from './routes.js';
 import { DEFAULT_BRAND, sendManifest, sendServiceWorker } from './pwa.js';
+import { createSpendDebts, type SpendDebts } from './spend-debts.js';
 import { isSpaPath, serveStatic, serveSpaIndex } from './static.js';
 import { dbTileStore, memoryTileStore, saveTiles, tilesFor, type TileStore } from './tiles.js';
 import { handleJournal, isJournalPath, type JournalReader } from './journal.js';
@@ -33,6 +34,14 @@ import { createChatRoutes, createModelGateway, definePreviousChatsJob, interrupt
 import { createNotificationRoutes, isNotificationsPath, signInLimitReporter, type NotificationRoutes } from './notifications.js';
 import { createChatFiles, createFileRoutes, defineFileCleanup, isFilesPath, scheduleFileCleanup, type FileRoutes } from './files.js';
 import { DEFAULT_FILES_DIR, folderFileStore } from './file-store.js';
+import { createUploadCheck } from './upload-check.js';
+import { DEFAULT_QUARANTINE_DIR, folderQuarantine } from './upload-quarantine.js';
+import { createSignatures, DEFAULT_SCAN_BASE_DIR, DEFAULT_SCAN_DIR } from './upload-signatures.js';
+import { createBaseRoutes, isBasePath, type BaseRoutes } from './base.js';
+import { copyBytes } from './base-tools.js';
+import { createTypeRoutes, isTypesPath, type TypeRoutes } from './types.js';
+import { createTextWork } from './file-text.js';
+import { createExtractor } from './text-extractor.js';
 import { HttpError } from './http.js';
 import { RateLimiter, RULES } from './rate-limit.js';
 
@@ -97,10 +106,23 @@ export interface HandlerOptions {
   notifications?: NotificationRoutes;
   /** Файлы (карточка 5.2); без них /api/files и загрузка в чат отвечают 503. */
   files?: FileRoutes;
+  /** База знаний (карточка 5.6); без неё /api/base отвечает 503. */
+  base?: BaseRoutes;
+  /** Типы и подтипы (карточка 5.10); без них /api/types отвечает 503. */
+  types?: TypeRoutes;
 }
 
 /** Отказ поставщика модели: его подробности в лог не идут. */
 const isModelErrorLike = (err: unknown): boolean => (err as { code?: unknown } | null)?.code === 'MODEL_ERROR';
+
+/** Адреса, которыми меняют права на вещи; после своей вещи в адресе — её id. */
+const RIGHTS_PATHS = /^\/api\/(?:(?:things|skills|base)\/([0-9A-Za-z-]{1,64})|files|categories|people|access-requests|system\/roles|chats\/[^/]+\/proposals)(?:\/|$)/;
+
+/** Чьи права мог изменить запрос (5.35): id вещи; null — чьи угодно; undefined — ничьи. */
+export function rightsTouched(path: string, method: string): readonly string[] | null | undefined {
+  const m = method === 'GET' || method === 'HEAD' ? null : RIGHTS_PATHS.exec(path);
+  return m === null ? undefined : m[1] === undefined ? null : [m[1]];
+}
 
 interface Ctx {
   version: string;
@@ -298,6 +320,8 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
   // Без шва чата и слоя моделей адреса чата отвечают 503 (после проверки входа).
   const chatRoute = options.chats ?? createChatRoutes({ whoAmI: ctx.whoAmI });
   const notificationRoute = options.notifications ?? createNotificationRoutes({ whoAmI: ctx.whoAmI });
+  const baseRoute = options.base ?? createBaseRoutes({ whoAmI: ctx.whoAmI });
+  const typeRoute = options.types ?? createTypeRoutes({ whoAmI: ctx.whoAmI });
   const fileRoute = options.files ?? createFileRoutes({ whoAmI: ctx.whoAmI });
   const llmRoute = createLlmConnectionRoutes({
     llm: options.llmConnections,
@@ -315,6 +339,14 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     // Карточка 2.14: заголовки защиты на любой ответ и проверка Origin изменяющих запросов к API — до всех обработчиков.
     setSecurityHeaders(req, res);
     if (refuseForeignOrigin(req, res, path, method)) return;
+
+    // Права изменились — открытые страницы чатов узнают об этом сразу (5.35). Не вышло — узнают следующим своим запросом.
+    const touched = rightsTouched(path, method);
+    if (touched !== undefined) {
+      res.once('finish', () => {
+        if (res.statusCode >= 200 && res.statusCode < 300) chatRoute.rightsChanged(touched).catch(() => console.error('чат: открытым страницам не сказано о перемене прав'));
+      });
+    }
 
     // Вход, установщик, восстановление и статика интерфейса (карточка 1.3).
     if (routes?.(req, res, path, method)) return;
@@ -382,6 +414,25 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
           return;
         }
         console.error(err instanceof Error ? err.message : files ? 'файлы: ошибка' : 'чат: ошибка');
+        if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+        else res.end();
+      });
+      return;
+    }
+
+    // База знаний: список, поиск, карточка (карточка 5.6); типы и подтипы (5.10). Слова запроса в лог не идут.
+    const types = isTypesPath(path);
+    if (types || isBasePath(path)) {
+      (types ? typeRoute : baseRoute)(req, res, path, method).catch((err: unknown) => {
+        if (err instanceof HttpError) {
+          if (!res.headersSent) {
+            res.writeHead(err.status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...err.headers });
+            res.end(JSON.stringify(err.body));
+          } else res.end();
+          return;
+        }
+        const code = (err as { code?: unknown } | null)?.code;
+        console.error(`${types ? 'типы' : 'база знаний'}: ошибка${typeof code === 'string' ? ` ${code}` : ''}`);
         if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
         else res.end();
       });
@@ -537,6 +588,18 @@ export function resolveWebRoot(env: NodeJS.ProcessEnv): string {
   return fromEnv ? fromEnv : fileURLToPath(new URL('../web/', import.meta.url));
 }
 
+/** Личное отперли — файлы, ждавшие ключа, можно разобрать (карточка 5.6). */
+function afterOpen(keys: PersonalKeys, then: () => Promise<void>): PersonalKeys {
+  return {
+    ...keys,
+    async open(code, actor) {
+      const opened = await keys.open(code, actor);
+      if (opened.ok) void then();
+      return opened;
+    },
+  };
+}
+
 /** Код ошибки @system/db «база недоступна» (DB_UNAVAILABLE); здесь строкой, чтобы app.ts брал из шва только тип. */
 const DB_UNAVAILABLE = 'DB_UNAVAILABLE';
 
@@ -569,7 +632,7 @@ export async function startServer(
   env: NodeJS.ProcessEnv,
   db: Database,
   options: StartOptions = {},
-): Promise<{ server: Server; version: string; jobs: JobQueue }> {
+): Promise<{ server: Server; version: string; jobs: JobQueue; spendDebts: SpendDebts }> {
   const version = resolveVersion(env);
   await migrateWithRetry(db, options);
   // Журнал — до входа: действие входа без записи в журнал невозможно (карточка 2.2).
@@ -584,14 +647,33 @@ export async function startServer(
   const keysAddress = env['SYSTEM_KEYS_ADDR']?.trim() ?? '';
   const personalKeys = keysAddress !== '' ? db.openPersonalKeys(journal, { address: keysAddress }) : undefined;
   // Экраны входа сразу на языке встречи (Т04.22).
-  const routes = createRoutes({ auth, people: db.openPeople(journal), things: db.openThings(journal, personalKeys), roles, accessRequests: db.openAccessRequests(journal), webRoot, onSignInLimit: signInLimitReporter(events), pageLanguage: async () => (await appearanceStore.get()).language });
+  const routes = createRoutes({ auth, people: db.openPeople(journal), things: db.openThings(journal, personalKeys), thingProperties: db.openThingProperties(journal, personalKeys), personalChats: db.openPersonalChats(journal, personalKeys), personalFiles: db.openPersonalFiles(journal, personalKeys), skills: db.openSkills(journal), personSkills: db.openPersonSkills(journal), roles, accessRequests: db.openAccessRequests(journal), webRoot, onSignInLimit: signInLimitReporter(events), pageLanguage: async () => (await appearanceStore.get()).language });
   // Очередь заданий (карточка 2.3): схема уже стоит (migrate), задания берутся с момента старта.
   const jobs = db.openJobs(journal);
   defineSelftest(jobs);
   // Файлы (карточка 5.2): байты — в папке тома backups; папка создаётся при первой загрузке, не при старте.
   const fileStore = folderFileStore(env['SYSTEM_FILES_DIR']?.trim() || DEFAULT_FILES_DIR);
   const fileSeam = db.openFiles(journal, personalKeys);
-  defineFileCleanup(jobs, fileSeam, fileStore);
+  // Проверка загруженного (карточка 5.8): карантин и сигнатуры — рядом с файлами, в том же томе.
+  const quarantine = folderQuarantine(env['SYSTEM_QUARANTINE_DIR']?.trim() || DEFAULT_QUARANTINE_DIR, fileStore);
+  // База знаний (карточка 5.6): текст файлов достаётся заданием очереди, отдельным процессом.
+  const base = db.openBase(personalKeys);
+  const textWork = createTextWork(jobs, base, fileStore, createExtractor());
+  defineFileCleanup(jobs, fileSeam, fileStore, quarantine, () => textWork.catchUp());
+  const uploadCheck = createUploadCheck({
+    files: fileSeam,
+    store: fileStore,
+    quarantine,
+    signatures: createSignatures({
+      dir: env['SYSTEM_SCAN_DIR']?.trim() || DEFAULT_SCAN_DIR,
+      baseDir: env['SYSTEM_SCAN_BASE_DIR']?.trim() || DEFAULT_SCAN_BASE_DIR,
+    }),
+    queue: jobs,
+    notifications: events,
+    keys: personalKeys,
+    onReady: () => textWork.kick(),
+  });
+  uploadCheck.define();
   // Резервные копии (карточка 2.5): задание очереди и расписание раз в сутки; папка места server — том backups.
   // Снимок хранилища ключей — рядом с копией (карточка 2.13).
   const backups: BackupDeps = {
@@ -599,7 +681,7 @@ export async function startServer(
     version,
     dir: env['SYSTEM_BACKUP_DIR']?.trim() || DEFAULT_BACKUP_DIR,
     ...(personalKeys ? { keys: personalKeys } : {}),
-    files: { ids: () => fileSeam.allIds(), store: fileStore },
+    files: { ids: () => fileSeam.backupIds(), store: fileStore },
   };
   defineBackupJob(jobs, backups);
   // Пересказ прежних чатов (карточка 3.25): чат собирается ниже, поэтому задания берутся после него.
@@ -629,21 +711,39 @@ export async function startServer(
   const notificationsLimit = new RateLimiter(RULES.notifications);
   // Память чата (3.13): пересказ, индекс, get_record и открытие файла инструментами (5.4) — права и журнал в шве.
   const memory = db.openMemory(journal, personalKeys);
+  // Расход, который не записался, ждёт записи и держит лимит (карточка 3.34).
+  const spendDebts = createSpendDebts(llmConnections, db.openSpendRecovery(), { onStuck: (since, requests, recorded) => events.spendUnrecorded(since, requests, recorded) });
+  // Ответы, оборванные падением сервера, — в учёт оценкой, тоже до приёма запросов (карточка 3.36, Т02.50).
+  await spendDebts.recover();
   const chats = createChatRoutes({
     whoAmI: whoAmIFromSession(auth),
     store: chatStore,
-    models: createModelGateway(llmConnections, createLlmService(llmConnections), { providerLimit }),
+    models: createModelGateway({ ...llmConnections, ...spendDebts }, createLlmService(llmConnections), { providerLimit }),
     memory,
+    tasks: db.openTasks(journal, personalKeys),
+    skills: db.openSkillUse(journal),
+    personSkills: db.openPersonSkills(journal),
     notifications,
     notificationsLimit,
     files: createChatFiles(fileSeam, fileStore, memory),
     queuePrevious: async (actor, since) => {
       await jobs.enqueue(PREVIOUS_CHATS_JOB, { since: since.toISOString() }, { kind: 'person', id: actor.id, email: actor.email });
     },
+    agentBase: db.openAgentBase(journal, personalKeys),
+    copies: copyBytes(fileStore),
+    onCopied: () => textWork.kick(),
   });
   await jobs.start();
   await scheduleBackups(jobs);
   await scheduleFileCleanup(jobs);
+  await uploadCheck.start();
+  // Файлы, загруженные до 5.6 или не разобранные до перезапуска.
+  await textWork.catchUp();
+  // Файлы, загруженные до 5.10, получают тип один раз, фоном: ни старт, ни отпирание личного его не ждут.
+  const typeOld = (): void => {
+    fileSeam.typeOld().catch((err: unknown) => console.error(`файлы: тип старых файлов не проставлен (${String((err as { code?: unknown } | null)?.code ?? 'ошибка')})`));
+  };
+  typeOld();
   const port = Number(env['PORT'] ?? 3000);
   const server = createServer(
     createHandler(version, async () => (await db.isReady()) && (await journal.isReady()), routes, {
@@ -654,19 +754,25 @@ export async function startServer(
       userLanguageStore: dbUserLanguageStore(db),
       journal,
       jobs,
-      ...(personalKeys ? { personalKeys } : {}),
+      ...(personalKeys ? { personalKeys: afterOpen(personalKeys, async () => {
+              typeOld();
+              await textWork.catchUp();
+            }) } : {}),
       backups,
       llmConnections,
       llmPrices,
       providerLimit,
       chats,
       notifications: createNotificationRoutes({ whoAmI: whoAmIFromSession(auth), notifications, limit: notificationsLimit }),
-      files: createFileRoutes({ whoAmI: whoAmIFromSession(auth), files: fileSeam, store: fileStore }),
+      files: createFileRoutes({ whoAmI: whoAmIFromSession(auth), files: fileSeam, store: fileStore, onUploaded: uploadCheck.kick, onWork: () => textWork.kick() }),
+      base: createBaseRoutes({ whoAmI: whoAmIFromSession(auth), base, files: fileSeam, answersSaved: chats.answersSaved }),
+      types: createTypeRoutes({ whoAmI: whoAmIFromSession(auth), types: db.openThingTypes(journal) }),
       installed: () => auth.hasMaster(),
       rightsOf: (personId) => roles.rightsOf(personId),
     }),
   );
   server.listen(port, env['HOST']);
   await once(server, 'listening');
-  return { server, version, jobs };
+  void chats.resumeWaiting();
+  return { server, version, jobs, spendDebts };
 }

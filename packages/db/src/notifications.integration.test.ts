@@ -77,14 +77,13 @@ describe.skipIf(url === '')('уведомления на настоящем Post
   const say = async (who: Person, chatId: string): Promise<string> => value(await chats.appendMessage(who, chatId, { role: 'person', parts: [{ type: 'text', text: 'вопрос' }] })).id;
   const begin = async (who: Person, chatId: string): Promise<string> => value(await chats.appendMessage(who, chatId, { role: 'agent', status: 'streaming', parts: [] })).id;
   const end = async (who: Person, id: string, status: 'done' | 'stopped' | 'error' = 'done', seen = false): Promise<void> => {
-    value(await chats.updateMessage(who, id, { status, seen, parts: [{ type: 'text', text: 'ответ' }], ...(status === 'error' ? { errorReason: 'bad-key' } : {}) }));
+    value(await chats.updateMessage(who, id, { status, seen, notify: !seen, parts: [{ type: 'text', text: 'ответ' }], ...(status === 'error' ? { errorReason: 'bad-key' } : {}) }));
   };
   /** Вопрос и законченный ответ; watching — человек смотрел. */
   async function answered(who: Person, chatId: string, watching = false): Promise<string> {
     await say(who, chatId);
     const id = await begin(who, chatId);
     await end(who, id, 'done', watching);
-    if (!watching) await notes.answerFinished(who, chatId, id);
     return id;
   }
   const unread = async (who: Person, chatId: string): Promise<number> => value(await chats.getChat(who, chatId)).unread;
@@ -200,8 +199,8 @@ describe.skipIf(url === '')('уведомления на настоящем Post
       expect(await all(anna)).toMatchObject([
         { kind: 'answer', code: 'answer.ready', params: {}, chat: { id: chatId, title: 'План', titleHidden: false, system: false }, messageId: id, read: false },
       ]);
-      // Повтор того же ответа — без второй строки.
-      await notes.answerFinished(anna, chatId, id);
+      // Повтор той же записи — отказ, второй строки нет.
+      expect(await chats.updateMessage(anna, id, { status: 'done', notify: true })).toEqual({ ok: false, error: 'finished' });
       expect(await all(anna)).toHaveLength(1);
       expect(value(await chats.listChats(anna)).chats.map((c) => c.unread)).toEqual([1]);
       // Заперто хранилище: список есть, названия нет; в таблице уведомлений названия личного чата нет вовсе.
@@ -215,18 +214,36 @@ describe.skipIf(url === '')('уведомления на настоящем Post
       const chatId = await chat(anna);
       await say(anna, chatId);
       const running = await begin(anna, chatId);
-      await notes.answerFinished(anna, chatId, running);
+      value(await chats.updateMessage(anna, running, { parts: [{ type: 'text', text: 'нач' }], notify: true }));
       await end(anna, running, 'stopped');
-      await notes.answerFinished(anna, chatId, running);
       expect([await all(anna), await unread(anna, chatId)]).toEqual([[], 0]);
       await say(anna, chatId);
       const failed = await begin(anna, chatId);
-      await end(anna, failed, 'error');
-      await notes.answerFinished(await person(), chatId, failed);
+      expect((await chats.updateMessage(await person(), failed, { status: 'done', notify: true })).ok).toBe(false);
       expect(await all(anna)).toEqual([]);
-      await notes.answerFinished(anna, chatId, failed);
+      await end(anna, failed, 'error');
       expect((await all(anna)).map((x) => x.code)).toEqual(['answer.failed']);
       expect(await unread(anna, chatId)).toBe(1);
+    });
+
+    it('конец ответа и уведомление — одной транзакцией: не записалось уведомление — ответ не закончен, повтор пишет оба (4.4)', async () => {
+      const anna = await person();
+      const chatId = await chat(anna);
+      await say(anna, chatId);
+      for (const [status, code] of [['done', 'answer.ready'], ['error', 'answer.failed']] as const) {
+        const id = await begin(anna, chatId);
+        await admin.query('ALTER TABLE "notification" ADD CONSTRAINT "broken" CHECK (false) NOT VALID');
+        try {
+          await expect(end(anna, id, status)).rejects.toThrow(/broken/);
+        } finally {
+          await admin.query('ALTER TABLE "notification" DROP CONSTRAINT "broken"');
+        }
+        expect(value(await chats.getMessage(anna, chatId, id)).status).toBe('streaming');
+        const before = [await unread(anna, chatId), (await all(anna)).length];
+        await end(anna, id, status);
+        expect([await unread(anna, chatId), (await all(anna)).length]).toEqual(before.map((n) => n + 1));
+        expect((await all(anna))[0]).toMatchObject({ messageId: id, code });
+      }
     });
 
     it('ответ на глазах: конец и «прочитано» — одной транзакцией, непрочитанным его не видно ни миг', async () => {
@@ -265,12 +282,12 @@ describe.skipIf(url === '')('уведомления на настоящем Post
       const ids: string[] = [];
       for (let i = 0; i < 3; i += 1) {
         await admin.query(
-          `INSERT INTO "chat_message" ("chatId", "seq", "role", "status", "formatVersion", "sealed") VALUES ($1, $2, 'agent', 'done', 1, '\\x00')`,
+          `INSERT INTO "chat_message" ("chatId", "seq", "role", "status", "formatVersion", "sealed") VALUES ($1, $2, 'agent', 'streaming', 1, '\\x00')`,
           [chatId, i + 1],
         );
         const r = await admin.query<{ id: string }>('SELECT "id" FROM "chat_message" WHERE "chatId" = $1 AND "seq" = $2', [chatId, i + 1]);
         ids.push(r.rows[0]?.id as string);
-        await notes.answerFinished(anna, chatId, ids[i] as string);
+        await end(anna, ids[i] as string);
       }
       expect(await notes.readChat(anna, chatId, ids[0])).toEqual({ ok: true, value: 2 });
       expect((await all(anna)).map((x) => x.read)).toEqual([false, false, true]);
@@ -297,7 +314,6 @@ describe.skipIf(url === '')('уведомления на настоящем Post
       await notes.readChat(anna, chatId);
       await notes.readChat(anna, chatId, id);
       await end(anna, id);
-      await notes.answerFinished(anna, chatId, id);
       expect([await unread(anna, chatId), await notes.counters(anna)]).toEqual([1, { answers: 1, system: 0 }]);
     });
 
@@ -451,6 +467,59 @@ describe.skipIf(url === '')('уведомления на настоящем Post
       const dump = JSON.stringify(await all(master));
       expect(dump).not.toContain(code);
       if (redeemed.ok) expect(dump).not.toContain(redeemed.newCode);
+    });
+
+    it('роль с опцией «уведомления безопасности» получает то же, что Мастер, роль без неё — нет (5.8, Т14.06)', async () => {
+      const [guard, plain] = [await person(), await person()];
+      for (const [who, on] of [[guard, true], [plain, false]] as const) {
+        const role = await admin.query<{ id: string }>('INSERT INTO "role" ("name", "securityNotices") VALUES ($1, $2) RETURNING "id"', [`Роль ${who.email}`, on]);
+        await admin.query('INSERT INTO "person_role" ("userId", "roleId") VALUES ($1, $2)', [who.id, role.rows[0]?.id]);
+        await notes.ensure(who);
+      }
+      const since = new Date('2026-12-20T10:00:00Z');
+      // Прошлый тест уже занял час Мастера по этому виду.
+      await admin.query('UPDATE "notification" SET "dedupeKey" = NULL WHERE "recipientId" = $1', [master.id]);
+      try {
+        await notes.signInLimit('password', 'who@example.invalid');
+        await notes.signInLimit('password', 'other@example.invalid');
+        await notes.checkUnavailable('check', since);
+        // Тот же день: ни та же причина, ни другая второго уведомления не дают.
+        await notes.checkUnavailable('check', new Date());
+        await notes.checkUnavailable('signatures', since);
+        const expected = [
+          { code: 'security.check-unavailable', params: { reason: 'check', since: since.toISOString() } },
+          { code: 'security.sign-in-limit', params: { kind: 'password', email: 'who@example.invalid' } },
+        ];
+        expect(await events(guard)).toEqual(expected);
+        expect((await events(master)).slice(0, 2)).toEqual(expected);
+        expect(await events(plain)).toEqual([]);
+        // Следующие сутки: вчерашняя отметка новому уведомлению не мешает.
+        await admin.query(`UPDATE "notification" SET "dedupeKey" = 'check-unavailable:2000-01-01' WHERE "dedupeKey" LIKE 'check-unavailable:%'`);
+        await notes.checkUnavailable('signatures', since);
+        expect((await events(guard)).filter((e) => e.code === 'security.check-unavailable')).toHaveLength(2);
+      } finally {
+        await admin.query('DELETE FROM "person_role" WHERE "userId" = ANY($1::uuid[])', [[guard.id, plain.id]]);
+      }
+    });
+
+    it('расход не записывается: только Мастеру, раз в сутки (3.34)', async () => {
+      const guard = await person();
+      const role = await admin.query<{ id: string }>('INSERT INTO "role" ("name", "securityNotices") VALUES ($1, true) RETURNING "id"', [`Роль ${guard.email}`]);
+      await admin.query('INSERT INTO "person_role" ("userId", "roleId") VALUES ($1, $2)', [guard.id, role.rows[0]?.id]);
+      await notes.ensure(guard);
+      const since = new Date('2026-12-20T10:00:00Z');
+      const told = async () => (await events(master)).filter((e) => e.code === 'llm-spend.unrecorded');
+      try {
+        await notes.spendUnrecorded(since, 3, false);
+        await notes.spendUnrecorded(since, 5, true);
+        expect(await told()).toEqual([{ code: 'llm-spend.unrecorded', params: { since: since.toISOString(), requests: 3, recorded: false } }]);
+        expect(await events(guard)).toEqual([]);
+        await admin.query(`UPDATE "notification" SET "dedupeKey" = 'llm-spend-unrecorded:2000-01-01' WHERE "dedupeKey" LIKE 'llm-spend-unrecorded:%'`);
+        await notes.spendUnrecorded(since, 5, true);
+        expect(await told()).toHaveLength(2);
+      } finally {
+        await admin.query('DELETE FROM "person_role" WHERE "userId" = $1', [guard.id]);
+      }
     });
 
     it('само уведомление и «прочитано» в журнал не пишутся', async () => {

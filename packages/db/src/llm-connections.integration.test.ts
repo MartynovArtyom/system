@@ -308,6 +308,8 @@ describe.skipIf(url === '')('подключения к моделям на на�
       { t: 'llm_share', fk: 'FOREIGN KEY ("connectionId") REFERENCES llm_connection(id) ON DELETE CASCADE' },
       // Учёт расхода (3.9, решение #214 7919994229, п. 7): удаление подключения стирает его учёт.
       { t: 'llm_spend', fk: 'FOREIGN KEY ("connectionId") REFERENCES llm_connection(id) ON DELETE CASCADE' },
+      // Начатые запросы (3.36): без подключения учёта нет, и дописывать его некуда.
+      { t: 'llm_spend_open', fk: 'FOREIGN KEY ("connectionId") REFERENCES llm_connection(id) ON DELETE CASCADE' },
     ]);
   });
 

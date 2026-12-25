@@ -31,6 +31,8 @@ export interface Rights {
   readonly createCategories: boolean;
   readonly assignCategories: boolean;
   readonly grantAccess: boolean;
+  /** Создавать скиллы и артефакты (Т11.37); уже созданные правит и без этого права. */
+  readonly createSkills: boolean;
   readonly upload: readonly UploadKind[];
 }
 
@@ -38,6 +40,8 @@ export interface Access extends Rights {
   readonly personId: string;
   readonly master: boolean;
   readonly roleId: string | null;
+  /** Получает уведомления безопасности (5.8; Т14.06). Не в Rights: рядовому человеку о них не сообщается (Т17.08). */
+  readonly securityNotices: boolean;
 }
 
 /** Права читаются из базы при каждом обращении: смена роли действует со следующего запроса. */
@@ -48,16 +52,19 @@ export async function loadAccess(q: Queryable, personId: string): Promise<Access
     create: boolean | null;
     assign: boolean | null;
     grant: boolean | null;
+    security: boolean | null;
+    skills: boolean | null;
     upload: UploadKind[] | null;
   }>(
     `SELECT EXISTS (SELECT 1 FROM "installation" WHERE "masterUserId" = $1) AS "master", r."id" AS "roleId",
-            r."canCreateCategories" AS "create", r."canAssignCategories" AS "assign", r."canGrantAccess" AS "grant", r."uploadKinds" AS "upload"
+            r."canCreateCategories" AS "create", r."canAssignCategories" AS "assign", r."canGrantAccess" AS "grant", r."securityNotices" AS "security", r."canCreateSkills" AS "skills",
+            r."uploadKinds" AS "upload"
      FROM (SELECT 1) one LEFT JOIN "person_role" p ON p."userId" = $1 LEFT JOIN "role" r ON r."id" = p."roleId"`,
     [personId],
   );
   const row = r.rows[0];
   if (row?.master === true) {
-    return { personId, master: true, roleId: null, createCategories: true, assignCategories: true, grantAccess: true, upload: UPLOAD_KINDS };
+    return { personId, master: true, roleId: null, createCategories: true, assignCategories: true, grantAccess: true, securityNotices: true, createSkills: true, upload: UPLOAD_KINDS };
   }
   return {
     personId,
@@ -66,8 +73,21 @@ export async function loadAccess(q: Queryable, personId: string): Promise<Access
     createCategories: row?.create === true,
     assignCategories: row?.assign === true,
     grantAccess: row?.grant === true,
+    securityNotices: row?.security === true,
+    createSkills: row?.skills === true,
     upload: row?.upload ?? [],
   };
+}
+
+/** Кому приходят уведомления безопасности (Т14.06, Т17.24): Мастер и люди, у чьей роли есть эта опция. По порядку id. */
+export async function securityRecipients(q: Queryable): Promise<{ readonly id: string; readonly email: string }[]> {
+  const r = await q.query<{ id: string; email: string }>(
+    `SELECT u."id", u."email" FROM "user" u
+      WHERE EXISTS (SELECT 1 FROM "installation" i WHERE i."masterUserId" = u."id")
+         OR EXISTS (SELECT 1 FROM "person_role" p JOIN "role" r ON r."id" = p."roleId" WHERE p."userId" = u."id" AND r."securityNotices")
+      ORDER BY u."id"`,
+  );
+  return r.rows;
 }
 
 const LOCK_KEY = 1_797_320_001;
@@ -102,6 +122,11 @@ export interface CategoryTree {
   own(id: string): boolean;
   /** Вправе присваивать (Т16.32): только из видимых. */
   canAssign(id: string): boolean;
+  /**
+   * Вправе поставить на свой скилл, процесс или артефакт (Т16.49): права присваивать не нужно, но категория должна быть
+   * доступна роли (Т16.31) или быть своей. Видеть её только по праву «задавать доступ» мало.
+   */
+  canAssignOwn(id: string): boolean;
   /** Вправе создать подкатегорию (Т16.28). */
   canCreateSub(id: string): boolean;
   /** Видимость, которую получит вещь: своя у категории или ближайшая сверху. */
@@ -151,13 +176,17 @@ export function buildTree(
     return access.grantAccess;
   };
 
+  const canAssign = (id: string): boolean =>
+    visible(id) && (access.master || access.assignCategories || own(id) || up(id).some((n) => grantOf.get(n.id)?.canAssign === true));
+  const ofRole = (n: CategoryNode): boolean => own(n.id) || (access.roleId !== null && (rolesOf.get(n.id) ?? []).includes(access.roleId));
+
   return {
     nodes,
     up,
     visible,
     own,
-    canAssign: (id) =>
-      visible(id) && (access.master || access.assignCategories || own(id) || up(id).some((n) => grantOf.get(n.id)?.canAssign === true)),
+    canAssign,
+    canAssignOwn: (id) => canAssign(id) || (visible(id) && up(id).some(ofRole)),
     canCreateSub: (id) =>
       visible(id) && (access.master || access.createCategories || up(id).some((n) => grantOf.get(n.id)?.canCreateSub === true)),
     effectiveVisibility: (id) => up(id).find((n) => n.visibility !== null)?.visibility ?? null,

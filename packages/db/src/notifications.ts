@@ -4,6 +4,7 @@
 // «Прочитано» отдельно не хранится: оно выводится из отметки чата chat_read, поэтому гаснет сразу везде.
 // Новых видов журнала нет: действие, вызвавшее событие, уже записано; пишется только создание агента и чата.
 import type pg from 'pg';
+import { securityRecipients } from './access.js';
 import { decodeCursor, encodeCursor } from './cursor.js';
 import { isUuid, type JsonValue, type Journal, type JournalActor } from './journal.js';
 import { KeysUnavailableError, type PersonalKeys } from './personal-key.js';
@@ -22,11 +23,16 @@ export const SYSTEM_EVENTS = [
   'llm-access.revoked',
   'llm-key.unavailable',
   'llm-limit.reached',
+  'llm-spend.unrecorded',
   'security.sign-in-limit',
   'security.recovery-code',
+  'security.file-blocked',
+  'security.check-unavailable',
   'access.requested',
   'access.granted',
   'access.denied',
+  'category.proposed',
+  'skill.updated',
 ] as const;
 export type SystemEventCode = (typeof SYSTEM_EVENTS)[number];
 /** Ответ агента уведомлений на сообщение человека: модель здесь не отвечает. */
@@ -79,12 +85,6 @@ export interface Notifications {
   readAll(actor: JournalActor, kind?: NotificationKind): Promise<void>;
   /** Отметить свой чат прочитанным до сообщения (без него — до последнего); возвращает непрочитанное чата. */
   readChat(actor: JournalActor, chatId: string, messageId?: string): Promise<NotificationResult<number>>;
-  /**
-   * Ответ агента закончился (done или error), а человек в чат не смотрит — уведомление answer. Остановленный,
-   * незаписанный или уже отмеченный ответ ничего не даёт. Ответ на глазах сюда не приходит: его «прочитано»
-   * пишется вместе с ним (seen в чатах).
-   */
-  answerFinished(actor: JournalActor, chatId: string, messageId: string): Promise<void>;
   /** Человек написал в чат уведомлений: его сообщение и готовый ответ кодом, без модели. */
   explain(
     actor: JournalActor,
@@ -100,8 +100,18 @@ export interface Notifications {
     scope: 'person' | 'connection',
     limit: { readonly amount: number; readonly period: string; readonly periodStart: Date; readonly resetsAt: Date },
   ): Promise<void>;
+  /**
+   * Расход моделей не записывается в учёт дольше пяти минут (3.34) — только Мастеру, не чаще раза в сутки (UTC). since — с какого
+   * времени, requests — сколько запросов, recorded — пока уведомление ждало базу, всё уже записалось.
+   */
+  spendUnrecorded(since: Date, requests: number, recorded: boolean): Promise<void>;
   /** Сработал предел попыток входа — Мастеру, раз в час на вид. */
   signInLimit(kind: SignInLimitKind, email: string | null): Promise<void>;
+  /**
+   * Проверка загрузок не работает (карточка 5.8): файлы ждут или сигнатуры устарели. Тем же получателям, не чаще раза в
+   * сутки (UTC) на человека. since — с какого времени.
+   */
+  checkUnavailable(reason: 'check' | 'signatures', since: Date): Promise<void>;
 }
 
 type Q = pg.Pool | pg.PoolClient;
@@ -375,21 +385,6 @@ export function createNotifications(pool: pg.Pool, journal: Journal, keys?: Pers
       return { ok: true, value: u.rows[0]?.unread ?? 0 };
     },
 
-    async answerFinished(actor, chatId, messageId) {
-      const r = await pool.query<{ status: string }>(
-        `SELECT m."status" FROM "chat_message" m JOIN "chat" c ON c."id" = m."chatId"
-         WHERE m."id" = $1 AND c."id" = $2 AND c."ownerId" = $3 AND m."status" IN ('done', 'error')`,
-        [messageId, chatId, actor.id],
-      );
-      const row = r.rows[0];
-      if (!row) return;
-      await pool.query(
-        `INSERT INTO "notification" ("recipientId", "kind", "code", "chatId", "messageId") VALUES ($1, 'answer', $2, $3, $4)
-         ON CONFLICT ("messageId") DO NOTHING`,
-        [actor.id, row.status === 'done' ? 'answer.ready' : 'answer.failed', chatId, messageId],
-      );
-    },
-
     async explain(actor, chatId, text) {
       return transaction(pool, async (client) => {
         const home = await ensureIn(client, journal, actor);
@@ -442,14 +437,30 @@ export function createNotifications(pool: pg.Pool, journal: Journal, keys?: Pers
       });
     },
 
+    async spendUnrecorded(since, requests, recorded) {
+      const day = new Date().toISOString().slice(0, 10);
+      await transaction(pool, async (client) => {
+        const r = await client.query<{ id: string; email: string }>('SELECT u."id", u."email" FROM "installation" i JOIN "user" u ON u."id" = i."masterUserId"');
+        for (const master of r.rows) {
+          await notifySystem(client, journal, master, 'llm-spend.unrecorded', { since: since.toISOString(), requests, recorded }, { key: `llm-spend-unrecorded:${day}`, within: 'ever' });
+        }
+      });
+    },
+
     async signInLimit(kind, email) {
       await transaction(pool, async (client) => {
-        const m = await client.query<{ id: string; email: string }>(
-          'SELECT u."id", u."email" FROM "installation" i JOIN "user" u ON u."id" = i."masterUserId"',
-        );
-        const master = m.rows[0];
-        if (!master) return;
-        await notifySystem(client, journal, master, 'security.sign-in-limit', { kind, email }, { key: `sign-in-limit:${kind}`, within: 'hour' });
+        for (const to of await securityRecipients(client)) {
+          await notifySystem(client, journal, to, 'security.sign-in-limit', { kind, email }, { key: `sign-in-limit:${kind}`, within: 'hour' });
+        }
+      });
+    },
+
+    async checkUnavailable(reason, since) {
+      const day = new Date().toISOString().slice(0, 10);
+      await transaction(pool, async (client) => {
+        for (const to of await securityRecipients(client)) {
+          await notifySystem(client, journal, to, 'security.check-unavailable', { reason, since: since.toISOString() }, { key: `check-unavailable:${day}`, within: 'ever' });
+        }
       });
     },
   };

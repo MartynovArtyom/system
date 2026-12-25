@@ -3,6 +3,8 @@
 import type pg from 'pg';
 import { loadAccess, loadTree, lockAccess, type CategoryNode, type CategoryTree, type CategoryVisibility } from './access.js';
 import { isUuid as isUuidText, type FieldChange, type Journal, type JournalActor } from './journal.js';
+import { opens } from './things.js';
+import { forgetReaders } from './version-readers.js';
 
 export const MAX_CATEGORY_NAME = 200;
 
@@ -16,6 +18,8 @@ export interface Category {
   readonly visibility: CategoryVisibility | null;
   readonly own: boolean;
   readonly canAssign: boolean;
+  /** Поставить на свой скилл, процесс или артефакт (Т16.49). */
+  readonly canAssignOwn: boolean;
   readonly canCreateSub: boolean;
   /** Переименовать, сменить видимость, удалить, дать право человеку. */
   readonly canEdit: boolean;
@@ -104,6 +108,7 @@ export function createCategories(pool: pg.Pool, journal: Journal): Categories {
       await client.query('BEGIN');
       await lockAccess(client, 'change');
       const result = await work(client);
+      if (result.ok) await forgetReaders(client, opens);
       await client.query('COMMIT');
       return result;
     } catch (err) {
@@ -126,6 +131,7 @@ export function createCategories(pool: pg.Pool, journal: Journal): Categories {
       visibility: c.visibility,
       own: tree.own(c.id),
       canAssign: tree.canAssign(c.id),
+      canAssignOwn: tree.canAssignOwn(c.id),
       canCreateSub: tree.canCreateSub(c.id),
       canEdit: canEdit(tree, master, c.id),
     };

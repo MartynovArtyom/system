@@ -272,6 +272,15 @@ button.danger { color: var(--danger); }
 .chat-start { align-self: center; margin: 0; }
 .chat-message { border: 1px solid var(--border); border-radius: var(--radius-l); padding: 10px 14px; background: var(--surface); max-width: 100%; box-sizing: border-box; min-width: 0; }
 .chat-message.person { align-self: flex-end; max-width: 85%; background: var(--bg); }
+.chat-refusal { margin: 8px 0; }
+.chat-refusal p { margin: 0 0 8px; }
+.chat-refusal p:last-child { margin-bottom: 0; }
+.chat-refusal-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.chat-who .tag { margin-left: 8px; }
+.chat-who .tag.bad { color: var(--danger); border-color: var(--danger); }
+.chat-edit { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; border-left: 3px solid var(--accent); padding: 4px 0 4px 12px; }
+.chat-edit p { margin: 0; min-width: 0; }
+.chat-edit button { flex: none; }
 .chat-who { font-size: var(--fs-s); color: var(--text-muted); margin-bottom: 4px; }
 .chat-text { overflow-wrap: anywhere; }
 .chat-text.plain { white-space: pre-wrap; }
@@ -369,3 +378,271 @@ a.service-head { color: var(--text); text-decoration: none; box-sizing: border-b
   /* Не поместилось всё (низкий экран, открытый выбор модели): поле остаётся над полосой, остальное прокручивается под ним. */
   .page .chat > .chat-compose { position: sticky; bottom: var(--bottom-bar); background: var(--bg); padding-bottom: 8px; }
 }
+
+/* Карточка 5.3: роли (Э82), доступ к базе (Э83), роль у человека (Э81). */
+.check { display: flex; gap: 8px; align-items: flex-start; min-width: 0; }
+.check input { flex: none; width: 18px; height: 18px; margin: 1px 0 0; }
+.check .hint { display: block; }
+.access-name { overflow-wrap: anywhere; min-width: 0; }
+.access-form { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: end; min-width: 0; }
+.access-form h2, .access-form .hint, .access-form .save-error { flex-basis: 100%; margin: 0; }
+.access-form .field { flex: 1 1 200px; margin-bottom: 0; min-width: 0; }
+.access-form input, .access-form select, .access-role-pick select, .people-person select, .category .field select { font: inherit; width: 100%; box-sizing: border-box; min-height: 36px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); color: var(--text); }
+.access-checks { border: 0; padding: 0; margin: 12px 0; min-width: 0; display: grid; gap: 8px; }
+.access-checks legend { padding: 0; margin-bottom: 8px; color: var(--text-muted); font-size: var(--fs-s); }
+.roles-side { display: grid; gap: 16px; min-width: 0; }
+.roles-side li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
+.role-page > h2:first-child { margin-top: 0; font-size: var(--fs-xl); color: var(--text); overflow-wrap: anywhere; }
+.role-page [data-testid='role-access-summary'] { overflow-wrap: anywhere; }
+.role-delete { flex-wrap: wrap; overflow-wrap: anywhere; }
+.access-role-pick { display: none; }
+.access-matrix { border-collapse: collapse; }
+.access-matrix th, .access-matrix td { text-align: left; vertical-align: top; padding: 8px 12px; border-bottom: 1px solid var(--border); font-weight: 400; min-width: 120px; overflow-wrap: anywhere; }
+.access-matrix thead th { font-weight: 600; }
+.access-matrix tbody th { min-width: 200px; }
+.access-matrix th .access-name { display: block; }
+.access-matrix .marked { background: var(--surface); box-shadow: inset 2px 0 0 var(--accent), inset -2px 0 0 var(--accent); }
+.access-uploads { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; align-items: start; }
+.access-upload { background: var(--surface); }
+.access-upload.marked { border-color: var(--accent); }
+.access-upload h3, .category h3 { margin: 0 0 8px; font-size: var(--fs-l); overflow-wrap: anywhere; }
+.access-upload p { margin: 8px 0 0; overflow-wrap: anywhere; }
+.access-kinds { display: flex; flex-wrap: wrap; gap: 8px 24px; }
+.category { background: var(--surface); display: grid; gap: 12px; }
+.category > * { min-width: 0; margin-top: 0; }
+.category .hint { overflow-wrap: anywhere; }
+.people-person { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.people-person select { width: auto; max-width: 100%; }
+.people-person .save-error { flex-basis: 100%; margin: 0; }
+@media (max-width: 640px) {
+  .roles.one .roles-side { display: none; }
+  .roles:not(.one) .comp-main { display: none; }
+  .access-role-pick { display: flex; }
+  .access-matrix { width: 100%; }
+  .access-matrix th, .access-matrix td { min-width: 0; padding: 8px 4px; }
+  .access-matrix tbody th { min-width: 0; width: 60%; }
+  .access-matrix thead [data-role]:not(.current), .access-matrix td:not(.current) { display: none; }
+  .access-upload:not(.current) { display: none; }
+  .check { min-height: 44px; align-items: center; }
+  .access-form input:not([type='checkbox']), .access-form select, .access-role-pick select, .people-person select, .category .field select { min-height: 44px; }
+}
+
+/* Карточка 5.7: файлы в чате, страница вещи, запрос доступа. */
+.file-name { overflow-wrap: anywhere; min-width: 0; }
+.file-failed { color: var(--danger); }
+.chat-compose.with-files { grid-template-columns: auto minmax(0, 1fr) auto; }
+.chat-attach { display: inline-flex; align-items: center; justify-content: center; width: 44px; min-height: 44px; padding: 0; }
+.chat-attachments, .chat-files { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; min-width: 0; }
+.chat-attachments { max-height: 200px; overflow-y: auto; }
+.chat-attachments li { display: flex; align-items: center; gap: 4px 12px; border: 1px solid var(--border); border-radius: var(--radius-m); padding: 4px 4px 4px 12px; background: var(--surface); min-width: 0; }
+.chat-attachments .file-name { flex: 0 1 auto; }
+.chat-attachments .hint, .chat-attachments .file-failed { flex: none; font-size: var(--fs-s); }
+.chat-attachment-remove { margin-left: auto; flex: none; border: 0; background: none; min-width: 36px; min-height: 36px; padding: 0; }
+.chat-attach-error { margin: 0; overflow-wrap: anywhere; }
+.chat-text + .chat-files { margin-top: 8px; }
+.chat-files li { overflow-wrap: anywhere; width: fit-content; max-width: 100%; }
+.access-request { display: grid; gap: 8px; justify-items: start; }
+.access-request > * { margin: 0; overflow-wrap: anywhere; }
+.thing-page { display: grid; gap: 16px; max-width: 720px; min-width: 0; }
+.thing-page > * { margin: 0; min-width: 0; }
+[data-testid='thing-title'] { overflow-wrap: anywhere; }
+.thing-actions { flex-wrap: wrap; gap: 8px 12px; margin-top: 0; overflow-wrap: anywhere; }
+a.button, label.button { display: inline-flex; align-items: center; box-sizing: border-box; min-height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); color: var(--text); text-decoration: none; }
+a.button.primary { background: var(--accent); color: var(--surface); border-color: var(--accent); }
+.thing-make-personal { display: grid; gap: 4px; justify-items: start; margin-top: 12px; }
+.thing-access li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.no-access { border: 1px solid var(--border); border-radius: var(--radius-l); padding: 16px 20px; background: var(--surface); display: grid; gap: 12px; justify-items: start; max-width: 480px; margin: 24px auto; }
+.no-access > * { margin: 0; overflow-wrap: anywhere; }
+.no-access-title { font-size: var(--fs-l); font-weight: 600; }
+/* С вложениями чат занимает высоту окна: сжимается история, поле и «Отправить» остаются видны. */
+@media (min-width: 641px) {
+  .chat:has(> .chat-edit, > .chat-attachments, > .chat-attach-error) { height: calc(100vh - 128px); }
+  .chat:has(> .chat-edit, > .chat-attachments, > .chat-attach-error) > * { flex: none; }
+  .chat:has(> .chat-edit, > .chat-attachments, > .chat-attach-error) > .chat-history { flex: 1 1 0; height: auto; min-height: 120px; }
+}
+@media (max-width: 640px) {
+  .chat-attachments { max-height: 144px; }
+  .thing-actions .button, .thing-actions button, .no-access button, .access-request button, .thing-access button, .chat-attachment-remove { min-height: 44px; min-width: 44px; }
+}
+
+/* Карточка 5.12: база знаний, загрузка, читалка. */
+.base-bar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-bottom: 12px; }
+.base-search { display: flex; flex-wrap: wrap; flex: 1 1 320px; gap: 8px; min-width: 0; }
+.base-search input { flex: 1; min-width: 0; }
+.base-search .hint { flex-basis: 100%; margin: 0; }
+.base-search input, .base-filters select, .base-filters input, .base-upload select { font: inherit; min-height: 36px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); color: var(--text); }
+.base-filters { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: flex-end; margin-bottom: 16px; }
+.base-filters label { display: grid; gap: 4px; font-size: var(--fs-s); color: var(--text-muted); min-width: 0; }
+.base-filters select { max-width: 220px; }
+.base-list > li { display: grid; gap: 4px; min-width: 0; padding: 12px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-m); }
+.base-list p { margin: 0; overflow-wrap: anywhere; }
+.base-item-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.base-item-title { font-size: var(--fs-l); overflow-wrap: anywhere; min-width: 0; }
+.base-item-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; }
+button.as-link { border: 0; background: none; padding: 0; min-height: 0; color: var(--accent); text-decoration: underline; font-size: inherit; overflow-wrap: anywhere; text-align: left; }
+.base-fail { margin-bottom: 12px; }
+.base-upload { background: var(--surface); margin-bottom: 16px; min-width: 0; }
+.base-upload h2 { margin-top: 0; }
+.base-upload .actions { margin-top: 12px; }
+.base-file { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 12px; min-width: 0; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.base-file .button { cursor: pointer; flex: none; }
+.base-file .button:focus-within { outline: 2px solid var(--focus); outline-offset: 2px; }
+.base-upload p { overflow-wrap: anywhere; }
+.thing-props { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; }
+.thing-props dt { color: var(--text-muted); }
+.thing-props dd { margin: 0; overflow-wrap: anywhere; }
+.reader { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 24px; align-items: start; }
+.reader-side, .reader-sections { display: grid; gap: 8px; min-width: 0; }
+.reader-side { gap: 16px; }
+.reader-sections a[aria-current] { border-color: var(--accent); font-weight: 600; }
+.reader-list { margin: 0; overflow-wrap: anywhere; }
+.reader-list li { display: grid; }
+.reader-main, .reader-page { min-width: 0; }
+.reader-page { display: grid; gap: 12px; }
+.reader-page > * { margin: 0; min-width: 0; }
+.reader-page h2 { font-size: var(--fs-xl); color: var(--text); overflow-wrap: anywhere; }
+.reader-doc iframe { display: block; width: 100%; height: calc(100vh - 220px); min-height: 480px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); }
+.reader-doc img { max-width: 100%; height: auto; }
+.reader-text { font-size: var(--fs-l); overflow-wrap: anywhere; max-width: 760px; }
+.reader-text.plain { white-space: pre-wrap; }
+.reader-text pre, .reader-text table { display: block; overflow-x: auto; max-width: 100%; }
+@media (max-width: 640px) {
+  .base-search input, .base-search button, .base-bar .button, .base-bar > button, .base-filters select, .base-filters input, .base-filters button, .base-upload select, .base-upload .button, .base-upload button, .reader-sections a, .reader-page .button { min-height: 44px; }
+  .base-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .base-filters select, .base-filters input { width: 100%; max-width: none; min-width: 0; }
+  .base-item-title, .base-item-head a, .base-item-facts button, .reader-list a { padding: 10px 0; }
+  .reader { grid-template-columns: minmax(0, 1fr); }
+  .reader.one .reader-side { display: none; }
+  .reader:not(.one) .reader-main { display: none; }
+}
+
+/* Ответ, закрытый от читающего, и пометка спросившему (5.32) */
+.closed-answer, .answer-access { display: grid; gap: 6px; min-width: 0; }
+.closed-answer > p, .answer-access p { margin: 0; overflow-wrap: anywhere; }
+.closed-answer-blur { display: block; height: 40px; max-width: 420px; border-radius: var(--radius-m); background: repeating-linear-gradient(to bottom, var(--border) 0 10px, transparent 10px 15px); filter: blur(4px); }
+.answer-access { margin-top: 8px; justify-items: start; }
+.answer-access-choice { display: grid; gap: 8px; justify-items: start; max-width: 100%; padding: 12px 16px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); }
+.answer-access button { max-width: 100%; white-space: normal; text-align: start; }
+
+/* Карточка 5.13: предложение агента, просьба сменить тип, подтипы. */
+.proposal { display: grid; gap: 10px; margin-top: 12px; padding: 12px 16px; border: 1px solid var(--accent); border-radius: var(--radius-m); background: var(--surface); min-width: 0; }
+.proposal > * { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.proposal-title { font-weight: 600; }
+.proposal-categories { border: 0; padding: 0; display: grid; gap: 6px; max-height: 240px; overflow-y: auto; }
+.proposal-categories legend { padding: 0; margin-bottom: 6px; }
+.proposal .field select { font: inherit; width: 100%; min-height: 36px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); color: var(--text); }
+.type-ask { background: var(--surface); }
+.type-ask > :first-child { margin-top: 0; }
+.type-ask .field { max-width: none; }
+.type-ask textarea { font: inherit; width: 100%; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); color: var(--text); resize: vertical; }
+.type-ask .actions { margin-top: 12px; }
+.types-list .llm-row, .types-list + .access-form { background: var(--surface); }
+.types-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.types-row button { margin-left: auto; }
+@media (max-width: 640px) {
+  .answer-access button, .proposal button, .proposal .field select, .type-ask button, .types-row button, .types-list button, .types-list + .access-form button { min-height: 44px; min-width: 44px; }
+}
+/* Карточка 6.56: полка и карточка скилла. */
+.shelf { margin-bottom: 24px; }
+.shelf .lang { margin: 0; }
+.skill-form { max-width: 720px; min-width: 0; }
+.skill-form .field { max-width: none; }
+.skill-form input[type='text'], .skill-form select, .skill-form textarea { font: inherit; min-height: 36px; box-sizing: border-box; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); color: var(--text); }
+.skill-form select { max-width: 360px; }
+.skill-form textarea { width: 100%; padding: 8px 12px; resize: vertical; }
+.skill-form > .save-error { margin-top: 12px; }
+.skill-suggest { margin-bottom: 12px; max-width: 100%; overflow-wrap: anywhere; white-space: normal; height: auto; text-align: start; }
+.skill-text { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: 12px 16px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); }
+.skill-words { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+.skill-changed { display: grid; gap: 12px; margin-top: 16px; min-width: 0; }
+.skill-changed > * { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.skill-changed .skill-text { max-height: 40vh; overflow: auto; }
+@media (max-width: 640px) {
+  .skill-form .actions, .skill-changed .actions { flex-wrap: wrap; gap: 8px 12px; }
+  .skill-form button, .skill-changed button, .shelf .button, .shelf button { min-height: 44px; }
+}
+
+/* Карточка 6.46: план задачи в чате. fold — строка над перепиской, side — панель справа. */
+.task-plan { border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); min-width: 0; overflow-wrap: anywhere; }
+.task-plan-toggle { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; width: 100%; padding: 8px 12px; border: 0; background: none; text-align: left; min-height: 44px; }
+.task-plan-toggle::before { content: '▸'; color: var(--text-muted); }
+.task-plan-toggle[aria-expanded='true']::before { content: '▾'; }
+.task-plan-note { margin: 0; padding: 8px 12px; color: var(--text-muted); }
+.task-plan-toggle + .task-plan-note { padding-top: 0; }
+.task-plan-name { font-weight: 600; }
+.task-plan-current { flex: 1 1 200px; min-width: 0; }
+.task-plan .task-plan-body:not([hidden]) { max-height: 40vh; overflow-y: auto; padding: 8px 12px 12px; border-top: 1px solid var(--border); }
+.task-plan-body > * + * { margin-top: 16px; }
+.task { display: grid; gap: 12px; min-width: 0; }
+.task + .task { border-top: 1px solid var(--border); padding-top: 16px; }
+.task > *, .task-form > *, .task-given > * { margin: 0; min-width: 0; }
+.task h4, .task-finished h3 { margin: 0; font-size: var(--fs-s); color: var(--text-muted); font-weight: 600; }
+.task-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.task-status.working, .task-status.asked, .task-status.awaiting-ok { color: var(--accent); border-color: var(--accent); }
+.task-given { display: grid; gap: 6px; }
+.task-given blockquote { padding: 4px 12px; border-left: 3px solid var(--border); white-space: pre-wrap; max-height: 160px; overflow-y: auto; }
+.task-materials, .task-items, .task-form-items, .task-finished ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.task-materials li { display: flex; flex-wrap: wrap; gap: 2px 12px; align-items: baseline; }
+.task-fields { display: grid; grid-template-columns: minmax(90px, 130px) minmax(0, 1fr); gap: 6px 12px; }
+.task-fields dt { color: var(--text-muted); }
+.task-fields dd { margin: 0; }
+.task-text { white-space: pre-wrap; }
+.task-items li { padding: 6px 8px; border-left: 3px solid var(--border); min-width: 0; }
+.task-items li[aria-current] { border-left-color: var(--accent); background: var(--bg); }
+.task-items .task-items { margin-top: 8px; }
+.task-item-line { display: flex; gap: 4px 8px; align-items: baseline; flex-wrap: wrap; }
+.task-item-line > [data-testid] { flex: 1 1 160px; min-width: 0; }
+.task-item-number { color: var(--text-muted); }
+.task-item-more { margin: 4px 0 0; color: var(--text-muted); }
+.task-blur { display: inline-block; width: 8em; max-width: 100%; height: 0.8em; border-radius: var(--radius-m); background: var(--text-muted); filter: blur(4px); opacity: 0.6; vertical-align: middle; }
+.task-form { display: grid; gap: 12px; }
+.task-form .field { max-width: none; }
+.task-form textarea { scroll-margin-bottom: 72px; font: inherit; width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); color: var(--text); resize: vertical; }
+.task-form fieldset { border: 1px solid var(--border); border-radius: var(--radius-m); padding: 8px 12px 12px; margin: 0; min-width: 0; display: grid; gap: 8px; }
+.task-form .actions { margin: 0; flex-wrap: wrap; gap: 8px; }
+/* «Сохранить» видно всегда: план длиннее своего окна. */
+.task-form .task-form-end { position: sticky; bottom: -12px; background: var(--surface); padding: 8px 0 12px; border-top: 1px solid var(--border); }
+.task-form-items .task-form-items { margin: 8px 0 0 16px; }
+.task-form .notice > :first-child { margin-top: 0; }
+.task-finished { display: grid; gap: 8px; }
+.task-finished .task { margin: 8px 0; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-m); }
+/* Строка плана и раскрытый план берут высоту у переписки: поле сообщения остаётся на экране. */
+@media (min-width: 641px) {
+  .chat:has(> .task-plan) > .chat-history { height: calc(100vh - 400px); }
+  .chat:has(> .task-plan[data-open='true']) > .chat-history { height: calc(60vh - 400px); min-height: 160px; }
+}
+@media (max-width: 640px) {
+  .task-plan button { min-height: 44px; min-width: 44px; }
+  /* На телефоне раскрытый план встаёт на место переписки, свернул — она вернулась. */
+  .page .chat > .task-plan[data-open='true'] { flex: 1 1 0; min-height: 200px; display: flex; flex-direction: column; }
+  .task-plan .task-plan-toggle { flex: none; }
+  .task-materials li { align-items: center; }
+  .task-materials a { display: inline-flex; align-items: center; }
+  .task-plan .task-plan-body:not([hidden]) { flex: 1 1 0; min-height: 0; max-height: none; }
+  .page .chat:has(> .task-plan[data-open='true']) > .chat-history { flex: none; height: 0; min-height: 0; padding: 0; visibility: hidden; }
+  .task-fields { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .task-fields dd { margin-bottom: 8px; }
+  .task-form-items .task-form-items { margin-left: 8px; }
+}
+
+/* Карточка 5.23: видимость чата и «Поделиться». */
+.chat-access { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.chat-access .hint, .chat-access .save-error { margin: 0; }
+.chat-access-menu { position: absolute; top: calc(100% + 4px); left: 0; z-index: 20; width: min(560px, 100%); display: grid; gap: 4px; margin: 0; box-shadow: 0 4px 16px rgb(0 0 0 / 15%); padding: 8px; list-style: none; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); box-sizing: border-box; }
+.chat-access-menu button { display: grid; gap: 2px; width: 100%; height: auto; padding: 8px; text-align: left; white-space: normal; }
+.chat-access-menu button[aria-pressed='true'] { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+.dialog.chat-share { max-width: 560px; max-height: calc(100dvh - 32px); overflow-y: auto; }
+.chat-share .field input { width: 100%; min-height: 40px; box-sizing: border-box; padding: 0 12px; font: inherit; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); color: var(--text); }
+.chat-share li, .chat-share dd { overflow-wrap: anywhere; min-width: 0; }
+.chat-share .list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.chat-open ul { margin: 4px 0 12px; padding-left: 20px; }
+.chat-open-choice { display: flex; gap: 8px; align-items: flex-start; margin: 8px 0; }
+.chat-hide-count { display: block; }
+/* Карточка 5.24: «личное или рабочее». Кнопки одинаковые: ни одна не подсказана. */
+.file-origin { display: grid; gap: 8px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); text-align: left; }
+.file-origin p, .file-origin-done { margin: 0; }
+.file-origin-answers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
+.file-origin-answers > div { display: grid; gap: 4px; align-content: start; }
+.file-origin-answers button { width: 100%; }
+@media (max-width: 420px) { .file-origin-answers { grid-template-columns: 1fr; } }

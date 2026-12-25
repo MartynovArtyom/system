@@ -37,6 +37,12 @@ describe('toPoolConfig', () => {
   it('ограничивает ожидание соединения', () => {
     expect(toPoolConfig({ connectionString: 'postgres://x' })).toMatchObject({ connectionString: 'postgres://x', connectionTimeoutMillis: 3000 });
   });
+
+  it('выключает JIT на соединении, как бы ни был задан адрес базы (0.20)', () => {
+    for (const config of [{ connectionString: 'postgres://x' }, { host: 'db', port: 5432, user: 'u', password: 'p', database: 'd' }]) {
+      expect(toPoolConfig(config)).toMatchObject({ options: '-c jit=off' });
+    }
+  });
 });
 
 describe('isConnectionError', () => {

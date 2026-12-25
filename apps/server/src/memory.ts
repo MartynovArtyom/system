@@ -52,11 +52,13 @@ export function significantWords(text: string): Set<string> {
   return out;
 }
 
-/** Строка индекса: ссылка, название, одна строка. Управляющие символы — пробел. */
+/** Текст одной строкой: управляющие символы и переводы строк — пробел. */
+export const oneLine = (s: string): string => [...s].map((ch) => (ch.charCodeAt(0) < 0x20 || ch === '\u007f' ? ' ' : ch)).join('').replace(/\s+/g, ' ').trim();
+
+/** Строка индекса: ссылка, название, одна строка. */
 function indexLine(c: IndexCandidate): string {
-  const flat = (s: string) => [...s].map((ch) => (ch.charCodeAt(0) < 0x20 || ch === '\u007f' ? ' ' : ch)).join('').replace(/\s+/g, ' ').trim();
-  const title = flat(c.title);
-  const line = flat(c.line);
+  const title = oneLine(c.title);
+  const line = oneLine(c.line);
   return `- ${c.ref} — ${title}${line !== '' && line !== title ? ` — ${line}` : ''}`;
 }
 
@@ -224,6 +226,9 @@ export interface HistoryItem {
   /** Картинки и PDF сообщения (5.4) и сколько знаков они стоят по оценке. */
   readonly files?: readonly PlacedFile[];
   readonly filesChars?: number;
+  /** Файлы, чьё содержимое здесь целиком, и те, что модель не откроет никак (6.44, Т07.28). */
+  readonly wholeFiles?: readonly string[];
+  readonly closedFiles?: readonly string[];
 }
 
 const sizeOf = (m: HistoryItem): number => m.text.length + (m.filesChars ?? 0);

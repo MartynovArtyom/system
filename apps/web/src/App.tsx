@@ -1,4 +1,5 @@
 import { AGENT_PREFIX, AgentScreen } from './agents';
+import { AccessScreen, ACCESS_PATH, CATEGORIES_PATH } from './base-access';
 import { DATA_PATH, DataScreen } from './backups';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { getBrand, getMe, getTiles, NotSignedIn, postLoginLanguage, putLanguage, putTiles, type Brand, type Me } from './api';
@@ -14,19 +15,27 @@ import { MODELS_PATH } from './models-path';
 import { PRICES_PATH } from './llm-limits';
 import { NotificationsProvider } from './notifications-context';
 import { INVITE_PREFIX, InviteScreen, PEOPLE_PATH, PeopleScreen } from './people/screens';
+import { KNOWLEDGE_PATH, READER_PATH } from './base-model';
+import { KnowledgeScreen } from './knowledge';
+import { NEW_SKILL_PATH, SHELF_PATH, SKILL_PREFIX } from './skill-model';
+import { NewSkillScreen, ShelfScreen, SkillScreen } from './skills';
+import { ReaderScreen } from './reader';
 import { replace, usePath } from './router';
+import { ROLE_PREFIX, ROLES_PATH, RolesScreen } from './roles';
 import {
   AppearanceScreen,
   CabinetScreen,
   HomeScreen,
   SettingsScreen,
-  ShelfScreen,
   StubScreen,
   SystemScreen,
   TilesScreen,
 } from './screens';
 import { SecurityScreen, ServicesScreen } from './system-login';
+import { THING_PREFIX } from './thing-model';
+import { ThingScreen } from './things';
 import type { Tile, TileId } from './tiles';
+import { TYPES_PATH, TypesScreen } from './types-screen';
 
 type Load = { state: 'loading' } | { state: 'error'; signedOut: boolean } | { state: 'ready'; me: Me; tiles: Tile[] };
 
@@ -42,20 +51,29 @@ function initialLang(): Lang {
   return isLang(fromPage) ? fromPage : FALLBACK_LANG;
 }
 
+const setsAccess = (me: Me): boolean => me.canOpenSystem || me.rights?.grantAccess === true;
+
 function route(path: string, me: Me): ReactNode {
   switch (path) {
     case '/home':
       return <HomeScreen />;
     case '/home/tiles':
       return <TilesScreen />;
+    case KNOWLEDGE_PATH:
+      // Э60 и Э65 (карточка 5.12): база знаний, она же поиск.
+      return <KnowledgeScreen />;
+    case READER_PATH:
+      return <ReaderScreen id={null} />;
     case '/cabinet':
       return <CabinetScreen />;
     case '/cabinet/comp':
       return <CompScreen />;
     case DESK_PATH:
       return <DeskScreen />;
-    case '/cabinet/shelf':
+    case SHELF_PATH:
       return <ShelfScreen />;
+    case NEW_SKILL_PATH:
+      return <NewSkillScreen />;
     case '/cabinet/settings':
       return <SettingsScreen />;
     case MODELS_PATH:
@@ -63,7 +81,18 @@ function route(path: string, me: Me): ReactNode {
       return <SettingsScreen tab="models" />;
     case '/system':
       // У роли без права раздела нет (Т04.11): адрес ведёт на главный экран.
-      return me.canOpenSystem ? <SystemScreen /> : null;
+      return setsAccess(me) ? <SystemScreen /> : null;
+    case ROLES_PATH:
+      // Э82 (карточка 5.3): роли создаёт и меняет только Мастер.
+      return me.canOpenSystem ? <RolesScreen /> : null;
+    case ACCESS_PATH:
+      // Э83 (карточка 5.3): Мастер и роль с правом задавать доступ (Т11.16–Т11.18).
+      return setsAccess(me) ? <AccessScreen /> : null;
+    case CATEGORIES_PATH:
+      return setsAccess(me) ? <AccessScreen tab="categories" /> : null;
+    case TYPES_PATH:
+      // Подтипы документов (карточка 5.13; Т16.48): на сервере их правит только Мастер.
+      return me.canOpenSystem ? <TypesScreen /> : null;
     case PEOPLE_PATH:
       return me.canOpenSystem ? <PeopleScreen /> : null;
     case '/system/security':
@@ -83,6 +112,7 @@ function route(path: string, me: Me): ReactNode {
       // Э87: право на журнал на этапе 2 — у Мастера (проверка — в ядре, здесь только экран).
       return me.canOpenSystem ? <JournalScreen /> : null;
   }
+  if (path.startsWith(ROLE_PREFIX) && path.length > ROLE_PREFIX.length && me.canOpenSystem) return <RolesScreen id={path.slice(ROLE_PREFIX.length)} />;
   // Э24 чат с агентом (карточка 3.5): свой чат по адресу; чужой и несуществующий — экран «не найдено».
   if (path.startsWith(CHAT_PREFIX) && path.length > CHAT_PREFIX.length && !path.slice(CHAT_PREFIX.length).includes('/')) {
     return <ChatScreen id={decodeURIComponent(path.slice(CHAT_PREFIX.length))} />;
@@ -90,6 +120,19 @@ function route(path: string, me: Me): ReactNode {
   // Страница агента (карточка 3.23): свой агент по адресу; чужой и несуществующий — «не найдено».
   if (path.startsWith(AGENT_PREFIX) && path.length > AGENT_PREFIX.length && !path.slice(AGENT_PREFIX.length).includes('/')) {
     return <AgentScreen id={decodeURIComponent(path.slice(AGENT_PREFIX.length))} />;
+  }
+  // Страница вещи (карточка 5.7): файл, кому дан доступ; закрытая и несуществующая — «нет доступа» (Э64).
+  if (path.startsWith(THING_PREFIX) && path.length > THING_PREFIX.length && !path.slice(THING_PREFIX.length).includes('/')) {
+    const id = decodeURIComponent(path.slice(THING_PREFIX.length));
+    return <ThingScreen key={id} id={id} />;
+  }
+  // Читалка (Э61, карточка 5.12): документ по адресу.
+  if (path.startsWith(`${READER_PATH}/`) && path.length > READER_PATH.length + 1 && !path.slice(READER_PATH.length + 1).includes('/')) {
+    return <ReaderScreen id={decodeURIComponent(path.slice(READER_PATH.length + 1))} />;
+  }
+  // Э51 карточка скилла (карточка 6.56).
+  if (path.startsWith(SKILL_PREFIX) && path.length > SKILL_PREFIX.length && !path.slice(SKILL_PREFIX.length).includes('/')) {
+    return <SkillScreen id={decodeURIComponent(path.slice(SKILL_PREFIX.length))} />;
   }
   if (path.startsWith('/stub/')) return <StubScreen name={path.slice('/stub/'.length)} />;
   return null;

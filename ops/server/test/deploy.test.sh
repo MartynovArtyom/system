@@ -54,6 +54,15 @@ cat > "$T/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$T/docker.log"
 case "$*" in
+  'info --format {{json .Runtimes}}') if [[ -f "$T/bad-runtime" ]]; then echo '{"runc":{}}'; else echo '{"runc":{},"runsc":{"path":"/usr/bin/runsc"}}'; fi ;;
+  'image inspect system-sandbox:'*) grep -qsx "${3#system-sandbox:}" "$T/sandbox-images" ;;
+  'inspect --format {{.State.Running}} {{.RestartCount}} box') if [[ -f "$T/bad-loop" ]]; then echo 'true 4'; else echo "true $(cat "$T/sandbox-restarts" 2>/dev/null || echo 0)"; fi ;;
+  compose*'docker-compose.sandbox.yml config --format '*) # итог сложения двух файлов: первый плюс правка $T/sandbox-edit или $T/sandbox-edit-<хеш>
+    one="$*"; "$0" ${one/ --file *sandbox.yml config / config } | jq "$(cat "$T/sandbox-edit-$SYSTEM_VERSION" 2>/dev/null || cat "$T/sandbox-edit")" ;;
+  compose*' build sandbox') [[ -f "$T/bad-sandbox-build" ]] && exit 1; echo "$SYSTEM_VERSION" >> "$T/sandbox-images" ;;
+  compose*' up '*' sandbox') [[ "$*" != *' --force-recreate '* ]] || rm -f "$T/sandbox-restarts"; [[ ! -f "$T/bad-sandbox-up" ]] ;;
+  compose*' ps --all --quiet sandbox') echo box ;;
+  compose*' exec -T system test -e /var/lib/system/sandbox/out/r/ready') [[ ! -f "$T/bad-ready" ]] ;;
   compose*' config --services') echo system; grep -qsx "$SYSTEM_VERSION" "$T/db-versions" && echo db; exit 0 ;;
   compose*' config '*) # вид вывода снят с Docker Compose 5.8.1; правка $T/compose-edit — фильтр jq
     dir="$(sed -E 's/.*--project-directory ([^ ]+).*/\1/' <<<"$*")"
@@ -80,8 +89,8 @@ case "$*" in
   compose*' exec -T db pg_dumpall '*) [[ -f "$T/bad-dump" ]] && exit 1; [[ -f "$T/bad-empty-dump" ]] && exit 0
     echo 'CREATE TABLE t();' # база журнала попадает в копию, пока её не исключили
     [[ " $* " == *' --exclude-database=system_journal '* ]] || printf '%s\n' 'CREATE DATABASE system_journal;' '\connect system_journal' ;;
+  compose*' up '*' --remove-orphans'*) echo "$SYSTEM_VERSION" > "$T/site" ;;
   compose*' up '*' db') ;;
-  compose*' up '*) echo "$SYSTEM_VERSION" > "$T/site" ;;
   run*) cat > "$T/candidate-env"; last="${!#}"; echo "${last#system:}" > "$T/candidate" ;;
 esac
 EOF
@@ -96,12 +105,13 @@ fi
 exec "$REAL_GIT" "$@"
 EOF
 printf '#!/bin/sh\n' > "$T/bin/sleep"
+printf '#!/bin/sh\n[ ! -f "$T/bad-runsc" ] || exit 127\nprintf "runsc version release-%%s\\nspec: 1.2.1\\n" "$(cat "$T/runsc-version" 2>/dev/null || echo 20261223.0)"\n' > "$T/bin/runsc"
 chmod +x "$T/bin/"*
-export PATH="$T/bin:$PATH" SYSTEM_ROOT="$T/root" REPO_URL="$T/src" APPROVED_URL=https://watcher.invalid/approved
+export PATH="$T/bin:$PATH" SYSTEM_ROOT="$T/root" REPO_URL="$T/src" APPROVED_URL=https://watcher.invalid/approved SANDBOX_MARK="$T/sandbox-ok"
 
 pass=0
 fail() { echo "НЕ ПРОШЛО: $1"; cat "$T/out"; exit 1; }
-reset_env() { rm -rf "$T/root" "$T"/bad-* "$T/compose-edit" "$T/net-down" "$T/db-versions" "$T/not-ready" "$T/watcher-asked" "$T/other-version" "$T"/page-* "$T"/ls-remote* "$T/site" "$T/candidate"; mkdir -p "$T/root"; : > "$T/docker.log"; }
+reset_env() { rm -rf "$T/root" "$T"/bad-* "$T/compose-edit" "$T"/sandbox-* "$T/net-down" "$T/db-versions" "$T/not-ready" "$T/watcher-asked" "$T/other-version" "$T"/page-* "$T"/ls-remote* "$T/site" "$T/candidate"; mkdir -p "$T/root"; : > "$T/docker.log"; }
 answer() { printf '%s' "$1" > "$T/code"; printf "$2" > "$T/body"; }
 run() { local rc=0; env "$@" bash "$here/deploy.sh" > "$T/out" 2>&1 || rc=$?; echo "$rc" > "$T/rc"; } # run [настройки env]
 current() { [[ -L "$T/root/current" ]] && basename "$(readlink "$T/root/current")" || echo none; }
@@ -398,6 +408,149 @@ forbid_with 'том keys: другое имя' "$KEYS | .volumes[\"keys-data\"].
 forbid_with 'том keys: внешний' "$KEYS | .volumes[\"keys-data\"].external = true"
 forbid_with 'том keys без сервиса keys' "$KEYS | del(.services.keys)"
 forbid_with 'keys без объявления тома' "$KEYS | del(.volumes[\"keys-data\"])"
+
+# Песочница sandbox (карточка 6.60, #356). Вид — как в выводе docker compose config 5.7.1 и 5.8.1 (он одинаковый).
+SANDBOX="$BACKUPS"' | (.services.system.image | sub("^system:"; "")) as $v
+  | .volumes += (["sandbox-in", "sandbox-out"] | map({key: ., value: {name: "system_\(.)", driver: "local",
+      driver_opts: {device: "tmpfs", o: "size=64m,nr_inodes=4096,mode=1777,noswap,nosuid,nodev,noexec", type: "tmpfs"}}}) | from_entries)
+  | .services.system.volumes += [{type: "volume", source: "sandbox-in", target: "/var/lib/system/sandbox/in", volume: {}},
+      {type: "volume", source: "sandbox-out", target: "/var/lib/system/sandbox/out", read_only: true, volume: {}}]
+  | .services.sandbox = {restart: "always", cap_add: ["SETUID", "SETGID", "KILL"], cap_drop: ["ALL"], cpus: 1, command: null,
+      entrypoint: null, image: "system-sandbox:\($v)", mem_limit: "805306368", memswap_limit: "805306368", network_mode: "none",
+      pids_limit: 256, read_only: true, runtime: "runsc", tmpfs: ["/tmp:size=256m,mode=1777,nosuid,nodev,noexec"],
+      volumes: [{type: "volume", source: "sandbox-in", target: "/in", read_only: true, volume: {}},
+        {type: "volume", source: "sandbox-out", target: "/out", volume: {}}],
+      build: {context: .services.system.build.context, dockerfile: "Dockerfile"}}'
+no_sandbox() { forbid_with "sandbox: $1" "$SANDBOX | $2"; }
+no_sandbox 'обычная среда вместо gVisor' '.services.sandbox.runtime = "runc"'
+no_sandbox 'среда не указана' 'del(.services.sandbox.runtime)'
+no_sandbox 'среда gVisor с параметрами' '.services.sandbox.runtime = "runsc-debug"'
+no_sandbox 'сеть compose' '.services.sandbox |= (del(.network_mode) | .networks = {default: null})'
+no_sandbox 'сеть рядом с network_mode' '.services.sandbox.networks = {default: null}'
+no_sandbox 'сеть хоста' '.services.sandbox.network_mode = "host"'
+no_sandbox 'сеть другого сервиса' '.services.sandbox.network_mode = "service:db"'
+no_sandbox 'порт' '.services.sandbox.ports = [{host_ip: "127.0.0.1", target: 80, published: "80"}]'
+no_sandbox 'лишний том' '.services.sandbox.volumes += [{type: "volume", source: "backups", target: "/b", volume: {}}]'
+no_sandbox 'том базы вместо входа' '.services.sandbox.volumes[0].source = "db-data"'
+no_sandbox 'путь хоста' '.services.sandbox.volumes += [{type: "bind", source: "/", target: "/host", bind: {}}]'
+no_sandbox 'сокет Docker' '.services.sandbox.volumes[1] = {type: "bind", source: "/var/run/docker.sock", target: "/out", bind: {}}'
+no_sandbox 'вход с записью' 'del(.services.sandbox.volumes[0].read_only)'
+no_sandbox 'нет томов' 'del(.services.sandbox.volumes)'
+no_sandbox 'лишнее право' '.services.sandbox.cap_add += ["SYS_ADMIN"]'
+no_sandbox 'права не сняты' 'del(.services.sandbox.cap_drop)'
+no_sandbox 'privileged' '.services.sandbox.privileged = true'
+no_sandbox 'security_opt' '.services.sandbox.security_opt = ["seccomp:unconfined"]'
+no_sandbox 'devices' '.services.sandbox.devices = [{source: "/dev/vda", target: "/dev/vda", permissions: "rwm"}]'
+no_sandbox 'pid хоста' '.services.sandbox.pid = "host"'
+no_sandbox 'userns_mode' '.services.sandbox.userns_mode = "host"'
+no_sandbox 'корень с записью' '.services.sandbox.read_only = false'
+no_sandbox 'окружение' '.services.sandbox.environment = {KEY: "x"}'
+no_sandbox 'env_file с паролем базы' '.services.sandbox.env_file = [{path: "/etc/system/db.env"}]'
+no_sandbox 'своя команда' '.services.sandbox.command = ["sh"]'
+no_sandbox 'своя точка входа' '.services.sandbox.entrypoint = ["sh"]'
+no_sandbox 'пользователь' '.services.sandbox.user = "root"'
+no_sandbox 'больше памяти' '.services.sandbox.mem_limit = "8589934592"'
+no_sandbox 'подкачка' '.services.sandbox.memswap_limit = "-1"'
+no_sandbox 'нет предела процессов' 'del(.services.sandbox.pids_limit)'
+no_sandbox 'нет предела процессора' 'del(.services.sandbox.cpus)'
+no_sandbox 'временная папка без предела' '.services.sandbox.tmpfs = ["/tmp"]'
+no_sandbox 'вторая временная папка' '.services.sandbox.tmpfs += ["/x"]'
+no_sandbox 'чужой образ' '.services.sandbox.image = "evil:latest"'
+no_sandbox 'образ сайта' '.services.sandbox.image = .services.system.image'
+no_sandbox 'нет сборки' 'del(.services.sandbox.build)'
+no_sandbox 'build.args' '.services.sandbox.build.args = {A: "1"}'
+no_sandbox 'build.network' '.services.sandbox.build.network = "host"'
+no_sandbox 'сборка вне каталога версии' '.services.sandbox.build.context = "/etc"'
+no_sandbox 'сборка через ссылку' '.services.sandbox.build.context += "/outside"'
+no_sandbox 'dockerfile вне каталога' '.services.sandbox.build.dockerfile = "../../../src/Dockerfile"'
+no_sandbox 'папка обмена на диске' 'del(.volumes["sandbox-in"].driver_opts, .volumes["sandbox-in"].driver)'
+no_sandbox 'папка обмена из пути хоста' '.volumes["sandbox-out"].driver_opts = {type: "none", o: "bind", device: "/"}'
+no_sandbox 'папка обмена с подкачкой' '.volumes["sandbox-in"].driver_opts.o |= sub("noswap,"; "")'
+no_sandbox 'папка обмена без предела' '.volumes["sandbox-out"].driver_opts.o |= sub("size=64m,"; "")'
+no_sandbox 'папка обмена без предела числа файлов' '.volumes["sandbox-in"].driver_opts.o |= sub("nr_inodes=4096,"; "")'
+no_sandbox 'папка обмена с другим именем' '.volumes["sandbox-in"].name = "system_db-data"'
+no_sandbox 'у system нет папок обмена' '.services.system.volumes = .services.system.volumes[0:1]'
+no_sandbox 'system пишет в папку итога' 'del(.services.system.volumes[2].read_only)'
+no_sandbox 'у system четвёртый том' '.services.system.volumes += [{type: "volume", source: "db-data", target: "/db", volume: {}}]'
+no_sandbox 'папки обмена у system без песочницы' 'del(.services.sandbox, .volumes["sandbox-in"], .volumes["sandbox-out"])'
+no_sandbox 'тома песочницы без песочницы' 'del(.services.sandbox) | .services.system.volumes |= .[0:1]'
+no_sandbox 'system со средой runsc' '.services.system.runtime = "runsc"'
+no_sandbox 'пятый сервис' '.services.two = .services.sandbox'
+# Копия system проходит все остальные правила: отказать может только список разрешённых сервисов.
+no_sandbox 'пятый сервис, во всём как system' '.services.two = .services.system'
+grep -q 'разрешены только сервисы system, db, keys и sandbox' "$T/out" || fail 'пятый сервис: отказ не от списка сервисов'
+
+with_db; printf '%s' "$SANDBOX" > "$T/compose-edit"; run; check 'sandbox в docker-compose.yml: отказ, его место в отдельном файле' 1 "$A"
+grep -q 'место в docker-compose.sandbox.yml' "$T/out" || fail 'sandbox в общем файле: непонятная ошибка'
+
+# Песочница отдельным файлом (карточка 6.66, #384). D и E — версии с ним, B — без него.
+git -C "$T/src" checkout --quiet -B main "$C"
+echo 'services: {}' > "$T/src/docker-compose.sandbox.yml"; D="$(commit d)"; E="$(commit e)"
+with_box() { reset_env; printf '%s\n' "$B" "$D" "$E" > "$T/db-versions"; printf '%s' "$SANDBOX" > "$T/sandbox-edit"; date > "$T/sandbox-ok"
+  answer 200 "$B"; run; answer 200 "$D"; : > "$T/docker.log"; }
+said() { grep -qF -- "$1" "$T/out" || fail "в журнале нет: $1"; }
+box_up() { grep -Eq ' up .* sandbox$' "$T/docker.log"; }
+no_box() { # no_box <название> <причина>: версия стоит, песочницу никто не собирал и не поднимал
+  check "sandbox: $1, версия ставится без неё" 0 "$D"; said "песочница: не включена, причина: $2"
+  [[ "$(cat "$T/site")" == "$D" ]] || fail "$1: сайт не на новой версии"
+  box_up && fail "$1: песочница поднята"
+  grep -E ' (build|up)( |$)' "$T/docker.log" | grep -q 'docker-compose.sandbox.yml' && fail "$1: файл песочницы взят в сборку или запуск"
+  pass=$((pass + 1)); echo "ok: sandbox: $1, причина в журнале"
+}
+with_box; printf '%s' "$SANDBOX | $KEYS" > "$T/sandbox-edit"; run; check 'sandbox: вместе с keys' 0 "$D"; said 'песочница: работает'
+with_box; run; check 'sandbox: всё есть, версия с песочницей' 0 "$D"; said 'песочница: работает'
+[[ "$(line ' up .*--remove-orphans')" -lt "$(line ' up .* sandbox$')" ]] || fail 'песочница поднята раньше сайта'
+grep -E ' up .*--remove-orphans' "$T/docker.log" | grep -Eq ' system db$|sandbox$' || fail 'сайт поднимается без списка сервисов'
+grep -E ' up .*--remove-orphans' "$T/docker.log" | grep -Eq ' sandbox( |$)' && fail 'песочница поднимается вместе с сайтом'
+pass=$((pass + 1)); echo 'ok: сначала сайт и его проверка, потом песочница'
+
+with_box; rm "$T/sandbox-ok"; run; no_box 'замера не было' 'на сервере не было удачного замера'
+with_box; touch "$T/bad-runtime"; run; no_box 'Docker не знает runsc' 'Docker не знает среду runsc'
+with_box; touch "$T/bad-runsc"; run; no_box 'программы runsc нет' 'нужен gVisor не старше 20261130, на сервере: не установлен'
+for v in 20261116.0 20240729.0 2026113.0 VERSION_MISSING; do
+  with_box; echo "$v" > "$T/runsc-version"; run; no_box "runsc $v" 'нужен gVisor не старше 20261130'; rm "$T/runsc-version"
+done
+with_box; echo 20261130.0 > "$T/runsc-version"; run; rm "$T/runsc-version"; check 'sandbox: самая старая годная версия runsc' 0 "$D"; said 'песочница: работает'
+with_box; touch "$T/bad-sandbox-build"; run; check 'sandbox: образ не собрался, версия ставится без неё' 0 "$D"; said 'причина: нет её образа'; box_up && fail 'поднята без образа'
+with_box; touch "$T/bad-sandbox-up"; run; check 'sandbox: контейнер не запустился, сайт на новой версии' 0 "$D"; said 'не поднялась, причина: контейнер не запустился'
+off="$(line '^update --restart=no box$' || true)"; [[ -n "$off" && "$off" -lt "$(line '^rm --force box$')" ]] || fail 'контейнер, который не стартовал, остался или удалён раньше, чем снят автоперезапуск'
+for flag in bad-ready bad-loop; do
+  with_box; touch "$T/$flag"; run; check "sandbox: $flag, сайт на новой версии" 0 "$D"; said 'нет отметки готовности'
+done
+# Замер есть, а с прошлого раза gVisor испортился: прежняя песочница убирается вместе с переключением.
+with_box; run; answer 200 "$E"; touch "$T/bad-runsc"; : > "$T/docker.log"; run; check 'sandbox: следующая версия на испорченном gVisor' 0 "$E"
+grep -E ' up .*--remove-orphans$' "$T/docker.log" | grep -qv 'docker-compose.sandbox.yml' || fail 'прежняя песочница не снята'
+box_up && fail 'песочница поднята на испорченном gVisor'
+with_box; run; answer 200 "$E"; echo "$E" > "$T/bad-site"; : > "$T/docker.log"; run; check 'sandbox: сбой сайта, откат на версию с песочницей' 1 "$D"
+said 'песочница: работает'; [[ "$(cat "$T/site")" == "$D" ]] || fail 'откат с песочницей'
+# Песочница перезапускается после каждого кода, у прежнего контейнера счётчик не ноль: при откате это не сбой.
+with_box; run; answer 200 "$E"; echo "$E" > "$T/bad-site"; echo 5 > "$T/sandbox-restarts"; run; check 'sandbox: откат, контейнер уже выполнял код' 1 "$D"
+said 'песочница: работает'
+# Файл песочницы прежней версии при откате сверяется заново: её мог поставить deploy.sh, который его не видел.
+for edit in "$SANDBOX"' | .services.sandbox.runtime = "runc"' '{'; do
+  with_box; run; answer 200 "$E"; echo "$E" > "$T/bad-site"; printf '%s' "$edit" > "$T/sandbox-edit-$D"; : > "$T/docker.log"
+  run; check "sandbox: откат на версию с негодным файлом песочницы (${edit: -10})" 1 "$D"
+  said 'песочница: не включена, причина: docker-compose.sandbox.yml этой версии не прошёл сверку'
+  [[ "$(cat "$T/site")" == "$D" ]] || fail 'откат на несверенную версию: сайт не вернулся'
+  box_up && fail 'при откате поднята несверенная песочница'
+  grep -F "releases/$D/docker-compose.sandbox.yml" "$T/docker.log" | grep -Eq ' (build|up)( |$)' && fail 'при откате взят несверенный файл'
+  grep -E ' up .*--remove-orphans$' "$T/docker.log" | tail -n 1 | grep -qF "releases/$D/docker-compose.yml" || fail 'сайт поднят не по одному файлу'
+done
+for edit in '.services.sandbox.runtime = "runc"' '.services.sandbox.network_mode = "host"' '.services.system.privileged = true'; do
+  for mark in yes no; do
+    with_box; printf '%s | %s' "$SANDBOX" "$edit" > "$T/sandbox-edit"; [[ "$mark" == yes ]] || rm "$T/sandbox-ok"
+    run; check "файл песочницы просит запрещённое ($edit, отметка: $mark)" 1 "$B"; said 'docker-compose.sandbox.yml просит запрещённое'
+    grep -Eq ' build$| up |^run ' "$T/docker.log" && fail "$edit: сборка или запуск после отказа"
+  done
+done
+with_box; echo '{' > "$T/sandbox-edit"; run; check 'файл песочницы не читается: отказ' 1 "$B"
+git -C "$T/src" checkout --quiet -B main "$C"
+with_db; touch "$T/bad-runtime"; run; check 'без sandbox среда runsc не нужна' 0 "$B"; grep -q 'песочница:' "$T/out" && fail 'лишняя строка о песочнице'
+grep -q '^gVisor: runsc version release-20261223.0$' "$T/out" || fail 'версии gVisor нет в журнале выкатки'
+answer 200 "$C"; touch "$T/bad-runsc"; run; check 'gVisor не установлен: выкатка идёт' 0 "$C"
+grep -q '^gVisor: не установлен$' "$T/out" || fail 'в журнале не видно, что gVisor нет'
+grep -qx "image rm system-sandbox:$A" "$T/docker.log" && ! grep -Eqx "image rm system-sandbox:($B|$C)" "$T/docker.log" || fail 'уборка образов песочницы'
+pass=$((pass + 1)); echo 'ok: версия gVisor в журнале, образы песочницы старых версий убираются'
 
 reset_env
 answer 200 "$A"; run

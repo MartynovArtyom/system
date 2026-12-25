@@ -7,15 +7,17 @@ import type { AddressInfo } from 'node:net';
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PersonalClosedError, FILE_LIMITS, type FileAccess, type FilePart, type FileResult, type Files, type JournalActor, type StoredFile, type UploadTicket } from '@system/db';
+import { PersonalClosedError, FILE_LIMITS, type FileAccess, type FilePart, type FileResult, type FileText, type FileTextInfo, type Files, type JournalActor, type StoredFile, type UncheckedFile, type UploadPlace, type UploadTicket, type OriginAnswer } from '@system/db';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHandler } from './app.js';
 import { CHUNK, openBytes, sealBytes, sealedSize } from './file-cipher.js';
 import { folderFileStore, type FileStore } from './file-store.js';
 import { typeDetector } from './file-type.js';
+import { folderQuarantine } from './upload-quarantine.js';
 import { cleanupFiles, createChatFiles, createFileRoutes, disposition, isFilesPath, UPLOAD_LIMITS } from './files.js';
 import { stubWhoAmI } from './whoami-stub.test.js';
 
+const NO_MEMORY = { openFile: async () => null };
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 
 async function* from(...chunks: Uint8Array[]): AsyncGenerator<Uint8Array> {
@@ -156,28 +158,80 @@ class FakeFiles implements Files {
   used = 0;
   downloads: string[] = [];
   forbidden = new Set<string>();
-  states: string[] = [];
   async beginUpload(actor: JournalActor, chatId: string, name: unknown): Promise<FileResult<UploadTicket>> {
     if (actor.id === 'alice' && chatId === HOME) return { ok: false, error: 'files-not-here' };
     if (actor.id !== 'alice' || ![CHAT, PERSONAL].includes(chatId)) return { ok: false, error: 'not-found' };
     if (typeof name !== 'string' || name === '') return { ok: false, error: 'bad-name' };
     if (this.locked && chatId === PERSONAL) throw new PersonalClosedError();
     const key = chatId === PERSONAL ? randomBytes(32) : null;
-    return { ok: true, value: { id: randomUUID(), chatId, name, key, sealedKey: key, nameSealed: null } };
+    return { ok: true, value: { id: randomUUID(), chatId, place: null, name, key, sealedKey: key, nameSealed: null } };
+  }
+  places: UploadPlace[] = [];
+  async beginBaseUpload(actor: JournalActor, name: unknown, place: UploadPlace): Promise<FileResult<UploadTicket>> {
+    if (actor.id !== 'alice') return { ok: false, error: 'upload-forbidden' };
+    if (typeof name !== 'string' || name === '') return { ok: false, error: 'bad-name' };
+    if (place.visibility === 'никому') return { ok: false, error: 'bad-visibility' };
+    this.places.push(place);
+    return { ok: true, value: { id: randomUUID(), chatId: null, place, name, key: null, sealedKey: null, nameSealed: null } };
   }
   async register(actor: JournalActor, ticket: UploadTicket, stored: { sizeBytes: number; mime: string }): Promise<FileResult<StoredFile>> {
     if (this.registerFails) throw this.registerFails;
-    const file: StoredFile = { id: ticket.id, name: ticket.name, authorId: actor.id, source: 'chat-upload', chatId: ticket.chatId, ...stored, state: 'checking', personal: ticket.key !== null, createdAt: new Date() };
+    const file: StoredFile = { id: ticket.id, name: ticket.name, authorId: actor.id, source: ticket.chatId === null ? 'base-upload' : 'chat-upload', chatId: ticket.chatId, ...stored, state: 'checking', personal: ticket.key !== null, canMakePersonal: false, titleForAll: false, ask: ticket.key !== null, createdAt: new Date() };
     this.rows.set(file.id, { file, key: ticket.key });
     return { ok: true, value: file };
   }
-  async settle(id: string, state: 'ready' | 'quarantined'): Promise<void> {
+  to(id: string, state: StoredFile['state']): void {
     const r = this.rows.get(id);
-    this.states.push(`${id}:${state}`);
     if (r) this.rows.set(id, { ...r, file: { ...r.file, state } });
   }
-  async stuck(): Promise<string[]> {
-    return [...this.rows.values()].filter((r) => r.file.state === 'checking').map((r) => r.file.id);
+  async pass(id: string): Promise<void> {
+    this.to(id, 'ready');
+  }
+  async lost(id: string): Promise<void> {
+    this.to(id, 'ready');
+  }
+  async block(id: string): Promise<boolean> {
+    this.to(id, 'quarantined');
+    return true;
+  }
+  async unchecked(): Promise<UncheckedFile[]> {
+    return [];
+  }
+  async toCheck(): Promise<null> {
+    return null;
+  }
+  async statesOf(ids: readonly string[]): Promise<Map<string, StoredFile['state']>> {
+    return new Map(ids.flatMap((id) => (this.rows.has(id) ? [[id, this.rows.get(id)?.file.state as StoredFile['state']] as const] : [])));
+  }
+  async statesFor(actor: JournalActor, ids: readonly string[]): Promise<Map<string, StoredFile['state']>> {
+    return actor.id === 'alice' ? this.statesOf(ids.filter((id) => !this.deleted.has(id))) : new Map();
+  }
+  async ownPersonal(_actor: JournalActor, ids: readonly string[]): Promise<ReadonlySet<string>> {
+    return this.personalOf(ids);
+  }
+  async personalOf(ids: readonly string[]): Promise<ReadonlySet<string>> {
+    return new Set(ids.filter((id) => this.rows.get(id)?.file.personal === true));
+  }
+  async asks(actor: JournalActor, ids: readonly string[]): Promise<ReadonlySet<string>> {
+    return new Set(ids.filter((id) => actor.id === 'alice' && this.rows.get(id)?.file.ask === true));
+  }
+  answers: [readonly string[], string][] = [];
+  async answerOrigin(actor: JournalActor, ids: readonly string[], answer: OriginAnswer): Promise<FileResult<void>> {
+    if (actor.id !== 'alice' || !ids.every((id) => this.rows.has(id))) return { ok: false, error: 'not-found' };
+    if (this.locked) throw new PersonalClosedError();
+    if (!ids.every((id) => this.rows.get(id)?.file.ask)) return { ok: false, error: 'answered' };
+    for (const id of ids) {
+      const r = this.rows.get(id);
+      if (r) this.rows.set(id, { ...r, file: { ...r.file, ask: false } });
+    }
+    this.answers.push([ids, answer]);
+    return { ok: true, value: undefined };
+  }
+  async quarantinedIds(): Promise<string[]> {
+    return [...this.rows.values()].filter((r) => r.file.state === 'quarantined').map((r) => r.file.id);
+  }
+  async backupIds(): Promise<string[]> {
+    return [];
   }
   async access(actor: JournalActor, id: string): Promise<FileResult<FileAccess>> {
     const r = this.rows.get(id);
@@ -189,6 +243,10 @@ class FakeFiles implements Files {
     const r = await this.access(actor, id);
     return r.ok ? { ok: true, value: r.value.file } : r;
   }
+  async text(): Promise<FileResult<FileText>> {
+    // Текст отдаёт адрес базы: он проверяется в base.test.ts и на настоящей базе.
+    return { ok: false, error: 'not-found' };
+  }
   async recordDownload(_actor: JournalActor, file: StoredFile): Promise<void> {
     if (this.journalFails) throw Object.assign(new Error('журнал'), { code: 'JOURNAL_UNAVAILABLE' });
     this.downloads.push(file.id);
@@ -199,11 +257,21 @@ class FakeFiles implements Files {
     this.deleted.add(id);
     return { ok: true, value: undefined };
   }
-  async ofChat(_actor: JournalActor, chatId: string, ids: readonly string[]): Promise<Map<string, FileAccess>> {
+  async textInfo(): Promise<Map<string, FileTextInfo>> {
+    // Сведения о тексте проверяются на настоящей базе (packages/db).
+    return new Map();
+  }
+  async modelText(): Promise<string | null> {
+    return null;
+  }
+  async ofChat(_actor: JournalActor, chatId: string, ids: readonly string[], withFresh = false): Promise<Map<string, FileAccess>> {
     return new Map<string, FileAccess>(ids.flatMap((id) => {
       const r = this.rows.get(id);
-      return r && r.file.chatId === chatId && r.file.state === 'ready' && !this.deleted.has(id) ? [[id, r] as const] : [];
+      return r && r.file.chatId === chatId && (r.file.state === 'ready' || (withFresh && r.file.state === 'checking')) && !this.deleted.has(id) ? [[id, r] as const] : [];
     }));
+  }
+  async typeOld(): Promise<number> {
+    return 0;
   }
   async usedBytes(): Promise<number> {
     return this.used;
@@ -217,13 +285,17 @@ describe('адреса файлов', () => {
   let files: FakeFiles;
   let store: FileStore;
   let free: number;
+  let kicks: number;
+  let works: number;
   let server: Server;
   let base: string;
   beforeEach(async () => {
     files = new FakeFiles();
     free = 100 * 1024 ** 3;
+    kicks = 0;
+    works = 0;
     store = { ...folderFileStore(dir), freeBytes: async () => free };
-    server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, files: createFileRoutes({ whoAmI: stubWhoAmI, files, store }) }));
+    server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, files: createFileRoutes({ whoAmI: stubWhoAmI, files, store, onUploaded: () => (kicks += 1), onWork: () => (works += 1) }) }));
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   });
@@ -242,8 +314,42 @@ describe('адреса файлов', () => {
   const onDisk = async (): Promise<number> => (await store.list()).length;
   const idOf = async (r: Response): Promise<string> => {
     expect(r.status).toBe(201);
-    return ((await r.json()) as { id: string }).id;
+    const { id } = (await r.json()) as { id: string };
+    // Проверка прошла (5.8).
+    await files.pass(id);
+    return id;
   };
+
+  it('«личное или рабочее» (5.15): вопрос виден в карточке; один ответ на файлы сообщения; рабочий уходит на разбор текста; отказы — своими кодами', async () => {
+    const ids = [await idOf(await upload('а', { chat: PERSONAL })), await idOf(await upload('б', { chat: PERSONAL }))];
+    const answer = (body: unknown, who = 'employee:alice'): Promise<Response> =>
+      fetch(`${base}/api/files/origin`, { method: 'POST', headers: { ...head(who), 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const ask = async (id: string | undefined): Promise<unknown> => ((await (await call(`/api/files/${id}`)).json()) as { ask: unknown }).ask;
+    expect(await ask(ids[0])).toBe(true);
+    for (const [body, field] of [
+      [{ answer: 'work' }, 'ids'],
+      [{ ids: [], answer: 'work' }, 'ids'],
+      [{ ids: [7], answer: 'work' }, 'ids'],
+      [{ ids: Array.from({ length: 11 }, () => ids[0]), answer: 'work' }, 'ids'],
+      [{ ids, answer: 'ask' }, 'answer'],
+    ] as const) {
+      const r = await answer(body);
+      expect([r.status, await r.json()]).toEqual([400, { error: 'bad-request', field }]);
+    }
+    expect((await answer({ ids, answer: 'work' }, 'employee:bob')).status).toBe(404);
+    expect((await answer({ ids, answer: 'work' }, 'nobody')).status).toBe(401);
+    expect((await call('/api/files/origin')).status).toBe(405);
+    files.locked = true;
+    expect((await answer({ ids, answer: 'work' })).status).toBe(423);
+    files.locked = false;
+    expect([files.answers, works]).toEqual([[], 0]);
+    expect((await answer({ ids: [ids[0]], answer: 'personal' })).status).toBe(204);
+    expect(works).toBe(0);
+    expect((await answer({ ids: [ids[1]], answer: 'work' })).status).toBe(204);
+    expect([files.answers, works, await ask(ids[1])]).toEqual([[[[ids[0]], 'personal'], [[ids[1]], 'work']], 1, false]);
+    const again = await answer({ ids, answer: 'work' });
+    expect([again.status, await again.json()]).toEqual([409, { error: 'answered' }]);
+  });
 
   it('адрес загрузки — файлы, а не чат', () => {
     expect(isFilesPath(`/api/chats/${CHAT}/files`)).toBe(true);
@@ -251,14 +357,15 @@ describe('адреса файлов', () => {
     expect(isFilesPath('/api/files/x/content')).toBe(true);
   });
 
-  it('загрузил — карточка, скачивание байт в байт, запись в журнал; состояние уже ready', async () => {
+  it('загрузил — карточка, скачивание байт в байт, запись в журнал; файл отдан на проверку', async () => {
     const r = await upload('привет\n');
     expect(r.status).toBe(201);
     const made = (await r.json()) as Record<string, unknown>;
     expect(Object.keys(made).sort()).toEqual(['createdAt', 'id', 'mime', 'name', 'sizeBytes', 'state']);
-    expect(made).toMatchObject({ name: 'файл.txt', sizeBytes: 13, mime: 'text/plain', state: 'ready' });
+    expect(made).toMatchObject({ name: 'файл.txt', sizeBytes: 13, mime: 'text/plain', state: 'processing' });
+    expect(kicks).toBe(1);
     const card = await call(`/api/files/${String(made['id'])}`);
-    expect(await card.json()).toEqual({ ...made, authorId: 'alice', source: 'chat-upload', chatId: CHAT });
+    expect(await card.json()).toEqual({ ...made, authorId: 'alice', source: 'chat-upload', chatId: CHAT, ask: false });
     const got = await call(`/api/files/${String(made['id'])}/content`);
     expect(got.status).toBe(200);
     expect(await got.text()).toBe('привет\n');
@@ -269,6 +376,74 @@ describe('адреса файлов', () => {
     expect(got.headers.get('cache-control')).toBe('no-store');
     expect(got.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
     expect(files.downloads).toEqual([made['id']]);
+  });
+
+  it('наружу — processing, ready и failed; пойманный своими словами не называется (5.8; Т17.24)', async () => {
+    const id = await idOf(await upload('x'));
+    const state = async (): Promise<unknown> => ((await (await call(`/api/files/${id}`)).json()) as { state: unknown }).state;
+    expect(await state()).toBe('ready');
+    files.to(id, 'checking');
+    expect(await state()).toBe('processing');
+    files.to(id, 'quarantined');
+    expect(await state()).toBe('failed');
+    // Лента чата — теми же словами; чужому и у удалённого состояния нет.
+    const chatFiles = createChatFiles(files, store, NO_MEMORY);
+    expect([...(await chatFiles.states({ id: 'alice', email: 'a' }, [id]))]).toEqual([[id, 'failed']]);
+    expect((await chatFiles.states({ id: 'bob', email: 'b' }, [id])).size).toBe(0);
+    // Для модели пойманный — отдельным списком, и после удаления тоже.
+    const part: FilePart = { type: 'file', fileId: id, name: 'a', mime: 'text/plain', sizeBytes: 1 };
+    files.deleted.add(id);
+    expect([...(await chatFiles.caught([part, part]))]).toEqual([id]);
+    files.to(id, 'ready');
+    expect((await chatFiles.caught([part])).size).toBe(0);
+  });
+
+  it('ответ ждёт проверку файла, но не дольше срока; остановка ответа — раньше (5.8)', async () => {
+    const id = await idOf(await upload('x'));
+    const part: FilePart = { type: 'file', fileId: id, name: 'a', mime: 'text/plain', sizeBytes: 1 };
+    const timed = async (work: Promise<void>): Promise<number> => {
+      const at = Date.now();
+      await work;
+      return Date.now() - at;
+    };
+    const never = new AbortController().signal;
+    expect(await timed(createChatFiles(files, store, NO_MEMORY).checked([part], never))).toBeLessThan(200);
+    files.to(id, 'checking');
+    const waiting = createChatFiles(files, store, NO_MEMORY).checked([part], never);
+    setTimeout(() => files.to(id, 'ready'), 100);
+    expect(await timed(waiting)).toBeLessThan(2000);
+    files.to(id, 'checking');
+    const short = await timed(createChatFiles(files, store, NO_MEMORY, 300).checked([part], never));
+    expect(short).toBeGreaterThanOrEqual(250);
+    expect(short).toBeLessThan(2000);
+    const stop = new AbortController();
+    setTimeout(() => stop.abort(), 50);
+    expect(await timed(createChatFiles(files, store, NO_MEMORY).checked([part], stop.signal))).toBeLessThan(2000);
+    // На проверке файл приложить можно, содержимым модели он не уходит; пойманный — нельзя.
+    const alice: JournalActor = { id: 'alice', email: 'a' };
+    expect(await createChatFiles(files, store, NO_MEMORY).attach(alice, CHAT, [id])).toHaveLength(1);
+    expect((await createChatFiles(files, store, NO_MEMORY).texts(alice, CHAT, [part])).size).toBe(0);
+    files.to(id, 'quarantined');
+    expect(await createChatFiles(files, store, NO_MEMORY).attach(alice, CHAT, [id])).toBeNull();
+  });
+
+  it('прямо в базу (5.6): POST /api/files — место из запроса, байты на диске, текст пора доставать; отказы до приёма', async () => {
+    const put = (query: string, who = 'employee:alice', type = 'application/octet-stream'): Promise<Response> =>
+      fetch(`${base}/api/files?${query}`, { method: 'POST', body: 'регламент', headers: { ...head(who), 'Content-Type': type } });
+    const r = await put('name=a.txt&visibility=shared&categoryId=c1&categoryId=c2');
+    const made = (await r.json()) as { id: string };
+    expect([r.status, made]).toEqual([201, expect.objectContaining({ name: 'a.txt', mime: 'text/plain' })]);
+    expect(await (await call(`/api/files/${made.id}`)).json()).toMatchObject({ source: 'base-upload', chatId: null });
+    expect((await put('name=b.txt')).status).toBe(201);
+    expect(files.places).toEqual([{ visibility: 'shared', categoryIds: ['c1', 'c2'] }, {}]);
+    expect([kicks, await onDisk()]).toEqual([2, 2]);
+    const no = async (x: Promise<Response>): Promise<unknown[]> => [(await x).status, await (await x).json()];
+    expect(await no(put('name=c.txt', 'employee:bob'))).toEqual([403, { error: 'upload-forbidden' }]);
+    expect(await no(put('name='))).toEqual([400, { error: 'bad-request', field: 'name' }]);
+    expect(await no(put(`name=c&visibility=${encodeURIComponent('никому')}`))).toEqual([400, { error: 'bad-visibility' }]);
+    expect((await put('name=c', 'employee:alice', 'text/plain')).status).toBe(415);
+    expect((await call('/api/files')).status).toBe(405);
+    expect([kicks, await onDisk()]).toEqual([2, 2]);
   });
 
   it('?view=1 показывает разрешённые типы, HTML и SVG — только скачивание', async () => {
@@ -334,7 +509,7 @@ describe('адреса файлов', () => {
       expect((await call(path, 'nobody!')).status).toBe(401);
     }
     expect((await call(`/api/files/${randomUUID()}`)).status).toBe(404);
-    expect((await call('/api/files')).status).toBe(404);
+    expect((await call('/api/files/')).status).toBe(404);
     expect((await upload('x', { who: 'employee:bob' })).status).toBe(404);
     files.forbidden.add(id);
     expect((await call(`/api/files/${id}/content`)).status).toBe(403);
@@ -511,12 +686,12 @@ describe('адреса файлов', () => {
     expect(opened).toEqual([]);
   });
 
-  it('уборка: без записи и недописанное старше суток — убраны; свежее, известное и удалённое — нет; застрявшее проверено', async () => {
+  it('уборка: без записи и недописанное старше суток — убраны; свежее, известное и удалённое — нет; байты пойманного, оставшиеся на месте, уходят в карантин', async () => {
     const known = await idOf(await upload('x'));
     const gone = await idOf(await upload('y'));
     files.deleted.add(gone);
-    const row = files.rows.get(known) as FileAccess;
-    files.rows.set(known, { ...row, file: { ...row.file, state: 'checking' } });
+    const caught = await idOf(await upload('v'));
+    files.to(caught, 'quarantined');
     const [orphan, fresh] = [randomUUID(), randomUUID()];
     for (const id of [orphan, fresh]) await store.put(id, from(Buffer.from('z')));
     await mkdir(join(dir, '.tmp'), { recursive: true });
@@ -524,9 +699,9 @@ describe('адреса файлов', () => {
     await writeFile(join(dir, '.tmp', 'new'), 'x');
     const old = new Date(Date.now() - 25 * 3600_000);
     for (const p of [store.pathOf(known), store.pathOf(gone), store.pathOf(orphan), join(dir, '.tmp', 'old')]) await utimes(p, old, old);
-    expect(await cleanupFiles(files, store)).toEqual({ orphans: 1, unfinished: 1 });
+    expect(await cleanupFiles(files, store, folderQuarantine(join(dir, 'quarantine'), store))).toEqual({ orphans: 1, unfinished: 1 });
     expect((await store.list()).map((b) => b.id).sort()).toEqual([known, gone, fresh].sort());
     expect(await readdir(join(dir, '.tmp'))).toEqual(['new']);
-    expect(files.rows.get(known)?.file.state).toBe('ready');
+    expect(await readFile(join(dir, 'quarantine', caught.slice(0, 2), caught), 'utf8')).toBe('v');
   });
 });

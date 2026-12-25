@@ -1,0 +1,27 @@
+# Песочница поверх docker-compose.yml, пока только для проверки (live.sh). На сервер попадёт отдельной правкой, когда
+# этот файл встанет в корень репозитория: deploy.sh берёт его оттуда. Состав сверяет ops/server/check-compose.sh.
+services:
+  system:
+    volumes:
+      - sandbox-in:/var/lib/system/sandbox/in
+      - sandbox-out:/var/lib/system/sandbox/out:ro
+  sandbox:
+    build: { context: ./sandbox }
+    image: system-sandbox:${SYSTEM_VERSION:?}
+    runtime: runsc
+    network_mode: none
+    read_only: true
+    tmpfs: ["/tmp:size=256m,mode=1777,nosuid,nodev,noexec"]
+    volumes: ["sandbox-in:/in:ro", "sandbox-out:/out"]
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, KILL]
+    cpus: 1
+    mem_limit: 768m
+    memswap_limit: 768m
+    pids_limit: 256
+    restart: always
+volumes:
+  sandbox-in: &exchange
+    driver: local
+    driver_opts: { type: tmpfs, device: tmpfs, o: "size=64m,nr_inodes=4096,mode=1777,noswap,nosuid,nodev,noexec" }
+  sandbox-out: *exchange

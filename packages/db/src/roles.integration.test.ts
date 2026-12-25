@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { openDatabase, type Database, type NewThing, type People, type Role, type Roles, type Thing, type ThingPatch, type Things } from './index.js';
+import { loadAccess, securityRecipients } from './access.js';
 import { memoryJournal } from './memory-journal.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
@@ -126,16 +127,16 @@ describe.skipIf(url === '')('роли, категории и доступ на �
     it('Т11.26: в свежей установке ровно две роли; приглашённый — пользователь без прав', async () => {
       const list = await good(roles.listRoles(master));
       expect(list.map((r) => [r.builtin, r.people])).toEqual([['master', 1], ['user', 3]]);
-      expect(list[0]).toMatchObject({ rights: { createCategories: true, assignCategories: true, grantAccess: true }, upload: ['file', 'record'] });
-      expect(list[1]).toMatchObject({ rights: { createCategories: false, assignCategories: false, grantAccess: false }, upload: [], categoryIds: [], uploadCategoryIds: [] });
+      expect(list[0]).toMatchObject({ rights: { createCategories: true, assignCategories: true, grantAccess: true, createSkills: true }, upload: ['file', 'record'] });
+      expect(list[1]).toMatchObject({ rights: { createCategories: false, assignCategories: false, grantAccess: false, createSkills: true }, upload: [], categoryIds: [], uploadCategoryIds: [] });
       expect((await people.list()).map((p) => [p.email, p.role?.builtin])).toEqual([
         ['master@example.com', 'master'],
         ['ann@example.com', 'user'],
         ['bob@example.com', 'user'],
         ['eve@example.com', 'user'],
       ]);
-      expect(await roles.rightsOf(ann.id)).toEqual({ roleId: expect.any(String) as string, createCategories: false, assignCategories: false, grantAccess: false, upload: [] });
-      expect(await roles.rightsOf(master.id)).toEqual({ roleId: null, createCategories: true, assignCategories: true, grantAccess: true, upload: ['file', 'record'] });
+      expect(await roles.rightsOf(ann.id)).toEqual({ roleId: expect.any(String) as string, createCategories: false, assignCategories: false, grantAccess: false, createSkills: true, upload: [] });
+      expect(await roles.rightsOf(master.id)).toEqual({ roleId: null, createCategories: true, assignCategories: true, grantAccess: true, createSkills: true, upload: ['file', 'record'] });
       expect(await roles.rightsOf('кто-то')).toMatchObject({ roleId: null, grantAccess: false, upload: [] });
       expect((await roles.rightsOf(ann.id)).roleId).toBe(list.find((r) => r.builtin === 'user')?.id);
     });
@@ -160,6 +161,29 @@ describe.skipIf(url === '')('роли, категории и доступ на �
         ['role.deleted', { name: { before: 'Кадры' } }],
       ]);
       expect(journal.records[2]).toMatchObject({ person: { id: master.id }, object: { type: 'user', id: ann.id } });
+    });
+
+    it('опция «уведомления безопасности» (5.8, Т14.06): ставится, читается обратно, в журнале — security-notices; у Мастера есть всегда', async () => {
+      const role = await good(roles.createRole(master, { name: 'Охрана' }));
+      expect(role.rights.securityNotices).toBe(false);
+      await good(roles.assignRole(master, ann.id, role.id));
+      const q = admin as unknown as Parameters<typeof loadAccess>[0];
+      const given = async (): Promise<boolean[]> => [(await loadAccess(q, master.id)).securityNotices, (await loadAccess(q, ann.id)).securityNotices, (await loadAccess(q, bob.id)).securityNotices];
+      const listed = async () => (await good(roles.listRoles(master))).map((r) => [r.builtin ?? r.name, r.rights.securityNotices]);
+      expect(await given()).toEqual([true, false, false]);
+      journal.records.length = 0;
+
+      expect((await good(roles.changeRole(master, role.id, { rights: { securityNotices: true } }))).rights).toMatchObject({ securityNotices: true, grantAccess: false });
+      expect(Object.fromEntries(await listed())).toEqual({ master: true, user: false, Охрана: true });
+      expect(await given()).toEqual([true, true, false]);
+      expect((await securityRecipients(q)).map((p) => p.id).sort()).toEqual([master.id, ann.id].sort());
+      // Другое изменение роли опцию не сбрасывает.
+      expect((await good(roles.changeRole(master, role.id, { name: 'Охрана 2' }))).rights.securityNotices).toBe(true);
+      expect((await good(roles.changeRole(master, role.id, { rights: { securityNotices: false } }))).rights.securityNotices).toBe(false);
+      expect(await given()).toEqual([true, false, false]);
+      expect((await securityRecipients(q)).map((p) => p.id)).toEqual([master.id]);
+      expect(journal.records.map((e) => e.change?.['security-notices'])).toEqual([{ before: 'off', after: 'on' }, undefined, { before: 'on', after: 'off' }]);
+      expect(await roles.changeRole(ann, role.id, { rights: { securityNotices: true } })).toEqual(no('forbidden'));
     });
 
     it('без права — отказ; роль с «задавать доступ» видит список и меняет доступ, но не роли и права', async () => {
@@ -264,7 +288,7 @@ describe.skipIf(url === '')('роли, категории и доступ на �
     it('Т11.17: грузит в базу только роль с правом и только разрешённые виды; остальное создаётся как раньше', async () => {
       expect(await things.create(ann, { kind: 'file', title: 'x' })).toEqual(no('upload-forbidden'));
       expect(await things.create(ann, { kind: 'record', title: 'x' })).toEqual(no('upload-forbidden'));
-      await thing(ann, { kind: 'skill' });
+      await thing(ann, { kind: 'artifact' });
       // Рождённое в личном месте — не загрузка.
       await thing(ann, { kind: 'file' }, true);
       await give(ann, { upload: ['file'] });
@@ -420,10 +444,10 @@ describe.skipIf(url === '')('роли, категории и доступ на �
 
     it('Т16.32: свою вещь без права присваивать не пометить; с правом — только из доступных роли; невидимые остаются', async () => {
       const [hr, sales] = [await category('Кадры'), await category('Продажи')];
-      const t = await thing(ann);
+      const t = await thing(ann, { kind: 'project' });
       await give(ann, { categoryIds: [hr] });
       expect(await put(ann, t, { categoryIds: [hr] })).toEqual(no('forbidden'));
-      expect(await things.create(ann, { kind: 'process', title: 'x', categoryIds: [hr] })).toEqual(no('forbidden'));
+      expect(await things.create(ann, { kind: 'project', title: 'x', categoryIds: [hr] })).toEqual(no('forbidden'));
       await give(ann, { categoryIds: [hr], rights: { assignCategories: true } });
       expect(await put(ann, t, { categoryIds: [sales] })).toEqual(no('bad-category'));
       expect((await good(put(ann, t, { categoryIds: [hr] }))).categoryIds).toEqual([hr]);

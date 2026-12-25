@@ -17,20 +17,31 @@ export const fileContentApi = (id: string, view = false): string => `${fileApi(i
 /** Загрузка файла в чат (POST, тело — байты). */
 export const chatFilesApi = (chatId: string, name: string): string => `${CHATS_API}/${chatId}/files?name=${encodeURIComponent(name)}`;
 
+/** Страница вещи (5.7, #271, 7948843863, решение п. 1). */
+export const thingPage = (id: string): string => `/home/things/${id}`;
+
+/** Слова, по которым рядовой человек узнал бы о проверке загрузок (Т17.08, Т17.24). */
+export const TELLS = /virus|вірус|вирус|malware|threat|загроз|угроз|macro|макрос|quarantin|карантин|checking|scan|security|безпек|безопасн|blocked|заблок|перевірк|проверк/i;
+
 /** Ответ на загрузку. */
 export type Uploaded = { id: string; name: string; sizeBytes: number; mime: string; state: string; createdAt: string };
 /** Карточка файла: ещё автор, источник и чат рождения. */
 export type FileCard = Uploaded & { authorId?: string; source?: string; chatId?: string | null };
 
 /** Загрузить байты в чат; ответ как есть. Заявленный тип всегда application/octet-stream: тип определяет сервер. */
-export function uploadFile(page: Page, chatId: string, name: string, bytes: Buffer): Promise<BrowserResponse> {
+export const uploadFile = (page: Page, chatId: string, name: string, bytes: Buffer): Promise<BrowserResponse> => postBytes(page, chatFilesApi(chatId, name), bytes);
+
+/** Загрузить байты прямо в базу (5.6: #268, 7947819782, решение 7947833253, п. 1); ответ как есть. */
+export const uploadToBase = (page: Page, name: string, bytes: Buffer): Promise<BrowserResponse> => postBytes(page, `/api/files?name=${encodeURIComponent(name)}`, bytes);
+
+function postBytes(page: Page, path: string, bytes: Buffer): Promise<BrowserResponse> {
   return page.evaluate(
     async ({ path, base64 }) => {
       const body = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
       const res = await fetch(path, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/octet-stream' }, body });
       return { status: res.status, text: await res.text() };
     },
-    { path: chatFilesApi(chatId, name), base64: bytes.toString('base64') },
+    { path, base64: bytes.toString('base64') },
   );
 }
 

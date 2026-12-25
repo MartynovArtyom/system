@@ -25,7 +25,8 @@ const json = <T>(method: string, path: string, data: unknown): Promise<ApiResult
   call<T>(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
 
 export interface PeopleList {
-  people: { id: string; email: string; isMaster: boolean }[];
+  /** role — роль человека (карточка 5.1). */
+  people: { id: string; email: string; isMaster: boolean; role?: { id: string; builtin: 'master' | 'user' | null; name: string } | null }[];
   invitations: { id: string; email: string; expiresAt: string }[];
 }
 
