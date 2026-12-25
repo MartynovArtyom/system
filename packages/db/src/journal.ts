@@ -74,6 +74,12 @@ export const JOURNAL_ACTIONS = [
   'backup.failed',
   'memory.read',
   'skill.taken',
+  'skill.always-on',
+  'skill.always-off',
+  'skill.here-on',
+  'skill.here-off',
+  'skill.skipped',
+  'skill.returned',
   'file.uploaded',
   'file.downloaded',
   'file.deleted',
@@ -89,6 +95,8 @@ export const JOURNAL_ACTIONS = [
   'chat.answer-opened',
   'chat.answer-closed',
   'file.origin-answered',
+  'file.shared',
+  'file.made-personal',
 ] as const;
 export type JournalAction = (typeof JOURNAL_ACTIONS)[number];
 

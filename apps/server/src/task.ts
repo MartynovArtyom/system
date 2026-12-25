@@ -252,6 +252,8 @@ export interface TaskCall {
   readonly chatId: string;
   readonly answerId: string;
   readonly messageId: string;
+  /** Сообщения, ушедшие вместе с ним (6.63). */
+  readonly earlier?: readonly string[];
   readonly sight: TaskSight;
   /** Прочитанное из файлов (6.44). */
   readonly reading: TaskRead;
@@ -301,7 +303,7 @@ async function lookUp(call: TaskCall, changes: unknown): Promise<TaskToolResult 
 export async function runTask(call: TaskCall, args: Readonly<Record<string, unknown>>): Promise<TaskToolResult> {
   const found = await lookUp(call, args['changes']);
   if (found !== null) return found;
-  const r = await call.tasks.change(call.actor, call.chatId, { answerId: call.answerId, messageId: call.messageId, seen: call.sight.seen, reading: call.reading, changes: args['changes'] });
+  const r = await call.tasks.change(call.actor, call.chatId, { answerId: call.answerId, messageId: call.messageId, ...(call.earlier ? { earlier: call.earlier } : {}), seen: call.sight.seen, reading: call.reading, changes: args['changes'] });
   if (r.ok) {
     call.sight.unopened = null;
     for (const t of r.value) look(call.sight, t);
@@ -329,6 +331,12 @@ export async function runTask(call: TaskCall, args: Readonly<Record<string, unkn
 export function taskAtWork(sight: TaskSight): ChatTask | null {
   const working = [...sight.tasks.values()].filter((t) => t.doc.status === 'working');
   return working.length === 1 ? (working[0] as ChatTask) : null;
+}
+
+/** Задача, к которой относится взятый скилл (6.53): «в работе», а пока такой нет — единственная незаконченная. */
+export function taskForSkill(sight: TaskSight): ChatTask | null {
+  const open = [...sight.tasks.values()].filter((t) => t.doc.status !== 'done');
+  return taskAtWork(sight) ?? (open.length === 1 ? (open[0] as ChatTask) : null);
 }
 
 /** Можно ли выполнить инструмент, который создаёт, меняет или отправляет (Т07.28). */

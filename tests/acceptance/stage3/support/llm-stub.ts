@@ -117,8 +117,8 @@ export type LlmStub = {
    *  Круг с результатом инструмента (последнее сообщение — role 'tool') заглушка отвечает fastAnswer(текст результата). */
   queueToolCall(name: string, args: Record<string, unknown>): void;
   /** То же, но несколько вызовов в одном ответе модели, по порядку (6.43); say — текст, которым модель ответит на их
-   *  результаты вместо обычного (6.59). */
-  queueToolCalls(calls: readonly StubToolCall[], say?: string): void;
+   *  результаты вместо обычного (6.59); after — чего модель ждёт, прежде чем ответить вызовами. */
+  queueToolCalls(calls: readonly StubToolCall[], say?: string, after?: Promise<void>): void;
   /** Убрать вызовы, до которых дело не дошло; сколько их было (6.59). */
   dropQueued(): number;
   /** Действие, которое создаёт, меняет или отправляет (6.43, Т07.28): если в запросе есть инструмент task, перед вызовом
@@ -210,7 +210,7 @@ export async function startLlmStub(): Promise<LlmStub> {
   let keysRevoked = false;
   let noKeyOk = false;
   const stepsOf = new Map<string, number>([[SLOW_MODEL, SLOW_STEPS]]);
-  const toolCalls: Array<{ calls: readonly StubToolCall[]; inTask: boolean; say?: string }> = [];
+  const toolCalls: Array<{ calls: readonly StubToolCall[]; inTask: boolean; say?: string; after?: Promise<void> }> = [];
   let sayNext: string | undefined;
   const known = (m: string) => (m === FAST_MODEL || m === ALT_MODEL || m === SLOW_MODEL || extra.has(m)) && !dropped.has(m);
 
@@ -280,6 +280,7 @@ export async function startLlmStub(): Promise<LlmStub> {
       const last = call.messages.at(-1);
       const queued = call.tools && call.tools.length > 0 && last?.role !== 'tool' ? toolCalls.shift() : undefined;
       if (queued) {
+        await queued.after;
         sayNext = queued.say;
         const callOf = (c: StubToolCall, callId: string) => ({ id: callId, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.args) } });
         const tcs = queued.calls.map((c, i) => callOf(c, i === 0 ? STUB_TOOL_CALL_ID : `${STUB_TOOL_CALL_ID}-${i + 1}`));
@@ -411,8 +412,8 @@ export async function startLlmStub(): Promise<LlmStub> {
     queueToolCall: (name, args) => {
       toolCalls.push({ calls: [{ name, args }], inTask: false });
     },
-    queueToolCalls: (list, say) => {
-      toolCalls.push({ calls: list, inTask: false, ...(say !== undefined ? { say } : {}) });
+    queueToolCalls: (list, say, after) => {
+      toolCalls.push({ calls: list, inTask: false, ...(say !== undefined ? { say } : {}), ...(after ? { after } : {}) });
     },
     dropQueued: () => toolCalls.splice(0).length,
     queueAction: (name, args) => {

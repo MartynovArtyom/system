@@ -22,6 +22,8 @@ export interface Attachment {
   state: 'uploading' | FileState;
   /** Сколько отправлено, проценты. */
   progress: number;
+  /** Уже стоит в отправленном сообщении (6.48): из поля убирается, из базы — нет. */
+  kept?: boolean;
 }
 
 export interface Attachments {
@@ -34,6 +36,10 @@ export interface Attachments {
   ready: FilePart[];
   /** Ушло сообщением — убрать из поля. */
   sent: (ids: readonly string[]) => void;
+  /** Поставить в поле файлы отправленного сообщения, без загрузки заново (6.48). */
+  put: (files: readonly FilePart[]) => void;
+  /** Опустошить поле: ушедшее сообщением остаётся, добавленное и не отправленное удаляется. */
+  clear: (sent?: readonly string[]) => void;
   /** Сервер не принял файлы сообщения: узнать, какой из них не загрузился. */
   recheck: () => Promise<void>;
 }
@@ -129,7 +135,7 @@ export function useAttachments(chatId: string): Attachments {
       if (!a) return;
       waiting.current = waiting.current.filter((w) => w.key !== key);
       running.current.get(key)?.abort();
-      if (a.id === null || a.state === 'failed') return drop([key]);
+      if (a.id === null || a.state === 'failed' || a.kept) return drop([key]);
       // Передумал — в базе лишнего не остаётся. Уже удалён — цель достигнута.
       deleteFile(a.id).then(
         () => drop([key]),
@@ -147,6 +153,35 @@ export function useAttachments(chatId: string): Attachments {
     (ids: readonly string[]): void => {
       setError(null);
       drop(list.filter((a) => a.id !== null && ids.includes(a.id)).map((a) => a.key));
+    },
+    [list, drop],
+  );
+
+  const put = useCallback(
+    (files: readonly FilePart[]): void => {
+      const fresh = files.flatMap((f): Attachment[] => {
+        // Удалён или больше не открыт: отправить его нельзя.
+        if (f.state === null) return [];
+        const key = ++seq.current;
+        held.current.add(key);
+        if (f.state === 'processing') watching.current.set(key, watchFile(f.fileId, (state) => patch(key, { state: state ?? 'failed' })));
+        return [{ key, id: f.fileId, name: f.name, mime: f.mime, sizeBytes: f.sizeBytes, state: f.state ?? 'ready', progress: 100, kept: true }];
+      });
+      setList((prev) => [...prev, ...fresh]);
+    },
+    [patch],
+  );
+
+  const clear = useCallback(
+    (gone: readonly string[] = []): void => {
+      setError(null);
+      const keys = list.map((a) => a.key);
+      waiting.current = waiting.current.filter((w) => !keys.includes(w.key));
+      for (const a of list) {
+        running.current.get(a.key)?.abort();
+        if (a.id !== null && !a.kept && a.state !== 'failed' && !gone.includes(a.id)) deleteFile(a.id).catch(signedOut);
+      }
+      drop(keys);
     },
     [list, drop],
   );
@@ -175,7 +210,7 @@ export function useAttachments(chatId: string): Attachments {
       ? [{ type: 'file', fileId: a.id, name: a.name, mime: a.mime, sizeBytes: a.sizeBytes, state: a.state }]
       : [],
   );
-  return { list, error, uploading: list.some((a) => a.state === 'uploading'), add, remove, ready, sent, recheck };
+  return { list, error, uploading: list.some((a) => a.state === 'uploading'), add, remove, ready, sent, put, clear, recheck };
 }
 
 /** Приложенное к сообщению до отправки и отказ по пределу. */

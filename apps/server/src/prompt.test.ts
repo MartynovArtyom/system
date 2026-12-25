@@ -29,6 +29,7 @@ const ALL_SLOTS: PromptSlots = {
   tools: 'TOOLS-TEXT',
   memoryIndex: 'MEMORY-TEXT',
   personalizer: 'PERSONALIZER-TEXT',
+  ownSkills: 'ALWAYS-TEXT',
   historySummary: 'SUMMARY-TEXT',
 };
 const FAMILIES: readonly [Family, ModelProvider, string][] = [
@@ -159,7 +160,7 @@ describe('места 3.13 и 3.14', () => {
     const r = buildRequest(input(provider, model, ALL_SLOTS));
     expect(r.sections.map((s) => s.name)).toEqual([...SECTION_ORDER]);
     const at = (t: string) => r.system.indexOf(t);
-    const order = ['AGENT-TEXT', 'TOOLS-TEXT', LANGUAGE, 'PERSONALIZER-TEXT', 'SUMMARY-TEXT'].map(at);
+    const order = ['AGENT-TEXT', 'TOOLS-TEXT', LANGUAGE, 'PERSONALIZER-TEXT', 'ALWAYS-TEXT', 'SUMMARY-TEXT'].map(at);
     expect(at('MEMORY-TEXT'), 'индекс памяти — в сообщении, не в подсказке (3.24)').toBe(-1);
     expect(order.every((p) => p > -1)).toBe(true);
     expect([...order].sort((x, y) => x - y)).toEqual(order);

@@ -647,7 +647,7 @@ export async function startServer(
   const keysAddress = env['SYSTEM_KEYS_ADDR']?.trim() ?? '';
   const personalKeys = keysAddress !== '' ? db.openPersonalKeys(journal, { address: keysAddress }) : undefined;
   // Экраны входа сразу на языке встречи (Т04.22).
-  const routes = createRoutes({ auth, people: db.openPeople(journal), things: db.openThings(journal, personalKeys), thingProperties: db.openThingProperties(journal, personalKeys), personalChats: db.openPersonalChats(journal, personalKeys), skills: db.openSkills(journal), roles, accessRequests: db.openAccessRequests(journal), webRoot, onSignInLimit: signInLimitReporter(events), pageLanguage: async () => (await appearanceStore.get()).language });
+  const routes = createRoutes({ auth, people: db.openPeople(journal), things: db.openThings(journal, personalKeys), thingProperties: db.openThingProperties(journal, personalKeys), personalChats: db.openPersonalChats(journal, personalKeys), personalFiles: db.openPersonalFiles(journal, personalKeys), skills: db.openSkills(journal), personSkills: db.openPersonSkills(journal), roles, accessRequests: db.openAccessRequests(journal), webRoot, onSignInLimit: signInLimitReporter(events), pageLanguage: async () => (await appearanceStore.get()).language });
   // Очередь заданий (карточка 2.3): схема уже стоит (migrate), задания берутся с момента старта.
   const jobs = db.openJobs(journal);
   defineSelftest(jobs);
@@ -712,7 +712,9 @@ export async function startServer(
   // Память чата (3.13): пересказ, индекс, get_record и открытие файла инструментами (5.4) — права и журнал в шве.
   const memory = db.openMemory(journal, personalKeys);
   // Расход, который не записался, ждёт записи и держит лимит (карточка 3.34).
-  const spendDebts = createSpendDebts(llmConnections, { onStuck: (since, requests, recorded) => events.spendUnrecorded(since, requests, recorded) });
+  const spendDebts = createSpendDebts(llmConnections, db.openSpendRecovery(), { onStuck: (since, requests, recorded) => events.spendUnrecorded(since, requests, recorded) });
+  // Ответы, оборванные падением сервера, — в учёт оценкой, тоже до приёма запросов (карточка 3.36, Т02.50).
+  await spendDebts.recover();
   const chats = createChatRoutes({
     whoAmI: whoAmIFromSession(auth),
     store: chatStore,
@@ -720,6 +722,7 @@ export async function startServer(
     memory,
     tasks: db.openTasks(journal, personalKeys),
     skills: db.openSkillUse(journal),
+    personSkills: db.openPersonSkills(journal),
     notifications,
     notificationsLimit,
     files: createChatFiles(fileSeam, fileStore, memory),
@@ -770,5 +773,6 @@ export async function startServer(
   );
   server.listen(port, env['HOST']);
   await once(server, 'listening');
+  void chats.resumeWaiting();
   return { server, version, jobs, spendDebts };
 }

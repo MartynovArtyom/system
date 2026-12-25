@@ -3,7 +3,7 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { AccessRequests, Auth, People, Skill, SkillFailure, SkillItem, Skills, SkillVersion } from '@system/db';
+import type { AccessRequests, Auth, OwnSkillsResult, People, PersonSkills, Skill, SkillFailure, SkillItem, Skills, SkillVersion } from '@system/db';
 import { createHandler } from './app.js';
 import { createRoutes } from './routes.js';
 
@@ -33,6 +33,8 @@ const ITEM: SkillItem = {
 const SKILL: Skill = { ...ITEM, text: 'Шаг первый', revision: 3 };
 const ITEM_JSON = { ...ITEM, createdAt: '1970-01-01T00:00:00.000Z', updatedAt: '1970-01-01T00:00:01.000Z' };
 const SKILL_JSON = { ...ITEM_JSON, text: 'Шаг первый', revision: 3 };
+/** Карточка (6.61): с отметкой и её ценой. */
+const CARD_JSON = { ...SKILL_JSON, always: true, chars: 10, words: 2, willFit: false, checks: [] };
 
 const VERSION: SkillVersion = {
   number: 3,
@@ -71,12 +73,21 @@ describe('адреса скиллов', () => {
     restore: (...args) => (calls.push(['restore', ...args]), answer()),
     seen: async (...args) => (calls.push(['seen', ...args]), failure ?? { ok: true, value: undefined }),
   };
+  const ALWAYS = { items: [{ key: 'k', id: ID, title: 'Отчёт', state: 'on', chars: 10, words: 2 }], chars: 10, words: 2 } as const;
+  let marking: OwnSkillsResult;
+  const personSkills = {
+    always: async (actor) => (calls.push(['always', actor.id]), ALWAYS),
+    mark: async (actor, id) => (calls.push(['mark', actor.id, id]), marking),
+    unmark: async (actor, id) => (calls.push(['unmark', actor.id, id]), marking),
+    marked: async () => new Set([ID]),
+    willFit: async () => false,
+  } as Partial<PersonSkills> as PersonSkills;
   const requests = {
     closed: async () => ({ thing: { id: ID, kind: 'skill', title: 'Отчёт', type: 'skill', subtype: null }, request: null }),
   } as unknown as AccessRequests;
 
   async function start(withStore = true): Promise<void> {
-    const routes = createRoutes({ auth, people: {} as People, webRoot: '/nowhere', accessRequests: requests, ...(withStore ? { skills } : {}) });
+    const routes = createRoutes({ auth, people: {} as People, webRoot: '/nowhere', accessRequests: requests, ...(withStore ? { skills, personSkills } : {}) });
     const s = createServer(createHandler(SHA, async () => true, routes));
     server = s;
     await new Promise<void>((resolve) => s.listen(0, '127.0.0.1', resolve));
@@ -92,6 +103,7 @@ describe('адреса скиллов', () => {
   beforeEach(async () => {
     calls = [];
     failure = null;
+    marking = { ok: true, value: ALWAYS, noRoom: false };
     await start();
   });
   afterEach(stop);
@@ -119,6 +131,22 @@ describe('адреса скиллов', () => {
     expect((await call('GET', '/api/skills')).status).toBe(503);
   });
 
+  it('«всегда» (6.61): свои отметки, поставить, убрать; предупреждение, предел и отказ; признак в списке', async () => {
+    const body = { ...ALWAYS, charsMax: 100_000 };
+    expect(await call('GET', '/api/skills/always')).toMatchObject({ status: 200, json: body });
+    expect((await call('PUT', `/api/skills/${ID}/always`)).json).toEqual(body);
+    marking = { ok: true, value: ALWAYS, noRoom: true };
+    expect((await call('PUT', `/api/skills/${ID}/always`)).json).toEqual({ ...body, warning: 'no-room' });
+    marking = { ok: false, error: 'too-many', limit: 10 };
+    expect(await call('PUT', `/api/skills/${ID}/always`)).toMatchObject({ status: 409, json: { error: 'too-many', limit: 10 } });
+    marking = { ok: false, error: 'not-found' };
+    expect(await call('DELETE', '/api/skills/always/k')).toMatchObject({ status: 404, json: { error: 'not-found' } });
+    expect(calls).toEqual([['always', USER.id], ...[1, 2, 3].map(() => ['mark', USER.id, ID]), ['unmark', USER.id, 'k']]);
+    for (const [method, path, allow] of [['POST', 'always', 'GET'], ['GET', 'always/k', 'DELETE'], ['GET', `${ID}/always`, 'PUT']] as const) expect(await call(method, `/api/skills/${path}`)).toMatchObject({ status: 405, allow });
+    expect((await call('GET', '/api/skills/always', undefined, '')).status).toBe(401);
+    expect((await call('GET', '/api/skills')).json).toMatchObject({ items: [{ always: true }] });
+  });
+
   it('список: условия уходят в ядро, текста в ответе нет; неверные условия — 400', async () => {
     expect(await call('GET', '/api/skills')).toMatchObject({ status: 200, json: { items: [ITEM_JSON], next: 'дальше' } });
     await call('GET', '/api/skills?mine=true&q=%D0%BE%D1%82&limit=200&cursor=abc');
@@ -130,7 +158,7 @@ describe('адреса скиллов', () => {
 
   it('создание: 201 и скилл целиком; лишнее поле — 400; длинный текст проходит', async () => {
     const body = { title: 'Отчёт', text: 'я'.repeat(100_000), whenToUse: 'Просят отчёт', categoryIds: [CAT], visibility: 'hidden' };
-    expect(await call('POST', '/api/skills', body)).toMatchObject({ status: 201, json: SKILL_JSON });
+    expect(await call('POST', '/api/skills', body)).toMatchObject({ status: 201, json: CARD_JSON });
     expect(calls).toEqual([['create', USER, body]]);
     expect(await call('POST', '/api/skills', { ...body, authorId: ID })).toMatchObject({ status: 400, json: { error: 'bad-request', field: 'authorId' } });
     expect(calls).toHaveLength(1);
@@ -138,7 +166,7 @@ describe('адреса скиллов', () => {
   });
 
   it('правка: нужен номер правки и что менять; категории и видимость здесь не меняются', async () => {
-    expect(await call('PATCH', `/api/skills/${ID}`, { revision: 3, text: 'Иначе' })).toMatchObject({ status: 200, json: SKILL_JSON });
+    expect(await call('PATCH', `/api/skills/${ID}`, { revision: 3, text: 'Иначе' })).toMatchObject({ status: 200, json: CARD_JSON });
     // «Когда применять» (Т10.47) меняется и одно; null доходит до ядра: это «убрать», а не «не трогать».
     for (const whenToUse of ['Иначе', null]) expect((await call('PATCH', `/api/skills/${ID}`, { revision: 3, whenToUse })).status).toBe(200);
     expect(calls.splice(1)).toEqual([['update', USER, ID, { revision: 3, whenToUse: 'Иначе' }], ['update', USER, ID, { revision: 3, whenToUse: null }]]);
@@ -165,7 +193,7 @@ describe('адреса скиллов', () => {
       [{ ok: false, error: 'not-found' }, 404, { error: 'not-found' }],
       [{ ok: false, error: 'forbidden' }, 403, { error: 'forbidden' }],
       [{ ok: false, error: 'name-taken', suggestion: 'Отчёт 2' }, 409, { error: 'name-taken', suggestion: 'Отчёт 2' }],
-      [{ ok: false, error: 'changed', skill: SKILL }, 409, { error: 'changed', skill: SKILL_JSON }],
+      [{ ok: false, error: 'changed', skill: SKILL }, 409, { error: 'changed', skill: CARD_JSON }],
     ];
     for (const [f, status, json] of cases) {
       failure = f;
@@ -184,7 +212,7 @@ describe('адреса скиллов', () => {
     expect([list.status, list.json]).toEqual([200, { items: [{ number, title, whenToUse, author, createdAt, changed, restoredFrom }], next: '3' }]);
     const one = await call('GET', `${at}/versions/3`);
     expect([one.status, one.json]).toEqual([200, VERSION_JSON]);
-    expect(await call('POST', `${at}/versions/1/restore`, { revision: 3 })).toMatchObject({ status: 200, json: SKILL_JSON });
+    expect(await call('POST', `${at}/versions/1/restore`, { revision: 3 })).toMatchObject({ status: 200, json: CARD_JSON });
     expect((await call('PUT', `${at}/seen`, { revision: 3 })).status).toBe(204);
     expect(calls).toEqual([
       ['versions', USER, ID, { limit: 1, before: 4 }],
@@ -213,7 +241,7 @@ describe('адреса скиллов', () => {
     failure = { ok: false, error: 'same' };
     expect(await call('POST', `${at}/versions/3/restore`, { revision: 3 })).toMatchObject({ status: 409, json: { error: 'same' } });
     failure = { ok: false, error: 'changed', skill: SKILL };
-    expect(await call('POST', `${at}/versions/1/restore`, { revision: 1 })).toMatchObject({ status: 409, json: { error: 'changed', skill: SKILL_JSON } });
+    expect(await call('POST', `${at}/versions/1/restore`, { revision: 1 })).toMatchObject({ status: 409, json: { error: 'changed', skill: CARD_JSON } });
     failure = { ok: false, error: 'forbidden' };
     expect(await call('GET', `${at}/versions`)).toMatchObject({ status: 403, json: { thing: { id: ID }, request: null } });
     failure = { ok: false, error: 'not-found' };

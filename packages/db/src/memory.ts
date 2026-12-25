@@ -10,7 +10,7 @@ import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
 import type { ModelProvider, Responder } from './chats.js';
 import { withPersonalSubtypes } from './types.js';
-import { historyFrom, opens } from './things.js';
+import { historyFrom, opens, sealedName } from './things.js';
 
 export const MEMORY_FORMAT_VERSION = 1;
 
@@ -345,8 +345,8 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     let found: ReadableFile | null = null;
     if (isUuid(id) && isUuid(reader.actor.id)) {
       const personal = await personalHere(reader.actor, reader.chatId);
-      const r = await pool.query<{ id: string; mime: string; sizeBytes: string; sealedKey: Buffer | null; plainKey: Buffer | null }>(
-        `SELECT f."id", f."mime", f."sizeBytes", f."sealedKey", f."plainKey" FROM "file" f JOIN "thing" t ON t."id" = f."id"
+      const r = await pool.query<{ id: string; mime: string; sizeBytes: string; authorId: string; sealedKey: Buffer | null; plainKey: Buffer | null }>(
+        `SELECT f."id", f."mime", f."sizeBytes", t."authorId", f."sealedKey", f."plainKey" FROM "file" f JOIN "thing" t ON t."id" = f."id"
           WHERE f."id" = $1 AND f."state" = 'ready' AND ${opens('t', '$2', '$3')} AND (${thingAllowed('t', '$2', personal)} OR f."chatId" = $4::uuid)`,
         // Файл, приложенный к этому же чату, читается и в открытом: его и так видят те, кто читает чат (5.15).
         [id, reader.actor.id, await isMaster(pool, reader.actor.id), reader.chatId !== undefined && isUuid(reader.chatId) ? reader.chatId : null],
@@ -354,7 +354,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       const row = r.rows[0];
       if (row) {
         try {
-          const key = row.sealedKey === null ? row.plainKey : Buffer.from(await vault().decryptPersonal(reader.actor.id, new Uint8Array(row.sealedKey)));
+          const key = row.sealedKey === null ? row.plainKey : Buffer.from(await vault().decryptPersonal(row.authorId, new Uint8Array(row.sealedKey)));
           found = { file: { id: row.id, mime: row.mime, sizeBytes: Number(row.sizeBytes) }, key };
         } catch (err) {
           if (!vaultShut(err)) throw err;
@@ -446,7 +446,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       const master = await isMaster(pool, actor.id);
       const personal = await personalHere(actor, options.exceptChatId);
       const things = await pool.query<{ id: string; title: string; kind: string; type: string; subtype: string | null; createdAt: Date; nameSealed: Buffer | null }>(
-        `SELECT t."id", t."title", t."kind", t."type", t."subtype", t."createdAt", f."nameSealed"
+        `SELECT t."id", t."title", t."kind", t."type", t."subtype", t."createdAt", ${sealedName('t', 'f')} AS "nameSealed"
            FROM "thing" t LEFT JOIN "file" f ON f."id" = t."id"
           WHERE t."kind" NOT IN ${NOT_RECORDS} AND ${opens('t', '$1', '$2')} AND ${thingAllowed('t', '$1', personal)}
           ORDER BY t."createdAt" DESC, t."id" LIMIT $3`,
@@ -565,7 +565,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       if (parsed.kind === 'thing') {
         const master = await isMaster(pool, reader.actor.id);
         const r = await pool.query<{ id: string; title: string; kind: string; type: string; subtype: string | null; createdAt: Date; nameSealed: Buffer | null; mime: string | null }>(
-          `SELECT t."id", t."title", t."kind", t."type", t."subtype", t."createdAt", f."nameSealed", f."mime"
+          `SELECT t."id", t."title", t."kind", t."type", t."subtype", t."createdAt", ${sealedName('t', 'f')} AS "nameSealed", f."mime"
              FROM "thing" t LEFT JOIN "file" f ON f."id" = t."id"
             WHERE t."id" = $1 AND t."kind" NOT IN ${NOT_RECORDS} AND ${opens('t', '$2', '$3')} AND ${thingAllowed('t', '$2', personal)}`,
           [parsed.id, reader.actor.id, master],

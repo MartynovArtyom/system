@@ -17,6 +17,7 @@ import {
   opens,
   ownsAs,
   setCategories,
+  bornPersonal,
   widens,
   type Place,
   type SteppedThings,
@@ -137,8 +138,12 @@ interface Row extends Place {
   readonly authorId: string;
   readonly authorEmail: string;
   readonly personalOrigin: boolean;
+  /** Личный файл отмечен «публичным» без «поделиться» (5.26). */
+  readonly titleOpen: boolean;
   /** Чат, рождённый личным (5.15): открытый как «публичное», он виден всем. */
   readonly bornPersonal: boolean;
+  /** Файл, о котором автор ещё не ответил «личное или рабочее» (5.15). */
+  readonly asking: boolean;
   /** Файл ещё на проверке: его открывает только автор. */
   readonly checking: boolean;
   readonly open: boolean;
@@ -199,10 +204,11 @@ export function createThingProperties(pool: pg.Pool, journal: Journal, things: T
 
   async function rowOf(q: Q, viewerId: string, master: boolean, id: string, lock = false): Promise<Row | null> {
     const r = await q.query<Row>(
-      `SELECT t."id", t."kind", t."title", t."authorId", u."email" AS "authorEmail", t."visibility", t."visibilityFrom", t."personalOrigin",
+      `SELECT t."id", t."kind", t."title", t."authorId", u."email" AS "authorEmail", t."visibility", t."visibilityFrom", t."personalOrigin", t."titleOpen",
               ARRAY(SELECT tc."categoryId"::text FROM "thing_category" tc WHERE tc."thingId" = t."id" ORDER BY tc."categoryId") AS "categoryIds",
               EXISTS (SELECT 1 FROM "file" f WHERE f."id" = t."id" AND f."state" <> 'ready') AS "checking",
-              EXISTS (SELECT 1 FROM "chat" bc WHERE bc."id" = t."id" AND bc."personal") AS "bornPersonal",
+              ${bornPersonal('t')} AS "bornPersonal",
+              EXISTS (SELECT 1 FROM "file" af WHERE af."id" = t."id" AND af."originAnswer" = 'ask') AS "asking",
               ${opens('t', '$2', '$3')} AS "open", ${grants('t', '$2', '$3')} AS "grants"
          FROM "thing" t JOIN "user" u ON u."id" = t."authorId" WHERE t."id" = $1 AND NOT t."system"${lock ? ' FOR UPDATE OF t' : ''}`,
       [id, viewerId, master],
@@ -378,16 +384,17 @@ export function createThingProperties(pool: pg.Pool, journal: Journal, things: T
           categories: t.categoryIds.filter((c) => tree.visible(c)).map((c) => ({ ...pathOf(tree, c), visibility: tree.effectiveVisibility(c) })),
           visibility: {
             value: t.visibility,
-            from: t.personalOrigin ? 'origin' : t.visibilityFrom === null ? 'own' : 'category',
+            from: t.personalOrigin && !t.titleOpen ? 'origin' : t.visibilityFrom === null ? 'own' : 'category',
             category: !t.personalOrigin && t.visibilityFrom !== null && tree.visible(t.visibilityFrom) ? pathOf(tree, t.visibilityFrom) : null,
           },
           seen: seenBy(t, roles, await circle(pool, tree, t.id, t)),
           can: {
             addCategories: !rest.some(mine) ? 'no' : free ? 'any' : 'not-widening',
             removeCategories: free,
-            visibility: owner && (!t.personalOrigin || t.bornPersonal),
+            // Файл, рождённый личным, отмечает «публичным» и снова делает личным только автор, ответив «личное или рабочее» (5.26).
+            visibility: owner && (t.kind === 'file' && t.bornPersonal ? own && !t.asking : !t.personalOrigin || t.bornPersonal),
             title: owner,
-            share: owner && (!t.personalOrigin || t.bornPersonal),
+            share: owner && (!t.personalOrigin || t.bornPersonal) && !t.asking,
             propose: !t.personalOrigin && rest.some((c) => !alone(c)),
             askType: t.kind === 'file' && !t.checking && t.grants,
           },

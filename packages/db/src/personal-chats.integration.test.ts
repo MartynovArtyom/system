@@ -308,6 +308,19 @@ describe.skipIf(url === '')('личный чат на настоящих Postgre
     expect((await good(chats.getChat(ann, chat))).openFrom).toBe(3);
   });
 
+  it('ждущее сообщение (6.63) при открытии чата остаётся ждать шифротекстом: видит его только автор, а ушло — читают и остальные', async () => {
+    const text = 'ждёт своей очереди';
+    const { id } = await good(chats.addWaiting(ann, chat, [{ type: 'text', text }]));
+    await open(chat, 'public', ann, 'new');
+    const waits = async (who: Person) => (await good(chats.listWaiting(who, chat))).map((m) => m.parts);
+    expect([await waits(ann), await waits(bob), await waits(master)]).toEqual([[[{ type: 'text', text }]], [], []]);
+    expect((await admin.query('SELECT "sealed" IS NOT NULL AS "sealed", "parts" FROM "chat_waiting" WHERE "id" = $1', [id])).rows).toEqual([{ sealed: true, parts: null }]);
+    const wordsOf = async () => (await good(chats.readMessages(bob, chat))).messages.flatMap((m) => m.parts).flatMap((x) => (x.type === 'text' ? [x.text] : []));
+    expect(await wordsOf()).toEqual([]);
+    await good(chats.sendWaiting(ann, chat, { ids: [id], agent: { role: 'agent', status: 'done', parts: [{ type: 'text', text: 'понял' }] } }));
+    expect(await wordsOf()).toContain(text);
+  });
+
   it('прежнее можно открыть позже, с тем же предупреждением; возврат «личное» границу снимает (Т05.36)', async () => {
     await open(chat, 'public', ann, 'new');
     await say(chat, 'три');

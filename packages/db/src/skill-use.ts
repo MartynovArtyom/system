@@ -4,6 +4,7 @@
 import type pg from 'pg';
 import { ASKED_BY } from './chats.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
+import { inForce, isMaster, NOT_SKIPPED, ownRows, PERSON_SKILL_LIMITS, stopsOf, type SkillStop } from './person-skills.js';
 import { opens } from './things.js';
 
 export const SKILL_USE_LIMITS = {
@@ -11,6 +12,8 @@ export const SKILL_USE_LIMITS = {
   candidates: 500,
   /** Знаков описания: поле «когда применять» или начало текста. */
   hint: 200,
+  /** Знаков текста всех скиллов на один ответ: поставленных Системой и взятых агентом. */
+  chars: PERSON_SKILL_LIMITS.chars,
 } as const;
 
 /** Как скилл попал в ответ. */
@@ -52,6 +55,33 @@ export type TakenSkill =
   | { readonly ok: false; readonly error: 'not-found' }
   | { readonly ok: false; readonly error: 'too-long'; readonly chars: number };
 
+/** Скилл пункта или задачи, который пора поставить в ответ (6.53). */
+export interface NodeSkillUse {
+  readonly skillId: string;
+  readonly how: SkillWay;
+  readonly task: { readonly number: number; readonly item: readonly number[] };
+}
+
+/** Скилл, текст которого Система ставит в запрос сама. */
+export interface PutSkill {
+  readonly id: string;
+  readonly title: string;
+  readonly owner: string | null;
+  readonly version: number;
+  readonly text: string;
+}
+
+export interface PlacedSkills {
+  /** Включённые спросившим в этом чате (6.61, Т10.06) и «всегда» (Т07.53): сильные первыми. */
+  readonly here: readonly PutSkill[];
+  readonly always: readonly PutSkill[];
+  readonly node: readonly PutSkill[];
+  /** Включённые, которых поставить нельзя: работа стоит (Т07.14). */
+  readonly stops: readonly SkillStop[];
+  /** Сколько знаков занято из SKILL_USE_LIMITS.chars. */
+  readonly chars: number;
+}
+
 /** Скилл под ответом глазами спросившего (Т07.35). Скрытого здесь нет вовсе. */
 export type ShownSkill =
   | { readonly id: string; readonly title: string; readonly version: number; readonly how: SkillWay }
@@ -59,19 +89,63 @@ export type ShownSkill =
   | { readonly deleted: true };
 
 export interface SkillUse {
-  /** Скиллы, открытые человеку: и свои, и чужие (Т07.12). Скиллов без текста здесь нет. */
-  offers(actor: JournalActor): Promise<SkillOffer[]>;
+  /** Скиллы, открытые человеку: и свои, и чужие (Т07.12); отключённых им в этом чате нет (Т07.35). Скиллов без текста здесь нет. */
+  offers(actor: JournalActor, chatId: string): Promise<SkillOffer[]>;
   /**
    * Отдать текст скилла и записать его у ответа и в журнал (skill.taken) — одной операцией, до выдачи текста: не записалось —
    * ошибка, текста нет. Второй раз в том же ответе — та же версия, новой записи нет.
    */
   take(taker: SkillTaker, input: TakeSkill): Promise<TakenSkill>;
+  /**
+   * Поставить в ответ включённые спросившим скиллы (6.61) и скиллы идущей работы (6.53), нынешними версиями (Т10.18), пока помещаются.
+   * Включённый не поставить — причина в stops; закрытый, удалённый и отключённый скилл работы пропускается.
+   * Записано у ответа и в журнал до выдачи текста: не записалось — ошибка, текста нет.
+   */
+  place(taker: SkillTaker, node: readonly NodeSkillUse[]): Promise<PlacedSkills>;
   /** Скиллы под ответами на вопросы этого человека, по его правам (Т07.35). Чужие ответы и чаты, которых он не открывает, пропускаются. */
   shown(viewer: { readonly id: string }, messageIds: readonly string[]): Promise<ReadonlyMap<string, readonly ShownSkill[]>>;
 }
 
+/** Записать скилл у ответа и в журнал (skill.taken). Второй раз в том же ответе — без записи. */
+async function recordTaken(
+  client: pg.PoolClient,
+  journal: Journal,
+  taker: SkillTaker,
+  skill: { readonly id: string; readonly version: number },
+  how: SkillWay,
+  personal: boolean,
+  task?: TakeSkill['task'],
+): Promise<void> {
+  const r = await client.query('INSERT INTO "answer_skill" ("messageId", "skillId", "version", "how", "task", "item") VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING', [
+    taker.messageId,
+    skill.id,
+    skill.version,
+    how,
+    task?.number ?? null,
+    task === undefined ? null : [...task.item],
+  ]);
+  if (r.rowCount === 0) return;
+  await journal.record({
+    action: 'skill.taken',
+    person: { id: taker.actor.id, label: taker.actor.email },
+    via: { kind: 'agent', id: taker.agentId },
+    object: { type: 'thing', id: skill.id },
+    // Личный ли чат — для показа автору скилла: использование в чужом личном чате ему не показывается (Т13.23).
+    change: { version: { after: skill.version }, how: { after: how }, chat: { after: personal ? 'personal' : 'work' } },
+    place: { chatId: taker.chatId, messageId: taker.messageId },
+  });
+}
+
+/** Чат ответа личный? Не ответ этого чата или чат не этого человека — null. Замок: записи одного ответа идут по очереди. */
+async function lockAnswer(client: pg.PoolClient, { actor, chatId, messageId }: SkillTaker): Promise<boolean | null> {
+  const r = await client.query<{ personal: boolean }>(
+    `SELECT c."personal" FROM "chat_message" m JOIN "chat" c ON c."id" = m."chatId" WHERE m."id" = $1 AND m."role" = 'agent' AND c."id" = $2 AND c."ownerId" = $3 FOR UPDATE OF m`,
+    [messageId, chatId, actor.id],
+  );
+  return r.rows[0]?.personal ?? null;
+}
+
 const NOT_FOUND = { ok: false, error: 'not-found' } as const;
-const MASTER = 'SELECT EXISTS (SELECT 1 FROM "installation" WHERE "masterUserId" = $1) AS "master"';
 
 /** Начало текста одной строкой. */
 export function skillHint(whenToUse: string | null, start: string): string {
@@ -81,19 +155,17 @@ export function skillHint(whenToUse: string | null, start: string): string {
 }
 
 export function createSkillUse(pool: pg.Pool, journal: Journal): SkillUse {
-  const isMaster = async (q: pg.Pool | pg.PoolClient, id: string): Promise<boolean> => (await q.query<{ master: boolean }>(MASTER, [id])).rows[0]?.master === true;
-
   return {
-    async offers(actor) {
+    async offers(actor, chatId) {
       if (!isUuid(actor.id)) return [];
       const master = await isMaster(pool, actor.id);
       const r = await pool.query<{ id: string; title: string; whenToUse: string | null; start: string; owner: string | null; revision: number; updatedAt: Date }>(
         `SELECT t."id", t."title", s."whenToUse", left(s."text", $4) AS "start", CASE WHEN t."authorId" <> $1 THEN u."email" END AS "owner", s."revision", s."updatedAt"
            FROM "thing" t JOIN "skill" s ON s."id" = t."id" JOIN "user" u ON u."id" = t."authorId"
-          WHERE t."kind" = 'skill' AND NOT t."system" AND s."text" <> '' AND ${opens('t', '$1', '$2')}
+          WHERE t."kind" = 'skill' AND NOT t."system" AND s."text" <> '' AND ${opens('t', '$1', '$2')} AND ${NOT_SKIPPED('t."id"', '$5', '$1')}
           ORDER BY s."updatedAt" DESC, t."id" LIMIT $3`,
         // Начало берётся с запасом: переводы строк и отступы сожмутся.
-        [actor.id, master, SKILL_USE_LIMITS.candidates, SKILL_USE_LIMITS.hint * 3],
+        [actor.id, master, SKILL_USE_LIMITS.candidates, SKILL_USE_LIMITS.hint * 3, isUuid(chatId) ? chatId : null],
       );
       return r.rows.map((x) => ({ id: x.id, title: x.title, hint: skillHint(x.whenToUse, x.start), owner: x.owner, version: x.revision, updatedAt: x.updatedAt.toISOString() }));
     },
@@ -104,11 +176,7 @@ export function createSkillUse(pool: pg.Pool, journal: Journal): SkillUse {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        // Ответ этого чата, а чат этого человека; замок — два вызова одного ответа идут по очереди.
-        const answer = await client.query<{ personal: boolean }>(
-          `SELECT c."personal" FROM "chat_message" m JOIN "chat" c ON c."id" = m."chatId" WHERE m."id" = $1 AND m."role" = 'agent' AND c."id" = $2 AND c."ownerId" = $3 FOR UPDATE OF m`,
-          [messageId, chatId, actor.id],
-        );
+        const personal = await lockAnswer(client, taker);
         const master = await isMaster(client, actor.id);
         const before = await client.query<{ version: number }>('SELECT "version" FROM "answer_skill" WHERE "messageId" = $1 AND "skillId" = $2', [messageId, input.id]);
         const taken = before.rows[0]?.version;
@@ -116,11 +184,11 @@ export function createSkillUse(pool: pg.Pool, journal: Journal): SkillUse {
           `SELECT t."id", t."title", CASE WHEN t."authorId" <> $2 THEN u."email" END AS "owner", v."number" AS "version", v."text"
              FROM "thing" t JOIN "skill" s ON s."id" = t."id" JOIN "user" u ON u."id" = t."authorId"
              JOIN "skill_version" v ON v."skillId" = s."id" AND v."number" = coalesce($4::integer, s."revision")
-            WHERE t."id" = $1 AND t."kind" = 'skill' AND NOT t."system" AND s."text" <> '' AND ${opens('t', '$2', '$3')}`,
-          [input.id, actor.id, master, taken ?? input.version ?? null],
+            WHERE t."id" = $1 AND t."kind" = 'skill' AND NOT t."system" AND s."text" <> '' AND ${opens('t', '$2', '$3')} AND ${NOT_SKIPPED('t."id"', '$5', '$2')}`,
+          [input.id, actor.id, master, taken ?? input.version ?? null, chatId],
         );
         const skill = r.rows[0];
-        if ((answer.rowCount ?? 0) === 0 || skill === undefined) {
+        if (personal === null || skill === undefined) {
           await client.query('ROLLBACK');
           return NOT_FOUND;
         }
@@ -129,26 +197,56 @@ export function createSkillUse(pool: pg.Pool, journal: Journal): SkillUse {
           return { ok: false, error: 'too-long', chars: skill.text.length };
         }
         if (taken === undefined) {
-          await client.query('INSERT INTO "answer_skill" ("messageId", "skillId", "version", "how", "task", "item") VALUES ($1, $2, $3, $4, $5, $6)', [
-            messageId,
-            skill.id,
-            skill.version,
-            input.how,
-            input.task?.number ?? null,
-            input.task === undefined ? null : [...input.task.item],
-          ]);
-          await journal.record({
-            action: 'skill.taken',
-            person: { id: actor.id, label: actor.email },
-            via: { kind: 'agent', id: taker.agentId },
-            object: { type: 'thing', id: skill.id },
-            // Личный ли чат — для показа автору скилла: использование в чужом личном чате ему не показывается (Т13.23).
-            change: { version: { after: skill.version }, how: { after: input.how }, chat: { after: answer.rows[0]?.personal === true ? 'personal' : 'work' } },
-            place: { chatId, messageId },
-          });
+          await recordTaken(client, journal, taker, skill, input.how, personal, input.task);
         }
         await client.query('COMMIT');
         return { ok: true, id: skill.id, title: skill.title, owner: skill.owner, version: skill.version, text: skill.text };
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+
+    async place(taker, node) {
+      if (![taker.actor.id, taker.chatId, taker.messageId].every(isUuid)) throw new Error('скиллы ответа: ответа нет');
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const personal = await lockAnswer(client, taker);
+        if (personal === null) throw new Error('скиллы ответа: ответа нет');
+        const master = await isMaster(client, taker.actor.id);
+        const placed = new Map<string, PutSkill>();
+        const own = await ownRows(client, taker.actor.id, taker.chatId);
+        const byPerson = { here: [] as PutSkill[], always: [] as PutSkill[] };
+        let chars = 0;
+        for (const { row, state } of inForce(own)) {
+          if (state !== 'on' || row.source === 'agent') continue;
+          const skill = { id: row.skillId, title: row.title, owner: row.owner, version: row.version, text: row.text };
+          await recordTaken(client, journal, taker, skill, row.source, personal);
+          placed.set(skill.id, skill);
+          byPerson[row.source].push(skill);
+          chars += skill.text.length;
+        }
+        const forWork: PutSkill[] = [];
+        for (const { skillId, how, task } of node) {
+          if (!isUuid(skillId) || placed.has(skillId)) continue;
+          const r = await client.query<PutSkill>(
+            `SELECT t."id", t."title", CASE WHEN t."authorId" <> $2 THEN u."email" END AS "owner", s."revision" AS "version", s."text"
+               FROM "thing" t JOIN "skill" s ON s."id" = t."id" JOIN "user" u ON u."id" = t."authorId"
+              WHERE t."id" = $1 AND t."kind" = 'skill' AND NOT t."system" AND s."text" <> '' AND ${opens('t', '$2', '$3')} AND ${NOT_SKIPPED('t."id"', '$4', '$2')}`,
+            [skillId, taker.actor.id, master, taker.chatId],
+          );
+          const [skill] = r.rows;
+          if (skill === undefined || chars + skill.text.length > SKILL_USE_LIMITS.chars) continue;
+          await recordTaken(client, journal, taker, skill, how, personal, task);
+          placed.set(skillId, skill);
+          forWork.push(skill);
+          chars += skill.text.length;
+        }
+        await client.query('COMMIT');
+        return { ...byPerson, node: forWork, stops: stopsOf(own).map(({ row, state, source }) => ({ skillId: row.skillId, state, source })), chars };
       } catch (err) {
         await client.query('ROLLBACK').catch(() => undefined);
         throw err;

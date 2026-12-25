@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { AccessRequests, AgentBase, Auth, Base, Chats, Database, Files, Journal, Memory, Notifications, People, Roles, Skills, SkillUse, Tasks, ThingPropertiesStore, ThingTypes, Things, PersonalChats } from '@system/db';
+import type { AccessRequests, AgentBase, Auth, Base, Chats, Database, Files, Journal, Memory, Notifications, People, Roles, Skills, SkillUse, Tasks, ThingPropertiesStore, ThingTypes, Things, PersonalChats, PersonalFiles, PersonSkills } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler, migrateWithRetry, resolveVersion, startServer } from './app.js';
 
@@ -109,11 +109,13 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
       limits: async () => new Map(),
       spendStatus: async () => ({ ok: false as const, error: 'not-found' as const }),
       recordSpend: async () => ({ ok: false as const, error: 'not-found' as const }),
+      openSpend: async () => undefined,
       shares: async () => ({ ok: false as const, error: 'not-found' as const }),
       grant: async () => ({ ok: false as const, error: 'not-found' as const }),
       revoke: async () => ({ ok: false as const, error: 'not-found' as const }),
       setPersonLimit: async () => ({ ok: false as const, error: 'not-found' as const }),
     }),
+    openSpendRecovery: () => ({ spendLeftovers: async () => [] }),
     // Таблица цен (карточка 3.9): в этом тесте не нужна.
     openLlmPrices: () => ({
       canEdit: async () => false,
@@ -135,6 +137,7 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     // Узлы задач (6.43): то же.
     openTasks: () => ({}) as unknown as Tasks,
     openSkillUse: () => ({}) as unknown as SkillUse,
+    openPersonSkills: () => ({}) as unknown as PersonSkills,
     // Уведомления (4.1): открываются при старте, в этом тесте не вызываются.
     openNotifications: () => ({}) as unknown as Notifications,
     // Файлы (5.2): то же.
@@ -146,6 +149,7 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     openThingProperties: () => ({}) as unknown as ThingPropertiesStore,
     openSkills: () => ({}) as unknown as Skills,
     openPersonalChats: () => ({}) as unknown as PersonalChats,
+    openPersonalFiles: () => ({}) as unknown as PersonalFiles,
     fileIds: async () => [],
     async close() {},
   };

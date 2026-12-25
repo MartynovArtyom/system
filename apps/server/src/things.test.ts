@@ -5,7 +5,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AccessRequests, Auth, CategoryProposal, CategoryProposalResult, OpeningNotice, People, PersonalChatFailure, PersonalChats, Seen, Thing, ThingListItem, ThingProperties, ThingPropertiesStore, ThingResult, Things } from '@system/db';
+import type { AccessRequests, Auth, CategoryProposal, CategoryProposalResult, FileOpeningNotice, OpeningNotice, People, PersonalChatFailure, PersonalChats, PersonalFileFailure, PersonalFiles, Seen, Thing, ThingListItem, ThingProperties, ThingPropertiesStore, ThingResult, Things } from '@system/db';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createHandler } from './app.js';
 import { createRoutes } from './routes.js';
@@ -530,6 +530,91 @@ describe('адреса личного чата (карточка 5.15)', () => {
       said = { ok: false, error };
       expect(await call('PATCH', CHAT_ID, { visibility: 'personal' })).toEqual({ status, body: { error } });
       expect(await call('PUT', `${CHAT_ID}/access/${MASTER_ID}`, {})).toEqual({ status, body: { error } });
+    }
+  });
+});
+
+describe('адреса личного файла (карточка 5.26)', () => {
+  const FILE_ID = '00000000-0000-4000-8000-0000000000f1';
+  const after: Seen = { author: { id: USER_ID, email: 'user@example.com' }, master: true, roles: [], people: 1, title: false, everyone: false };
+  const notice: FileOpeningNotice = { visibility: 'hidden', titleForAll: false, seenAfter: after, named: [{ id: MASTER_ID, email: 'm@example.invalid' }], confirm: 'строка' };
+  const unconfirmed = { status: 409, body: { error: 'confirm-required', ...notice } };
+  let fake: ReturnType<typeof fakeThings>;
+  let calls: unknown[];
+  let said: PersonalFileFailure | null;
+  let server: Server;
+  let base: string;
+
+  beforeEach(async () => {
+    calls = [];
+    said = null;
+    fake = fakeThings();
+    fake.things.get = async () => ({ ok: true, value: { ...THING, id: FILE_ID, kind: 'file', visibility: 'personal' } });
+    const personalFiles: PersonalFiles = {
+      handles: async (_actor, id, visibility) => id === FILE_ID && (visibility === 'personal' || visibility === 'public'),
+      grant: async () => null,
+      share: async (actor, id, personId, confirm) => {
+        if (id !== FILE_ID) return null;
+        calls.push(['share', actor.id, id, personId, confirm]);
+        return said ?? (confirm === 'строка' ? { ok: true, value: undefined } : { ok: false, error: 'confirm-required', notice });
+      },
+      setVisibility: async (actor, id, visibility, confirm) => {
+        calls.push(['visibility', actor.id, id, visibility, confirm]);
+        const agreed = visibility === 'personal' || confirm === 'строка';
+        return said ?? (agreed ? { ok: true, value: { change: 'narrower', before: after, after } } : { ok: false, error: 'confirm-required', notice: { ...notice, visibility: 'public', titleForAll: true } });
+      },
+    };
+    server = createServer(createHandler(SHA, async () => true, createRoutes({ auth, people: unusedPeople, things: fake.things, personalFiles, webRoot: '/nowhere' })));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    return () => new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  const call = async (method: string, path: string, body?: unknown): Promise<{ status: number; body: unknown }> => {
+    const res = await fetch(`${base}/api/things/${path}`, {
+      method,
+      headers: { origin: base, cookie: 'who=user', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const text = await res.text();
+    return { status: res.status, body: text === '' ? null : JSON.parse(text) };
+  };
+
+  it('поделиться: без подтверждения 409 с кругом, со строкой 204, по почте 201; обычная вещь — обычным путём', async () => {
+    const access = `${FILE_ID}/access/${MASTER_ID}`;
+    const person = { id: MASTER_ID, email: 'm@example.invalid' };
+    expect(await call('PUT', access)).toEqual(unconfirmed);
+    expect(await call('PUT', access, { confirm: 'строка' })).toEqual({ status: 204, body: null });
+    fake.things.grantee = async () => ({ ok: true, value: { person, granted: false } });
+    expect(await call('POST', `${FILE_ID}/access`, { email: person.email })).toEqual(unconfirmed);
+    expect(await call('POST', `${FILE_ID}/access`, { email: person.email, confirm: 'строка' })).toEqual({ status: 201, body: { person } });
+    expect(calls.map((c) => (c as unknown[])[4])).toEqual([undefined, 'строка', undefined, 'строка']);
+    // «Какие ответы закрыть» — выбор чата, у файла его нет.
+    expect(await call('PUT', access, { confirm: 'строка', hide: 'any' })).toEqual({ status: 400, body: { error: 'bad-request', field: 'hide' } });
+    expect([calls.length, fake.calls.map((c) => c.op)]).toEqual([4, []]);
+    expect((await call('PUT', `${THING_ID}/access/${MASTER_ID}`)).status).toBe(204);
+    expect(fake.calls.map((c) => c.op)).toEqual(['share']);
+  });
+
+  it('вернуть «личное» — 200 с кругом; «публичное» — 409 с тем, что название увидят все, и 200 со строкой; прочее — обычной правкой', async () => {
+    expect(await call('PATCH', FILE_ID, { visibility: 'personal' })).toMatchObject({ status: 200, body: { id: FILE_ID, visibility: 'personal', circle: { change: 'narrower' } } });
+    expect(await call('PATCH', FILE_ID, { visibility: 'personal', title: 'x' })).toEqual({ status: 400, body: { error: 'bad-request', field: 'visibility' } });
+    expect(await call('PATCH', FILE_ID, { visibility: 'public' })).toEqual({ status: 409, body: { error: 'confirm-required', ...notice, visibility: 'public', titleForAll: true } });
+    expect((await call('PATCH', FILE_ID, { visibility: 'public', confirm: 'строка' })).status).toBe(200);
+    expect(calls).toEqual([
+      ['visibility', USER_ID, FILE_ID, 'personal', undefined],
+      ['visibility', USER_ID, FILE_ID, 'public', undefined],
+      ['visibility', USER_ID, FILE_ID, 'public', 'строка'],
+    ]);
+    await call('PATCH', FILE_ID, { visibility: 'hidden' });
+    expect([calls.length, fake.calls.at(-1)?.op]).toEqual([3, 'update']);
+  });
+
+  it('отказы — своими кодами', async () => {
+    for (const [error, status] of [['origin-unanswered', 409], ['forbidden', 403], ['bad-person', 400]] as const) {
+      said = { ok: false, error };
+      expect(await call('PUT', `${FILE_ID}/access/${MASTER_ID}`, {})).toEqual({ status, body: { error } });
+      expect(await call('PATCH', FILE_ID, { visibility: 'personal' })).toEqual({ status, body: { error } });
     }
   });
 });

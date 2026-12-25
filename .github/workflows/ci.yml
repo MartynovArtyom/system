@@ -169,8 +169,8 @@ jobs:
       - name: Обход экранов
         run: pnpm exec vitest run apps/web/src/crawl.test.ts -t '^(?!.*плитки full)'
 
-  # Приёмка этапа 3 — один длинный файл: делится по тестам на четыре установки (карточка 0.17, #422). Исполнитель один, поэтому внутри части
-  # тесты идут по порядку файла и не мешают друг другу на общей установке.
+  # Приёмка этапа 3 — один длинный файл: делится по тестам на шесть установок (карточки 0.17, #422, и 0.21, #478). Исполнитель один, поэтому
+  # внутри части тесты идут по порядку файла и не мешают друг другу на общей установке.
   chat-1:
     name: chat-1
     needs: scope
@@ -200,7 +200,7 @@ jobs:
       - name: Приёмочные тесты
         env:
           PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/report.json
-        run: pnpm exec playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=1/4 --reporter=list,json
+        run: pnpm exec playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=1/6 --reporter=list,json
       - name: Что выполнено
         id: tests
         run: node .github/scripts/ci-tests.mjs ran "$RUNNER_TEMP/report.json"
@@ -237,7 +237,7 @@ jobs:
       - name: Приёмочные тесты
         env:
           PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/report.json
-        run: pnpm exec playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=2/4 --reporter=list,json
+        run: pnpm exec playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=2/6 --reporter=list,json
       - name: Что выполнено
         id: tests
         run: node .github/scripts/ci-tests.mjs ran "$RUNNER_TEMP/report.json"
@@ -274,7 +274,7 @@ jobs:
       - name: Приёмочные тесты
         env:
           PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/report.json
-        run: pnpm exec playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=3/4 --reporter=list,json
+        run: pnpm exec playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=3/6 --reporter=list,json
       - name: Что выполнено
         id: tests
         run: node .github/scripts/ci-tests.mjs ran "$RUNNER_TEMP/report.json"
@@ -311,7 +311,81 @@ jobs:
       - name: Приёмочные тесты
         env:
           PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/report.json
-        run: pnpm exec playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=4/4 --reporter=list,json
+        run: pnpm exec playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=4/6 --reporter=list,json
+      - name: Что выполнено
+        id: tests
+        run: node .github/scripts/ci-tests.mjs ran "$RUNNER_TEMP/report.json"
+      - name: Журнал Системы при сбое
+        if: ${{ failure() }}
+        run: docker compose logs --no-color --tail 200
+
+  chat-5:
+    name: chat-5
+    needs: scope
+    if: ${{ needs.scope.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      ran: ${{ steps.tests.outputs.ran }}
+      skipped: ${{ steps.tests.outputs.skipped }}
+    env:
+      SYSTEM_VERSION: ${{ github.event.pull_request.head.sha }}
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_URL: http://127.0.0.1:3000
+    steps:
+      - name: Код PR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Подготовка, Система из образа PR
+        uses: ./.github/actions/system
+        with:
+          up: 'true'
+      - name: Приёмочные тесты
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/report.json
+        run: pnpm exec playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=5/6 --reporter=list,json
+      - name: Что выполнено
+        id: tests
+        run: node .github/scripts/ci-tests.mjs ran "$RUNNER_TEMP/report.json"
+      - name: Журнал Системы при сбое
+        if: ${{ failure() }}
+        run: docker compose logs --no-color --tail 200
+
+  chat-6:
+    name: chat-6
+    needs: scope
+    if: ${{ needs.scope.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      ran: ${{ steps.tests.outputs.ran }}
+      skipped: ${{ steps.tests.outputs.skipped }}
+    env:
+      SYSTEM_VERSION: ${{ github.event.pull_request.head.sha }}
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_URL: http://127.0.0.1:3000
+    steps:
+      - name: Код PR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Подготовка, Система из образа PR
+        uses: ./.github/actions/system
+        with:
+          up: 'true'
+      - name: Приёмочные тесты
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/report.json
+        run: pnpm exec playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=6/6 --reporter=list,json
       - name: Что выполнено
         id: tests
         run: node .github/scripts/ci-tests.mjs ran "$RUNNER_TEMP/report.json"
@@ -496,7 +570,7 @@ jobs:
   # Итог. always(): задача идёт и после сбоя, отмены или пропуска частей и сама решает, зелёная ли проверка.
   ci:
     name: ci
-    needs: [scope, checks, crawl-1, crawl-2, chat-1, chat-2, chat-3, chat-4, acceptance, installs, sandbox]
+    needs: [scope, checks, crawl-1, crawl-2, chat-1, chat-2, chat-3, chat-4, chat-5, chat-6, acceptance, installs, sandbox]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5

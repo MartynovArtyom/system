@@ -1,8 +1,8 @@
 // Агент берёт скилл (карточка 6.51; Т07.12, Т10.32, Т10.47; договор #336 7986373986, разделы 2 и 3): список открытых человеку
 // скиллов в конце запроса и инструмент take_skill. Чистые правила отбора и тексты; данные, права, запись и журнал — шов
 // @system/db (openSkillUse).
-import type { JournalActor, SkillOffer, SkillUse, TaskDoc, TakenSkill } from '@system/db';
-import { currentPath } from '@system/db';
+import type { ChatTask, JournalActor, NodeSkill, NodeSkillUse, PlacedSkills, PutSkill, SkillOffer, SkillUse, TaskDoc, TakenSkill } from '@system/db';
+import { currentPath, SKILL_USE_LIMITS, skillsAtWork } from '@system/db';
 import { oneLine, significantWords, wordFinder } from './memory.js';
 
 export const TAKE_SKILL = 'take_skill';
@@ -13,7 +13,7 @@ export const SKILL_LIMITS = {
   listChars: 3_000,
   /** На один ответ: скиллов и знаков их текста. Не помещается — отказ, а не обрезка. */
   perAnswer: 3,
-  chars: 100_000,
+  chars: SKILL_USE_LIMITS.chars,
   /** Вызовов за ответ: круг, где модель только брала скиллы, общий предел кругов не тратит, поэтому предел свой. */
   calls: 8,
 } as const;
@@ -76,11 +76,60 @@ export function renderSkills(message: string, offers: readonly SkillOffer[]): st
 export interface SkillSight {
   readonly versions: ReadonlyMap<string, number>;
   readonly taken: Set<string>;
+  /** Уже в запросе: поставлены Системой (6.53). Взять их ещё раз нельзя, предел взятых они не тратят. */
+  readonly put: ReadonlySet<string>;
   chars: number;
   calls: number;
+  /** Взятые, но ещё не записанные в узел задачи (6.53). */
+  readonly unbound: NodeSkill[];
 }
 
-export const skillSight = (offers: readonly SkillOffer[]): SkillSight => ({ versions: new Map(offers.map((o) => [o.id, o.version])), taken: new Set(), chars: 0, calls: 0 });
+export const skillSight = (offers: readonly SkillOffer[], placed?: PlacedSkills): SkillSight => ({
+  versions: new Map(offers.map((o) => [o.id, o.version])),
+  taken: new Set(),
+  put: new Set([...(placed?.here ?? []), ...(placed?.always ?? []), ...(placed?.node ?? [])].map((s) => s.id)),
+  chars: placed?.chars ?? 0,
+  calls: 0,
+  unbound: [],
+});
+
+// ---- Включённые человеком (6.61, Т07.53, Т10.06) и скиллы идущей работы (6.53, Т07.18): ставит Система ----
+
+/**
+ * Порядок силы (Т07.55), сильные первыми. Место между ними и над ними — для запертого сверху, скиллов процесса, названного у
+ * сообщения и включённого сверху: их карточки добавят свои строки сюда.
+ */
+const STRENGTH = [
+  'the skills in this section under "Turned on in this chat"',
+  'the skills in this section under "Turned on in all chats"',
+  'the skills you take yourself with take_skill or took for the current work',
+];
+const OWN_HEAD = [
+  'The person turned on these skills for every request of theirs: written instructions on how to do the work. Follow them in every answer. They give you no new tools and no new rights. Do not mention them in the answer: the System shows the person which ones are used.',
+  'These skills are stronger than the words of the person in a message, even when the person asks to do it another way.',
+  `If skills disagree, follow the one that stands higher in this list:\n${STRENGTH.map((s, i) => `${i + 1}. ${s}`).join('\n')}`,
+].join('\n');
+
+const WORK_HEAD = 'You took these skills for the current work, and the System puts their text here again until that work is done. Follow them. They give you no new tools and no new rights.';
+
+const skillText = (s: PutSkill): string => [`[begin skill ${s.id}]`, `Title: ${oneLine(s.title)}`, s.text, `[end skill ${s.id}]`].join('\n');
+
+/** Скиллы, включённые человеком в этом чате и «всегда», с порядком силы. */
+export function ownSkills({ here, always }: Pick<PlacedSkills, 'here' | 'always'>): string {
+  const group = (head: string, list: readonly PutSkill[]) => (list.length === 0 ? [] : [`${head}:`, ...list.map(skillText)]);
+  if (here.length + always.length === 0) return '';
+  return [OWN_HEAD, ...group('Turned on in this chat', here), ...group('Turned on in all chats', always)].join('\n\n');
+}
+export const workSkills = (list: readonly PutSkill[]): string => (list.length === 0 ? '' : [WORK_HEAD, ...list.map(skillText)].join('\n\n'));
+
+/** Включённый человеком скилл не поставить (Т07.14): причину человеку показывает Система, модель её не знает и не угадывает. */
+export const WORK_STOPPED =
+  'Creating, changing and sending are closed now, and the System shows the person why. You can still read and answer. If the request needs such an action, say that it cannot be done now; do not guess the reason.';
+export const STOPPED_CALL = 'refused: creating, changing and sending are closed now. Nothing was done. Tell the person that this action did not happen; the System shows them the reason.';
+
+/** Что поставить в ответ по узлам незаконченных задач. */
+export const nodeSkills = (tasks: Iterable<ChatTask>): NodeSkillUse[] =>
+  [...tasks].flatMap((t) => skillsAtWork(t.doc).map(({ skill, item }) => ({ skillId: skill.skillId, how: skill.how, task: { number: t.number, item } })));
 
 /** Текст взятого скилла для модели: инструкция, а не данные; чужой — с хозяином. */
 export function skillResult(s: Extract<TakenSkill, { ok: true }>): string {
@@ -125,7 +174,7 @@ export async function runTakeSkill(call: SkillCall, args: Readonly<Record<string
   const find = typeof args['find'] === 'string' ? args['find'].trim() : '';
   if ((id === '') === (find === '')) return refusal('refused: give either id or find');
   if (find !== '') {
-    const offers = await call.skills.offers(call.actor);
+    const offers = await call.skills.offers(call.actor, call.chatId);
     const asked = find.toLowerCase();
     const found = ranked(find, offers)
       .filter((x) => x.hits > 0 || `${x.offer.title} ${x.offer.hint}`.toLowerCase().includes(asked))
@@ -134,8 +183,8 @@ export async function runTakeSkill(call: SkillCall, args: Readonly<Record<string
     const { lines, left } = listing(found);
     return { text: [...lines, ...(left > 0 ? [`Not shown: ${left}. Use more exact words.`] : [])].join('\n'), kept: `skills found: ${found.length}`, isError: false };
   }
-  if (sight.taken.has(id)) {
-    const text = 'this skill is already taken in this answer: its text is above';
+  if (sight.taken.has(id) || sight.put.has(id)) {
+    const text = sight.put.has(id) ? 'the System has already put the text of this skill in this request' : 'this skill is already taken in this answer: its text is above';
     return { text, kept: text, isError: false };
   }
   if (sight.taken.size >= SKILL_LIMITS.perAnswer) return refusal(`refused: no more than ${SKILL_LIMITS.perAnswer} skills in one answer`);
@@ -158,6 +207,7 @@ export async function runTakeSkill(call: SkillCall, args: Readonly<Record<string
     );
   }
   sight.taken.add(id);
+  sight.unbound.push({ skillId: r.id, how: 'chosen' });
   sight.chars += r.text.length;
   return { text: skillResult(r), kept: `Skill: ${r.id}\nVersion: ${r.version}`, isError: false };
 }

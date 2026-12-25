@@ -2,6 +2,7 @@
 // функции: без базы и часов. Порядок полей и переходы статусов проверяет Система, а не модель (Т07.28): набор изменений
 // применяется по порядку и целиком или не применяется вовсе.
 
+import type { SkillWay } from './skill-use.js';
 import { describeRead, isRead, mergeRead, type FileRead, type ReadNeed } from './task-reading.js';
 
 export const TASK_STATUSES = ['filling', 'asked', 'awaiting-ok', 'working', 'done'] as const;
@@ -15,6 +16,8 @@ export const TASK_LIMITS = {
   items: 30,
   /** Уровней пунктов под задачей. */
   depth: 3,
+  /** Скиллов у задачи или одного пункта (6.53). */
+  skills: 3,
   /** Изменений в одном вызове, материалов и пересланных кусков у задачи. */
   changes: 50,
   materials: 50,
@@ -71,7 +74,14 @@ interface NodeFields {
   closingIn?: string;
   /** Что человек поправил руками (6.45, Т07.31); агент переписал поле — его здесь больше нет. */
   byPerson?: PersonField[];
+  /** Скиллы, взятые для этого узла (6.53, Т07.14): Система ставит их в каждый ответ, пока узел не готов. */
+  skills?: NodeSkill[];
   items: TaskItem[];
+}
+
+export interface NodeSkill {
+  readonly skillId: string;
+  readonly how: SkillWay;
 }
 
 export type TaskItem = NodeFields;
@@ -165,6 +175,8 @@ export interface TaskContext {
   readonly answerId: string;
   /** Сообщение человека, на которое агент отвечает, и его текст. */
   readonly message: { readonly id: string; readonly text: string };
+  /** Сообщения, на которые дан тот же ответ (6.63): слова человека в узле — все. */
+  readonly earlier?: readonly { readonly id: string; readonly text: string }[];
   /** Файлы этого чата, которые человек открывает. */
   readonly fileIds: ReadonlySet<string>;
   /** Номер этого ответа в чате. */
@@ -190,6 +202,39 @@ function* below(node: NodeFields): Generator<TaskItem> {
     yield item;
     yield* below(item);
   }
+}
+
+/** Записать скилл узлу; есть или места нет — false. */
+function addSkill(node: NodeFields, skill: NodeSkill): boolean {
+  const had = node.skills ?? [];
+  if (had.length >= TASK_LIMITS.skills || had.some((s) => s.skillId === skill.skillId)) return false;
+  node.skills = [...had, skill];
+  return true;
+}
+
+/**
+ * Привязать взятый скилл (6.53): работа идёт — к текущему пункту, ещё не началась — ко всей задаче: какой пункт им
+ * закроют, пока неизвестно. null — менять нечего.
+ */
+export function bindSkill(doc: TaskDoc, skill: NodeSkill): TaskDoc | null {
+  const next = structuredClone(doc);
+  const path = next.status === 'working' ? currentPath(next) : [];
+  let node: NodeFields = next;
+  for (const n of path) node = node.items[n - 1] as TaskItem;
+  return addSkill(node, skill) ? next : null;
+}
+
+/** Скиллы, действующие сейчас: задачи и пунктов на пути к текущему. Готово — больше не ставятся. */
+export function skillsAtWork(doc: TaskDoc): { readonly skill: NodeSkill; readonly item: readonly number[] }[] {
+  if (doc.status === 'done') return [];
+  const out = (doc.skills ?? []).map((skill) => ({ skill, item: [] as number[] }));
+  let node: NodeFields = doc;
+  const path = currentPath(doc);
+  path.forEach((n, i) => {
+    node = node.items[n - 1] as TaskItem;
+    for (const skill of node.skills ?? []) if (!out.some((x) => x.skill.skillId === skill.skillId)) out.push({ skill, item: path.slice(0, i + 1) });
+  });
+  return out;
 }
 
 const depthOf = (node: NodeFields): number => (node.items.length === 0 ? 0 : 1 + Math.max(...node.items.map(depthOf)));
@@ -331,6 +376,12 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
       return { doc, chain };
     };
 
+    /** Пункты исчезли из плана: скиллы незаконченных переходят к задаче (6.53). */
+    const keepSkills = (doc: TaskDoc, before: readonly TaskItem[]): void => {
+      const left = new Set(below(doc));
+      for (const item of before) if (!left.has(item) && item.status !== 'done') for (const skill of item.skills ?? []) addSkill(doc, skill);
+    };
+
     /** Узел снова заполняется; законченное выше него тоже: готово только то, где готовы все пункты (Т07.26, Т07.27). */
     const reopen = (chain: readonly NodeFields[]): void => {
       const node = chain[chain.length - 1] as NodeFields;
@@ -338,19 +389,23 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
       for (const up of chain.slice(0, -1)) if (up.status === 'done') up.status = 'filling';
     };
 
-    /** Пересланное и материалы дописываются; слова — только из сообщения, на которое агент отвечает. */
+    const answered = [...(ctx.earlier ?? []), ctx.message];
+
+    /** Пересланное и материалы дописываются; слова — только из сообщений, на которые агент отвечает. */
     const addGiven = (doc: TaskDoc): void => {
       if (change['forwarded'] !== undefined) {
         if (!Array.isArray(change['forwarded'])) return refuse('bad-change', 'forwarded');
         if (!doc.given.messages.includes(ctx.message.id)) return refuse('bad-change', 'forwarded');
         for (const f of change['forwarded'] as unknown[]) {
           if (!isObject(f) || typeof f['start'] !== 'string' || typeof f['end'] !== 'string' || f['start'] === '' || f['end'] === '') return refuse('bad-change', 'forwarded');
-          const start = ctx.message.text.indexOf(f['start']);
+          const from = f['start'];
+          const source = answered.find((m) => m.text.includes(from));
+          const start = source?.text.indexOf(from) ?? -1;
           // Начало должно найтись ровно один раз: иначе чужим назвали бы не тот кусок слов человека.
-          const again = start < 0 ? -1 : ctx.message.text.indexOf(f['start'], start + 1);
-          const end = start < 0 ? -1 : ctx.message.text.indexOf(f['end'], start);
-          if (start < 0 || again >= 0 || end < 0) return refuse('forwarded-not-found');
-          const span = { messageId: ctx.message.id, start, length: Math.max(end + f['end'].length, start + f['start'].length) - start };
+          const again = answered.some((m) => m.text.includes(from, m === source ? start + 1 : 0));
+          const end = source?.text.indexOf(f['end'], start) ?? -1;
+          if (source === undefined || again || end < 0) return refuse('forwarded-not-found');
+          const span = { messageId: source.id, start, length: Math.max(end + f['end'].length, start + f['start'].length) - start };
           if (doc.given.forwarded.some((x) => x.messageId === span.messageId && x.start < span.start + span.length && span.start < x.start + x.length)) return refuse('bad-change', 'forwarded');
           doc.given.forwarded.push(span);
         }
@@ -401,6 +456,7 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
     const fill = (chain: readonly NodeFields[], isTask: boolean): void => {
       const node = chain[chain.length - 1] as NodeFields;
       const doc = chain[0] as TaskDoc;
+      const planned = [...below(doc)];
       let changed = false;
       const clearFrom = (from: 'aim' | 'deliverable' | 'doneWhen'): void => {
         if (from === 'aim') put(doc, 'aim', null);
@@ -440,6 +496,7 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
       if (change['result'] !== undefined) put(node, 'result', change['result'] === null ? null : text(change['result'], 'result'));
       if (change['decision'] !== undefined) put(node, 'decision', change['decision'] === null ? null : text(change['decision'], 'decision'));
       if (changed) {
+        keepSkills(doc, planned);
         for (const item of below(node)) item.status = 'filling';
         if (node.status !== 'filling') reopen(chain);
       }
@@ -451,7 +508,7 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
         if (opened !== null) return refuse('bad-change', 'open');
         const doc: TaskDoc = {
           status: 'filling',
-          given: { messages: [ctx.message.id], forwarded: [], materials: [] },
+          given: { messages: answered.map((m) => m.id), forwarded: [], materials: [] },
           aim: null,
           deliverable: null,
           doneWhen: null,
@@ -473,7 +530,7 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
         const isTask = chain.length === 1;
         if (!isTask && ['add_message', 'forwarded', 'materials'].some((k) => change[k] !== undefined)) return refuse('bad-change', 'given');
         if (change['add_message'] !== undefined && typeof change['add_message'] !== 'boolean') return refuse('bad-change', 'add_message');
-        if (change['add_message'] === true && !doc.given.messages.includes(ctx.message.id)) doc.given.messages.push(ctx.message.id);
+        if (change['add_message'] === true) doc.given.messages.push(...answered.map((m) => m.id).filter((id) => !doc.given.messages.includes(id)));
         addGiven(doc);
         fill(chain, isTask);
         break;
@@ -485,6 +542,7 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
         if (doc.aim === null) return refuse('order', 'aim');
         if (node.deliverable === null) return refuse('order', 'deliverable');
         const before = JSON.stringify(node.items);
+        const planned = [...below(doc)].map((item) => ({ item, done: item.status === 'done' }));
         const base = String(change['node'] === 'new' ? `T${opened ?? 0}` : change['node']).trim().toUpperCase();
         const known = new Map<string, TaskItem>();
         const index = (items: readonly TaskItem[], prefix: string): void =>
@@ -532,6 +590,7 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
         };
         node.items = build(change['items'], []);
         place = undefined;
+        keepSkills(doc, planned.filter((x) => !x.done).map((x) => x.item));
         if ([...below(doc)].length > TASK_LIMITS.items) return refuse('too-many-items');
         if (depthOf(doc) > TASK_LIMITS.depth) return refuse('too-deep');
         if (JSON.stringify(node.items) !== before) {

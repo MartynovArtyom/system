@@ -79,6 +79,8 @@ export interface SeenThing {
   readonly authorId: string;
   readonly authorEmail: string;
   readonly personalOrigin: boolean;
+  /** Личный файл, у которого открыто только название (5.26, Т16.69). */
+  readonly titleOpen?: boolean;
   readonly checking: boolean;
   readonly bornPersonal: boolean;
 }
@@ -86,9 +88,9 @@ export interface SeenThing {
 /** Круг для экрана; вещь, закрытую от всех, кроме автора, не открывают ни роли, ни Мастер. */
 export function seenBy(t: SeenThing, roles: readonly SeenRole[], c: Circle | null): Seen {
   const author = { id: t.authorId, email: t.authorEmail };
-  if (c === null || t.personalOrigin || t.checking) return { author, master: false, roles: [], people: 0, title: false, everyone: false };
+  if (c === null || t.personalOrigin || t.checking) return { author, master: false, roles: [], people: 0, title: c !== null && !t.checking && t.titleOpen === true, everyone: false };
   const title = c.visibility === 'public';
-  return { author, master: !isPersonalSkill({ kind: t.kind, visibility: c.visibility }), roles: roles.filter((r) => c.roles.includes(r.id)), people: c.people.length, title, everyone: title && t.bornPersonal && c.categoryIds.length === 0 };
+  return { author, master: !isPersonalSkill({ kind: t.kind, visibility: c.visibility }), roles: roles.filter((r) => c.roles.includes(r.id)), people: c.people.length, title, everyone: title && t.kind === 'chat' && t.bornPersonal && c.categoryIds.length === 0 };
 }
 
 export function changeOf(before: Seen, after: Seen): CircleChange {

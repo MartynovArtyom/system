@@ -4,7 +4,7 @@ import { expect, test } from '../../support/test';
 import { browserFetch, type BrowserResponse } from '../stage1/support/browser-api';
 import { baseUrl, ensureInstalled, expectSignedIn, readState, submitLogin, withMasterCredentials, writeState, type MasterState } from '../stage1/support/install';
 import { newInvitedPerson, signInAsInvitedUser } from '../stage1/support/people';
-import { allowUpload, idOf, rolePerson } from '../stage5/support/roles';
+import { allowUpload, assignRole, createRole, idOf, PEOPLE_API, rolePerson, setAccess } from '../stage5/support/roles';
 import { eicar } from '../stage5/support/threats';
 import { CABINET_COMP, CABINET_DESK, HOME, SYSTEM_SERVICES } from '../stage1/support/paths';
 import { TELLS, fileApi, thingPage, uploadFile, uploadOk, type Uploaded, readContent, uploadToBase } from '../stage5/support/files';
@@ -3861,9 +3861,9 @@ test('Т14.02, Т14.01: новый ответ — строка в центре �
   await expectOpenedAt(page, chatId, messageId, 'из центра');
   await expect(panel, 'центр остался открыт после перехода').toHaveCount(0);
 
+  await expect.poll(async () => (await countersOf(page)).answers, { message: 'открытый ответ остался в счётчике' }).toBe(0);
   await expectBadge(page, 'ответ открыт');
   await expectBadge(second, 'ответ открыт в первой вкладке');
-  expect((await countersOf(page)).answers, 'открытый ответ остался в счётчике').toBe(0);
   await page.goto(CABINET_COMP);
   await expect(compChat(page, chatId).getByTestId('comp-chat-unread'), 'в «Комп» отметка открытого ответа').toHaveCount(0);
   await page.goto(CABINET_DESK);
@@ -7407,7 +7407,7 @@ const asks = (x: unknown): boolean => typeof x === 'object' && x !== null && ((x
 
 test('Т16.26, Т16.45, Т16.24: о файлах сообщения в личном чате один вопрос «личное или рабочее»; «рабочее» открывает файл Мастеру, но не коллеге; «личное» и молчание — никому', async ({ browser, page }) => {
   test.setTimeout(150_000);
-  await withChatCast(page, browser, async ({ master, author, peer, peerId }) => {
+  await withChatCast(page, browser, async ({ master, author, peer }) => {
     const chatId = await createChatApi(author);
     const upload = (name: string) => uploadOk(author, chatId, `${name} ${rand()}.txt`, Buffer.from(`содержимое ${rand()}`));
     const work = [await upload('Смета'), await upload('Счёт')];
@@ -7427,9 +7427,6 @@ test('Т16.26, Т16.45, Т16.24: о файлах сообщения в личн�
 
     expect(await refusal(answer(peer, [work[0]!.id], 'work')), 'о чужом файле ответил посторонний').toEqual({ status: 404, error: 'not-found' });
     expect(await askedNow(work[0]!.id), 'чужой ответ засчитан').toBe(true);
-    const share = await giveAccess(author, own.id, peerId);
-    expect(share.status, 'личным файлом поделились в обход вопроса').toBe(403);
-    expect((await putVisibility(author, own.id, 'public')).status, 'личному файлу сменили видимость в обход вопроса').toBe(403);
 
     const said = await answer(author, work.map((f) => f.id), 'work');
     expect(said.status, `ответ «рабочее» не принят (${said.text.slice(0, 200)})`).toBeLessThan(300);
@@ -8598,10 +8595,10 @@ async function untilWords(author: Page, chatId: string, id: string): Promise<voi
 
 const stillWriting = async (author: Page, chatId: string, id: string) => (await replyOf(author, chatId, id)).status;
 
-/** Вопрос, на который агент открывает файл и медленно пишет ответ; не ждать конца. */
-async function askSlowlyAbout(author: Page, chatId: string, file: Payroll): Promise<string> {
+/** Вопрос, на который агент открывает файл — не раньше after — и медленно пишет ответ; не ждать конца. */
+async function askSlowlyAbout(author: Page, chatId: string, file: Payroll, after?: Promise<void>): Promise<string> {
   const since = stubA.completions().length;
-  stubA.queueToolCalls([{ name: 'read_file', args: { id: file.fileId } }]);
+  stubA.queueToolCalls([{ name: 'read_file', args: { id: file.fileId } }], undefined, after);
   const id = await sendForIdNow(author, chatId, `Что там по зарплатам? ${rand()}`);
   await expect.poll(() => answerCalls(stubA, since).at(-1)?.raw.includes(file.secrets[1]!) ?? false, { message: 'подготовка: агент файл не прочитал', timeout: 20_000 }).toBe(true);
   return id;
@@ -8713,7 +8710,8 @@ test('Т05.53, Т05.28: ответ по скрытому файлу участн
     const file = await payroll(author, 'hidden');
     const [his, masters] = [await follow(peer, chatId, 'коллега'), await follow(master, chatId, 'Мастер')];
     const began = his.until(() => his.writing().length > 0, '«Пишет…»');
-    const id = await askSlowlyAbout(author, chatId, file);
+    // Скрытый файл прочитан — «Пишет…» коллеге уже не видно, поэтому агент открывает его, когда коллега увидел.
+    const id = await askSlowlyAbout(author, chatId, file, began.catch(() => {}));
     await began;
     expect(his.writing(), 'у коллеги «Пишет…» не об этом ответе').toEqual([id]);
     await masters.until(() => masters.seen.get(id)?.status === 'done', 'готовый ответ');
@@ -9123,5 +9121,1067 @@ test('Т16.70, Т05.52: ответ, который опирался на рас�
     for (const word of file.secrets) expect(next.includes(word), 'в следующем запросе слова закрытого файла').toBe(false);
     expect((await giveAccess(master, file.fileId, authorId)).status, 'доступ не вернули').toBe(204);
     expect((await shutFor()).author, 'доступ вернули').toEqual([false, false, false, false]);
+  });
+});
+
+// --- Экран: закрытый ответ, пометка и раскрытие (5.32) ---
+// Договор и метки — #442, 8028366703; решение тимлида и правка текста — 8028376997; объём — #421, 8028377359. Тексты — решение команды.
+// Тёмной темы в Системе нет, поэтому проверки её тоже нет. Пометка «5.32».
+
+const CLOSED_TEXTS = {
+  en: {
+    reader: 'This answer is closed: it relies on something that is not open to you.',
+    own: 'This answer is closed: you no longer have access to what it relies on.',
+    closed: 'Closed to some readers of this chat.',
+    opened: 'You opened this answer to everyone in the chat.',
+    hidden: 'Some readers do not see this answer: it relies on a hidden item. It cannot be opened.',
+    note: 'Everyone in the chat will read the text. What it relies on stays closed. This is written to the journal with your name.',
+  },
+  uk: {
+    reader: 'Цю відповідь закрито: вона спирається на те, що вам не відкрито.',
+    closed: 'Закрито для частини читачів цього чату.',
+    note: 'Текст прочитають усі в чаті. Те, на що вона спирається, лишиться закритим. Це запишеться в журнал із вашим іменем.',
+  },
+} as const;
+const inMessage = (page: Page, id: string, testId: string) => messageById(page, id).getByTestId(testId);
+
+/** Открыть чат на экране и дождаться ответа, который открыт всем: лента загружена. */
+async function openFeed(page: Page, chatId: string, who: string): Promise<void> {
+  await page.goto(chatPage(chatId));
+  await expect(messages(page, 'agent').first(), `${who}: переписка не открылась`).toBeVisible({ timeout: 15_000 });
+}
+
+/** На месте ответа — заглушка с одной строкой причины; ни слова из ответа и файла в странице, кнопок нет. */
+async function expectStub(page: Page, id: string, own: boolean, reason: string, words: string[], who: string): Promise<void> {
+  const stub = inMessage(page, id, 'chat-message-closed-answer');
+  await expect(stub, `${who}: на месте закрытого ответа нет заглушки`).toBeVisible({ timeout: 15_000 });
+  await expect(stub, `${who}: чей ответ`).toHaveAttribute('data-own', String(own));
+  await expect(messageById(page, id), `${who}: причина не названа`).toContainText(reason);
+  for (const t of ['chat-message-for-others', 'chat-answer-open', 'chat-answer-close']) await expect(inMessage(page, id, t), `${who}: у закрытого ответа есть ${t}`).toHaveCount(0);
+  const html = await page.content();
+  for (const word of words) expect(html.includes(word), `${who}: в странице есть закрытое`).toBe(false);
+}
+
+/** Раскрыть ответ или закрыть обратно кнопками под ним. */
+async function pickScope(page: Page, id: string, button: 'chat-answer-open' | 'chat-answer-close', scope: 'one' | 'following'): Promise<void> {
+  await inMessage(page, id, button).click();
+  await messageById(page, id).locator(`[data-testid="chat-answer-scope"][data-scope="${scope}"]`).click();
+  await expect(inMessage(page, id, 'chat-message-for-others'), 'пометка под ответом не сменилась').toHaveAttribute('data-state', button === 'chat-answer-open' ? 'opened' : 'closed', { timeout: 15_000 });
+}
+
+test('Т05.14: коллега без прав видит на месте ответа заглушку с причиной, а текста ответа и имени файла в странице нет; читатель с правами видит ответ без пометок, спросивший — ответ с пометкой', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const file = await lentFile(master, await idOf(author), 'public');
+    const told = await askAboutPayroll(author, chatId, file);
+    const text = CLOSED_TEXTS.en;
+
+    await openFeed(peer, chatId, 'коллега');
+    await expectStub(peer, told.id, false, text.reader, [told.retold, file.title, ...file.secrets], 'коллега');
+
+    await openFeed(master, chatId, 'Мастер');
+    await expect(messageById(master, told.id), 'читатель с правами ответа не видит').toContainText(told.retold);
+    for (const t of ['chat-message-closed-answer', 'chat-message-for-others', 'chat-answer-open']) await expect(inMessage(master, told.id, t), `у читателя с правами есть ${t}`).toHaveCount(0);
+
+    await openFeed(author, chatId, 'автор');
+    await expect(messageById(author, told.id), 'спросивший своего ответа не видит').toContainText(told.retold);
+    const mark = inMessage(author, told.id, 'chat-message-for-others');
+    await expect(mark, 'у спросившего нет пометки «закрыт части читателей»').toHaveAttribute('data-state', 'closed');
+    await expect(mark).toContainText(text.closed);
+    await expect(inMessage(author, told.id, 'chat-answer-open'), 'спросившему нечем раскрыть ответ').toBeVisible();
+    const first = messages(author, 'agent').first();
+    await expect(first.getByTestId('chat-message-for-others'), 'пометка стоит и у ответа, открытого всем').toHaveCount(0);
+  });
+});
+
+test('Т05.15, Т05.47: спросивший на экране раскрывает ответ — один или со следующими — и закрывает обратно; коллега видит ровно раскрытое; «Отмена» ничего не меняет', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const file = await payroll(author);
+    const told = [await askAboutPayroll(author, chatId, file), await askAboutPayroll(author, chatId, file)] as const;
+    const peerSees = async (open: [boolean, boolean], when: string) => {
+      await openFeed(peer, chatId, 'коллега');
+      for (const [i, t] of told.entries()) {
+        if (open[i]) await expect(messageById(peer, t.id), `${when}: ответ ${i + 1} коллеге не открыт`).toContainText(t.retold, { timeout: 15_000 });
+        else await expectStub(peer, t.id, false, CLOSED_TEXTS.en.reader, [t.retold], `${when}, ответ ${i + 1}`);
+      }
+    };
+    const state = (i: 0 | 1) => inMessage(author, told[i].id, 'chat-message-for-others');
+    await peerSees([false, false], 'до раскрытия');
+
+    await openFeed(author, chatId, 'автор');
+    await inMessage(author, told[0].id, 'chat-answer-open').click();
+    await expect(messageById(author, told[0].id), 'под выбором не сказано, что раскроется').toContainText(CLOSED_TEXTS.en.note);
+    await inMessage(author, told[0].id, 'chat-answer-scope-cancel').click();
+    await expect(inMessage(author, told[0].id, 'chat-answer-scope'), 'после «Отмены» выбор не закрылся').toHaveCount(0);
+    await expect(state(0), '«Отмена» раскрыла ответ').toHaveAttribute('data-state', 'closed');
+    await peerSees([false, false], 'после «Отмены»');
+
+    await pickScope(author, told[0].id, 'chat-answer-open', 'one');
+    await expect(state(0)).toContainText(CLOSED_TEXTS.en.opened);
+    await expect(state(1), '«только этот» раскрыл и следующий').toHaveAttribute('data-state', 'closed');
+    await peerSees([true, false], '«только этот»');
+
+    await pickScope(author, told[0].id, 'chat-answer-close', 'one');
+    await peerSees([false, false], 'закрыл обратно');
+
+    await pickScope(author, told[0].id, 'chat-answer-open', 'following');
+    await expect(state(1), '«этот и следующие» следующего не раскрыл').toHaveAttribute('data-state', 'opened', { timeout: 15_000 });
+    await peerSees([true, true], '«этот и следующие»');
+
+    await pickScope(author, told[0].id, 'chat-answer-close', 'following');
+    await expect(state(1), '«этот и открытые после» следующего не закрыл').toHaveAttribute('data-state', 'closed', { timeout: 15_000 });
+    await peerSees([false, false], 'закрыл обратно оба');
+  });
+});
+
+test('Т05.28: ответа по скрытому файлу у коллеги на экране нет совсем, у спросившего он стоит с пометкой и без кнопки раскрытия', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const file = await lentFile(master, await idOf(author), 'hidden');
+    const told = await askAboutPayroll(author, chatId, file);
+
+    await openFeed(peer, chatId, 'коллега');
+    await expect(messageById(peer, told.id), 'на экране коллеги есть место ответа по скрытому файлу').toHaveCount(0);
+    await expect(peer.getByTestId('chat-message-closed-answer'), 'вместо ответа по скрытому файлу — заглушка').toHaveCount(0);
+    const html = await peer.content();
+    for (const word of [told.retold, file.title, ...file.secrets]) expect(html.includes(word), 'в странице коллеги есть закрытое').toBe(false);
+
+    await openFeed(author, chatId, 'автор');
+    await expect(messageById(author, told.id), 'спросивший своего ответа не видит').toContainText(told.retold);
+    const mark = inMessage(author, told.id, 'chat-message-for-others');
+    await expect(mark, 'у спросившего не та пометка').toHaveAttribute('data-state', 'hidden');
+    await expect(mark).toContainText(CLOSED_TEXTS.en.hidden);
+    for (const t of ['chat-answer-open', 'chat-answer-close']) await expect(inMessage(author, told.id, t), `у ответа по скрытому файлу есть ${t}`).toHaveCount(0);
+  });
+});
+
+test('Т05.51: у спросившего забрали доступ к файлу — на месте своего ответа, и раскрытого, он видит заглушку со своей причиной без кнопок, коллега раскрытый читает; доступ вернули — ответ снова на экране', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const authorId = await idOf(author);
+    const chatId = await commonChat(master, author, connId, peerId);
+    const file = await lentFile(master, authorId, 'public');
+    const opened = await askAboutPayroll(author, chatId, file);
+    const shut = await askAboutPayroll(author, chatId, file);
+    expect((await openAnswer(author, chatId, opened.id, 'one')).status, 'подготовка: ответ не раскрыт').toBe(200);
+
+    await takeAccess(master, file.fileId, authorId);
+    await openFeed(author, chatId, 'автор');
+    const words = [opened.retold, shut.retold, ...file.secrets];
+    for (const [what, id] of [['раскрытый', opened.id], ['нераскрытый', shut.id]] as const) await expectStub(author, id, true, CLOSED_TEXTS.en.own, words, what);
+    await openFeed(peer, chatId, 'коллега');
+    await expect(messageById(peer, opened.id), 'раскрытый ответ закрылся коллеге').toContainText(opened.retold);
+    await expectStub(peer, shut.id, false, CLOSED_TEXTS.en.reader, [shut.retold], 'коллега');
+
+    expect((await giveAccess(master, file.fileId, authorId)).status, 'доступ не вернули').toBe(204);
+    await openFeed(author, chatId, 'автор');
+    for (const [t, state] of [[opened, 'opened'], [shut, 'closed']] as const) {
+      await expect(messageById(author, t.id), 'доступ вернули, а ответа нет').toContainText(t.retold);
+      await expect(inMessage(author, t.id, 'chat-message-for-others'), 'пометка не прежняя').toHaveAttribute('data-state', state);
+    }
+  });
+});
+
+test('Т05.14, Т05.15: на телефоне 390 px по-украински заглушка закрытого ответа и выбор раскрытия — своими словами и без боковой прокрутки', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const told = await askAboutPayroll(author, chatId, await payroll(author));
+    const text = CLOSED_TEXTS.uk;
+    const onPhone = async (who: Page, name: string) => {
+      await who.setViewportSize({ width: 390, height: 844 });
+      // Язык подменяем в ответе только этой вкладке: приглашённый общий для соседних файлов тестов.
+      await who.route('**/api/me', async (route) => {
+        const res = await route.fetch();
+        await route.fulfill({ response: res, json: { ...((await res.json()) as object), language: 'uk' } });
+      });
+      await openFeed(who, chatId, name);
+      await expect.poll(() => who.evaluate(() => document.documentElement.lang), { message: `${name}: страница не по-украински` }).toBe('uk');
+    };
+    await onPhone(peer, 'коллега');
+    await expectStub(peer, told.id, false, text.reader, [told.retold], 'коллега');
+    await expectNoSideScroll(peer, 'закрытый ответ');
+
+    await onPhone(author, 'автор');
+    await expect(inMessage(author, told.id, 'chat-message-for-others')).toContainText(text.closed);
+    await inMessage(author, told.id, 'chat-answer-open').click();
+    await expect(messageById(author, told.id), 'под выбором не сказано, что раскроется').toContainText(text.note);
+    await expect(inMessage(author, told.id, 'chat-answer-scope'), 'выбора из двух нет').toHaveCount(2);
+    await expectNoSideScroll(author, 'выбор раскрытия');
+  });
+});
+
+// --- Экран: страница общего чата обновляется сама (карточка 5.36, #450) ---
+// Тесты экранов — карточка 6.75 (#470). Сервер — 5.35 (#448, договор 8031676034), его тесты выше спрашивают «что нового» запросом;
+// здесь — что человек видит на открытой странице, не перезагружая её. Метки — #450, 8032010881: `chat-message` (`data-status`),
+// `chat-message-closed-answer`, `chat-not-found`; прямоугольник закрытого ответа — экран 5.32. Пометка «5.36».
+
+/** Считать перезагрузки страницы: обновиться она должна сама, без перехода. */
+function countReloads(page: Page): () => number {
+  let loads = 0;
+  page.on('framenavigated', (frame) => {
+    if (frame === page.mainFrame()) loads += 1;
+  });
+  return () => loads;
+}
+
+test('Т05.53: на открытой странице общего чата участник без перезагрузки видит новое сообщение, «Пишет…» и готовый ответ; недописанного текста на странице нет', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await slowCommonChat(master, author, connId, peerId);
+    await openFeed(peer, chatId, 'коллега');
+    const reloads = countReloads(peer);
+    const asked = `Расскажи подробно ${rand()}`;
+    const id = await sendForIdNow(author, chatId, asked);
+
+    await expect(messages(peer, 'person').filter({ hasText: asked }), 'сообщение автора не появилось само').toBeVisible({ timeout: 20_000 });
+    await expect(messageById(peer, id), '«Пишет…» не появилось само').toHaveAttribute('data-status', 'streaming', { timeout: 20_000 });
+    await untilWords(author, chatId, id);
+    const html = await peer.content();
+    expect(await stillWriting(author, chatId, id), 'подготовка: ответ уже закончился').toBe('streaming');
+    expect(html.includes(ANSWER_WORDS.repeat(2)), 'у коллеги на странице слова недописанного ответа').toBe(false);
+
+    await expect(messageById(peer, id), 'готовый ответ не появился сам').toHaveAttribute('data-status', 'done', { timeout: 60_000 });
+    await expect(messageById(peer, id).getByTestId('chat-message-text'), 'показан не весь ответ').toContainText(`${ANSWER_WORDS}${NEWS_STEPS}`);
+    expect(reloads(), 'страница перезагружалась').toBe(0);
+  });
+});
+
+test('Т05.53, Т05.14: ответ по файлу, закрытому участнику, появляется у него на открытой странице сам — прямоугольником, без текста; читатель с правами видит текст', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    const file = await payroll(author);
+    await openFeed(peer, chatId, 'коллега');
+    await openFeed(master, chatId, 'Мастер');
+    const reloads = [countReloads(peer), countReloads(master)];
+    const told = await askAboutPayroll(author, chatId, file);
+
+    await expect(inMessage(peer, told.id, 'chat-message-closed-answer'), 'у коллеги закрытый ответ не появился сам прямоугольником').toBeVisible({ timeout: 20_000 });
+    await expect(messageById(master, told.id), 'у Мастера ответ по открытому ему файлу не появился сам').toContainText(told.retold, { timeout: 20_000 });
+    const html = await peer.content();
+    for (const word of [told.retold, ...file.secrets]) expect(html.includes(word), 'у коллеги на странице есть закрытое').toBe(false);
+    expect(reloads.map((r) => r()), 'страница перезагружалась').toEqual([0, 0]);
+  });
+});
+
+test('Т05.53, Т05.51: доступ к файлу забрали, пока страница открыта, — показанный ответ сам сменился прямоугольником: у участника общего чата и у спросившего в его личном чате', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const authorId = await idOf(author);
+    const common = await commonChat(master, author, connId, peerId);
+    const lent = await payroll(author);
+    expect((await giveAccess(author, lent.fileId, peerId)).status, 'подготовка: файл коллеге не открыт').toBe(204);
+    const seen = await askAboutPayroll(author, common, lent);
+
+    const own = await lentFile(master, authorId, 'public');
+    const personal = await createChatApi(author);
+    expect((await putChatModel(author, personal, connId, GPT_STUB)).status, 'подготовка: модель с инструментами не выбрана').toBe(200);
+    const mine = await askAboutPayroll(author, personal, own);
+
+    for (const [who, reader, chatId, told, file, owner, readerId] of [
+      ['коллега', peer, common, seen, lent, author, peerId],
+      ['спросивший', author, personal, mine, own, master, authorId],
+    ] as const) {
+      await openFeed(reader, chatId, who);
+      await expect(messageById(reader, told.id), `${who}: подготовка: ответ не виден`).toContainText(told.retold);
+      const reloads = countReloads(reader);
+      await takeAccess(owner, file.fileId, readerId);
+      await expect(inMessage(reader, told.id, 'chat-message-closed-answer'), `${who}: доступ забрали, а ответ сам не сменился прямоугольником`).toBeVisible({ timeout: 20_000 });
+      await expect(messageById(reader, told.id), `${who}: на странице остался текст ответа`).not.toContainText(told.retold);
+      expect(reloads(), `${who}: страница перезагружалась`).toBe(0);
+    }
+  });
+});
+
+test('Т05.53, Т16.38: доступ к общему чату забрали, пока страница открыта, — переписка сама уходит со страницы, сказано, что чата нет', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const chatId = await commonChat(master, author, connId, peerId);
+    await openFeed(peer, chatId, 'коллега');
+    const reloads = countReloads(peer);
+    expect((await browserFetch(author, `${sharedThing(chatId)}/access/${peerId}`, { method: 'DELETE' })).status, 'подготовка: доступ к чату не забран').toBe(200);
+    const asked = `Уже без коллеги ${rand()}`;
+    await sendForIdNow(author, chatId, asked);
+
+    await expect(peer.getByTestId('chat-not-found'), 'доступ к чату забрали, а страница этого не сказала').toBeVisible({ timeout: 20_000 });
+    await expect(peer.getByTestId('chat-message'), 'переписка осталась на странице').toHaveCount(0);
+    expect((await peer.content()).includes(asked), 'на страницу пришло сообщение после отзыва доступа').toBe(false);
+    expect(reloads(), 'страница перезагружалась').toBe(0);
+  });
+});
+
+// --- Экран: строка «использован скилл» под ответом (карточка 6.52, #338) ---
+// Тесты экранов — карточка 6.75 (#470). Сервер — 6.51 (`skillsUsed`, тесты выше); здесь — что человек видит под ответом.
+// Метки и тексты — #338, 7986607308: `chat-message-skills` (строка), `chat-message-skill` (`data-state` open | hidden | deleted,
+// `data-id` только у open). «Видалений скіл» не проверяется: удалить скилл в Системе пока нечем. Пометка «6.52».
+
+const SKILL_TEXTS = {
+  en: { used: 'Skill used:', unseen: 'a skill you cannot see', onlyUnseen: 'Used: a skill you cannot see' },
+  uk: { used: 'Використано скіл:', unseen: 'скіл, який вам не видно', onlyUnseen: 'Використано: скіл, який вам не видно' },
+} as const;
+const skillRow = (page: Page, id: string) => inMessage(page, id, 'chat-message-skills');
+
+test('Т07.35, Т07.12: под ответом, для которого агент взял скилл, человек видит строку с именем скилла — сразу и после перезагрузки; под ответом без скилла строки нет', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ asker }) => {
+    const skill = await makeSkill(asker);
+    const chatId = await createChatApi(asker);
+    const plain = await askSkilled(asker, chatId, `без скилла ${rand()}`);
+    const { id } = await askSkilled(asker, chatId, `со скиллом ${rand()}`, [takeSkill(skill.id)]);
+
+    for (const when of ['открыл чат', 'перезагрузил']) {
+      if (when === 'открыл чат') await openFeed(asker, chatId, 'спросивший');
+      else await asker.reload();
+      await expect(skillRow(asker, id), `${when}: под ответом нет строки о скилле`).toContainText(`${SKILL_TEXTS.en.used} ${skill.title}`, { timeout: 15_000 });
+      const one = skillRow(asker, id).getByTestId('chat-message-skill');
+      await expect(one, `${when}: в строке не один скилл`).toHaveCount(1);
+      await expect(one, `${when}: скилл не назван открытым`).toHaveAttribute('data-state', 'open');
+      await expect(one, `${when}: строка не о том скилле`).toHaveAttribute('data-id', skill.id);
+      await expect(skillRow(asker, plain.id), `${when}: под ответом без скилла есть строка о скилле`).toHaveCount(0);
+    }
+  });
+});
+
+test('Т07.35, Т10.11, Т05.41: скилл закрыли после ответа — под ответом «скилл, который вам не виден» без имени, сам ответ не закрыт; о скилле с видимостью «скрытое» на странице ничего нет', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ master, asker, askerId }) => {
+    const open = await makeSkill(master, { visibility: 'public' });
+    const secret = await makeSkill(master, { visibility: 'hidden' });
+    for (const s of [open, secret]) await skillAccess(master, s, askerId, 'PUT');
+    const chatId = await createChatApi(asker);
+    const { id } = await askSkilled(asker, chatId, `оба скилла ${rand()}`, [takeSkill(open.id), takeSkill(secret.id)]);
+    await openFeed(asker, chatId, 'спросивший');
+    await expect(skillRow(asker, id).getByTestId('chat-message-skill'), 'под ответом не названы оба взятых скилла').toHaveCount(2, { timeout: 15_000 });
+
+    for (const s of [open, secret]) await skillAccess(master, s, askerId, 'DELETE');
+    await asker.reload();
+    await expect(skillRow(asker, id), 'под ответом не сказано, что скилл не виден').toContainText(SKILL_TEXTS.en.onlyUnseen, { timeout: 15_000 });
+    const left = skillRow(asker, id).getByTestId('chat-message-skill');
+    await expect(left, 'вместо закрытого скилла не одна запись, или назван скрытый').toHaveCount(1);
+    await expect(left, 'закрытый скилл не назван невидимым').toHaveAttribute('data-state', 'hidden');
+    await expect(left, 'у невидимого скилла есть id').not.toHaveAttribute('data-id', /./);
+    await expect(messageById(asker, id).getByTestId('chat-message-text'), 'сам ответ не показан').toContainText('Сделано.');
+    await expect(inMessage(asker, id, 'chat-message-closed-answer'), 'ответ закрыт из-за скилла').toHaveCount(0);
+    const html = await asker.content();
+    for (const part of [open.title, open.text, secret.title, secret.text, open.id, secret.id]) expect(html.includes(part), 'на странице назван закрытый скилл').toBe(false);
+  });
+});
+
+test('Т07.35, Т04.31: на телефоне 390 px по-украински строка о скилле своими словами и без боковой прокрутки; закрытый скилл — «скіл, який вам не видно»', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ master, asker, askerId }) => {
+    const mine = await makeSkill(asker, { title: `Звіт ${'дуже-довга-назва-'.repeat(4)}${rand()}` });
+    const lent = await makeSkill(master, { visibility: 'public' });
+    await skillAccess(master, lent, askerId, 'PUT');
+    const chatId = await createChatApi(asker);
+    const { id } = await askSkilled(asker, chatId, `два скіли ${rand()}`, [takeSkill(mine.id), takeSkill(lent.id)]);
+    await skillAccess(master, lent, askerId, 'DELETE');
+
+    await asker.setViewportSize({ width: 390, height: 844 });
+    await asker.route('**/api/me', async (route) => {
+      const res = await route.fetch();
+      await route.fulfill({ response: res, json: { ...((await res.json()) as object), language: 'uk' } });
+    });
+    await openFeed(asker, chatId, 'спросивший');
+    await expect.poll(() => asker.evaluate(() => document.documentElement.lang), { message: 'страница не по-украински' }).toBe('uk');
+    const row = skillRow(asker, id);
+    await expect(row, 'строка о скилле не по-украински').toContainText(mine.title, { timeout: 15_000 });
+    await expect(row).toContainText(SKILL_TEXTS.uk.unseen);
+    await expect(row.locator('[data-testid="chat-message-skill"][data-state="hidden"]'), 'закрытый скилл не назван невидимым').toHaveCount(1);
+    await expect(row).not.toContainText(SKILL_TEXTS.en.used);
+    await expectNoSideScroll(asker, 'строка о скилле');
+  });
+});
+
+// --- Личный файл в чате, открытом нескольким (5.26) ---
+// Карточка 5.26 (#395), договор 8004369365, п. 4; решение 8004516974, п. 2 и 3. Остальные тесты 5.26 — stage5/roles.spec.ts.
+// Пометка «5.26».
+
+test('Т05.32, Т16.65, Т05.33: в чате, открытом всем, личным файлом поделились с одним — ему и Мастеру открыты и файл, и ответ по нему; третьему читателю файл закрыт, на его месте отметка, ответ на месте, но закрыт; после «личного» закрыто всем', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId }) => {
+    await withOutsider(browser, async (third) => {
+      const chatId = await createChatApi(author);
+      await sendForId(author, chatId, 'До файла');
+      const word = `zq${rand()}`;
+      const file = await uploadOk(author, chatId, `Анализы ${rand()}.txt`, Buffer.from(`содержимое ${word}`));
+      await expect.poll(() => fileState(author, file.id), { message: 'подготовка: файл не обработан', timeout: 60_000 }).toBe('ready');
+      expect((await browserFetch(author, '/api/files/origin', { method: 'POST', ...json({ ids: [file.id], answer: 'personal' }) })).status, 'ответ «личное» не принят').toBe(204);
+      const sent = await sendFiles(author, chatId, 'Что в файле?', [file.id]);
+      expect(sent.status, `сообщение с файлом не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
+      expect((await waitAgent(author, chatId, parse<Sent>(sent).agent.id)).status, 'ответ не завершён').toBe('done');
+      const messageId = parse<Sent>(sent).person.id;
+      const wide = needsConfirm(await putVisibility(author, chatId, 'public'), 'public', '«публичное» чата');
+      expect((await putVisibility(author, chatId, 'public', { confirm: wide.confirm })).status, 'с подтверждением чат не стал публичным').toBe(200);
+
+      const readers = [['коллега', peer], ['Мастер', master], ['третий', third]] as const;
+      const look = async (who: string, reader: Page) => {
+        const parts = ((await readAllMessages(reader, chatId)).find((m) => m.id === messageId)?.parts ?? []).filter((p) => p.type !== 'text');
+        return { file: (await browserFetch(reader, fileApi(file.id))).status, content: (await readContent(reader, file.id)).status, place: parts.map((p) => p.type), closed: await closedFor(reader, chatId, who) };
+      };
+      const shut = { file: 404, content: 404, place: ['personal-file'], closed: [false, true] };
+      for (const [who, reader] of readers) expect(await look(who, reader), `${who}: файлом ещё не делились`).toEqual(shut);
+
+      const said = needsConfirm(await giveAccess(author, file.id, peerId), 'hidden', 'поделиться файлом');
+      expect((await giveAccess(author, file.id, peerId, { confirm: said.confirm })).status, 'с подтверждением файлом не поделились').toBe(204);
+      expect(await look('третий', third), 'третьему читателю чата открылось лишнее').toEqual(shut);
+      for (const [who, reader] of readers.slice(0, 2)) expect(await look(who, reader), `${who}: файл открыт, а в чате закрыт`).toEqual({ file: 200, content: 200, place: ['file'], closed: [false, false] });
+
+      expect((await putVisibility(author, file.id, 'personal')).status, 'автор не вернул файлу «личное»').toBe(200);
+      for (const [who, reader] of readers) expect(await look(who, reader), `${who}: после возврата «личное»`).toEqual(shut);
+      expect(await look('автор', author), 'автору закрыто своё').toEqual({ file: 200, content: 200, place: ['file'], closed: [false, false] });
+    });
+  });
+});
+
+// --- Экран: план задачи над чатом (карточка 6.46, #321) ---
+// Тесты экранов — карточка 6.75 (#470). Сервер — 6.45 (адреса плана, тесты выше), 6.59 (ход по пунктам), Т07.43 и Т07.48 (#316).
+// Здесь — что человек видит над перепиской и в форме правки. Метки — #321 и #470, 8039767359: `task-plan`, `task-plan-toggle`,
+// `task-plan-current`, `task-item` (`data-path`, `data-status`, `data-current`), `task-edit`, `task-form`, `task-form-item`,
+// `task-form-save`, `task-waits`, `task-form-changed`, `task-form-now`, `task-plan-no-tools`. Пометка «6.46».
+
+const PLAN_TEXTS = {
+  waits: 'The agent is waiting for your message',
+  changed: 'The plan changed while you were editing',
+  noTools: 'The plan is on hold: the model of this chat does not keep it.',
+} as const;
+const planItems = (page: Page) => page.getByTestId('task-item');
+const itemsSeen = (page: Page) => planItems(page).evaluateAll((all) => all.map((x) => [x.getAttribute('data-path'), x.getAttribute('data-status'), x.getAttribute('data-current')]));
+/** Открыть чат, дождаться плана и раскрыть его. */
+async function openPlan(page: Page, chatId: string): Promise<void> {
+  await openFeed(page, chatId, 'владелец');
+  await expect(page.getByTestId('task-plan'), 'над чатом нет строки плана').toBeVisible({ timeout: 15_000 });
+  await page.getByTestId('task-plan-toggle').click();
+  await expect(planItems(page).first(), 'план не раскрылся').toBeVisible();
+}
+
+test('Т07.22, Т07.31, Т07.47: у задачи из нескольких шагов план стоит над чатом строкой с текущим пунктом и раскрывается — видны пункты, их состояние и текущий; у задачи в один шаг строки нет', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId, steps } = await chatWithPlan(page, m);
+  const one = await askWithCalls(page, chatId, `Переведи строку ${m}`, [taskCall({ op: 'open', aim: `понять строку ${m}`, deliverable: `перевод ${m}` }, ...startItem('new'))]);
+  expect(refusedBy(one.results[0]), `подготовка: задача в один шаг не записана — ${one.results[0]}`).toBe(false);
+
+  await openFeed(page, chatId, 'владелец');
+  const line = page.getByTestId('task-plan-current');
+  await expect(line, 'в строке плана не назван текущий пункт').toContainText(steps[1]!, { timeout: 15_000 });
+  await expect(line).toContainText('Step 2');
+  await expect(line, 'задача в один шаг посчитана в строке плана').not.toContainText(`перевод ${m}`);
+  await expect(planItems(page).first(), 'план раскрыт, пока его не раскрыли').toBeHidden();
+
+  await page.getByTestId('task-plan-toggle').click();
+  await expect.poll(() => itemsSeen(page), { message: 'в раскрытом плане не те пункты или не тот текущий' }).toEqual([
+    ['1', 'done', 'false'],
+    ['2', 'filling', 'true'],
+    ['3', 'filling', 'false'],
+  ]);
+  for (const [i, s] of steps.entries()) await expect(planItems(page).nth(i).getByTestId('task-item-deliverable'), `пункт ${i + 1} не своим текстом`).toContainText(s);
+  await expect(page.getByTestId('task'), 'в плане показана и задача в один шаг').toHaveCount(1);
+
+  // Чат, где только задача в один шаг: план прочитан, строки нет.
+  const single = await createChatApi(page);
+  const r = await askWithCalls(page, single, `Переведи слово ${m}`, [taskCall({ op: 'open', aim: `понять слово ${m}`, deliverable: `слово ${m}` }, ...startItem('new'))]);
+  expect(refusedBy(r.results[0]), `подготовка: задача в один шаг не записана — ${r.results[0]}`).toBe(false);
+  const read = page.waitForResponse((res) => res.url().includes(chatTasksApi(single)), { timeout: 15_000 });
+  await openFeed(page, single, 'владелец');
+  expect((await read).status(), 'план чата не прочитан').toBe(200);
+  await expect(page.getByTestId('task-plan'), 'у задачи в один шаг есть строка плана').toHaveCount(0);
+});
+
+test('Т07.27, Т07.48: человек меняет пункт в форме — изменение сохранено и отмечено, над чатом сказано, что агент ждёт его сообщения; после перезагрузки так же', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId, steps } = await chatWithPlan(page, m);
+  await openPlan(page, chatId);
+  await expect(page.getByTestId('task-waits'), 'агент ждёт сообщения ещё до правки').toHaveCount(0);
+
+  const text = `вывод одной строкой ${m}`;
+  await page.getByTestId('task-edit').click();
+  await page.locator('[data-testid="task-form-item"][data-path="2"]').getByTestId('task-form-item-deliverable').fill(text);
+  await page.getByTestId('task-form-save').click();
+  await expect(page.getByTestId('task-form'), 'форма после сохранения не закрылась').toHaveCount(0, { timeout: 15_000 });
+
+  const task = await readTask(page, chatId);
+  expect(planOf(task), 'сохранено не то, что ввёл человек').toEqual([
+    ['1', 'done', steps[0]],
+    ['2', 'filling', text],
+    ['3', 'filling', steps[2]],
+  ]);
+  for (const when of ['сохранил', 'перезагрузил']) {
+    if (when === 'перезагрузил') {
+      await page.reload();
+      await page.getByTestId('task-plan-toggle').click();
+    }
+    const item = page.locator('[data-testid="task-item"][data-path="2"]');
+    await expect(item.getByTestId('task-item-deliverable'), `${when}: в плане не новый текст пункта`).toContainText(text, { timeout: 15_000 });
+    await expect(item.getByTestId('task-by-person'), `${when}: не отмечено, что пункт изменил человек`).toBeVisible();
+    await expect(page.getByTestId('task-waits'), `${when}: не сказано, что агент ждёт сообщения`).toContainText(PLAN_TEXTS.waits);
+  }
+});
+
+test('Т07.27: то же место плана изменили в другом окне, пока человек правил, — введённое им цело, видны оба варианта; второе сохранение записывает его текст', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId } = await chatWithPlan(page, m);
+  await openPlan(page, chatId);
+  await page.getByTestId('task-edit').click();
+  const mine = `отчёт на страницу ${m}`;
+  await page.getByTestId('task-form-deliverable').fill(mine);
+
+  const other = `отчёт на две страницы ${m}`;
+  const elsewhere = await patchTask(page, chatId, (await readTask(page, chatId)).version, [{ op: 'set', path: '', deliverable: other }]);
+  expect(elsewhere.status, `подготовка: правка из другого окна не принята (${elsewhere.text.slice(0, 200)})`).toBe(200);
+  await page.getByTestId('task-form-save').click();
+
+  await expect(page.getByTestId('task-form-changed'), 'не сказано, что план изменился, пока человек правил').toContainText(PLAN_TEXTS.changed, { timeout: 15_000 });
+  await expect(page.getByTestId('task-form-deliverable'), 'введённое человеком пропало').toHaveValue(mine);
+  await expect(page.locator('[data-testid="task-form-now"][data-field="deliverable"]'), 'не показано, что там теперь').toContainText(other);
+  expect((await readTask(page, chatId)).deliverable, 'текст человека записан поверх чужого молча').toBe(other);
+
+  await page.getByTestId('task-form-save').click();
+  await expect(page.getByTestId('task-form'), 'форма после второго сохранения не закрылась').toHaveCount(0, { timeout: 15_000 });
+  expect((await readTask(page, chatId)).deliverable, 'второе сохранение не записало текст человека').toBe(mine);
+});
+
+test('Т07.43: у модели без инструментов вместо хода плана сказано, что план стоит; вернули модель с инструментами — этого больше нет', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId } = await chatWithPlan(page, m);
+  expect((await putChatModel(page, chatId, conn.id, FAST_MODEL)).status, 'подготовка: модель чата не сменилась').toBe(200);
+
+  await openFeed(page, chatId, 'владелец');
+  await expect(page.getByTestId('task-plan-no-tools'), 'не сказано, что модель чата план не ведёт').toContainText(PLAN_TEXTS.noTools, { timeout: 15_000 });
+  await expect(page.getByTestId('task-waits'), 'при модели без инструментов сказано, что агент ждёт сообщения').toHaveCount(0);
+
+  expect((await putChatModel(page, chatId, conn.id, GPT_STUB)).status, 'подготовка: модель чата не вернулась').toBe(200);
+  await page.reload();
+  await expect(page.getByTestId('task-plan'), 'после возврата модели плана нет').toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('task-plan-no-tools'), 'модель вернули, а сказано, что план стоит').toHaveCount(0);
+});
+
+// --- Экран: непринятый ответ и «Изменить и попробовать ещё раз» (карточка 6.74, #469) ---
+// Тесты экранов — карточка 6.75 (#470). Сервер — 6.44 и 6.48 (тесты выше, `notAccepted`, `canRetry`, `replaces`). Экран и метки —
+// #323, 7989396707, и #470, 8039767359: `chat-message-not-accepted`, `chat-message-refusal`, `chat-message-refusal-rule`
+// (`data-rule`), `chat-message-retry`, `chat-edit-bar`, `chat-edit-cancel`, `chat-message-edited`. Пометка «6.74».
+
+const RETRY_TEXTS = { mark: 'not accepted', notRead: 'The agent has not read all the task materials.', retry: 'Edit and try again', edited: 'edited' } as const;
+const feedIds = (page: Page) => page.getByTestId('chat-message').evaluateAll((all) => all.map((x) => x.getAttribute('data-id')));
+
+test('Т07.20, Т07.50: под непринятым ответом человек видит пометку «не принят», причину и кнопку «Изменить и попробовать ещё раз» — сразу и после перезагрузки', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const { chatId, answer } = await notAcceptedIn(page, rand());
+  await openFeed(page, chatId, 'владелец');
+  for (const when of ['открыл чат', 'перезагрузил']) {
+    if (when === 'перезагрузил') await page.reload();
+    await expect(inMessage(page, answer.id, 'chat-message-not-accepted'), `${when}: нет пометки «не принят»`).toContainText(RETRY_TEXTS.mark, { timeout: 15_000 });
+    const rules = inMessage(page, answer.id, 'chat-message-refusal-rule');
+    await expect(rules, `${when}: причин не одна`).toHaveCount(1);
+    await expect(rules, `${when}: причина не та`).toHaveAttribute('data-rule', 'not-read');
+    await expect(rules).toContainText(RETRY_TEXTS.notRead);
+    await expect(inMessage(page, answer.id, 'chat-message-retry'), `${when}: нет кнопки «Изменить и попробовать ещё раз»`).toHaveText(RETRY_TEXTS.retry);
+  }
+});
+
+test('Т07.50: «Изменить и попробовать ещё раз» возвращает запрос с файлом в поле; отправил изменённый — новая пара встала вместо прежней, у сообщения пометка «изменено», ответ принят', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId, book, answer } = await notAcceptedIn(page, m);
+  const before = (await feedOf(page, chatId)).map((x) => x.id);
+  await openFeed(page, chatId, 'владелец');
+  const retry = inMessage(page, answer.id, 'chat-message-retry');
+  await expect(retry, 'у непринятого ответа нет кнопки «Изменить и попробовать ещё раз»').toBeVisible({ timeout: 15_000 });
+  await retry.click();
+
+  await expect(page.getByTestId('chat-edit-bar'), 'не видно, что идёт правка прежнего запроса').toBeVisible();
+  await expect(page.getByTestId('chat-input'), 'в поле не прежний запрос').toHaveValue(firstRequest(m));
+  const files = page.getByTestId('chat-attachment');
+  await expect(files, 'файл прежнего запроса не вернулся в поле').toHaveCount(1);
+  await expect(files, 'в поле не тот файл').toHaveAttribute('data-id', book.id);
+
+  const text = `Перескажи главу целиком, новый запрос ${m}`;
+  await page.getByTestId('chat-input').fill(text);
+  stubA.queueToolCalls([readPiece(book, PIECE), taskCall(toStatus('T1', 'done'))]);
+  await page.getByTestId('chat-send').click();
+  await expect.poll(async () => (await feedOf(page, chatId)).map((x) => [x.role, x.status]), { message: 'новая пара не встала вместо прежней', timeout: 30_000 }).toEqual([
+    ['person', 'done'],
+    ['agent', 'done'],
+  ]);
+  await waitIdle(page, chatId);
+  const [person, agent] = await feedOf(page, chatId);
+
+  await expect.poll(() => feedIds(page), { message: 'на странице не новая пара вместо прежней', timeout: 15_000 }).toEqual([person!.id, agent!.id]);
+  for (const id of before) await expect(messageById(page, id), 'заменённое сообщение осталось на странице').toHaveCount(0);
+  await expect(messageById(page, person!.id).getByTestId('chat-message-text'), 'сообщение не в новом виде').toHaveText(text);
+  await expect(inMessage(page, person!.id, 'chat-message-edited'), 'у изменённого запроса нет пометки «изменено»').toHaveText(RETRY_TEXTS.edited);
+  await expect(inMessage(page, agent!.id, 'chat-message-not-accepted'), 'новый ответ помечен непринятым').toHaveCount(0);
+  await expect(page.getByTestId('chat-edit-bar'), 'после отправки полоса правки осталась').toHaveCount(0);
+  await expect(page.getByTestId('chat-attachment'), 'после отправки файл остался в поле').toHaveCount(0);
+});
+
+test('Т07.50: «Отменить» правку — переписка прежняя, в поле снова набранное раньше, к модели ничего не ушло, кнопка на месте', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId, answer } = await notAcceptedIn(page, m);
+  await openFeed(page, chatId, 'владелец');
+  const shown = await feedIds(page);
+  const typed = `набрал заранее ${m}`;
+  await page.getByTestId('chat-input').fill(typed);
+  const calls = stubA.completions().length;
+
+  const retry = inMessage(page, answer.id, 'chat-message-retry');
+  await expect(retry, 'у непринятого ответа нет кнопки «Изменить и попробовать ещё раз»').toBeVisible({ timeout: 15_000 });
+  await retry.click();
+  await expect(page.getByTestId('chat-input'), 'подготовка: прежний запрос не вернулся в поле').toHaveValue(firstRequest(m));
+  await page.getByTestId('chat-edit-cancel').click();
+
+  await expect(page.getByTestId('chat-edit-bar'), 'после «Отменить» полоса правки осталась').toHaveCount(0);
+  await expect(page.getByTestId('chat-input'), 'после «Отменить» в поле не набранное раньше').toHaveValue(typed);
+  await expect(page.getByTestId('chat-attachment'), 'после «Отменить» файл прежнего запроса остался в поле').toHaveCount(0);
+  expect(await feedIds(page), 'после «Отменить» переписка на странице изменилась').toEqual(shown);
+  await expect(retry, 'после «Отменить» кнопки «Изменить и попробовать ещё раз» нет').toBeVisible();
+  expect((await feedOf(page, chatId)).map((x) => x.id), 'после «Отменить» переписка на сервере изменилась').toEqual(shown);
+  expect(stubA.completions().length, 'после «Отменить» запрос ушёл к модели').toBe(calls);
+});
+
+test('Т07.20, Т07.50: коллега в чужом открытом чате видит у непринятого ответа пометку, но не причину и не кнопки', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    const m = rand();
+    const chatId = await commonChat(master, author, connId, peerId);
+    const book = await bookFor(author, chatId, m);
+    // Ответ по файлу, закрытому коллеге, у него закрыт целиком (5.32): файл рабочий и открыт коллеге, чтобы ответ был виден.
+    expect((await browserFetch(author, '/api/files/origin', { method: 'POST', ...json({ ids: [book.id], answer: 'work' }) })).status, 'подготовка: файл не назван рабочим').toBeLessThan(300);
+    expect((await giveAccess(author, book.id, peerId)).status, 'подготовка: файл коллеге не открыт').toBe(204);
+    const answer = await answerWith(author, chatId, firstRequest(m), [book], [[readingTask(m, book, CHAPTER), readPiece(book, 0)]]);
+    expect(answer.reply.notAccepted, 'подготовка: ответ не отмечен непринятым').toEqual(NOT_READ);
+
+    await openFeed(peer, chatId, 'коллега');
+    await expect(inMessage(peer, answer.id, 'chat-message-not-accepted'), 'коллега не видит пометку «не принят»').toContainText(RETRY_TEXTS.mark, { timeout: 15_000 });
+    await expect(peer.locator(`[data-testid="chat-message"][data-id="${answer.id}"] [data-testid="chat-message-refusal-rule"][data-rule="not-read"]`), 'коллеге названа причина').toHaveCount(0);
+    await expect(messageById(peer, answer.id), 'коллеге названа причина').not.toContainText(RETRY_TEXTS.notRead);
+    for (const t of ['chat-message-retry', 'chat-message-accept']) await expect(inMessage(peer, answer.id, t), `у коллеги есть ${t}`).toHaveCount(0);
+    await expect(peer.getByTestId('chat-edit-bar'), 'у коллеги полоса правки').toHaveCount(0);
+  });
+});
+
+// --- Экран: агент сам идёт к следующему пункту (карточка 6.62, #363) ---
+// Тесты экранов — карточка 6.75 (#470). Сервер — 6.59 (тесты выше: ответы хода, `continued`). Здесь — что открытая страница
+// показывает ответы, которые агент начал сам. Сообщение, ждущее конца ответа, «Не отправлять» и «Стоп» держатся на сервере 6.63:
+// их тесты пойдут с ней (#470, 8045715075). Пометка «6.62».
+
+test('Т07.49: после «ок» на открытой странице без перезагрузки появляются ответы, которые агент начал сам, по одному на пункт', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const chatId = await chatAwaitingOk(page, m);
+  await openFeed(page, chatId, 'владелец');
+  const before = await feedIds(page);
+  const reloads = countReloads(page);
+
+  for (const calls of [[taskCall(...FIRST_DONE)], [taskCall(...doneItem(2))], [taskCall(...doneItem(3))]]) stubA.queueToolCalls(calls);
+  await page.getByTestId('chat-input').fill(`ок ${m}`);
+  await page.getByTestId('chat-send').click();
+  await expect.poll(async () => went((await readAllMessages(page, chatId)) as RunReply[]).slice(before.length), { message: 'подготовка: агент не прошёл пункты сам', timeout: 60_000 }).toEqual([
+    ['done', false],
+    ['done', false],
+    ['done', true],
+    ['done', true],
+  ]);
+  await waitIdle(page, chatId);
+  expect(stubA.dropQueued(), 'подготовка: остались неначатые шаги').toBe(0);
+  const run = ((await readAllMessages(page, chatId)) as RunReply[]).slice(before.length);
+
+  await expect.poll(() => feedIds(page), { message: 'ответы, начатые агентом самим, не появились на странице', timeout: 20_000 }).toEqual([...before, ...run.map((x) => x.id)]);
+  for (const x of run.slice(1)) await expect(messageById(page, x.id), 'ответ на странице не готов').toHaveAttribute('data-status', 'done');
+  expect(await itemStates(page, chatId), 'подготовка: не все пункты готовы').toEqual(['done', 'done', 'done']);
+  expect(reloads(), 'страница перезагружалась').toBe(0);
+});
+
+// --- Экран: видимость чата и «Поделиться» (карточка 5.23, #345) ---
+// Тесты экранов — карточка 6.75 (#470), случаи — 8055595955, «да» тимлида — 8055608055. Сервер — 5.15 и 5.26 (тесты выше:
+// `putVisibility`, `giveAccess`, `needsConfirm`). Метки экрана — #470, 8039767359: `chat-visibility`, `chat-visibility-option`,
+// `chat-open-warning`, `chat-open-seen`, `chat-open-counts`, `chat-open-history-option`, `chat-open-confirm`, `chat-share`,
+// `chat-share-email`, `chat-share-submit`, `chat-share-person`, `chat-share-revoke`, `chat-offer-personal`,
+// `chat-offer-personal-yes`, `chat-message-personal-file`. Пометка «5.23».
+
+const ACCESS_TEXTS = {
+  everyone: 'everyone in the company',
+  messages: (n: number) => `Messages to be opened: ${n}`,
+  offer: 'Make it personal again?',
+  personalFile: 'A personal file: it is closed from you',
+} as const;
+const emailOf = async (master: Page, id: string): Promise<string> =>
+  parse<{ people: Array<{ id: string; email: string }> }>(await browserFetch(master, PEOPLE_API)).people.find((p) => p.id === id)!.email;
+/** Сколько сообщений чата видит читатель; закрыт — null. */
+const shownTo = async (reader: Page, chatId: string): Promise<number | null> => {
+  const res = await messagesPage(reader, chatId, 'limit=50');
+  return res.status === 200 ? parse<{ messages: unknown[] }>(res).messages.length : null;
+};
+/** Чат автора с двумя вопросами и ответами — открыт на экране, у переписки виден переключатель видимости. */
+async function ownChatOnScreen(author: Page): Promise<string> {
+  const chatId = await createChatApi(author);
+  await sendForId(author, chatId, `Первый вопрос ${rand()}`);
+  await sendForId(author, chatId, `Второй вопрос ${rand()}`);
+  await openFeed(author, chatId, 'автор');
+  await expect(author.getByTestId('chat-visibility'), 'у своего чата не видно, какой он').toHaveAttribute('data-visibility', 'personal', { timeout: 15_000 });
+  return chatId;
+}
+/** Окно «Поделиться» чатом или файлом: ввести почту, дождаться предупреждения. */
+async function shareOnScreen(page: Page, opener: string, email: string): Promise<void> {
+  const share = page.getByTestId(opener);
+  await expect(share, 'нет кнопки «Поделиться»').toBeVisible({ timeout: 15_000 });
+  await share.click();
+  await page.getByTestId('chat-share-email').fill(email);
+  await page.getByTestId('chat-share-submit').click();
+  await expect(page.getByTestId('chat-open-warning'), 'перед тем как поделиться, нет предупреждения').toBeVisible({ timeout: 15_000 });
+}
+
+test('Т05.27, Т05.34, Т05.38: открывая чат всем, автор видит, кто его увидит и сколько сообщений откроется; пока не выбрал «всё» или «только новое», подтвердить нельзя; «только новое» открывает лишь написанное после', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ author, peer }) => {
+    const chatId = await ownChatOnScreen(author);
+    await author.getByTestId('chat-visibility').click();
+    await author.locator('[data-testid="chat-visibility-option"][data-visibility="public"]').click();
+    const warning = author.getByTestId('chat-open-warning');
+    await expect(warning, 'перед открытием всем нет предупреждения').toBeVisible({ timeout: 15_000 });
+    await expect(author.getByTestId('chat-open-seen'), 'не сказано, что чат увидят все').toHaveAttribute('data-everyone', 'true');
+    await expect(author.getByTestId('chat-open-seen')).toContainText(ACCESS_TEXTS.everyone);
+    const confirm = author.getByTestId('chat-open-confirm');
+    await expect(confirm, 'подтвердить можно, не выбрав, что открыть').toBeDisabled();
+    expect(await shownTo(peer, chatId), 'чат открылся до подтверждения').toBeNull();
+
+    const option = (h: string) => author.locator(`[data-testid="chat-open-history-option"][data-value="${h}"]`);
+    await option('all').check();
+    await expect(author.getByTestId('chat-open-counts'), '«всё»: не сказано, сколько сообщений откроется').toHaveAttribute('data-messages', '4', { timeout: 15_000 });
+    await expect(author.getByTestId('chat-open-counts')).toContainText(ACCESS_TEXTS.messages(4));
+    await option('new').check();
+    await expect(author.getByTestId('chat-open-counts'), '«только новое»: прежние сообщения тоже откроются').toHaveAttribute('data-messages', '0', { timeout: 15_000 });
+    await expect(confirm, 'выбрал, а подтвердить нельзя').toBeEnabled();
+    await confirm.click();
+    await expect(warning, 'предупреждение не закрылось').toHaveCount(0, { timeout: 15_000 });
+    await expect(author.getByTestId('chat-visibility'), 'чат не стал публичным').toHaveAttribute('data-visibility', 'public');
+    expect(await shownTo(peer, chatId), 'коллеге открылась прежняя переписка').toBe(0);
+    await sendForId(author, chatId, `Третий вопрос ${rand()}`);
+    expect(await shownTo(peer, chatId), 'коллеге не открылось написанное после').toBe(2);
+  });
+});
+
+test('Т05.30, Т05.42: «Поделиться» чатом по почте — после подтверждения коллега открывает чат, после «Забрать» не открывает', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId }) => {
+    const chatId = await ownChatOnScreen(author);
+    await shareOnScreen(author, 'chat-share', await emailOf(master, peerId));
+    await expect(author.getByTestId('chat-open-counts'), 'не сказано, сколько сообщений откроется').toHaveAttribute('data-messages', '4');
+    expect(await shownTo(peer, chatId), 'чат открылся до подтверждения').toBeNull();
+    await author.getByTestId('chat-open-confirm').click();
+    const person = author.locator(`[data-testid="chat-share-person"][data-id="${peerId}"]`);
+    await expect(person, 'коллеги нет в списке тех, с кем поделились').toBeVisible({ timeout: 15_000 });
+    expect(await shownTo(peer, chatId), 'коллега не открывает чат, которым поделились').toBe(4);
+    await openFeed(peer, chatId, 'коллега');
+
+    await person.getByTestId('chat-share-revoke').click();
+    await expect(person, 'коллега остался в списке после «Забрать»').toHaveCount(0, { timeout: 15_000 });
+    expect(await shownTo(peer, chatId), 'после «Забрать» коллега открывает чат').toBeNull();
+  });
+});
+
+test('Т05.31: доступ к чату забран у последнего, кому его давали, — Система предлагает вернуть «личное»; согласился — чат личный, Мастеру закрыт', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ master, author, peerId }) => {
+    const chatId = await createChatApi(author);
+    await sendForId(author, chatId, `Вопрос ${rand()}`);
+    const said = needsConfirm(await giveAccess(author, chatId, peerId), 'hidden', 'подготовка: поделиться чатом');
+    expect((await giveAccess(author, chatId, peerId, { confirm: said.confirm })).status, 'подготовка: чатом не поделились').toBe(204);
+    await openFeed(author, chatId, 'автор');
+    const share = author.getByTestId('chat-share');
+    await expect(share, 'нет кнопки «Поделиться»').toBeVisible({ timeout: 15_000 });
+    await share.click();
+    await author.locator(`[data-testid="chat-share-person"][data-id="${peerId}"]`).getByTestId('chat-share-revoke').click();
+
+    const offer = author.getByTestId('chat-offer-personal');
+    await expect(offer, 'забрал у последнего — не предложено вернуть «личное»').toBeVisible({ timeout: 15_000 });
+    await expect(offer).toContainText(ACCESS_TEXTS.offer);
+    expect(await shownTo(master, chatId), 'пока не ответил, Мастер должен видеть чат').toBe(2);
+    await author.getByTestId('chat-offer-personal-yes').click();
+    await expect(author.getByTestId('chat-visibility'), 'чат не стал личным').toHaveAttribute('data-visibility', 'personal', { timeout: 15_000 });
+    expect(await shownTo(master, chatId), 'личный чат открыт Мастеру').toBeNull();
+  });
+});
+
+test('Т05.32: в чате, открытом коллеге, личный файл автора — у коллеги на месте файла отметка, имени файла на странице нет', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ author, peer, peerId }) => {
+    const chatId = await createChatApi(author);
+    const name = `Анализы zq${rand()}.txt`;
+    const file = await uploadOk(author, chatId, name, Buffer.from(`содержимое ${rand()}`));
+    await expect.poll(() => fileState(author, file.id), { message: 'подготовка: файл не обработан', timeout: 60_000 }).toBe('ready');
+    expect((await browserFetch(author, '/api/files/origin', { method: 'POST', ...json({ ids: [file.id], answer: 'personal' }) })).status, 'подготовка: ответ «личное» не принят').toBe(204);
+    const sent = await sendFiles(author, chatId, 'Что в файле?', [file.id]);
+    expect(sent.status, `подготовка: сообщение с файлом не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
+    expect((await waitAgent(author, chatId, parse<Sent>(sent).agent.id)).status, 'подготовка: ответ не завершён').toBe('done');
+    const said = needsConfirm(await giveAccess(author, chatId, peerId), 'hidden', 'подготовка: поделиться чатом');
+    expect((await giveAccess(author, chatId, peerId, { confirm: said.confirm })).status, 'подготовка: чатом не поделились').toBe(204);
+
+    await openFeed(peer, chatId, 'коллега');
+    const mark = inMessage(peer, parse<Sent>(sent).person.id, 'chat-message-personal-file');
+    await expect(mark, 'на месте личного файла нет отметки').toBeVisible({ timeout: 15_000 });
+    await expect(mark).toHaveText(ACCESS_TEXTS.personalFile);
+    expect((await peer.content()).includes(name.split(' ')[1]!.replace('.txt', '')), 'имя личного файла видно коллеге').toBe(false);
+  });
+});
+
+// --- Экран: «личное или рабочее» о файле из личного чата (карточка 5.24, #348) ---
+// Тесты экранов — карточка 6.75 (#470), случаи — 8055595955, «да» тимлида — 8055608055. Сервер — 5.15 (`/api/files/origin`).
+// Метки — #470, 8039767359: `file-origin`, `file-origin-answer` (`data-value`), `file-origin-done`. Рабочий файл получает видимость
+// «личное» (автор, Мастер и те, с кем поделились; роль по категории не действует), поэтому в базе его находит Мастер — #470, 8055681016.
+// Пометка «5.24».
+
+const ORIGIN_TEXTS = {
+  ask: 'Is this file personal or for work?',
+  work: 'The file is for work, it is in the knowledge base.',
+  personal: 'The file is personal.',
+} as const;
+/** Отправить в личном чате сообщение с файлом, не отвечая на вопрос о нём, и дождаться ответа агента. */
+async function sendUnasked(author: Page, chatId: string): Promise<{ file: Uploaded; name: string; messageId: string }> {
+  const name = `zq${rand()}`;
+  const file = await uploadOk(author, chatId, `${name}.txt`, Buffer.from(`содержимое ${rand()}`));
+  await expect.poll(() => fileState(author, file.id), { message: 'подготовка: файл не обработан', timeout: 60_000 }).toBe('ready');
+  const sent = await sendFiles(author, chatId, `Посмотри файл ${rand()}`, [file.id]);
+  expect(sent.status, `подготовка: сообщение с файлом не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
+  expect((await waitAgent(author, chatId, parse<Sent>(sent).agent.id)).status, 'агент не ответил, пока на вопрос о файле нет ответа').toBe('done');
+  return { file, name, messageId: parse<Sent>(sent).person.id };
+}
+const originAnswer = (scope: Page | Locator, value: 'personal' | 'work') => scope.locator(`[data-testid="file-origin-answer"][data-value="${value}"]`);
+
+test('Т16.51, Т16.52: под файлом, отправленным в личном чате, стоит вопрос «личное или рабочее»; агент ответил, не дожидаясь; после перезагрузки вопрос на месте', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ author }) => {
+    const chatId = await createChatApi(author);
+    const { messageId } = await sendUnasked(author, chatId);
+    await openFeed(author, chatId, 'автор');
+    for (const when of ['открыл чат', 'перезагрузил']) {
+      if (when === 'перезагрузил') await author.reload();
+      const ask = inMessage(author, messageId, 'file-origin');
+      await expect(ask, `${when}: под файлом нет вопроса`).toBeVisible({ timeout: 15_000 });
+      await expect(ask).toContainText(ORIGIN_TEXTS.ask);
+      await expect(originAnswer(ask, 'personal'), `${when}: нет ответа «личный»`).toBeVisible();
+      await expect(originAnswer(ask, 'work'), `${when}: нет ответа «рабочий»`).toBeVisible();
+    }
+  });
+});
+
+test('Т16.51, Т16.52: ответ «рабочий» — сказано, что файл рабочий и он в базе, Мастер находит его в базе с именем автора; ответ «личный» — Мастер его не находит', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  await withChatCast(page, browser, async ({ master, author }) => {
+    const authorEmail = await emailOf(master, await idOf(author));
+    const chatId = await createChatApi(author);
+    const work = await sendUnasked(author, chatId);
+    const own = await sendUnasked(author, chatId);
+    await openFeed(author, chatId, 'автор');
+    for (const [it, value, text] of [[work, 'work', ORIGIN_TEXTS.work], [own, 'personal', ORIGIN_TEXTS.personal]] as const) {
+      const ask = inMessage(author, it.messageId, 'file-origin');
+      await expect(ask, `${value}: под файлом нет вопроса`).toBeVisible({ timeout: 15_000 });
+      await originAnswer(ask, value).click();
+      const done = inMessage(author, it.messageId, 'file-origin-done');
+      await expect(done, `${value}: не сказано, какой файл`).toHaveAttribute('data-value', value, { timeout: 15_000 });
+      await expect(done).toHaveText(text);
+    }
+
+    await master.goto(thingPage(work.file.id));
+    await expect(master.getByTestId('thing-page'), 'Мастер не находит рабочий файл в базе').toBeVisible({ timeout: 15_000 });
+    await expect(master.getByTestId('thing-title'), 'у рабочего файла не его имя').toContainText(work.name);
+    await expect(master.getByTestId('thing-meta'), 'не сказано, чей файл').toContainText(authorEmail);
+    await master.goto(thingPage(own.file.id));
+    await expect(master.getByTestId('no-access'), 'Мастер находит личный файл').toBeVisible({ timeout: 15_000 });
+    expect((await master.content()).includes(own.name), 'Мастеру видно имя личного файла').toBe(false);
+    expect((await browserFetch(master, fileApi(own.file.id))).status, 'личный файл открыт Мастеру').toBe(404);
+  });
+});
+
+test('Т16.51: тот же вопрос стоит на странице файла; ответил там — в чате вопроса больше нет', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ author }) => {
+    const chatId = await createChatApi(author);
+    const { file, messageId } = await sendUnasked(author, chatId);
+    await openFeed(author, chatId, 'автор');
+    await expect(inMessage(author, messageId, 'file-origin'), 'в чате под файлом нет вопроса').toBeVisible({ timeout: 15_000 });
+
+    await author.goto(thingPage(file.id));
+    const ask = author.getByTestId('file-origin');
+    await expect(ask, 'на странице файла нет вопроса').toBeVisible({ timeout: 15_000 });
+    await expect(ask).toContainText(ORIGIN_TEXTS.ask);
+    await originAnswer(ask, 'work').click();
+    await expect(author.getByTestId('file-origin-done'), 'на странице файла ответ не принят').toHaveAttribute('data-value', 'work', { timeout: 15_000 });
+
+    await openFeed(author, chatId, 'автор');
+    await expect(inMessage(author, messageId, 'chat-message-file'), 'файл пропал из сообщения').toBeVisible({ timeout: 15_000 });
+    await expect(inMessage(author, messageId, 'file-origin'), 'ответил на странице файла, а в чате вопрос остался').toHaveCount(0);
+  });
+});
+
+// --- Экран: «Поделиться» файлом (карточка 5.39, #468) ---
+// Тесты экранов — карточка 6.75 (#470), случаи — 8055595955, «да» тимлида — 8055608055. Сервер — 5.26 (тесты выше и в
+// stage5/roles.spec.ts). Метки — #470, 8039767359: `thing-share`, окно из 5.23, `thing-access-revoke`, `chat-offer-personal`,
+// `thing-show-title`, `file-title-dialog`, `file-title-confirm`, `thing-title-shown`. Пометка «5.39».
+
+/** Личный файл автора: загружен в его чат, на вопрос отвечено «личный». */
+async function personalFile(author: Page): Promise<{ id: string; name: string }> {
+  const chatId = await createChatApi(author);
+  const name = `Зарплаты zq${rand()}`;
+  const file = await uploadOk(author, chatId, `${name}.txt`, Buffer.from(`фонд ${rand()}`));
+  await expect.poll(() => fileState(author, file.id), { message: 'подготовка: файл не обработан', timeout: 60_000 }).toBe('ready');
+  expect((await browserFetch(author, '/api/files/origin', { method: 'POST', ...json({ ids: [file.id], answer: 'personal' }) })).status, 'подготовка: ответ «личное» не принят').toBe(204);
+  return { id: file.id, name };
+}
+const opensFile = async (reader: Page, id: string) => (await browserFetch(reader, fileApi(id))).status;
+
+test('Т16.65, Т05.30: делясь личным файлом, автор сначала видит предупреждение — кто увидит файл; без подтверждения коллега файл не открывает, после подтверждения открывает', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId }) => {
+    const file = await personalFile(author);
+    await author.goto(thingPage(file.id));
+    await shareOnScreen(author, 'thing-share', await emailOf(master, peerId));
+    await expect(author.getByTestId('chat-open-seen'), 'не сказано, что файл увидит Мастер').toHaveAttribute('data-master', 'true');
+    await expect(author.locator(`[data-testid="chat-open-named"][data-id="${peerId}"]`), 'не назван коллега').toBeVisible();
+    expect(await opensFile(peer, file.id), 'файл открылся коллеге до подтверждения').toBe(404);
+    await author.getByTestId('chat-open-cancel').click();
+    expect(await opensFile(peer, file.id), 'отменил — а файл открылся коллеге').toBe(404);
+
+    await author.getByTestId('chat-share-email').fill(await emailOf(master, peerId));
+    await author.getByTestId('chat-share-submit').click();
+    await author.getByTestId('chat-open-confirm').click();
+    await expect(author.locator(`[data-testid="chat-share-person"][data-id="${peerId}"]`), 'коллеги нет в списке тех, с кем поделились').toBeVisible({ timeout: 15_000 });
+    expect(await opensFile(peer, file.id), 'после подтверждения коллега файл не открывает').toBe(200);
+  });
+});
+
+test('Т16.65, Т05.31: доступ к файлу забран у последнего, кому его давали, — Система предлагает вернуть «личное»; согласился — файл закрыт и Мастеру', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId }) => {
+    const file = await personalFile(author);
+    const said = needsConfirm(await giveAccess(author, file.id, peerId), 'hidden', 'подготовка: поделиться файлом');
+    expect((await giveAccess(author, file.id, peerId, { confirm: said.confirm })).status, 'подготовка: файлом не поделились').toBe(204);
+    await author.goto(thingPage(file.id));
+    const revoke = author.locator(`[data-testid="thing-access-person"]`).filter({ hasText: await emailOf(master, peerId) }).getByTestId('thing-access-revoke');
+    await expect(revoke, 'нет кнопки «Забрать» у коллеги').toBeVisible({ timeout: 15_000 });
+    await expect(author.getByTestId('thing-share'), 'у своего файла нет кнопки «Поделиться»').toBeVisible();
+    await revoke.click();
+
+    const offer = author.getByTestId('chat-offer-personal');
+    await expect(offer, 'забрал у последнего — не предложено вернуть «личное»').toBeVisible({ timeout: 15_000 });
+    expect(await opensFile(peer, file.id), 'после «Забрать» коллега открывает файл').toBe(404);
+    expect(await opensFile(master, file.id), 'пока не ответил, Мастер должен открывать файл').toBe(200);
+    await author.getByTestId('chat-offer-personal-yes').click();
+    await expect(offer, 'предложение не закрылось').toHaveCount(0, { timeout: 15_000 });
+    await expect.poll(() => opensFile(master, file.id), { message: 'файл снова личный, а Мастер его открывает', timeout: 15_000 }).toBe(404);
+  });
+});
+
+test('Т16.69: «Показать название всем» — после подтверждения коллега видит название файла, но содержимое не открывает', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ author, peer }) => {
+    const file = await personalFile(author);
+    await peer.goto(thingPage(file.id));
+    await expect(peer.getByTestId('no-access'), 'подготовка: коллеге не сказано, что доступа нет').toBeVisible({ timeout: 15_000 });
+    expect((await peer.content()).includes(file.name), 'название личного файла видно до показа').toBe(false);
+
+    await author.goto(thingPage(file.id));
+    const show = author.getByTestId('thing-show-title');
+    await expect(show, 'нет кнопки «Показать название всем»').toBeVisible({ timeout: 15_000 });
+    await show.click();
+    await expect(author.getByTestId('file-title-dialog'), 'перед показом названия нет предупреждения').toBeVisible({ timeout: 15_000 });
+    await author.getByTestId('file-title-confirm').click();
+    await expect(author.getByTestId('thing-title-shown'), 'не сказано, что название видят все').toBeVisible({ timeout: 15_000 });
+
+    await peer.reload();
+    await expect(peer.getByTestId('no-access'), 'коллега не видит названия файла').toContainText(file.name, { timeout: 15_000 });
+    expect(await opensFile(peer, file.id), 'коллега открывает файл, у которого показали только название').toBe(403);
+    expect((await readContent(peer, file.id)).status, 'коллеге отдано содержимое').toBe(403);
+  });
+});
+
+test('Т16.65: у чужого файла кнопки «Поделиться» нет — коллега открыл файл, которым с ним поделились, а у автора кнопка есть', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ author, peer, peerId }) => {
+    const file = await personalFile(author);
+    const said = needsConfirm(await giveAccess(author, file.id, peerId), 'hidden', 'подготовка: поделиться файлом');
+    expect((await giveAccess(author, file.id, peerId, { confirm: said.confirm })).status, 'подготовка: файлом не поделились').toBe(204);
+    await author.goto(thingPage(file.id));
+    await expect(author.getByTestId('thing-share'), 'у своего файла нет кнопки «Поделиться»').toBeVisible({ timeout: 15_000 });
+
+    await peer.goto(thingPage(file.id));
+    await expect(peer.getByTestId('thing-page'), 'коллега не открывает файл, которым с ним поделились').toBeVisible({ timeout: 15_000 });
+    await expect(peer.getByTestId('thing-title')).toContainText(file.name);
+    await expect(peer.getByTestId('thing-meta'), 'страница файла не загрузилась').toBeVisible();
+    await expect(peer.getByTestId('thing-share'), 'у чужого файла есть кнопка «Поделиться»').toHaveCount(0);
+  });
+});
+
+// --- Ответ агента по файлу, о котором сказали «рабочее» (карточка 5.41, #497) ---
+// Решение координатора 25.12, не слова владельца (#497, 8058416586): читателю, которому файл закрыт ролями, видно закрытое место ответа, а не
+// «ответа нет» (Т05.28 — о прочих скрытых). Кто открывает сам файл — stage5/roles.spec.ts. Пометка «5.41».
+
+test('Т16.39, Т05.46: в открытом чате ответ по рабочему файлу читает тот, чьей роли открыта категория файла, а коллега без доступа видит закрытое место ответа; категорию роли открыли — ответ открылся', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    await allowUpload(master, author);
+    const { people } = parse<{ people: Array<{ id: string; role: { id: string } }> }>(await browserFetch(master, PEOPLE_API));
+    const roleOf = (id: string) => people.find((p) => p.id === id)!.role.id;
+    const [authorRole, peerRole] = [roleOf(await idOf(author)), roleOf(peerId)];
+    const category = await newCategoryApi(master);
+    const reading = await createRole(master, `читает рабочее ${rand()}`);
+    try {
+      await setAccess(master, authorRole, { uploadCategoryIds: [category] });
+      await assignRole(master, peerId, reading.id);
+      const chatId = await createChatApi(author);
+      expect((await putChatModel(author, chatId, connId, GPT_STUB)).status, 'подготовка: модель с инструментами не выбрана').toBe(200);
+      const secret = `zw${rand()}`;
+      const file = await uploadOk(author, chatId, `Смета ${rand()}.txt`, Buffer.from(`Итого ${secret}`));
+      await expect.poll(() => fileState(author, file.id), { message: 'подготовка: файл не обработан', timeout: 60_000 }).toBe('ready');
+      expect((await browserFetch(author, '/api/files/origin', { method: 'POST', ...json({ ids: [file.id], answer: 'work' }) })).status, 'подготовка: ответ «рабочее» не принят').toBe(204);
+      const said = needsConfirm(await giveAccess(author, chatId, peerId), 'hidden', 'поделиться');
+      expect((await giveAccess(author, chatId, peerId, { confirm: said.confirm })).status, 'подготовка: чатом не поделились').toBe(204);
+      const told = await askCalling(author, chatId, [{ name: 'read_file', args: { id: file.id } }]);
+      expect(told.results, 'подготовка: агент файл не прочитал').toContain(secret);
+
+      // Ответ в чате один: true — на его месте заглушка, пусто — его нет вовсе. Карточку файла из ленты открытого чата коллега открывает и без роли.
+      expect(await closedFor(peer, chatId, 'коллега'), 'коллега без доступа к категории видит не закрытое место ответа').toEqual([true]);
+      expect(await closedFor(master, chatId, 'Мастер'), 'Мастеру ответ по рабочему файлу закрыт').toEqual([false]);
+      await setAccess(master, reading.id, { categoryIds: [category] });
+      expect(await closedFor(peer, chatId, 'коллега'), 'роли открыли категорию, а ответ по файлу закрыт').toEqual([false]);
+    } finally {
+      await setAccess(master, authorRole, { uploadCategoryIds: [] });
+      await assignRole(master, peerId, peerRole);
+    }
   });
 });

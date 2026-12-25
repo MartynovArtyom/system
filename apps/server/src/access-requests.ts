@@ -2,8 +2,8 @@
 // 7945596812. «Попросить» и «кому выдано» живут под адресом вещи (things.ts); здесь список запросов и ответ. Право,
 // пределы и «чего человек не видит — того нет» решает ядро (@system/db, AccessRequests).
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isAccessRequestState, type AccessRequest, type AccessRequestFailure, type AccessRequests, type AccessRequestState, type Auth } from '@system/db';
-import { HttpError, readJson, requestHeaders, sendJson } from './http.js';
+import { isAccessRequestState, type AccessRequest, type AccessRequestFailure, type AccessRequests, type AccessRequestState, type Auth, type PersonalFileFailure, type PersonalFiles } from '@system/db';
+import { HttpError, readJson, requestHeaders, seamThrown, sendJson } from './http.js';
 
 export const ACCESS_REQUESTS_API = '/api/access-requests';
 export const isAccessRequestsPath = (path: string): boolean => path === ACCESS_REQUESTS_API || path.startsWith(`${ACCESS_REQUESTS_API}/`);
@@ -16,6 +16,8 @@ export interface AccessRequestRoutesOptions {
   readonly auth: Auth;
   /** Шов; без него адреса отвечают 503. */
   readonly requests?: AccessRequests;
+  /** Личный файл, у которого открыто только название: доступ по запросу — «поделиться» с подтверждением (5.26, Т16.69). */
+  readonly personalFiles?: Pick<PersonalFiles, 'grant'>;
 }
 
 export type AccessRequestRoute = (req: IncomingMessage, res: ServerResponse, path: string, method: string) => Promise<boolean>;
@@ -47,6 +49,12 @@ export function failRequest(r: AccessRequestFailure): never {
     case 'too-many':
       throw new HttpError(429, { error: r.error }, { 'Retry-After': String(Math.max(1, Math.ceil((r.retryAt.getTime() - Date.now()) / 1000))) });
   }
+}
+
+/** Личный файл не открыт: нужен ответ или подтверждение (409), действует не автор (403), такого человека нет (400). */
+export function failPersonalFile(r: PersonalFileFailure): never {
+  if (r.error === 'confirm-required') throw new HttpError(409, { error: r.error, ...r.notice });
+  throw new HttpError(r.error === 'origin-unanswered' ? 409 : r.error === 'forbidden' ? 403 : 400, { error: r.error });
 }
 
 function allow(method: string, allowed: string): void {
@@ -100,8 +108,18 @@ export function createAccessRequestRoutes(options: AccessRequestRoutesOptions): 
     const answer = ANSWER_RE.exec(path);
     if (answer) {
       allow(method, 'POST');
-      // Тело не нужно, но изменяющий запрос принимается только как JSON.
-      await readJson(req);
+      // Тело нужно только личному файлу (confirm), но изменяющий запрос принимается только как JSON.
+      const { confirm } = await readJson(req);
+      if (answer[2] === 'grant') {
+        const shared = (await options.personalFiles?.grant(actor, answer[1] ?? '', confirm).catch(seamThrown)) ?? null;
+        if (shared !== null) {
+          if (!shared.ok) failPersonalFile(shared);
+          const now = await store.get(actor, answer[1] ?? '');
+          if (!now.ok) failRequest(now);
+          sendJson(res, 200, { request: accessRequestJson(now.value) });
+          return true;
+        }
+      }
       const r = await store.answer(actor, answer[1] ?? '', answer[2] === 'grant' ? 'granted' : 'denied');
       if (!r.ok) failRequest(r);
       sendJson(res, 200, { request: accessRequestJson(r.value) });

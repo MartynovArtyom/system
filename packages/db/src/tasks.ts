@@ -6,8 +6,8 @@ import { closedToReader } from './answer-sources.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { decodeContent, openTranscripts } from './chats.js';
 import { KeysUnavailableError, openSealedNames, type PersonalKeys } from './personal-key.js';
-import { historyFrom } from './things.js';
-import { acceptClosed, applyTaskChanges, duringAnswer, namedTasks, TaskRefused, untilAccepted, withRead, type TaskRead, type TaskDoc, type TaskRefusal, type TaskStatus, type TaskWriting } from './task-rules.js';
+import { historyFrom, isMasterSql, opens, sealedName, sharedPersonal } from './things.js';
+import { acceptClosed, applyTaskChanges, duringAnswer, namedTasks, TaskRefused, untilAccepted, withRead, bindSkill, type TaskRead, type TaskDoc, type TaskRefusal, type TaskStatus, type TaskWriting, type NodeSkill } from './task-rules.js';
 
 import { editedPlaces, EditMalformed, editReason, editToChanges, viewTask, withoutClosed, type EditReason, type MaterialFiles, type TaskReader, type TaskView } from './task-view.js';
 
@@ -58,6 +58,8 @@ export interface TaskChange {
   /** Ответ агента, в котором идёт вызов, и сообщение человека, на которое он отвечает. */
   readonly answerId: string;
   readonly messageId: string;
+  /** Сообщения, которые ушли вместе с ним и на которые тот же ответ (6.63), по порядку. */
+  readonly earlier?: readonly string[];
   /** Номер задачи → версия, которую видел вызывающий. */
   readonly seen: ReadonlyMap<number, number>;
   /** Что из файлов прочитано (6.44): без этого «готово» не засчитать. */
@@ -80,6 +82,11 @@ export interface Tasks {
    * Возвращает изменившиеся.
    */
   markRead(actor: { readonly id: string }, chatId: string, answerId: string, seen: ReadonlyMap<number, number>, reading: TaskRead): Promise<readonly ChatTask[]>;
+  /**
+   * Привязать взятый агентом скилл к задаче (6.53). seen — как у markRead. null — не записано: задача изменилась в другом
+   * месте; пусто — менять нечего.
+   */
+  bindSkill(actor: { readonly id: string }, chatId: string, answerId: string, seen: ReadonlyMap<number, number>, number: number, skill: NodeSkill): Promise<readonly ChatTask[] | null>;
   /** Ответ прошёл проверку: закрытое в нём становится «готово» (Т07.26). Возвращает изменившиеся. */
   accept(actor: { readonly id: string }, chatId: string, answerId: string): Promise<readonly ChatTask[]>;
   /** План для экрана: читает тот, кому открыта переписка (Т07.31). before — только готовые старше этого номера. */
@@ -250,14 +257,16 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     }
   }
 
-  /** Имена материалов. Имя личного файла открывается только владельцу: чужому такой материал закрыт целиком. */
-  async function filesOf(chat: OwnChat, reader: TaskReader, tasks: readonly ChatTask[]): Promise<MaterialFiles> {
+  /** Имена материалов. Имя личного файла открывается только владельцу: чужому такой материал закрыт целиком. Открытый через «поделиться» (5.26) виден в плане тому, кто открывает сам файл. */
+  async function filesOf(viewerId: string, chat: OwnChat, reader: TaskReader, tasks: readonly ChatTask[]): Promise<MaterialFiles> {
     const ids = [...new Set(tasks.flatMap((t) => t.doc.given.materials.map((m) => m.fileId)))];
     if (ids.length === 0) return new Map();
     const r = await pool.query<{ id: string; title: string; personal: boolean; nameSealed: Buffer | null }>(
-      'SELECT f."id", t."title", t."personalOrigin" AS "personal", f."nameSealed" FROM "file" f JOIN "thing" t ON t."id" = f."id" WHERE f."id" = ANY($1::uuid[]) AND f."chatId" = $2 AND t."deletedAt" IS NULL AND ($3 OR f."state" = \'ready\')',
+      `SELECT f."id", t."title", (t."personalOrigin" OR (${sharedPersonal('t', 'f')} AND NOT ${opens('t', '$4::uuid', isMasterSql('$4::uuid'))})) AS "personal", ${sealedName('t', 'f')} AS "nameSealed"
+         FROM "file" f JOIN "thing" t ON t."id" = f."id"
+        WHERE f."id" = ANY($1::uuid[]) AND f."chatId" = $2 AND t."deletedAt" IS NULL AND ($3 OR f."state" = 'ready')`,
       // Не проверенный и пойманный файл другому не виден и в плане (5.8, Т17.24): у него это закрытый материал.
-      [ids, chat.id, reader.owner],
+      [ids, chat.id, reader.owner, viewerId],
     );
     const names = reader.owner ? await openSealedNames(keys, chat.ownerId, r.rows.flatMap((x) => (x.nameSealed !== null ? [{ id: x.id, sealed: x.nameSealed }] : []))) : new Map<string, string>();
     return new Map(r.rows.map((x) => [x.id, { name: names.get(x.id) ?? (x.nameSealed === null ? x.title : ''), personal: x.personal }]));
@@ -304,7 +313,7 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         [chat.id, before ?? null, FINISHED_PAGE + 1],
       );
       const all = (await rowsToTasks(chat, [...open, ...done.rows.slice(0, FINISHED_PAGE)])).filter((t) => visible(reader, t));
-      const files = await filesOf(chat, reader, all);
+      const files = await filesOf(actor.id, chat, reader, all);
       const waiting = await waitingFor(chat, reader, all);
       const shown = all.map((t) => viewTask(t, reader, files, waiting.has(t.number)));
       return {
@@ -326,7 +335,7 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       if (reader === null) return { ok: true, value: null, canEdit: false };
       const r = await pool.query<TaskRow>(`SELECT ${COLUMNS} FROM "chat_task" WHERE "chatId" = $1 AND "number" = $2::int`, [chat.id, number]);
       const [task] = (await rowsToTasks(chat, r.rows)).filter((t) => visible(reader, t));
-      return { ok: true, value: task ? viewTask(task, reader, await filesOf(chat, reader, [task]), (await waitingFor(chat, reader, [task])).has(number)) : null, canEdit: reader.owner };
+      return { ok: true, value: task ? viewTask(task, reader, await filesOf(actor.id, chat, reader, [task]), (await waitingFor(chat, reader, [task])).has(number)) : null, canEdit: reader.owner };
     },
 
     async edit(actor, chatId, number, version, raw) {
@@ -334,7 +343,7 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       if (!chat) return { ok: false, error: 'not-found' };
       const load = async (): Promise<TaskRow | undefined> => (await pool.query<TaskRow>(`SELECT ${COLUMNS} FROM "chat_task" WHERE "chatId" = $1 AND "number" = $2::int`, [chat.id, number])).rows[0];
       const own: TaskReader = { owner: true, readsFrom: 1, shut: await shutFor(actor.id, chat.id) };
-      const show = async (t: ChatTask): Promise<TaskView> => viewTask(t, own, await filesOf(chat, own, [t]), (await waitingFor(chat, own, [t])).has(number));
+      const show = async (t: ChatTask): Promise<TaskView> => viewTask(t, own, await filesOf(actor.id, chat, own, [t]), (await waitingFor(chat, own, [t])).has(number));
       const changed = async (row: TaskRow): Promise<TaskEditResult> => ({ ok: false, error: 'changed', value: await show((await rowsToTasks(chat, [row]))[0] as ChatTask) });
       const row = await load();
       if (!row) return { ok: false, error: 'not-found' };
@@ -435,6 +444,21 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       return (await save(chat, writes)) === false ? toTasks(chat, writes.map((w) => seenIn(written(w), answerId))) : [];
     },
 
+    async bindSkill(actor, chatId, answerId, seen, number, skill) {
+      const chat = await ownChat(pool, actor.id, chatId);
+      if (!chat) return [];
+      const r = await pool.query<TaskRow>(`SELECT ${COLUMNS} FROM "chat_task" WHERE "chatId" = $1 AND "number" = $2::int AND "status" <> 'done'`, [chat.id, number]);
+      const [row] = r.rows;
+      if (row === undefined) return [];
+      if (seen.get(number) !== row.version) return null;
+      const docs = await docsOf(chat, [row]);
+      // Глазами ответа: пункт, закрытый в нём, уже не текущий.
+      const next = bindSkill(duringAnswer((docs.get(number) as { doc: TaskDoc }).doc, answerId), skill);
+      if (next === null) return [];
+      const writes = await sealed(chat, new Map([[number, untilAccepted(next, answerId)]]), docs);
+      return (await save(chat, writes)) === false ? toTasks(chat, writes.map((w) => seenIn(written(w), answerId))) : null;
+    },
+
     async accept(actor, chatId, answerId) {
       const chat = await ownChat(pool, actor.id, chatId);
       if (!chat) return [];
@@ -462,7 +486,8 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       const answer = await pool.query<{ seq: string }>('SELECT "seq" FROM "chat_message" WHERE "id" = $1 AND "chatId" = $2', [input.answerId, chat.id]);
       const answerSeq = answer.rows[0]?.seq;
       if (answerSeq === undefined) return { ok: false, error: 'not-found' };
-      const message = (await texts(chat, [input.messageId])).get(input.messageId);
+      const said = await texts(chat, [...(input.earlier ?? []).filter(isUuid), input.messageId]);
+      const message = said.get(input.messageId);
       if (!message) return { ok: false, error: 'not-found' };
       const named = await pool.query<TaskRow>(`SELECT ${COLUMNS} FROM "chat_task" WHERE "chatId" = $1 AND "number" = ANY($2::int[])`, [chat.id, namedTasks(input.changes)]);
       const docs = await docsOf(chat, named.rows);
@@ -479,6 +504,7 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         touched = applyTaskChanges(new Map([...docs].map(([n, d]) => [n, d.doc])), next, input.changes, {
           answerId: input.answerId,
           message: { id: message.id, text: message.text },
+          earlier: (input.earlier ?? []).flatMap((id) => said.get(id) ?? []),
           fileIds: new Set(files.rows.map((f) => f.id)),
           answerSeq: Number(answerSeq),
           reading: input.reading,

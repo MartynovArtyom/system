@@ -24,9 +24,9 @@ import {
   THINGS_API,
 } from '../stage2/support/paths';
 import { startS3Stub } from '../stage2/support/s3stub';
-import { connectStub, createChatApi, json, messages, parse, sendAndWait, sendApi } from '../stage3/support/llm';
-import { FAST_MODEL, fastAnswer, messageText, startLlmStub } from '../stage3/support/llm-stub';
-import { AGENTS_API, SETTINGS_MODELS, agentPage, chatMessagesApi, chatPage } from '../stage3/support/paths';
+import { connectStub, createChatApi, json, listConnections, messages, parse, sendAndWait, sendApi, type Sent } from '../stage3/support/llm';
+import { FAST_MODEL, SLOW_MODEL, fastAnswer, messageText, startLlmStub } from '../stage3/support/llm-stub';
+import { AGENTS_API, LLM_PRICES_API, SETTINGS_MODELS, agentPage, chatMessagesApi, chatPage, llmDefaultModelApi, llmLimitApi } from '../stage3/support/paths';
 
 // Короткие пределы на действия и переходы: тест с пометкой «ждём падения» должен падать на своей проверке,
 // а не по общему пределу теста (таймаут Playwright ожидаемым падением не считается). Ожидания expect — 5 с.
@@ -79,6 +79,8 @@ const L: Install = { name: `system-l-${suffix}`, port: 3113, base: 'http://127.0
 const M: Install = { name: `system-m-${suffix}`, port: 3114, base: 'http://127.0.0.1:3114', envDir: '' };
 /** Узел задачи после перезапуска Системы (Т07.29, карточка 6.43). */
 const N: Install = { name: `system-n-${suffix}`, port: 3115, base: 'http://127.0.0.1:3115', envDir: '' };
+/** Расход ответа, посреди которого сервер убит (Т02.50, карточка 3.36). */
+const O: Install = { name: `system-o-${suffix}`, port: 3116, base: 'http://127.0.0.1:3116', envDir: '' };
 
 // Идентификатор записи: UUID или длинный шестнадцатеричный/числовой код. В пути — только сегмент целиком.
 const ID_IN_PATH = /\/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\d+)(?:\/|$)/i;
@@ -161,7 +163,7 @@ function bothInstalls(browser: Browser): Promise<void> {
 }
 
 test.afterAll(() => {
-  for (const inst of [A, B, C, D, E, F, G, H, I, J, K, L, M, N]) {
+  for (const inst of [A, B, C, D, E, F, G, H, I, J, K, L, M, N, O]) {
     try {
       down(inst);
     } catch (e) {
@@ -1220,6 +1222,95 @@ test('Т05.25, Т08.22: при запертом хранилище поиск г
     const opened = await browserFetch(page, PERSONAL_KEY_OPEN_API, { method: 'POST', ...json({ code }) });
     expect(opened.status, `код Мастера не открыл хранилище (${opened.text.slice(0, 200)})`).toBe(200);
     expect(await find(), 'после ввода кода сообщения не находятся').toEqual(both);
+  } finally {
+    await ctx.close();
+    await stub.close();
+  }
+});
+
+// Карточка 3.36 (#415), договор 8014104263, Т02.50 — 8014709633. На своей установке O: сервер убивают посреди ответа (SIGKILL).
+// Пометка «оценка» лежит только в базе, наружу её сервер не отдаёт: здесь проверяется израсходованное в лимите подключения.
+test('Т02.50: сервер убит посреди ответа — после подъёма расход оборванного ответа учтён, второй перезапуск ничего не добавляет, лимит его видит и следующий запрос не уходит; обычный ответ посчитан один раз', async ({ browser }) => {
+  test.setTimeout(400_000);
+  expect(SHA, 'EXPECTED_SHA должен быть полным хешем образа system:<хеш>').toMatch(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
+  up(O);
+  const master = await runInstaller(browser, O.base);
+  const stub = await startLlmStub();
+  const ctx = await context(browser, O);
+  try {
+    const page = await ctx.newPage();
+    const signIn = async () => {
+      await submitLogin(page, master.email, master.password);
+      await expectSignedIn(page);
+    };
+    const upAgain = async () => {
+      compose(O, ['up', '-d', '--no-build', '--wait', '--wait-timeout', '120']);
+      await page.goto('/');
+      if ((await browserFetch(page, '/api/me')).status !== 200) await signIn();
+    };
+    await signIn();
+    const created = await browserFetch(page, PERSONAL_KEY_API, { method: 'POST', ...json({}) });
+    expect(created.status, `код личного не создан (${created.text.slice(0, 200)})`).toBe(201);
+    const conn = await connectStub(page, stub, FAST_MODEL);
+    const put = async (path: string, body: unknown, what: string) => {
+      const res = await browserFetch(page, path, { method: 'PUT', ...json(body) });
+      expect(res.status, `${what} (${res.text.slice(0, 200)})`).toBe(200);
+    };
+    // 1 µUSD за единицу: ответ заглушки стоит 10 единиц входа и по единице на кусок текста в 8 знаков.
+    for (const model of [FAST_MODEL, SLOW_MODEL]) {
+      await put(LLM_PRICES_API, { provider: 'openai-compatible', model, input: 1_000_000, output: 1_000_000 }, `цена ${model} не поставлена`);
+    }
+    await put(llmLimitApi(conn.id), { amount: 1_000_000_000 }, 'лимит не поставлен');
+    const limit = async () => {
+      const found = (await listConnections(page)).find((c) => c.id === conn.id) as { limit?: { spent?: number; reached?: boolean } | null } | undefined;
+      expect(found?.limit, 'у подключения нет лимита').toBeTruthy();
+      return found!.limit!;
+    };
+    const agentMessage = async (chatId: string, id: string) => {
+      const res = await browserFetch(page, chatMessagesApi(chatId));
+      expect(res.status, `сообщения чата не читаются (${res.text.slice(0, 200)})`).toBe(200);
+      return parse<{ messages: Array<{ id: string; status?: string; text?: string; errorReason?: string }> }>(res).messages.find((m) => m.id === id);
+    };
+
+    // Чат один на весь тест: новый чат поставил бы пересказ прежнего, а это свой расход.
+    const chatId = await createChatApi(page);
+    const words = `обычный ${randomBytes(4).toString('hex')}`;
+    expect((await sendAndWait(page, chatId, words)).status, 'обычный ответ не завершён').toBe('done');
+    const usual = 10 + Math.ceil([...fastAnswer(words)].length / 8);
+    await expect.poll(async () => (await limit()).spent, { message: 'обычный ответ посчитан не один раз или не той суммой', timeout: 10_000 }).toBe(usual);
+
+    await put(llmDefaultModelApi(conn.id), { model: SLOW_MODEL }, 'медленная модель не стала умолчанием');
+    const sent = await sendApi(page, chatId, 'долгий ответ');
+    expect(sent.status, `сообщение не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
+    const agentId = parse<Sent>(sent).agent.id;
+    await page.waitForTimeout(6_000); // ответ идёт 30 с; ход пишется раз в 2 с
+    const cut = await agentMessage(chatId, agentId);
+    expect(cut?.status, 'к остановке сервера ответ уже не идёт — обрывать нечего').toBe('streaming');
+    expect((await limit()).spent, 'до конца ответа его расход уже в учёте').toBe(usual);
+
+    compose(O, ['kill', '-s', 'SIGKILL', 'system']);
+    await upAgain();
+    const after = await agentMessage(chatId, agentId);
+    expect(after, 'оборванного ответа нет в чате').toBeTruthy();
+    expect(after!.status, 'после подъёма оборванный ответ всё ещё «идёт» или назван готовым').not.toMatch(/^(streaming|done)$/);
+    await expect.poll(async () => (await limit()).spent ?? 0, { message: 'расход ответа, оборванного падением сервера, не учтён', timeout: 15_000 }).toBeGreaterThan(usual);
+    const counted = (await limit()).spent!;
+
+    compose(O, ['restart', 'system']);
+    await upAgain();
+    await page.waitForTimeout(3_000);
+    expect((await limit()).spent, 'второй перезапуск изменил учтённый расход').toBe(counted);
+
+    await put(llmDefaultModelApi(conn.id), { model: FAST_MODEL }, 'быстрая модель не стала умолчанием');
+    await put(llmLimitApi(conn.id), { amount: counted }, 'лимит, равный израсходованному, не поставлен');
+    expect((await limit()).reached, 'лимит, равный израсходованному, не достигнут').toBe(true);
+    const calls = stub.completions().length;
+    const next = await sendApi(page, chatId, 'после подъёма');
+    expect(next.status, `сообщение после подъёма не принято (${next.text.slice(0, 200)})`).toBe(202);
+    await expect
+      .poll(async () => (await agentMessage(chatId, parse<Sent>(next).agent.id))?.errorReason, { message: 'лимит не остановил ответ после подъёма', timeout: 15_000 })
+      .toBe('limit-reached');
+    expect(stub.completions().length, 'при достигнутом лимите запрос ушёл к поставщику').toBe(calls);
   } finally {
     await ctx.close();
     await stub.close();

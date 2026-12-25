@@ -47,6 +47,10 @@ export interface PromptSlots {
   readonly baseNotes?: string;
   /** Скиллы, открытые человеку (6.51, Т07.12): список в конце нового сообщения, между узлами задач и индексом памяти. */
   readonly skills?: string;
+  /** Скиллы, включённые спросившим в этом чате и «всегда» (6.61, Т10.06, Т07.53). Постоянная часть: одна на все его запросы в чате. */
+  readonly ownSkills?: string;
+  /** Скиллы идущей работы (6.53): в конце нового сообщения, рядом с узлом задачи. */
+  readonly taskSkills?: string;
   /** Модели выдан take_skill (6.51): его результат — инструкция, а не данные. */
   readonly skillTool?: boolean;
   /** Часть прежнего закрыта некоторым читателям чата (5.27): как с этим быть. Наш постоянный текст, тоже в конец сообщения. */
@@ -90,6 +94,7 @@ export const SECTION_ORDER = [
   'language',
   'personalizer',
   'format',
+  'own-skills',
   'history-summary',
 ] as const;
 export type SectionName = (typeof SECTION_ORDER)[number];
@@ -205,10 +210,11 @@ export function attachedFile(
   return `${head}\n${FILE_IS_DATA}\n[begin file ${file.fileId}]\n${escape(text)}\n[end file ${file.fileId}]`;
 }
 
-const SLOT_OF: Partial<Record<SectionName, 'agent' | 'tools' | 'personalizer' | 'historySummary'>> = {
+const SLOT_OF: Partial<Record<SectionName, 'agent' | 'tools' | 'personalizer' | 'ownSkills' | 'historySummary'>> = {
   agent: 'agent',
   tools: 'tools',
   personalizer: 'personalizer',
+  'own-skills': 'ownSkills',
   'history-summary': 'historySummary',
 };
 
@@ -220,6 +226,7 @@ const TITLE: Record<SectionName, string> = {
   language: 'Language',
   personalizer: 'Personal preferences',
   format: 'Format',
+  'own-skills': 'Skills the person turned on',
   'history-summary': 'Earlier conversation summary',
 };
 
@@ -275,7 +282,7 @@ export function buildRequest(input: PromptInput): BuiltRequest {
   const family = modelFamily(input.target.provider, input.target.model);
   const sections = sectionsOf(family, input.slots ?? {});
   const said: readonly RequestPart[] = typeof input.message === 'string' ? [{ type: 'text', text: input.message }] : input.message;
-  const tail = [...tasksPart(family, input.slots?.tasks), ...tailPart(family, 'skills', 'Skills', input.slots?.skills), ...tailPart(family, 'closed-parts', 'Closed parts', input.slots?.closedNote), ...tailPart(family, 'base-notes', 'Base notes', input.slots?.baseNotes), ...tailPart(family, 'memory-index', 'Memory index', input.slots?.memoryIndex)];
+  const tail = [...tasksPart(family, input.slots?.tasks), ...tailPart(family, 'task-skills', 'Skills of the current work', input.slots?.taskSkills), ...tailPart(family, 'skills', 'Skills', input.slots?.skills), ...tailPart(family, 'closed-parts', 'Closed parts', input.slots?.closedNote), ...tailPart(family, 'base-notes', 'Base notes', input.slots?.baseNotes), ...tailPart(family, 'memory-index', 'Memory index', input.slots?.memoryIndex)];
   return {
     family,
     sections,

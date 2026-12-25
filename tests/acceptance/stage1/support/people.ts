@@ -177,6 +177,11 @@ export async function acceptInvitation(
   const password = newPassword();
   await page.getByTestId('invite-password').fill(password);
   await page.getByTestId('invite-submit').click();
+  // Со страницы приглашения уводит только принятый сервером ответ. Без этого ожидания проверка входа проходит сразу
+  // (формы входа на Э02 нет), и тест входит раньше, чем человек записан: «Wrong email or password.».
+  await expect
+    .poll(() => new URL(page.url()).pathname, { message: 'после принятия приглашения страница приглашения не сменилась' })
+    .not.toBe(new URL(link).pathname);
   await expectSignedIn(page);
   return { context, page, password };
 }
