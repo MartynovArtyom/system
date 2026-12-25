@@ -4,9 +4,10 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gate, PARTS, SPLIT } from './ci-gate.mjs';
+import { lines, part, SHARES } from './ci-chat-part.mjs';
 import { outputs, testsOf } from './ci-tests.mjs';
 
-const ALL = ['t-1', 't-2', 't-3', 't-4', 't-5', 't-6', 't-7', 't-8', 't-9'];
+const ALL = ['t-1', 't-2', 't-3', 't-4', 't-5', 't-6', 't-7', 't-8', 't-9', 't-10'];
 /** Зелёная полная проверка; over правит отдельные части. */
 function needs(over = {}) {
   const n = { scope: { result: 'success', outputs: { full: 'true', sandbox: 'false' } } };
@@ -18,6 +19,7 @@ function needs(over = {}) {
   n['chat-4'].outputs = { ran: 't-7', skipped: '' };
   n['chat-5'].outputs = { ran: 't-8', skipped: '' };
   n['chat-6'].outputs = { ran: 't-9', skipped: '' };
+  n['chat-7'].outputs = { ran: 't-10', skipped: '' };
   n.acceptance.outputs = { ran: 't-3', skipped: 't-4 t-5' };
   n.installs.outputs = { ran: 't-4', skipped: '' };
   for (const [k, v] of Object.entries(over)) n[k] = { ...n[k], ...v };
@@ -37,7 +39,7 @@ const red = (n, re) => {
 test('все части зелёные и тесты сошлись → зелёный; нигде не выполненные названы', () => {
   const g = gate(needs());
   assert.equal(g.ok, true, g.lines.join('\n'));
-  assert.match(g.lines.join('\n'), /Приёмочных тестов 9: выполнено 8, не выполнялись нигде 1 \(t-5\)/);
+  assert.match(g.lines.join('\n'), /Приёмочных тестов 10: выполнено 9, не выполнялись нигде 1 \(t-5\)/);
 });
 
 test('любая часть не success при полной проверке → красный', () => {
@@ -66,7 +68,7 @@ test('тест потерян, лишний или посчитан дважды
   red(needs({ 'chat-2': { outputs: { ran: 't-1', skipped: '' } } }), /тест t-2 есть в списке, но не попал/);
   red(needs({ acceptance: { outputs: { ran: 't-3 t-2', skipped: 't-4 t-5' } } }), /тест t-2 попал в несколько частей/);
   red(needs({ acceptance: { outputs: { ran: 't-3 t-99', skipped: 't-4 t-5' } } }), /тест t-99 .* не из полного списка/);
-  red(needs({ acceptance: { outputs: { ran: 't-3', skipped: 't-4' } } }), /выполнено 7, ждём 9 − 1/);
+  red(needs({ acceptance: { outputs: { ran: 't-3', skipped: 't-4' } } }), /выполнено 8, ждём 10 − 1/);
 });
 
 test('нет списка или выходов части → красный', () => {
@@ -137,12 +139,45 @@ test('ci.yml: имя каждой задачи равно ключу, части
   assert.doesNotMatch(YML, /^\s*continue-on-error:/m);
 });
 
-test('ci.yml: части chat-* делят этап 3 без пропуска: --shard=1/N … N/N, предел у каждой 15 минут', () => {
+test('ci.yml: части chat-* делят этап 3 без пропуска: у каждой свой номер по порядку, долей столько же, предел 15 минут', () => {
   const chats = PARTS.filter((p) => p.startsWith('chat-'));
   assert.deepEqual(chats, SPLIT.filter((p) => p.startsWith('chat-')));
+  assert.equal(SHARES.length, chats.length);
   chats.forEach((name, i) => {
     const body = jobs.get(name);
-    assert.match(body, new RegExp(`playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=${i + 1}/${chats.length} `), name);
+    assert.equal(name, `chat-${i + 1}`);
+    const run = [
+      '          pnpm exec playwright test tests/acceptance/stage3/ --list --reporter=json > "$RUNNER_TEMP/list.json"',
+      `          node .github/scripts/ci-chat-part.mjs ${i + 1} "$RUNNER_TEMP/list.json" > "$RUNNER_TEMP/part.txt"`,
+    ];
+    assert.ok(body.includes(`        run: |\n${run.join('\n')}\n      - name: `), name);
+    assert.ok(body.includes('        run: pnpm exec playwright test tests/acceptance/stage3/ --test-list "$RUNNER_TEMP/part.txt" --workers=1 --reporter=list,json\n'), name);
     assert.match(body, /^ {4}timeout-minutes: 15$/m, name);
   });
+  assert.doesNotMatch(YML, /--shard/);
+});
+
+test('части чата: при любом числе тестов каждый ровно в одной, порядок файла сохранён', () => {
+  for (let n = SHARES.length * 4; n <= 700; n++) {
+    const list = Array.from({ length: n }, (_, i) => `a.spec.ts › ${i}`);
+    assert.deepEqual(SHARES.flatMap((_, i) => part(list, i + 1)), list);
+  }
+  const now = Array.from({ length: SHARES.reduce((a, b) => a + b) }, (_, i) => String(i));
+  assert.deepEqual(SHARES.map((_, i) => part(now, i + 1).length), SHARES);
+});
+
+test('части чата: нет такой части, пустая часть → исключение', () => {
+  for (const n of [0, SHARES.length + 1, 1.5, Number('x')]) assert.throws(() => part(['a'], n), /части .* нет/);
+  assert.throws(() => part(['a'], 1), /не досталось/);
+});
+
+test('список части: файл, группы и название; непонятный отчёт или название → исключение', () => {
+  const s = (title, file = 'a.spec.ts') => ({ file, title });
+  const report = (...suites) => ({ errors: [], suites });
+  assert.deepEqual(lines(report({ title: 'a.spec.ts', specs: [s('один')], suites: [{ title: 'группа', specs: [s('два')] }] })), ['a.spec.ts › один', 'a.spec.ts › группа › два']);
+  assert.throws(() => lines({}), /не JSON-отчёт/);
+  assert.throws(() => lines(report()), /ни одного теста/);
+  assert.throws(() => lines({ errors: [{ message: 'нет модуля' }], suites: [] }), /нет модуля/);
+  assert.throws(() => lines(report({ specs: [s('а'), s('а')] })), /с одним названием/);
+  for (const bad of ['', 'а › б', 'а\nб', undefined]) assert.throws(() => lines(report({ specs: [s(bad)] })), /не годится/);
 });
