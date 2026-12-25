@@ -431,6 +431,19 @@ export interface ChatMessage {
   proposals?: Proposal[];
   /** Только спросившему в чате, открытом другим: ответ закрыт кому-то из читателей (5.15); нет поля — читают все. */
   forOthers?: ForOthers;
+  /** Почему ответ не принят (6.48); пусто — принят или не проверялся. */
+  notAccepted?: Refusal[];
+  /** Запрос этого ответа можно изменить и отправить ещё раз (Т07.50). */
+  canRetry?: boolean;
+  /** Сообщение человека отправлено в новом виде (Т05.22). */
+  edited?: boolean;
+  /** Ответ идёт, и Система его проверяет (Т07.44). */
+  checking?: boolean;
+  /** Сколько раз принятый ответ переделан (Т07.46). */
+  redone?: number;
+  /** Принять как есть (Т07.45): можно ли и принят ли человеком. */
+  canAccept?: boolean;
+  acceptedByPerson?: boolean;
   createdAt: string;
 }
 /** closed — кому-то закрыт; opened — спросивший раскрыл; hidden — раскрыть нельзя: опора из скрытой вещи. */
@@ -443,6 +456,11 @@ export type SkillUsed = { id: string; title: string } | { hidden: true } | { del
 export interface FileUnread {
   fileId: string;
   reason: string;
+}
+/** Причина непринятого ответа. hidden — без подробностей: скилл человеку не виден или чат чужой. */
+export interface Refusal {
+  rule: string;
+  skill?: { id: string; name: string };
 }
 /** Файл в сообщении (5.2). state (5.8) — для смотрящего; null — файл ему не открыт или удалён. */
 export interface FilePart {
@@ -471,6 +489,9 @@ export interface MessageUpdate {
   filesNotSent?: string[];
   /** Растёт, когда изменился план чата (6.45). Нет в ответах до 6.45. */
   tasksRevision?: number;
+  notAccepted?: Refusal[];
+  canRetry?: boolean;
+  checking?: boolean;
 }
 export const CHATS_API = '/api/chats';
 const chatOne = (id: string): string => `${CHATS_API}/${encodeURIComponent(id)}`;
@@ -539,13 +560,17 @@ export const sendMessage = (
   files: readonly string[] = [],
   /** О какой вещи сообщение (5.10): просьба сменить тип. */
   about?: string,
+  /** Непринятый ответ, запрос которого изменён (6.48): новая пара встаёт вместо прежней. */
+  replaces?: string,
 ): Promise<{
   person: { id: string; seq: number };
   agent: { id: string; seq: number; status: MessageStatus; errorReason?: string | null; provider: string | null; model: string | null; event?: SystemEvent | null };
   /** Лимит достигнут (3.9): ответ 202, у агента limit-reached, здесь — лимит на сейчас; scope — чей (3.10). */
   limit?: ChatLimit;
 }> =>
-  postJson(`${chatOne(id)}/messages`, { text, ...(files.length > 0 ? { files } : {}), ...(about === undefined ? {} : { about }) });
+  postJson(`${chatOne(id)}/messages`, { text, ...(files.length > 0 ? { files } : {}), ...(about === undefined ? {} : { about }), ...(replaces === undefined ? {} : { replaces }) });
+/** Принять непринятый ответ как есть (Т07.45). */
+export const acceptMessage = (id: string, messageId: string): Promise<unknown> => postJson(`${chatOne(id)}/messages/${encodeURIComponent(messageId)}/accept`, {});
 /** away — вкладка скрыта: человек в чат не смотрит, и готовый ответ станет уведомлением (4.1, п. 4). */
 /** tasks — известное экрану число tasksRevision: другое у сервера — ответ приходит сразу (6.45). */
 export const getMessageUpdates = (chatId: string, messageId: string, after: number, away: boolean, signal?: AbortSignal, tasks?: number): Promise<MessageUpdate> =>

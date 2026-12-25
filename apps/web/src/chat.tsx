@@ -25,6 +25,7 @@ import {
   openThing,
   putChatModel,
   putChatRead,
+  acceptMessage,
   sendMessage,
   stopChat,
   type Agent,
@@ -36,6 +37,7 @@ import {
   type FileUnread,
   type ForOthers,
   type Proposal,
+  type Refusal,
   type ClosedThing,
   type FilePart,
   type ModelSource,
@@ -72,6 +74,7 @@ import {
   type ChoiceError,
   type PickerValue,
 } from "./chat-model";
+import { AnswerMark, EditBar, NotAccepted, RetryButton, requestOf, withoutRefused } from "./not-accepted";
 import { capped, eventLink, eventText } from "./notification-text";
 import { signedOut, useNotifications, useVisible } from "./notifications-context";
 import { ProposalCard } from "./proposal";
@@ -106,7 +109,7 @@ export const CHAT_ERRORS = [
   "no-price",
   "failed",
 ] as const;
-export type ChatError = (typeof CHAT_ERRORS)[number] | "busy" | "bad-request";
+export type ChatError = (typeof CHAT_ERRORS)[number] | "busy" | "bad-request" | "not-retryable";
 
 /** Причина из сообщения или ответа сервера → код на экране; всё, чего нет в списке, — failed.
  * limit-reached и no-price — 3.9 (#214 7919982824 пп. 4–5), экран — 3.20 (#217 7923476060 п. 4). */
@@ -135,7 +138,8 @@ export function chatRequestError(err: unknown): ChatError {
       err.code === "no-connection" ||
       err.code === "no-model" ||
       err.code === "not-created" ||
-      err.code === "no-price")
+      err.code === "no-price" ||
+      err.code === "not-retryable")
   )
     return err.code;
   if (err.status === 400 && err.code === "bad-request") return "bad-request";
@@ -180,6 +184,14 @@ interface Msg {
   closed?: boolean;
   /** Спросившему: закрыт ли ответ от читателей чата (5.32); приходит только в истории. */
   forOthers?: ForOthers;
+  /** Ответ не принят (6.48): почему, можно ли изменить запрос; edited — запрос отправлен в новом виде. */
+  notAccepted?: Refusal[];
+  canRetry?: boolean;
+  edited?: boolean;
+  checking?: boolean;
+  redone?: number;
+  canAccept?: boolean;
+  acceptedByPerson?: boolean;
 }
 
 const openMsg = (m: ChatMessage): Msg => ({
@@ -203,6 +215,13 @@ const openMsg = (m: ChatMessage): Msg => ({
   ...(m.filesNotSent ? { filesNotSent: m.filesNotSent } : {}),
   ...(m.proposals ? { proposals: m.proposals } : {}),
   ...(m.forOthers ? { forOthers: m.forOthers } : {}),
+  ...(m.notAccepted ? { notAccepted: m.notAccepted } : {}),
+  ...(m.canRetry === undefined ? {} : { canRetry: m.canRetry }),
+  ...(m.edited ? { edited: true } : {}),
+  ...(m.checking ? { checking: true } : {}),
+  ...(m.redone ? { redone: m.redone } : {}),
+  ...(m.canAccept === undefined ? {} : { canAccept: m.canAccept }),
+  ...(m.acceptedByPerson ? { acceptedByPerson: true } : {}),
   createdAt: m.createdAt,
 });
 
@@ -210,6 +229,21 @@ const openMsg = (m: ChatMessage): Msg => ({
 const closedMsg = ({ id, seq, role, status, position, createdAt }: ChatMessage): Msg => ({ id, seq, role, status, position, createdAt, error: null, text: "", model: null, provider: null, closed: true });
 
 const toMsg = (m: ChatMessage): Msg => (m.parts.some((p) => p.type === "closed-answer") ? closedMsg(m) : openMsg(m));
+
+/** Изменить запрос можно только у последнего ответа чата (Т07.20). */
+const noRetry = (m: Msg): Msg => (m.canRetry ? { ...m, canRetry: false } : m);
+/** Правка прежнего запроса (Т07.50): своё поле, набранное раньше ждёт отмены или отправки. */
+interface Edit {
+  answer: Msg;
+  asked: Msg;
+  text: string;
+}
+
+/** Отправлено то же самое — пометки «изменено» нет, как и на сервере (#323 7989436725). */
+const changed = (e: Edit, files: readonly string[]): boolean => {
+  const before = (e.asked.files ?? []).map((f) => f.fileId);
+  return e.text !== e.asked.text || before.length !== files.length || before.some((f) => !files.includes(f));
+};
 
 /** Добавить сообщения, которых ещё нет: одно и то же может прийти и ответом на отправку, и догрузкой. */
 const addNew = (prev: Msg[], more: Msg[]): Msg[] =>
@@ -719,15 +753,22 @@ function ChatPane({
   const focusScrolled = useRef(false);
   const [banner, setBanner] = useState<Banner>(null);
   const [sendError, setSendError] = useState<ChatError | null>(null);
-  const [input, setInput] = useState("");
+  /** Лимит, из-за которого изменённый запрос не ушёл. */
+  const [sendLimit, setSendLimit] = useState<ChatLimit | null>(null);
+  const [draft, setDraft] = useState("");
+  const [edit, setEdit] = useState<Edit | null>(null);
+  const input = edit ? edit.text : draft;
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const [sending, setSending] = useState(false);
-  const files = useAttachments(id);
   // План задачи (6.46): перечитать, когда сервер назвал другое число tasksRevision и когда ответ закончен.
   const [planTick, setPlanTick] = useState(0);
   const planRevision = useRef<number | undefined>(undefined);
   const onPlanRevision = useCallback((n: number) => {
     planRevision.current = n === 0 ? undefined : n;
   }, []);
+  const draftFiles = useAttachments(id);
+  const editFiles = useAttachments(id);
+  const files = edit ? editFiles : draftFiles;
   const [closedThing, setClosedThing] = useState<ClosedThing | null>(null);
   const shown = useRef(msgs);
   shown.current = msgs;
@@ -756,9 +797,9 @@ function ChatPane({
 
   /** Взять сообщение из истории (after = seq − 1): записи памяти и созданные агенты приходят только там. */
   const reread = useCallback(
-    async (msgId: string, seq: number): Promise<void> => {
+    async (msgId: string, seq?: number): Promise<void> => {
       try {
-        const page = await getMessages(id, { after: seq - 1 }, 1);
+        const page = await getMessages(id, seq === undefined ? { around: msgId } : { after: seq - 1 }, 1);
         const fresh = page.messages.find((x) => x.id === msgId);
         if (fresh)
           patch(msgId, (m) => ({
@@ -768,6 +809,11 @@ function ChatPane({
             ...(fresh.agentsCreated ? { agentsCreated: fresh.agentsCreated } : {}),
             ...(fresh.proposals ? { proposals: fresh.proposals } : {}),
             ...(fresh.forOthers ? { forOthers: fresh.forOthers } : {}),
+            ...(fresh.notAccepted ? { notAccepted: fresh.notAccepted } : {}),
+            ...(fresh.canRetry === undefined ? {} : { canRetry: fresh.canRetry }),
+            ...(fresh.canAccept === undefined ? {} : { canAccept: fresh.canAccept }),
+            ...(fresh.redone ? { redone: fresh.redone } : {}),
+            ...(fresh.acceptedByPerson ? { acceptedByPerson: true } : {}),
           }));
       } catch (err) {
         signedOut(err);
@@ -836,6 +882,9 @@ function ChatPane({
               ...(u.limit ? { limit: u.limit } : {}),
               ...(u.filesUnread ? { filesUnread: u.filesUnread } : {}),
               ...(u.filesNotSent ? { filesNotSent: u.filesNotSent } : {}),
+              ...(u.notAccepted ? { notAccepted: u.notAccepted } : {}),
+              ...(u.canRetry === undefined ? {} : { canRetry: u.canRetry }),
+              checking: u.checking === true,
             }));
             if (u.status !== "streaming") break;
           } catch (err) {
@@ -1127,17 +1176,95 @@ function ChatPane({
     );
   }, [id, view, visible, lastDone, unreadVersion, setCounters, onActivity]);
 
+  /** Конец переписки, как он есть на сервере: после правки запроса прежней пары в нём нет. */
+  const refresh = useCallback(async (): Promise<void> => {
+    const page = await getMessages(id);
+    const fresh = page.messages.map(toMsg).reverse();
+    // Страница одна — переписка вся на ней; иначе показанное раньше неё остаётся.
+    const first = page.nextBefore === null ? 0 : (fresh[0]?.seq ?? 0);
+    setMsgs((prev) => [...prev.filter((m) => first > m.seq), ...fresh]);
+    for (const m of fresh) if (m.role === "agent" && m.status === "streaming") follow(m.id, m.position, m.seq);
+  }, [id, follow]);
+
   // Счётчики изменились, пока чат открыт: в нём могло появиться новое (событие Системы, ответ на вопрос из другой вкладки).
   const lastSeq = msgs.at(-1)?.seq ?? 0;
   const quiet = view === "ready" && nextAfter === null && !running && !sending;
+  const retryable = msgs.some((m) => m.canRetry);
   const caughtUp = useRef(unreadVersion);
   useEffect(() => {
     if (!quiet || caughtUp.current === unreadVersion) return;
     caughtUp.current = unreadVersion;
-    loadNewer(lastSeq).catch((err: unknown) => {
+    // Запрос непринятого ответа могли изменить в другой вкладке: тогда прежняя пара уходит.
+    (retryable ? refresh() : loadNewer(lastSeq)).catch((err: unknown) => {
       signedOut(err);
     });
-  }, [quiet, unreadVersion, lastSeq, loadNewer]);
+  }, [quiet, unreadVersion, lastSeq, loadNewer, retryable, refresh]);
+
+  // Запрос вернулся в поле: курсор в конце текста.
+  const editing = edit?.answer.id;
+  useEffect(() => {
+    const el = inputRef.current;
+    if (editing === undefined || !el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+  }, [editing]);
+
+  /** Окно из журнала: догрузить конец переписки, чтобы новое сообщение встало после всего; адрес — без ?message=. */
+  const toEnd = async (): Promise<void> => {
+    let cursor = nextAfter;
+    while (cursor !== null) cursor = await loadNewer(cursor);
+    if (window.location.search) replace(chatPath(id));
+  };
+  /** Отказ, о котором говорит полоса над полем ввода; false — о нём говорят в другом месте. */
+  const bannerFor = (code: ChatError): boolean => {
+    // Выбранное подключение удалено (3.7): не «модель не подключена», а «выберите модель» — выбор открыт рядом.
+    if (code === "no-connection" && chat?.connectionMissing) {
+      setSendError("no-connection");
+      setPickerOpen(true);
+    } else if (code === "no-connection" || code === "no-model") setBanner("no-model");
+    else if (code === "personal-closed") setBanner("closed");
+    else if (code === "not-created") setBanner("not-created");
+    else return false;
+    return true;
+  };
+
+  /** Т07.50: запрос человека — в поле ввода, с файлами; сервер об этом не знает, пока не отправлено. */
+  const startEdit = async (m: Msg): Promise<void> => {
+    setSendError(null);
+    let asked = requestOf(msgs, m.id);
+    if (!asked) {
+      // Ответ стоит первым в показанной части переписки: его запрос — на странице раньше.
+      const page = await getMessages(id, m.seq).catch((err: unknown) => {
+        if (!signedOut(err)) setSendError(chatRequestError(err));
+        return null;
+      });
+      asked = page?.messages.map(toMsg).find((x) => x.role === "person");
+      if (!asked) return;
+    }
+    editFiles.put(asked.files ?? []);
+    setEdit({ answer: m, asked, text: asked.text });
+  };
+  const cancelEdit = (): void => {
+    editFiles.clear();
+    setEdit(null);
+    setSendError(null);
+    inputRef.current?.focus();
+  };
+
+  const accept = async (m: Msg): Promise<void> => {
+    setSending(true);
+    setSendError(null);
+    try {
+      await acceptMessage(id, m.id);
+      patch(m.id, (x) => ({ ...x, canAccept: false, canRetry: false, acceptedByPerson: true }));
+    } catch (err) {
+      if (signedOut(err)) return;
+      if (err instanceof ApiError && err.status === 409) await reread(m.id, m.seq);
+      setSendError(chatRequestError(err));
+    } finally {
+      setSending(false);
+    }
+  };
 
   const send = async (): Promise<void> => {
     const text = input;
@@ -1149,19 +1276,20 @@ function ChatPane({
     }
     setSending(true);
     setSendError(null);
+    const ids = attached.map((f) => f.fileId);
     try {
-      // Окно из журнала: сначала догрузить конец переписки, чтобы новое сообщение встало после всего; адрес — без ?message=.
-      if (nextAfter !== null) {
-        let cursor: number | null = nextAfter;
-        while (cursor !== null) cursor = await loadNewer(cursor);
-      }
-      if (window.location.search) replace(chatPath(id));
-      const r = await sendMessage(id, text, attached.map((f) => f.fileId));
+      await toEnd();
+      const r = await sendMessage(id, text, ids, undefined, edit?.answer.id);
       setBanner(null);
-      setInput("");
-      files.sent(attached.map((f) => f.fileId));
+      if (edit) {
+        setEdit(null);
+        files.clear(ids);
+      } else {
+        setDraft("");
+        files.sent(ids);
+      }
       stickRef.current = true;
-      setMsgs((prev) => addNew(prev, [
+      setMsgs((prev) => addNew((edit ? withoutRefused(prev, edit.answer.id) : prev).map(noRetry), [
         {
           id: r.person.id,
           seq: r.person.seq,
@@ -1173,6 +1301,7 @@ function ChatPane({
           position: text.length,
           model: null,
           provider: null,
+          ...(edit && changed(edit, ids) ? { edited: true } : {}),
         },
         {
           id: r.agent.id,
@@ -1202,16 +1331,16 @@ function ChatPane({
         await files.recheck();
         return;
       }
+      // Изменённый запрос при исчерпанном лимите в переписке ничего не меняет (Т07.20): причина — над полем.
+      if (err instanceof ApiError && err.code === "limit-reached") {
+        setSendLimit((err.body as { limit?: ChatLimit | null } | undefined)?.limit ?? null);
+        setSendError("limit-reached");
+        reloadConns();
+        return;
+      }
       const code = chatRequestError(err);
-      // Выбранное подключение удалено (3.7): не «модель не подключена», а «выберите модель» — выбор открыт рядом.
-      if (code === "no-connection" && chat?.connectionMissing) {
-        setSendError("no-connection");
-        setPickerOpen(true);
-      } else if (code === "no-connection" || code === "no-model")
-        setBanner("no-model");
-      else if (code === "personal-closed") setBanner("closed");
-      else if (code === "not-created") setBanner("not-created");
-      else setSendError(code);
+      if (code === "not-retryable") await refresh().catch(signedOut);
+      if (!bannerFor(code)) setSendError(code);
     } finally {
       setSending(false);
     }
@@ -1340,6 +1469,9 @@ function ChatPane({
               m.id === lastAgentId && !readOnly ? () => setPickerOpen(true) : undefined
             }
             canRaise={m.id === lastAgentId && !readOnly && canRaiseLimit(m, chat, conns)}
+            onRetry={m.canRetry && !running && !readOnly && edit === null ? () => void startEdit(m) : undefined}
+            onAccept={m.canAccept && !running && !readOnly && edit === null ? () => void accept(m) : undefined}
+            busy={sending}
             fileNames={fileNames}
             foreign={readOnly}
             onAccessChanged={(scope) => rereadAccess(m, scope)}
@@ -1384,12 +1516,28 @@ function ChatPane({
           )}
         </p>
       )}
+      {edit && sendError === "limit-reached" && (
+        <>
+          {sendLimit && <ChatLimitLine limit={sendLimit} />}
+          <div className="chat-message-actions">
+            {canRaiseLimit({ provider: edit.answer.provider, limit: sendLimit }, chat, conns) && (
+              <Link to={MODELS_PATH} testId="chat-message-raise-limit">
+                {tr("chatRaiseLimit")}
+              </Link>
+            )}
+            <button type="button" className="chat-switch" data-testid="chat-message-switch" onClick={() => setPickerOpen(true)}>
+              {tr("chatModelSwitch")}
+            </button>
+          </div>
+        </>
+      )}
       {readOnly ? (
         <p className="notice" role="status" data-testid="chat-read-only">
           {tr("chatReadOnly")}
         </p>
       ) : (
         <>
+          {edit && <EditBar busy={sending} onCancel={cancelEdit} />}
           {!chat?.system && <AttachmentList files={files} />}
           <form
             className={`chat-compose${chat?.system ? "" : " with-files"}`}
@@ -1404,11 +1552,14 @@ function ChatPane({
               <span className="sr-only">{tr("chatInput")}</span>
               <textarea
                 data-testid="chat-input"
+                ref={inputRef}
                 rows={3}
                 value={input}
                 aria-describedby="chat-input-hint"
                 onChange={(e) => {
-                  setInput(e.target.value);
+                  const text = e.target.value;
+                  if (edit) setEdit({ ...edit, text });
+                  else setDraft(text);
                   setSendError(null);
                 }}
                 onKeyDown={onKey}
@@ -1498,6 +1649,9 @@ function MessageView({
   chatId,
   onSwitch,
   canRaise,
+  onRetry,
+  onAccept,
+  busy,
   foreign,
   onAccessChanged,
   focus = false,
@@ -1509,6 +1663,11 @@ function MessageView({
   onSwitch?: (() => void) | undefined;
   /** Последний ответ, и лимит, который его остановил, исчерпан до сих пор: рядом «Поднять лимит». */
   canRaise: boolean;
+  /** Вернуть запрос непринятого ответа в поле ввода (6.48). */
+  onRetry: (() => void) | undefined;
+  /** Принять непринятый ответ как есть (Т07.45). */
+  onAccept: (() => void) | undefined;
+  busy: boolean;
   /** Чат другого человека: его слова подписаны автором, а не «Вы». */
   foreign: boolean;
   /** Свой ответ раскрыт читателям или закрыт обратно (5.32). */
@@ -1533,6 +1692,7 @@ function MessageView({
     onSwitch !== undefined &&
     m.status !== "streaming" &&
     ((reason !== null && SWITCH_REASONS.includes(reason)) || helpsAnotherModel(m.filesUnread ?? []));
+  const refused = agent && m.status === "done" && m.notAccepted && m.notAccepted.length > 0 ? m.notAccepted : null;
   return (
     <article
       className={`chat-message ${m.role}${focus ? " focus" : ""}`}
@@ -1543,7 +1703,9 @@ function MessageView({
       data-focus={focus ? "true" : undefined}
       aria-current={focus ? "true" : undefined}
     >
-      <div className="chat-who">{tr(system ? "chatSystem" : agent ? "chatAgent" : foreign ? "chatAuthor" : "chatYou")}</div>
+      <div className="chat-who">{tr(system ? "chatSystem" : agent ? "chatAgent" : foreign ? "chatAuthor" : "chatYou")}
+        <AnswerMark m={m} refused={refused !== null} />
+      </div>
       {m.event ? (
         <div className="chat-text" data-testid="chat-message-text">
           {isAccessEvent(m.event.code) ? <AccessRequestCard event={m.event}>{eventLine}</AccessRequestCard> : eventLine}
@@ -1575,7 +1737,7 @@ function MessageView({
           ))}
         </ul>
       )}
-      {agent && m.status === "streaming" && (
+      {agent && m.status === "streaming" && !m.checking && (
         <p className="hint chat-typing" role="status">
           {tr("chatTyping")}
         </p>
@@ -1592,6 +1754,7 @@ function MessageView({
       {agent && m.status === "stopped" && !m.closed && (
         <p className="hint">{tr("chatStopped")}</p>
       )}
+      {refused && <NotAccepted given={refused} onRetry={onRetry} onAccept={onAccept} busy={busy} />}
       {reason && (
         <p
           role="alert"
@@ -1622,6 +1785,8 @@ function MessageView({
           )}
         </div>
       )}
+      {/* Новая попытка сорвалась или остановлена: запрос возвращается той же кнопкой. */}
+      {!refused && onRetry && <RetryButton onRetry={onRetry} busy={busy} />}
       {agent && m.proposals?.map((p) => <ProposalCard key={p.id} chatId={chatId} given={p} />)}
       {agent && m.agentsCreated && m.agentsCreated.length > 0 && (
         <p className="chat-agents-created" data-testid="chat-message-agents-created">

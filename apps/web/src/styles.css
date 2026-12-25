@@ -272,6 +272,15 @@ button.danger { color: var(--danger); }
 .chat-start { align-self: center; margin: 0; }
 .chat-message { border: 1px solid var(--border); border-radius: var(--radius-l); padding: 10px 14px; background: var(--surface); max-width: 100%; box-sizing: border-box; min-width: 0; }
 .chat-message.person { align-self: flex-end; max-width: 85%; background: var(--bg); }
+.chat-refusal { margin: 8px 0; }
+.chat-refusal p { margin: 0 0 8px; }
+.chat-refusal p:last-child { margin-bottom: 0; }
+.chat-refusal-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.chat-who .tag { margin-left: 8px; }
+.chat-who .tag.bad { color: var(--danger); border-color: var(--danger); }
+.chat-edit { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; border-left: 3px solid var(--accent); padding: 4px 0 4px 12px; }
+.chat-edit p { margin: 0; min-width: 0; }
+.chat-edit button { flex: none; }
 .chat-who { font-size: var(--fs-s); color: var(--text-muted); margin-bottom: 4px; }
 .chat-text { overflow-wrap: anywhere; }
 .chat-text.plain { white-space: pre-wrap; }
@@ -446,9 +455,9 @@ a.button.primary { background: var(--accent); color: var(--surface); border-colo
 .no-access-title { font-size: var(--fs-l); font-weight: 600; }
 /* С вложениями чат занимает высоту окна: сжимается история, поле и «Отправить» остаются видны. */
 @media (min-width: 641px) {
-  .chat:has(> .chat-attachments, > .chat-attach-error) { height: calc(100vh - 128px); }
-  .chat:has(> .chat-attachments, > .chat-attach-error) > * { flex: none; }
-  .chat:has(> .chat-attachments, > .chat-attach-error) > .chat-history { flex: 1 1 0; height: auto; min-height: 120px; }
+  .chat:has(> .chat-edit, > .chat-attachments, > .chat-attach-error) { height: calc(100vh - 128px); }
+  .chat:has(> .chat-edit, > .chat-attachments, > .chat-attach-error) > * { flex: none; }
+  .chat:has(> .chat-edit, > .chat-attachments, > .chat-attach-error) > .chat-history { flex: 1 1 0; height: auto; min-height: 120px; }
 }
 @media (max-width: 640px) {
   .chat-attachments { max-height: 144px; }
