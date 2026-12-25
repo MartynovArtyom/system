@@ -6228,9 +6228,22 @@ test('Т07.49, Т07.48: человек вмешался в ход — попыт
   stubA.addModel(slow, { steps: 8 });
   await masterWithKey(page, browser, slow);
   const running = async (chatId: string) => ((await getChat(page, chatId)) as { runningMessageId?: string | null }).runningMessageId ?? null;
+  /**
+   * Начать окно отправок заново, пока ответ не начат. Отправок 30 в минуту на человека, окно фиксированное, и предел
+   * проверяется раньше занятости чата: если «подожди» упрётся в 429, sendFiles ждёт 65 с и ответ успевает кончиться.
+   * Пустое сообщение засчитывается в предел и отклоняется (400), ход не начинается; 429 — окно исчерпано, ждём нового.
+   */
+  const freshSendWindow = async (chatId: string) => {
+    const empty = () => browserFetch(page, chatMessagesApi(chatId), { method: 'POST', ...json({ text: '' }) });
+    let res = await empty();
+    for (let i = 0; i < 30 && res.status === 400; i++) res = await empty();
+    expect(res.status, `подготовка: окно отправок не исчерпано (${res.text.slice(0, 200)})`).toBe(429);
+    await expect.poll(async () => (res = await empty()).status, { message: 'подготовка: окно отправок не началось заново', timeout: 70_000, intervals: [1_000] }).toBe(400);
+  };
   /** Модель уже закрыла первый пункт, а ответ ещё идёт. */
-  const midFirst = async (m: string) => {
+  const midFirst = async (m: string, freeSends = false) => {
     const chatId = await chatAwaitingOk(page, m);
+    if (freeSends) await freshSendWindow(chatId);
     const since = stubA.completions().length;
     const id = await begin(page, chatId, `ок ${m}`, [[taskCall(...FIRST_DONE)]]);
     // «Готово» записывается вместе с концом ответа (Т07.26); что вызовы приняты, видно по второму запросу к модели.
@@ -6239,7 +6252,7 @@ test('Т07.49, Т07.48: человек вмешался в ход — попыт
     return { chatId, id };
   };
 
-  const wrote = await midFirst(rand());
+  const wrote = await midFirst(rand(), true);
   const busy = await sendFiles(page, wrote.chatId, 'подожди', []);
   expect({ status: busy.status, error: parse<{ error?: string }>(busy).error }, 'сообщение во время ответа не отклонено').toEqual({ status: 409, error: 'busy' });
   expect(went(await runFrom(page, wrote.chatId, wrote.id)), 'человек хотел написать, а агент взял следующий пункт').toEqual([['done', false]]);
