@@ -7,7 +7,7 @@
 // Всё из out — недоверенные данные: код мог подменить что угодно. Поэтому папки не перечисляем, имена строим сами, по
 // ссылкам не идём, размер ограничен. Прав здесь нет: что можно отдать коду, решает вызвавший до запуска.
 import { randomUUID } from 'node:crypto';
-import { constants, realpathSync } from 'node:fs';
+import { constants, existsSync, realpathSync } from 'node:fs';
 import { access, mkdir, open, readdir, readlink, rename, rm, truncate } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -91,9 +91,13 @@ export interface SandboxJob {
   /** Запрос данных из кода (Т09.97). Права запустившего проверяет вызвавший; ошибка коду уходит без подробностей. */
   readonly onRequest?: (request: SandboxRequest, signal: AbortSignal) => Promise<unknown>;
   readonly signal?: AbortSignal;
+  /** Очередь дошла. */
+  readonly onStart?: () => void;
 }
 
 export interface Sandbox {
+  /** Есть ли песочница на этой установке: папки обмена появляются вместе с её сервисом. */
+  available(): boolean;
   run(job: SandboxJob): Promise<SandboxResult>;
 }
 
@@ -255,6 +259,7 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
     try {
       if (!(await turn(job.signal))) return { status: 'stopped' };
       try {
+        job.onStart?.();
         return await runNow(job);
       } finally {
         running = false;
@@ -448,5 +453,5 @@ export function createSandbox(options: SandboxOptions = {}): Sandbox {
     };
   }
 
-  return { run };
+  return { run, available: () => existsSync(join(root, 'in')) && existsSync(join(root, 'out')) };
 }

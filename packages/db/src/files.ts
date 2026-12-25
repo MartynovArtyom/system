@@ -6,12 +6,13 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { loadAccess, loadTree, lockAccess, securityRecipients } from './access.js';
+import { closedToReader } from './answer-sources.js';
 import type { FileTextState } from './base.js';
 import { openText, PENDING_TEXT, textInfos, wholeText, type FileTextInfo, type NoTextReason } from './file-text.js';
 import { isUuid, type FieldChange, type Journal, type JournalActor } from './journal.js';
 import { notifySystem } from './notifications.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
-import { historyFrom, journalNames, MAX_TITLE, opens, placeThing, readsTranscript, sealedName, setCategories, sharedPersonal, titleVisible, uploadCategories, type ThingError } from './things.js';
+import { historyFrom, journalNames, MAX_TITLE, opens, placeThing, readsAnswerOf, readsTranscript, sealedName, setCategories, sharedPersonal, titleVisible, uploadCategories, type ThingError } from './things.js';
 import { fileTypeOf, typeNeedsName, typeOfFile } from './types.js';
 
 export const FILE_STATES = ['checking', 'ready', 'quarantined'] as const;
@@ -115,6 +116,12 @@ export interface FileText {
 export type FileError = 'answered' | 'not-found' | 'forbidden' | 'bad-name' | 'no-space' | 'files-not-here' | 'upload-forbidden' | 'bad-visibility' | 'bad-category';
 export type FileResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: FileError };
 
+/** Ответ агента, под которым стоит его готовый файл (6.67). */
+export interface AnswerPlace {
+  readonly chatId: string;
+  readonly messageId: string;
+}
+
 export interface Files {
   /**
    * Можно ли грузить в этот чат (пишет владелец; чужой и несуществующий — not-found; чат уведомлений — files-not-here)
@@ -136,8 +143,8 @@ export interface Files {
   unchecked(limit: number, skip?: readonly string[]): Promise<UncheckedFile[]>;
   /** Имя и ключ файла для проверки; записи уже нет, она удалена или проверена — null. Личное заперто — ошибки шва 2.4. */
   toCheck(id: string): Promise<FileToCheck | null>;
-  /** Файл чист: открыт всем, кому положено. */
-  pass(id: string): Promise<void>;
+  /** Файл чист: открыт всем, кому положено. Готовый файл агента (6.67) — чат и ответ, под которым он стоит; иначе null. */
+  pass(id: string): Promise<AnswerPlace | null>;
   /** Байтов файла нет на диске (подъём из копии, снятой до проверки): как любой потерянный файл 5.2, проверять нечего. */
   lost(id: string): Promise<void>;
   /**
@@ -230,8 +237,12 @@ interface FileRow {
   titleForAll: boolean;
   /** Открывает как вещь. */
   open: boolean;
-  /** Читает: открывает как вещь или читает чат, к которому файл приложен (5.15). */
+  /** Читает: открывает как вещь, читает чат, к которому файл приложен (5.15), или видит ответ, под которым он стоит (6.67). */
   reads: boolean;
+  /** Чат и ответ готового файла, который человек видит только под ответом (6.67); иначе пусто. */
+  answerChatId: string | null;
+  answerId: string | null;
+  named: boolean;
   /** Свой пойманный файл: видна только карточка. */
   caught: boolean;
 }
@@ -307,10 +318,13 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
    * переписку с места, где файл появился (решение #290, п. 4). Личный файл и файл без ответа остаются закрытыми (Т05.32, Т16.52), и
    * открытый через «поделиться» — тоже: в предупреждении названы только человек и Мастер (5.26, решение #395 8004516974).
    */
-  const WITH_CHAT = `(NOT t."personalOrigin" AND f."sealedKey" IS NULL AND t."deletedAt" IS NULL AND f."state" = 'ready' AND EXISTS (
+  const WITH_CHAT = `(f."source" <> 'agent' AND NOT t."personalOrigin" AND f."sealedKey" IS NULL AND t."deletedAt" IS NULL AND f."state" = 'ready' AND EXISTS (
     SELECT 1 FROM "chat" hc JOIN "thing" ht ON ht."id" = hc."id"
      WHERE hc."id" = f."chatId" AND hc."personal" AND NOT ht."personalOrigin" AND ht."deletedAt" IS NULL AND ${readsTranscript('hc', 'ht', '$1', '$2')}
        AND t."createdAt" > coalesce((SELECT hm."createdAt" FROM "chat_message" hm WHERE hm."chatId" = hc."id" AND hm."seq" < ${historyFrom('hc', '$1')} ORDER BY hm."seq" DESC LIMIT 1), '-infinity')))`;
+
+  /** Готовый файл агента виден вместе с ответом (6.67, Т16.64). */
+  const WITH_ANSWER = `(t."deletedAt" IS NULL AND ${readsAnswerOf('t', '$1', '$2')})`;
 
   /** Строки файлов, которые человек видит; open — открывает целиком. $1 — человек, $2 — Мастер ли он, $3 — id. */
   async function rows(q: pg.Pool | pg.PoolClient, viewerId: string, ids: readonly string[], lock = false): Promise<FileRow[]> {
@@ -319,17 +333,23 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     const r = await q.query<FileRow>(
       `SELECT t."id", t."title", t."authorId", f."source", f."sizeBytes", f."mime", f."state", t."personalOrigin" AS "personal",
               t."createdAt", f."sealedKey", ${sealedName('t', 'f')} AS "nameSealed", f."plainKey", ${opens('t', '$1', '$2')} AS "open",
-              (${opens('t', '$1', '$2')} OR ${WITH_CHAT}) AS "reads", (f."originAnswer" = 'ask' AND t."authorId" = $1) IS TRUE AS "ask",
+              (${opens('t', '$1', '$2')} OR ${WITH_CHAT} OR ${WITH_ANSWER}) AS "reads", ${titleVisible('t')} AS "named", f."answerId",
+              (SELECT am."chatId" FROM "chat_message" am WHERE am."id" = f."answerId") AS "answerChatId", (f."originAnswer" = 'ask' AND t."authorId" = $1) IS TRUE AS "ask",
               (t."authorId" = $1 AND (${sharedPersonal('t', 'f')} OR t."titleOpen")) AS "canMakePersonal",
               (t."authorId" = $1 AND f."sealedKey" IS NOT NULL AND ${titleVisible('t')}) AS "titleForAll",
               (SELECT ct."id" FROM "thing" ct WHERE ct."id" = f."chatId" AND ${opens('ct', '$1', '$2')}) AS "chatId",
               (t."authorId" = $1 AND f."state" = 'quarantined' AND t."deletedAt" IS NULL) AS "caught"
          FROM "file" f JOIN "thing" t ON t."id" = f."id"
-        WHERE f."id" = ANY($3::uuid[]) AND (${opens('t', '$1', '$2')} OR ${WITH_CHAT} OR ${titleVisible('t')}
+        WHERE f."id" = ANY($3::uuid[]) AND (${opens('t', '$1', '$2')} OR ${WITH_CHAT} OR ${WITH_ANSWER} OR ${titleVisible('t')}
                 OR (t."authorId" = $1 AND f."state" = 'quarantined' AND t."deletedAt" IS NULL))${lock ? ' FOR UPDATE OF t' : ''}`,
       [viewerId, await isMaster(q, viewerId), known],
     );
-    return r.rows;
+    // Закрыт ответ — закрыт и файл под ним; раскрыл спросивший — открылся (Т16.64).
+    const below = r.rows.filter((x) => x.reads && !x.open && x.answerId !== null);
+    if (below.length === 0) return r.rows;
+    const shut = await closedToReader(q, viewerId, [...new Set(below.map((x) => x.answerChatId as string))]);
+    const closed = new Set(below.filter((x) => shut.get(x.answerChatId as string)?.has(x.answerId as string)).map((x) => x.id));
+    return r.rows.filter((x) => !closed.has(x.id) || x.named).map((x) => (closed.has(x.id) ? { ...x, reads: false } : x));
   }
 
   const toFile = (r: FileRow, name: string): StoredFile => ({
@@ -542,7 +562,13 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     },
 
     async pass(id) {
-      await pool.query(`UPDATE "file" SET "state" = 'ready', "checkedAt" = now() WHERE "id" = $1 AND "checkedAt" IS NULL AND "state" <> 'quarantined'`, [id]);
+      const r = await pool.query<{ chatId: string | null; messageId: string | null }>(
+        `UPDATE "file" f SET "state" = 'ready', "checkedAt" = now() WHERE f."id" = $1 AND f."checkedAt" IS NULL AND f."state" <> 'quarantined'
+         RETURNING f."answerId" AS "messageId", (SELECT m."chatId" FROM "chat_message" m WHERE m."id" = f."answerId") AS "chatId"`,
+        [id],
+      );
+      const { chatId = null, messageId = null } = r.rows[0] ?? {};
+      return chatId === null || messageId === null ? null : { chatId, messageId };
     },
 
     async lost(id) {

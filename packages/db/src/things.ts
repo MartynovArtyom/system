@@ -297,6 +297,18 @@ export function historyFrom(c: string, viewer: string): string {
 }
 
 /**
+ * Готовый файл агента (6.67, Т16.64) стоит под ответом, до которого человек читает переписку. Личный — никогда, и открытый через
+ * «поделиться» тоже: в предупреждении названы только человек и Мастер (5.26). Закрыт ли ему сам
+ * ответ, здесь не видно: это решает closedToReader, и отдающий файл обязан спросить его.
+ */
+export function readsAnswerOf(t: string, viewer: string, master: string): string {
+  return `(NOT ${t}."personalOrigin" AND EXISTS (
+    SELECT 1 FROM "file" af JOIN "chat_message" am ON am."id" = af."answerId" JOIN "chat" ac ON ac."id" = am."chatId" JOIN "thing" act ON act."id" = ac."id"
+     WHERE af."id" = ${t}."id" AND af."state" = 'ready' AND af."sealedKey" IS NULL AND am."replacedBy" IS NULL AND act."deletedAt" IS NULL AND ${readsTranscript('ac', 'act', viewer, master)}
+       AND am."seq" >= ${historyFrom('ac', viewer)}))`;
+}
+
+/**
  * Кто вправе дать доступ к вещи по запросу и забрать его (Т11.34): автор, Мастер и человек, чья роль открывает вещь по
  * категории и вправе присваивать категории, — то же чтение «роли с правом на категорию», что у «делиться» в 5.1
  * (решение #253 7945596812, п. 1). Личное по происхождению и системное не выдаёт никто.

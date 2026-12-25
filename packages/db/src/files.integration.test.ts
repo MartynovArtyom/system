@@ -350,7 +350,7 @@ describe.skipIf(url === '')('файлы на настоящих PostgreSQL и Op
     const messageId = '00000000-0000-4000-8000-0000000000bb';
     const read = async (who: Person, chatId: string, id: string) => memory.openFile({ actor: who, agentId, chatId, messageId }, id);
     journal.records.length = 0;
-    expect(await read(alice, shared, open.id)).toEqual({ file: { id: open.id, mime: 'text/plain', sizeBytes: 12 }, key: null });
+    expect(await read(alice, shared, open.id)).toEqual({ file: { id: open.id, name: `${SECRET}.txt`, mime: 'text/plain', sizeBytes: 12 }, key: null });
     expect(journal.records).toEqual([
       expect.objectContaining({
         action: 'memory.read',
