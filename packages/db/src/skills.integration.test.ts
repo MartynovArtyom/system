@@ -4,7 +4,7 @@
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { openDatabase, SKILL_LIMITS, type Database, type Journal, type Notifications, type Roles, type Skill, type Skills, type Things } from './index.js';
+import { openDatabase, SKILL_LIMITS, type Chats, type Database, type Journal, type Notifications, type PersonSkills, type Roles, type Skill, type Skills, type SkillTaker, type SkillUse, type SkillWay, type Things } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 import { freeName, MAX_TITLE, nameKey } from './things.js';
 
@@ -530,12 +530,12 @@ describe.skipIf(url === '')('скиллы на настоящем PostgreSQL', {
     expect((await good(skills.versions(ann, s.id))).items.map((v) => v.number)).toEqual([3, 2, 1]);
   });
 
-  it('Т10.19: пометка — у того, кто открывал, после чужой правки; «видел» её снимает, назад не идёт', async () => {
+  it('Т10.19, Т10.43: пометка — у всех, кому скилл открыт, и у не открывавших, после чужой правки; «видел» её снимает, назад не идёт', async () => {
     const s = await make(ann, 'Отчёт');
     expect([await flag(ann, s.id), await flag(bob, s.id)]).toEqual([[false, 1], [false, null]]);
     await good(skills.seen(bob, s.id, 1));
     await good(skills.update(ann, s.id, { revision: 1, text: 'второй' }));
-    expect([await flag(ann, s.id), await flag(bob, s.id), await flag(sam, s.id)]).toEqual([[false, 2], [true, 1], [false, null]]);
+    expect([await flag(ann, s.id), await flag(bob, s.id), await flag(sam, s.id)]).toEqual([[false, 2], [true, 1], [true, 1]]);
     await good(skills.seen(bob, s.id, 99));
     await good(skills.seen(bob, s.id, 1));
     expect(await flag(bob, s.id)).toEqual([false, 2]);
@@ -550,18 +550,161 @@ describe.skipIf(url === '')('скиллы на настоящем PostgreSQL', {
     expect(await flag(ann, s.id)).toEqual([false, 4]);
   });
 
-  it('Т10.31, Т14.06: уведомление — кто открывал и открывает сейчас, кроме правящего; не чаще раза в час', async () => {
-    const s = await make(ann, 'Отчёт');
-    for (const p of [bob, sam, eve]) await good(things.share(ann, s.id, p.id));
-    for (const p of [bob, eve]) await good(skills.seen(p, s.id, 1));
-    await good(things.unshare(ann, s.id, eve.id));
-    await good(skills.update(ann, s.id, { revision: 1, text: 'второй' }));
-    expect([await told(bob, s.id), await told(sam, s.id), await told(eve, s.id), await told(ann, s.id)]).toEqual([[[2, ann.email]], [], [], []]);
-    await good(skills.update(master, s.id, { revision: 2, text: 'третий' }));
-    expect([await told(bob, s.id), await told(ann, s.id)]).toEqual([[[2, ann.email]], [[3, master.email]]]);
-    await admin.query(`UPDATE "notification" SET "createdAt" = "createdAt" - interval '61 minutes'`);
-    await good(skills.restore(ann, s.id, 1, 3));
-    expect(await told(bob, s.id)).toEqual([[4, ann.email], [2, ann.email]]);
+  describe('кому пометка и уведомление «скилл обновлён» (6.71; Т10.41, Т10.43, Т14.06)', () => {
+    let chats: Chats;
+    let own: PersonSkills;
+    let use: SkillUse;
+    beforeAll(() => {
+      chats = db.openChats(journal);
+      own = db.openPersonSkills(journal);
+      use = db.openSkillUse(journal);
+    });
+    beforeEach(async () => {
+      await admin.query('DELETE FROM "person_skill"');
+    });
+    const chat = async (who: Person, ...readers: Person[]): Promise<string> => {
+      // Переписка личного закрыта ключом, а он здесь ни при чём.
+      const id = (await good(chats.createChat(who, { title: 'Рабочий', personal: false }))).id;
+      for (const p of readers) await admin.query('INSERT INTO "thing_access" ("thingId", "userId") VALUES ($1, $2)', [id, p.id]);
+      return id;
+    };
+    /** Вопрос человека и ответ агента в чате owner. */
+    const answer = async (owner: Person, chatId: string): Promise<SkillTaker> => {
+      await good(chats.appendMessage(owner, chatId, { role: 'person', parts: [{ type: 'text', text: 'вопрос' }] }));
+      const m = await good(chats.appendMessage(owner, chatId, { role: 'agent', status: 'streaming', parts: [] }));
+      return { actor: owner, agentId: 'agent-1', chatId, messageId: m.id };
+    };
+    const take = async (who: Person, skillId: string, how: SkillWay = 'chosen', chatId?: string): Promise<string> => {
+      const at = await answer(who, chatId ?? (await chat(who)));
+      if (how === 'named') expect((await use.place(at, [], [skillId])).named).toHaveLength(1);
+      else expect(await use.take(at, { id: skillId, how, maxChars: 1000 })).toMatchObject({ ok: true });
+      return at.chatId;
+    };
+    let turn = 0;
+    /** Правка скилла: кому пришла весть о ней. */
+    const toldAfter = async (id: string, who: Person = ann): Promise<string[]> => {
+      await admin.query('DELETE FROM "notification"');
+      const { rows } = await admin.query<{ revision: number }>('SELECT "revision" FROM "skill" WHERE "id" = $1', [id]);
+      await good(skills.update(who, id, { revision: rows[0]?.revision ?? 0, text: `правка ${(turn += 1)}` }));
+      const { rows: sent } = await admin.query<{ email: string }>(`SELECT u."email" FROM "notification" n JOIN "user" u ON u."id" = n."recipientId" WHERE n."code" = 'skill.updated' ORDER BY u."email"`);
+      return sent.map((x) => x.email);
+    };
+    const ok = (r: { readonly ok: boolean }): void => expect(r).toMatchObject({ ok: true });
+
+    it('уведомление — тому, кто пользуется, и не чаще раза в час; кто только открывал, у кого доступ забрали и кто правил сам — не получает', async () => {
+      const s = await make(ann, 'Отчёт');
+      for (const p of [bob, sam, eve]) await good(things.share(ann, s.id, p.id));
+      await good(skills.seen(sam, s.id, 1));
+      for (const p of [ann, bob, eve]) ok(await own.mark(p, s.id));
+      await good(things.unshare(ann, s.id, eve.id));
+      await good(skills.update(ann, s.id, { revision: 1, text: 'второй' }));
+      expect([await told(bob, s.id), await told(sam, s.id), await told(eve, s.id), await told(ann, s.id)]).toEqual([[[2, ann.email]], [], [], []]);
+      await good(skills.update(ann, s.id, { revision: 2, text: 'третий' }));
+      expect(await told(bob, s.id)).toEqual([[2, ann.email]]);
+      expect(await flag(bob, s.id)).toEqual([true, 1]);
+      await admin.query(`UPDATE "notification" SET "createdAt" = "createdAt" - interval '61 minutes'`);
+      await good(skills.restore(ann, s.id, 1, 3));
+      expect(await told(bob, s.id)).toEqual([[4, ann.email], [2, ann.email]]);
+      // Доступ вернули: отметка «всегда» осталась, следующая правка снова даёт весть.
+      await good(things.share(ann, s.id, eve.id));
+      expect(await told(eve, s.id)).toEqual([]);
+      expect(await toldAfter(s.id)).toEqual([bob.email, eve.email]);
+    });
+
+    it('«всегда» — и отключённый в одном чате; снял отметку — больше не пользуется', async () => {
+      const s = await make(ann, 'Всегда');
+      ok(await own.mark(bob, s.id));
+      ok(await own.skip(bob, await chat(bob), s.id));
+      expect(await toldAfter(s.id)).toEqual([bob.email]);
+      ok(await own.unmark(bob, s.id));
+      expect(await toldAfter(s.id)).toEqual([]);
+    });
+
+    it('«в этом агенте» — пока включён, не отключён, а чат человеку открыт и не в корзине', async () => {
+      const s = await make(ann, 'Здесь');
+      const [mine, shared] = [await chat(bob), await chat(ann, sam)];
+      ok(await own.turnOn(bob, mine, s.id));
+      ok(await own.turnOn(sam, shared, s.id));
+      expect(await toldAfter(s.id)).toEqual([bob.email, sam.email]);
+      ok(await own.skip(bob, mine, s.id));
+      await admin.query('DELETE FROM "thing_access" WHERE "thingId" = $1', [shared]);
+      expect(await toldAfter(s.id)).toEqual([]);
+      ok(await own.restore(bob, mine, s.id));
+      expect(await toldAfter(s.id)).toEqual([bob.email]);
+      await admin.query('UPDATE "thing" SET "deletedAt" = now() WHERE "id" = $1', [mine]);
+      expect(await toldAfter(s.id)).toEqual([]);
+    });
+
+    it('назвал у сообщения или брал агент — 35 дней от ответа; скилл процесса и режима не считается', async () => {
+      const s = await make(ann, 'Взятый');
+      await take(bob, s.id);
+      await take(sam, s.id, 'named');
+      expect(await toldAfter(s.id)).toEqual([bob.email, sam.email]);
+      const age = (days: number) => admin.query('UPDATE "answer_skill" SET "takenAt" = now() - make_interval(days => $1, mins => -1)', [days]);
+      await age(35);
+      expect(await toldAfter(s.id)).toEqual([bob.email, sam.email]);
+      await age(36);
+      expect(await toldAfter(s.id)).toEqual([]);
+      for (const how of ['prescribed', 'mode', 'here', 'always'] as const) await take(bob, s.id, how);
+      expect(await toldAfter(s.id)).toEqual([]);
+    });
+
+    it('снял взятый агентом в этом чате — этот чат не считается, другой считается; названный считается и там, где снят', async () => {
+      const s = await make(ann, 'Снятый');
+      const c = await take(bob, s.id);
+      ok(await own.skip(bob, c, s.id));
+      expect(await toldAfter(s.id)).toEqual([]);
+      await take(bob, s.id, 'named', c);
+      expect(await toldAfter(s.id)).toEqual([bob.email]);
+      await admin.query('DELETE FROM "answer_skill" WHERE "named"');
+      await take(bob, s.id);
+      expect(await toldAfter(s.id)).toEqual([bob.email]);
+    });
+
+    it('ответ другому в общем чате соседа пользующимся не делает', async () => {
+      const s = await make(ann, 'Соседский');
+      await take(bob, s.id, 'chosen', await chat(bob, sam));
+      expect(await toldAfter(s.id)).toEqual([bob.email]);
+    });
+
+    it('автору — о каждой чужой правке, пользуется он или нет; о своей — нет', async () => {
+      const s = await make(ann, 'Авторский');
+      expect(await toldAfter(s.id, master)).toEqual([ann.email]);
+      expect(await flag(ann, s.id)).toEqual([true, 1]);
+      ok(await own.mark(ann, s.id));
+      expect(await toldAfter(s.id)).toEqual([]);
+    });
+
+    it('пометка не открывавшему — с версии, которую застал; доступ забрали и вернули — без правок за это время (Т10.41)', async () => {
+      const s = await make(ann, 'Поздний');
+      await toldAfter(s.id);
+      await good(things.share(ann, s.id, eve.id));
+      expect(await flag(eve, s.id)).toEqual([false, null]);
+      await toldAfter(s.id);
+      expect(await flag(eve, s.id)).toEqual([true, 2]);
+      await good(skills.seen(eve, s.id, 3));
+      await good(things.unshare(ann, s.id, eve.id));
+      await toldAfter(s.id);
+      await good(things.share(ann, s.id, eve.id));
+      expect(await flag(eve, s.id)).toEqual([false, 4]);
+      await toldAfter(s.id);
+      expect(await flag(eve, s.id)).toEqual([true, 4]);
+    });
+
+    it('Мастеру — если поделились по имени, открывал сам или пользуется; выключил потом — пометка стоит', async () => {
+      const [plain, shared, opened, used] = [await make(ann, 'А'), await make(ann, 'Б'), await make(ann, 'В'), await make(ann, 'Г')];
+      await good(things.share(ann, shared.id, master.id));
+      await good(skills.seen(master, opened.id, 1));
+      ok(await own.mark(master, used.id));
+      const got = [];
+      for (const s of [plain, shared, opened, used]) got.push([await toldAfter(s.id), await flag(master, s.id)]);
+      expect(got).toEqual([[[], [false, null]], [[], [true, 1]], [[], [true, 1]], [[master.email], [true, 1]]]);
+      ok(await own.unmark(master, used.id));
+      expect([await toldAfter(used.id), await flag(master, used.id)]).toEqual([[], [true, 1]]);
+      // Переименовал, не открыв: чужих правок, которых он не видел, это не скрывает.
+      await good(things.update(master, shared.id, { title: 'Б2' }));
+      expect(await flag(master, shared.id)).toEqual([true, 1]);
+    });
   });
 
   describe('личный скилл закрыт и Мастеру (6.70; Т07.57, Т10.39)', () => {

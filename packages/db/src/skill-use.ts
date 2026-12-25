@@ -2,9 +2,9 @@
 // какие скиллы агенту предложить, отдать текст взятого и записать это у ответа. Права — человека чата, на каждом обращении; прав
 // самому агенту скилл не добавляет. Нет, удалён или закрыт — один ответ. Личный — из пула спросившего, в любом его чате (Т07.12).
 import type pg from 'pg';
-import { ASKED_BY } from './chats.js';
+import { ASKED_BY, NOT_SKIPPED } from './answer-person.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
-import { inForce, isMaster, NOT_SKIPPED, ownRows, PERSON_SKILL_LIMITS, stopsOf, type SkillStop } from './person-skills.js';
+import { inForce, isMaster, ownRows, PERSON_SKILL_LIMITS, stopsOf, type SkillStop } from './person-skills.js';
 import { opens } from './things.js';
 
 export const SKILL_USE_LIMITS = {
