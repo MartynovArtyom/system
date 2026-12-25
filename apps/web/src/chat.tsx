@@ -41,6 +41,7 @@ import {
   type ClosedThing,
   type FilePart,
   type ModelSource,
+  type SkillStop,
   type SkillUsed,
   type LlmConnection,
   type ChatLimit,
@@ -82,6 +83,7 @@ import { signedOut, useNotifications, useVisible } from "./notifications-context
 import { ProposalCard } from "./proposal";
 import { navigate, replace, useSearch } from "./router";
 import { TaskPlan } from "./task-plan";
+import { SkillStops, usedAfter, withoutKey, type SkillCtx } from "./skill-always";
 import { SkillsUsed } from "./skills-used";
 
 export const COMP_PATH = "/cabinet/comp";
@@ -172,6 +174,8 @@ interface Msg {
   /** Записи памяти, использованные в ответе (3.13), и созданные в нём агенты (3.14) — экран 3.23. */
   memoryUsed?: { ref: string; title: string }[];
   skillsUsed?: SkillUsed[];
+  /** Предписанные скиллы, без которых дан ответ (6.57): приходят только в истории. */
+  skillStop?: SkillStop[];
   agentsCreated?: { id: string; name: string }[];
   /** Ответ оборван у поставщика (3.27). */
   cut?: AnswerCut;
@@ -213,6 +217,7 @@ const openMsg = (m: ChatMessage): Msg => ({
   provider: m.provider,
   ...(m.memoryUsed ? { memoryUsed: m.memoryUsed } : {}),
   ...(m.skillsUsed ? { skillsUsed: m.skillsUsed } : {}),
+  ...(m.skillStop ? { skillStop: m.skillStop } : {}),
   ...(m.agentsCreated ? { agentsCreated: m.agentsCreated } : {}),
   ...(m.event ? { event: m.event } : {}),
   ...(m.limit ? { limit: m.limit } : {}),
@@ -812,6 +817,7 @@ function ChatPane({
             ...m,
             ...(fresh.memoryUsed ? { memoryUsed: fresh.memoryUsed } : {}),
             ...(fresh.skillsUsed ? { skillsUsed: fresh.skillsUsed } : {}),
+            ...(fresh.skillStop ? { skillStop: fresh.skillStop } : {}),
             ...(fresh.agentsCreated ? { agentsCreated: fresh.agentsCreated } : {}),
             ...(fresh.proposals ? { proposals: fresh.proposals } : {}),
             ...(fresh.forOthers ? { forOthers: fresh.forOthers } : {}),
@@ -860,6 +866,14 @@ function ChatPane({
     },
     [id, patch],
   );
+
+  const rereadChat = useCallback((): Promise<void> => getChat(id).then(applyChat, (err: unknown) => void signedOut(err)), [id, applyChat]);
+  /** Скилл могли закрыть, пока писался ответ: причина над полем берётся у сервера заново. */
+  const stopsKnown = useRef(false);
+  stopsKnown.current = chat?.skillStops !== undefined;
+  const refreshStops = useCallback(async (): Promise<void> => {
+    if (stopsKnown.current) await rereadChat();
+  }, [rereadChat]);
 
   /** Догрузить ответы после этого сообщения: их начинает не отправка, а сам агент. */
   const goOn = useRef<(seq: number) => Promise<void>>(() => Promise.resolve());
@@ -937,11 +951,12 @@ function ChatPane({
         planRevision.current = undefined;
         setPlanTick((n) => n + 1);
         await reread(msgId, seq);
+        await refreshStops();
         // Агент пошёл к следующему пункту плана сам (6.62, Т07.49): его ответ встаёт ниже и показывается дальше.
         if (next !== null) await goOn.current(seq);
       })();
     },
-    [id, patch, onActivity, reread],
+    [id, patch, onActivity, reread, refreshStops],
   );
 
   // Загрузка чата и последней страницы истории; идущий ответ продолжает показываться (Т05.05).
@@ -1435,6 +1450,22 @@ function ChatPane({
     );
   }
 
+  const skillCtx: SkillCtx | null = readOnly
+    ? null
+    : {
+        chatId: id,
+        onChange: (change, ref) => {
+          // Под ответом известен id, у причины остановки — key: второй кнопки у того же скилла не остаётся.
+          setMsgs((prev) =>
+            prev.map((m) => ({
+              ...m,
+              ...(m.skillsUsed ? { skillsUsed: usedAfter(m.skillsUsed, change, ref.id) } : {}),
+              ...(m.skillStop && ref.key !== undefined ? { skillStop: m.skillStop.map((s) => (s.key === ref.key ? withoutKey(s) : s)) } : {}),
+            })),
+          );
+          void refreshStops();
+        },
+      };
   return (
     <section
       className="comp-main chat"
@@ -1448,7 +1479,7 @@ function ChatPane({
           key={chat.id}
           chat={chat}
           onChanged={() => {
-            getChat(id).then(applyChat, (err: unknown) => void signedOut(err));
+            void rereadChat();
             // Сменился круг читателей: пометки «закрыт части читателей» под прежними ответами — тоже.
             rereadShown().catch((err: unknown) => void signedOut(err));
           }}
@@ -1462,7 +1493,8 @@ function ChatPane({
           open={pickerOpen}
           setOpen={setPickerOpen}
           onChat={(c) => {
-            applyChat(c);
+            // В ответе на смену модели причин остановки нет: прежние остаются.
+            applyChat({ ...chat, ...c });
             setSendError(null);
             setBanner(null);
           }}
@@ -1518,6 +1550,7 @@ function ChatPane({
             onFiles={rereadFiles}
             foreign={readOnly}
             onAccessChanged={(scope) => rereadAccess(m, scope)}
+            skills={skillCtx}
             focus={m.id === focusId}
           />
         ))}
@@ -1545,6 +1578,7 @@ function ChatPane({
       {banner === "not-created" && (
         <NotCreatedNotice master={me.canOpenSystem} />
       )}
+      {!readOnly && chat?.skillStops && <SkillStops stops={chat.skillStops} ctx={skillCtx} now />}
       {sendError && (
         <p
           role="alert"
@@ -1700,6 +1734,7 @@ function MessageView({
   focus = false,
   fileNames,
   onFiles,
+  skills,
 }: {
   m: Msg;
   chatId: string;
@@ -1722,6 +1757,8 @@ function MessageView({
   fileNames: ReadonlyMap<string, string>;
   /** Перечитать файлы сообщения: спрашивать ли о них «личное или рабочее», знает сервер (5.24). */
   onFiles: (msgId: string, seq: number) => Promise<void>;
+  /** Где снимать скиллы (6.57); null — чужой чат. */
+  skills: SkillCtx | null;
 }): ReactNode {
   const { tr, lang, me } = useApp();
   const eventLine = m.event && (
@@ -1863,7 +1900,8 @@ function MessageView({
           ))}
         </p>
       )}
-      {agent && m.skillsUsed && <SkillsUsed used={m.skillsUsed} />}
+      {agent && m.skillStop && <SkillStops stops={m.skillStop} ctx={skills} now={false} />}
+      {agent && m.skillsUsed && <SkillsUsed used={m.skillsUsed} ctx={skills} />}
       {agent && m.memoryUsed && m.memoryUsed.length > 0 && (
         <p className="hint chat-memory" data-testid="chat-message-memory">
           {tr("chatMemoryUsed")}{" "}
