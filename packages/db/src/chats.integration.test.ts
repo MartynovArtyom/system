@@ -19,6 +19,7 @@ import {
   type Database,
   type MessagePart,
   type PersonalKeys,
+  WAITING_LIMITS,
 } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 
@@ -856,6 +857,89 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
     expect(await memory.getSummary(alice, chatId)).toMatchObject({ ok: true, value: { uptoSeq: 2 } });
     const prior = await chats.replacedAnswers(alice, chatId, r.value.person.id);
     expect(prior.ok ? prior.value.map((m) => m.id) : prior.error).toEqual([second]);
+  });
+
+  it('ждущие сообщения (6.63, Т05.45): до ухода их нет в чате и чужому не видно; уходят разом с теми же id; пределы; в личном — шифротекст', async () => {
+    const c = await chats.createChat(alice);
+    if (!c.ok) throw new Error(c.error);
+    const chatId = c.value.id;
+    const part = (text: string) => [{ type: 'text', text }];
+    const keep = async (text: string, who = alice): Promise<string> => {
+      const r = await chats.addWaiting(who, chatId, part(text));
+      if (!r.ok) throw new Error(r.error);
+      return r.value.id;
+    };
+    const list = async (who = alice) => {
+      const r = await chats.listWaiting(who, chatId);
+      return r.ok ? r.value.map((m) => [m.id, m.parts.map((p) => (p.type === 'text' ? p.text : p.type)).join(''), m.problem]) : r.error;
+    };
+    const feed = async () => {
+      const r = await chats.readMessages(alice, chatId);
+      if (!r.ok) throw new Error(r.error);
+      return r.value.messages.map((m) => [m.seq, m.id, m.role, m.parts.map((p) => (p.type === 'text' ? p.text : p.type)).join('')]).reverse();
+    };
+    const mine = async () => (await chats.waitingPeople()).filter((w) => w.chatId === chatId);
+    const stream = { role: 'agent', status: 'streaming', parts: [] };
+    await chats.appendMessage(alice, chatId, { role: 'person', parts: part('вопрос') });
+    const [a, b, d] = [await keep(`первое ${MARKER}`), await keep('второе'), await keep('третье')];
+    expect(await feed()).toHaveLength(1);
+    expect(await list()).toEqual([[a, `первое ${MARKER}`, null], [b, 'второе', null], [d, 'третье', null]]);
+    const raw = await admin.query<{ t: string }>(`SELECT row_to_json(x)::text || convert_from("sealed", 'UTF8') AS t FROM "chat_waiting" x`);
+    expect(raw.rows).toHaveLength(3);
+    expect(raw.rows.map((x) => x.t).join()).not.toContain(MARKER);
+    // Чужой: ни прочитать, ни убрать, ни отправить, ни положить своё.
+    for (const who of [bob, master]) {
+      expect(await list(who)).toBe('not-found');
+      expect(await chats.removeWaiting(who, chatId, a)).toEqual({ ok: false, error: 'not-found' });
+      expect(await chats.addWaiting(who, chatId, part('x'))).toEqual({ ok: false, error: 'not-found' });
+      expect(await chats.sendWaiting(who, chatId, { ids: [a], agent: stream })).toEqual({ ok: false, error: 'not-found' });
+    }
+    expect(await mine()).toEqual([{ chatId, person: { id: alice.id, email: alice.email } }]);
+
+    expect(await chats.removeWaiting(alice, chatId, b)).toMatchObject({ ok: true, value: { id: b, parts: part('второе') } });
+    expect(await chats.removeWaiting(alice, chatId, b)).toEqual({ ok: false, error: 'not-found' });
+    // Собрали на снятое — ничего не записано.
+    expect(await chats.sendWaiting(alice, chatId, { ids: [a, b, d], agent: stream })).toEqual({ ok: false, error: 'waiting-changed' });
+    expect(await feed()).toHaveLength(1);
+
+    const first = await chats.sendWaiting(alice, chatId, { ids: [a, d], agent: stream });
+    if (!first.ok) throw new Error(first.error);
+    expect(first.value).toEqual({ person: { id: d, seq: 3 }, agent: { id: expect.any(String), seq: 4 } });
+    expect((await feed()).slice(1)).toEqual([[2, a, 'person', `первое ${MARKER}`], [3, d, 'person', 'третье'], [4, first.value.agent.id, 'agent', '']]);
+    expect([await list(), await mine()]).toEqual([[], []]);
+    // Ушло один раз, сколько ни повторяй.
+    expect(await chats.sendWaiting(alice, chatId, { ids: [a, d], agent: stream })).toEqual({ ok: false, error: 'waiting-changed' });
+    expect(await chats.getMessage(alice, chatId, a)).toMatchObject({ ok: true, value: { authorId: alice.id, status: 'done' } });
+
+    // Вместе со следующим сообщением: последнее — новое. С причиной само не уходит.
+    const e = await keep('ждало');
+    await chats.setWaitingProblem(alice, chatId, 'no-model');
+    expect([await list(), await mine()]).toEqual([[[e, 'ждало', 'no-model']], []]);
+    const more = await chats.sendWaiting(alice, chatId, { ids: [e], person: { role: 'person', parts: part('новое') }, agent: stream });
+    if (!more.ok) throw new Error(more.error);
+    expect((await feed()).slice(4).map((m) => m[3])).toEqual(['ждало', 'новое', '']);
+    expect(more.value.person.seq).toBe(6);
+
+    // Вещь, о которой писали (5.10): хранится; удалили её — сообщение ждёт дальше без неё.
+    const thing = await chats.createChat(alice);
+    if (!thing.ok) throw new Error(thing.error);
+    const about = await chats.addWaiting(alice, chatId, part('о ней'), thing.value.id);
+    if (!about.ok) throw new Error(about.error);
+    const aboutOf = async () => ((r) => (r.ok ? r.value.map((m) => m.aboutId) : r.error))(await chats.listWaiting(alice, chatId));
+    expect(await aboutOf()).toEqual([thing.value.id]);
+    await admin.query('DELETE FROM "chat" WHERE "id" = $1', [thing.value.id]);
+    await admin.query('DELETE FROM "thing" WHERE "id" = $1', [thing.value.id]);
+    expect(await aboutOf()).toEqual([null]);
+    await chats.removeWaiting(alice, chatId, about.value.id);
+
+    // Пределы: знаки на все вместе; одиннадцатое.
+    await keep('x'.repeat(WAITING_LIMITS.chars - 5));
+    expect(await chats.addWaiting(alice, chatId, part('123456'))).toEqual({ ok: false, error: 'too-many-waiting' });
+    const many = await Promise.all(Array.from({ length: 12 }, () => chats.addWaiting(alice, chatId, [{ type: 'file', fileId: alice.id, name: 'a', mime: 'text/plain', sizeBytes: 1 }])));
+    expect(many.filter((r) => r.ok)).toHaveLength(WAITING_LIMITS.count - 1);
+    // Чат удалён — ждущих нет.
+    await admin.query('DELETE FROM "chat" WHERE "id" = $1', [chatId]);
+    expect((await admin.query('SELECT 1 FROM "chat_waiting" WHERE "chatId" = $1', [chatId])).rowCount).toBe(0);
   });
 
   it('агенты 3.14: хранилище заперто — агента с подсказкой не создать (ничего не записано), подсказку не прочитать; список работает', async () => {

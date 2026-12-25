@@ -42,6 +42,8 @@ import {
   type MessageRef,
   type MessageStatus,
   type NewMessage,
+  WAITING_LIMITS,
+  type WaitingMessage,
   type ModelProvider,
   type SourceVia,
   mergeRead,
@@ -481,6 +483,10 @@ interface Run {
   readonly agentPrompt: string | null;
   /** Сообщение человека, на которое идёт ответ: из него слова в узле задачи (6.43). */
   readonly personMessageId: string;
+  /** Ждавшие сообщения, ушедшие вместе с ним (6.63): ответ один на все. */
+  readonly earlier: readonly string[];
+  /** Ждавшие сообщения уходят вслед за этим ответом: кончилось — известно, есть ли следующий (6.63). */
+  leaving: Promise<void> | null;
   /** Слова человека, на которые дан ответ: по ним подбирается память (6.59). */
   readonly asked: string;
   /** Ответ на сообщение, отправленное взамен прежнего (6.48). */
@@ -711,6 +717,8 @@ export interface ChatRoutes {
   (req: IncomingMessage, res: ServerResponse, path: string, method: string): Promise<void>;
   /** Для тестов и остановки сервера: дождаться окончания всех идущих ответов. */
   idle(): Promise<void>;
+  /** После старта: отправить сообщения, которые ждали, когда сервер остановился (6.63). */
+  resumeWaiting(): Promise<void>;
   /** Задание очереди (3.25): пересказать прежние чаты человека — те, где после since никто не писал (3.29). */
   summarizePrevious(actor: ChatActor, since: Date, signal: AbortSignal): Promise<void>;
   /** У людей изменились права (5.35): страницы, где из-за этого что-то закрылось, перечитают ленту. ids — у каких вещей; null — неизвестно. */
@@ -751,6 +759,8 @@ const UPDATES_RE = new RegExp(`^${CHATS_API}/${ID}/messages/${ID}/updates$`);
 const NEWS_RE = new RegExp(`^${CHATS_API}/${ID}/news$`);
 const OPEN_RE = new RegExp(`^${CHATS_API}/${ID}/messages/${ID}/open$`);
 const STOP_RE = new RegExp(`^${CHATS_API}/${ID}/stop$`);
+const WAITING_SEND_RE = new RegExp(`^${CHATS_API}/${ID}/waiting/send$`);
+const WAITING_RE = new RegExp(`^${CHATS_API}/${ID}/waiting/${ID}$`);
 const MODEL_RE = new RegExp(`^${CHATS_API}/${ID}/model$`);
 const TASKS_RE = new RegExp(`^${CHATS_API}/${ID}/tasks$`);
 const TASK_RE = new RegExp(`^${CHATS_API}/${ID}/tasks/([1-9]\\d{0,8})$`);
@@ -780,6 +790,8 @@ interface AnswerInput {
   readonly attempts?: readonly ChatMessage[];
   /** Вещь, о которой пишет человек (5.10). */
   readonly about: AboutThing | null;
+  /** Ждавшие сообщения (6.63), на которые этот же ответ: их слова уже в text. */
+  readonly earlier?: readonly string[];
   /** Агент продолжает план сам (6.59): ответ, вслед за которым, и слова Системы вместо нового сообщения. */
   readonly goOn?: { readonly after: Run; readonly note: string };
 }
@@ -869,11 +881,36 @@ const proposalJson = (p: Proposal) => ({
 
 const codeOf = (err: unknown): unknown => (err as { code?: unknown } | null)?.code;
 
+/** Почему ждущее сообщение не ушло (6.63): слова отказа обычной отправки, договор #367; прочее — unavailable. */
+const WAITING_PROBLEMS: ReadonlySet<unknown> = new Set(['no-model', 'no-connection', 'no-price', 'limit-reached', 'personal-closed', 'keys-unavailable']);
+
+function waitingProblem(err: unknown): string {
+  let known: unknown = err;
+  try {
+    seamThrown(err);
+  } catch (e) {
+    known = e;
+  }
+  const code = known instanceof HttpError ? known.body['error'] : undefined;
+  return WAITING_PROBLEMS.has(code) ? String(code) : 'unavailable';
+}
+
 /** Личное сейчас не открыть: заперто, не создано или хранилище не отвечает. */
 const VAULT_CODES: ReadonlySet<unknown> = new Set([PERSONAL_CLOSED, PERSONAL_ABSENT, KEYS_UNAVAILABLE]);
 
 function allow(method: string, allowed: readonly string[]): void {
   if (!allowed.includes(method)) throw new HttpError(405, { error: 'method' }, { Allow: allowed.join(', ') });
+}
+
+/** Дождаться, но не дольше ms. */
+async function within(p: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([p, new Promise<void>((r) => (timer = setTimeout(r, ms)))]);
+  clearTimeout(timer);
+}
+
+function notFound(): never {
+  throw new HttpError(404, NOT_FOUND);
 }
 
 function badRequest(field: string): never {
@@ -991,6 +1028,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   const waitingOf = new Map<string, number>();
   /** Человек → сколько его страниц ждут нового (5.35). */
   const newsOf = new Map<string, number>();
+  /** Чаты, где есть кому уйти, когда агент закончит (6.63); стоящие с причиной сюда не входят. */
+  const waitingChats = new Set<string>();
+  /** Сколько раз менялась очередь: чата — для ухода, человека в чате (ключ — чат и человек) — для его экрана. */
+  const waitingChanges = new Map<string, number>();
   const active = new Set<Promise<void>>();
   /** Чат → идущий пересказ (3.25, Т05.24): на чат один за раз. Сервер у установки один, после перезапуска запросов нет. */
   const summarizing = new Map<string, Summarizing>();
@@ -1207,6 +1248,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     void run.spent.then(() => unspent.delete(run));
     if (busyChats.get(run.chatId) === run.messageId) busyChats.delete(run.chatId);
     inc(runningOf, run.owner.id, -1);
+    // Без await после освобождения: между ответом и ждущими не вклиниться (6.63).
+    leave(run.chatId);
     notify(run);
   }
 
@@ -1435,7 +1478,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         } else {
           try {
             const r = await runTask(
-              { tasks: options.tasks, actor: run.owner, chatId: run.chatId, answerId: run.messageId, messageId: run.personMessageId, sight: run.tasks, reading: run.reading, escape: escaperOf(run.target), hide: hidePlace(run.closed, run.recalled) },
+              { tasks: options.tasks, actor: run.owner, chatId: run.chatId, answerId: run.messageId, messageId: run.personMessageId, earlier: run.earlier, sight: run.tasks, reading: run.reading, escape: escaperOf(run.target), hide: hidePlace(run.closed, run.recalled) },
               call.args,
             );
             // Записанное в задаче прежними ответами (Т05.50) — до того, как оно уйдёт модели; не записалось — модель его не получит.
@@ -1832,7 +1875,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
    * встаёт, а этот ответ цел.
    */
   async function goOn(run: Run): Promise<void> {
-    if (run.nextItem === null || run.cut !== null || run.skillStop.length > 0 || run.yields || endsWithQuestion(run.text) || run.status !== 'streaming') return;
+    if (run.nextItem === null || run.cut !== null || run.skillStop.length > 0 || run.yields || waitingChats.has(run.chatId) || endsWithQuestion(run.text) || run.status !== 'streaming') return;
     const s = store();
     try {
       const chat = ok(await s.getChat(run.owner, run.chatId));
@@ -1842,7 +1885,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       if (!picked.ok || !modelHasTools(picked.target.provider, picked.target.model)) return;
       const agentPrompt = agent?.hasPrompt ? ok(await s.agentPrompt(run.owner, agent.id)) : null;
       const call = await models().open(run.owner, picked.target);
-      if (run.yields || (run.status as MessageStatus) !== 'streaming') return;
+      if (run.yields || waitingChats.has(run.chatId) || (run.status as MessageStatus) !== 'streaming') return;
       const { connectionId, provider, model } = picked.target;
       const next = ok(await s.appendMessage(run.owner, run.chatId, { role: 'agent', status: 'streaming', parts: [], responder: { connectionId, provider, model }, continued: true }));
       if ((run.status as MessageStatus) !== 'streaming') {
@@ -1853,7 +1896,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       }
       run.nextId = next.id;
       inc(runningOf, run.owner.id, 1);
-      startAnswer(run.owner, picked.target, call, agentPrompt, next.id, run.personMessageId, { chat, text: run.asked, files: [], page: [], more: false, about: null, goOn: { after: run, note: goOnNote(run.nextItem) } });
+      startAnswer(run.owner, picked.target, call, agentPrompt, next.id, run.personMessageId, { chat, text: run.asked, files: [], page: [], more: false, about: null, earlier: run.earlier, goOn: { after: run, note: goOnNote(run.nextItem) } });
       news.note(run.chatId, [next.id]);
     } catch (err) {
       console.error(`чат: следующий пункт плана не начат (${String(codeOf(err) ?? 'ошибка')})`);
@@ -2399,6 +2442,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const aboutId = body['about'] ?? undefined;
     if (aboutId !== undefined && typeof aboutId !== 'string') badRequest('about');
 
+    // Агент отвечает — сообщение подождёт на сервере (6.63, Т05.45). Без wait — busy, как раньше.
+    const wait = body['wait'] ?? false;
+    if (typeof wait !== 'boolean') badRequest('wait');
+
     const s = store();
     const chat = ok(await s.getChat(actor, chatId));
     // Чат открывает не только владелец (вещь с доступом), но писать и получать ответы — только владелец (карточка, п. 7).
@@ -2424,81 +2471,255 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     // Человек хочет сказать своё: агент закончит этот пункт и дальше сам не пойдёт (6.59); экран отправит, когда ответ закончится.
     const going = runs.get(busyChats.get(chat.id) ?? '');
     if (going !== undefined) going.yields = true;
+    // Отправка взамен не ждёт: её отказ — выше.
+    if (wait && busyChats.has(chat.id)) {
+      sendJson(res, 202, { waiting: await keepWaiting(actor, chat.id, personParts, about) });
+      return;
+    }
     await reserved(actor, chat.id, async (started) => {
       const old = replaces === undefined ? null : await replacing(actor, chat.id, replaces as string);
-      const agents = await s.listAgents(actor);
-      const agent = agents.find((a) => a.id === chat.agentId);
-      const picked = await models().pick(actor, chat, agent);
-      if (!picked.ok) throw new HttpError(409, { error: picked.error });
-      // Лимит трат подключения и цена модели — перед каждым запросом к модели (3.9, договор #214 7919982824, пп. 4–6).
-      let gate = await models().spend(actor, picked.target, new Date(now()));
-      if (gate.limit !== null && !gate.limit.reached && (await previousSpent(actor, picked.target))) {
-        gate = await models().spend(actor, picked.target, new Date(now()));
+      sendJson(res, 202, (await begin(actor, chat, { text, files: attached, parts: personParts, about }, old, started)) ?? notFound());
+    });
+  }
+
+  /**
+   * Сообщения человека — в чат, ответ на них — начать; место в чате уже занято. Ждавшие (6.63) уходят перед новым, все вместе: в чате
+   * они отдельные, модель читает их одним. said нет — уходят только ждавшие (уже некому — null); тогда отказ, и лимит тоже, оставляет их ждать.
+   */
+  async function begin(
+    actor: ChatActor,
+    chat: Chat,
+    said: { readonly text: string; readonly files: readonly FilePart[]; readonly parts: MessagePart[]; readonly about: AboutThing | null } | null,
+    old: Awaited<ReturnType<typeof replacing>> | null,
+    started: () => void,
+  ) {
+    const s = store();
+    const agents = await s.listAgents(actor);
+    const agent = agents.find((a) => a.id === chat.agentId);
+    const picked = await models().pick(actor, chat, agent);
+    if (!picked.ok) throw new HttpError(409, { error: picked.error });
+    // Лимит трат подключения и цена модели — перед каждым запросом к модели (3.9, договор #214 7919982824, пп. 4–6).
+    let gate = await models().spend(actor, picked.target, new Date(now()));
+    if (gate.limit !== null && !gate.limit.reached && (await previousSpent(actor, picked.target))) {
+      gate = await models().spend(actor, picked.target, new Date(now()));
+    }
+    // Модель без цены на подключении с лимитом: ничего не сохраняется, как no-model (3.4).
+    if (gate.limit !== null && !gate.priced) throw new HttpError(409, { error: 'no-price' });
+    const responder = { connectionId: picked.target.connectionId, provider: picked.target.provider, model: picked.target.model };
+    const person: NewMessage | null = said === null ? null : { role: 'person', status: 'done', parts: said.parts };
+    if (gate.limit !== null && gate.limit.reached && (old !== null || person === null)) {
+      // Слов человека терять нечего (6.48, 6.63): прежняя пара и ждущие остаются на месте, в чат ничего не пишется.
+      await tellLimit(actor, picked.target, gate);
+      throw new HttpError(409, { error: 'limit-reached', limit: { ...limitJson(gate.limit, gate.hidden), scope: gate.scope } });
+    }
+    if (gate.limit !== null && gate.limit.reached) {
+      // Лимит достигнут: оба сообщения сохраняются, у ответа — limit-reached; к поставщику ни одного запроса и к
+      // другому подключению Система сама не уходит (3.8). Продолжение — сама, когда лимит подняли, сняли или
+      // начался новый период.
+      const limit = limitSnapshot(gate);
+      // Человек получает отказ сразу в ответе — он прочитан; владельцу выданного ключа — событие (4.1).
+      const put = await putInChat(actor, chat.id, person, { role: 'agent', status: 'error', errorReason: 'limit-reached', parts: [], responder, seen: true, ...(limit ? { outcome: { limit } } : {}) });
+      if (put === null) return null;
+      news.note(chat.id, put.ids);
+      await tellLimit(actor, picked.target, gate);
+      return {
+        person: refJson(put.person),
+        agent: { ...refJson(put.agent), status: 'error', errorReason: 'limit-reached', provider: responder.provider, model: responder.model },
+        // Чей лимит — scope (3.10, договор #220, п. 5); общий лимит владельца у получателя — без сумм.
+        limit: { ...limitJson(gate.limit, gate.hidden), scope: gate.scope },
+      };
+    }
+    // Подсказка агента и ключ расшифровываются до сохранения: при запертом хранилище ничего не пишется (423).
+    const agentPrompt = agent?.hasPrompt ? ok(await s.agentPrompt(actor, agent.id)) : null;
+    const call = await models().open(actor, picked.target);
+    await previousSaved(chat.id);
+    // Что закрыто читателям, сейчас не узнать — ответ не начинается, и в чат ничего не пишется (5.27).
+    await options.memory?.forbidden(actor, chat.id).catch((err: unknown) => {
+      console.error(`чат: закрытое читателям не прочиталось (${String(codeOf(err) ?? 'ошибка')})`);
+      throw new HttpError(503, { error: 'unavailable' });
+    });
+    const page = ok(await s.readMessages(actor, chat.id, { limit: CHAT_LIMITS.historyMax }));
+    const reply: NewMessage = { role: 'agent', status: 'streaming', parts: [], responder };
+    let sent: { readonly person: MessageRef; readonly agent: MessageRef };
+    let input: AnswerInput;
+    let ids: (string | null)[];
+    if (old !== null && person !== null && said !== null) {
+      const { asked, from } = old;
+      const files = (list: readonly FilePart[]): string => JSON.stringify([...new Set(list.map((f) => f.fileId))].sort());
+      const edited = textOf(asked.parts).trim() !== said.text.trim() || files(filesOf(asked.parts)) !== files(said.files);
+      const put = await s.replaceLast(actor, chat.id, { answerId: old.answer.id, edited, person, agent: reply });
+      if (!put.ok && put.error === 'not-last') throw new HttpError(409, NOT_RETRYABLE);
+      sent = ok(put);
+      ids = [null, sent.person.id, sent.agent.id];
+      input = { chat, text: said.text, files: said.files, page: page.messages.filter((m) => m.seq < from), more: page.nextBefore !== null, about: said.about, attempts: old.attempts };
+    } else {
+      const put = await putInChat(actor, chat.id, person, reply);
+      if (put === null) return null;
+      sent = put;
+      ids = put.ids;
+      const texts = [...put.waited.map((m) => textOf(m.parts)), said?.text ?? ''].filter((t) => t.trim() !== '');
+      // Один файл в двух сообщениях модели нужен один раз.
+      const files = [...new Map([...put.waited.flatMap((m) => filesOf(m.parts)), ...(said?.files ?? [])].map((f) => [f.fileId, f])).values()];
+      input = { chat, text: texts.join('\n\n'), files, page: page.messages, more: page.nextBefore !== null, about: said?.about ?? (await waitedAbout(actor, chat.id, put.waited)), earlier: put.waited.map((m) => m.id).filter((id) => id !== put.person.id) };
+    }
+    startAnswer(actor, picked.target, call, agentPrompt, sent.agent.id, sent.person.id, input);
+    news.note(chat.id, ids);
+    started();
+    return { person: refJson(sent.person), agent: { ...refJson(sent.agent), status: 'streaming', provider: picked.target.provider, model: picked.target.model } };
+  }
+
+  const refJson = (m: MessageRef) => ({ id: m.id, seq: m.seq });
+
+  /** Записать в чат ждавшие сообщения человека, новое (если есть) и ответ; person — последнее из сообщений. Писать нечего — null. */
+  async function putInChat(actor: ChatActor, chatId: string, person: NewMessage | null, agent: NewMessage): Promise<{ person: MessageRef; agent: MessageRef; waited: readonly WaitingMessage[]; ids: string[] } | null> {
+    const s = store();
+    for (;;) {
+      const waited = ok(await s.listWaiting(actor, chatId));
+      if (waited.length === 0) {
+        // «Не отправлять» успели нажать на всех.
+        if (person === null) return null;
+        const [said, answer] = [ok(await s.appendMessage(actor, chatId, person)), ok(await s.appendMessage(actor, chatId, agent))];
+        return { person: said, agent: answer, waited, ids: [said.id, answer.id] };
       }
-      // Модель без цены на подключении с лимитом: ничего не сохраняется, как no-model (3.4).
-      if (gate.limit !== null && !gate.priced) throw new HttpError(409, { error: 'no-price' });
-      const responder = { connectionId: picked.target.connectionId, provider: picked.target.provider, model: picked.target.model };
-      if (gate.limit !== null && gate.limit.reached && old !== null) {
-        // Слов человека терять нечего (6.48): прежняя пара остаётся на месте, в чат ничего не пишется.
-        await tellLimit(actor, picked.target, gate);
-        throw new HttpError(409, { error: 'limit-reached', limit: { ...limitJson(gate.limit, gate.hidden), scope: gate.scope } });
-      }
-      if (gate.limit !== null && gate.limit.reached) {
-        // Лимит достигнут: оба сообщения сохраняются, у ответа — limit-reached; к поставщику ни одного запроса и к
-        // другому подключению Система сама не уходит (3.8). Продолжение — сама, когда лимит подняли, сняли или
-        // начался новый период.
-        const person = ok(await s.appendMessage(actor, chat.id, { role: 'person', status: 'done', parts: personParts }));
-        const limit = limitSnapshot(gate);
-        // Человек получает отказ сразу в ответе — он прочитан; владельцу выданного ключа — событие (4.1).
-        const agentMsg = ok(
-          await s.appendMessage(actor, chat.id, { role: 'agent', status: 'error', errorReason: 'limit-reached', parts: [], responder, seen: true, ...(limit ? { outcome: { limit } } : {}) }),
-        );
-        news.note(chat.id, [person.id, agentMsg.id]);
-        await tellLimit(actor, picked.target, gate);
-        sendJson(res, 202, {
-          person: { id: person.id, seq: person.seq },
-          agent: { id: agentMsg.id, seq: agentMsg.seq, status: 'error', errorReason: 'limit-reached', provider: responder.provider, model: responder.model },
-          // Чей лимит — scope (3.10, договор #220, п. 5); общий лимит владельца у получателя — без сумм.
-          limit: { ...limitJson(gate.limit, gate.hidden), scope: gate.scope },
-        });
+      const put = await s.sendWaiting(actor, chatId, { ids: waited.map((m) => m.id), ...(person === null ? {} : { person }), agent });
+      // Пока собирали, одно сняли: взять оставшиеся.
+      if (!put.ok && put.error === 'waiting-changed') continue;
+      const value = ok(put);
+      waitingChanged(chatId, actor.id);
+      return { ...value, waited, ids: [...new Set([...waited.map((m) => m.id), value.person.id, value.agent.id])] };
+    }
+  }
+
+  // ---- Сообщения, написанные, пока агент отвечает (6.63, Т05.45) ----
+
+  const changesOf = (key: string): number => waitingChanges.get(key) ?? 0;
+
+  /** Очередь человека изменилась: его экран узнаёт из «что нового». Другим участникам не сообщается ничего. */
+  function waitingChanged(chatId: string, personId: string): void {
+    inc(waitingChanges, chatId, 1);
+    inc(waitingChanges, `${chatId} ${personId}`, 1);
+    const run = runs.get(busyChats.get(chatId) ?? '');
+    if (run?.owner.id === personId) notify(run);
+  }
+
+  async function keepWaiting(actor: ChatActor, chatId: string, parts: MessagePart[], about: AboutThing | null): Promise<{ id: string; createdAt: string }> {
+    // До записи: ответ, который закончится сейчас, уже будет знать, что его ждут.
+    waitingChats.add(chatId);
+    const kept = await store().addWaiting(actor, chatId, parts, about?.id ?? null);
+    if (!kept.ok && kept.error === 'too-many-waiting') throw new HttpError(409, { error: 'too-many-waiting', limit: WAITING_LIMITS });
+    const { id, createdAt } = ok(kept);
+    waitingChats.add(chatId);
+    waitingChanged(chatId, actor.id);
+    // Ответ закончился, пока писали.
+    leave(chatId);
+    return { id, createdAt: createdAt.toISOString() };
+  }
+
+  /** Чат свободен, и в нём ждут — занять его и отправить. */
+  function leave(chatId: string): void {
+    if (busyChats.has(chatId) || !waitingChats.has(chatId)) return;
+    busyChats.set(chatId, 'reserved');
+    const after = [...runs.values()].filter((r) => r.chatId === chatId).pop();
+    const p = depart(chatId, after).finally(() => active.delete(p));
+    active.add(p);
+    if (after) after.leaving = p;
+  }
+
+  /**
+   * Отправить ждущих одного человека; остальные — после ответа ему: у каждого свои права, память и скиллы. Не вышло — остаются с причиной
+   * и сами больше не пробуют. Держатся те, чей последний ответ не принят.
+   */
+  async function depart(chatId: string, after: Run | undefined): Promise<void> {
+    let started = false;
+    try {
+      const s = store();
+      // Итог и расход прошлого ответа — раньше проверки лимита; поток, который не закрывается, ждём не дольше записи.
+      if (after) await within(after.spent, saveWaitMs);
+      for (;;) {
+        const seen = changesOf(chatId);
+        let held = false;
+        const people = await s.waitingPeople(chatId);
+        for (const { person } of people) {
+          try {
+            await previousSaved(chatId);
+            if (await refusedLast(person, chatId)) {
+              held = true;
+              continue;
+            }
+            const chat = ok(await s.getChat(person, chatId));
+            // Пока ждали, право писать могли забрать.
+            if (!mayWrite(person, chat)) notFound();
+            const sent = await begin(person, chat, null, null, () => {
+              started = true;
+              inc(runningOf, person.id, 1);
+            });
+            // «Не отправлять» успели раньше.
+            if (sent === null) continue;
+            // Больше никто не ждёт (с начала очередь менял только этот уход) — после следующего ответа чат сразу свободен.
+            if (people.length === 1 && changesOf(chatId) === seen + 1) waitingChats.delete(chatId);
+            if (after?.owner.id === person.id) after.nextId = sent.agent.id;
+            return;
+          } catch (err) {
+            const problem = waitingProblem(err);
+            if (problem === 'unavailable') console.error(`чат: ждущие сообщения не ушли (${String(codeOf(err) ?? (err instanceof Error ? err.message : 'ошибка'))})`);
+            await s.setWaitingProblem(person, chatId, problem);
+            waitingChanged(chatId, person.id);
+          }
+        }
+        // Пока решали, написали ещё.
+        if (changesOf(chatId) !== seen) continue;
+        if (!held) waitingChats.delete(chatId);
         return;
       }
-      // Подсказка агента и ключ расшифровываются до сохранения: при запертом хранилище ничего не пишется (423).
-      const agentPrompt = agent?.hasPrompt ? ok(await s.agentPrompt(actor, agent.id)) : null;
-      const call = await models().open(actor, picked.target);
-      await previousSaved(chat.id);
-      // Что закрыто читателям, сейчас не узнать — ответ не начинается, и в чат ничего не пишется (5.27).
-      await options.memory?.forbidden(actor, chat.id).catch((err: unknown) => {
-        console.error(`чат: закрытое читателям не прочиталось (${String(codeOf(err) ?? 'ошибка')})`);
-        throw new HttpError(503, { error: 'unavailable' });
-      });
-      const page = ok(await s.readMessages(actor, chat.id, { limit: CHAT_LIMITS.historyMax }));
-      const said: NewMessage = { role: 'person', status: 'done', parts: personParts };
-      const reply: NewMessage = { role: 'agent', status: 'streaming', parts: [], responder };
-      let person: MessageRef;
-      let agentMsg: MessageRef;
-      let input: AnswerInput = { chat, text, files: attached, page: page.messages, more: page.nextBefore !== null, about };
-      if (old === null) {
-        person = ok(await s.appendMessage(actor, chat.id, said));
-        agentMsg = ok(await s.appendMessage(actor, chat.id, reply));
-      } else {
-        const { asked, from } = old;
-        const files = (list: readonly FilePart[]): string => JSON.stringify([...new Set(list.map((f) => f.fileId))].sort());
-        const edited = textOf(asked.parts).trim() !== text.trim() || files(filesOf(asked.parts)) !== files(attached);
-        const put = await s.replaceLast(actor, chat.id, { answerId: old.answer.id, edited, person: said, agent: reply });
-        if (!put.ok && put.error === 'not-last') throw new HttpError(409, NOT_RETRYABLE);
-        ({ person, agent: agentMsg } = ok(put));
-        input = { ...input, page: page.messages.filter((m) => m.seq < from), attempts: old.attempts };
-      }
+    } catch (err) {
+      console.error(`чат: ждущие сообщения не прочитаны (${String(codeOf(err) ?? 'ошибка')})`);
+    } finally {
+      if (!started && busyChats.get(chatId) === 'reserved') busyChats.delete(chatId);
+    }
+  }
 
-      startAnswer(actor, picked.target, call, agentPrompt, agentMsg.id, person.id, input);
-      news.note(chat.id, [...(old === null ? [] : [null]), person.id, agentMsg.id]);
-      started();
-      sendJson(res, 202, {
-        person: { id: person.id, seq: person.seq },
-        agent: { id: agentMsg.id, seq: agentMsg.seq, status: 'streaming', provider: picked.target.provider, model: picked.target.model },
-      });
-    });
+  /** Последний ответ этому человеку не принят (решение координатора, #367 7994930511): его ждущие держатся, решает он. */
+  async function refusedLast(actor: ChatActor, chatId: string): Promise<boolean> {
+    const { messages } = ok(await store().readMessages(actor, chatId, { limit: RETRY_TAIL }));
+    const mine = messages.findIndex((m) => m.role === 'person' && m.authorId === actor.id);
+    // Агент шёл по пунктам сам (6.59) — ответов несколько, решает последний; дальше слов другого человека ответ уже не этому.
+    let answer: ChatMessage | undefined;
+    for (const m of messages.slice(0, Math.max(mine, 0)).reverse()) {
+      if (m.role === 'person') break;
+      if (m.role === 'agent') answer = m;
+    }
+    if (answer === undefined) return false;
+    const run = runs.get(answer.id);
+    return run ? run.status === 'done' && run.notAccepted.length > 0 : answer.status === 'done' && (answer.outcome?.notAccepted ?? []).length > 0;
+  }
+
+  /** Вещь, о которой писали ждавшие (5.10): у запроса она одна — из последнего, где названа. Удалили или закрыли, пока ждали, — нет. */
+  async function waitedAbout(actor: ChatActor, chatId: string, waited: readonly WaitingMessage[]): Promise<AboutThing | null> {
+    const id = [...waited].reverse().find((m) => m.aboutId !== null)?.aboutId ?? null;
+    return id === null ? null : ((await options.agentBase?.about(actor, chatId, id)) ?? null);
+  }
+
+  const bodyJson = (m: WaitingMessage) => ({ text: textOf(m.parts), files: filesOf(m.parts), ...(m.aboutId === null ? {} : { about: m.aboutId }) });
+
+  /** Свои ждущие — для ленты. */
+  async function waitingJson(actor: ChatActor, chatId: string) {
+    const list = ok(await store().listWaiting(actor, chatId));
+    if (list.length === 0) return [];
+    const held = await refusedLast(actor, chatId);
+    return list.map((m) => ({ id: m.id, ...bodyJson(m), createdAt: m.createdAt.toISOString(), ...(held ? { held: true } : {}), ...(m.problem === null ? {} : { problem: m.problem }) }));
+  }
+
+  /** Перезапуск: ждущие без причины уходят, как после обычного ответа. */
+  async function resumeWaiting(): Promise<void> {
+    try {
+      for (const { chatId, person } of await store().waitingPeople()) {
+        while ((runningOf.get(person.id) ?? 0) >= CHAT_LIMITS.runningPerPerson) await new Promise<void>((r) => setTimeout(r, 1_000).unref());
+        waitingChats.add(chatId);
+        leave(chatId);
+      }
+    } catch (err) {
+      console.error(`чат: ждущие сообщения после перезапуска не отправлены (${String(codeOf(err) ?? 'ошибка')})`);
+    }
   }
 
   /**
@@ -2536,6 +2757,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       if (!started) {
         if (busyChats.get(chatId) === 'reserved') busyChats.delete(chatId);
         inc(runningOf, actor.id, -1);
+        // Пока отправка проверялась, сюда могли написать «подождёт» (6.63).
+        leave(chatId);
       }
     }
   }
@@ -2593,6 +2816,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       agentId: input.chat.agentId,
       agentPrompt,
       personMessageId,
+      earlier: input.earlier ?? [],
+      leaving: null,
       asked: input.text,
       again: after?.again ?? input.attempts !== undefined,
       made,
@@ -2680,6 +2905,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     nextId?: string | null;
     /** Растёт, когда план задачи изменился (6.45); ответ уже не идёт — 0. */
     tasksRevision?: number;
+    /** Растёт, когда меняется очередь ждущих этого человека (6.63). */
+    waitingRevision: number;
     /** Сдвиг позиции и граница «начать заново» после замены черновика (6.44). */
     shift?: number;
     resetBelow?: number;
@@ -2705,6 +2932,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       checking: v.checking,
       redone: v.redone,
       tasksRevision: v.tasksRevision ?? 0,
+      waitingRevision: v.waitingRevision,
       nextMessageId: v.nextId ?? null,
       filesUnread: v.filesUnread,
       provider: v.provider,
@@ -2725,6 +2953,11 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     // tasks — какой план экран уже видел: изменился — ответ сразу.
     const plan = intParam(params, 'tasks', 0, Number.MAX_SAFE_INTEGER);
 
+    // waiting — какую очередь ждущих экран уже видел (6.63); next=1 — ответ закончен, ждём, пойдёт ли за ним следующий.
+    const queue = intParam(params, 'waiting', 0, Number.MAX_SAFE_INTEGER);
+    const next = params.get('next') === '1';
+    const queueNow = (): number => changesOf(`${chatId} ${actor.id}`);
+
     const run = runs.get(messageId);
     if (!run || run.owner.id !== actor.id || run.chatId !== chatId) {
       // Не в памяти (или чужое — тогда шов ответит not-found так же, как на несуществующее).
@@ -2732,13 +2965,14 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const chat = ok(await store().getChat(actor, chatId));
       if (chat.ownerId !== actor.id) throw new HttpError(404, NOT_FOUND);
       const notAccepted = m.outcome?.notAccepted ?? [];
-      sendJson(res, 200, updateJson({ text: textOf(m.parts), status: m.status, errorReason: m.errorReason, cut: m.outcome?.cut ?? null, limit: m.outcome?.limit ?? null, filesNotSent: m.outcome?.filesNotSent ?? [], filesUnread: m.outcome?.filesUnread ?? [], notAccepted, canRetry: retryable(m, true) && (await retryIdOf(actor, chatId)) === m.id, checking: false, redone: m.outcome?.redone ?? 0, resetBelow: m.outcome?.redone ? Number.MAX_SAFE_INTEGER : 0, provider: m.responder.provider, model: m.responder.model }, after));
+      sendJson(res, 200, updateJson({ text: textOf(m.parts), waitingRevision: queueNow(), status: m.status, errorReason: m.errorReason, cut: m.outcome?.cut ?? null, limit: m.outcome?.limit ?? null, filesNotSent: m.outcome?.filesNotSent ?? [], filesUnread: m.outcome?.filesUnread ?? [], notAccepted, canRetry: retryable(m, true) && (await retryIdOf(actor, chatId)) === m.id, checking: false, redone: m.outcome?.redone ?? 0, resetBelow: m.outcome?.redone ? Number.MAX_SAFE_INTEGER : 0, provider: m.responder.provider, model: m.responder.model }, after));
       return;
     }
-    const view = () => updateJson({ text: shownText(run), shift: run.shift, resetBelow: run.resetBelow, tasksRevision: run.tasks.revision, nextId: run.nextId, notAccepted: run.notAccepted, canRetry: retryable({ status: run.status, outcome: { notAccepted: run.notAccepted } }, run.again) && !busyChats.has(chatId), checking: beingChecked(run), redone: run.redone, status: run.status, errorReason: run.errorReason, cut: run.cut, limit: run.limit, filesNotSent: run.filesNotSent, filesUnread: run.filesUnread, provider: run.target.provider, model: run.target.model }, after);
+    const view = () => updateJson({ text: shownText(run), waitingRevision: queueNow(), shift: run.shift, resetBelow: run.resetBelow, tasksRevision: run.tasks.revision, nextId: run.nextId, notAccepted: run.notAccepted, canRetry: retryable({ status: run.status, outcome: { notAccepted: run.notAccepted } }, run.again) && !busyChats.has(chatId), checking: beingChecked(run), redone: run.redone, status: run.status, errorReason: run.errorReason, cut: run.cut, limit: run.limit, filesNotSent: run.filesNotSent, filesUnread: run.filesUnread, provider: run.target.provider, model: run.target.model }, after);
     if (!away) run.seenAt = now();
     else if (run.watching === 0) run.seenAt = 0;
-    if (positionOf(run) !== after || (plan !== undefined && plan !== run.tasks.revision) || run.status !== 'streaming') {
+    if (next && run.status !== 'streaming' && run.leaving !== null) await within(run.leaving, pollWaitMs);
+    if (positionOf(run) !== after || (queue !== undefined && queue !== queueNow()) || (plan !== undefined && plan !== run.tasks.revision) || run.status !== 'streaming') {
       sendJson(res, 200, view());
       return;
     }
@@ -3214,6 +3448,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       // Отметка для «что нового» — там, где переписка показана до конца: закрытое снято раньше чтения ленты, перемена между ними заметна.
       const latest = before === undefined && (page.nextAfter ?? null) === null;
       sendJson(res, 200, {
+        waiting: await waitingJson(actor, chatId),
         messages: await outward(actor, chatId, page.messages, canSend, writing),
         ...(latest && view !== null ? { mark: at.mark(view) } : {}),
         canSend,
@@ -3228,6 +3463,28 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (nw) {
       allow(method, ['GET']);
       return whatsNew(req, res, await signedIn(req), nw[1] ?? '');
+    }
+
+    const wSend = WAITING_SEND_RE.exec(path);
+    if (wSend) {
+      allow(method, ['POST']);
+      const actor = await signedIn(req);
+      await readJson(req);
+      const chat = await ownChat(actor, wSend[1] ?? '');
+      if (ok(await store().listWaiting(actor, chat.id)).length === 0) notFound();
+      await reserved(actor, chat.id, async (started) => sendJson(res, 202, (await begin(actor, chat, null, null, started)) ?? notFound()));
+      return;
+    }
+
+    const wOne = WAITING_RE.exec(path);
+    if (wOne) {
+      allow(method, ['DELETE']);
+      const actor = await signedIn(req);
+      const chatId = wOne[1] ?? '';
+      const gone = ok(await store().removeWaiting(actor, chatId, wOne[2] ?? ''));
+      waitingChanged(chatId, actor.id);
+      sendJson(res, 200, bodyJson(gone));
+      return;
     }
 
     const upd = UPDATES_RE.exec(path);
@@ -3285,6 +3542,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   handler.summarizePrevious = summarizePrevious;
   handler.answersSaved = answersSaved;
   handler.rightsChanged = rightsChanged;
+  handler.resumeWaiting = resumeWaiting;
   handler.idle = async () => {
     while (active.size > 0) await Promise.all([...active]);
   };

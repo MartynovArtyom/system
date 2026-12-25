@@ -58,6 +58,8 @@ export interface TaskChange {
   /** Ответ агента, в котором идёт вызов, и сообщение человека, на которое он отвечает. */
   readonly answerId: string;
   readonly messageId: string;
+  /** Сообщения, которые ушли вместе с ним и на которые тот же ответ (6.63), по порядку. */
+  readonly earlier?: readonly string[];
   /** Номер задачи → версия, которую видел вызывающий. */
   readonly seen: ReadonlyMap<number, number>;
   /** Что из файлов прочитано (6.44): без этого «готово» не засчитать. */
@@ -484,7 +486,8 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       const answer = await pool.query<{ seq: string }>('SELECT "seq" FROM "chat_message" WHERE "id" = $1 AND "chatId" = $2', [input.answerId, chat.id]);
       const answerSeq = answer.rows[0]?.seq;
       if (answerSeq === undefined) return { ok: false, error: 'not-found' };
-      const message = (await texts(chat, [input.messageId])).get(input.messageId);
+      const said = await texts(chat, [...(input.earlier ?? []).filter(isUuid), input.messageId]);
+      const message = said.get(input.messageId);
       if (!message) return { ok: false, error: 'not-found' };
       const named = await pool.query<TaskRow>(`SELECT ${COLUMNS} FROM "chat_task" WHERE "chatId" = $1 AND "number" = ANY($2::int[])`, [chat.id, namedTasks(input.changes)]);
       const docs = await docsOf(chat, named.rows);
@@ -501,6 +504,7 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         touched = applyTaskChanges(new Map([...docs].map(([n, d]) => [n, d.doc])), next, input.changes, {
           answerId: input.answerId,
           message: { id: message.id, text: message.text },
+          earlier: (input.earlier ?? []).flatMap((id) => said.get(id) ?? []),
           fileIds: new Set(files.rows.map((f) => f.id)),
           answerSeq: Number(answerSeq),
           reading: input.reading,

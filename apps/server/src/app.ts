@@ -773,5 +773,6 @@ export async function startServer(
   );
   server.listen(port, env['HOST']);
   await once(server, 'listening');
+  void chats.resumeWaiting();
   return { server, version, jobs, spendDebts };
 }

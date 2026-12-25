@@ -304,6 +304,8 @@ export {
   type MessagePatch,
   type MessageRef,
   type Replacement,
+  WAITING_LIMITS,
+  type WaitingMessage,
   type MessageRole,
   FILE_UNREAD_REASONS,
   type FileUnread,

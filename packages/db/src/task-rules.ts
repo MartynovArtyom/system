@@ -175,6 +175,8 @@ export interface TaskContext {
   readonly answerId: string;
   /** Сообщение человека, на которое агент отвечает, и его текст. */
   readonly message: { readonly id: string; readonly text: string };
+  /** Сообщения, на которые дан тот же ответ (6.63): слова человека в узле — все. */
+  readonly earlier?: readonly { readonly id: string; readonly text: string }[];
   /** Файлы этого чата, которые человек открывает. */
   readonly fileIds: ReadonlySet<string>;
   /** Номер этого ответа в чате. */
@@ -387,19 +389,23 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
       for (const up of chain.slice(0, -1)) if (up.status === 'done') up.status = 'filling';
     };
 
-    /** Пересланное и материалы дописываются; слова — только из сообщения, на которое агент отвечает. */
+    const answered = [...(ctx.earlier ?? []), ctx.message];
+
+    /** Пересланное и материалы дописываются; слова — только из сообщений, на которые агент отвечает. */
     const addGiven = (doc: TaskDoc): void => {
       if (change['forwarded'] !== undefined) {
         if (!Array.isArray(change['forwarded'])) return refuse('bad-change', 'forwarded');
         if (!doc.given.messages.includes(ctx.message.id)) return refuse('bad-change', 'forwarded');
         for (const f of change['forwarded'] as unknown[]) {
           if (!isObject(f) || typeof f['start'] !== 'string' || typeof f['end'] !== 'string' || f['start'] === '' || f['end'] === '') return refuse('bad-change', 'forwarded');
-          const start = ctx.message.text.indexOf(f['start']);
+          const from = f['start'];
+          const source = answered.find((m) => m.text.includes(from));
+          const start = source?.text.indexOf(from) ?? -1;
           // Начало должно найтись ровно один раз: иначе чужим назвали бы не тот кусок слов человека.
-          const again = start < 0 ? -1 : ctx.message.text.indexOf(f['start'], start + 1);
-          const end = start < 0 ? -1 : ctx.message.text.indexOf(f['end'], start);
-          if (start < 0 || again >= 0 || end < 0) return refuse('forwarded-not-found');
-          const span = { messageId: ctx.message.id, start, length: Math.max(end + f['end'].length, start + f['start'].length) - start };
+          const again = answered.some((m) => m.text.includes(from, m === source ? start + 1 : 0));
+          const end = source?.text.indexOf(f['end'], start) ?? -1;
+          if (source === undefined || again || end < 0) return refuse('forwarded-not-found');
+          const span = { messageId: source.id, start, length: Math.max(end + f['end'].length, start + f['start'].length) - start };
           if (doc.given.forwarded.some((x) => x.messageId === span.messageId && x.start < span.start + span.length && span.start < x.start + x.length)) return refuse('bad-change', 'forwarded');
           doc.given.forwarded.push(span);
         }
@@ -502,7 +508,7 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
         if (opened !== null) return refuse('bad-change', 'open');
         const doc: TaskDoc = {
           status: 'filling',
-          given: { messages: [ctx.message.id], forwarded: [], materials: [] },
+          given: { messages: answered.map((m) => m.id), forwarded: [], materials: [] },
           aim: null,
           deliverable: null,
           doneWhen: null,
@@ -524,7 +530,7 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
         const isTask = chain.length === 1;
         if (!isTask && ['add_message', 'forwarded', 'materials'].some((k) => change[k] !== undefined)) return refuse('bad-change', 'given');
         if (change['add_message'] !== undefined && typeof change['add_message'] !== 'boolean') return refuse('bad-change', 'add_message');
-        if (change['add_message'] === true && !doc.given.messages.includes(ctx.message.id)) doc.given.messages.push(ctx.message.id);
+        if (change['add_message'] === true) doc.given.messages.push(...answered.map((m) => m.id).filter((id) => !doc.given.messages.includes(id)));
         addGiven(doc);
         fill(chain, isTask);
         break;
