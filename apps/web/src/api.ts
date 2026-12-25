@@ -957,7 +957,6 @@ export interface Seen {
   everyone: boolean;
 }
 export type OpeningHistory = 'all' | 'new';
-/** Что откроется и кому, если подтвердить (5.15, Т05.27); confirm: null — сначала выбрать, что открыть (Т05.34). */
 /** read — «обычно»: ответы, для которых агент читал другой личный чат или личный файл; any — «строго»: и те, где о них была строка в памяти. */
 export type HideAnswers = 'read' | 'any';
 /** Ответы агента, которые закроются: всего при каждом способе и из них при любом — опора не записана. */
@@ -966,6 +965,7 @@ export interface HiddenAnswers {
   hidden: Record<HideAnswers, number>;
   unknown: number;
 }
+/** Что откроется и кому, если подтвердить (5.15, Т05.27); confirm: null — сначала выбрать, что открыть (Т05.34). */
 export interface OpeningNotice {
   visibility: 'public' | 'hidden';
   history: OpeningHistory | null;

@@ -38,6 +38,7 @@ describe('отказы', () => {
     expect(chatAccessError(new ApiError(400, 'bad-request', undefined, undefined, undefined, 'email'))).toBe('bad-email');
     expect(chatAccessError(new ApiError(400, 'self'))).toBe('bad-email');
     expect(chatAccessError(new ApiError(404, 'unknown-person'))).toBe('unknown-person');
+    expect(chatAccessError(new ApiError(429, 'too-many'))).toBe('too-many');
     expect(chatAccessError(new Error('сеть'))).toBe('failed');
     expect(noticeOf(new ApiError(409, 'answer-running'))).toBeNull();
     expect(noticeOf(new ApiError(409, 'confirm-required', undefined, undefined, undefined, undefined, undefined, notice()))?.messages).toBe(12);
@@ -383,6 +384,20 @@ describe('«Поделиться»', () => {
       await page.getByTestId('chat-open-confirm').click();
       await page.getByTestId('chat-share-person').waitFor();
       expect(fake.writes.at(-1)?.body).toEqual({ email: ANNA.email, confirm: 'c-1' });
+    });
+  });
+
+  it('много неверных адресов подряд: попытка отклонена с причиной, никому не выдано (Т05.42)', async () => {
+    const fake = Object.assign(new FakeChat(), { closed: false });
+    fake.refuse = () => ({ status: 429, body: { error: 'too-many' } });
+    await fake.run(async (page) => {
+      await page.getByTestId('chat-share').click();
+      await page.getByTestId('chat-share-email').fill('no@example.com');
+      await page.getByTestId('chat-share-submit').click();
+      const error = page.getByTestId('chat-share-error');
+      await expect.poll(() => error.getAttribute('data-error')).toBe('too-many');
+      expect((await error.innerText()).trim()).toBe(entry('chatAccessError_too-many').en);
+      expect(await page.getByTestId('chat-share-person').count()).toBe(0);
     });
   });
 
