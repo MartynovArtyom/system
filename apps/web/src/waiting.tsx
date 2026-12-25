@@ -5,6 +5,7 @@ import type { WaitingMessage } from './api';
 import { useApp } from './app-context';
 import { MessageFile } from './attachments';
 import type { Key } from './i18n';
+import { NamedOf } from './named-skills';
 import { fill } from './notification-text';
 
 /** Почему ждущее не ушло само; незнакомый код — unavailable. */
@@ -40,6 +41,7 @@ export function Waiting({ list, busy, onCancel, onSend }: { list: readonly Waiti
             ))}
           </ul>
         )}
+        {m.skills && <NamedOf skills={m.skills} />}
         <p className="hint" role="status" data-testid="chat-waiting-note">
           {state === 'problem' ? `${tr('chatWaitingNotSent')} ${tr(`chatWaitingWhy_${waitingProblem(m.problem ?? '')}` as Key)} ${tr('chatWaitingWithNext')}` : tr(state === 'held' ? 'chatWaitingHeld' : 'chatWaiting')}
         </p>

@@ -462,6 +462,14 @@ a.service-head { color: var(--text); text-decoration: none; box-sizing: border-b
 .chat-attachments .hint, .chat-attachments .file-failed { flex: none; font-size: var(--fs-s); }
 .chat-attachment-remove { margin-left: auto; flex: none; border: 0; background: none; min-width: 36px; min-height: 36px; padding: 0; }
 .chat-attach-error { margin: 0; overflow-wrap: anywhere; }
+.chat-attachments li.chat-named-warning { border: 0; background: none; padding: 0; margin: 0; }
+.chat-attachments li[data-state='unavailable'] { border-color: var(--danger); }
+.chat-text + .chat-named-list, .chat-files + .chat-named-list { margin-top: 8px; }
+.chat-compose { position: relative; }
+.slash-menu { position: absolute; z-index: 5; bottom: calc(100% + 4px); left: 0; right: 0; max-height: min(320px, 40vh); overflow-y: auto; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); }
+.slash-menu p { margin: 0; padding: 4px 8px; }
+.slash-menu [role='option'] { display: grid; align-content: center; min-height: 44px; padding: 4px 8px; border-radius: var(--radius-m); overflow-wrap: anywhere; cursor: pointer; }
+.slash-menu [role='option'][aria-selected='true'] { background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .chat-text + .chat-files { margin-top: 8px; }
 .chat-files li { position: relative; overflow-wrap: anywhere; width: fit-content; max-width: 100%; }
 /* Щелчок по любой части строки открывает файл: отметка «личный» длиннее имени. */
