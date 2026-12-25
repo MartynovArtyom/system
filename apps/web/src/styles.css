@@ -646,3 +646,24 @@ button.as-link { border: 0; background: none; padding: 0; min-height: 0; color: 
 .file-origin-answers > div { display: grid; gap: 4px; align-content: start; }
 .file-origin-answers button { width: 100%; }
 @media (max-width: 420px) { .file-origin-answers { grid-template-columns: 1fr; } }
+/* Карточка 6.57: скилл «всегда» и снятие под ответом. */
+.skill-always { display: grid; gap: 8px; margin: 12px 0; }
+.skill-always p { margin: 0 0 4px; }
+.skill-always ul { margin: 0 0 8px; padding-inline-start: 20px; }
+.skill-always-row, .skill-always-sure { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.always-skill-name { display: grid; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.always-skills li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-top: 8px; border-top: 1px solid var(--border); }
+.always-skill-name { flex-basis: 240px; }
+.base-list .tag { justify-self: start; }
+/* С кнопками каждый скилл на своей строке: видно, что чем снимается. */
+.chat-memory.with-acts { display: grid; gap: 4px; }
+.with-acts .chat-skill-used { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.chat-skill-stops { display: grid; gap: 4px; }
+.chat-skill-stops p { margin: 0; }
+.chat-skill-stop { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; overflow-wrap: anywhere; }
+.chat-skill-stop .skill-act, .chat-memory .skill-act { min-height: 0; padding: 0 8px; font-size: inherit; }
+@media (max-width: 640px) {
+  .chat-skill-stop .skill-act, .chat-memory .skill-act { min-height: 44px; }
+  /* Причин бывает до десяти, поле ввода они не вытесняют. */
+  .chat-skill-stops.notice { max-height: 30vh; overflow-y: auto; }
+}
