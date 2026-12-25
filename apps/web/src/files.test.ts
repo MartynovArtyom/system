@@ -530,6 +530,37 @@ describe('файлы в чате', () => {
     }, { viewport: { width: 390, height: 844 } });
   });
 
+  it('«рабочее»: до нажатия сказано, кто увидит файл, — об одном и о нескольких, EN и UK (5.41, Т16.51, Т16.52)', async () => {
+    const TEXT = {
+      en: [
+        'It goes to the knowledge base. Colleagues with access to its categories will see it right away. This cannot be undone.',
+        'They go to the knowledge base. Colleagues with access to their categories will see them right away. This cannot be undone.',
+      ],
+      uk: [
+        'Потрапить у базу знань. Колеги з доступом до його категорій одразу його побачать. Скасувати це не можна.',
+        'Потраплять у базу знань. Колеги з доступом до їхніх категорій одразу їх побачать. Скасувати це не можна.',
+      ],
+    };
+    for (const count of [1, 2]) {
+      const fake = new FakeFiles();
+      fake.message('person', Array.from({ length: count }, (_, i) => fake.part(fake.file(`${i}.pdf`, { ask: true }))));
+      await run(fake, at, async (page) => {
+        const ask = page.getByTestId('file-origin');
+        await ask.waitFor();
+        expect(await ask.innerText()).toContain(TEXT.en[count - 1]);
+        await page.route(/\/api\/me$/, async (route) => {
+          const res = await route.fetch();
+          await route.fulfill({ response: res, json: { ...((await res.json()) as object), language: 'uk' } });
+        });
+        await page.reload();
+        await ask.waitFor();
+        await expect.poll(() => ask.innerText()).toContain(TEXT.uk[count - 1]);
+        expect(fake.last('POST', '/origin')).toBeUndefined();
+        expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+      }, { viewport: { width: 390, height: 844 } });
+    }
+  });
+
   it('в чате уведомлений скрепки нет; удалённый файл в ленте без ссылки', async () => {
     const fake = new FakeFiles();
     const gone = fake.file('старый.pdf', { deleted: true });

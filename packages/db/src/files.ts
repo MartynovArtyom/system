@@ -12,7 +12,7 @@ import { openText, PENDING_TEXT, textInfos, wholeText, type FileTextInfo, type N
 import { isUuid, type FieldChange, type Journal, type JournalActor } from './journal.js';
 import { notifySystem } from './notifications.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
-import { historyFrom, journalNames, MAX_TITLE, opens, placeThing, readsAnswerOf, readsTranscript, sealedName, setCategories, sharedPersonal, titleVisible, uploadCategories, type ThingError } from './things.js';
+import { historyFrom, journalNames, MAX_TITLE, opens, placedVisibility, placeThing, readsAnswerOf, readsTranscript, sealedName, setCategories, sharedPersonal, titleVisible, uploadCategories, type ThingError } from './things.js';
 import { fileTypeOf, typeNeedsName, typeOfFile } from './types.js';
 
 export const FILE_STATES = ['checking', 'ready', 'quarantined'] as const;
@@ -676,6 +676,8 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         const tree = await loadTree(client, access);
         // Компания получает файл с категориями, которые роль человека ставит загруженному (Т11.18).
         const categoryIds = answer === 'work' ? await uploadCategories(client, access) : [];
+        // И видимость — та же, что у загруженного прямо в базу: решают категории (Т16.39, 5.41).
+        const place = placedVisibility(tree, categoryIds);
         for (const f of r.rows) {
           await client.query('UPDATE "file" SET "originAnswer" = $2 WHERE "id" = $1', [f.id, answer]);
           const own = opened.get(f.id);
@@ -683,8 +685,8 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
             const { type, subtype } = await typeOfFile(client, f.mime, own.name);
             await client.query('UPDATE "file" SET "plainKey" = $2, "sealedKey" = NULL, "nameSealed" = NULL WHERE "id" = $1', [f.id, own.key]);
             await client.query(
-              `UPDATE "thing" SET "personalOrigin" = false, "visibility" = 'personal', "visibilityFrom" = NULL, "title" = $2, "type" = $3, "subtype" = $4 WHERE "id" = $1`,
-              [f.id, own.name, type, subtype],
+              `UPDATE "thing" SET "personalOrigin" = false, "visibility" = $5, "visibilityFrom" = $6, "title" = $2, "type" = $3, "subtype" = $4 WHERE "id" = $1`,
+              [f.id, own.name, type, subtype, place.visibility, place.visibilityFrom],
             );
             await setCategories(client, f.id, categoryIds);
             // Текст лежал шифротекстом: его извлекут заново, уже для общего поиска.

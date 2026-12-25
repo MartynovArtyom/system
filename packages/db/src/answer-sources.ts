@@ -214,10 +214,11 @@ const SHUT_ASKER = shutSql(true);
 
 /**
  * Скрытая вещь в общем чате не показывается и под блюром (Т05.28): ответа по ней для читателя нет вовсе. false — заглушка.
- * Личный файл, которым поделились (5.26), тоже «скрытый», но его ответ остаётся заглушкой, какой был до «поделиться».
+ * Файл из личного чата тоже бывает «скрытым», но его ответ остаётся заглушкой: и когда личным поделились (5.26), и когда автор ответил
+ * «рабочее» (5.41, решение координатора).
  */
 const HIDDEN_ABSENT = true;
-const HIDDEN = HIDDEN_ABSENT ? `EXISTS (SELECT 1 FROM "thing" ht WHERE ht."id" = x."sourceId" AND ht."visibility" = 'hidden' AND NOT ht."personalOrigin" AND ht."kind" <> 'chat' AND NOT EXISTS (SELECT 1 FROM "file" hf WHERE hf."id" = ht."id" AND hf."sealedKey" IS NOT NULL))` : 'false';
+const HIDDEN = HIDDEN_ABSENT ? `EXISTS (SELECT 1 FROM "thing" ht WHERE ht."id" = x."sourceId" AND ht."visibility" = 'hidden' AND NOT ht."personalOrigin" AND ht."kind" <> 'chat' AND NOT EXISTS (SELECT 1 FROM "file" hf WHERE hf."id" = ht."id" AND (hf."sealedKey" IS NOT NULL OR hf."originAnswer" = 'work')))` : 'false';
 /** Спросившему в личном чате, пока тот никому не открыт, место ответа видно: Т05.28 — об общем чате. */
 const HIDDEN_ASKER = `(${HIDDEN} AND NOT EXISTS (SELECT 1 FROM "thing" pt WHERE pt."id" = oc."id" AND pt."personalOrigin"))`;
 

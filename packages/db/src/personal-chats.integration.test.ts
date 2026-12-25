@@ -1174,6 +1174,24 @@ describe.skipIf(url === '')('личный чат на настоящих Postgre
         expect(journal.records.map((r) => [r.action, r.change])).toEqual([['chat.answer-opened', { answers: { after: 2 } }], ['chat.answer-closed', { answers: { after: 1 } }], ['chat.answer-closed', { answers: { after: 1 } }]]);
       });
 
+      it('рабочий файл из личного чата, закрытый читателю ролями: место ответа видно под блюром, раскрыть можно; скрытый файл из базы — как раньше (5.41)', async () => {
+        const [c, f] = [await plain(ann, bob, kim), await upload(await empty())];
+        await good(files.answerOrigin(ann, [f.id], 'work'));
+        expect((await admin.query('SELECT "visibility" FROM "thing" WHERE "id" = $1', [f.id])).rows).toEqual([{ visibility: 'hidden' }]);
+        await allow(f.id, bob);
+        const id = await answer(c, { read: [`file:${f.id}`], text: SECRET });
+        expect([await shutTo(bob, c), await shutTo(kim, c)]).toEqual([[], [1]]);
+        expect(JSON.stringify(await chats.readMessages(kim, c))).not.toContain(SECRET);
+        expect((await good(chats.getMessage(ann, c, id))).forOthers).toBe('closed');
+        await good(chats.openAnswer(ann, c, id, 'one'));
+        expect(await shutTo(kim, c)).toEqual([]);
+        // Агент коллеги с доступом файл читает, без доступа — нет.
+        const reads = async (who: Person) => (await memory.openFile({ actor: who, agentId: (await chats.defaultAgent(who)).id, chatId: await plain(who) }, f.id))?.file.id;
+        expect([await reads(bob), await reads(kim)]).toEqual([f.id, undefined]);
+        await admin.query(`UPDATE "file" SET "originAnswer" = NULL, "source" = 'base-upload' WHERE "id" = $1`, [f.id]);
+        expect(await chats.getMessage(kim, c, id)).toEqual({ ok: false, error: 'not-found' });
+      });
+
       describe('агент считает кодом: записи и готовый файл (6.67; Т16.61, Т16.64–Т16.66)', () => {
         const CODE = 'print("итого 4242")';
         const OUTPUT = 'итого 4242';
