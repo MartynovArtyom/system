@@ -12,6 +12,7 @@ import { isUuid, type JsonValue, type Journal, type JournalAction, type JournalA
 import { KeysUnavailableError, type PersonalKeys } from './personal-key.js';
 import { decodeCursor, encodeCursor } from './cursor.js';
 import { LIMIT_PERIODS, type LimitPeriod } from './llm-spend.js';
+import { OWN_SKILL_STATES, PERSON_SKILL_LIMITS, type SkillStop } from './person-skills.js';
 import { advanceRead, NOTIFICATIONS_SYSTEM, UNREAD_SQL, type MessageEvent } from './notifications.js';
 import { historyFrom, isMasterSql, MAX_TITLE, opens, readsTranscript } from './things.js';
 
@@ -249,6 +250,8 @@ export interface MessageOutcome {
   readonly redone?: number;
   /** Что не выполнено: ответ не принят. */
   readonly notAccepted?: readonly NotAccepted[];
+  /** Включённые спросившим скиллы, без которых дан ответ (6.61, Т07.38). */
+  readonly skillStop?: readonly SkillStop[];
 }
 
 export interface NewMessage {
@@ -638,17 +641,20 @@ const isNotAccepted = (v: unknown): v is NotAccepted =>
 
 /** Итог ответа: только известные поля; пустой — null в значении, негодный — undefined. */
 function parseOutcome(v: unknown): MessageOutcome | null | undefined {
-  if (!isObject(v) || !onlyKeys(v, ['cut', 'limit', 'filesNotSent', 'filesUnread', 'redone', 'notAccepted'])) return undefined;
-  const { cut, limit, filesNotSent, filesUnread, redone, notAccepted } = v;
+  if (!isObject(v) || !onlyKeys(v, ['cut', 'limit', 'filesNotSent', 'filesUnread', 'redone', 'notAccepted', 'skillStop'])) return undefined;
+  const { cut, limit, filesNotSent, filesUnread, redone, notAccepted, skillStop } = v;
   if (cut !== undefined && !has(MESSAGE_CUTS, cut)) return undefined;
   if (limit !== undefined && !isLimit(limit)) return undefined;
   if (filesNotSent !== undefined && !(Array.isArray(filesNotSent) && filesNotSent.length >= 1 && filesNotSent.length <= NOT_SENT_MAX && filesNotSent.every((x) => typeof x === 'string' && isUuid(x)))) return undefined;
   if (filesUnread !== undefined && !(Array.isArray(filesUnread) && filesUnread.length >= 1 && filesUnread.length <= NOT_SENT_MAX && filesUnread.every(isFileUnread))) return undefined;
   if (redone !== undefined && !(Number.isSafeInteger(redone) && (redone as number) >= 1 && (redone as number) <= 10)) return undefined;
   if (notAccepted !== undefined && !(Array.isArray(notAccepted) && notAccepted.length >= 1 && notAccepted.length <= 50 && notAccepted.every(isNotAccepted))) return undefined;
-  if ([cut, limit, filesNotSent, filesUnread, redone, notAccepted].every((x) => x === undefined)) return null;
-  return { ...(cut !== undefined ? { cut } : {}), ...(limit !== undefined ? { limit } : {}), ...(filesNotSent !== undefined ? { filesNotSent: filesNotSent as string[] } : {}), ...(filesUnread !== undefined ? { filesUnread: filesUnread as FileUnread[] } : {}), ...(redone !== undefined ? { redone: redone as number } : {}), ...(notAccepted !== undefined ? { notAccepted: notAccepted as NotAccepted[] } : {}) };
+  if (skillStop !== undefined && !(Array.isArray(skillStop) && skillStop.length >= 1 && skillStop.length <= PERSON_SKILL_LIMITS.always + PERSON_SKILL_LIMITS.here && skillStop.every(isSkillStop))) return undefined;
+  if ([cut, limit, filesNotSent, filesUnread, redone, notAccepted, skillStop].every((x) => x === undefined)) return null;
+  return { ...(cut !== undefined ? { cut } : {}), ...(limit !== undefined ? { limit } : {}), ...(filesNotSent !== undefined ? { filesNotSent: filesNotSent as string[] } : {}), ...(filesUnread !== undefined ? { filesUnread: filesUnread as FileUnread[] } : {}), ...(redone !== undefined ? { redone: redone as number } : {}), ...(notAccepted !== undefined ? { notAccepted: notAccepted as NotAccepted[] } : {}), ...(skillStop !== undefined ? { skillStop: skillStop as SkillStop[] } : {}) };
 }
+
+const isSkillStop = (v: unknown): v is SkillStop => isObject(v) && onlyKeys(v, ['skillId', 'state', 'source']) && typeof v['skillId'] === 'string' && isUuid(v['skillId']) && has(OWN_SKILL_STATES, v['state']) && v['state'] !== 'on' && v['state'] !== 'off' && has(['here', 'always'], v['source']);
 
 const isFileUnread = (v: unknown): v is FileUnread => isObject(v) && onlyKeys(v, ['fileId', 'reason']) && typeof v['fileId'] === 'string' && isUuid(v['fileId']) && has(FILE_UNREAD_REASONS, v['reason']);
 

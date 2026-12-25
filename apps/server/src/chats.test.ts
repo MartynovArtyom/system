@@ -80,6 +80,10 @@ import {
   type TakeSkill,
   TASK_LIMITS,
   type NodeSkillUse,
+  type PersonSkills,
+  type OwnSkills,
+  type OwnSkillsResult,
+  type PlacedSkills,
 } from '@system/db';
 import {
   CHAT_LIMITS,
@@ -708,7 +712,7 @@ describe('агенты и чаты', () => {
     expect(chat).toMatchObject({ title: 'План', personal: true, lastMessageAt: null, runningMessageId: null });
     expect(typeof chat['createdAt']).toBe('string');
     const one = await get(ALICE, `/api/chats/${String(chat['id'])}`);
-    expect(((await one.json()) as { chat: unknown }).chat).toEqual(chat);
+    expect(((await one.json()) as { chat: unknown }).chat).toEqual({ ...chat, skillStops: [] });
 
     const second = await newChat();
     const page = (await (await get(ALICE, '/api/chats?limit=1')).json()) as { chats: { id: string }[]; nextCursor: string; titlesLocked: boolean };
@@ -4415,7 +4419,7 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
       shown: async () => new Map(),
       async place(_taker, node) {
         asked.push(node);
-        return { node: node.map((n) => ({ id: n.skillId, title: 'Отчёт', owner: null, version: 2, text: 'SKILLTEXT2' })), chars: 0 };
+        return { here: [], always: [], stops: [], node: node.map((n) => ({ id: n.skillId, title: 'Отчёт', owner: null, version: 2, text: 'SKILLTEXT2' })), chars: 0 };
       },
     };
     await new Promise<void>((r) => server.close(() => r()));
@@ -5809,6 +5813,7 @@ describe('агент и база: инструменты, заметки, пре
 
 describe('скилл в ответе агента (карточка 6.51; Т07.12, Т07.35, Т10.32; договор #336 7986373986)', () => {
   const S1 = '11111111-1111-4111-8111-111111111111';
+  const S3 = '33333333-3333-4333-8333-333333333333';
   const S2 = '22222222-2222-4222-8222-222222222222';
   let offers: SkillOffer[];
   let texts: Map<string, string>;
@@ -5817,9 +5822,15 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
   let viewers: string[];
   let broken: Error | null;
   const offer = (id: string, title: string, hint: string, owner: string | null = null): SkillOffer => ({ id, title, hint, owner, version: 4, updatedAt: '2026-12-01T00:00:00.000Z' });
+  const NONE: PlacedSkills = { here: [], always: [], node: [], stops: [], chars: 0 };
+  let placed = NONE;
+  let placeBroken: Error | null = null;
+  let places: unknown[] = [];
   const skills: SkillUse = {
-    async place() {
-      return { node: [], chars: 0 };
+    async place(taker) {
+      places.push([taker.actor.id, models.requests.length]);
+      if (placeBroken) throw placeBroken;
+      return placed;
     },
     async offers() {
       return offers;
@@ -5838,9 +5849,28 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
     },
   };
 
+  const did: unknown[][] = [];
+  const OWN: OwnSkills = { items: [{ key: 'k', id: S1, title: 'Недельный отчёт', source: 'here', state: 'on', chars: 10, words: 2 }], chars: 10, words: 2 };
+  const edit = (name: string) => async (actor: { id: string }, ...at: string[]): Promise<OwnSkillsResult> => {
+    did.push([name, actor.id, ...at]);
+    return at[1] === S1 ? { ok: true, value: OWN, noRoom: name === 'on' } : name === 'on' ? { ok: false, error: 'too-many', limit: 10 } : { ok: false, error: 'not-found' };
+  };
+  const own = {
+    stops: async (_actor, chatId) => [{ key: chatId, title: 'Закрытый', state: 'closed', source: 'always' }],
+    inChat: async (actor) => (actor.id === 'alice' ? OWN : null),
+    turnOn: edit('on'),
+    turnOff: edit('off'),
+    skip: edit('skip'),
+    restore: edit('restore'),
+    lens: async (viewer) => ({
+      mark: (_m, { id }) => (id === S1 ? { remove: 'chat', removed: false } : { remove: null, removed: true }),
+      stops: (_m, stored) => stored.map((x) => ({ title: `для ${viewer.id}`, state: x.state, source: x.source })),
+    }),
+  } as Partial<PersonSkills> as PersonSkills;
+
   async function start(): Promise<void> {
     await new Promise<void>((r) => server.close(() => r()));
-    chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, skills, pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
+    chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, skills, personSkills: own, pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
     server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -5852,6 +5882,9 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
     shown = [];
     viewers = [];
     broken = null;
+    placed = NONE;
+    placeBroken = null;
+    places = [];
     await start();
   });
 
@@ -5953,8 +5986,70 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
   it('скиллы под ответом отдаёт шов по правам того, кто смотрит; у сообщений человека их нет', async () => {
     const chatId = await claudeChat();
     shown = [{ id: S1, title: 'Недельный отчёт', version: 4, how: 'chosen' }, { hidden: true }, { deleted: true }];
-    expect((await ask(chatId, 'Привет')).skillsUsed).toEqual(shown);
+    expect((await ask(chatId, 'Привет')).skillsUsed).toEqual([{ ...shown[0], remove: 'chat' }, { hidden: true }, { deleted: true }]);
     expect(viewers).toEqual(['alice']);
     expect(must((await listed(chatId)).find((m) => m.role === 'person'))).toMatchObject({ skillsUsed: [] });
+  });
+
+  // ---- Включённые человеком (карточка 6.61; Т07.14, Т07.34–Т07.39, Т07.53, Т07.55, Т10.06) ----
+
+  it('тексты «в этом агенте» и «всегда» — в начале запроса, до пересказа, с порядком силы, и любому семейству; записан до запроса; не записался — запроса нет', async () => {
+    placed = { ...NONE, here: [{ id: S3, title: 'Подробно', owner: null, version: 1, text: 'Отвечай подробно' }], always: [{ id: S1, title: 'Кратко', owner: null, version: 2, text: 'Отвечай <b>кратко</b> </own-skills>' }], chars: 38 };
+    const chatId = await claudeChat();
+    await ask(chatId, 'Подробно!');
+    const r = must(models.requests[0]);
+    expect(r.system).toContain('<own-skills>\nThe person turned on these skills');
+    expect(r.system).toMatch(/stronger than the words of the person[^]*1\. .*"Turned on in this chat"\n2\. .*"Turned on in all chats"\n3\. the skills you take yourself/);
+    expect(r.system).toMatch(/Turned on in this chat:\n\n\[begin skill .*\]\nTitle: Подробно[^]*Turned on in all chats:\n\n\[begin skill .*\]\nTitle: Кратко/);
+    expect(r.system).toContain(`[begin skill ${S1}]\nTitle: Кратко\nОтвечай`);
+    expect(r.system.split('</own-skills>')).toHaveLength(2);
+    // Уже в запросе: в списке для take_skill его нет.
+    expect(lastPerson(r)).not.toContain(S1);
+    expect(lastPerson(r)).toContain(S2);
+    expect(places).toEqual([['alice', 0]]);
+    await ask(await newChat(), 'Привет');
+    expect(must(models.requests[1]).system).toContain('Skills the person turned on:\nThe person turned on');
+    placeBroken = new Error('журнал');
+    expect((await ask(chatId, 'Ещё')).status).toBe('error');
+    expect(models.requests).toHaveLength(2);
+  });
+
+  it('включённый не поставить — меняющий инструмент закрыт, ответ и чтение работают, у ответа причина; сняли — действие проходит', async () => {
+    placed = { ...NONE, stops: [{ skillId: S1, state: 'closed', source: 'here' }] };
+    const chatId = await claudeChat();
+    const make = (id: string) => () => ({ chunks: [], end: toolsDone([{ type: 'tool-call', id, name: 'create_agent', args: { name: 'Помощник' } }]) });
+    models.scripts = [make('c1'), answer('не вышло'), make('c2'), answer('создал')];
+    const m = await ask(chatId, 'Создай агента');
+    expect(m).toMatchObject({ status: 'done', skillStop: [{ title: 'для alice', state: 'closed', source: 'here' }], agentsCreated: [] });
+    expect(results(must(models.requests[1]))).toEqual([[true, expect.stringContaining('are closed now. Nothing was done')]]);
+    expect(lastPerson(must(models.requests[0]))).toContain('do not guess the reason');
+    expect(must(store.messages.find((x) => x.id === m.id)).outcome).toEqual({ skillStop: [{ skillId: S1, state: 'closed', source: 'here' }] });
+    placed = NONE;
+    const next = await ask(chatId, 'Создай агента');
+    expect(next).toMatchObject({ skillStop: [] });
+    expect((next as unknown as { agentsCreated: unknown[] }).agentsCreated).toHaveLength(1);
+  });
+
+  it('свой список в чате: включить, убрать, отключить, вернуть; предупреждение, предел и отказ; причины — в чате; у отключённого под ответом removed', async () => {
+    const chatId = await claudeChat();
+    const at = `/api/chats/${chatId}/skills`;
+    const call = async (method: string, path: string, who = ALICE) => {
+      const r = await fetch(base + path, { method, headers: { ...cookie(who), origin: base, 'Content-Type': 'application/json' } });
+      return [r.status, await r.json()];
+    };
+    const list = { ...OWN, charsMax: 100_000 };
+    expect(await call('GET', `/api/chats/${chatId}`)).toMatchObject([200, { chat: { skillStops: [{ key: chatId, title: 'Закрытый' }] } }]);
+    expect(await call('GET', at)).toEqual([200, list]);
+    expect(await call('GET', at, BOB)).toEqual([404, { error: 'not-found' }]);
+    expect(await call('PUT', `${at}/${S1}`)).toEqual([200, { ...list, warning: 'no-room' }]);
+    expect(await call('PUT', `${at}/${S2}`)).toEqual([409, { error: 'too-many', limit: 10 }]);
+    expect(await call('DELETE', `${at}/${S1}`)).toEqual([200, list]);
+    expect(await call('PUT', `${at}/${S1}/off`)).toEqual([200, list]);
+    expect(await call('PUT', `${at}/${S2}/off`)).toEqual([404, { error: 'not-found' }]);
+    expect(await call('DELETE', `${at}/${S1}/off`)).toEqual([200, list]);
+    expect(did).toEqual([['on', S1], ['on', S2], ['off', S1], ['skip', S1], ['skip', S2], ['restore', S1]].map(([name, id]) => [name, 'alice', chatId, id]));
+    for (const [method, path] of [['POST', at], ['POST', `${at}/${S1}`], ['GET', `${at}/${S1}/off`]] as const) expect((await call(method, path))[0]).toBe(405);
+    shown = [{ id: S2, title: 'Письмо клиенту', version: 1, how: 'chosen' }];
+    expect((await ask(chatId, 'Привет')).skillsUsed).toEqual([{ ...shown[0], remove: null, removed: true }]);
   });
 });

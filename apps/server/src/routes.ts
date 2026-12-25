@@ -4,7 +4,7 @@
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, join, normalize, sep } from 'node:path';
-import { AUTH_BASE_PATH, INSTALL_PENDING_TTL_MS, LOGIN_PROVIDERS, SOCIAL_CALLBACK, SOCIAL_ERROR_CALLBACK, type AccessRequests, type Auth, type LoginProvider, type People, type Roles, type SignInLimitKind, type Skills, type ThingPropertiesStore, type Things, type PersonalChats, type PersonalFiles } from '@system/db';
+import { AUTH_BASE_PATH, INSTALL_PENDING_TTL_MS, LOGIN_PROVIDERS, SOCIAL_CALLBACK, SOCIAL_ERROR_CALLBACK, type AccessRequests, type Auth, type LoginProvider, type People, type Roles, type SignInLimitKind, type Skills, type ThingPropertiesStore, type Things, type PersonalChats, type PersonalFiles, type PersonSkills } from '@system/db';
 import {
   clientIp,
   HttpError,
@@ -83,6 +83,8 @@ export interface RoutesOptions {
   readonly personalChats?: PersonalChats;
   /** Личный файл: поделиться с подтверждением и вернуть «личное» (карточка 5.26). */
   readonly personalFiles?: PersonalFiles;
+  /** Отметки «всегда» (6.61). */
+  readonly personSkills?: PersonSkills;
   /** Отправка письма; подменяется только в тестах. */
   readonly send?: SendInviteMail;
   /** Папка собранного интерфейса (apps/web/dist): index.html и assets/. */
@@ -154,6 +156,7 @@ export function createRoutes(options: RoutesOptions): Routes {
   const skillRoute = createSkillRoutes({
     auth,
     ...(options.skills ? { skills: options.skills } : {}),
+    ...(options.personSkills ? { personSkills: options.personSkills } : {}),
     ...(options.accessRequests ? { requests: options.accessRequests } : {}),
   });
   const accessRequestRoute = createAccessRequestRoutes({ auth, ...(options.accessRequests ? { requests: options.accessRequests } : {}), ...(options.personalFiles ? { personalFiles: options.personalFiles } : {}) });

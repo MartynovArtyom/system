@@ -14,6 +14,7 @@ import { createRoles, type Roles } from './roles.js';
 import { createAccessRequests, type AccessRequests } from './access-requests.js';
 import { createChats, openPlaces, type Chats } from './chats.js';
 import { createMemory, type Memory } from './memory.js';
+import { createPersonSkills, type PersonSkills } from './person-skills.js';
 import { createSkillUse, type SkillUse } from './skill-use.js';
 import { createTasks, type Tasks } from './tasks.js';
 import { createNotifications, type Notifications } from './notifications.js';
@@ -409,6 +410,23 @@ export {
 export { HIDE_ANSWERS, personalFileFrom, type AnswerRequest, type AnswerSource, type Forbidden, type HideAnswers, type SourceVia } from './answer-sources.js';
 export { describeRead, isRead, mergeRead, UNSTATED_IS_WHOLE, type FileRead, type ReadNeed } from './task-reading.js';
 export { EDITABLE, EditMalformed, editReason, editToChanges, viewTask, type EditReason, type TaskReader, type TaskView } from './task-view.js';
+export {
+  OWN_SKILL_STATES,
+  PERSON_SKILL_LIMITS,
+  type OwnSkill,
+  type OwnSkills,
+  type OwnSkillsResult,
+  type OwnSkillSource,
+  type OwnSkillState,
+  type PersonSkills,
+  type ShownStop,
+  type SkillLens,
+  type SkillMark,
+  type SkillStop,
+  type SkillStopSource,
+  type SkillStopState,
+} from './person-skills.js';
+export { countWords } from './words.js';
 export { SKILL_USE_LIMITS, SKILL_WAYS, type NodeSkillUse, type PlacedSkills, type PutSkill, type ShownSkill, type SkillOffer, type SkillTaker, type SkillUse, type SkillWay, type TakenSkill, type TakeSkill } from './skill-use.js';
 export { FINISHED_PAGE, TASK_FORMAT_VERSION, type FinishedTasks, type ChatTask, type TaskChange, type TaskChangeResult, type TaskEditResult, type Tasks, type TasksView } from './tasks.js';
 export { acceptClosed, applyTaskChanges, closedItem, DEFAULT_DONE_WHEN, doneItems, currentPath, duringAnswer, mayAct, namedTasks, parseTaskRef, samePlan, TASK_LIMITS, TASK_STATUSES, TaskRefused, unreadMaterials, untilAccepted, withRead, writingsOf, bindSkill, skillsAtWork, type PersonField, type TaskField, type TaskRead, type TaskDoc, type TaskItem, type TaskRefusal, type TaskStatus, type TaskWriting, type NodeSkill } from './task-rules.js';
@@ -561,6 +579,8 @@ export interface Database {
   openTasks(journal: Journal, keys?: PersonalKeys): Tasks;
   /** Скиллы в ответах агента (карточка 6.51): что предложить, отдать текст и записать, показать под ответом. */
   openSkillUse(journal: Journal): SkillUse;
+  /** Отметки «всегда» и снятые человеком скиллы (карточка 6.61). */
+  openPersonSkills(journal: Journal): PersonSkills;
   /** Уведомления и непрочитанное (карточка 4.1); keys — только названия личных чатов в списке. */
   openNotifications(journal: Journal, keys?: PersonalKeys): Notifications;
   /** Файлы (карточка 5.2): запись, право, ключ байтов, журнал. Байты — у сервера. */
@@ -766,6 +786,9 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
     },
     openTasks(journal, keys) {
       return createTasks(pool, journal, keys);
+    },
+    openPersonSkills(journal) {
+      return createPersonSkills(pool, journal);
     },
     openSkillUse(journal) {
       return createSkillUse(pool, journal);
