@@ -2236,3 +2236,73 @@ test('Т16.65: в журнале Мастера нет названия личн
     expect(leaks, 'в журнале осталось название личного').toEqual([]);
   });
 });
+
+// --- Файл после ответа «рабочее»: решают категории (карточка 5.41, #497) ---
+// Договор — 8058392872, решения — 8058406120 и 8058416586 (решения команды и координатора, не слова владельца). Прежние файлы, «самая
+// закрытая из категорий» и агент коллеги — тесты разработчика; ответ агента по такому файлу — в stage3/chat.spec.ts. Пометка «5.41».
+
+/** Роль автора ставит загруженному категории uploads; роль человека открывает категории opens. В конце автор — снова пользователь. */
+async function withWorkRoles(cast: Cast & { other: Page; otherId: string }, opens: string[], fn: (work: (uploads: string[]) => Promise<OwnFile>) => Promise<void>): Promise<void> {
+  const { master, personId, other: author, otherId: authorId } = cast;
+  await assignRole(master, personId, (await createRole(master, `читает ${rand()}`, { categoryIds: opens })).id);
+  const role = await createRole(master, `загружает ${rand()}`, { upload: ['file'] });
+  await assignRole(master, authorId, role.id);
+  try {
+    await fn(async (uploads) => {
+      await setAccess(master, role.id, { categoryIds: uploads, uploadCategoryIds: uploads });
+      return chatFile(author, null);
+    });
+  } finally {
+    await assignRole(master, authorId, (await rolesOf(master)).find((r) => r.builtin === 'user')!.id);
+  }
+}
+
+test('Т11.18, Т16.39, Т16.31, Т16.51: ответили «рабочее» — файл сразу находит, открывает и скачивает роль с доступом к категории, в которую ложится загруженное автором; роль без доступа о нём не знает; до ответа и после «личное» его не видит никто', async ({ browser, page }) => {
+  await withReaders(browser, page, async (cast) => {
+    // Автор здесь — четвёртый человек: роль общего «коллеги» не меняют.
+    const { master, person, author: outsider, other: author } = cast;
+    const parent = await newCategory(master, 'Ремонт');
+    const child = await newCategory(master, 'Сметы', { parentId: parent.id });
+    await withWorkRoles(cast, [parent.id], async (upload) => {
+      const [work, own] = [await upload([child.id]), await chatFile(author)];
+      const shut = async (file: OwnFile, when: string) => {
+        for (const [who, reader] of [['роль с доступом', person], ['Мастер', master], ['роль без доступа', outsider]] as const) {
+          await expectFile(reader, file, 404, `${who}, ${when}`);
+          await expectTitle(reader, file, false, `${who}, ${when}`);
+        }
+      };
+      await shut(work, 'до ответа');
+      await answerOrigin(author, work.id, 'work');
+      for (const [who, reader] of [['роль с доступом', person], ['Мастер', master], ['автор', author]] as const) {
+        await expectFile(reader, work, 200, who);
+        await expectTitle(reader, work, true, who);
+      }
+      await expectFile(outsider, work, 404, 'роль без доступа');
+      await expectTitle(outsider, work, false, 'роль без доступа');
+      await shut(own, 'после «личное»');
+    });
+  });
+});
+
+test('Т16.39, Т16.31, Т11.18: видимость рабочего файла даёт категория — «публичная» показывает всем название, а содержимое только роли с доступом; «личная» и файл без категорий открыты лишь автору и Мастеру', async ({ browser, page }) => {
+  await withReaders(browser, page, async (cast) => {
+    const { master, person, author: outsider, other: author } = cast;
+    const open = await newCategory(master, 'Общее', { visibility: 'public' });
+    const closed = await newCategory(master, 'Закрытое', { visibility: 'personal' });
+    await withWorkRoles(cast, [open.id, closed.id], async (upload) => {
+      for (const [what, uploads, forRole, forOutsider] of [
+        ['«публичная»', [open.id], 200, 403],
+        ['«личная»', [closed.id], 404, 404],
+        ['без категорий', [], 404, 404],
+      ] as const) {
+        const file = await upload([...uploads]);
+        await answerOrigin(author, file.id, 'work');
+        for (const [who, reader] of [['автор', author], ['Мастер', master]] as const) await expectFile(reader, file, 200, `${what}: ${who}`);
+        for (const [who, reader, status] of [['роль с доступом', person, forRole], ['роль без доступа', outsider, forOutsider]] as const) {
+          await expectFile(reader, file, status, `${what}: ${who}`);
+          await expectTitle(reader, file, status !== 404, `${what}: ${who}`);
+        }
+      }
+    });
+  });
+});

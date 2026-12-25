@@ -4,7 +4,7 @@ import { expect, test } from '../../support/test';
 import { browserFetch, type BrowserResponse } from '../stage1/support/browser-api';
 import { baseUrl, ensureInstalled, expectSignedIn, readState, submitLogin, withMasterCredentials, writeState, type MasterState } from '../stage1/support/install';
 import { newInvitedPerson, signInAsInvitedUser } from '../stage1/support/people';
-import { allowUpload, idOf, PEOPLE_API, rolePerson } from '../stage5/support/roles';
+import { allowUpload, assignRole, createRole, idOf, PEOPLE_API, rolePerson, setAccess } from '../stage5/support/roles';
 import { eicar } from '../stage5/support/threats';
 import { CABINET_COMP, CABINET_DESK, HOME, SYSTEM_SERVICES } from '../stage1/support/paths';
 import { TELLS, fileApi, thingPage, uploadFile, uploadOk, type Uploaded, readContent, uploadToBase } from '../stage5/support/files';
@@ -8595,10 +8595,10 @@ async function untilWords(author: Page, chatId: string, id: string): Promise<voi
 
 const stillWriting = async (author: Page, chatId: string, id: string) => (await replyOf(author, chatId, id)).status;
 
-/** Вопрос, на который агент открывает файл и медленно пишет ответ; не ждать конца. */
-async function askSlowlyAbout(author: Page, chatId: string, file: Payroll): Promise<string> {
+/** Вопрос, на который агент открывает файл — не раньше after — и медленно пишет ответ; не ждать конца. */
+async function askSlowlyAbout(author: Page, chatId: string, file: Payroll, after?: Promise<void>): Promise<string> {
   const since = stubA.completions().length;
-  stubA.queueToolCalls([{ name: 'read_file', args: { id: file.fileId } }]);
+  stubA.queueToolCalls([{ name: 'read_file', args: { id: file.fileId } }], undefined, after);
   const id = await sendForIdNow(author, chatId, `Что там по зарплатам? ${rand()}`);
   await expect.poll(() => answerCalls(stubA, since).at(-1)?.raw.includes(file.secrets[1]!) ?? false, { message: 'подготовка: агент файл не прочитал', timeout: 20_000 }).toBe(true);
   return id;
@@ -8710,7 +8710,8 @@ test('Т05.53, Т05.28: ответ по скрытому файлу участн
     const file = await payroll(author, 'hidden');
     const [his, masters] = [await follow(peer, chatId, 'коллега'), await follow(master, chatId, 'Мастер')];
     const began = his.until(() => his.writing().length > 0, '«Пишет…»');
-    const id = await askSlowlyAbout(author, chatId, file);
+    // Скрытый файл прочитан — «Пишет…» коллеге уже не видно, поэтому агент открывает его, когда коллега увидел.
+    const id = await askSlowlyAbout(author, chatId, file, began.catch(() => {}));
     await began;
     expect(his.writing(), 'у коллеги «Пишет…» не об этом ответе').toEqual([id]);
     await masters.until(() => masters.seen.get(id)?.status === 'done', 'готовый ответ');
@@ -10142,5 +10143,45 @@ test('Т16.65: у чужого файла кнопки «Поделиться» 
     await expect(peer.getByTestId('thing-title')).toContainText(file.name);
     await expect(peer.getByTestId('thing-meta'), 'страница файла не загрузилась').toBeVisible();
     await expect(peer.getByTestId('thing-share'), 'у чужого файла есть кнопка «Поделиться»').toHaveCount(0);
+  });
+});
+
+// --- Ответ агента по файлу, о котором сказали «рабочее» (карточка 5.41, #497) ---
+// Решение координатора 25.12, не слова владельца (#497, 8058416586): читателю, которому файл закрыт ролями, видно закрытое место ответа, а не
+// «ответа нет» (Т05.28 — о прочих скрытых). Кто открывает сам файл — stage5/roles.spec.ts. Пометка «5.41».
+
+test('Т16.39, Т05.46: в открытом чате ответ по рабочему файлу читает тот, чьей роли открыта категория файла, а коллега без доступа видит закрытое место ответа; категорию роли открыли — ответ открылся', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    await allowUpload(master, author);
+    const { people } = parse<{ people: Array<{ id: string; role: { id: string } }> }>(await browserFetch(master, PEOPLE_API));
+    const roleOf = (id: string) => people.find((p) => p.id === id)!.role.id;
+    const [authorRole, peerRole] = [roleOf(await idOf(author)), roleOf(peerId)];
+    const category = await newCategoryApi(master);
+    const reading = await createRole(master, `читает рабочее ${rand()}`);
+    try {
+      await setAccess(master, authorRole, { uploadCategoryIds: [category] });
+      await assignRole(master, peerId, reading.id);
+      const chatId = await createChatApi(author);
+      expect((await putChatModel(author, chatId, connId, GPT_STUB)).status, 'подготовка: модель с инструментами не выбрана').toBe(200);
+      const secret = `zw${rand()}`;
+      const file = await uploadOk(author, chatId, `Смета ${rand()}.txt`, Buffer.from(`Итого ${secret}`));
+      await expect.poll(() => fileState(author, file.id), { message: 'подготовка: файл не обработан', timeout: 60_000 }).toBe('ready');
+      expect((await browserFetch(author, '/api/files/origin', { method: 'POST', ...json({ ids: [file.id], answer: 'work' }) })).status, 'подготовка: ответ «рабочее» не принят').toBe(204);
+      const said = needsConfirm(await giveAccess(author, chatId, peerId), 'hidden', 'поделиться');
+      expect((await giveAccess(author, chatId, peerId, { confirm: said.confirm })).status, 'подготовка: чатом не поделились').toBe(204);
+      const told = await askCalling(author, chatId, [{ name: 'read_file', args: { id: file.id } }]);
+      expect(told.results, 'подготовка: агент файл не прочитал').toContain(secret);
+
+      // Ответ в чате один: true — на его месте заглушка, пусто — его нет вовсе. Карточку файла из ленты открытого чата коллега открывает и без роли.
+      expect(await closedFor(peer, chatId, 'коллега'), 'коллега без доступа к категории видит не закрытое место ответа').toEqual([true]);
+      expect(await closedFor(master, chatId, 'Мастер'), 'Мастеру ответ по рабочему файлу закрыт').toEqual([false]);
+      await setAccess(master, reading.id, { categoryIds: [category] });
+      expect(await closedFor(peer, chatId, 'коллега'), 'роли открыли категорию, а ответ по файлу закрыт').toEqual([false]);
+    } finally {
+      await setAccess(master, authorRole, { uploadCategoryIds: [] });
+      await assignRole(master, peerId, peerRole);
+    }
   });
 });
