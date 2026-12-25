@@ -80,6 +80,16 @@ describe('узел задачи: «дано»', () => {
     expect(more.given.messages).toEqual(['m1', 'm2']);
   });
 
+  it('ответ на несколько ждавших сообщений (6.63): слова человека в узле — все, пересланное — место в том, где оно есть', () => {
+    const c = { ...ctx('a1', 'вот оно', 'm3'), earlier: [{ id: 'm1', text: 'письмо: привет всем' }, { id: 'm2', text: 'ещё раз' }] };
+    const t = one(run(new Map(), [{ op: 'open', forwarded: [{ start: 'привет', end: 'всем' }] }], c));
+    expect(t.given.messages).toEqual(['m1', 'm2', 'm3']);
+    expect(t.given.forwarded).toEqual([{ messageId: 'm1', start: 8, length: 11 }]);
+    expect(refusal(() => run(new Map(), [{ op: 'open', forwarded: [{ start: 'о', end: 'о' }] }], c))[1]).toBe('forwarded-not-found');
+    const more = one(run(new Map([[1, t]]), [{ op: 'fill', node: 'T1', add_message: true, aim: 'x' }], { ...ctx('a2', 'б', 'm5'), earlier: [{ id: 'm4', text: 'а' }] }));
+    expect(more.given.messages).toEqual(['m1', 'm2', 'm3', 'm4', 'm5']);
+  });
+
   it('чужого файла, ненайденного и неоднозначного куска нет: отказ', () => {
     const open = (extra: object, text?: string) => refusal(() => run(new Map(), [{ op: 'open', ...extra }], ctx('a1', text)))[1];
     expect(open({ materials: [{ file: '00000000-0000-4000-8000-0000000000f2', scope: 'весь' }] })).toBe('unknown-file');

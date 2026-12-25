@@ -252,6 +252,8 @@ export interface TaskCall {
   readonly chatId: string;
   readonly answerId: string;
   readonly messageId: string;
+  /** Сообщения, ушедшие вместе с ним (6.63). */
+  readonly earlier?: readonly string[];
   readonly sight: TaskSight;
   /** Прочитанное из файлов (6.44). */
   readonly reading: TaskRead;
@@ -301,7 +303,7 @@ async function lookUp(call: TaskCall, changes: unknown): Promise<TaskToolResult 
 export async function runTask(call: TaskCall, args: Readonly<Record<string, unknown>>): Promise<TaskToolResult> {
   const found = await lookUp(call, args['changes']);
   if (found !== null) return found;
-  const r = await call.tasks.change(call.actor, call.chatId, { answerId: call.answerId, messageId: call.messageId, seen: call.sight.seen, reading: call.reading, changes: args['changes'] });
+  const r = await call.tasks.change(call.actor, call.chatId, { answerId: call.answerId, messageId: call.messageId, ...(call.earlier ? { earlier: call.earlier } : {}), seen: call.sight.seen, reading: call.reading, changes: args['changes'] });
   if (r.ok) {
     call.sight.unopened = null;
     for (const t of r.value) look(call.sight, t);

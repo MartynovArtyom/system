@@ -47,3 +47,4 @@
 1797415000000_open_file_name
 1797416000000_llm_spend_open
 1797510000000_person_skills
+1797520000000_chat_waiting
