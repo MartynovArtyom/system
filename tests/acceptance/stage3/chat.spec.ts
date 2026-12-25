@@ -4,7 +4,7 @@ import { expect, test } from '../../support/test';
 import { browserFetch, type BrowserResponse } from '../stage1/support/browser-api';
 import { baseUrl, ensureInstalled, expectSignedIn, readState, submitLogin, withMasterCredentials, writeState, type MasterState } from '../stage1/support/install';
 import { newInvitedPerson, signInAsInvitedUser } from '../stage1/support/people';
-import { allowUpload, idOf, rolePerson } from '../stage5/support/roles';
+import { allowUpload, idOf, PEOPLE_API, rolePerson } from '../stage5/support/roles';
 import { eicar } from '../stage5/support/threats';
 import { CABINET_COMP, CABINET_DESK, HOME, SYSTEM_SERVICES } from '../stage1/support/paths';
 import { TELLS, fileApi, thingPage, uploadFile, uploadOk, type Uploaded, readContent, uploadToBase } from '../stage5/support/files';
@@ -9823,4 +9823,324 @@ test('Т07.49: после «ок» на открытой странице без
   for (const x of run.slice(1)) await expect(messageById(page, x.id), 'ответ на странице не готов').toHaveAttribute('data-status', 'done');
   expect(await itemStates(page, chatId), 'подготовка: не все пункты готовы').toEqual(['done', 'done', 'done']);
   expect(reloads(), 'страница перезагружалась').toBe(0);
+});
+
+// --- Экран: видимость чата и «Поделиться» (карточка 5.23, #345) ---
+// Тесты экранов — карточка 6.75 (#470), случаи — 8055595955, «да» тимлида — 8055608055. Сервер — 5.15 и 5.26 (тесты выше:
+// `putVisibility`, `giveAccess`, `needsConfirm`). Метки экрана — #470, 8039767359: `chat-visibility`, `chat-visibility-option`,
+// `chat-open-warning`, `chat-open-seen`, `chat-open-counts`, `chat-open-history-option`, `chat-open-confirm`, `chat-share`,
+// `chat-share-email`, `chat-share-submit`, `chat-share-person`, `chat-share-revoke`, `chat-offer-personal`,
+// `chat-offer-personal-yes`, `chat-message-personal-file`. Пометка «5.23».
+
+const ACCESS_TEXTS = {
+  everyone: 'everyone in the company',
+  messages: (n: number) => `Messages to be opened: ${n}`,
+  offer: 'Make it personal again?',
+  personalFile: 'A personal file: it is closed from you',
+} as const;
+const emailOf = async (master: Page, id: string): Promise<string> =>
+  parse<{ people: Array<{ id: string; email: string }> }>(await browserFetch(master, PEOPLE_API)).people.find((p) => p.id === id)!.email;
+/** Сколько сообщений чата видит читатель; закрыт — null. */
+const shownTo = async (reader: Page, chatId: string): Promise<number | null> => {
+  const res = await messagesPage(reader, chatId, 'limit=50');
+  return res.status === 200 ? parse<{ messages: unknown[] }>(res).messages.length : null;
+};
+/** Чат автора с двумя вопросами и ответами — открыт на экране, у переписки виден переключатель видимости. */
+async function ownChatOnScreen(author: Page): Promise<string> {
+  const chatId = await createChatApi(author);
+  await sendForId(author, chatId, `Первый вопрос ${rand()}`);
+  await sendForId(author, chatId, `Второй вопрос ${rand()}`);
+  await openFeed(author, chatId, 'автор');
+  await expect(author.getByTestId('chat-visibility'), 'у своего чата не видно, какой он').toHaveAttribute('data-visibility', 'personal', { timeout: 15_000 });
+  return chatId;
+}
+/** Окно «Поделиться» чатом или файлом: ввести почту, дождаться предупреждения. */
+async function shareOnScreen(page: Page, opener: string, email: string): Promise<void> {
+  const share = page.getByTestId(opener);
+  await expect(share, 'нет кнопки «Поделиться»').toBeVisible({ timeout: 15_000 });
+  await share.click();
+  await page.getByTestId('chat-share-email').fill(email);
+  await page.getByTestId('chat-share-submit').click();
+  await expect(page.getByTestId('chat-open-warning'), 'перед тем как поделиться, нет предупреждения').toBeVisible({ timeout: 15_000 });
+}
+
+test('Т05.27, Т05.34, Т05.38: открывая чат всем, автор видит, кто его увидит и сколько сообщений откроется; пока не выбрал «всё» или «только новое», подтвердить нельзя; «только новое» открывает лишь написанное после', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ author, peer }) => {
+    const chatId = await ownChatOnScreen(author);
+    await author.getByTestId('chat-visibility').click();
+    await author.locator('[data-testid="chat-visibility-option"][data-visibility="public"]').click();
+    const warning = author.getByTestId('chat-open-warning');
+    await expect(warning, 'перед открытием всем нет предупреждения').toBeVisible({ timeout: 15_000 });
+    await expect(author.getByTestId('chat-open-seen'), 'не сказано, что чат увидят все').toHaveAttribute('data-everyone', 'true');
+    await expect(author.getByTestId('chat-open-seen')).toContainText(ACCESS_TEXTS.everyone);
+    const confirm = author.getByTestId('chat-open-confirm');
+    await expect(confirm, 'подтвердить можно, не выбрав, что открыть').toBeDisabled();
+    expect(await shownTo(peer, chatId), 'чат открылся до подтверждения').toBeNull();
+
+    const option = (h: string) => author.locator(`[data-testid="chat-open-history-option"][data-value="${h}"]`);
+    await option('all').check();
+    await expect(author.getByTestId('chat-open-counts'), '«всё»: не сказано, сколько сообщений откроется').toHaveAttribute('data-messages', '4', { timeout: 15_000 });
+    await expect(author.getByTestId('chat-open-counts')).toContainText(ACCESS_TEXTS.messages(4));
+    await option('new').check();
+    await expect(author.getByTestId('chat-open-counts'), '«только новое»: прежние сообщения тоже откроются').toHaveAttribute('data-messages', '0', { timeout: 15_000 });
+    await expect(confirm, 'выбрал, а подтвердить нельзя').toBeEnabled();
+    await confirm.click();
+    await expect(warning, 'предупреждение не закрылось').toHaveCount(0, { timeout: 15_000 });
+    await expect(author.getByTestId('chat-visibility'), 'чат не стал публичным').toHaveAttribute('data-visibility', 'public');
+    expect(await shownTo(peer, chatId), 'коллеге открылась прежняя переписка').toBe(0);
+    await sendForId(author, chatId, `Третий вопрос ${rand()}`);
+    expect(await shownTo(peer, chatId), 'коллеге не открылось написанное после').toBe(2);
+  });
+});
+
+test('Т05.30, Т05.42: «Поделиться» чатом по почте — после подтверждения коллега открывает чат, после «Забрать» не открывает', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId }) => {
+    const chatId = await ownChatOnScreen(author);
+    await shareOnScreen(author, 'chat-share', await emailOf(master, peerId));
+    await expect(author.getByTestId('chat-open-counts'), 'не сказано, сколько сообщений откроется').toHaveAttribute('data-messages', '4');
+    expect(await shownTo(peer, chatId), 'чат открылся до подтверждения').toBeNull();
+    await author.getByTestId('chat-open-confirm').click();
+    const person = author.locator(`[data-testid="chat-share-person"][data-id="${peerId}"]`);
+    await expect(person, 'коллеги нет в списке тех, с кем поделились').toBeVisible({ timeout: 15_000 });
+    expect(await shownTo(peer, chatId), 'коллега не открывает чат, которым поделились').toBe(4);
+    await openFeed(peer, chatId, 'коллега');
+
+    await person.getByTestId('chat-share-revoke').click();
+    await expect(person, 'коллега остался в списке после «Забрать»').toHaveCount(0, { timeout: 15_000 });
+    expect(await shownTo(peer, chatId), 'после «Забрать» коллега открывает чат').toBeNull();
+  });
+});
+
+test('Т05.31: доступ к чату забран у последнего, кому его давали, — Система предлагает вернуть «личное»; согласился — чат личный, Мастеру закрыт', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ master, author, peerId }) => {
+    const chatId = await createChatApi(author);
+    await sendForId(author, chatId, `Вопрос ${rand()}`);
+    const said = needsConfirm(await giveAccess(author, chatId, peerId), 'hidden', 'подготовка: поделиться чатом');
+    expect((await giveAccess(author, chatId, peerId, { confirm: said.confirm })).status, 'подготовка: чатом не поделились').toBe(204);
+    await openFeed(author, chatId, 'автор');
+    const share = author.getByTestId('chat-share');
+    await expect(share, 'нет кнопки «Поделиться»').toBeVisible({ timeout: 15_000 });
+    await share.click();
+    await author.locator(`[data-testid="chat-share-person"][data-id="${peerId}"]`).getByTestId('chat-share-revoke').click();
+
+    const offer = author.getByTestId('chat-offer-personal');
+    await expect(offer, 'забрал у последнего — не предложено вернуть «личное»').toBeVisible({ timeout: 15_000 });
+    await expect(offer).toContainText(ACCESS_TEXTS.offer);
+    expect(await shownTo(master, chatId), 'пока не ответил, Мастер должен видеть чат').toBe(2);
+    await author.getByTestId('chat-offer-personal-yes').click();
+    await expect(author.getByTestId('chat-visibility'), 'чат не стал личным').toHaveAttribute('data-visibility', 'personal', { timeout: 15_000 });
+    expect(await shownTo(master, chatId), 'личный чат открыт Мастеру').toBeNull();
+  });
+});
+
+test('Т05.32: в чате, открытом коллеге, личный файл автора — у коллеги на месте файла отметка, имени файла на странице нет', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ author, peer, peerId }) => {
+    const chatId = await createChatApi(author);
+    const name = `Анализы zq${rand()}.txt`;
+    const file = await uploadOk(author, chatId, name, Buffer.from(`содержимое ${rand()}`));
+    await expect.poll(() => fileState(author, file.id), { message: 'подготовка: файл не обработан', timeout: 60_000 }).toBe('ready');
+    expect((await browserFetch(author, '/api/files/origin', { method: 'POST', ...json({ ids: [file.id], answer: 'personal' }) })).status, 'подготовка: ответ «личное» не принят').toBe(204);
+    const sent = await sendFiles(author, chatId, 'Что в файле?', [file.id]);
+    expect(sent.status, `подготовка: сообщение с файлом не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
+    expect((await waitAgent(author, chatId, parse<Sent>(sent).agent.id)).status, 'подготовка: ответ не завершён').toBe('done');
+    const said = needsConfirm(await giveAccess(author, chatId, peerId), 'hidden', 'подготовка: поделиться чатом');
+    expect((await giveAccess(author, chatId, peerId, { confirm: said.confirm })).status, 'подготовка: чатом не поделились').toBe(204);
+
+    await openFeed(peer, chatId, 'коллега');
+    const mark = inMessage(peer, parse<Sent>(sent).person.id, 'chat-message-personal-file');
+    await expect(mark, 'на месте личного файла нет отметки').toBeVisible({ timeout: 15_000 });
+    await expect(mark).toHaveText(ACCESS_TEXTS.personalFile);
+    expect((await peer.content()).includes(name.split(' ')[1]!.replace('.txt', '')), 'имя личного файла видно коллеге').toBe(false);
+  });
+});
+
+// --- Экран: «личное или рабочее» о файле из личного чата (карточка 5.24, #348) ---
+// Тесты экранов — карточка 6.75 (#470), случаи — 8055595955, «да» тимлида — 8055608055. Сервер — 5.15 (`/api/files/origin`).
+// Метки — #470, 8039767359: `file-origin`, `file-origin-answer` (`data-value`), `file-origin-done`. Рабочий файл получает видимость
+// «личное» (автор, Мастер и те, с кем поделились; роль по категории не действует), поэтому в базе его находит Мастер — #470, 8055681016.
+// Пометка «5.24».
+
+const ORIGIN_TEXTS = {
+  ask: 'Is this file personal or for work?',
+  work: 'The file is for work, it is in the knowledge base.',
+  personal: 'The file is personal.',
+} as const;
+/** Отправить в личном чате сообщение с файлом, не отвечая на вопрос о нём, и дождаться ответа агента. */
+async function sendUnasked(author: Page, chatId: string): Promise<{ file: Uploaded; name: string; messageId: string }> {
+  const name = `zq${rand()}`;
+  const file = await uploadOk(author, chatId, `${name}.txt`, Buffer.from(`содержимое ${rand()}`));
+  await expect.poll(() => fileState(author, file.id), { message: 'подготовка: файл не обработан', timeout: 60_000 }).toBe('ready');
+  const sent = await sendFiles(author, chatId, `Посмотри файл ${rand()}`, [file.id]);
+  expect(sent.status, `подготовка: сообщение с файлом не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
+  expect((await waitAgent(author, chatId, parse<Sent>(sent).agent.id)).status, 'агент не ответил, пока на вопрос о файле нет ответа').toBe('done');
+  return { file, name, messageId: parse<Sent>(sent).person.id };
+}
+const originAnswer = (scope: Page | Locator, value: 'personal' | 'work') => scope.locator(`[data-testid="file-origin-answer"][data-value="${value}"]`);
+
+test('Т16.51, Т16.52: под файлом, отправленным в личном чате, стоит вопрос «личное или рабочее»; агент ответил, не дожидаясь; после перезагрузки вопрос на месте', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ author }) => {
+    const chatId = await createChatApi(author);
+    const { messageId } = await sendUnasked(author, chatId);
+    await openFeed(author, chatId, 'автор');
+    for (const when of ['открыл чат', 'перезагрузил']) {
+      if (when === 'перезагрузил') await author.reload();
+      const ask = inMessage(author, messageId, 'file-origin');
+      await expect(ask, `${when}: под файлом нет вопроса`).toBeVisible({ timeout: 15_000 });
+      await expect(ask).toContainText(ORIGIN_TEXTS.ask);
+      await expect(originAnswer(ask, 'personal'), `${when}: нет ответа «личный»`).toBeVisible();
+      await expect(originAnswer(ask, 'work'), `${when}: нет ответа «рабочий»`).toBeVisible();
+    }
+  });
+});
+
+test('Т16.51, Т16.52: ответ «рабочий» — сказано, что файл рабочий и он в базе, Мастер находит его в базе с именем автора; ответ «личный» — Мастер его не находит', async ({ browser, page }) => {
+  test.setTimeout(240_000);
+  await withChatCast(page, browser, async ({ master, author }) => {
+    const authorEmail = await emailOf(master, await idOf(author));
+    const chatId = await createChatApi(author);
+    const work = await sendUnasked(author, chatId);
+    const own = await sendUnasked(author, chatId);
+    await openFeed(author, chatId, 'автор');
+    for (const [it, value, text] of [[work, 'work', ORIGIN_TEXTS.work], [own, 'personal', ORIGIN_TEXTS.personal]] as const) {
+      const ask = inMessage(author, it.messageId, 'file-origin');
+      await expect(ask, `${value}: под файлом нет вопроса`).toBeVisible({ timeout: 15_000 });
+      await originAnswer(ask, value).click();
+      const done = inMessage(author, it.messageId, 'file-origin-done');
+      await expect(done, `${value}: не сказано, какой файл`).toHaveAttribute('data-value', value, { timeout: 15_000 });
+      await expect(done).toHaveText(text);
+    }
+
+    await master.goto(thingPage(work.file.id));
+    await expect(master.getByTestId('thing-page'), 'Мастер не находит рабочий файл в базе').toBeVisible({ timeout: 15_000 });
+    await expect(master.getByTestId('thing-title'), 'у рабочего файла не его имя').toContainText(work.name);
+    await expect(master.getByTestId('thing-meta'), 'не сказано, чей файл').toContainText(authorEmail);
+    await master.goto(thingPage(own.file.id));
+    await expect(master.getByTestId('no-access'), 'Мастер находит личный файл').toBeVisible({ timeout: 15_000 });
+    expect((await master.content()).includes(own.name), 'Мастеру видно имя личного файла').toBe(false);
+    expect((await browserFetch(master, fileApi(own.file.id))).status, 'личный файл открыт Мастеру').toBe(404);
+  });
+});
+
+test('Т16.51: тот же вопрос стоит на странице файла; ответил там — в чате вопроса больше нет', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ author }) => {
+    const chatId = await createChatApi(author);
+    const { file, messageId } = await sendUnasked(author, chatId);
+    await openFeed(author, chatId, 'автор');
+    await expect(inMessage(author, messageId, 'file-origin'), 'в чате под файлом нет вопроса').toBeVisible({ timeout: 15_000 });
+
+    await author.goto(thingPage(file.id));
+    const ask = author.getByTestId('file-origin');
+    await expect(ask, 'на странице файла нет вопроса').toBeVisible({ timeout: 15_000 });
+    await expect(ask).toContainText(ORIGIN_TEXTS.ask);
+    await originAnswer(ask, 'work').click();
+    await expect(author.getByTestId('file-origin-done'), 'на странице файла ответ не принят').toHaveAttribute('data-value', 'work', { timeout: 15_000 });
+
+    await openFeed(author, chatId, 'автор');
+    await expect(inMessage(author, messageId, 'chat-message-file'), 'файл пропал из сообщения').toBeVisible({ timeout: 15_000 });
+    await expect(inMessage(author, messageId, 'file-origin'), 'ответил на странице файла, а в чате вопрос остался').toHaveCount(0);
+  });
+});
+
+// --- Экран: «Поделиться» файлом (карточка 5.39, #468) ---
+// Тесты экранов — карточка 6.75 (#470), случаи — 8055595955, «да» тимлида — 8055608055. Сервер — 5.26 (тесты выше и в
+// stage5/roles.spec.ts). Метки — #470, 8039767359: `thing-share`, окно из 5.23, `thing-access-revoke`, `chat-offer-personal`,
+// `thing-show-title`, `file-title-dialog`, `file-title-confirm`, `thing-title-shown`. Пометка «5.39».
+
+/** Личный файл автора: загружен в его чат, на вопрос отвечено «личный». */
+async function personalFile(author: Page): Promise<{ id: string; name: string }> {
+  const chatId = await createChatApi(author);
+  const name = `Зарплаты zq${rand()}`;
+  const file = await uploadOk(author, chatId, `${name}.txt`, Buffer.from(`фонд ${rand()}`));
+  await expect.poll(() => fileState(author, file.id), { message: 'подготовка: файл не обработан', timeout: 60_000 }).toBe('ready');
+  expect((await browserFetch(author, '/api/files/origin', { method: 'POST', ...json({ ids: [file.id], answer: 'personal' }) })).status, 'подготовка: ответ «личное» не принят').toBe(204);
+  return { id: file.id, name };
+}
+const opensFile = async (reader: Page, id: string) => (await browserFetch(reader, fileApi(id))).status;
+
+test('Т16.65, Т05.30: делясь личным файлом, автор сначала видит предупреждение — кто увидит файл; без подтверждения коллега файл не открывает, после подтверждения открывает', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId }) => {
+    const file = await personalFile(author);
+    await author.goto(thingPage(file.id));
+    await shareOnScreen(author, 'thing-share', await emailOf(master, peerId));
+    await expect(author.getByTestId('chat-open-seen'), 'не сказано, что файл увидит Мастер').toHaveAttribute('data-master', 'true');
+    await expect(author.locator(`[data-testid="chat-open-named"][data-id="${peerId}"]`), 'не назван коллега').toBeVisible();
+    expect(await opensFile(peer, file.id), 'файл открылся коллеге до подтверждения').toBe(404);
+    await author.getByTestId('chat-open-cancel').click();
+    expect(await opensFile(peer, file.id), 'отменил — а файл открылся коллеге').toBe(404);
+
+    await author.getByTestId('chat-share-email').fill(await emailOf(master, peerId));
+    await author.getByTestId('chat-share-submit').click();
+    await author.getByTestId('chat-open-confirm').click();
+    await expect(author.locator(`[data-testid="chat-share-person"][data-id="${peerId}"]`), 'коллеги нет в списке тех, с кем поделились').toBeVisible({ timeout: 15_000 });
+    expect(await opensFile(peer, file.id), 'после подтверждения коллега файл не открывает').toBe(200);
+  });
+});
+
+test('Т16.65, Т05.31: доступ к файлу забран у последнего, кому его давали, — Система предлагает вернуть «личное»; согласился — файл закрыт и Мастеру', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId }) => {
+    const file = await personalFile(author);
+    const said = needsConfirm(await giveAccess(author, file.id, peerId), 'hidden', 'подготовка: поделиться файлом');
+    expect((await giveAccess(author, file.id, peerId, { confirm: said.confirm })).status, 'подготовка: файлом не поделились').toBe(204);
+    await author.goto(thingPage(file.id));
+    const revoke = author.locator(`[data-testid="thing-access-person"]`).filter({ hasText: await emailOf(master, peerId) }).getByTestId('thing-access-revoke');
+    await expect(revoke, 'нет кнопки «Забрать» у коллеги').toBeVisible({ timeout: 15_000 });
+    await expect(author.getByTestId('thing-share'), 'у своего файла нет кнопки «Поделиться»').toBeVisible();
+    await revoke.click();
+
+    const offer = author.getByTestId('chat-offer-personal');
+    await expect(offer, 'забрал у последнего — не предложено вернуть «личное»').toBeVisible({ timeout: 15_000 });
+    expect(await opensFile(peer, file.id), 'после «Забрать» коллега открывает файл').toBe(404);
+    expect(await opensFile(master, file.id), 'пока не ответил, Мастер должен открывать файл').toBe(200);
+    await author.getByTestId('chat-offer-personal-yes').click();
+    await expect(offer, 'предложение не закрылось').toHaveCount(0, { timeout: 15_000 });
+    await expect.poll(() => opensFile(master, file.id), { message: 'файл снова личный, а Мастер его открывает', timeout: 15_000 }).toBe(404);
+  });
+});
+
+test('Т16.69: «Показать название всем» — после подтверждения коллега видит название файла, но содержимое не открывает', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ author, peer }) => {
+    const file = await personalFile(author);
+    await peer.goto(thingPage(file.id));
+    await expect(peer.getByTestId('no-access'), 'подготовка: коллеге не сказано, что доступа нет').toBeVisible({ timeout: 15_000 });
+    expect((await peer.content()).includes(file.name), 'название личного файла видно до показа').toBe(false);
+
+    await author.goto(thingPage(file.id));
+    const show = author.getByTestId('thing-show-title');
+    await expect(show, 'нет кнопки «Показать название всем»').toBeVisible({ timeout: 15_000 });
+    await show.click();
+    await expect(author.getByTestId('file-title-dialog'), 'перед показом названия нет предупреждения').toBeVisible({ timeout: 15_000 });
+    await author.getByTestId('file-title-confirm').click();
+    await expect(author.getByTestId('thing-title-shown'), 'не сказано, что название видят все').toBeVisible({ timeout: 15_000 });
+
+    await peer.reload();
+    await expect(peer.getByTestId('no-access'), 'коллега не видит названия файла').toContainText(file.name, { timeout: 15_000 });
+    expect(await opensFile(peer, file.id), 'коллега открывает файл, у которого показали только название').toBe(403);
+    expect((await readContent(peer, file.id)).status, 'коллеге отдано содержимое').toBe(403);
+  });
+});
+
+test('Т16.65: у чужого файла кнопки «Поделиться» нет — коллега открыл файл, которым с ним поделились, а у автора кнопка есть', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ author, peer, peerId }) => {
+    const file = await personalFile(author);
+    const said = needsConfirm(await giveAccess(author, file.id, peerId), 'hidden', 'подготовка: поделиться файлом');
+    expect((await giveAccess(author, file.id, peerId, { confirm: said.confirm })).status, 'подготовка: файлом не поделились').toBe(204);
+    await author.goto(thingPage(file.id));
+    await expect(author.getByTestId('thing-share'), 'у своего файла нет кнопки «Поделиться»').toBeVisible({ timeout: 15_000 });
+
+    await peer.goto(thingPage(file.id));
+    await expect(peer.getByTestId('thing-page'), 'коллега не открывает файл, которым с ним поделились').toBeVisible({ timeout: 15_000 });
+    await expect(peer.getByTestId('thing-title')).toContainText(file.name);
+    await expect(peer.getByTestId('thing-meta'), 'страница файла не загрузилась').toBeVisible();
+    await expect(peer.getByTestId('thing-share'), 'у чужого файла есть кнопка «Поделиться»').toHaveCount(0);
+  });
 });
