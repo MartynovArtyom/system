@@ -329,7 +329,7 @@ describe('файлы в чате', () => {
       await page.getByTestId('chat-send').click();
       const file = page.getByTestId('chat-message-file');
       await file.waitFor();
-      expect(fake.last('POST', '/messages')?.body).toEqual({ text: '', files: [fake.files[0]?.id] });
+      expect(fake.last('POST', '/messages')?.body).toEqual({ text: '', files: [fake.files[0]?.id], wait: true });
       expect(await page.getByTestId('chat-attachment').count()).toBe(0);
       await page.reload();
       expect(await file.innerText()).toContain('план.txt');

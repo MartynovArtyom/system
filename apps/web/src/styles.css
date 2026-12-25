@@ -275,7 +275,8 @@ button.danger { color: var(--danger); }
 .chat-refusal { margin: 8px 0; }
 .chat-refusal p { margin: 0 0 8px; }
 .chat-refusal p:last-child { margin-bottom: 0; }
-.chat-refusal-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.chat-message.waiting { border-style: dashed; }
+.chat-waiting-actions, .chat-refusal-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .chat-who .tag { margin-left: 8px; }
 .chat-who .tag.bad { color: var(--danger); border-color: var(--danger); }
 .chat-edit { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; border-left: 3px solid var(--accent); padding: 4px 0 4px 12px; }
@@ -296,6 +297,8 @@ button.danger { color: var(--danger); }
 .chat-compose { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
 .chat-compose textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-m); resize: vertical; min-height: 64px; }
 .chat-compose .hint { grid-column: 1 / -1; }
+.chat-compose-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+@media (max-width: 640px) { .chat-compose-buttons { flex-direction: column-reverse; align-items: stretch; } }
 .chat-back { display: inline-flex; align-items: center; }
 .chat-model-bar { display: grid; gap: 6px; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); min-width: 0; }
 .chat-model-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; }
