@@ -5,6 +5,7 @@ import type { Agent, Chats, JournalActor, MessagePart } from '@system/db';
 import { BASE_RULES } from './base-rules.js';
 import { BASE_TOOL_LINES, PUT_IN_BASE } from './base-tools.js';
 import { RECALL_CLOSED } from './closed-recall.js';
+import { RUN_CODE, RUN_CODE_LINE } from './code-tool.js';
 import { READ_FILE, SEARCH_FILE } from './file-tools.js';
 import { TAKE_SKILL, TAKE_SKILL_LINE } from './skill-use.js';
 import { TASK } from './task.js';
@@ -59,6 +60,7 @@ export function toolsText(names: readonly string[]): string {
   }
   if (names.includes(TAKE_SKILL)) lines.push(TAKE_SKILL_LINE);
   if (names.includes(SEARCH_FILE)) lines.push('search_file: find an exact phrase in an attached text file by its id.');
+  if (names.includes(RUN_CODE)) lines.push(RUN_CODE_LINE);
   // Инструменты базы даются все вместе, правила — сразу за ними (5.10).
   if (names.includes(PUT_IN_BASE)) lines.push(...BASE_TOOL_LINES, BASE_RULES);
   return lines.join('\n');

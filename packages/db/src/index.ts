@@ -90,6 +90,7 @@ export {
 import { createLlmPrices, type LlmPrices } from './llm-spend.js';
 import { createBackups, type Backups, type PgTools } from './backups.js';
 import { createAgentBase, type AgentBase } from './agent-base.js';
+import { createCodeRuns, type CodeRuns } from './code-runs.js';
 import { createPersonalChats, type PersonalChats } from './personal-chats.js';
 import { createPersonalFiles, type PersonalFiles } from './personal-files.js';
 import { createThingProperties, type ThingPropertiesStore } from './thing-properties.js';
@@ -323,6 +324,7 @@ export {
   openTranscripts,
 } from './chats.js';
 export {
+  type AnswerPlace,
   FILE_FORMAT_VERSION,
   FILE_LIMITS,
   FILE_SOURCES,
@@ -363,6 +365,7 @@ export {
   type TextSource,
 } from './base.js';
 export { NO_TEXT_REASONS, TEXT_VIEW, type FileTextInfo, type NoTextReason } from './file-text.js';
+export { CODE_RUN_STATUSES, type CodeRunBody, type CodeRunEnd, type CodeRuns, type CodeRunStatus, type MadeFile } from './code-runs.js';
 export {
   FILE_TYPES,
   SUBTYPE_LANGUAGES,
@@ -593,6 +596,8 @@ export interface Database {
   openThingTypes(journal: Journal): ThingTypes;
   /** Агент и база (карточка 5.10): предложения агента, ответ человека, тип по просьбе. keys — для своих личных файлов. */
   openAgentBase(journal: Journal, keys?: PersonalKeys): AgentBase;
+  /** Запуски кода агентом и готовые файлы (карточка 6.67); keys — для личного. */
+  openCodeRuns(journal: Journal, keys?: PersonalKeys): CodeRuns;
   /** Свойства вещи и предложения категорий (карточка 5.14). */
   openThingProperties(journal: Journal, keys?: PersonalKeys): ThingPropertiesStore;
   /** Скиллы (карточки 6.1 и 6.3): создать, открыть, исправить, версии и откат. */
@@ -828,6 +833,9 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
     openSkills(journal) {
       return createSkills(pool, createThings(pool, journal));
+    },
+    openCodeRuns(journal, keys) {
+      return createCodeRuns(pool, journal, keys);
     },
 
     fileIds() {

@@ -5,7 +5,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Files, FileToCheck, JobQueue, Notifications, PersonalKeys } from '@system/db';
+import type { AnswerPlace, Files, FileToCheck, JobQueue, Notifications, PersonalKeys } from '@system/db';
 import { plainBytes, type FileStore } from './file-store.js';
 import { SCAN_THRESHOLDS, type Signatures } from './upload-signatures.js';
 import type { Quarantine } from './upload-quarantine.js';
@@ -50,8 +50,8 @@ export interface UploadCheckOptions {
   readonly memoryDir?: string;
   readonly now?: () => number;
   readonly log?: (message: string) => void;
-  /** Файл чист: пора достать из него текст (5.6). */
-  readonly onReady?: () => void;
+  /** Файл чист: пора достать из него текст (5.6). answer — ответ, под которым стоит готовый файл агента (6.67). */
+  readonly onReady?: (answer: AnswerPlace | null) => void;
 }
 
 export interface UploadCheck {
@@ -241,8 +241,8 @@ export function createUploadCheck(options: UploadCheckOptions): UploadCheck {
         if ('error' in r) failed(id, r.error);
         else if (r.signature !== null) await caught(id, 'virus', r.signature);
         else {
-          await files.pass(id);
-          options.onReady?.();
+          const answer = await files.pass(id);
+          options.onReady?.(answer);
           retry.delete(id);
         }
       }

@@ -97,6 +97,8 @@ export const JOURNAL_ACTIONS = [
   'file.origin-answered',
   'file.shared',
   'file.made-personal',
+  'code.started',
+  'code.finished',
 ] as const;
 export type JournalAction = (typeof JOURNAL_ACTIONS)[number];
 

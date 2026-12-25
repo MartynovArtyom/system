@@ -1,7 +1,10 @@
 // Сервер чата (карточка 3.4, договор #186 7904831906). Шов 3.1 и слой моделей 3.2 здесь подменены: хранение
 // в памяти с теми же правилами (только владелец, чужое = несуществующее, запертое хранилище), поставщик — сценарий.
 import type { AttachmentPart } from './attachments.js';
+import type { CodeToolDeps } from './code-tool.js';
 import type { FileCall, FileToolResult } from './file-tools.js';
+import type { FileStore } from './file-store.js';
+import type { SandboxJob, SandboxResult } from './sandbox.js';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -47,6 +50,8 @@ import {
   type ChatResult,
   type Chats,
   type ClosedView,
+  type CodeRunBody,
+  type CodeRunStatus,
   type LimitPeriod,
   type MessagePage,
   type MessagePart,
@@ -71,7 +76,6 @@ import {
   type JournalActor,
   type Memory,
   type MemoryReader,
-  type ReadableFile,
   type MemoryRecord,
   type MemoryResult,
   type Responder as SummaryResponder,
@@ -2287,9 +2291,8 @@ class FakeMemory implements Memory {
     this.reads.push({ reader, ref });
     return this.records.get(ref) ?? null;
   }
-  async openFile(): Promise<ReadableFile | null> {
-    return null;
-  }
+  openFile: Memory['openFile'] = async () => null;
+  stillOpen: Memory['stillOpen'] = async () => false;
   async openFileText(): Promise<null> {
     return null;
   }
@@ -2909,6 +2912,18 @@ describe('память чата: индекс и инструмент get_record
       expect(rest.at(-1)).toMatchObject({ reload: false, writing: [] });
       // Запись журнала — одно «открыл чат», а не на каждый запрос.
       expect(store.opened).toEqual([`bob ${chatId}`]);
+    });
+
+    it('готовый файл агента проверен — страница участника получает ответ заново, без «перечитай» (6.67)', async () => {
+      const { chatId } = await shared();
+      slowly();
+      const { agent } = await send(chatId, 'Посчитай');
+      await until(BOB, chatId, await markOf(BOB, chatId), (n) => n.messages.some((m) => m.status === 'done'));
+      const next = news(BOB, chatId, await markOf(BOB, chatId));
+      expect(await waits(next)).toBe(true);
+      chats.answerChanged(chatId, agent.id);
+      const got = await next;
+      expect([got.reload, steps([got], agent.id)]).toEqual([false, [['done', DONE_TEXT]]]);
     });
 
     it('закрытый ответ приходит заглушкой и ленту перечитывать не велит; ответа по скрытой вещи нет: «Пишет…» просто уходит', async () => {
@@ -4195,6 +4210,8 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
   let providers: string[];
   let calls: { reader: MemoryReader; call: FileCall; allowed: number }[];
   let runResult: (call: FileCall, allowed: number) => FileToolResult;
+  let personalIds: Set<string>;
+  let theFiles: ChatFiles;
 
   beforeEach(async () => {
     known = new Map([[F1, part(F1, 'смета.txt')], [F2, part(F2, 'фото.png', 'image/png')]]);
@@ -4205,19 +4222,20 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     caught = new Set();
     closedToBob = new Set();
     closedToAlice = new Set();
+    personalIds = new Set();
     bytes = new Map();
     providers = [];
     calls = [];
     runResult = (c) => ({ text: `File: ${c.id}\n\nсекрет файла`, kept: `File: ${c.id}`, isError: false, chars: 12 });
-    const files: ChatFiles = {
+    const files: ChatFiles = (theFiles = {
       attach: async (_a, _c, ids) => (ids.every((id) => known.has(id)) ? ids.map((id) => must(known.get(id))) : null),
       texts: async (_a, _c, parts) => {
         asked.push(parts.map((p) => p.fileId));
         return new Map([...texts].filter(([id]) => known.has(id) && parts.some((p) => p.fileId === id)));
       },
       states: async (a, ids) => new Map(ids.filter((id) => known.has(id) && !(a.id === 'bob' && closedToBob.has(id))).map((id) => [id, id === F1 ? ('ready' as const) : ('processing' as const)])),
-      personalOf: async (ids) => new Set(ids.filter((id) => id === F1 && known.has(id))),
-      ownPersonal: async (actor, ids) => new Set(ids.filter((id) => id === F1 && known.has(id) && actor.id === 'alice')),
+      personalOf: async (ids) => new Set(ids.filter((id) => (id === F1 || personalIds.has(id)) && known.has(id))),
+      ownPersonal: async (actor, ids) => new Set(ids.filter((id) => (id === F1 || personalIds.has(id)) && known.has(id) && actor.id === 'alice')),
       asks: async (a, ids) => new Set(ids.filter((id) => a.id === 'alice' && id === F1 && known.has(id))),
       caught: async (parts) => new Set(parts.map((p) => p.fileId).filter((id) => caught.has(id))),
       // Проверка (5.8): до её конца содержимое не спрашивается.
@@ -4233,7 +4251,7 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
         calls.push({ reader, call, allowed });
         return runResult(call, allowed);
       },
-    };
+    });
     memory = new FakeMemory();
     await new Promise<void>((r) => server.close(() => r()));
     chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, memory, files, pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
@@ -4658,6 +4676,322 @@ describe('файлы в сообщении (карточка 5.2; Т16.12, Т04.
     expect(summaries.length).toBeGreaterThan(0);
     expect(summaries.every((r) => r.messages.every((m) => m.parts.every((p) => p.type === 'text')))).toBe(true);
     expect(allText(must(summaries[0]))).toContain(FILE_NOT_INCLUDED);
+  });
+  describe('агент считает кодом (карточка 6.67; Т16.61–Т16.67; договор #385 8003142945)', () => {
+    const MADE = '33333333-3333-4333-8333-333333333333';
+    const OUTPUT = 'итого 4242';
+    let act: (job: SandboxJob) => Promise<SandboxResult>;
+    let jobs: SandboxJob[];
+    let statuses: Map<string, CodeRunStatus>;
+    let bodies: Map<string, CodeRunBody>;
+    /** Личный ли итог: читателям чужого чата о нём не говорится. */
+    let own: boolean;
+    let present: boolean;
+    let journalDown: boolean;
+    let start: (tasks?: Tasks) => Promise<void>;
+    const ran = (over: Partial<Extract<SandboxResult, { status: 'ok' }>> = {}): SandboxResult => ({ status: 'ok', ms: 1, stdout: { text: OUTPUT, cut: false }, stderr: { text: '', cut: false }, files: [], skipped: 0, ...over });
+    const codeCall = (id = 'c1', args: Record<string, unknown> = { code: 'print(1)', file_ids: [F1] }) => fileCall(id, 'run_code', args);
+    const calling = (...list: MessagePart[]) => () => ({ chunks: [], end: toolsDone(list) });
+    const toolTexts = (n: number): string => must(must(models.requests[n]).messages.at(-1)).parts.map((p) => (p.type === 'tool-result' ? p.parts.map((x) => x.text).join('') : '')).join('\n---\n');
+
+    beforeEach(async () => {
+      act = async () => ran();
+      jobs = [];
+      statuses = new Map();
+      bodies = new Map();
+      own = false;
+      present = true;
+      journalDown = false;
+      const visible = (viewer: string): boolean => !own || viewer === 'alice';
+      memory.openFile = async (_reader, id) => (known.has(id) ? { file: { id, name: must(known.get(id)).name, mime: 'text/csv', sizeBytes: 3 }, key: null } : null);
+      memory.stillOpen = async () => true;
+      const code: CodeToolDeps = {
+        sandbox: {
+          available: () => present,
+          async run(job) {
+            jobs.push(job);
+            job.onStart?.();
+            return act(job);
+          },
+        },
+        memory,
+        store: { size: async () => 3, read: () => (async function* () {
+          yield Buffer.from('1,2');
+        })(), put: async () => undefined, remove: async () => undefined, freeBytes: async () => 1e12 } as unknown as FileStore,
+        runs: {
+          begin: async () => {
+            if (journalDown) throw Object.assign(new Error('журнал'), { code: 'JOURNAL_UNAVAILABLE' });
+            return { personal: own };
+          },
+          places: async (_a, _p, names) => names.map((name) => ({ id: MADE, name, key: null, sealedKey: null, nameSealed: null })),
+          finish: async (r, end) => {
+            const id = must(r.messageId);
+            if (end.status === 'stopped') statuses.delete(id);
+            else statuses.set(id, end.status);
+            if (end.status !== 'ok') return 'ok';
+            bodies.set(id, { code: end.code, output: end.output, outputCut: end.outputCut });
+            for (const f of end.files) known.set(f.id, part(f.id, f.name, f.mime));
+            return 'ok';
+          },
+          statuses: async (viewer, ids) => new Map(visible(viewer) ? [...statuses].filter(([id]) => ids.includes(id)) : []),
+          get: async (viewer, id) => (visible(viewer) ? (bodies.get(id) ?? null) : null),
+        },
+      };
+      start = async (tasks) => {
+        await new Promise<void>((r) => server.close(() => r()));
+        chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, memory, files: theFiles, code, ...(tasks ? { tasks } : {}), pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
+        server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
+        await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+        base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      };
+      await start();
+    });
+    /** Боб читает чат Алисы по доступу. */
+    const shareAll = (chatId: string): void => {
+      const alice = { id: 'alice', email: 'alice' };
+      const real = { get: store.getChat.bind(store), read: store.readMessages.bind(store), one: store.getMessage.bind(store) };
+      store.transcriptOpen = async () => new Set([chatId]);
+      store.getChat = async (_a, id) => real.get(alice, id);
+      store.readMessages = async (_a, id, o) => real.read(alice, id, o);
+      store.getMessage = async (_a, id, m) => real.one(alice, id, m);
+    };
+    const answerOf = async (chatId: string, who = ALICE): Promise<Record<string, unknown>> => {
+      const r = await get(who, `/api/chats/${chatId}/messages`);
+      return must(((await r.json()) as { messages: Record<string, unknown>[] }).messages.find((m) => m['role'] === 'agent'));
+    };
+    const codeOfAnswer = (chatId: string, id: unknown, who = ALICE) => get(who, `/api/chats/${chatId}/messages/${String(id)}/code`);
+
+    it('инструмент есть, когда есть песочница и модель читает файлы; без неё о нём ни слова', async () => {
+      const names = (): string[] | undefined => must(models.requests.at(-1)).tools?.map((t) => t.name);
+      const chatId = await claudeChat();
+      texts.clear();
+      await finish(chatId, await sendFiles(chatId, { text: 'x', files: [F2] }));
+      expect(names()).toContain('run_code');
+      expect(must(models.requests.at(-1)).system).toContain('run_code:');
+      expect(lastText()).toContain('Code in run_code can open this file');
+      const generic = await newChat();
+      await finish(generic, await sendFiles(generic, { text: 'x', files: [F2] }));
+      expect(names()).toBeUndefined();
+      expect(lastText()).not.toContain('run_code');
+      present = false;
+      const plain = await claudeChat();
+      models.scripts = [calling(codeCall()), answer('Не могу.')];
+      await finish(plain, await sendFiles(plain, { text: 'x', files: [F2] }));
+      expect(JSON.stringify(must(models.requests.at(-1)).tools)).not.toContain('run_code');
+      expect(must(models.requests.at(-1)).system).not.toContain('run_code');
+      expect(jobs).toEqual([]);
+    });
+
+    it('посчитал: вывод — модели, под ответом — файл, пометка и код по отдельному адресу; в переписке вывода нет', async () => {
+      const chatId = await claudeChat();
+      act = async () => ran({ files: [{ name: 'сводка.csv', data: Buffer.from('a,b\n') }] });
+      models.scripts = [calling(codeCall()), answer('Итого 4242.')];
+      await finish(chatId, await sendFiles(chatId, { text: 'Посчитай', files: [F1] }));
+      expect(jobs).toHaveLength(1);
+      expect(toolTexts(1)).toContain(OUTPUT);
+      const m = await answerOf(chatId);
+      expect(m).toMatchObject({ status: 'done', code: null, codeRun: { status: 'ok' }, filesUnread: [] });
+      expect((m['parts'] as { type: string }[]).filter((p) => p.type === 'file')).toEqual([{ type: 'file', fileId: MADE, name: 'сводка.csv', mime: 'text/plain', sizeBytes: 4, state: 'processing', source: 'agent' }]);
+      expect(JSON.stringify(m['parts'])).not.toContain(OUTPUT);
+      const r = await codeOfAnswer(chatId, m['id']);
+      expect([r.status, await r.json()]).toEqual([200, { code: 'print(1)', output: OUTPUT, outputCut: false }]);
+      // Дальше в переписке файл идёт ссылкой, а не содержимым.
+      await finish(chatId, await sendFiles(chatId, { text: 'А ещё?' }));
+      const next = allText(must(models.requests.at(-1)));
+      expect(next).toContain(`[attached file ${MADE}: "сводка.csv"`);
+      expect(next).not.toContain(`[begin file ${MADE}]`);
+      expect(asked.flat()).not.toContain(MADE);
+    });
+
+    it('читатель чата видит файл, пометку и код; личный итог — нет: на месте файла отметка, код отвечает как несуществующий (Т16.65)', async () => {
+      for (const personal of [false, true]) {
+        own = personal;
+        const chatId = await claudeChat();
+        act = async () => ran({ files: [{ name: 'сводка.csv', data: Buffer.from('a,b\n') }] });
+        models.scripts = [calling(codeCall()), answer('Готово.')];
+        await finish(chatId, await sendFiles(chatId, { text: 'Посчитай', files: [F1] }));
+        if (personal) {
+          closedToBob.add(MADE);
+          personalIds.add(MADE);
+        }
+        const { id, ...mine } = await answerOf(chatId);
+        expect((mine['parts'] as { type: string; personal?: boolean }[]).find((p) => p.type === 'file')?.personal).toBe(personal ? true : undefined);
+        const real = { open: store.transcriptOpen, get: store.getChat, read: store.readMessages, one: store.getMessage };
+        shareAll(chatId);
+        const his = await answerOf(chatId, BOB);
+        const code = await codeOfAnswer(chatId, id, BOB);
+        if (personal) {
+          expect(his['parts']).toContainEqual({ type: 'personal-file' });
+          expect(his).not.toHaveProperty('codeRun');
+          expect(JSON.stringify(his)).not.toMatch(new RegExp(`${MADE}|сводка|4242`));
+          expect([code.status, await code.json()]).toEqual([404, { error: 'not-found' }]);
+        } else {
+          expect(his).toMatchObject({ codeRun: { status: 'ok' }, code: null });
+          expect(his['parts']).toContainEqual({ type: 'file', fileId: MADE, name: 'сводка.csv', mime: 'text/plain', sizeBytes: 4, state: 'processing', source: 'agent' });
+          expect(code.status).toBe(200);
+        }
+        Object.assign(store, { transcriptOpen: real.open, getChat: real.get, readMessages: real.read, getMessage: real.one });
+      }
+    });
+
+    it('код закрытого ответа, чужого чата и ответа без запуска — одно и то же «нет такого»', async () => {
+      const chatId = await claudeChat();
+      models.scripts = [calling(codeCall()), answer('Готово.'), answer('без кода')];
+      await finish(chatId, await sendFiles(chatId, { text: 'Посчитай', files: [F1] }));
+      const { id } = await answerOf(chatId);
+      await finish(chatId, await sendFiles(chatId, { text: 'x' }));
+      const none = must(store.messages.at(-1)).id;
+      const other = await claudeChat();
+      const missing = [await codeOfAnswer(chatId, none), await codeOfAnswer(other, id), await codeOfAnswer(chatId, id, BOB), await codeOfAnswer(chatId, MADE)];
+      const read = store.getMessage.bind(store);
+      store.getMessage = async (a, c, m) => {
+        const r = await read(a, c, m);
+        return r.ok ? { ok: true, value: { ...r.value, parts: [], closed: true } } : r;
+      };
+      missing.push(await codeOfAnswer(chatId, id));
+      const page = store.readMessages.bind(store);
+      store.readMessages = async (a, c, o) => {
+        const r = await page(a, c, o);
+        return r.ok ? { ok: true, value: { ...r.value, messages: r.value.messages.map((m) => (m.id === id ? { ...m, parts: [], closed: true as const } : m)) } } : r;
+      };
+      const shut = must((await listed(chatId)).find((m) => m.id === id));
+      expect(shut.parts).toEqual([{ type: 'closed-answer' }]);
+      expect(shut).not.toHaveProperty('codeRun');
+      for (const r of missing) expect([r.status, await r.text()]).toEqual([404, JSON.stringify({ error: 'not-found' })]);
+    });
+
+    it('пока считает — «running», пока ждёт — «queued»; обновление приходит сразу; строки «проверяется» рядом нет; кончил — пусто (Т16.67)', async () => {
+      let go = (): void => undefined;
+      act = () => new Promise((resolve) => (go = () => resolve(ran({ files: [{ name: 'сводка.csv', data: Buffer.from('a') }] }))));
+      const chatId = await claudeChat();
+      models.scripts = [calling(codeCall()), answer('Готово.')];
+      const sent = (await (await sendFiles(chatId, { text: 'x', files: [F1] })).json()) as Sent;
+      const updates = (code: string) => get(ALICE, `/api/chats/${chatId}/messages/${sent.agent.id}/updates?after=0&code=${code}`).then(async (r) => (await r.json()) as { code: string | null; checking: boolean; status: string });
+      let u = await updates('');
+      while (u.code === null && u.status === 'streaming') u = await updates('');
+      expect(u).toMatchObject({ code: 'running', checking: false });
+      expect(await answerOf(chatId)).toMatchObject({ code: 'running', status: 'streaming' });
+      expect(await answerOf(chatId)).not.toHaveProperty('codeRun');
+      // Читателю чата о работающем коде не говорится: это видит спросивший.
+      const real = { transcriptOpen: store.transcriptOpen, getChat: store.getChat, readMessages: store.readMessages, getMessage: store.getMessage };
+      shareAll(chatId);
+      expect((await answerOf(chatId, BOB))['code']).toBeNull();
+      Object.assign(store, real);
+      const next = updates('running');
+      go();
+      expect((await next).code).toBeNull();
+      await readAll(chatId, sent.agent.id);
+      await chats.idle();
+      expect(await answerOf(chatId)).toMatchObject({ code: null, status: 'done' });
+    });
+
+    it.each(['time', 'memory', 'busy', 'unavailable'] as const)('не вышло (%s): ответ есть, пометка о неудаче есть, вывода и кода нет ни у кого (Т16.63)', async (status) => {
+      act = async () => ({ status });
+      const chatId = await claudeChat();
+      models.scripts = [calling(codeCall()), answer('Посчитать не удалось.')];
+      await finish(chatId, await sendFiles(chatId, { text: 'x', files: [F1] }));
+      expect(toolTexts(1)).toMatch(/do not state any numbers/);
+      const m = await answerOf(chatId);
+      expect(m).toMatchObject({ status: 'done', codeRun: { status } });
+      expect((await codeOfAnswer(chatId, m['id'])).status).toBe(404);
+    });
+
+    it('журнал недоступен — кода нет, модели сказано, что ничего не посчитано; ответ идёт дальше', async () => {
+      journalDown = true;
+      const chatId = await claudeChat();
+      models.scripts = [calling(codeCall()), answer('Не вышло.')];
+      await finish(chatId, await sendFiles(chatId, { text: 'x', files: [F1] }));
+      expect(jobs).toEqual([]);
+      expect(toolTexts(1)).toMatch(/Code cannot be run now.*do not state any numbers/);
+      expect((await answerOf(chatId))['status']).toBe('done');
+    });
+
+    it('опора ответа записана до запуска; не записалась — кода нет (Т05.33)', async () => {
+      const chatId = await claudeChat();
+      models.scripts = [calling(codeCall()), answer('ок')];
+      act = async () => {
+        expect(memory.noted.at(-1)).toMatchObject({ via: 'read', refs: [`file:${F1}`] });
+        return ran();
+      };
+      await finish(chatId, await sendFiles(chatId, { text: 'x', files: [F1] }));
+      expect(jobs).toHaveLength(1);
+      models.scripts = [
+        () => {
+          memory.noteFails = true;
+          return calling(codeCall())();
+        },
+        answer('нет'),
+      ];
+      await sendFiles(chatId, { text: 'ещё', files: [F1] });
+      await chats.idle();
+      expect(jobs).toHaveLength(1);
+    });
+
+    it('один запуск за круг и три за ответ', async () => {
+      const chatId = await claudeChat();
+      models.scripts = [calling(codeCall('a'), codeCall('b')), calling(codeCall('c')), calling(codeCall('d')), calling(codeCall('e')), answer('готово')];
+      await finish(chatId, await sendFiles(chatId, { text: 'x', files: [F1] }));
+      expect(jobs).toHaveLength(3);
+      expect(toolTexts(1)).toContain('only one code run at a time');
+      // Четвёртого круга с инструментами нет, и запуску в нём взяться неоткуда.
+      expect(must(models.requests[3]).tools).toBeUndefined();
+    });
+
+    it('вывод занимает общий предел знаков ответа вместе с чтением файлов', async () => {
+      const chatId = await claudeChat();
+      act = async () => ran({ stdout: { text: 'я'.repeat(500), cut: false } });
+      runResult = () => ({ text: 'x', kept: 'x', isError: false, chars: 1 });
+      models.scripts = [calling(codeCall()), calling(fileCall('r', 'read_file', { id: F1 })), answer('ок')];
+      await finish(chatId, await sendFiles(chatId, { text: 'x', files: [F1] }));
+      expect(calls[0]?.allowed).toBe(99_500);
+    });
+
+    it('файл, которого модель не видела, код прочитал — под ответом он не назван непрочитанным; не прочитал — назван', async () => {
+      const run = async (status: 'ok' | 'time'): Promise<unknown> => {
+        known.set(F2, { ...must(known.get(F2)), mime: 'application/zip' });
+        act = async () => (status === 'ok' ? ran() : { status });
+        const chatId = await claudeChat();
+        models.scripts = [calling(codeCall('c', { code: 'x', file_ids: [F2.toUpperCase()] })), answer('ок')];
+        memory.openFile = async () => ({ file: { id: F2, name: 'a.zip', mime: 'application/zip', sizeBytes: 3 }, key: null });
+        await finish(chatId, await sendFiles(chatId, { text: 'x', files: [F2] }));
+        return (await answerOf(chatId))['filesUnread'];
+      };
+      expect(await run('ok')).toEqual([]);
+      expect(await run('time')).toMatchObject([{ fileId: F2 }]);
+    });
+
+    it('пока задача не «в работе», код не запускается; с ней — запускается (Т07.28)', async () => {
+      const doc: TaskDoc = {
+        status: 'working', aim: 'a', deliverable: 'b', doneWhen: null, result: null, decision: null, writtenIn: {}, items: [], awaitingIn: null,
+        given: { messages: [], forwarded: [], materials: [] },
+      };
+      let now: ChatTask[] = [];
+      await start({ current: async () => ({ ok: true, value: now }), markRead: async () => [], accept: async () => [] } as unknown as Tasks);
+      const chatId = await claudeChat();
+      const run = async (): Promise<string> => {
+        models.scripts = [calling(codeCall()), answer('ок')];
+        await finish(chatId, await sendFiles(chatId, { text: 'x', files: [F1] }));
+        return toolTexts(models.requests.length - 1);
+      };
+      expect([await run(), jobs.length]).toEqual([NO_TASK_AT_WORK, 0]);
+      now = [{ number: 1, version: 1, status: 'working', doc, messages: [] }];
+      expect(await run()).toContain(OUTPUT);
+      expect(jobs).toHaveLength(1);
+    });
+
+    it('стоп во время запуска: песочнице сказано остановиться, ответ «остановлен», о неудаче не сказано', async () => {
+      const chatId = await claudeChat();
+      act = (job) => new Promise((resolve) => job.signal?.addEventListener('abort', () => resolve({ status: 'stopped' }), { once: true }));
+      models.scripts = [calling(codeCall())];
+      const sent = (await (await sendFiles(chatId, { text: 'x', files: [F1] })).json()) as Sent;
+      for (let i = 0; jobs.length === 0 && i < 200; i += 1) await new Promise((r) => setTimeout(r, 5));
+      await post(ALICE, `/api/chats/${chatId}/stop`, {});
+      await readAll(chatId, sent.agent.id);
+      await chats.idle();
+      const m = await answerOf(chatId);
+      expect(m['status']).toBe('stopped');
+      expect(m).not.toHaveProperty('codeRun');
+    });
   });
 });
 

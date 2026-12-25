@@ -3,7 +3,7 @@
 // опора ответа и места узла задачи — все источники чата с номером не больше их собственного.
 import type pg from 'pg';
 import { isUuid, type JournalActor } from './journal.js';
-import { historyFrom, isMasterSql, opensKept, readsTranscript } from './things.js';
+import { historyFrom, isMasterSql, opensKept, readsAnswerOf, readsTranscript } from './things.js';
 
 /** read — модель получила содержимое; line — только строку индекса памяти. */
 export type SourceVia = 'read' | 'line';
@@ -69,7 +69,7 @@ function refOf(ref: string): { chat: boolean; id: string } | null {
 
 /**
  * Записать, что получила модель для ответа messageId: файлы этого чата, подсказку агента и refs. Вещь, которая не файл, — источник,
- * только если прочитана (read). Из другого чата, своего и чужого, переходят все его источники: его пересказ и сообщения могли
+ * только если прочитана (read). С прочитанным готовым файлом агента (6.67) переходит и то, на что опирался ответ, где он сделан. Из другого чата, своего и чужого, переходят все его источники: его пересказ и сообщения могли
  * их передать, а открыт ли сам чат, об этом не говорит. false — чат не этого человека или ответа в нём нет.
  */
 export async function noteSources(pool: pg.Pool, actor: JournalActor, chatId: string, messageId: string, via: SourceVia, refs: readonly string[]): Promise<boolean> {
@@ -117,6 +117,14 @@ export async function noteSources(pool: pg.Pool, actor: JournalActor, chatId: st
             WHERE t."id" = ANY($2::uuid[]) AND t."kind" NOT IN ('chat', 'agent') AND (f."id" IS NOT NULL OR $3 = 'read')) x ON CONFLICT DO NOTHING`,
           [messageId, files, via],
         );
+        if (via === 'read') {
+          const made = `SELECT b."kind", b."sourceId", b."via" FROM "file" f JOIN "chat_answer_source" b ON b."messageId" = f."answerId" WHERE f."id" = ANY($2::uuid[])`;
+          await client.query(
+            `INSERT INTO "chat_source" ("chatId", "kind", "sourceId", "via", "fromSeq") SELECT DISTINCT $1::uuid, x."kind", x."sourceId", x."via", $3::bigint FROM (${made}) x WHERE x."sourceId" <> $1::uuid ${KEEP}`,
+            [chatId, files, seq],
+          );
+          await client.query(`${own}(${made}) x WHERE x."sourceId" <> $3::uuid ON CONFLICT DO NOTHING`, [messageId, files, chatId]);
+        }
       }
       for (const id of new Set(parsed.filter((p) => p.chat && p.id !== chatId.toLowerCase()).map((p) => p.id))) {
         await client.query(
@@ -188,6 +196,7 @@ const LENT = `EXISTS (SELECT 1 FROM "file" lf WHERE lf."id" = ft."id" AND lf."se
  * Закрыт ли источник x хотя бы одному из людей $2 (Т05.14, Т05.33, Т05.39). Личный файл закрыт всем, кроме автора; другой файл и
  * вещь — кто их не открывает; чат — кто не читает его целиком. Нет в базе или записи не было — закрыто. Одна строка о неличном
  * (название) не закрывает; о личном файле, которым поделились (5.26), — закрывает тем, кто его не открывает. Подсказка агента сама не закрывает: её источники записаны рядом.
+ * Так и готовый файл агента (6.67) не закрыт тому, кто читает переписку до ответа с ним: из чего файл сделан, записано рядом с ним (noteSources).
  */
 const shutSql = (asker: boolean): string => `CASE x."kind"
   WHEN 'unknown' THEN ${String(!asker)}
@@ -197,7 +206,7 @@ const shutSql = (asker: boolean): string => `CASE x."kind"
       FROM "chat" bc JOIN "thing" bt ON bt."id" = bc."id" WHERE bc."id" = x."sourceId"), ${String(!asker)})
   ELSE coalesce((
     SELECT ${asker ? '' : 'ft."personalOrigin" OR '}((x."via" = 'read'${asker ? '' : ` OR ${LENT}`}) AND EXISTS (
-      SELECT 1 FROM unnest($2::uuid[]) AS r(id) WHERE NOT ${opensKept('ft', 'r.id', isMasterSql('r.id'))}))
+      SELECT 1 FROM unnest($2::uuid[]) AS r(id) WHERE NOT (${opensKept('ft', 'r.id', isMasterSql('r.id'))} OR ${readsAnswerOf('ft', 'r.id', isMasterSql('r.id'))})))
       FROM "thing" ft WHERE ft."id" = x."sourceId"), ${String(!asker)}) END`;
 const SHUT = shutSql(false);
 /** То же спросившему, $2 — он один: закрыто только то, к чему доступ у него забрали (решение 8005068671). Чего уже нет и о чём нет записи, он видел. */
