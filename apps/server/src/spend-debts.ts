@@ -1,9 +1,10 @@
 // Расход, который не записался (карточка 3.34; Т02.33–Т02.35, Т02.15, Т02.16; договор — #394 8010828561, принят 8010851209).
 // Стоит между слоем моделей и учётом подключений. Запись не прошла — повторяется сразу, потом фоном, пока не пройдёт; номер
 // строки ставится до первой попытки, поэтому второй строки повтор не даёт. Пока расход подключения не записан, лимит на нём
-// закрыт: сумма в базе меньше настоящей. Долги живут в памяти: сервер убили — долг потерян.
+// закрыт: сумма в базе меньше настоящей. Долги живут в памяти, но начатый запрос отмечен в базе (3.36, Т02.50; договор — #415
+// 8014104263, принят 8014675996): сервер убили — при подъёме такой запрос становится долгом и пишется оценкой.
 import { randomUUID } from 'node:crypto';
-import type { JournalActor, LlmConnections, SpendInput } from '@system/db';
+import type { JournalActor, LlmConnections, SpendInput, SpendRecovery } from '@system/db';
 import { HttpError } from './http.js';
 
 /** Пределы исполнителя, не строки ТЗ. */
@@ -26,10 +27,17 @@ export const SPEND_DEBT = {
    * лимита у подключения нет, а не пишется одна таблица расхода. Уже идущие ответы свой расход добавляют и сверх него: он не теряется.
    */
   max: 10_000,
+  /** Сколько старт сервера ждёт записи оборванного прошлым запуском; остальное дописывает фон. */
+  recoverMs: 10_000,
 };
 export type SpendDebtLimits = { readonly [K in keyof typeof SPEND_DEBT]: (typeof SPEND_DEBT)[K] };
 
-export interface SpendDebts extends Pick<LlmConnections, 'recordSpend' | 'spendStatus'> {
+export interface SpendDebts extends Pick<LlmConnections, 'recordSpend' | 'spendStatus' | 'openSpend'> {
+  /**
+   * Запросы, оборванные падением сервера, — в учёт оценкой (3.36). Зовётся один раз, до приёма запросов; не бросает: что не
+   * записалось, пишет фон, а до тех пор лимит на этих подключениях закрыт.
+   */
+  recover(): Promise<void>;
   /** Остановка сервера: последняя попытка записать всё; не вышло — в лог число потерянных строк. */
   finish(): Promise<void>;
 }
@@ -56,7 +64,7 @@ interface Debt {
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 const codeOf = (err: unknown): string => String((err as { code?: unknown } | null)?.code ?? 'ошибка');
 
-export function createSpendDebts(connections: Pick<LlmConnections, 'recordSpend' | 'spendStatus'>, options: SpendDebtOptions = {}): SpendDebts {
+export function createSpendDebts(connections: Pick<LlmConnections, 'recordSpend' | 'spendStatus' | 'openSpend'>, recovery: SpendRecovery, options: SpendDebtOptions = {}): SpendDebts {
   const limits: SpendDebtLimits = { ...SPEND_DEBT, ...options.limits };
   const now = options.now ?? Date.now;
   const log = options.log ?? ((m: string) => console.error(m));
@@ -67,6 +75,9 @@ export function createSpendDebts(connections: Pick<LlmConnections, 'recordSpend'
   let timer: ReturnType<typeof setTimeout> | null = null;
   let pause = limits.firstMs;
 
+  /** Начатые этим запуском запросы, пока не прочитано, что осталось от прошлого: их считать оборванными нельзя. null — прочитано. */
+  let unread: Set<string> | null = null;
+
   /** Долги, которые уже не прошли хоть раз. */
   const late = (): Debt[] => [...debts].filter((d) => d.failed);
 
@@ -75,6 +86,32 @@ export function createSpendDebts(connections: Pick<LlmConnections, 'recordSpend'
     const since = Math.min(...list.map((d) => d.since));
     if (list.length === 0 || now() - since < limits.stuckMs) return;
     stuck = { since: Math.min(since, stuck?.since ?? since), requests: Math.max(list.length, stuck?.requests ?? 0) };
+  }
+
+  async function inTime<T>(work: Promise<T>): Promise<T> {
+    let tooLong: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        work,
+        new Promise<never>((_, no) => {
+          tooLong = setTimeout(() => no(Object.assign(new Error('учёт расхода: база отвечает слишком долго'), { code: 'TIMEOUT' })), limits.attemptMs);
+        }),
+      ]);
+    } finally {
+      clearTimeout(tooLong);
+    }
+  }
+
+  /** Оборванное прошлым запуском — в долги. Уже просроченные: их записи ждёт лимит, и фон их не пропустит. */
+  async function readLeftovers(): Promise<void> {
+    const own = unread;
+    if (own === null) return;
+    const found = await inTime(recovery.spendLeftovers());
+    if (unread !== own) return; // Прочитала соседняя попытка.
+    unread = null;
+    for (const { actor, input } of found) {
+      if (!own.has(input.id)) debts.add({ actor, input, since: now(), attempt: null, failed: true });
+    }
   }
 
   /** Одна попытка записать долг, не дольше attemptMs. Не прошла — ошибка, долг остаётся. */
@@ -91,31 +128,23 @@ export function createSpendDebts(connections: Pick<LlmConnections, 'recordSpend'
         debt.attempt = null;
       }
     })();
-    let tooLong: ReturnType<typeof setTimeout> | undefined;
     try {
-      return await Promise.race([
-        debt.attempt,
-        new Promise<never>((_, no) => {
-          tooLong = setTimeout(() => no(Object.assign(new Error('учёт расхода: запись идёт слишком долго'), { code: 'TIMEOUT' })), limits.attemptMs);
-        }),
-      ]);
+      return await inTime(debt.attempt);
     } catch (err) {
       if (debts.has(debt)) {
         debt.failed = true;
         plan();
       }
       throw err;
-    } finally {
-      clearTimeout(tooLong);
     }
   }
 
   function plan(): void {
-    if (timer !== null || (late().length === 0 && stuck === null)) return;
+    if (timer !== null || (late().length === 0 && stuck === null && unread === null)) return;
     timer = setTimeout(() => {
       void background().finally(() => {
         timer = null;
-        pause = late().length === 0 ? limits.firstMs : Math.min(pause * 2, limits.maxMs);
+        pause = late().length === 0 && unread === null ? limits.firstMs : Math.min(pause * 2, limits.maxMs);
         plan();
       });
     }, pause);
@@ -141,6 +170,7 @@ export function createSpendDebts(connections: Pick<LlmConnections, 'recordSpend'
 
   async function background(): Promise<void> {
     let failures = 0;
+    await readLeftovers().catch((err: unknown) => log(`учёт расхода: оборванные запросы не прочитаны, повторю (${codeOf(err)})`));
     for (const debt of late()) {
       if (!debts.has(debt)) continue; // Записан, пока фон был занят другими.
       try {
@@ -178,12 +208,16 @@ export function createSpendDebts(connections: Pick<LlmConnections, 'recordSpend'
     },
 
     async spendStatus(actor, id, model, at) {
+      if (unread !== null) await readLeftovers().catch(() => undefined);
       // Долги — до чтения суммы: записанный во время чтения в неё мог не попасть.
       const owed = [...debts].filter((d) => d.input.connectionId.toLowerCase() === id.toLowerCase());
       const gate = await connections.spendStatus(actor, id, model, at);
       if (!gate.ok || gate.value.limit?.reached) return gate;
       if (!(await room())) throw new HttpError(503, { error: 'unavailable' });
-      if (owed.length === 0 || gate.value.limit === null) return gate;
+      if (gate.value.limit === null) return gate;
+      // Что осталось от прошлого запуска, неизвестно — значит, неизвестна и сумма.
+      if (unread !== null) throw new HttpError(503, { error: 'unavailable' });
+      if (owed.length === 0) return gate;
       for (const debt of owed.filter((d) => debts.has(d))) {
         try {
           await write(debt);
@@ -193,6 +227,37 @@ export function createSpendDebts(connections: Pick<LlmConnections, 'recordSpend'
         }
       }
       return connections.spendStatus(actor, id, model, at);
+    },
+
+    async openSpend(actor, input) {
+      unread?.add(input.id);
+      await inTime(connections.openSpend(actor, input));
+    },
+
+    async recover() {
+      unread = new Set();
+      const until = now() + limits.recoverMs;
+      try {
+        await readLeftovers();
+      } catch (err) {
+        log(`учёт расхода: оборванные запросы не прочитаны, повторю (${codeOf(err)})`);
+        plan();
+        return;
+      }
+      const found = debts.size;
+      if (found === 0) return;
+      let failures = 0;
+      for (const debt of [...debts]) {
+        if (failures >= limits.failuresInRow || now() >= until) break;
+        try {
+          await write(debt);
+          failures = 0;
+        } catch {
+          failures += 1;
+        }
+      }
+      log(`учёт расхода: оборвано падением сервера запросов: ${found}, записано оценкой: ${found - debts.size}`);
+      plan();
     },
 
     async finish() {

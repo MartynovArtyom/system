@@ -291,6 +291,8 @@ export interface MessagePatch {
   readonly outcome?: unknown;
   /** Ответ закончился (done или error) на глазах: «прочитано» — той же транзакцией, иначе список чатов мигнёт непрочитанным (4.1). */
   readonly seen?: boolean;
+  /** Идущий запрос к модели и сколько знаков он уже дал (3.36): пишется той же командой, что и сообщение. */
+  readonly spend?: { readonly id: string; readonly outputChars: number };
   /**
    * Ответ закончился (done или error) не на глазах: уведомление — той же транзакцией (4.4), иначе остановка сервера между двумя
    * записями оставит непрочитанный ответ без уведомления. С остановленным и идущим не делает ничего.
@@ -1518,7 +1520,8 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         if ((nextStatus === 'error') !== (nextReason !== null)) return { ok: false, error: 'bad-reason' };
         if (!outcomeFits(outcome, row.role, nextStatus, nextReason)) return { ok: false, error: 'bad-outcome' };
         const r = await client.query<MessageRow>(
-          `UPDATE "chat_message" m SET
+          `WITH spend AS (UPDATE "llm_spend_open" SET "outputChars" = $18::bigint, "updatedAt" = now() WHERE "id" = $19::uuid AND "messageId" = $1)
+           UPDATE "chat_message" m SET
              "status" = $2, "errorReason" = $3,
              "connectionId" = CASE WHEN $4 THEN $5::uuid ELSE m."connectionId" END,
              "provider" = CASE WHEN $4 THEN $6 ELSE m."provider" END,
@@ -1551,6 +1554,8 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
             versionOf(parts ?? []),
             patch.outcome !== undefined,
             outcome === null ? null : JSON.stringify(outcome),
+            patch.spend?.outputChars ?? null,
+            patch.spend?.id ?? null,
           ],
         );
         const saved = r.rows[0] as MessageRow;

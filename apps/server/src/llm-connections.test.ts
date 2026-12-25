@@ -227,6 +227,9 @@ const memory: LlmConnections = {
   async recordSpend() {
     throw new Error('не нужно адресам подключений');
   },
+  async openSpend() {
+    throw new Error('не нужно адресам подключений');
+  },
   // Выдача (3.10) — те же правила, что в шве; настоящие — packages/db/src/llm-shares.integration.test.ts.
   async shares(actor, id, at) {
     const r = rows.find((x) => x.id === id && x.ownerId === actor.id);

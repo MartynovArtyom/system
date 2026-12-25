@@ -59,7 +59,10 @@ export {
   type SharePerson,
   type ShareReport,
   type SpendGate,
+  type OpenSpend,
   type SpendInput,
+  type SpendLeftover,
+  type SpendRecovery,
 } from './llm-connections.js';
 export {
   LIMIT_PERIODS,
@@ -91,7 +94,7 @@ import { createPersonalFiles, type PersonalFiles } from './personal-files.js';
 import { createThingProperties, type ThingPropertiesStore } from './thing-properties.js';
 import { createThingTypes, type ThingTypes } from './types.js';
 import { createSkills, type Skills } from './skills.js';
-import { createLlmConnections, type LlmConnections } from './llm-connections.js';
+import { createLlmConnections, createSpendRecovery, type LlmConnections, type SpendRecovery } from './llm-connections.js';
 import { QUEUE_MIGRATIONS_DIR, createJobQueue, migrateQueue, queueMigrated, type JobQueue, type JobQueueOptions } from './queue.js';
 
 export {
@@ -583,6 +586,8 @@ export interface Database {
    * через хранилище keys (undefined — хранилище не настроено, шифрование отвечает KeysUnavailableError).
    */
   openLlmConnections(journal: Journal, keys: PersonalKeys | undefined): LlmConnections;
+  /** Расход, оборванный падением сервера (3.36): отметки всех людей, только для подъёма. */
+  openSpendRecovery(): SpendRecovery;
   /** Таблица цен моделей (карточка 3.9, Т02.40): читают все, правит Мастер (право «Система»). */
   openLlmPrices(journal: Journal): LlmPrices;
   /** Закрыть соединения. */
@@ -743,6 +748,10 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
     openLlmConnections(journal, keys) {
       return createLlmConnections(pool, journal, keys);
+    },
+
+    openSpendRecovery() {
+      return createSpendRecovery(pool);
     },
 
     openLlmPrices(journal) {

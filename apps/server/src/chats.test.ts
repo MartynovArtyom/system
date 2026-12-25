@@ -4,7 +4,7 @@ import type { AttachmentPart } from './attachments.js';
 import type { FileCall, FileToolResult } from './file-tools.js';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHandler } from './app.js';
 import type { Routes } from './routes.js';
 import { buildRequest, FILE_IS_DATA, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_NOT_UPLOADED, FILE_READABLE, FILE_REFUSED, SUMMARY_MARK, SUMMARY_OUTPUT_UNITS } from './prompt.js';
@@ -97,6 +97,7 @@ import {
   type PickResult,
   type PreviousChatsData,
   type SpendEntry,
+  type SpendStart,
 } from './chats.js';
 import type { ChatFiles } from './files.js';
 import { REDO_MAX, type AnswerCheck, shownRules } from './redo.js';
@@ -495,8 +496,19 @@ class FakeModels implements ModelGateway {
       hidden: this.hidden,
     };
   }
+  /** Начатые запросы (3.36): номер — порядковый. */
+  started: SpendStart[] = [];
+  /** Номера записанных расходов за весь тест: recorded тесты иногда очищают. */
+  closedIds: string[] = [];
+  /** Тест нарочно оставил ответ, который не закончится никогда. */
+  endless = false;
+  async start(_actor: ChatActor, entry: SpendStart): Promise<string> {
+    this.started.push(entry);
+    return entry.id ?? `spend-${this.started.length}`;
+  }
   async record(_actor: ChatActor, entry: SpendEntry): Promise<void> {
     this.recorded.push(entry);
+    if (entry.id !== undefined) this.closedIds.push(entry.id);
   }
   /** Сценарий по запросам (3.13): каждый запрос берёт следующий; кончились — chunks и end. */
   scripts: ((request: ModelRequest) => Script | Promise<Script>)[] = [];
@@ -554,6 +566,14 @@ beforeEach(async () => {
   server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+// Во всех сценариях этого файла (3.36, Т02.50): у каждого начатого запроса к модели ровно одна запись расхода.
+afterEach(async () => {
+  if (models.endless) return;
+  await chats.idle();
+  const started = models.started.map((e, i) => e.id ?? `spend-${i + 1}`);
+  // Ответ мог идти в другом сервере, который собрал сам тест.
+  await vi.waitFor(() => expect([...models.closedIds].sort()).toEqual([...new Set(started)].sort()), 3_000);
 });
 afterAll(async () => {
   await chats.idle();
@@ -1061,6 +1081,7 @@ describe('отправка сразу после конца ответа: про
   });
 
   it('раскрытие (5.33): ответ не записался в срок — 503, а не «не найдено»; ответ, который ещё пишется, — 404 без ожидания; прежний ответ записи нового не ждёт', async () => {
+    models.endless = true;
     const chatId = await newChat();
     await restart(80);
     const old = (await send(chatId, 'первый')).agent.id;
@@ -1079,6 +1100,7 @@ describe('отправка сразу после конца ответа: про
   });
 
   it('answersSaved (5.11): ждёт записи ответов этого человека, чужих не ждёт; не записались в срок — не отказ', async () => {
+    models.endless = true;
     const chatId = await newChat();
     slowSave(150);
     await readAll(chatId, (await send(chatId, 'первый')).agent.id);
@@ -1119,6 +1141,7 @@ describe('отправка сразу после конца ответа: про
   });
 
   it('запись не заканчивается — ждём не дольше предела, затем 503', async () => {
+    models.endless = true;
     await restart(80);
     const chatId = await newChat();
     slowSave(Infinity);
@@ -1553,6 +1576,46 @@ describe('лимит трат на подключение (3.9, договор #
     expect((await readAll(chatId, refused.agent.id)).last).toMatchObject({ status: 'error', errorReason: 'no-funds' });
     await chats.idle();
     expect(models.recorded[1]).toMatchObject({ usage: null, outputChars: 0, refusedBeforeStream: true });
+  });
+
+  it('начало запроса отмечено до модели, знаки идут вместе с записью ответа, номер — тот же, что в учёте (3.36)', async () => {
+    const chatId = await newChat();
+    models.delayMs = FLUSH_MS * 2;
+    let asked = 0;
+    models.scripts = [
+      () => {
+        asked = models.started.length;
+        return { chunks: ['При', 'вет', '!', '!'], end: DONE };
+      },
+    ];
+    const sent = await send(chatId, 'Привет');
+    await readAll(chatId, sent.agent.id);
+    await chats.idle();
+    expect(asked).toBe(1);
+    const id = must(models.recorded[0]).id;
+    expect(models.started).toMatchObject([{ messageId: sent.agent.id, inputChars: must(models.recorded[0]).inputChars }]);
+    const patches = store.updates.map((u) => u.patch);
+    expect(patches.length).toBeGreaterThan(1);
+    // Последняя запись — итог ответа.
+    for (const p of patches) expect(p.spend).toEqual({ id, outputChars: textOf(p.parts as MessagePart[]).length });
+    expect(patches.at(-1)?.spend?.outputChars).toBe('Привет!!'.length);
+  });
+
+  it('«стоп», пока отмечалось начало: к модели запрос не ушёл, знаков в учёте нет (3.36)', async () => {
+    const chatId = await newChat();
+    let go = (): void => undefined;
+    const real = models.start.bind(models);
+    models.start = async (actor, entry) => {
+      await new Promise<void>((r) => (go = r));
+      return real(actor, entry);
+    };
+    await send(chatId);
+    await sleep(20);
+    await post(ALICE, `/api/chats/${chatId}/stop`);
+    go();
+    await chats.idle();
+    expect(models.requests).toHaveLength(0);
+    expect(models.recorded).toMatchObject([{ id: 'spend-1', usage: null, inputChars: 0, outputChars: 0 }]);
   });
 
   it('стоп — расход того, что пришло, тоже в учёт', async () => {
@@ -4990,6 +5053,21 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
       models.scripts = [answer('foo длинный черновик'), answer('нач', end)];
       const m = await put(chatId, 'x', []);
       expect([textOf(m.parts), m.status, m.notAccepted]).toEqual(['foo длинный черновик', 'done', [{ rule: 'no-foo' }]]);
+      expect(models.recorded).toHaveLength(2);
+    });
+
+    it('в переделке круг инструмента уже учтён, а проверка лимита упала: остаётся черновик, круг не учтён дважды (3.36, Т02.50)', async () => {
+      await start({ answerChecks: [once('no-foo', 'foo')] });
+      const chatId = await claudeChat();
+      const real = models.spend.bind(models);
+      models.spend = async (...args) => {
+        if (models.recorded.length === 2) throw new Error('база недоступна');
+        return real(...args);
+      };
+      models.scripts = [answer('foo'), () => ({ chunks: [], end: toolsDone([callOf('t1', 'x')]) })];
+      const m = await put(chatId, 'x', []);
+      expect([textOf(m.parts), m.status]).toEqual(['foo', 'done']);
+      expect(models.requests).toHaveLength(2);
       expect(models.recorded).toHaveLength(2);
     });
 
