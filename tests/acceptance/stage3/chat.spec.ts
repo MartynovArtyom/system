@@ -3861,9 +3861,9 @@ test('Т14.02, Т14.01: новый ответ — строка в центре �
   await expectOpenedAt(page, chatId, messageId, 'из центра');
   await expect(panel, 'центр остался открыт после перехода').toHaveCount(0);
 
+  await expect.poll(async () => (await countersOf(page)).answers, { message: 'открытый ответ остался в счётчике' }).toBe(0);
   await expectBadge(page, 'ответ открыт');
   await expectBadge(second, 'ответ открыт в первой вкладке');
-  expect((await countersOf(page)).answers, 'открытый ответ остался в счётчике').toBe(0);
   await page.goto(CABINET_COMP);
   await expect(compChat(page, chatId).getByTestId('comp-chat-unread'), 'в «Комп» отметка открытого ответа').toHaveCount(0);
   await page.goto(CABINET_DESK);

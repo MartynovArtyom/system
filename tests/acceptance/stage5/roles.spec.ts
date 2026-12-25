@@ -2179,3 +2179,60 @@ test('Т16.69: файл, которым поделились, отмечен «�
     await expectFile(author, file, 200, 'автор');
   });
 });
+
+// Карточка 5.40 (#484), договор 8049251709, объём #421 8049261588. Решение команды, не слова владельца. Пометка «5.40».
+test('Т16.65: в журнале Мастера нет названия личного файла и личного чата, даже когда ими поделились, — ни прежнего, ни нового после переименования, ни при скачивании и удалении; у рабочего файла названия в записях остаются', async ({ browser, page }) => {
+  await withReaders(browser, page, async ({ master, person, personId, author }) => {
+    const rename = async (thing: Thing): Promise<string> => {
+      const title = `Новое имя ${rand()}.txt`;
+      const res = await send(author, `${THINGS_API}/${thing.id}`, 'PATCH', { title });
+      expect(res.status, `не переименовать (${res.text.slice(0, 200)})`).toBe(200);
+      return title;
+    };
+    /** Записи о вещи: сначала дождаться хотя бы одной, иначе «названия нет» ничего не значит. */
+    const entries = async (action: string, id: string): Promise<string> => {
+      let found: unknown[] = [];
+      await expect.poll(async () => (found = await journalAbout(master, action, id)).length, { message: `в журнале нет записи ${action}`, timeout: 15_000 }).toBeGreaterThan(0);
+      return JSON.stringify(found);
+    };
+    const drop = async (file: Thing) => expect((await browserFetch(author, fileApi(file.id), { method: 'DELETE' })).status, 'файл не удалён').toBeLessThan(300);
+    const leaks: string[] = [];
+    const noNames = async (what: string, action: string, id: string, names: string[]) => {
+      const text = await entries(action, id);
+      for (const name of names) if (text.includes(name)) leaks.push(`${what}, ${action}`);
+    };
+
+    // Рабочий файл: записи прежние, с названиями.
+    const work = await chatFile(author, 'work');
+    expect((await giveFile(author, work, personId)).status, 'рабочим файлом не поделились').toBe(204);
+    const workName = await rename(work);
+    await expectFile(person, work, 200, 'коллега, рабочий файл');
+    await drop(work);
+    const changed = await entries('thing.changed', work.id);
+    for (const name of [work.title, workName]) expect(changed, 'в записи о рабочем файле нет названия').toContain(name);
+    for (const action of ['file.downloaded', 'file.deleted']) expect(await entries(action, work.id), `${action}: в записи о рабочем файле нет названия`).toContain(workName);
+
+    // Личный файл, которым поделились.
+    const file = await chatFile(author);
+    await shareFile(author, file, personId);
+    const fileName = await rename(file);
+    await expectFile(person, file, 200, 'коллега, личный файл');
+    expect((await setFile(author, file, 'personal')).status, 'автор не вернул «личное»').toBe(200);
+    for (const action of ['thing.changed', 'file.downloaded']) await noNames('личный файл', action, file.id, [file.title, fileName]);
+
+    // Другой личный файл удалён, пока открыт.
+    const removed = await chatFile(author);
+    await shareFile(author, removed, personId);
+    await drop(removed);
+    await noNames('личный файл', 'file.deleted', removed.id, [removed.title]);
+
+    // Личный чат, которым поделились: два переименования, чтобы и прежнее название было известным.
+    const chat = { id: await createChatApi(author) } as Thing;
+    await shareFile(author, chat, personId);
+    const chatNames = [await rename(chat), await rename(chat)];
+    expect((await setFile(author, chat, 'personal')).status, 'автор не вернул чату «личное»').toBe(200);
+    await noNames('личный чат', 'thing.changed', chat.id, chatNames);
+
+    expect(leaks, 'в журнале осталось название личного').toEqual([]);
+  });
+});
