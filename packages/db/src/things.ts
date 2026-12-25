@@ -780,16 +780,16 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       if (before.kind === 'skill') await rememberReaders(client, before.id, await skillRevision(client, before.id), opens);
       if (change['categories'] !== undefined) await setCategories(client, before.id, now);
       if (nameSealed !== null && before.kind === 'chat') {
-        // Открытый чат назван и в списке вещей; у закрытого название есть только шифротекстом (5.15).
+        // Открытый чат назван и в списке вещей; у закрытого название есть только шифротекстом (5.15). В журнале — отметка у обоих (5.40).
         await client.query('UPDATE "chat" SET "titleSealed" = $2 WHERE "id" = $1', [before.id, nameSealed]);
         if (!before.personalOrigin) await client.query('UPDATE "thing" SET "title" = $2 WHERE "id" = $1', [before.id, title]);
-        if (before.personalOrigin || title !== before.title) change['title'] = before.personalOrigin ? { after: 'replaced' } : { before: before.title, after: title as string };
+        if (before.personalOrigin || title !== before.title) change['title'] = { after: 'replaced' };
       } else if (nameSealed !== null) {
-        // Имя личного файла — ни в базе открытым текстом, ни в журнале: только отметка, что оно сменилось.
+        // Имя личного файла — в базе шифротекстом, в журнале только отметка, что оно сменилось: и пока файл открыт другим (5.40).
         await client.query('UPDATE "file" SET "nameSealed" = $2 WHERE "id" = $1', [before.id, nameSealed]);
-        // У открытого через «поделиться» имя видно и в списке, и в журнале; у отмеченного «публичным» — в списке (5.26).
+        // У открытого через «поделиться» и у отмеченного «публичным» имя видно в списке (5.26).
         if (!before.personalOrigin || before.titleOpen) await client.query('UPDATE "thing" SET "title" = $2 WHERE "id" = $1', [before.id, title]);
-        if (before.personalOrigin || title !== before.title) change['title'] = before.personalOrigin ? { after: 'replaced' } : { before: before.title, after: title as string };
+        if (before.personalOrigin || title !== before.title) change['title'] = { after: 'replaced' };
       } else if (title !== undefined && title !== before.title) {
         await client.query('UPDATE "thing" SET "title" = $2 WHERE "id" = $1', [before.id, title]);
         // Журнал читает Мастер: имени, которое скилл носит личным, в нём нет.

@@ -493,12 +493,106 @@ describe.skipIf(url === '')('личный файл на настоящих Postg
     expect(await opens(bob)).toBe('forbidden');
   });
 
+  describe('журнал: название личного по происхождению не пишется, и пока оно открыто другим (5.40)', () => {
+    const NEW = 'кровь.txt';
+    const written = (id: string): [string, unknown][] => journal.records.filter((r) => r.object?.id === id).map((r) => [r.action, r.change]);
+    const nameless = (): void => {
+      const all = JSON.stringify(journal.records);
+      for (const name of [NAME, NEW, 'Здоровье', 'Развод']) expect(all).not.toContain(name);
+    };
+    /** Скачать байты, прочитать текст, переименовать, вернуть «личное», удалить. */
+    async function wholeLife(reader: Person): Promise<void> {
+      await files.recordDownload(reader, (await good(files.access(reader, file.id))).file);
+      await good(files.text(reader, file.id));
+      await good(things.update(ann, file.id, { title: NEW }));
+      done(await personal.setVisibility(ann, file.id, 'personal', undefined));
+      await good(files.remove(ann, file.id));
+    }
+
+    it('файлом поделились: скачан, прочитан, переименован, возвращён и удалён — имён в журнале нет', async () => {
+      await shareWith(bob);
+      await wholeLife(bob);
+      nameless();
+      const facts = { mime: { after: 'text/plain' }, sizeBytes: { after: 12 } };
+      expect(written(file.id).filter(([a]) => ['file.downloaded', 'thing.changed', 'file.deleted'].includes(a))).toEqual([
+        ['file.downloaded', facts],
+        ['file.downloaded', facts],
+        ['thing.changed', { title: { after: 'replaced' } }],
+        ['file.deleted', facts],
+      ]);
+    });
+
+    it('открытый файл удалён, не возвращаясь к «личному», — имени в записи нет', async () => {
+      await shareWith(bob);
+      await good(files.remove(ann, file.id));
+      expect(written(file.id).at(-1)).toEqual(['file.deleted', { mime: { after: 'text/plain' }, sizeBytes: { after: 12 } }]);
+      nameless();
+    });
+
+    it('название показано всем: переименовать, скачать, вернуть, удалить — имён в журнале нет', async () => {
+      const { confirm } = asked(await personal.setVisibility(ann, file.id, 'public', undefined));
+      done(await personal.setVisibility(ann, file.id, 'public', confirm));
+      expect((await row())?.title).toBe(NAME);
+      await wholeLife(ann);
+      expect(written(file.id)).toContainEqual(['thing.changed', { title: { after: 'replaced' } }]);
+      nameless();
+    });
+
+    it('проверка поймала файл, которым уже поделились, — имени в записи нет', async () => {
+      await shareWith(bob);
+      await admin.query('UPDATE "file" SET "checkedAt" = NULL WHERE "id" = $1', [file.id]);
+      expect(await files.block(file.id, 'virus', 'Test.Signature')).toBe(true);
+      const blocked = written(file.id).find(([a]) => a === 'file.blocked');
+      expect(blocked?.[1]).toMatchObject({ threat: { after: 'virus' }, mime: { after: 'text/plain' } });
+      nameless();
+    });
+
+    it('открытый личный чат переименован и возвращён — в журнале «заменено», названий нет', async () => {
+      await openChat(chat, bob);
+      await good(things.update(ann, chat, { title: 'Развод' }));
+      expect((await good(chats.getChat(bob, chat))).title).toBe('Развод');
+      expect((await personalChats.setVisibility(ann, chat, 'personal', undefined))?.ok).toBe(true);
+      expect(written(chat)).toContainEqual(['thing.changed', { title: { after: 'replaced' } }]);
+      nameless();
+    });
+
+    it('то же название у открытого — менять нечего, записи нет', async () => {
+      await shareWith(bob);
+      journal.records.length = 0;
+      await good(things.update(ann, file.id, { title: NAME }));
+      expect(journal.records).toEqual([]);
+    });
+
+    it('рабочие вещи: файл рабочего чата, файл с ответом «рабочее» и чат — записи с названиями прежние', async () => {
+      const work = await newChat(false);
+      const t = await good(files.beginUpload(ann, work, 'смета.txt'));
+      const plain = await good(files.register(ann, t, { sizeBytes: 12, mime: 'text/plain' }));
+      await files.pass(plain.id);
+      const answered = await upload(chat, 'work', 'счёт.txt');
+      const facts = { mime: { after: 'text/plain' }, sizeBytes: { after: 12 } };
+      for (const [id, was] of [[plain.id, 'смета.txt'], [answered.id, 'счёт.txt']] as const) {
+        journal.records.length = 0;
+        await files.recordDownload(ann, (await good(files.access(ann, id))).file);
+        await good(things.update(ann, id, { title: `новая ${was}` }));
+        await good(files.remove(ann, id));
+        expect(written(id)).toEqual([
+          ['file.downloaded', { ...facts, title: { after: was } }],
+          ['thing.changed', { title: { before: was, after: `новая ${was}` } }],
+          ['file.deleted', { ...facts, title: { after: `новая ${was}` } }],
+        ]);
+      }
+      journal.records.length = 0;
+      await good(things.update(ann, work, { title: 'Планёрка' }));
+      expect(written(work)).toEqual([['thing.changed', { title: { before: 'Здоровье', after: 'Планёрка' } }]]);
+    });
+  });
+
   it('переименовать открытый: новое имя видят все, после возврата оно закрыто', async () => {
     await shareWith(bob);
     journal.records.length = 0;
     await good(things.update(ann, file.id, { title: 'кровь.txt' }));
     expect([await opens(ann), await opens(bob), (await row())?.title]).toEqual(['кровь.txt', 'кровь.txt', 'кровь.txt']);
-    expect(journal.records.at(-1)?.change).toEqual({ title: { before: NAME, after: 'кровь.txt' } });
+    expect(journal.records.at(-1)?.change).toEqual({ title: { after: 'replaced' } });
     done(await personal.setVisibility(ann, file.id, 'personal', undefined));
     expect([await opens(ann), await row()]).toEqual(['кровь.txt', CLOSED]);
     await shareWith(bob);
