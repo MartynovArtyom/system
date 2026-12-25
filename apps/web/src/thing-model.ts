@@ -28,7 +28,7 @@ export function uploadFail(err: unknown): AttachError | 'failed' {
 }
 
 /** Причины отказа у вещи, доступа к ней и запроса. */
-export const THING_ERRORS = ['forbidden', 'not-found', 'too-many', 'recently-denied', 'personal-closed', 'failed'] as const;
+export const THING_ERRORS = ['forbidden', 'not-found', 'too-many', 'recently-denied', 'personal-closed', 'answered', 'failed'] as const;
 export type ThingErrorCode = (typeof THING_ERRORS)[number];
 export interface ThingFail {
   code: ThingErrorCode;
