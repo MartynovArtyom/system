@@ -1074,6 +1074,8 @@ export interface Skill extends SkillItem {
   whenToUse?: string | null;
   /** Сколько слов скилл добавит в запрос (6.61). Поля нет — отметок «всегда» сервер не знает. */
   words?: number;
+  /** Знаков текста: по ним считается, поместится ли скилл (6.65). */
+  chars?: number;
   /** Поместится ли вместе с уже отмеченными. */
   willFit?: boolean;
   checks?: { title: string; everyAnswer: boolean }[];
@@ -1115,6 +1117,9 @@ export interface AlwaysSkill {
 export interface AlwaysSkills {
   items: AlwaysSkill[];
   words: number;
+  /** Знаков у действующих и предел на один запрос. */
+  chars: number;
+  charsMax: number;
 }
 const ALWAYS_API = `${SKILLS_API}/always`;
 export const getAlwaysSkills = (): Promise<AlwaysSkills> => call(ALWAYS_API);
@@ -1128,6 +1133,19 @@ const switchSkill = async (method: 'PUT' | 'DELETE', chatId: string, ref: string
   ((await (await checked(`${chatOne(chatId)}/skills/${encodeURIComponent(ref)}/off`, { method })).json()) as { items: { key: string; id?: string }[] }).items;
 export const skipSkill = (chatId: string, ref: string) => switchSkill('PUT', chatId, ref);
 export const returnSkill = (chatId: string, ref: string) => switchSkill('DELETE', chatId, ref);
+/** Свой скилл в этом чате (Т07.56). source agent — его брал сам агент, а человек снял; off — снят здесь. */
+export interface ChatSkill extends Omit<AlwaysSkill, 'state'> {
+  source: 'here' | 'always' | 'agent';
+  state: AlwaysSkill['state'] | 'off';
+}
+export interface ChatSkills extends Omit<AlwaysSkills, 'items'> {
+  items: ChatSkill[];
+}
+export const getChatSkills = (chatId: string): Promise<ChatSkills> => call(`${chatOne(chatId)}/skills`);
+/** Включить себе «в этом агенте» (Т10.06). */
+export const turnOnSkill = async (chatId: string, id: string): Promise<void> => {
+  await checked(`${chatOne(chatId)}/skills/${encodeURIComponent(id)}`, { method: 'PUT' });
+};
 export const patchSkill = (id: string, patch: SkillPatch): Promise<Skill> => send('PATCH', skillOne(id), patch);
 
 // База знаний (карточка 5.12; сервер 5.6 — #268, типы 5.10 — #272, сообщения чатов 5.11 — #274).

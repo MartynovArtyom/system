@@ -247,7 +247,7 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .llm-step h2 { margin: 0 0 8px; font-size: var(--fs-xxl); color: var(--text); }
 .llm-step p { margin: 0 0 16px; font-size: var(--fs-l); }
 a.button.primary { display: inline-flex; align-items: center; min-height: 40px; padding: 0 16px; border: 1px solid var(--accent); border-radius: var(--radius-m); background: var(--accent); color: var(--surface); text-decoration: none; }
-.dialog-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 30%); display: flex; align-items: center; justify-content: center; z-index: 40; padding: 16px; }
+.dialog-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 30%); display: flex; align-items: center; justify-content: center; z-index: 40; padding: 16px 16px calc(16px + var(--bottom-bar, 0px)); }
 .dialog { background: var(--surface); border-radius: var(--radius-l); padding: 16px 20px; max-width: 440px; width: 100%; box-sizing: border-box; }
 .dialog strong { overflow-wrap: anywhere; }
 button.danger { color: var(--danger); }
@@ -435,6 +435,17 @@ a.service-head { color: var(--text); text-decoration: none; box-sizing: border-b
 .file-failed { color: var(--danger); }
 .chat-compose.with-files { grid-template-columns: auto minmax(0, 1fr) auto; }
 .chat-attach { display: inline-flex; align-items: center; justify-content: center; width: 44px; min-height: 44px; padding: 0; }
+.chat-tools { display: grid; gap: 4px; }
+.chat-skills-button { position: relative; }
+.chat-skills-button .unread { position: absolute; top: -4px; right: -4px; }
+.chat-skills, .skill-finder { display: grid; gap: 8px; min-width: 0; }
+.chat-skills > *, .chat-skills h3, .chat-skills p, .chat-skills-head h2 { margin: 0; }
+.chat-skills-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.chat-skills section { display: grid; gap: 8px; }
+.skill-finder input { width: 100%; box-sizing: border-box; min-height: 44px; }
+.skill-found-name { display: grid; width: 100%; text-align: left; overflow-wrap: anywhere; min-height: 44px; }
+.create-skills { display: grid; gap: 8px; justify-items: start; margin: 12px 0; }
+.create-skills > .chat-skills { width: 100%; }
 .chat-attachments, .chat-files { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; min-width: 0; }
 .chat-attachments { max-height: 200px; overflow-y: auto; }
 .chat-attachments li { display: flex; align-items: center; gap: 4px 12px; border: 1px solid var(--border); border-radius: var(--radius-m); padding: 4px 4px 4px 12px; background: var(--surface); min-width: 0; }
@@ -635,7 +646,7 @@ button.as-link { border: 0; background: none; padding: 0; min-height: 0; color: 
 .chat-access-menu { position: absolute; top: calc(100% + 4px); left: 0; z-index: 20; width: min(560px, 100%); display: grid; gap: 4px; margin: 0; box-shadow: 0 4px 16px rgb(0 0 0 / 15%); padding: 8px; list-style: none; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); box-sizing: border-box; }
 .chat-access-menu button { display: grid; gap: 2px; width: 100%; height: auto; padding: 8px; text-align: left; white-space: normal; }
 .chat-access-menu button[aria-pressed='true'] { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
-.dialog.chat-share { max-width: 560px; max-height: calc(100dvh - 32px); overflow-y: auto; }
+.dialog.chat-share { max-width: 560px; max-height: calc(100dvh - 32px - var(--bottom-bar, 0px)); overflow-y: auto; }
 .chat-share .field input { width: 100%; min-height: 40px; box-sizing: border-box; padding: 0 12px; font: inherit; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); color: var(--text); }
 .chat-share li, .chat-share dd { overflow-wrap: anywhere; min-width: 0; }
 .chat-share .list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }

@@ -89,9 +89,35 @@ export function AlwaysRemove({ target, name, testId, onRemoved }: { target: stri
   );
 }
 
+/** Сколько слов добавится и какие признаки когда проверяются: видно до включения (Т07.53, Т10.06). */
+export function SkillPrice({ words, checks }: { words: number; checks: NonNullable<Skill['checks']> }): ReactNode {
+  const { tr, lang } = useApp();
+  return (
+    <>
+      <p data-testid="skill-always-words" data-words={words}>
+        {fill(lang, 'alwaysWords', { n: String(words) })}
+      </p>
+      {[true, false].map((every) => {
+        const list = checks.filter((c) => c.everyAnswer === every);
+        if (list.length === 0) return null;
+        return (
+          <div key={String(every)} data-testid="skill-always-check" data-when={every ? 'every' : 'closing'}>
+            <p>{tr(every ? 'alwaysChecksEvery' : 'alwaysChecksClosing')}</p>
+            <ul>
+              {list.map((c, i) => (
+                <li key={i}>{c.title}</li>
+              ))}
+            </ul>
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
 /** Блок в карточке скилла: цена и признаки видны до отметки (Т07.53). Сервер до 6.61 слов не считает — блока нет. */
 export function SkillAlways({ skill, onSkill }: { skill: Skill; onSkill: (s: Skill) => void }): ReactNode {
-  const { tr, lang } = useApp();
+  const { tr } = useApp();
   const [asking, setAsking] = useState(false);
   const [noRoom, setNoRoom] = useState(false);
   const { busy, fail, act } = useAct();
@@ -105,7 +131,6 @@ export function SkillAlways({ skill, onSkill }: { skill: Skill; onSkill: (s: Ski
       onSkill({ ...skill, always: true });
     });
   };
-  const words = <p data-testid="skill-always-words" data-words={skill.words}>{fill(lang, 'alwaysWords', { n: String(skill.words) })}</p>;
   if (on) {
     return (
       <section className="skill-always" data-testid="skill-always" data-on="true">
@@ -121,7 +146,7 @@ export function SkillAlways({ skill, onSkill }: { skill: Skill; onSkill: (s: Ski
             }}
           />
         </div>
-        {words}
+        <SkillPrice words={skill.words} checks={[]} />
         {noRoom && (
           <p role="alert" className="notice" data-testid="skill-always-warning">
             {tr('alwaysNoRoomNow')}
@@ -140,21 +165,7 @@ export function SkillAlways({ skill, onSkill }: { skill: Skill; onSkill: (s: Ski
       {asking && (
         <div className="notice">
           <p>{tr('alwaysAbout')}</p>
-          {words}
-          {[true, false].map((every) => {
-            const list = checks.filter((c) => c.everyAnswer === every);
-            if (list.length === 0) return null;
-            return (
-              <div key={String(every)} data-testid="skill-always-check" data-when={every ? 'every' : 'closing'}>
-                <p>{tr(every ? 'alwaysChecksEvery' : 'alwaysChecksClosing')}</p>
-                <ul>
-                  {list.map((c, i) => (
-                    <li key={i}>{c.title}</li>
-                  ))}
-                </ul>
-              </div>
-            );
-          })}
+          <SkillPrice words={skill.words} checks={checks} />
           {skill.willFit === false && (
             <p className="save-error" data-testid="skill-always-warning">
               {tr('alwaysNoRoom')}

@@ -134,6 +134,8 @@ class FakeAlways {
     const chat = { id: CHAT, agentId: 'a-1', title: 'Смета', personal: true, createdAt: AT, lastMessageAt: null, runningMessageId: null, connectionId: null, model: null, connectionMissing: false, canSend: this.canSend, skillStops: this.stops };
     if (path === '/api/chats') return json(200, { chats: [chat], nextCursor: null, titlesLocked: false });
     if (path.endsWith('/read')) return json(200, { counters: { answers: 0, system: 0 } });
+    // Кнопка «Скиллы» (6.65) читает список своих скиллов чата сама.
+    if (path.endsWith('/skills')) return json(200, { items: [], chars: 0, words: 0, charsMax: 100_000 });
     if (path.endsWith('/messages')) return json(200, { messages: [...this.messages].reverse(), nextBefore: null, nextAfter: null });
     if (path.startsWith('/api/chats/')) return json(200, { chat });
     return json(404, { error: 'not-found' });

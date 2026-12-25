@@ -222,7 +222,7 @@ export function ChatAccess({ chat, onChanged }: { chat: Chat; onChanged: () => v
   );
 }
 
-function Dialog({ labelledBy, testId, onClose, children }: { labelledBy: string; testId: string; onClose: () => void; children: ReactNode }): ReactNode {
+export function Dialog({ labelledBy, testId, onClose, children }: { labelledBy: string; testId: string; onClose: () => void; children: ReactNode }): ReactNode {
   useEffect(() => {
     const key = (e: globalThis.KeyboardEvent): void => {
       if (e.key === 'Escape') onClose();

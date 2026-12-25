@@ -44,6 +44,7 @@ import {
   type ClosedThing,
   type FilePart,
   type ModelSource,
+  type Skill,
   type SkillStop,
   type SkillUsed,
   type LlmConnection,
@@ -89,6 +90,7 @@ import { ProposalCard } from "./proposal";
 import { navigate, replace, useSearch } from "./router";
 import { TaskPlan } from "./task-plan";
 import { leavesItself, returned, typedAfter, Waiting } from "./waiting";
+import { ChatSkillsButton, CreateSkills, MissedSkills, turnOnChosen } from "./chat-skills";
 import { SkillStops, usedAfter, withoutKey, type SkillCtx } from "./skill-always";
 import { SkillsUsed } from "./skills-used";
 
@@ -478,6 +480,7 @@ function CreateChat({ onClose }: { onClose: () => void }): ReactNode {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ChoiceError | null>(null);
   const [pick, setPick] = useState<PickerValue>(EMPTY_PICK);
+  const [skills, setSkills] = useState<Skill[]>([]);
   const { conns } = useConnections();
   const modelCache = useModelCache();
   useEffect(() => {
@@ -498,6 +501,7 @@ function CreateChat({ onClose }: { onClose: () => void }): ReactNode {
     setError(null);
     try {
       const chat = await createChat(title.trim() || undefined, choice ?? undefined);
+      await turnOnChosen(chat.id, skills);
       navigate(chatPath(chat.id));
     } catch (err) {
       if (signedOut(err)) return;
@@ -543,6 +547,7 @@ function CreateChat({ onClose }: { onClose: () => void }): ReactNode {
           }}
         />
         <p className="hint">{tr("chatCreateHint")}</p>
+        <CreateSkills chosen={skills} onChange={setSkills} />
         {error && (
           <div
             role="alert"
@@ -924,6 +929,7 @@ function ChatPane({
     }
   }, [id, applyChat]);
   /** Скилл могли закрыть, пока писался ответ: причина над полем берётся у сервера заново. */
+  const [skillTurn, setSkillTurn] = useState(0);
   const stopsKnown = useRef(false);
   stopsKnown.current = chat?.skillStops !== undefined;
   const refreshStops = useCallback(async (): Promise<void> => {
@@ -1632,6 +1638,7 @@ function ChatPane({
               ...(m.skillStop && ref.key !== undefined ? { skillStop: m.skillStop.map((s) => (s.key === ref.key ? withoutKey(s) : s)) } : {}),
             })),
           );
+          setSkillTurn((n) => n + 1);
           void refreshStops();
         },
       };
@@ -1750,6 +1757,7 @@ function ChatPane({
       {banner === "not-created" && (
         <NotCreatedNotice master={me.canOpenSystem} />
       )}
+      {!readOnly && <MissedSkills key={`missed-${id}`} chatId={id} />}
       {!readOnly && chat?.skillStops && <SkillStops stops={chat.skillStops} ctx={skillCtx} now />}
       {sendError && (
         <p
@@ -1801,7 +1809,15 @@ function ChatPane({
               if (!sending && (!running || filled)) void send();
             }}
           >
-            {!chat?.system && <AttachButton files={files} />}
+            {!chat?.system && (
+              <div className="chat-tools">
+                <AttachButton files={files} />
+                {/* Сервер старше 6.61 своих скиллов в чате не знает — кнопки нет. */}
+                {skillCtx !== null && chat?.skillStops && (
+                  <ChatSkillsButton key={id} ctx={skillCtx} watch={`${skillTurn} ${chat.skillStops.map((s) => `${s.key ?? ""}:${s.state}`).join()}`} />
+                )}
+              </div>
+            )}
             <label className="chat-input">
               <span className="sr-only">{tr("chatInput")}</span>
               <textarea
