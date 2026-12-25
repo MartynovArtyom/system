@@ -1,20 +1,11 @@
-// Проверка ответа по признакам скилла (карточка 6.49; Т07.15, Т07.21). Только чистые функции: что проверяет Система сама, без модели.
-// К скиллам пока не подключено: признаки хранит 6.8б, какие скиллы проверять, решает 6.8в. Вида «приложен файл» нет: агент файлов ещё не
-// создаёт (Т08.30), такой признак не выполнился бы никогда.
-import { countWords } from '@system/db';
+// Признаки выполнения скилла: какие годны (карточка 6.87; Т07.18, Т07.21; договор #519) и выполнены ли они в ответе (карточка 6.49;
+// Т07.15, Т07.21). Только чистые функции: что проверяет Система сама, без модели. Хранит признаки скилл (skills.ts в @system/db), какие
+// скиллы проверять, решит карточка 6.88. Вида «приложен файл» нет: агент файлов ещё не создаёт (Т08.30), такой признак не выполнился бы никогда.
+import { countWords, type Sign } from '@system/db';
 import { flatBlocks, parseBlocks, plainText, visibleTexts } from '@system/markup';
 import type { FinishedAnswer } from './redo.js';
 
-export type Sign =
-  | { readonly kind: 'table' | 'list' }
-  /** Раздел с этим заголовком, любого уровня. */
-  | { readonly kind: 'heading'; readonly value: string }
-  /** Все эти слова, каждое точно в этой форме. */
-  | { readonly kind: 'words'; readonly value: readonly string[] }
-  /** Длина в словах: не больше, не меньше. */
-  | { readonly kind: 'max-words' | 'min-words'; readonly value: number }
-  /** Инструмент вызван в этом ответе и выполнен. */
-  | { readonly kind: 'tool'; readonly value: string };
+export type { Sign };
 
 /** Невыполненный признак: номер в списке (его и хранит notAccepted) и слова для модели. */
 export interface UnmetSign {

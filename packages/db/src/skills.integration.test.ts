@@ -4,7 +4,7 @@
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { openDatabase, SKILL_LIMITS, type Chats, type Database, type Journal, type Notifications, type PersonSkills, type Roles, type Skill, type Skills, type SkillTaker, type SkillUse, type SkillWay, type Things } from './index.js';
+import { openDatabase, SKILL_LIMITS, type Chats, type Database, type Journal, type Notifications, type PersonSkills, type Roles, type Skill, type Skills, type SkillSign, type SkillTaker, type SkillUse, type SkillWay, type Things } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 import { freeName, MAX_TITLE, nameKey } from './things.js';
 
@@ -550,6 +550,59 @@ describe.skipIf(url === '')('скиллы на настоящем PostgreSQL', {
     expect(await flag(ann, s.id)).toEqual([false, 4]);
   });
 
+  it('Т07.18, Т10.19: признаки — часть скилла и версии; правка одних признаков — новая версия, пометка и весть; те же — не правка', async () => {
+    const [words, long]: [SkillSign, SkillSign] = [{ kind: 'words', value: ['акт', 'договор'], everyAnswer: true }, { kind: 'max-words', value: 100, everyAnswer: false }];
+    const plain = await make(ann, 'Без признаков');
+    expect(plain.signs).toEqual([]);
+    const s = await make(ann, 'Отчёт', { signs: [words] });
+    expect(s).toMatchObject({ signs: [words], revision: 1 });
+    await good(things.update(ann, s.id, { visibility: 'public' }));
+    await good(skills.seen(bob, s.id, 1));
+    // Весть — тому, кто скиллом пользуется (6.71).
+    expect(await db.openPersonSkills(journal).mark(bob, s.id)).toMatchObject({ ok: true });
+    // Нет поля — признаки прежние; те же признаки — не правка.
+    expect(await good(skills.update(ann, s.id, { revision: 1, text: 'второй' }))).toMatchObject({ signs: [words], revision: 2 });
+    expect(await good(skills.update(ann, s.id, { revision: 2, signs: [words] }))).toMatchObject({ revision: 2 });
+    await good(skills.seen(bob, s.id, 2));
+    await admin.query('DELETE FROM "notification"');
+    expect(await good(skills.update(ann, s.id, { revision: 2, signs: [long, words] }))).toMatchObject({ text: 'второй', signs: [long, words], revision: 3 });
+    expect([await flag(bob, s.id), await told(bob, s.id)]).toEqual([[true, 2], [[3, ann.email]]]);
+    // Переставить — тоже правка: место признака в списке — его имя.
+    expect(await good(skills.update(ann, s.id, { revision: 3, signs: [words, long] }))).toMatchObject({ signs: [words, long], revision: 4 });
+    expect(await good(skills.update(ann, s.id, { revision: 4, title: 'Отчёт дня', signs: [] }))).toMatchObject({ signs: [], revision: 5 });
+    expect((await good(skills.versions(bob, s.id))).items.map((v) => [v.number, v.changed])).toEqual([
+      [5, ['title', 'signs']],
+      [4, ['signs']],
+      [3, ['signs']],
+      [2, ['text']],
+      [1, ['title', 'text', 'signs']],
+    ]);
+    expect(await good(skills.version(bob, s.id, 3))).toMatchObject({ signs: [long, words], diff: [] });
+    expect((await good(skills.versions(ann, plain.id))).items[0]?.changed).toEqual(['title', 'text']);
+    // Кто правит скилл, тот и признаки; остальные их только видят.
+    expect(await refused(skills.update(bob, s.id, { revision: 5, signs: [words] }))).toBe('forbidden');
+    expect(await refused(skills.update(ann, s.id, { revision: 4, signs: [words] }))).toBe('changed');
+    // В журнале — что меняли, без слов признака.
+    const change = journal.records.filter((r) => r.object?.id === s.id).map((r) => r.change?.['signs']);
+    expect(change).toEqual([{ after: 'set' }, undefined, undefined, undefined, { after: 'replaced' }, { after: 'replaced' }, { after: 'none' }]);
+    expect(JSON.stringify(journal.records)).not.toContain('договор');
+  });
+
+  it('Т10.42: откат возвращает текст и признаки, имя — нынешнее; совпало и то и другое — отказ', async () => {
+    const table: SkillSign = { kind: 'table', everyAnswer: false };
+    const s = await make(ann, 'Отчёт', { text: 'раз', signs: [table] });
+    await good(skills.update(ann, s.id, { revision: 1, title: 'Сводка', signs: [] }));
+    journal.records.length = 0;
+    // Текст тот же, признаки другие.
+    expect(await good(skills.restore(ann, s.id, 1, 2))).toMatchObject({ title: 'Сводка', text: 'раз', signs: [table], revision: 3 });
+    expect(journal.records.map((r) => r.change)).toEqual([{ signs: { after: 'set' }, version: { after: 3 }, 'restored-from': { after: 1 } }]);
+    expect(await refused(skills.restore(ann, s.id, 1, 3))).toBe('same');
+    await good(skills.update(ann, s.id, { revision: 3, text: 'два' }));
+    expect(await good(skills.restore(ann, s.id, 2, 4))).toMatchObject({ text: 'раз', signs: [], revision: 5 });
+    expect(journal.records.at(-1)?.change).toEqual({ text: { after: 'replaced' }, signs: { after: 'none' }, version: { after: 5 }, 'restored-from': { after: 2 } });
+    expect((await good(skills.versions(ann, s.id))).items.slice(0, 1)).toMatchObject([{ number: 5, changed: ['text', 'signs'], restoredFrom: 2 }]);
+  });
+
   describe('кому пометка и уведомление «скилл обновлён» (6.71; Т10.41, Т10.43, Т14.06)', () => {
     let chats: Chats;
     let own: PersonSkills;
@@ -864,6 +917,10 @@ describe.skipIf(url === '')('скиллы на настоящем PostgreSQL', {
     await admin.query('DROP TABLE "skill_version", "skill_seen", "version_reader"');
     const sql = await readFile(new URL('../migrations/1797414500000_skill_versions.sql', import.meta.url), 'utf8');
     await admin.query(sql);
+    // Столбец признаков в эту таблицу добавляет следующая миграция (6.87): у прежних скиллов и версий их нет.
+    await admin.query('ALTER TABLE "skill" DROP COLUMN "signs"');
+    await admin.query(await readFile(new URL('../migrations/1797640000000_skill_signs.sql', import.meta.url), 'utf8'));
+    expect([await good(skills.get(ann, plain.id)), await good(skills.version(ann, plain.id, 1)), await good(skills.get(ann, empty))].map((x) => x.signs)).toEqual([[], [], []]);
     const history = async (id: string) => (await good(skills.versions(ann, id))).items.map((v) => [v.number, v.author?.email ?? null, v.changed]);
     expect(await history(plain.id)).toEqual([[1, ann.email, ['title', 'text']]]);
     expect(await history(edited.id)).toEqual([[2, null, null]]);

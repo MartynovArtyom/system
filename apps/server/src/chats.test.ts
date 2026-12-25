@@ -8,6 +8,7 @@ import type { SandboxJob, SandboxResult } from './sandbox.js';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AGENT_TOOLS } from './agent-tools.js';
 import { createHandler } from './app.js';
 import type { Routes } from './routes.js';
 import { buildRequest, FILE_IS_DATA, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_NOT_UPLOADED, FILE_READABLE, FILE_REFUSED, SUMMARY_MARK, SUMMARY_OUTPUT_UNITS } from './prompt.js';
@@ -606,6 +607,8 @@ class FakeModels implements ModelGateway {
   scripts: ((request: ModelRequest) => Script | Promise<Script>)[] = [];
   private async *stream(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent> {
     this.requests.push(request);
+    // Инструмент, который дали агенту, можно назвать и в признаке скилла (6.87): список один, и новый в нём не забыт.
+    for (const t of request.tools ?? []) if (!AGENT_TOOLS.includes(t.name)) throw new Error(`нет в AGENT_TOOLS: ${t.name}`);
     signal.addEventListener('abort', () => this.aborted++);
     const script = await this.scripts.shift()?.(request);
     const chunks = script ? script.chunks : this.chunks;
