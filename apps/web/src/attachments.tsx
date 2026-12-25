@@ -302,6 +302,12 @@ export function MessageFile({ file }: { file: FilePart }): ReactNode {
       )}{' '}
       {open && <span className="hint">{sizeText(file.sizeBytes, lang)}</span>}
       {state === 'processing' && <span className="hint"> · {tr('fileProcessing')}</span>}
+      {open && file.personal && (
+        <span className="hint" data-testid="chat-message-file-personal">
+          {' '}
+          · {tr('filePersonal')}
+        </span>
+      )}
       {state === 'failed' && (
         <span className="file-failed" data-testid="chat-message-file-failed">
           {tr('fileFailed')}

@@ -294,6 +294,15 @@ button.danger { color: var(--danger); }
 .md-table table { border-collapse: collapse; }
 .md-table th, .md-table td { border: 1px solid var(--border); padding: 4px 8px; vertical-align: top; }
 .chat-model, .chat-typing { margin: 6px 0 0; }
+/* Агент посчитал кодом (карточка 6.68) */
+.chat-code { margin-top: 6px; min-width: 0; font-size: var(--fs-s); }
+.chat-code summary { cursor: pointer; width: fit-content; color: var(--text-muted); }
+.chat-code figure { margin: 8px 0 0; min-width: 0; }
+.chat-code figcaption { color: var(--text-muted); margin-bottom: 4px; }
+.chat-code pre { margin: 0; max-height: 50vh; overflow: auto; background: var(--bg); border-radius: var(--radius-m); padding: 8px 12px; font-family: var(--mono); font-size: var(--fs-s); }
+.chat-code .hint { margin: 6px 0 0; }
+.chat-code-failed { margin: 6px 0 0; overflow-wrap: anywhere; }
+@media (max-width: 640px) { .chat-code summary { min-height: 44px; line-height: 44px; } }
 .chat-compose { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
 .chat-compose textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-m); resize: vertical; min-height: 64px; }
 .chat-compose .hint { grid-column: 1 / -1; }
@@ -454,7 +463,9 @@ a.service-head { color: var(--text); text-decoration: none; box-sizing: border-b
 .chat-attachment-remove { margin-left: auto; flex: none; border: 0; background: none; min-width: 36px; min-height: 36px; padding: 0; }
 .chat-attach-error { margin: 0; overflow-wrap: anywhere; }
 .chat-text + .chat-files { margin-top: 8px; }
-.chat-files li { overflow-wrap: anywhere; width: fit-content; max-width: 100%; }
+.chat-files li { position: relative; overflow-wrap: anywhere; width: fit-content; max-width: 100%; }
+/* Щелчок по любой части строки открывает файл: отметка «личный» длиннее имени. */
+.chat-files a.file-name::after { content: ""; position: absolute; inset: 0; }
 .access-request { display: grid; gap: 8px; justify-items: start; }
 .access-request > * { margin: 0; overflow-wrap: anywhere; }
 .thing-page { display: grid; gap: 16px; max-width: 720px; min-width: 0; }
