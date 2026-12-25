@@ -1467,6 +1467,33 @@ test('Т10.39, Т10.41: все прошлые версии видят автор
   });
 });
 
+// Объём — #508, 8070927853; карточка #510. Граница для Мастера у бывшего личного скилла — решение тимлида в 6.70. Пометка «6.82».
+test('Т10.41, Т10.39: откат ограничен теми же версиями, что и просмотр — бывший личный скилл Мастер к версии до своей границы не откатывает, ответ как о несуществующей, текст прежний; к видимой версии откат работает', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person } = cast;
+    const { categories: [category] } = await authorWith(cast, ['Бывший личный']);
+    const [before, border, latest] = [`до границы ${rand()}`, `на границе ${rand()}`, `нынешний ${rand()}`];
+    const first = await newSkill(person, { text: before, visibility: 'personal', categoryIds: [category!.id] });
+    const second = await editSkill(person, first.id, { text: border });
+    expect((await send(person, `${THINGS_API}/${first.id}`, 'PATCH', { visibility: 'hidden' })).status, 'автор не открыл свой личный скилл').toBe(200);
+    const third = await editSkill(person, first.id, { text: latest });
+    expect(await numbersOf(master, first.id), 'подготовка: Мастеру видны не версии с границы').toEqual([third.revision, second.revision]);
+
+    const answer = async (number: number) => {
+      const { status, text } = await restoreSkill(master, first.id, number, third.revision);
+      return { status, text };
+    };
+    const ghost = await restoreSkill(master, first.id, third.revision + 100, third.revision);
+    expectError(ghost, 404, 'not-found', 'откат к несуществующей версии');
+    expect(await answer(first.revision), 'откат к версии до границы отвечает не как о несуществующей').toEqual({ status: ghost.status, text: ghost.text });
+    expect(await skillOf(person, first.id), 'после отказа скилл другой').toMatchObject({ text: latest, revision: third.revision });
+    expect(await numbersOf(person, first.id), 'после отказа у автора другая история').toEqual([third.revision, second.revision, first.revision]);
+
+    expect((await answer(second.revision)).status, 'Мастер не откатил к версии, которую видит').toBe(200);
+    expect((await skillOf(person, first.id)).text, 'после отката не текст видимой версии').toBe(border);
+  });
+});
+
 test('Т10.19, Т10.31: человек открывал скилл, автор его поправил — у человека пометка «обновлён» и видно, кто и что изменил; посмотрел — пометки нет; кто скилл не открывал и кто правил сам — без пометки', async ({ browser, page }) => {
   await withCast(browser, page, async (cast) => {
     const { master, person } = cast;
