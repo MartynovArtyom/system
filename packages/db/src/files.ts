@@ -389,10 +389,11 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     }
   }
 
-  async function record(action: 'file.uploaded' | 'file.downloaded' | 'file.deleted', actor: JournalActor, file: Omit<StoredFile, 'createdAt' | 'state' | 'ask' | 'canMakePersonal' | 'titleForAll'>): Promise<void> {
-    // Имя — только у неличного: у личного оно закрыто и от Мастера, который читает журнал (Т08.22, как название чата).
+  async function record(action: 'file.uploaded' | 'file.downloaded' | 'file.deleted', actor: JournalActor, file: Omit<StoredFile, 'createdAt' | 'state' | 'ask' | 'canMakePersonal' | 'titleForAll'>, bornPersonal: boolean): Promise<void> {
+    // Имя — только у рабочего: личное по происхождению закрыто и от Мастера, который читает журнал (Т08.22, как название чата), а
+    // журнал переживёт возврат «личного» — поэтому имени в нём нет, и пока файл открыт другим (5.40).
     const change: Record<string, FieldChange> = { mime: { after: file.mime }, sizeBytes: { after: file.sizeBytes } };
-    if (!file.personal) change['title'] = { after: file.name };
+    if (!bornPersonal) change['title'] = { after: file.name };
     await journal.record({
       action,
       person: person(actor),
@@ -436,7 +437,7 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       titleForAll: false,
       createdAt,
     };
-    await record('file.uploaded', actor, file);
+    await record('file.uploaded', actor, file, false);
     return { ok: true, value: file };
   }
 
@@ -507,7 +508,7 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
           titleForAll: false,
           createdAt,
         };
-        await record('file.uploaded', actor, file);
+        await record('file.uploaded', actor, file, ticket.sealedKey !== null);
         return { ok: true, value: file };
       });
     },
@@ -550,8 +551,8 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
 
     async block(id, threat, threatName) {
       return inTransaction(async (client) => {
-        const r = await client.query<{ authorId: string; email: string; title: string; personal: boolean; chatId: string | null; sizeBytes: string; mime: string }>(
-          `SELECT t."authorId", u."email", t."title", t."personalOrigin" AS "personal", f."chatId", f."sizeBytes", f."mime"
+        const r = await client.query<{ authorId: string; email: string; title: string; personal: boolean; bornPersonal: boolean; chatId: string | null; sizeBytes: string; mime: string }>(
+          `SELECT t."authorId", u."email", t."title", t."personalOrigin" AS "personal", f."sealedKey" IS NOT NULL AS "bornPersonal", f."chatId", f."sizeBytes", f."mime"
              FROM "file" f JOIN "thing" t ON t."id" = f."id" JOIN "user" u ON u."id" = t."authorId"
             WHERE f."id" = $1 AND f."checkedAt" IS NULL AND f."state" <> 'quarantined' AND t."deletedAt" IS NULL FOR UPDATE OF t, f`,
           [id],
@@ -588,7 +589,8 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
             ...(signature === null ? {} : { 'threat-name': { after: signature } }),
             mime: { after: row.mime },
             sizeBytes: { after: sizeBytes },
-            ...(row.personal ? {} : { title: { after: row.title } }),
+            // Имя открытого через «поделиться» — в уведомлении, но не в журнале (5.40).
+            ...(row.bornPersonal ? {} : { title: { after: row.title } }),
           },
           ...(row.chatId !== null && !row.personal ? { place: { chatId: row.chatId } } : {}),
         });
@@ -713,11 +715,14 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       if (x === undefined) return { ok: true, value: { state: 'pending', text: null, why: null } };
       const text = x.textSealed !== null && key !== null ? openText(x.textSealed, key, row.id) : x.text;
       if (text === null) return { ok: true, value: { state: 'none', text: null, why: x.why } };
-      await record('file.downloaded', actor, toFile(row, row.title));
+      await record('file.downloaded', actor, toFile(row, row.title), row.sealedKey !== null);
       return { ok: true, value: { state: x.state, text, why: null } };
     },
 
-    recordDownload: (actor, file) => record('file.downloaded', actor, file),
+    async recordDownload(actor, file) {
+      const r = await pool.query<{ work: boolean }>('SELECT "sealedKey" IS NULL AS "work" FROM "file" WHERE "id" = $1', [file.id]);
+      await record('file.downloaded', actor, file, r.rows[0]?.work !== true);
+    },
 
     async remove(actor, id) {
       return inTransaction(async (client): Promise<FileResult<void>> => {
@@ -727,7 +732,7 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         if (row.authorId !== actor.id && !(await isMaster(client, actor.id))) return { ok: false, error: 'forbidden' };
         await client.query('UPDATE "thing" SET "deletedAt" = now() WHERE "id" = $1', [row.id]);
         // Имя личного для журнала не нужно, поэтому удалить его можно и при запертом хранилище.
-        await record('file.deleted', actor, toFile(row, row.title));
+        await record('file.deleted', actor, toFile(row, row.title), row.sealedKey !== null);
         return { ok: true, value: undefined };
       });
     },
