@@ -1673,6 +1673,201 @@ test('Т10.20: правка и откат скилла стоят в журна�
   });
 });
 
+// --- Признаки выполнения у скилла, сервер (карточка 6.87) ---
+// Договор — #519 (поле `signs`, отказ `bad-signs`, `conflicts`, `sign-tools`); случаи — #517, 8073539987, «да» — 8073549957. Как признаки
+// проверяют ответ — карточка 6.88, экран — второй тестировщик. Точные границы пределов — тесты разработчика. Пометка «6.87».
+
+type Sign = { kind: string; value?: unknown; everyAnswer?: boolean };
+type SignedSkill = Skill & { signs?: Sign[]; conflicts?: number[][] };
+type SignedVersion = Version & { signs?: Sign[] };
+
+/** Как признаки приходят обратно: `everyAnswer` есть всегда. */
+const stored = (signs: Sign[]): Sign[] => signs.map((s) => ({ everyAnswer: false, ...s }));
+const signedSkill = async (page: Page, id: string) => (await skillOf(page, id)) as SignedSkill;
+
+/** Отказ на негодные признаки: место негодного названо, а если негоден сам список — места нет. */
+function expectBadSigns(res: BrowserResponse, index: number | undefined, what: string): void {
+  expectError(res, 400, 'bad-signs', what);
+  expect(parse<{ index?: number }>(res).index, `${what}: назван не тот признак`).toBe(index);
+}
+
+test('Т07.18, Т07.21: автор задаёт скиллу признаки выполнения всех видов — они читаются как заданы, «в каждом ответе» только там, где отмечено; правка без признаков их не трогает, пустой список убирает, те же признаки — не правка', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { person } = cast;
+    const { categories: [category] } = await authorWith(cast, ['Признаки']);
+    const all: Sign[] = [
+      { kind: 'table' },
+      { kind: 'list', everyAnswer: true },
+      { kind: 'heading', value: 'Итоги' },
+      { kind: 'words', value: ['договор', 'срок оплаты'] },
+      { kind: 'max-words', value: 500, everyAnswer: true },
+      { kind: 'min-words', value: 10 },
+      { kind: 'tool', value: 'read_file' },
+    ];
+    const made = (await newSkill(person, { signs: all, categoryIds: [category!.id] })) as SignedSkill;
+    expect(made.signs, 'скилл создан не с теми признаками').toEqual(stored(all));
+    expect((await signedSkill(person, made.id)).signs, 'признаки читаются не так, как заданы').toEqual(stored(all));
+    expect(((await newSkill(person, { categoryIds: [category!.id] })) as SignedSkill).signs, 'у скилла без признаков не пустой список').toEqual([]);
+
+    const textOnly = (await editSkill(person, made.id, { text: `новый ${rand()}` })) as SignedSkill;
+    expect(textOnly.signs, 'правка текста изменила признаки').toEqual(stored(all));
+    const same = (await editSkill(person, made.id, { signs: stored(all) })) as SignedSkill;
+    expect(same.revision, 'те же признаки записаны правкой').toBe(textOnly.revision);
+    expect(await numbersOf(person, made.id), 'от тех же признаков появилась версия').toEqual([textOnly.revision, made.revision]);
+
+    const other: Sign[] = [{ kind: 'table', everyAnswer: true }, { kind: 'max-words', value: 100 }];
+    const late = await send(person, skillApi(made.id), 'PATCH', { revision: made.revision, signs: other });
+    expectError(late, 409, 'changed', 'признаки от прежнего номера');
+    expect((await signedSkill(person, made.id)).signs, 'отказ изменил признаки').toEqual(stored(all));
+    const replaced = (await editSkill(person, made.id, { signs: other })) as SignedSkill;
+    expect(replaced, 'признаки не заменены целиком или задет текст').toMatchObject({ signs: stored(other), text: textOnly.text });
+    expect(replaced.revision, 'правка признаков не дала нового номера').toBeGreaterThan(textOnly.revision);
+    expect(((await editSkill(person, made.id, { signs: [] })) as SignedSkill).signs, 'признаки не убраны').toEqual([]);
+    expect((await signedSkill(person, made.id)).signs, 'убранные признаки читаются').toEqual([]);
+  });
+});
+
+test('Т07.21: негодный признак не принят ни при создании, ни при правке, и сказано который; больше десяти признаков и не список — отказ; скилл прежний; инструменты для признака названы списком, и каждый из них годен', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { person } = cast;
+    const { categories: [category] } = await authorWith(cast, ['Негодные']);
+    const good: Sign = { kind: 'table' };
+    const skill = (await newSkill(person, { signs: [good], categoryIds: [category!.id] })) as SignedSkill;
+    expect(skill.signs, 'подготовка: годный признак не записан').toEqual(stored([good]));
+    const patch = (signs: unknown) => send(person, skillApi(skill.id), 'PATCH', { revision: skill.revision, signs });
+
+    const bad: unknown[] = [
+      { kind: 'file' },
+      { kind: 'meaning', value: 'ответ вежливый' },
+      { value: 'без вида' },
+      'table',
+      { kind: 'heading' },
+      { kind: 'heading', value: '' },
+      { kind: 'heading', value: 'з'.repeat(201) },
+      { kind: 'words', value: 'договор' },
+      { kind: 'words', value: [] },
+      { kind: 'words', value: ['договор', ''] },
+      { kind: 'words', value: ['с'.repeat(101)] },
+      { kind: 'words', value: Array.from({ length: 21 }, (_, i) => `слово${i}`) },
+      { kind: 'max-words' },
+      { kind: 'max-words', value: 0 },
+      { kind: 'max-words', value: 1.5 },
+      { kind: 'max-words', value: '100' },
+      { kind: 'min-words', value: -1 },
+      { kind: 'min-words', value: 100_001 },
+      { kind: 'tool' },
+      { kind: 'tool', value: `net_takogo_${rand()}` },
+      { kind: 'table', everyAnswer: 'да' },
+    ];
+    for (const sign of bad) expectBadSigns(await patch([good, sign]), 1, JSON.stringify(sign).slice(0, 80));
+    expectBadSigns(await patch([bad[0], good]), 0, 'негодный признак первым');
+    for (const [list, what] of [[good, 'признак вместо списка'], ['table', 'строка вместо списка'], [Array.from({ length: 11 }, () => good), 'одиннадцать признаков']] as const) {
+      expectBadSigns(await patch(list), undefined, what);
+    }
+    const title = `Негодный ${rand()}`;
+    expectBadSigns(await postSkill(person, { title, text: 'x', visibility: 'hidden', categoryIds: [category!.id], signs: [good, bad[0]] }), 1, 'создание с негодным признаком');
+    expect((await skillsOf(person, '&mine=true')).some((s) => s.title === title), 'после отказа скилл создан').toBe(false);
+    expect(await signedSkill(person, skill.id), 'отказ изменил скилл').toMatchObject({ signs: stored([good]), revision: skill.revision });
+
+    const res = await browserFetch(person, `${SKILLS_API}/sign-tools`);
+    expect(res.status, `инструменты для признака не названы (${res.text.slice(0, 200)})`).toBe(200);
+    const tools = parse<{ items: string[] }>(res).items;
+    expect(tools, 'в списке нет чтения файла').toContain('read_file');
+    for (let i = 0; i < tools.length; i += 10) {
+      const signs = tools.slice(i, i + 10).map((value) => ({ kind: 'tool', value }));
+      expect(((await editSkill(person, skill.id, { signs })) as SignedSkill).signs, 'инструмент из списка не принят признаком').toEqual(stored(signs));
+    }
+  });
+});
+
+test('Т07.18: признаки скилла видит каждый, кому он открыт, а меняет тот, кто правит скилл; постороннему — как о несуществующем', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person, peer } = cast;
+    const signs: Sign[] = [{ kind: 'heading', value: `Раздел ${rand()}` }, { kind: 'max-words', value: 200, everyAnswer: true }];
+    const skill = await sharedSkill(cast, { signs });
+    const seen = await signedSkill(person, skill.id);
+    expect(seen.signs, 'тому, кому скилл открыт, признаки не видны').toEqual(stored(signs));
+    expect((await versionOf(person, skill.id, skill.revision)) as SignedVersion, 'в версии признаки не видны').toMatchObject({ signs: stored(signs) });
+    const change = (who: Page, id: string) => send(who, skillApi(id), 'PATCH', { revision: seen.revision, signs: [] });
+    expectError(await change(person, skill.id), 403, 'forbidden', 'признаки меняет тот, кому скилл открыт на чтение');
+
+    const missing = randomUUID();
+    for (const ask of [(id: string) => browserFetch(peer, skillApi(id)), (id: string) => change(peer, id)]) {
+      const [closed, none] = [await ask(skill.id), await ask(missing)];
+      expectError(closed, 404, 'not-found', 'посторонний');
+      expect(closed.text, 'закрытый скилл отличим от несуществующего').toBe(none.text);
+    }
+    expect(await signedSkill(master, skill.id), 'отказ изменил признаки').toMatchObject({ signs: stored(signs), revision: skill.revision });
+  });
+});
+
+test('Т10.19, Т10.43, Т07.18: правка одних признаков — правка скилла: новая версия, в изменениях только признаки, у коллеги пометка «обновлён», тому, кто пользуется, уведомление; слов признака в журнале нет', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person, peer } = cast;
+    const [was, now] = [`Прежний ${rand()}`, `Новый ${rand()}`];
+    const skill = await sharedSkill(cast, { signs: [{ kind: 'heading', value: was }] });
+    await shareWith(master, skill, await idOf(peer));
+    for (const who of [person, peer]) await markSeen(who, skill.id);
+    await useAlways(person, skill.id);
+    const signs: Sign[] = [{ kind: 'heading', value: now }];
+    const edited = (await editSkill(master, skill.id, { signs })) as SignedSkill;
+    await dropAlways(person);
+
+    expect(edited.signs, 'признаки не исправлены').toEqual(stored(signs));
+    const versions = await versionsOf(master, skill.id);
+    expect(versions.map((v) => v.number), 'правка признаков — не версия').toEqual([edited.revision, skill.revision]);
+    expect(versions[0]!.changed, 'изменены только признаки, а сказано другое').toEqual(['signs']);
+    await expect.poll(() => knows(person, skill.id), { message: 'пользуется скиллом: не пометка и одно уведомление', timeout: 15_000 }).toEqual({ mark: true, notices: 1 });
+    expect(await knows(peer, skill.id), 'только открывал скилл: не одна пометка').toEqual({ mark: true, notices: 0 });
+
+    const created = await journalAbout(master, 'thing.created', skill.id);
+    const changed = (await journalAbout(master, 'thing.changed', skill.id)) as Array<{ change?: Record<string, { after?: unknown }> }>;
+    expect(created.length, 'в журнале нет создания скилла').toBeGreaterThan(0);
+    expect(changed.map((e) => e.change?.version?.after), 'в журнале нет правки признаков с номером версии').toEqual([edited.revision]);
+    for (const text of [was, now]) expect(JSON.stringify([created, changed]).includes(text), 'в журнале слова признака').toBe(false);
+  });
+});
+
+test('Т10.42, Т07.18: у каждой версии скилла свои признаки; откат возвращает текст и признаки той версии, имя остаётся нынешним; версия, где другие только признаки, — тоже повод для отката', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { person } = cast;
+    const { categories: [category] } = await authorWith(cast, ['Откат признаков']);
+    const old: Sign[] = [{ kind: 'table', everyAnswer: true }, { kind: 'words', value: ['договор'] }];
+    const fresh: Sign[] = [{ kind: 'list' }];
+    const [oldText, newText, title] = [`прежний ${rand()}`, `новый ${rand()}`, `Переименован ${rand()}`];
+    const first = await newSkill(person, { text: oldText, signs: old, categoryIds: [category!.id] });
+    const second = await editSkill(person, first.id, { text: newText, signs: fresh });
+    const third = await editSkill(person, first.id, { title });
+    for (const [n, signs] of [[first.revision, old], [second.revision, fresh], [third.revision, fresh]] as const) {
+      expect(((await versionOf(person, first.id, n)) as SignedVersion).signs, `у версии ${n} не свои признаки`).toEqual(stored(signs));
+    }
+    expect((await versionsOf(person, first.id))[1]!.changed?.slice().sort(), 'в изменениях не текст и признаки').toEqual(['signs', 'text']);
+
+    expect((await restoreSkill(person, first.id, first.revision, third.revision)).status, 'откат не принят').toBe(200);
+    const back = await signedSkill(person, first.id);
+    expect(back, 'после отката не прежние текст и признаки с нынешним именем').toMatchObject({ text: oldText, title, signs: stored(old) });
+    const signsOnly = await editSkill(person, first.id, { signs: [] });
+    const again = await restoreSkill(person, first.id, back.revision, signsOnly.revision);
+    expect(again.status, `версия с другими признаками и тем же текстом не вернулась (${again.text.slice(0, 200)})`).toBe(200);
+    const last = await signedSkill(person, first.id);
+    expect(last, 'признаки той версии не вернулись').toMatchObject({ text: oldText, signs: stored(old) });
+    expectError(await restoreSkill(person, first.id, first.revision, last.revision), 409, 'same', 'откат на такие же текст и признаки');
+  });
+});
+
+test('Т07.21: два признака, которые вместе не выполнить, названы парой, а скилл сохранён; спора нет — пар нет', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { person } = cast;
+    const { categories: [category] } = await authorWith(cast, ['Спор признаков']);
+    const signs: Sign[] = [{ kind: 'max-words', value: 5 }, { kind: 'table' }, { kind: 'min-words', value: 10 }];
+    const made = (await newSkill(person, { signs, categoryIds: [category!.id] })) as SignedSkill;
+    expect(made, 'спорящие признаки не названы или не сохранены').toMatchObject({ signs: stored(signs), conflicts: [[0, 2]] });
+    expect((await signedSkill(person, made.id)).conflicts, 'в открытом скилле спор не назван').toEqual([[0, 2]]);
+    const agreed = (await editSkill(person, made.id, { signs: [{ kind: 'max-words', value: 50 }, signs[1]!, signs[2]!] })) as SignedSkill;
+    expect(agreed.conflicts, 'спора уже нет, а пара названа').toEqual([]);
+  });
+});
+
 // Экран «База знаний» (5.12, #279, 7952103763 п. 5 (а)); остальное — в base.spec.ts. Пометка «5.12».
 test('Т11.17, Т11.18, Т04.05: кнопка «Загрузить» в «Базе знаний» есть только у роли с правом на файлы', async ({ browser, page }) => {
   await withCast(browser, page, async ({ master, person, personId }) => {
