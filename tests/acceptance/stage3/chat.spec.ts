@@ -6,7 +6,7 @@ import { baseUrl, ensureInstalled, expectSignedIn, readState, submitLogin, withM
 import { newInvitedPerson, signInAsInvitedUser } from '../stage1/support/people';
 import { allowUpload, assignRole, createRole, idOf, PEOPLE_API, rolePerson, setAccess } from '../stage5/support/roles';
 import { eicar } from '../stage5/support/threats';
-import { CABINET_COMP, CABINET_DESK, HOME, SYSTEM_SERVICES } from '../stage1/support/paths';
+import { CABINET_COMP, CABINET_DESK, CABINET_SETTINGS, CABINET_SHELF, HOME, SYSTEM_SERVICES } from '../stage1/support/paths';
 import { TELLS, fileApi, thingPage, uploadFile, uploadOk, type Uploaded, readContent, uploadToBase } from '../stage5/support/files';
 import { signInAsMaster } from '../stage1/support/session';
 import {
@@ -10197,4 +10197,181 @@ test('Т16.39, Т05.46: в открытом чате ответ по рабоч�
       await assignRole(master, peerId, peerRole);
     }
   });
+});
+
+// --- Экран: скилл «всегда» для себя, снять в этом чате, причина остановки (карточка 6.57, #346) ---
+// Тесты экранов — карточка 6.75 (#470), случаи — 8055595955, «да» тимлида — 8055608055. Сервер — 6.61 (тесты выше: `withAsker`,
+// `makeSkill`, `askSkilled`, `timesIn`). Метки — #470, 8039767359, и код экрана (`dev/stack-2512d`, `skill-always.tsx`):
+// `skill-always`, `skill-always-ask`, `skill-always-words`, `skill-always-confirm`, `shelf-skill-always`, `always-skill`,
+// `chat-message-skills`, `chat-skill-remove`, `chat-skill-return`, `chat-skill-stop` (`data-where`). Пометка «6.57».
+
+const ALWAYS_TEXTS = {
+  words: (n: number) => `Words it adds to each of your requests: ${n}.`,
+  off: '(off for you in this chat)',
+  closed: (title: string) => `Closed to you: skill “${title}”.`,
+} as const;
+const skillCard = (id: string) => `${CABINET_SHELF}/skills/${id}`;
+/** Строка «использован скилл» под ответом с одним скиллом: имя и кнопка «Снять» или «Вернуть». */
+const usedRow = (page: Page, answerId: string) => inMessage(page, answerId, 'chat-message-skills');
+
+test('Т07.53, Т07.42: «всегда» ставится на карточке скилла — до подтверждения видна цена в словах и отметки ещё нет; после подтверждения отметка на карточке, на полке и в своих настройках', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ asker }) => {
+    const skill = await makeSkill(asker, { visibility: 'personal', text: `Правило zq${rand()} отвечай кратко и по делу.` });
+    await asker.goto(skillCard(skill.id));
+    const ask = asker.getByTestId('skill-always-ask');
+    await expect(ask, 'на карточке скилла нет «Всегда для меня»').toBeVisible({ timeout: 15_000 });
+    await ask.click();
+    const words = asker.getByTestId('skill-always-words');
+    await expect(words, 'до подтверждения не видна цена в словах').toHaveAttribute('data-words', '7');
+    await expect(words).toHaveText(ALWAYS_TEXTS.words(7));
+    expect(await skillList(asker, ALWAYS_API), 'отметка стоит до подтверждения').toEqual([]);
+
+    await asker.getByTestId('skill-always-confirm').click();
+    await expect(asker.getByTestId('skill-always'), 'после подтверждения на карточке нет отметки').toHaveAttribute('data-on', 'true', { timeout: 15_000 });
+    expect((await skillList(asker, ALWAYS_API)).map((s) => [s.id, s.state]), 'отметка не поставлена').toEqual([[skill.id, 'on']]);
+    await asker.goto(CABINET_SHELF);
+    await expect(asker.locator(`[data-testid="shelf-skill"][data-id="${skill.id}"]`).getByTestId('shelf-skill-always'), 'на полке нет отметки «всегда»').toBeVisible({ timeout: 15_000 });
+    await asker.goto(CABINET_SETTINGS);
+    await expect(asker.locator(`[data-testid="always-skill"][data-id="${skill.id}"]`), 'в своих настройках нет отметки').toHaveAttribute('data-state', 'on', { timeout: 15_000 });
+  });
+});
+
+test('Т07.35, Т07.39: скилл назван под ответом; «Снять в этом чате» — в этом чате он в запрос не идёт, в другом идёт; «Вернуть» — снова идёт', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withAsker(page, browser, async ({ asker }) => {
+    const skill = await makeSkill(asker, { visibility: 'personal' });
+    await setSkill(asker, alwaysApi(skill.id), 'PUT');
+    const [chatId, other] = [await createChatApi(asker), await createChatApi(asker)];
+    const { id } = await askSkilled(asker, chatId, `вопрос ${rand()}`);
+    await openFeed(asker, chatId, 'спросивший');
+    const row = usedRow(asker, id);
+    await expect(row.locator(`[data-testid="chat-message-skill"][data-id="${skill.id}"]`), 'под ответом не назван скилл').toHaveText(skill.title, { timeout: 15_000 });
+    const remove = row.getByTestId('chat-skill-remove');
+    await expect(remove, 'у скилла под ответом нет «Снять в этом чате»').toBeVisible();
+    await remove.click();
+    await expect(row.getByTestId('chat-skill-return'), 'после «Снять» нет «Вернуть»').toBeVisible({ timeout: 15_000 });
+    await expect(row).toContainText(ALWAYS_TEXTS.off);
+    expect(timesIn((await askSkilled(asker, chatId, `снова ${rand()}`)).first, skill.text), 'снятый в этом чате скилл стоит в запросе').toBe(0);
+    expect(timesIn((await askSkilled(asker, other, `в другом ${rand()}`)).first, skill.text), 'снятый в одном чате скилл не действует в другом').toBe(1);
+
+    await row.getByTestId('chat-skill-return').click();
+    await expect(row.getByTestId('chat-skill-remove'), 'после «Вернуть» нет «Снять»').toBeVisible({ timeout: 15_000 });
+    expect(timesIn((await askSkilled(asker, chatId, `вернул ${rand()}`)).first, skill.text), 'возвращённый скилл не стоит в запросе').toBe(1);
+  });
+});
+
+test('Т07.38, Т07.14: включённый в чате скилл закрыли — причина с его именем видна над полем и у ответа; снял его над полем — следующий ответ без причины', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withAsker(page, browser, async ({ master, asker, askerId }) => {
+    const skill = await makeSkill(master);
+    await skillAccess(master, skill, askerId, 'PUT');
+    const chatId = await createChatApi(asker);
+    await setSkill(asker, `${chatSkillsApi(chatId)}/${skill.id}`, 'PUT');
+    await skillAccess(master, skill, askerId, 'DELETE');
+    const { id, reply } = await askSkilled(asker, chatId, `вопрос ${rand()}`);
+    expect(reply.skillStop?.length, 'подготовка: ответ дан без причины остановки').toBe(1);
+
+    await openFeed(asker, chatId, 'спросивший');
+    const atAnswer = inMessage(asker, id, 'chat-skill-stop');
+    await expect(atAnswer, 'у ответа не названа причина').toContainText(ALWAYS_TEXTS.closed(skill.title), { timeout: 15_000 });
+    const overField = asker.locator('[data-testid="chat-skill-stop"][data-where="input"]');
+    await expect(overField, 'над полем не названа причина').toContainText(ALWAYS_TEXTS.closed(skill.title));
+    await overField.getByTestId('chat-skill-remove').click();
+    await expect(overField, 'снял скилл, а причина над полем осталась').toHaveCount(0, { timeout: 15_000 });
+
+    const next = await askSkilled(asker, chatId, `дальше ${rand()}`);
+    expect(next.reply.skillStop ?? [], 'снятый скилл всё ещё останавливает работу').toEqual([]);
+    await asker.reload();
+    await expect(messageById(asker, next.id), 'следующий ответ не на странице').toBeVisible({ timeout: 15_000 });
+    await expect(inMessage(asker, next.id, 'chat-skill-stop'), 'у следующего ответа причина остановки').toHaveCount(0);
+  });
+});
+
+// --- Экран: сообщение, написанное во время ответа, ждёт (карточка 6.76, #493) ---
+// Тесты экранов — карточка 6.75 (#470), случаи — 8045715075 (отложены из пачки Б) и 8055595955, ключ — 8055571495, «да» — 8055608055.
+// Сервер — 6.63 (тесты выше: `queueChat`, `waitingIn`, `feedAfterQueue`). Метки — код экрана (`dev/6.76`, `waiting.tsx`):
+// `chat-waiting`, `chat-waiting-text`, `chat-waiting-note`, `chat-waiting-cancel`; `chat-stop` — прежняя. Пометка «6.76».
+
+const WAITING_TEXTS = { note: 'Waiting: it will be sent as soon as the agent finishes.' } as const;
+/** Отвечает около двадцати секунд: на экране успевают приложить файл, написать ещё и нажать кнопку. */
+const SCREEN_QUEUE_STUB = 'gpt-queue-screen';
+
+/** Мастер с медленной моделью; чат с одним готовым ответом открыт на экране. */
+async function queueOnScreen(page: Page, browser: Browser): Promise<string> {
+  stubA.addModel(SCREEN_QUEUE_STUB, { steps: 80 });
+  await masterSharing(page, browser, SCREEN_QUEUE_STUB);
+  const chatId = await createChatApi(page);
+  await sendForId(page, chatId, `Начало ${rand()}`);
+  await openFeed(page, chatId, 'автор');
+  return chatId;
+}
+/** Написать в поле и нажать «Отправить»; во время ответа кнопка тоже должна работать. */
+async function typeAndSend(page: Page, text: string): Promise<void> {
+  await page.getByTestId('chat-input').fill(text);
+  await expect(page.getByTestId('chat-send'), '«Отправить» не нажимается').toBeEnabled();
+  await page.getByTestId('chat-send').click();
+}
+/** Начать медленный ответ с экрана и, пока он идёт, написать ещё: сообщение встало ждать. */
+async function waitingOnScreen(page: Page, chatId: string, text: string): Promise<void> {
+  await typeAndSend(page, `Долгий вопрос ${rand()}`);
+  await expect(page.getByTestId('chat-stop'), 'подготовка: ответ не идёт').toBeVisible({ timeout: 15_000 });
+  await typeAndSend(page, text);
+  const waiting = page.getByTestId('chat-waiting');
+  await expect(waiting, 'написанное во время ответа не показано ждущим').toBeVisible({ timeout: 15_000 });
+  await expect(waiting.getByTestId('chat-waiting-text')).toHaveText(text);
+  expect((await waitingIn(page, chatId)).map((w) => w.text), 'подготовка: сервер не держит сообщение').toEqual([text]);
+}
+
+test('Т05.45: написал во время ответа — под лентой сказано, что сообщение ждёт; ответ кончился — оно ушло само и получило ответ', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  const chatId = await queueOnScreen(page, browser);
+  const text = `Пока отвечаешь ${rand()}`;
+  await waitingOnScreen(page, chatId, text);
+  await expect(page.getByTestId('chat-waiting-note'), 'не сказано, что сообщение ждёт').toHaveText(WAITING_TEXTS.note);
+
+  const feed = await feedAfterQueue(page, chatId);
+  const sent = feed.find((x) => x.role !== 'agent' && textOf(x) === text);
+  expect(sent, 'ждавшее сообщение не ушло само').toBeTruthy();
+  expect(feed.at(-1)!.role, 'на ушедшее сообщение нет ответа').toBe('agent');
+  await expect(page.getByTestId('chat-waiting'), 'ушедшее сообщение всё ещё показано ждущим').toHaveCount(0, { timeout: 15_000 });
+  await expect(messageById(page, sent!.id), 'ушедшее сообщение не встало в ленту').toBeVisible({ timeout: 15_000 });
+  await expect(messageById(page, feed.at(-1)!.id), 'ответа на него нет на странице').toBeVisible({ timeout: 15_000 });
+});
+
+test('Т05.45: «Не отправлять» — текст и файл ждущего сообщения вернулись в поле, в ленте его нет ни сейчас, ни после ответа', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  const chatId = await queueOnScreen(page, browser);
+  const text = `Передумаю ${rand()}`;
+  await typeAndSend(page, `Долгий вопрос ${rand()}`);
+  await expect(page.getByTestId('chat-stop'), 'подготовка: ответ не идёт').toBeVisible({ timeout: 15_000 });
+  await page.getByTestId('chat-attach-input').setInputFiles([{ name: `Смета ${rand()}.txt`, mimeType: 'text/plain', buffer: Buffer.from(`смета ${rand()}`) }]);
+  const attached = page.locator('[data-testid="chat-attachment"][data-state="ready"]');
+  await expect(attached, 'подготовка: файл не загрузился').toHaveCount(1, { timeout: 60_000 });
+  const fileId = await attached.getAttribute('data-id');
+  await typeAndSend(page, text);
+  const waiting = page.getByTestId('chat-waiting');
+  await expect(waiting, 'написанное во время ответа не показано ждущим').toBeVisible({ timeout: 15_000 });
+
+  await waiting.getByTestId('chat-waiting-cancel').click();
+  await expect(waiting, 'ждущее сообщение не убрано').toHaveCount(0, { timeout: 15_000 });
+  await expect(page.getByTestId('chat-input'), 'текст не вернулся в поле').toHaveValue(text);
+  await expect(page.locator(`[data-testid="chat-attachment"][data-id="${fileId}"]`), 'файл не вернулся в поле').toHaveCount(1);
+  expect(await waitingIn(page, chatId), 'сервер всё ещё держит сообщение').toEqual([]);
+  expect(saidBy(await feedAfterQueue(page, chatId)).includes(text), 'снятое сообщение попало в ленту').toBe(false);
+});
+
+test('Т05.45: «Стоп» останавливает ответ — ждавшее сообщение уходит само', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  const chatId = await queueOnScreen(page, browser);
+  const text = `После стопа ${rand()}`;
+  await waitingOnScreen(page, chatId, text);
+  await page.getByTestId('chat-stop').click();
+
+  const feed = await feedAfterQueue(page, chatId);
+  expect(feed.filter((x) => x.role === 'agent').map((x) => x.status).slice(-2), 'остановлен не тот ответ или ждавшее не получило ответа').toEqual(['stopped', 'done']);
+  const sent = feed.find((x) => x.role !== 'agent' && textOf(x) === text);
+  expect(sent, 'после «Стоп» ждавшее сообщение не ушло').toBeTruthy();
+  await expect(page.getByTestId('chat-waiting'), 'ушедшее сообщение всё ещё показано ждущим').toHaveCount(0, { timeout: 15_000 });
+  await expect(messageById(page, sent!.id), 'ушедшее сообщение не встало в ленту').toBeVisible({ timeout: 15_000 });
 });
