@@ -282,6 +282,7 @@ export {
   MAX_PAGE as MAX_CHAT_PAGE,
   MESSAGE_ERROR_REASONS,
   MESSAGE_FORMAT_FILES,
+  MESSAGE_FORMAT_SKILLS,
   MESSAGE_FORMAT_VERSION,
   MESSAGE_ROLES,
   MESSAGE_STATUSES,
@@ -298,6 +299,7 @@ export {
   type ChatResult,
   type Chats,
   type FilePart,
+  type SkillPart,
   type MessageErrorReason,
   type MessagePage,
   type ClosedView,
@@ -432,7 +434,7 @@ export {
   type SkillStopState,
 } from './person-skills.js';
 export { countWords } from './words.js';
-export { SKILL_USE_LIMITS, SKILL_WAYS, type NodeSkillUse, type PlacedSkills, type PutSkill, type ShownSkill, type SkillOffer, type SkillTaker, type SkillUse, type SkillWay, type TakenSkill, type TakeSkill } from './skill-use.js';
+export { SKILL_USE_LIMITS, SKILL_WAYS, type NamedSkill, type NodeSkillUse, type PlacedSkills, type PutSkill, type ShownSkill, type SkillOffer, type SkillTaker, type SkillUse, type SkillWay, type TakenSkill, type TakeSkill } from './skill-use.js';
 export { FINISHED_PAGE, TASK_FORMAT_VERSION, type FinishedTasks, type ChatTask, type TaskChange, type TaskChangeResult, type TaskEditResult, type Tasks, type TasksView } from './tasks.js';
 export { acceptClosed, applyTaskChanges, closedItem, DEFAULT_DONE_WHEN, doneItems, currentPath, duringAnswer, mayAct, namedTasks, parseTaskRef, samePlan, TASK_LIMITS, TASK_STATUSES, TaskRefused, unreadMaterials, untilAccepted, withRead, writingsOf, bindSkill, skillsAtWork, type PersonField, type TaskField, type TaskRead, type TaskDoc, type TaskItem, type TaskRefusal, type TaskStatus, type TaskWriting, type NodeSkill } from './task-rules.js';
 export {

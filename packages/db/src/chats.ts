@@ -26,6 +26,8 @@ export const MESSAGE_FORMAT_VERSION = 1;
  * прежняя версия Системы после отката читает их как раньше.
  */
 export const MESSAGE_FORMAT_FILES = 2;
+/** Версия 3 = версия 2 и часть skill (карточка 6.78). Пишется только у сообщений с названным скиллом: чат с ними прежняя версия Системы не прочитает. */
+export const MESSAGE_FORMAT_SKILLS = 3;
 
 export const MESSAGE_ROLES = ['person', 'agent', 'system', 'tool'] as const;
 export type MessageRole = (typeof MESSAGE_ROLES)[number];
@@ -82,7 +84,16 @@ export type MessagePart =
       readonly opaque?: { readonly provider: ModelProvider; readonly data: string };
     }
   /** Файл, приложенный человеком (карточка 5.2). Право на файл проверяется при каждом обращении к нему, не здесь. */
-  | FilePart;
+  | FilePart
+  /** Скилл, названный человеком у сообщения (карточка 6.78). */
+  | SkillPart;
+
+/** title — имя, каким человек его видел при отправке. Показывается только автору сообщения; право на скилл проверяется при каждом обращении. */
+export interface SkillPart {
+  readonly type: 'skill';
+  readonly skillId: string;
+  readonly title: string;
+}
 
 export interface FilePart {
   readonly type: 'file';
@@ -603,13 +614,21 @@ function part(v: unknown): MessagePart | null {
       if (typeof sizeBytes !== 'number' || !Number.isSafeInteger(sizeBytes) || sizeBytes < 1) return null;
       return { type: 'file', fileId, name, mime, sizeBytes };
     }
+    case 'skill': {
+      if (!onlyKeys(v, ['type', 'skillId', 'title'])) return null;
+      const { skillId, title } = v;
+      return typeof skillId === 'string' && isUuid(skillId) && shortText(title, MAX_TITLE) ? { type: 'skill', skillId, title } : null;
+    }
     default:
       return null;
   }
 }
 
 /** Версия формата для записи этих частей. */
-const versionOf = (parts: readonly MessagePart[]): number => (parts.some((p) => p.type === 'file') ? MESSAGE_FORMAT_FILES : MESSAGE_FORMAT_VERSION);
+const versionOf = (parts: readonly MessagePart[]): number => {
+  const has = (type: MessagePart['type']): boolean => parts.some((p) => p.type === type);
+  return has('skill') ? MESSAGE_FORMAT_SKILLS : has('file') ? MESSAGE_FORMAT_FILES : MESSAGE_FORMAT_VERSION;
+};
 
 /** Части сообщения; что-то не так — null. Пустой список допустим (ответ, который ещё не начался). */
 export function parseParts(v: unknown): MessagePart[] | null {
@@ -620,7 +639,7 @@ export function parseParts(v: unknown): MessagePart[] | null {
 
 /** Содержимое сообщения в базе: { parts } в формате версии formatVersion. Неизвестная версия — ошибка шва. */
 export function decodeContent(version: number, content: unknown): MessagePart[] {
-  if (version !== MESSAGE_FORMAT_VERSION && version !== MESSAGE_FORMAT_FILES) throw new Error(`чат: неизвестная версия формата сообщения ${version}`);
+  if (version !== MESSAGE_FORMAT_VERSION && version !== MESSAGE_FORMAT_FILES && version !== MESSAGE_FORMAT_SKILLS) throw new Error(`чат: неизвестная версия формата сообщения ${version}`);
   const parts = isObject(content) ? parseParts(content['parts']) : null;
   if (parts === null) throw new Error(`чат: содержимое сообщения не в формате версии ${version}`);
   return parts;
@@ -684,12 +703,15 @@ function parseOutcome(v: unknown): MessageOutcome | null | undefined {
   if (filesUnread !== undefined && !(Array.isArray(filesUnread) && filesUnread.length >= 1 && filesUnread.length <= NOT_SENT_MAX && filesUnread.every(isFileUnread))) return undefined;
   if (redone !== undefined && !(Number.isSafeInteger(redone) && (redone as number) >= 1 && (redone as number) <= 10)) return undefined;
   if (notAccepted !== undefined && !(Array.isArray(notAccepted) && notAccepted.length >= 1 && notAccepted.length <= 50 && notAccepted.every(isNotAccepted))) return undefined;
-  if (skillStop !== undefined && !(Array.isArray(skillStop) && skillStop.length >= 1 && skillStop.length <= PERSON_SKILL_LIMITS.always + PERSON_SKILL_LIMITS.here && skillStop.every(isSkillStop))) return undefined;
+  if (skillStop !== undefined && !(Array.isArray(skillStop) && skillStop.length >= 1 && skillStop.length <= skillStopsMax() && skillStop.every(isSkillStop))) return undefined;
   if ([cut, limit, filesNotSent, filesUnread, redone, notAccepted, skillStop].every((x) => x === undefined)) return null;
   return { ...(cut !== undefined ? { cut } : {}), ...(limit !== undefined ? { limit } : {}), ...(filesNotSent !== undefined ? { filesNotSent: filesNotSent as string[] } : {}), ...(filesUnread !== undefined ? { filesUnread: filesUnread as FileUnread[] } : {}), ...(redone !== undefined ? { redone: redone as number } : {}), ...(notAccepted !== undefined ? { notAccepted: notAccepted as NotAccepted[] } : {}), ...(skillStop !== undefined ? { skillStop: skillStop as SkillStop[] } : {}) };
 }
 
-const isSkillStop = (v: unknown): v is SkillStop => isObject(v) && onlyKeys(v, ['skillId', 'state', 'source']) && typeof v['skillId'] === 'string' && isUuid(v['skillId']) && has(OWN_SKILL_STATES, v['state']) && v['state'] !== 'on' && v['state'] !== 'off' && has(['here', 'always'], v['source']);
+/** Включённые человеком и названные у его сообщений: нового и всех ждавших, на которые этот же ответ (6.63). Функцией: при загрузке модулей по кругу PERSON_SKILL_LIMITS ещё может не быть. */
+const skillStopsMax = (): number => PERSON_SKILL_LIMITS.always + PERSON_SKILL_LIMITS.here + PERSON_SKILL_LIMITS.named * (WAITING_LIMITS.count + 1);
+
+const isSkillStop = (v: unknown): v is SkillStop => isObject(v) && onlyKeys(v, ['skillId', 'state', 'source']) && typeof v['skillId'] === 'string' && isUuid(v['skillId']) && has(OWN_SKILL_STATES, v['state']) && v['state'] !== 'on' && v['state'] !== 'off' && has(['named', 'here', 'always'], v['source']);
 
 const isFileUnread = (v: unknown): v is FileUnread => isObject(v) && onlyKeys(v, ['fileId', 'reason']) && typeof v['fileId'] === 'string' && isUuid(v['fileId']) && has(FILE_UNREAD_REASONS, v['reason']);
 

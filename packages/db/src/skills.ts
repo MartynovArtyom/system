@@ -103,7 +103,8 @@ export interface SkillQuery {
 }
 
 export interface SkillPage {
-  readonly items: SkillItem[];
+  /** chars — длина текста: пустой скилл у сообщения не назвать, большой может не поместиться (6.78). */
+  readonly items: (SkillItem & { readonly chars: number })[];
   readonly next: string | null;
 }
 
@@ -276,8 +277,8 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
       const tree = await loadTree(pool, access);
       const size = Math.min(Math.max(1, Math.trunc(limit)), SKILL_LIMITS.pageMax);
       const q = query.trim();
-      const r = await pool.query<SkillRow & { at: string }>(
-        `SELECT ${THING_COLUMNS}, u."email" AS "authorEmail", coalesce(s."updatedAt", t."createdAt") AS "updatedAt", s."whenToUse", ${seenBy('$1')}, ${AT_TEXT} AS "at"
+      const r = await pool.query<SkillRow & { at: string; chars: number }>(
+        `SELECT ${THING_COLUMNS}, u."email" AS "authorEmail", coalesce(s."updatedAt", t."createdAt") AS "updatedAt", s."whenToUse", coalesce(length(s."text"), 0) AS "chars", ${seenBy('$1')}, ${AT_TEXT} AS "at"
            FROM "thing" t JOIN "user" u ON u."id" = t."authorId" LEFT JOIN "skill" s ON s."id" = t."id" ${SEEN('$1')}
           WHERE t."kind" = 'skill' AND NOT t."system" AND ${opens('t', '$1', '$2')}
             AND (NOT $3::boolean OR t."authorId" = $1)
@@ -300,6 +301,7 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
             whenToUse: row.whenToUse,
             updated: row.updated,
             seenRevision: row.seenRevision,
+            chars: row.chars,
           })),
           next: last ? encodeCursor(last.at, last.id) : null,
         },

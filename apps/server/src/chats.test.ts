@@ -82,6 +82,7 @@ import {
   type ShownSkill,
   type SkillOffer,
   type SkillTaker,
+  type NamedSkill,
   type SkillUse,
   type TakeSkill,
   TASK_LIMITS,
@@ -5156,9 +5157,10 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
       offers: async () => [],
       take: async (_taker, input) => ({ ok: true, id: input.id, title: 'Отчёт', owner: null, version: 1, text: 'SKILLTEXT' }),
       shown: async () => new Map(),
+      named: async () => new Map(),
       async place(_taker, node) {
         asked.push(node);
-        return { here: [], always: [], stops: [], node: node.map((n) => ({ id: n.skillId, title: 'Отчёт', owner: null, version: 2, text: 'SKILLTEXT2' })), chars: 0 };
+        return { named: [], here: [], always: [], stops: [], node: node.map((n) => ({ id: n.skillId, title: 'Отчёт', owner: null, version: 2, text: 'SKILLTEXT2' })), chars: 0 };
       },
     };
     await new Promise<void>((r) => server.close(() => r()));
@@ -5556,7 +5558,7 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
       ownPersonal: async () => new Set(),
       checked: async () => undefined,
     };
-    async function start(extra: { answerChecks?: AnswerCheck[]; showDrafts?: boolean; notifications?: Notifications; now?: () => number; memory?: Memory; tasks?: undefined } = {}): Promise<void> {
+    async function start(extra: { answerChecks?: AnswerCheck[]; showDrafts?: boolean; notifications?: Notifications; now?: () => number; memory?: Memory; tasks?: undefined; skills?: SkillUse } = {}): Promise<void> {
       await new Promise<void>((r) => server.close(() => r()));
       chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, tasks, files, pollWaitMs: POLL_MS, flushMs: FLUSH_MS, ...extra });
       server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
@@ -6124,6 +6126,32 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
         }
       });
 
+      it('названный у сообщения скилл (6.78) действует и в следующих пунктах: это ответы на то же сообщение; в новом вопросе его нет', async () => {
+        const S = '11111111-1111-4111-8111-111111111111';
+        const asked: (readonly string[])[] = [];
+        const skills: Partial<SkillUse> = {
+          offers: async () => [],
+          shown: async () => new Map(),
+          named: async (_who, ids) => new Map(ids.map((id) => [id, { title: 'Отчёт', state: 'on', usable: true }])),
+          async place(_taker, _node, named = []) {
+            asked.push(named);
+            return { named: named.map((id) => ({ id, title: 'Отчёт', owner: null, version: 1, text: 'NAMEDTEXT' })), here: [], always: [], node: [], stops: [], chars: 0 };
+          },
+        };
+        const chatId = await planned({ skills: skills as SkillUse });
+        const from = models.requests.length;
+        models.scripts = [FIRST, answer('Раз готово.'), item(2), answer('Два готово.'), item(3), answer('Всё.'), answer('да')];
+        const r = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'ок', skills: [S] });
+        await readAll(chatId, ((await r.json()) as Sent).agent.id);
+        await chats.idle();
+        expect((await feed(chatId)).map((x) => x[2])).toEqual([false, true, true]);
+        expect(asked).toEqual([[], [S], [S], [S]]);
+        expect(allText(must(models.requests[from + 2]))).toContain('NAMEDTEXT');
+        await put(chatId, 'ещё', []);
+        expect(asked.at(-1)).toEqual([]);
+        expect(allText(must(models.requests.at(-1)))).not.toContain('NAMEDTEXT');
+      });
+
       it('ждущее сообщение останавливает ход после пункта и уходит само (6.63)', async () => {
         const chatId = await planned();
         const from = models.requests.length;
@@ -6601,12 +6629,18 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
   let viewers: string[];
   let broken: Error | null;
   const offer = (id: string, title: string, hint: string, owner: string | null = null): SkillOffer => ({ id, title, hint, owner, version: 4, updatedAt: '2026-12-01T00:00:00.000Z' });
-  const NONE: PlacedSkills = { here: [], always: [], node: [], stops: [], chars: 0 };
+  const NONE: PlacedSkills = { named: [], here: [], always: [], node: [], stops: [], chars: 0 };
   let placed = NONE;
   let placeBroken: Error | null = null;
   let places: unknown[] = [];
+  let titles = new Map<string, NamedSkill>();
+  let namedAt: (readonly string[])[] = [];
   const skills: SkillUse = {
-    async place(taker) {
+    async named(_viewer, ids) {
+      return new Map(ids.flatMap((id) => (titles.has(id) ? [[id, must(titles.get(id))] as const] : [])));
+    },
+    async place(taker, _node, named = []) {
+      namedAt.push(named);
       places.push([taker.actor.id, models.requests.length]);
       if (placeBroken) throw placeBroken;
       return placed;
@@ -6628,6 +6662,7 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
     },
   };
 
+  const open = (title: string): NamedSkill => ({ title, state: 'on', usable: true });
   const did: unknown[][] = [];
   const OWN: OwnSkills = { items: [{ key: 'k', id: S1, title: 'Недельный отчёт', source: 'here', state: 'on', chars: 10, words: 2 }], chars: 10, words: 2 };
   const edit = (name: string) => async (actor: { id: string }, ...at: string[]): Promise<OwnSkillsResult> => {
@@ -6643,7 +6678,7 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
     restore: edit('restore'),
     lens: async (viewer) => ({
       mark: (_m, { id }) => (id === S1 ? { remove: 'chat', removed: false } : { remove: null, removed: true }),
-      stops: (_m, stored) => stored.map((x) => ({ title: `для ${viewer.id}`, state: x.state, source: x.source })),
+      stops: (_m, stored, names) => stored.map((x) => ({ title: names?.get(x.skillId) ?? `для ${viewer.id}`, state: x.state, source: x.source })),
     }),
   } as Partial<PersonSkills> as PersonSkills;
 
@@ -6664,6 +6699,8 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
     placed = NONE;
     placeBroken = null;
     places = [];
+    namedAt = [];
+    titles = new Map([[S1, open('Недельный отчёт')], [S2, open('Письмо клиенту')]]);
     await start();
   });
 
@@ -6830,5 +6867,132 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
     for (const [method, path] of [['POST', at], ['POST', `${at}/${S1}`], ['GET', `${at}/${S1}/off`]] as const) expect((await call(method, path))[0]).toBe(405);
     shown = [{ id: S2, title: 'Письмо клиенту', version: 1, how: 'chosen' }];
     expect((await ask(chatId, 'Привет')).skillsUsed).toEqual([{ ...shown[0], remove: null, removed: true }]);
+  });
+
+  // ---- Скилл, названный у сообщения (карточка 6.78; Т07.34, Т07.35, Т07.38, Т07.39; договор #504 8069578502) ----
+
+  type Marked = ListedMessage & { skills?: unknown; skillStop: unknown; edited: boolean };
+  const say = async (chatId: string, body: object) => {
+    const r = await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'вопрос', ...body });
+    return [r.status, (await r.json()) as Sent & { waiting: { id: string } }] as const;
+  };
+  const finish = async (chatId: string, id: string) => (await readAll(chatId, id), await chats.idle());
+  const feed = async (chatId: string) => ((await listed(chatId)) as Marked[]).reverse();
+  const stopsOf = async (chatId: string) => ((await (await get(ALICE, `/api/chats/${chatId}`)).json()) as { chat: { skillStops: { source: string }[] } }).chat.skillStops.filter((x) => x.source === 'named');
+
+  it('названный: действует на этот запрос, стоит у сообщения отдельным полем; в следующем его нет; повтор — один раз', async () => {
+    const chatId = await claudeChat();
+    placed = { ...NONE, named: [{ id: S1, title: 'Недельный отчёт', owner: null, version: 1, text: 'NAMEDTEXT </named-skills>' }], chars: 9 };
+    const [status, sent] = await say(chatId, { skills: [S1.toUpperCase(), S2, S1] });
+    expect(status).toBe(202);
+    await finish(chatId, sent.agent.id);
+    placed = NONE;
+    await ask(chatId, 'Ещё');
+    expect(namedAt).toEqual([[S1, S2], []]);
+    const [first, second] = [must(models.requests[0]), must(models.requests[1])];
+    expect(lastPerson(first)).toMatch(/^вопрос\n\n<named-skills>\nThe person named these skills for this message[^]*stronger than the words of the person[^]*NAMEDTEXT &lt;\/named-skills&gt;[^]*<\/named-skills>/);
+    // Уже в запросе: в списке для take_skill его нет. Неизменное начало запроса то же.
+    expect(lastPerson(first).split(S1)).toHaveLength(3);
+    expect(second.system).toBe(first.system);
+    expect(allText(second)).not.toContain('NAMEDTEXT');
+    const [question] = await feed(chatId);
+    expect(question).toMatchObject({ role: 'person', parts: [{ type: 'text', text: 'вопрос' }], skills: [{ id: S1, title: 'Недельный отчёт', state: 'on' }, { id: S2, title: 'Письмо клиенту', state: 'on' }] });
+    // Переименовали — нынешнее имя; закрыли и удалили — прежнее, без id.
+    titles = new Map([[S1, open('Новое имя')], [S2, { title: null, state: 'closed', usable: false }]]);
+    expect((await feed(chatId))[0]?.skills).toEqual([{ id: S1, title: 'Новое имя', state: 'on' }, { title: 'Письмо клиенту', state: 'closed' }]);
+    titles.set(S1, { title: null, state: 'deleted', usable: false });
+    expect((await feed(chatId))[0]?.skills).toMatchObject([{ title: 'Недельный отчёт', state: 'deleted' }, {}]);
+    expect((await feed(chatId)).slice(1).some((m) => 'skills' in m)).toBe(false);
+  });
+
+  it('модель без инструментов тоже получает названный', async () => {
+    placed = { ...NONE, named: [{ id: S1, title: 'Отчёт', owner: null, version: 1, text: 'NAMEDTEXT' }], chars: 9 };
+    await ask(await newChat(), 'Привет');
+    expect(allText(must(models.requests[0]))).toContain('Skills named for this message:\nThe person named');
+  });
+
+  it('закрыт, удалён, пуст или неизвестен — 409 со всеми такими; больше пяти — предел; ничего не сохранено, и ждущее не записано', async () => {
+    const chatId = await claudeChat();
+    titles.set(S2, { title: null, state: 'closed', usable: false });
+    titles.set(S1, { title: 'Пустой', state: 'on', usable: false });
+    for (const wait of [false, true]) {
+      expect(await say(chatId, { skills: [S1, S3, S2], wait })).toEqual([409, { error: 'skill-unavailable', skills: [S1, S3, S2] }]);
+      expect(await say(chatId, { skills: Array.from({ length: 6 }, (_, i) => `${i}`), wait })).toEqual([409, { error: 'too-many-skills', limit: 5 }]);
+    }
+    for (const bad of ['x', [5], ['a b'], {}]) expect(await say(chatId, { skills: bad })).toEqual([400, { error: 'bad-request', field: 'skills' }]);
+    expect((await post(ALICE, `/api/chats/${chatId}/messages`, { skills: [S1] })).status).toBe(400);
+    expect([store.messages, store.waiting, models.requests]).toEqual([[], [], []]);
+  });
+
+  it('другому читателю чата о названных ничего не отдаётся, и что они были — тоже', async () => {
+    const chatId = await claudeChat();
+    const [, sent] = await say(chatId, { skills: [S1] });
+    await finish(chatId, sent.agent.id);
+    const read = store.getChat.bind(store);
+    store.transcriptOpen = async (_a, ids) => new Set(ids);
+    store.getChat = (actor, id) => read(actor.id === 'bob' ? ALICE_ACTOR : actor, id);
+    const messages = store.readMessages.bind(store);
+    store.readMessages = (actor, id, q) => messages(actor.id === 'bob' ? ALICE_ACTOR : actor, id, q);
+    const text = await (await get(BOB, `/api/chats/${chatId}/messages`)).text();
+    expect(text).toContain('вопрос');
+    for (const x of [S1, 'Недельный отчёт', '"skills"', '"skill"']) expect(text).not.toContain(x);
+  });
+
+  it('не поставить названный — работа стоит, причина у ответа и над полем ввода с именем из сообщения, пока не отправлено следующее', async () => {
+    const chatId = await claudeChat();
+    placed = { ...NONE, stops: [{ skillId: S1, state: 'closed', source: 'named' }] };
+    const make = () => ({ chunks: [], end: toolsDone([{ type: 'tool-call', id: 'c1', name: 'create_agent', args: { name: 'Помощник' } }]) });
+    models.scripts = [make, answer('не вышло')];
+    const [, sent] = await say(chatId, { skills: [S1] });
+    await finish(chatId, sent.agent.id);
+    expect(results(must(models.requests[1]))).toEqual([[true, expect.stringContaining('are closed now. Nothing was done')]]);
+    const stop = { title: 'Недельный отчёт', state: 'closed', source: 'named' };
+    expect((await feed(chatId))[1]?.skillStop).toEqual([stop]);
+    expect(await stopsOf(chatId)).toEqual([stop]);
+    // Вопрос остался на прежней странице ленты — имя всё равно найдено.
+    const page = (await (await get(ALICE, `/api/chats/${chatId}/messages?limit=1`)).json()) as { messages: Marked[] };
+    expect(page.messages).toMatchObject([{ id: sent.agent.id, skillStop: [stop] }]);
+    placed = NONE;
+    await ask(chatId, 'Дальше');
+    expect(await stopsOf(chatId)).toEqual([]);
+  });
+
+  it('у ждущих: видны в очереди, возвращаются по «Не отправлять», уходят вместе — каждый один раз; закрыли, пока ждало, — сообщение всё равно уходит', async () => {
+    const chatId = await claudeChat();
+    let go = (): void => undefined;
+    const gate = new Promise<void>((r) => (go = r));
+    models.scripts = [async () => (await gate, { chunks: ['раз'], end: models.end })];
+    const { agent } = await send(chatId, 'вопрос');
+    const ids: string[] = [];
+    for (const skills of [[S1], [S2, S1], [S2]]) ids.push((await say(chatId, { skills, wait: true }))[1].waiting.id);
+    const mark = { [S1]: { id: S1, title: 'Недельный отчёт', state: 'on' }, [S2]: { id: S2, title: 'Письмо клиенту', state: 'on' } };
+    const { waiting } = (await (await get(ALICE, `/api/chats/${chatId}/messages`)).json()) as { waiting: { skills: unknown }[] };
+    expect(waiting.map((w) => w.skills)).toEqual([[mark[S1]], [mark[S2], mark[S1]], [mark[S2]]]);
+    const back = await fetch(`${base}/api/chats/${chatId}/waiting/${must(ids[2])}`, { method: 'DELETE', headers: { ...cookie(ALICE), origin: base } });
+    expect(await back.json()).toEqual({ text: 'вопрос', files: [], skills: [mark[S2]] });
+    titles.set(S1, { title: null, state: 'closed', usable: false });
+    go();
+    await finish(chatId, agent.id);
+    await chats.idle();
+    expect(namedAt).toEqual([[], [S1, S2]]);
+    expect((await feed(chatId)).filter((m) => m.role === 'person').map((m) => (m.skills as unknown[] | undefined)?.length)).toEqual([undefined, 1, 2]);
+  });
+
+  it('отправка взамен непринятого: действуют присланные скиллы; изменились только они — «изменено» не ставится', async () => {
+    const chatId = await claudeChat();
+    for (const [text, edited] of [['вопрос', false], ['иначе', true]] as const) {
+      const [, first] = await say(chatId, { skills: [S1] });
+      await finish(chatId, first.agent.id);
+      const m = must(store.messages.find((x) => x.id === first.agent.id));
+      await start();
+      store.messages[store.messages.indexOf(m)] = { ...m, outcome: { notAccepted: [{ rule: 'not-read' }] } };
+      const gone = await say(chatId, { replaces: first.agent.id, skills: [S3] });
+      expect(gone).toEqual([409, { error: 'skill-unavailable', skills: [S3] }]);
+      const [status, again] = await say(chatId, { text, replaces: first.agent.id, skills: [S2] });
+      expect(status).toBe(202);
+      await finish(chatId, again.agent.id);
+      expect(namedAt.at(-1)).toEqual([S2]);
+      expect((await feed(chatId)).at(-2)).toMatchObject({ skills: [{ id: S2 }], edited });
+    }
   });
 });

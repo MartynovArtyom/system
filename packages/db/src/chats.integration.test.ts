@@ -859,6 +859,26 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
     expect(prior.ok ? prior.value.map((m) => m.id) : prior.error).toEqual([second]);
   });
 
+  it('названный скилл (6.78): часть сообщения, версия формата 3; в личном чате имя открытым не лежит, и у ждущего тоже; лишнее поле и у чужого вида — отказ', async () => {
+    const c = await chats.createChat(alice);
+    if (!c.ok) throw new Error(c.error);
+    const parts = [{ type: 'skill', skillId: bob.id, title: `Скилл ${MARKER}` }, { type: 'text', text: 'вопрос' }];
+    const r = await chats.appendMessage(alice, c.value.id, { role: 'person', parts });
+    expect(r.ok).toBe(true);
+    expect((await chats.addWaiting(alice, c.value.id, parts)).ok).toBe(true);
+    const page = await chats.readMessages(alice, c.value.id);
+    expect(page.ok && page.value.messages).toMatchObject([{ parts, formatVersion: 3 }]);
+    expect(await chats.listWaiting(alice, c.value.id)).toMatchObject({ ok: true, value: [{ parts }] });
+    const raw = await admin.query<{ t: string }>(
+      `SELECT row_to_json(x)::text || convert_from(x."sealed", 'UTF8') AS t FROM (SELECT "sealed", "parts", "formatVersion", "chatId" FROM "chat_message" UNION ALL SELECT "sealed", "parts", "formatVersion", "chatId" FROM "chat_waiting") x WHERE x."chatId" = $1`,
+      [c.value.id],
+    );
+    expect(raw.rows).toHaveLength(2);
+    await admin.query('DELETE FROM "chat_waiting" WHERE "chatId" = $1', [c.value.id]);
+    expect(raw.rows.map((x) => x.t).join()).not.toContain(MARKER);
+    for (const p of [{ ...parts[0], extra: 1 }, { type: 'skill', skillId: 'x', title: 'Имя' }, { type: 'skill', skillId: bob.id, title: '' }]) expect(await chats.appendMessage(alice, c.value.id, { role: 'person', parts: [p] })).toEqual({ ok: false, error: 'bad-parts' });
+  });
+
   it('ждущие сообщения (6.63, Т05.45): до ухода их нет в чате и чужому не видно; уходят разом с теми же id; пределы; в личном — шифротекст', async () => {
     const c = await chats.createChat(alice);
     if (!c.ok) throw new Error(c.error);

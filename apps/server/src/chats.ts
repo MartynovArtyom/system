@@ -5,6 +5,7 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  PERSON_SKILL_LIMITS,
   OPEN_SCOPES,
   KEYS_UNAVAILABLE,
   PERSONAL_ABSENT,
@@ -55,6 +56,7 @@ import {
   type PersonSkills,
   type SkillLens,
   type SkillMark,
+  type SkillPart,
   type SkillStop,
   type SkillUse,
   type Tasks,
@@ -96,7 +98,7 @@ import { BASE_TOOLS, BASE_UNAVAILABLE, baseNotes, CHANGE_THING, GET_THING, isBas
 import { takeNotificationsLimit } from './notifications.js';
 import { attachedFile, FILE_ATTACHED, FILE_NOT_INCLUDED, FILE_NOT_UPLOADED, FILE_READABLE, buildRequest, buildSummaryRequest, escapeSlot, modelFamily, modelHasTools, type PromptSlots, type RequestPart } from './prompt.js';
 import { attachedIds, attachmentChars, fitsAlone, isAttachment, partsWithFiles, unreadFiles, withoutAttachments, type AttachmentPart, type PlacedFile } from './attachments.js';
-import { runTakeSkill, renderSkills, SKILL_LIMITS, skillSight, TAKE_SKILL, TAKE_SKILL_TOOL, nodeSkills, workSkills, ownSkills, STOPPED_CALL, WORK_STOPPED, type SkillSight } from './skill-use.js';
+import { runTakeSkill, renderSkills, SKILL_LIMITS, skillSight, TAKE_SKILL, TAKE_SKILL_TOOL, namedSkills, nodeSkills, workSkills, ownSkills, STOPPED_CALL, WORK_STOPPED, type SkillSight } from './skill-use.js';
 import { actionAllowed, closedItemsIn, endsWithQuestion, NO_TASK_AT_WORK, editedByPerson, goOnNote, look, nextItemRef, renderTask, renderTasks, runTask, sightOf, TASK, taskAtWork, TASK_CALLS_PER_ANSWER, TASK_TOOL, TOO_MANY_TASK_CALLS, shownWritings, taskForSkill, type TaskSight } from './task.js';
 import { CLOSED_NOTE, closedFileLine, closedAnswerLine, closedParts, hasClosedLine, heldRanges, hidePlace, parseRecall, RECALL, RECALL_CLOSED, RECALL_CLOSED_TOOL, RECALL_REFUSED, recalledAnswer, summaryHoldsClosed, TOO_MANY_RECALLS, type ClosedParts } from './closed-recall.js';
 import { ownSkillsJson, sendOwnSkills } from './skills.js';
@@ -510,6 +512,8 @@ interface Run {
   skills: SkillSight;
   /** Включённые человеком скиллы, которых нет в этом ответе (6.61): работа стоит. */
   skillStop: readonly SkillStop[];
+  /** Названные у сообщений, на которые этот ответ (6.78): действуют и когда агент идёт по плану дальше сам. */
+  readonly named: readonly SkillPart[];
   /** Запросов к поставщику в этом ответе: круги, где был только task, номер круга не двигают (6.43). */
   requests: number;
   /** Прочитанное из файлов (6.44, Т07.28): в прежних ответах, содержимым в этом запросе и инструментом. */
@@ -622,6 +626,10 @@ type AboutThing = NonNullable<Awaited<ReturnType<AgentBase['about']>>>;
 /** Тело сообщения в запросе: текст и вложения на своих местах. */
 type MessageBody = Pick<HistoryItem, 'text' | 'files' | 'filesChars' | 'wholeFiles' | 'closedFiles'>;
 
+const skillsOf = (parts: readonly MessagePart[]): SkillPart[] => parts.filter((p): p is SkillPart => p.type === 'skill');
+/** Скиллы нескольких сообщений, на которые один ответ: каждый один раз, имя — из последнего. */
+const uniqueSkills = (parts: readonly SkillPart[]): SkillPart[] => [...new Map(parts.map((p) => [p.skillId, p])).values()];
+const titlesOf = (parts: readonly SkillPart[]): Map<string, string> => new Map(parts.map((p) => [p.skillId, p.title]));
 const filesOf = (parts: readonly MessagePart[]): FilePart[] => parts.filter((p): p is FilePart => p.type === 'file');
 
 /** Экранирование содержимого файлов под семейство модели (правило мест сборщика 3.12). */
@@ -629,6 +637,16 @@ const escaperOf = (target: ModelTarget): ((text: string) => string) => {
   const family = modelFamily(target.provider, target.model);
   return (text) => escapeSlot(family, text);
 };
+
+/** Скиллы, названные у сообщения (6.78, Т07.34): по порядку выбора, повтор — один раз. */
+function skillsField(body: Record<string, unknown>): string[] {
+  const v = body['skills'];
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v) || v.length > 100) badRequest('skills');
+  const ids = [...new Set(v.map((x: unknown) => (typeof x === 'string' && /^[0-9A-Za-z-]{1,64}$/.test(x) ? x.toLowerCase() : badRequest('skills'))))];
+  if (ids.length > PERSON_SKILL_LIMITS.named) throw new HttpError(409, { error: 'too-many-skills', limit: PERSON_SKILL_LIMITS.named });
+  return ids;
+}
 
 /** Поле files сообщения: нет — пусто; не список id, повтор или больше предела — 400. */
 function filesField(body: Record<string, unknown>): string[] {
@@ -789,7 +807,8 @@ const AGENT_RE = new RegExp(`^${AGENTS_API}/${ID}$`);
 const AGENT_MODEL_RE = new RegExp(`^${AGENTS_API}/${ID}/model$`);
 
 const NOT_FOUND = { error: 'not-found' } as const;
-/** Чат уведомлений файлов не принимает (решение #250 7947105688). */
+/** Чат уведомлений не принимает ни файлов (решение #250 7947105688), ни названных скиллов (6.78). */
+const SKILLS_NOT_HERE = { error: 'skills-not-here' } as const;
 const FILES_NOT_HERE = { error: 'files-not-here' } as const;
 /** Заменить нечего (6.48): ответ принят, ещё идёт, уже заменён или после него в чате писали. */
 const NOT_RETRYABLE = { error: 'not-retryable' } as const;
@@ -807,6 +826,8 @@ interface AnswerInput {
   readonly attempts?: readonly ChatMessage[];
   /** Вещь, о которой пишет человек (5.10). */
   readonly about: AboutThing | null;
+  /** Скиллы, названные у сообщений, на которые этот ответ (6.78). */
+  readonly named: readonly SkillPart[];
   /** Ждавшие сообщения (6.63), на которые этот же ответ: их слова уже в text. */
   readonly earlier?: readonly string[];
   /** Агент продолжает план сам (6.59): ответ, вслед за которым, и слова Системы вместо нового сообщения. */
@@ -1123,7 +1144,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   });
 
   /** Сообщение для истории: у идущего ответа — свежий текст из памяти, а не из базы. */
-  function messageJson(stored: ChatMessage, writing: ReadonlySet<string>, states: ReadonlyMap<string, OutwardState>, proposals: ReadonlyMap<string, readonly Proposal[]>, own: boolean, retryId: string | null, asks: ReadonlySet<string>, personal: ReadonlySet<string>, codeRuns: ReadonlyMap<string, CodeRunStatus>, skillsUsed: readonly ShownSkill[], lens: SkillLens | undefined) {
+  function messageJson(stored: ChatMessage, writing: ReadonlySet<string>, states: ReadonlyMap<string, OutwardState>, proposals: ReadonlyMap<string, readonly Proposal[]>, own: boolean, retryId: string | null, asks: ReadonlySet<string>, personal: ReadonlySet<string>, codeRuns: ReadonlyMap<string, CodeRunStatus>, skillsUsed: readonly ShownSkill[], lens: SkillLens | undefined, names: ReadonlyMap<string, string>) {
     // Пока ответ идёт, читатель видит только «Пишет…»: ни текста, ни заглушки — открыт ли ему этот ответ, ещё не известно (Т05.53).
     const still = !own && (writing.has(stored.id) || (runs.get(stored.id)?.status ?? stored.status) === 'streaming');
     const m: ChatMessage = still ? { ...stored, status: 'streaming', errorReason: null, parts: [], outcome: null } : stored;
@@ -1137,7 +1158,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     // Читающий по доступу видит сказанное и файлы, открытые ему самому. Работа инструментов и рассуждения могут нести
     // память и вещи владельца, которые ему не выданы (Т11.32: доступ — к одной вещи), поэтому дальше сервера не идут.
     // На месте личного файла — только то, что он здесь был: ни имени, ни id (Т05.32).
-    const parts = own ? all : all.filter((p) => p.type === 'text' || (p.type === 'file' && (states.has(p.fileId) || personal.has(p.fileId))));
+    // Названные скиллы (6.78) отдаются отдельно и только автору сообщения: здесь их нет ни для кого.
+    const parts = own ? all.filter((p) => p.type !== 'skill') : all.filter((p) => p.type === 'text' || (p.type === 'file' && (states.has(p.fileId) || personal.has(p.fileId))));
     return {
       id: m.id,
       seq: m.seq,
@@ -1173,7 +1195,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       // remove — можно отключить в этом чате; removed — отключён, можно включить обратно (6.61).
       skillsUsed: skillsUsed.map((k) => ('id' in k && lens ? { ...k, ...skillMark(lens.mark(m.id, k)) } : k)),
       // Включённые скиллы, без которых дан ответ (6.61, Т07.38): имя — только тому, кто включил.
-      skillStop: lens?.stops(m.id, run ? run.skillStop : (m.outcome?.skillStop ?? [])) ?? [],
+      skillStop: lens?.stops(m.id, run ? run.skillStop : (m.outcome?.skillStop ?? []), run ? titlesOf(run.named) : names) ?? [],
       // Агенты, созданные в этом ответе по просьбе человека (3.14): экран показывает ссылку.
       agentsCreated: agentsCreatedOf(parts),
       // Сообщение отправлено взамен прежнего и отличается от него (6.48, Т07.50).
@@ -1972,7 +1994,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       }
       run.nextId = next.id;
       inc(runningOf, run.owner.id, 1);
-      startAnswer(run.owner, picked.target, call, agentPrompt, next.id, run.personMessageId, { chat, text: run.asked, files: [], page: [], more: false, about: null, earlier: run.earlier, goOn: { after: run, note: goOnNote(run.nextItem) } });
+      startAnswer(run.owner, picked.target, call, agentPrompt, next.id, run.personMessageId, { chat, text: run.asked, files: [], page: [], more: false, about: null, named: run.named, earlier: run.earlier, goOn: { after: run, note: goOnNote(run.nextItem) } });
       news.note(run.chatId, [next.id]);
     } catch (err) {
       console.error(`чат: следующий пункт плана не начат (${String(codeOf(err) ?? 'ошибка')})`);
@@ -2434,9 +2456,10 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (notes !== '') slots.baseNotes = notes;
     // Скиллы, открытые человеку (6.51, Т07.12). Инструмент — всегда, как и остальные; нет скиллов — нет и списка.
     if (options.skills) {
-      // Включённые человеком (6.61, Т07.14) — любому семейству, скиллы идущей работы (6.53) — где есть инструменты. Ставит сама Система; записано до запроса.
-      const placed = await options.skills.place({ actor: run.owner, agentId: run.agentId, chatId: input.chat.id, messageId: run.messageId }, generic ? [] : nodeSkills(run.tasks.tasks.values()));
+      // Названные у сообщения (6.78) и включённые человеком (6.61, Т07.14) — любому семейству, скиллы идущей работы (6.53) — где есть инструменты. Ставит сама Система; записано до запроса.
+      const placed = await options.skills.place({ actor: run.owner, agentId: run.agentId, chatId: input.chat.id, messageId: run.messageId }, generic ? [] : nodeSkills(run.tasks.tasks.values()), run.named.map((s) => s.skillId));
       run.skillStop = placed.stops;
+      slots.namedSkills = namedSkills(placed.named);
       slots.ownSkills = ownSkills(placed);
       slots.taskSkills = workSkills(placed.node);
       run.skills = skillSight([], placed);
@@ -2514,6 +2537,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     }
     const body = await readJson(req, CHAT_LIMITS.sendBodyMax);
     const fileIds = filesField(body);
+    const skillIds = skillsField(body);
     // Файл можно послать без слов (5.2); без файлов текст обязателен, как раньше.
     const text = body['text'] === undefined && fileIds.length > 0 ? '' : body['text'];
     if (typeof text !== 'string' || (text.trim() === '' && fileIds.length === 0) || text.length > CHAT_LIMITS.textMax) badRequest('text');
@@ -2536,6 +2560,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       if (replaces !== undefined) throw new HttpError(409, NOT_RETRYABLE);
       // Чат уведомлений (4.1): модель не отвечает, готовый ответ — кодом. Файлов он не принимает (5.2): иначе файл молча терялся бы.
       if (fileIds.length > 0) throw new HttpError(409, FILES_NOT_HERE);
+      if (skillIds.length > 0) throw new HttpError(409, SKILLS_NOT_HERE);
       if (!options.notifications) throw new HttpError(503, { error: 'unavailable' });
       const said = await options.notifications.explain(actor, chat.id, text);
       if (!said.ok) throw new HttpError(404, NOT_FOUND);
@@ -2547,7 +2572,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const attached = fileIds.length === 0 ? [] : ((await options.files?.attach(actor, chat.id, fileIds)) ?? null);
     if (attached === null) badRequest('files');
     const about = aboutId === undefined ? null : ((await options.agentBase?.about(actor, chat.id, aboutId)) ?? badRequest('about'));
-    const personParts: MessagePart[] = [...attached, ...(text.trim() === '' ? [] : partsOf(text))];
+    const named = await nameSkills(actor, skillIds);
+    const personParts: MessagePart[] = [...attached, ...named, ...(text.trim() === '' ? [] : partsOf(text))];
     // Взамен идущего ответа ничего не отправить: он не последний законченный (договор #323 7989436725).
     if (replaces !== undefined && busyChats.has(chat.id)) throw new HttpError(409, NOT_RETRYABLE);
     // Человек хочет сказать своё: агент закончит этот пункт и дальше сам не пойдёт (6.59); экран отправит, когда ответ закончится.
@@ -2560,8 +2586,36 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     }
     await reserved(actor, chat.id, async (started) => {
       const old = replaces === undefined ? null : await replacing(actor, chat.id, replaces as string);
-      sendJson(res, 202, (await begin(actor, chat, { text, files: attached, parts: personParts, about }, old, started)) ?? notFound());
+      sendJson(res, 202, (await begin(actor, chat, { text, files: attached, parts: personParts, about, named }, old, started)) ?? notFound());
     });
+  }
+
+  /** Названные скиллы (6.78): хоть один закрыт, удалён или пуст — отказ со всеми такими; причина одна, чтобы по ней не узнать, есть ли скилл. */
+  async function nameSkills(actor: ChatActor, ids: readonly string[]): Promise<SkillPart[]> {
+    if (ids.length === 0) return [];
+    const seen = await options.skills?.named(actor, ids);
+    const parts = ids.flatMap((skillId): SkillPart[] => {
+      const s = seen?.get(skillId);
+      return s?.usable === true && s.title !== null ? [{ type: 'skill', skillId, title: s.title }] : [];
+    });
+    const good = new Set(parts.map((p) => p.skillId));
+    if (parts.length < ids.length) throw new HttpError(409, { error: 'skill-unavailable', skills: ids.filter((id) => !good.has(id)) });
+    return parts;
+  }
+
+  /** Названные у сообщения скиллы, без которых дан этот ответ (6.78): у идущего — из памяти. */
+  const namedStops = (m: ChatMessage): SkillStop[] => (runs.get(m.id)?.skillStop ?? m.outcome?.skillStop ?? []).filter((x) => x.source === 'named');
+
+  /** Отметки названных скиллов — их автору (6.78, Т07.39): открытый — с нынешним именем и id, остальные — с именем, каким он его видел. */
+  async function namedJson(actor: ChatActor, lists: readonly (readonly SkillPart[])[]) {
+    const ids = [...new Set(lists.flatMap((l) => l.map((p) => p.skillId)))];
+    const seen = ids.length === 0 ? undefined : await options.skills?.named(actor, ids);
+    return lists.map((l) =>
+      l.map((p) => {
+        const s = seen?.get(p.skillId);
+        return s?.state === 'on' ? { id: p.skillId, title: s.title ?? p.title, state: s.state } : { title: p.title, state: s?.state ?? 'closed' };
+      }),
+    );
   }
 
   /**
@@ -2571,7 +2625,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   async function begin(
     actor: ChatActor,
     chat: Chat,
-    said: { readonly text: string; readonly files: readonly FilePart[]; readonly parts: MessagePart[]; readonly about: AboutThing | null } | null,
+    said: { readonly text: string; readonly files: readonly FilePart[]; readonly parts: MessagePart[]; readonly about: AboutThing | null; readonly named: readonly SkillPart[] } | null,
     old: Awaited<ReturnType<typeof replacing>> | null,
     started: () => void,
   ) {
@@ -2633,7 +2687,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       if (!put.ok && put.error === 'not-last') throw new HttpError(409, NOT_RETRYABLE);
       sent = ok(put);
       ids = [null, sent.person.id, sent.agent.id];
-      input = { chat, text: said.text, files: said.files, page: page.messages.filter((m) => m.seq < from), more: page.nextBefore !== null, about: said.about, attempts: old.attempts };
+      input = { chat, text: said.text, files: said.files, page: page.messages.filter((m) => m.seq < from), more: page.nextBefore !== null, about: said.about, named: said.named, attempts: old.attempts };
     } else {
       const put = await putInChat(actor, chat.id, person, reply);
       if (put === null) return null;
@@ -2642,7 +2696,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const texts = [...put.waited.map((m) => textOf(m.parts)), said?.text ?? ''].filter((t) => t.trim() !== '');
       // Один файл в двух сообщениях модели нужен один раз.
       const files = [...new Map([...put.waited.flatMap((m) => filesOf(m.parts)), ...(said?.files ?? [])].map((f) => [f.fileId, f])).values()];
-      input = { chat, text: texts.join('\n\n'), files, page: page.messages, more: page.nextBefore !== null, about: said?.about ?? (await waitedAbout(actor, chat.id, put.waited)), earlier: put.waited.map((m) => m.id).filter((id) => id !== put.person.id) };
+      input = { chat, text: texts.join('\n\n'), files, page: page.messages, more: page.nextBefore !== null, about: said?.about ?? (await waitedAbout(actor, chat.id, put.waited)), named: uniqueSkills([...put.waited.flatMap((m) => skillsOf(m.parts)), ...(said?.named ?? [])]), earlier: put.waited.map((m) => m.id).filter((id) => id !== put.person.id) };
     }
     startAnswer(actor, picked.target, call, agentPrompt, sent.agent.id, sent.person.id, input);
     news.note(chat.id, ids);
@@ -2781,14 +2835,15 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     return id === null ? null : ((await options.agentBase?.about(actor, chatId, id)) ?? null);
   }
 
-  const bodyJson = (m: WaitingMessage) => ({ text: textOf(m.parts), files: filesOf(m.parts), ...(m.aboutId === null ? {} : { about: m.aboutId }) });
+  const bodyJson = (m: WaitingMessage, skills: readonly unknown[]) => ({ text: textOf(m.parts), files: filesOf(m.parts), ...(skills.length === 0 ? {} : { skills }), ...(m.aboutId === null ? {} : { about: m.aboutId }) });
 
   /** Свои ждущие — для ленты. */
   async function waitingJson(actor: ChatActor, chatId: string) {
     const list = ok(await store().listWaiting(actor, chatId));
     if (list.length === 0) return [];
     const held = await refusedLast(actor, chatId);
-    return list.map((m) => ({ id: m.id, ...bodyJson(m), createdAt: m.createdAt.toISOString(), ...(held ? { held: true } : {}), ...(m.problem === null ? {} : { problem: m.problem }) }));
+    const skills = await namedJson(actor, list.map((m) => skillsOf(m.parts)));
+    return list.map((m, i) => ({ id: m.id, ...bodyJson(m, skills[i] ?? []), createdAt: m.createdAt.toISOString(), ...(held ? { held: true } : {}), ...(m.problem === null ? {} : { problem: m.problem }) }));
   }
 
   /** Перезапуск: ждущие без причины уходят, как после обычного ответа. */
@@ -2916,6 +2971,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       lastSeq: 0,
       skills: skillSight([]),
       skillStop: [],
+      named: input.named,
       requests: 1,
       reading: { read: new Map(), unreadable: new Set() },
       tools: undefined,
@@ -3090,6 +3146,25 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (!res.writableEnded && !res.destroyed) sendJson(res, 200, view());
   }
 
+  /** Имена названных скиллов из своих сообщений: из этих и, если ответу нужны более ранние, из предыдущих. */
+  async function namesBefore(actor: ChatActor, chatId: string, messages: readonly ChatMessage[]): Promise<Map<string, string>> {
+    const mine = (list: readonly ChatMessage[]): SkillPart[] => list.filter((m) => m.role === 'person' && m.authorId === actor.id).sort((a, b) => a.seq - b.seq).flatMap((m) => skillsOf(m.parts));
+    const names = titlesOf(mine(messages));
+    if (messages.every((m) => namedStops(m).every((x) => names.has(x.skillId)))) return names;
+    const earlier = ok(await store().readMessages(actor, chatId, { before: Math.min(...messages.map((m) => m.seq)), limit: RETRY_TAIL })).messages;
+    return new Map([...titlesOf(mine(earlier)), ...names]);
+  }
+
+  /** Названный скилл не поставить — причина и над полем ввода (Т07.38), пока человек не отправил следующее сообщение. Снимать нечего. */
+  async function lastNamedStops(actor: ChatActor, chatId: string): Promise<{ title: string; state: SkillStop['state']; source: 'named' }[]> {
+    const [last] = ok(await store().readMessages(actor, chatId, { limit: 1 })).messages;
+    const stops = last === undefined ? [] : namedStops(last);
+    if (last === undefined || stops.length === 0) return [];
+    const names = runs.get(last.id) ? titlesOf(runs.get(last.id)?.named ?? []) : await namesBefore(actor, chatId, [last]);
+    // Имя есть только в своём сообщении: спросил другой — ему и причина.
+    return stops.flatMap((x) => (names.has(x.skillId) ? [{ title: names.get(x.skillId) ?? '', state: x.state, source: 'named' as const }] : []));
+  }
+
   /** Сообщения для ответа человеку: лента и «что нового» собираются одинаково. */
   async function outward(actor: ChatActor, chatId: string, messages: readonly ChatMessage[], canSend: boolean, writing: ReadonlySet<string>) {
     // У ответа, который ещё пишется в базу, части — из памяти: там уже есть готовые файлы (6.67).
@@ -3105,7 +3180,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const codeRuns = (await options.code?.runs.statuses(actor.id, answers)) ?? new Map<string, CodeRunStatus>();
     const skills = await options.skills?.shown(actor, answers);
     const lens = await options.personSkills?.lens(actor, chatId, answers);
-    return messages.map((m) => messageJson(m, writing, states, proposals, canSend, retryId, asks, personal, codeRuns, skills?.get(m.id) ?? [], lens));
+    const names = messages.some((m) => namedStops(m).length > 0) ? await namesBefore(actor, chatId, messages) : new Map<string, string>();
+    const marks = await namedJson(actor, messages.map((m) => (m.role === 'person' && m.authorId === actor.id ? skillsOf(m.parts) : [])));
+    return messages.map((m, i) => ({ ...messageJson(m, writing, states, proposals, canSend, retryId, asks, personal, codeRuns, skills?.get(m.id) ?? [], lens, names), ...(marks[i]?.length ? { skills: marks[i] } : {}) }));
   }
 
   // ---- «Что нового» открытого чата (5.35, Т05.53) ----
@@ -3417,7 +3494,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const chat = await readableChat(actor, one[1] ?? '');
       // Причины над полем ввода (6.61, Т07.38) — про того, кто смотрит; кто не пишет сюда, тому нечего и показывать.
       const own = chat.system === null && mayWrite(actor, chat) ? options.personSkills : undefined;
-      sendJson(res, 200, { chat: { ...(await chatView(actor))(chat), skillStops: (await own?.stops(actor, chat.id)) ?? [] } });
+      sendJson(res, 200, { chat: { ...(await chatView(actor))(chat), skillStops: own === undefined ? [] : [...(await lastNamedStops(actor, chat.id)), ...(await own.stops(actor, chat.id))] } });
       return;
     }
 
@@ -3573,7 +3650,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const chatId = wOne[1] ?? '';
       const gone = ok(await store().removeWaiting(actor, chatId, wOne[2] ?? ''));
       waitingChanged(chatId, actor.id);
-      sendJson(res, 200, bodyJson(gone));
+      sendJson(res, 200, bodyJson(gone, (await namedJson(actor, [skillsOf(gone.parts)]))[0] ?? []));
       return;
     }
 

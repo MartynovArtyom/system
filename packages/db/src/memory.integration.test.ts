@@ -682,7 +682,7 @@ describe.skipIf(url === '')('память чата на настоящих Postg
       journal.down = false;
       expect(await rows(next)).toEqual([]);
       await expect(skills.place(by(bob, shared, next), node)).rejects.toThrow('ответа нет');
-      expect(await skills.place(by(alice, shared, next), [])).toEqual({ here: [], always: [], node: [], stops: [], chars: 0 });
+      expect(await skills.place(by(alice, shared, next), [])).toEqual({ named: [], here: [], always: [], node: [], stops: [], chars: 0 });
     });
 
     it('под ответом — только спросившему: открытый с названием, закрытый без него, скрытого нет вовсе, удалённый — «удалён»; остальным — ничего', async () => {
@@ -713,7 +713,7 @@ describe.skipIf(url === '')('память чата на настоящих Postg
     describe('когда действует скилл человека (карточка 6.61; Т07.14, Т07.34–Т07.39, Т07.42, Т07.53, Т07.55, Т10.06)', () => {
       let own: PersonSkills;
       let work = '';
-      const none = { here: [], always: [], node: [], stops: [], chars: 0 };
+      const none = { named: [], here: [], always: [], node: [], stops: [], chars: 0 };
       const close = (id: string) => admin.query('DELETE FROM "thing_access" WHERE "thingId" = $1', [id]);
       const marks = async (who: Person) => (await own.always(who)).items.map((x) => [x.title, x.state]);
       const question = (who: Person, chatId = work) =>
@@ -955,6 +955,61 @@ describe.skipIf(url === '')('память чата на настоящих Postg
         expect(await own.turnOn(alice, work, h)).toMatchObject({ ok: true, noRoom: false, value: { chars: 50_000 } });
         expect(await list(alice)).toEqual([['Здесь', 'here', 'on'], ['Всегда', 'always', 'no-room']]);
         expect([(await own.stops(alice, work)).length, await own.stops(alice, personal)]).toEqual([1, []]);
+      });
+
+      it('названный у сообщения (6.78): только в этом ответе, сильнее включённых и один раз; снятый в чате — тоже; снять под ответом нельзя', async () => {
+        const [a, off, h, b] = [await given('Назван и всегда'), await given('Снят здесь'), await given('Здесь'), await given('Назван')];
+        await own.mark(alice, a);
+        await own.mark(alice, off);
+        await own.skip(alice, work, off);
+        await own.turnOn(alice, work, h);
+        journal.records.length = 0;
+        await question(alice);
+        const at = await answered(alice, work);
+        const node = [b, a].map((skillId) => ({ skillId, how: 'chosen' as const, task: { number: 1, item: [] } }));
+        const put = await skills.place(by(alice, work, at), node, [b, off, a, b]);
+        expect([put.named, put.here, put.always, put.node, put.stops].map((x) => x.map((k) => ('title' in k ? k.title : k)))).toEqual([['Назван', 'Снят здесь', 'Назван и всегда'], ['Здесь'], [], [], []]);
+        expect(put.chars).toBe(4 * TEXT.length);
+        const shown = (await skills.shown(alice, [at])).get(at) ?? [];
+        expect(shown.map((x) => ('how' in x ? x.how : x)).sort()).toEqual(['here', 'named', 'named', 'named']);
+        expect((await skills.shown(bob, [at])).size).toBe(0);
+        const lens = await own.lens(alice, work, [at]);
+        for (const id of [a, b, off]) expect(lens.mark(at, { id, how: 'named' })).toEqual({ remove: null, removed: false });
+        expect(journal.records.map((r) => [r.action, r.object?.id, r.change?.['how']])).toEqual([[b, 'named'], [off, 'named'], [a, 'named'], [h, 'here']].map(([id, how]) => ['skill.taken', id, { after: how }]));
+        // Отключение осталось; следующий ответ — без названных.
+        expect(await list(alice)).toEqual([['Здесь', 'here', 'on'], ['Назван и всегда', 'always', 'on'], ['Снят здесь', 'always', 'off']]);
+        expect(await placedIn()).toEqual([['Здесь'], ['Назван и всегда'], []]);
+        // Названного одним сообщением под ответом не снять: он был только в том запросе.
+        expect(await own.skip(alice, work, b)).toEqual({ ok: false, error: 'not-found' });
+      });
+
+      it('названный не поставить (6.78): закрыт, удалён, не поместился — причина с именем из сообщения и без key; занял место включённого — стоит включённый', async () => {
+        const [closed, gone, big, always] = [await given('Закроют'), await given('Удалят'), await given('Большой', 'public', { text: 'б'.repeat(60_000) }), await given('Всегда', 'public', { text: 'а'.repeat(50_000) })];
+        const empty = await given('Пустой', 'public', { text: '' });
+        const [hidden, foreign] = [await skill(bob, 'Скрытый', 'hidden'), await skill(bob, 'Личный', 'personal')];
+        const states = async (who: Person) => [...(await skills.named(who, [big, empty, hidden, foreign, work, 'не-uuid'])).values()].map((x) => [x.title, x.state, x.usable]);
+        const NO = [null, 'closed', false];
+        expect(await states(alice)).toEqual([['Большой', 'on', true], ['Пустой', 'on', false], NO, NO, [null, 'deleted', false], [null, 'deleted', false]]);
+        await own.mark(alice, always);
+        await own.mark(alice, closed);
+        await close(closed);
+        await admin.query('UPDATE "thing" SET "deletedAt" = now() WHERE "id" = $1', [gone]);
+        await question(alice);
+        const at = await answered(alice, work);
+        const other = await given('Другой', 'public', { text: 'в'.repeat(45_000) });
+        const put = await skills.place(by(alice, work, at), [], [big, other, gone, hidden, closed]);
+        expect([put.named.map((x) => x.id), put.always]).toEqual([[big], []]);
+        // Закрытый включён и сам по себе: назван один раз, причиной «всегда», её можно снять.
+        expect(put.stops).toEqual([
+          { skillId: other, state: 'no-room', source: 'named' },
+          { skillId: gone, state: 'deleted', source: 'named' },
+          { skillId: hidden, state: 'closed', source: 'named' },
+          { skillId: always, state: 'no-room', source: 'always' },
+          { skillId: closed, state: 'closed', source: 'always' },
+        ]);
+        const names = new Map([[other, 'Другой'], [gone, 'Удалят'], [hidden, 'Скрытый']]);
+        expect((await own.lens(alice, work, [at])).stops(at, put.stops, names)).toMatchObject([{ title: 'Другой', state: 'no-room', source: 'named' }, { title: 'Удалят' }, { title: 'Скрытый' }, { key: expect.any(String) }, { key: expect.any(String) }]);
+        expect((await own.lens(bob, work, [at])).stops(at, put.stops, names)).toEqual([{ state: 'unavailable' }]);
       });
     });
   });
