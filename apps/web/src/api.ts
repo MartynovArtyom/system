@@ -382,6 +382,10 @@ export interface Chat {
   system?: SystemKind | null;
   /** Вправе ли смотрящий писать сюда (5.5, #253 7950520653). Нет в ответах до 5.5 — считается, что вправе. */
   canSend?: boolean;
+  /** С какого сообщения чат открыт остальным: выбрано «только новое» (5.15, Т05.34). Приходит только автору. */
+  openFrom?: number | null;
+  /** Какие ответы закрыты от читающих открытый чат (5.15, Т05.43); видит только автор. */
+  hide?: HideAnswers;
 }
 /** Признак вещи, которую ведёт сама Система (4.1, #245 7944319771 п. 1). */
 export type SystemKind = 'notifications';
@@ -898,6 +902,7 @@ export interface ThingRef {
 export interface Thing extends ThingRef {
   authorId: string;
   createdAt: string;
+  visibility?: CategoryVisibility;
 }
 export interface AccessRequest {
   id: string;
@@ -937,7 +942,56 @@ function closedThing(err: unknown): ClosedThing | null {
 export const askAccess = async (thingId: string): Promise<AccessRequest> =>
   (await postJson<{ request: AccessRequest }>(`${thingOne(thingId)}/access-requests`, {})).request;
 export const getThingGrants = async (thingId: string): Promise<ThingGrant[]> => (await call<{ items: ThingGrant[] }>(`${thingOne(thingId)}/access`)).items;
-export const revokeAccess = (thingId: string, personId: string): Promise<void> => sendEmpty('DELETE', `${thingOne(thingId)}/access/${encodeURIComponent(personId)}`);
+/** offerPersonal — доступ забран у последнего: чат остался открыт Мастеру, можно вернуть «личное» (5.15, Т05.31). */
+export async function revokeAccess(thingId: string, personId: string): Promise<{ offerPersonal: boolean }> {
+  const res = await checked(`${thingOne(thingId)}/access/${encodeURIComponent(personId)}`, { method: 'DELETE' });
+  return { offerPersonal: res.status === 200 && ((await res.json()) as { offer?: unknown }).offer === 'personal' };
+}
+/** Кто увидит вещь (5.14, 5.15): роли поимённо, люди числом. */
+export interface Seen {
+  author: Person;
+  master: boolean;
+  roles: { id: string; name: string; builtin: Role['builtin']; people: number }[];
+  people: number;
+  title: boolean;
+  everyone: boolean;
+}
+export type OpeningHistory = 'all' | 'new';
+/** read — «обычно»: ответы, для которых агент читал другой личный чат или личный файл; any — «строго»: и те, где о них была строка в памяти. */
+export type HideAnswers = 'read' | 'any';
+/** Ответы агента, которые закроются: всего при каждом способе и из них при любом — опора не записана. */
+export interface HiddenAnswers {
+  total: number;
+  hidden: Record<HideAnswers, number>;
+  unknown: number;
+}
+/** Что откроется и кому, если подтвердить (5.15, Т05.27); confirm: null — сначала выбрать, что открыть (Т05.34). */
+export interface OpeningNotice {
+  visibility: 'public' | 'hidden';
+  history: OpeningHistory | null;
+  seenAfter: Seen;
+  named: Person[];
+  messages: number;
+  files: number;
+  personalFiles: number;
+  hide?: HideAnswers;
+  answers?: HiddenAnswers;
+  /** О скольких других личных чатах и личных файлах строка остаётся в открытых ответах. */
+  mentioned?: { chats: number; files: number };
+  confirm: string | null;
+}
+export interface Opening {
+  history?: OpeningHistory;
+  hide?: HideAnswers;
+  confirm?: string;
+}
+export const patchVisibility = (thingId: string, visibility: CategoryVisibility, opening: Opening = {}): Promise<Thing> =>
+  send('PATCH', thingOne(thingId), { visibility, ...opening });
+/** Сменить способ у открытого чата: со «строго» на «обычно» — с предупреждением. */
+export const patchHide = (thingId: string, hide: HideAnswers, confirm?: string): Promise<Thing> =>
+  send('PATCH', thingOne(thingId), { hide, ...(confirm === undefined ? {} : { confirm }) });
+export const shareThing = (thingId: string, email: string, opening: Pick<Opening, 'hide' | 'confirm'> = {}): Promise<{ person: Person }> =>
+  send('POST', `${thingOne(thingId)}/access`, { email, ...opening });
 const requestOne = (id: string): string => `/api/access-requests/${encodeURIComponent(id)}`;
 export const getAccessRequest = async (id: string): Promise<AccessRequest> => (await call<{ request: AccessRequest }>(requestOne(id))).request;
 export const answerAccessRequest = async (id: string, answer: 'grant' | 'deny'): Promise<AccessRequest> =>

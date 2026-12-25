@@ -624,3 +624,17 @@ button.as-link { border: 0; background: none; padding: 0; min-height: 0; color: 
   .task-fields dd { margin-bottom: 8px; }
   .task-form-items .task-form-items { margin-left: 8px; }
 }
+
+/* Карточка 5.23: видимость чата и «Поделиться». */
+.chat-access { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.chat-access .hint, .chat-access .save-error { margin: 0; }
+.chat-access-menu { position: absolute; top: calc(100% + 4px); left: 0; z-index: 20; width: min(560px, 100%); display: grid; gap: 4px; margin: 0; box-shadow: 0 4px 16px rgb(0 0 0 / 15%); padding: 8px; list-style: none; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); box-sizing: border-box; }
+.chat-access-menu button { display: grid; gap: 2px; width: 100%; height: auto; padding: 8px; text-align: left; white-space: normal; }
+.chat-access-menu button[aria-pressed='true'] { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+.dialog.chat-share { max-width: 560px; max-height: calc(100dvh - 32px); overflow-y: auto; }
+.chat-share .field input { width: 100%; min-height: 40px; box-sizing: border-box; padding: 0 12px; font: inherit; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); color: var(--text); }
+.chat-share li, .chat-share dd { overflow-wrap: anywhere; min-width: 0; }
+.chat-share .list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.chat-open ul { margin: 4px 0 12px; padding-left: 20px; }
+.chat-open-choice { display: flex; gap: 8px; align-items: flex-start; margin: 8px 0; }
+.chat-hide-count { display: block; }

@@ -49,6 +49,7 @@ import {
   type SystemEvent,
 } from "./api";
 import { AccessRequestCard, isAccessEvent, NoAccess } from "./access-request";
+import { ChatAccess } from "./chat-access";
 import { AgentsBlock, agentPath } from "./agents";
 import { AnswerForOthers, ClosedAnswer } from "./answer-access";
 import { useApp } from "./app-context";
@@ -150,6 +151,8 @@ const textOf = (m: ChatMessage): string =>
   m.parts
     .map((p) => (p.type === "text" && typeof p.text === "string" ? p.text : ""))
     .join("");
+/** Личный файл в открытом чате (5.15, Т05.32): другим приходит только отметка, без имени. */
+const personalFilesOf = (m: ChatMessage): number => m.parts.filter((p) => p.type === "personal-file").length;
 const filesOf = (m: ChatMessage): FilePart[] => m.parts.filter((p): p is FilePart => p.type === "file" && "fileId" in p);
 
 interface Msg {
@@ -177,6 +180,7 @@ interface Msg {
   filesUnread?: FileUnread[];
   /** Файлы сообщения и те, что поставщик не принял (5.7). */
   files?: FilePart[];
+  personalFiles?: number;
   filesNotSent?: string[];
   /** Предложения агента под ответом (5.13): приходят, как и созданные агенты, только в истории. */
   proposals?: Proposal[];
@@ -202,6 +206,7 @@ const openMsg = (m: ChatMessage): Msg => ({
   error: m.errorReason,
   text: textOf(m),
   files: filesOf(m),
+  personalFiles: personalFilesOf(m),
   position: m.position,
   model: m.model,
   provider: m.provider,
@@ -1424,6 +1429,17 @@ function ChatPane({
       data-system={chat?.system ?? undefined}
     >
       {back}
+      {chat && !chat.system && (
+        <ChatAccess
+          key={chat.id}
+          chat={chat}
+          onChanged={() => {
+            getChat(id).then(applyChat, (err: unknown) => void signedOut(err));
+            // Сменился круг читателей: пометки «закрыт части читателей» под прежними ответами — тоже.
+            rereadShown().catch((err: unknown) => void signedOut(err));
+          }}
+        />
+      )}
       {!chat?.system && !readOnly && (
         <ChatModelBar
           chat={chat}
@@ -1736,7 +1752,7 @@ function MessageView({
           <Markdown text={m.text} />
         </div>
       ) : (
-        (m.text !== "" || !m.files?.length) && (
+        (m.text !== "" || (!m.files?.length && !m.personalFiles)) && (
           <div className="chat-text plain" data-testid="chat-message-text">
             {m.text}
           </div>
@@ -1748,6 +1764,12 @@ function MessageView({
             <MessageFile key={f.fileId} file={f} />
           ))}
         </ul>
+      )}
+      {m.personalFiles !== undefined && m.personalFiles > 0 && (
+        <p className="hint" data-testid="chat-message-personal-file" data-count={m.personalFiles}>
+          {tr("chatPersonalFile")}
+          {m.personalFiles > 1 && ` × ${m.personalFiles}`}
+        </p>
       )}
       {agent && m.status === "streaming" && !m.checking && (
         <p className="hint chat-typing" role="status">
