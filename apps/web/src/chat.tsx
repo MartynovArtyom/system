@@ -848,7 +848,8 @@ function ChatPane({
   /** Ход ответа: «что нового» после позиции, пока ответ идёт (#186). Позицию берём только из ответов сервера. */
   const follow = useCallback(
     (msgId: string, after: number, seq: number) => {
-      if (followers.current.has(msgId)) return;
+      // Из чата ушли, пока догружалась лента: за ответом следить некому, иначе сервер счёл бы его увиденным.
+      if (alive.current.signal.aborted || followers.current.has(msgId)) return;
       const ctl = new AbortController();
       followers.current.set(msgId, ctl);
       const signal = ctl.signal;

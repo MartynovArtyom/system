@@ -48,6 +48,11 @@ class FakeRun {
   /** Сколько ещё пунктов впереди. */
   left = 0;
   sent: string[] = [];
+  /** О каких ответах спрашивали «что нового». */
+  watched: string[] = [];
+  /** Придержать чтение ленты после сообщения: человек успевает уйти из чата. */
+  hold: Promise<void> | null = null;
+  held = 0;
   private readonly waiting = new Map<string, () => void>();
 
   private add(role: 'person' | 'agent', text: string, continued = false): FakeMsg {
@@ -105,6 +110,7 @@ class FakeRun {
     if (path.endsWith('/updates')) {
       const m = this.msgs.find((x) => path.includes(`/${x.id}/`));
       if (!m) return json(404, { error: 'not-found' });
+      this.watched.push(m.id);
       if (m.status === 'streaming') await new Promise<void>((r) => this.waiting.set(m.id, r));
       const next = this.msgs[m.seq];
       return json(200, { position: 9, text: m.text, status: m.status, errorReason: null, provider: 'openai', model: 'm', reset: true, nextMessageId: next?.continued ? next.id : null });
@@ -119,6 +125,10 @@ class FakeRun {
         return json(202, { person: { id: person.id, seq: person.seq }, agent: { id: agent.id, seq: agent.seq, status: 'streaming', provider: 'openai', model: 'm' } });
       }
       const after = url.searchParams.get('after');
+      if (after !== null && this.hold) {
+        this.held++;
+        await this.hold;
+      }
       const messages = this.msgs.filter((m) => after === null || m.seq > Number(after)).map(({ text, ...m }) => ({ ...m, errorReason: null, parts: [{ type: 'text', text }], position: 0, provider: 'openai', model: 'm', createdAt: '2026-12-23T08:00:00.000Z' }));
       return json(200, { messages: messages.reverse(), nextBefore: null, nextAfter: null });
     }
@@ -163,6 +173,27 @@ describe('агент идёт по пунктам сам', () => {
       await expect.poll(() => talk(page)).toEqual(['person done', 'agent done', 'agent stopped']);
       await page.getByTestId('chat-send').waitFor();
       expect(await page.getByTestId('chat-stop').count()).toBe(0);
+    });
+  });
+
+  it('человек ушёл из чата, пока лента догружалась: за следующим ответом никто не следит', async () => {
+    const fake = new FakeRun();
+    fake.left = 1;
+    await fake.run(async (page) => {
+      await say(page, 'Ок');
+      await expect.poll(() => talk(page)).toEqual(['person done', 'agent streaming']);
+      let release = (): void => undefined;
+      fake.hold = new Promise<void>((r) => (release = r));
+      fake.finish();
+      await expect.poll(() => fake.held).toBe(1);
+      await page.evaluate(() => {
+        history.pushState(null, '', '/');
+        dispatchEvent(new PopStateEvent('popstate'));
+      });
+      await page.getByTestId('chat-page').waitFor({ state: 'detached' });
+      release();
+      await page.waitForTimeout(500);
+      expect(fake.watched).toEqual(['m-2']);
     });
   });
 });
