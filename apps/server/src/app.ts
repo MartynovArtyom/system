@@ -712,7 +712,7 @@ export async function startServer(
   // Память чата (3.13): пересказ, индекс, get_record и открытие файла инструментами (5.4) — права и журнал в шве.
   const memory = db.openMemory(journal, personalKeys);
   // Расход, который не записался, ждёт записи и держит лимит (карточка 3.34).
-  const spendDebts = createSpendDebts(llmConnections, { onStuck: (since, requests, recorded) => events.spendUnrecorded(since, requests, recorded) });
+  const spendDebts = createSpendDebts(llmConnections, db.openSpendRecovery(), { onStuck: (since, requests, recorded) => events.spendUnrecorded(since, requests, recorded) });
   // Ответы, оборванные падением сервера, — в учёт оценкой, тоже до приёма запросов (карточка 3.36, Т02.50).
   await spendDebts.recover();
   const chats = createChatRoutes({

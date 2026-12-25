@@ -74,9 +74,21 @@ describe.skipIf(url === '')('учёт расхода, цены и лимит н�
     const rowsOf = async (id: string) => (await admin.query('SELECT "id", "messageId", "inputUnits"::int AS "input", "outputUnits"::int AS "output", "estimated", "at" FROM "llm_spend" WHERE "connectionId" = $1', [id])).rows;
     const open = (id: string, connectionId: string, over: Partial<OpenSpend> = {}) =>
       llm.openSpend(ANNA, { id, connectionId, messageId: null, provider: 'openai', model: 'gpt-6-luna', inputChars: 4000, at, ...over });
+    /** Мастер выдал своё подключение Анне. */
+    const lend = (id: string) => admin.query('INSERT INTO "llm_share" ("connectionId", "granteeId") VALUES ($1, $2)', [id, ANNA.id]);
+    /** Идущий ответ в чате Анны на этом подключении. */
+    async function answerOn(connectionId: string | null): Promise<string> {
+      const chats = db.openChats(journal, undefined);
+      const chat = await chats.createChat(ANNA, { title: 'чат', personal: false });
+      if (!chat.ok) throw new Error(chat.error);
+      const m = await chats.appendMessage(ANNA, chat.value.id, { role: 'agent', status: 'streaming', parts: [], responder: { connectionId, provider: 'openai', model: 'gpt-6-luna' } });
+      if (!m.ok) throw new Error(m.error);
+      return m.value.id;
+    }
+    const leftovers = () => db.openSpendRecovery().spendLeftovers();
     /** Подъём: оборванное — в учёт, как это делает сервер. */
     const recover = async () => {
-      for (const l of await llm.spendLeftovers()) await llm.recordSpend(l.actor, l.input);
+      for (const l of await leftovers()) await llm.recordSpend(l.actor, l.input);
     };
 
     it('итог записан — отметки нет; не записан — при подъёме одна строка-оценка своего дня, второй подъём ничего не добавляет', async () => {
@@ -86,7 +98,7 @@ describe.skipIf(url === '')('учёт расхода, цены и лимит н�
       await open(cut, c);
       await spend(c, 'openai', 'gpt-6-luna', { id: done, usage: { input: 7, output: 3, extra: null } });
       expect(await openRows()).toBe(1);
-      expect(await llm.spendLeftovers()).toEqual([
+      expect(await leftovers()).toEqual([
         { actor: ANNA, input: { id: cut, connectionId: c, messageId: null, provider: 'openai', model: 'gpt-6-luna', usage: null, inputChars: 4000, outputChars: 0, at } },
       ]);
       await recover();
@@ -115,7 +127,7 @@ describe.skipIf(url === '')('учёт расхода, цены и лимит н�
       const id = randomUUID();
       await open(id, c, { inputChars: 90_000 });
       await open(id, c, { inputChars: 10 });
-      expect((await llm.spendLeftovers()).map((l) => l.input.inputChars)).toEqual([10]);
+      expect((await leftovers()).map((l) => l.input.inputChars)).toEqual([10]);
       await recover();
     });
 
@@ -140,9 +152,53 @@ describe.skipIf(url === '')('учёт расхода, цены и лимит н�
       await open(randomUUID(), mine);
       await admin.query('DELETE FROM "llm_connection" WHERE "id" = $1', [mine]);
       expect(await openRows()).toBe(0);
-      await open(randomUUID(), await connection(MASTER, 'openai'));
+      // Доступ забрали посреди запроса, а ответа в чате нет.
+      const lent = await connection(MASTER, 'openai');
+      await lend(lent);
+      await open(randomUUID(), lent);
+      await admin.query('DELETE FROM "llm_share" WHERE "connectionId" = $1', [lent]);
+      expect(await openRows()).toBe(1);
       await recover();
       expect(await openRows()).toBe(0);
+      expect(await rowsOf(lent)).toEqual([]);
+    });
+
+    it('чужой: на закрытом ему подключении отметки не создаёт, чужую не переписывает и не удаляет', async () => {
+      const NO_ACCESS = { code: 'NO_ACCESS' };
+      const hers = await connection(MASTER, 'openai');
+      await expect(open(randomUUID(), hers)).rejects.toMatchObject(NO_ACCESS);
+      await expect(open(randomUUID(), randomUUID())).rejects.toMatchObject(NO_ACCESS);
+      expect(await openRows()).toBe(0);
+
+      const id = randomUUID();
+      await llm.openSpend(MASTER, { id, connectionId: hers, messageId: null, provider: 'openai', model: 'gpt-6-luna', inputChars: 4000, at });
+      await admin.query('UPDATE "llm_spend_open" SET "outputChars" = 700 WHERE "id" = $1', [id]);
+      const before = await leftovers();
+      expect(before).toMatchObject([{ actor: MASTER, input: { id, inputChars: 4000, outputChars: 700 } }]);
+      // Номер чужой, а подключение своё, закрытое и выданное.
+      const mine = await connection(ANNA, 'openai');
+      await expect(open(id, mine, { inputChars: 1 })).rejects.toMatchObject(NO_ACCESS);
+      await expect(open(id, hers, { inputChars: 1 })).rejects.toMatchObject(NO_ACCESS);
+      expect(await spend(hers, 'openai', 'gpt-6-luna', { id })).toEqual({ ok: false, error: 'not-found' });
+      await lend(hers);
+      await expect(open(id, hers, { inputChars: 1 })).rejects.toMatchObject(NO_ACCESS);
+      expect(await leftovers()).toEqual(before);
+      // Записать расход под чужим номером отметку тоже не снимает.
+      await spend(mine, 'openai', 'gpt-6-luna', { id });
+      expect(await leftovers()).toEqual(before);
+      await admin.query('DELETE FROM "llm_spend_open"');
+    });
+
+    it('кому можно: получателю; тому, у кого доступ забрали, — пока его ответ на этом подключении идёт', async () => {
+      const lent = await connection(MASTER, 'openai');
+      await lend(lent);
+      await open(randomUUID(), lent);
+      const [message, other] = [await answerOn(lent), await answerOn(null)];
+      await admin.query('DELETE FROM "llm_share" WHERE "connectionId" = $1', [lent]);
+      await open(randomUUID(), lent, { messageId: message });
+      await expect(open(randomUUID(), lent, { messageId: other })).rejects.toMatchObject({ code: 'NO_ACCESS' });
+      expect(await openRows()).toBe(2);
+      await admin.query('DELETE FROM "llm_spend_open"');
     });
   });
 

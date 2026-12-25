@@ -4,7 +4,7 @@
 // закрыт: сумма в базе меньше настоящей. Долги живут в памяти, но начатый запрос отмечен в базе (3.36, Т02.50; договор — #415
 // 8014104263, принят 8014675996): сервер убили — при подъёме такой запрос становится долгом и пишется оценкой.
 import { randomUUID } from 'node:crypto';
-import type { JournalActor, LlmConnections, SpendInput } from '@system/db';
+import type { JournalActor, LlmConnections, SpendInput, SpendRecovery } from '@system/db';
 import { HttpError } from './http.js';
 
 /** Пределы исполнителя, не строки ТЗ. */
@@ -64,7 +64,7 @@ interface Debt {
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 const codeOf = (err: unknown): string => String((err as { code?: unknown } | null)?.code ?? 'ошибка');
 
-export function createSpendDebts(connections: Pick<LlmConnections, 'recordSpend' | 'spendStatus' | 'openSpend' | 'spendLeftovers'>, options: SpendDebtOptions = {}): SpendDebts {
+export function createSpendDebts(connections: Pick<LlmConnections, 'recordSpend' | 'spendStatus' | 'openSpend'>, recovery: SpendRecovery, options: SpendDebtOptions = {}): SpendDebts {
   const limits: SpendDebtLimits = { ...SPEND_DEBT, ...options.limits };
   const now = options.now ?? Date.now;
   const log = options.log ?? ((m: string) => console.error(m));
@@ -106,7 +106,7 @@ export function createSpendDebts(connections: Pick<LlmConnections, 'recordSpend'
   async function readLeftovers(): Promise<void> {
     const own = unread;
     if (own === null) return;
-    const found = await inTime(connections.spendLeftovers());
+    const found = await inTime(recovery.spendLeftovers());
     if (unread !== own) return; // Прочитала соседняя попытка.
     unread = null;
     for (const { actor, input } of found) {

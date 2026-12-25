@@ -120,6 +120,12 @@ export interface SpendLeftover {
   readonly input: SpendInput & { readonly id: string };
 }
 
+/** Подъём сервера (3.36): отметки всех людей. Зовёт только сервер при старте, до приёма запросов. */
+export interface SpendRecovery {
+  /** Начатые запросы без записанного расхода, от старых к новым. Момент — последнее, что о запросе известно. */
+  spendLeftovers(): Promise<SpendLeftover[]>;
+}
+
 /** Проверка перед запросом к модели: цена модели (нужна только с лимитом) и состояние лимита. */
 export interface SpendGate {
   readonly limit: LimitStatus | null;
@@ -219,10 +225,9 @@ export interface LlmConnections {
   /**
    * Запрос к модели начинается (3.36). Тот же номер ещё раз — тот же запрос заново, с другим входом. Знаки ответа дописывает
    * updateMessage шва чатов; строку убирает recordSpend с этим номером.
+   * Доступ — как у recordSpend; нет его или номер чужой — ничего не меняется и ошибка с кодом NO_ACCESS.
    */
   openSpend(actor: JournalActor, input: OpenSpend): Promise<void>;
-  /** Начатые запросы без записанного расхода, от старых к новым. Момент — последнее, что о запросе известно. */
-  spendLeftovers(): Promise<SpendLeftover[]>;
   /**
    * Расшифровать ключ своего или выданного подключения для запроса к поставщику — ключом личного владельца (3.10, п. 6).
    * Ошибки хранилища — как у create.
@@ -377,6 +382,43 @@ const fits = (units: SpendUnits): boolean => Object.values(units).every(Number.i
 
 /** Данные события о доступе к ключу для получателя (4.1): что за подключение и от кого, без ключа и адреса. */
 const accessParams = (from: JournalActor, row: Row) => ({ name: row.name, provider: row.provider, from: { id: from.id, email: from.email } });
+
+/** Системный шов подъёма (3.36): прав человека здесь нет, поэтому отдельно от LlmConnections. Адресам и чату его не дают. */
+export function createSpendRecovery(pool: pg.Pool): SpendRecovery {
+  return {
+    async spendLeftovers() {
+      const r = await pool.query<{
+        id: string;
+        spenderId: string;
+        email: string;
+        connectionId: string;
+        messageId: string | null;
+        provider: LlmProvider;
+        model: string;
+        inputChars: string;
+        outputChars: string;
+        updatedAt: Date;
+      }>(
+        `SELECT o."id", o."spenderId", u."email", o."connectionId", o."messageId", o."provider", o."model", o."inputChars", o."outputChars", o."updatedAt"
+         FROM "llm_spend_open" o JOIN "user" u ON u."id" = o."spenderId" ORDER BY o."startedAt", o."id"`,
+      );
+      return r.rows.map((o) => ({
+        actor: { id: o.spenderId, email: o.email },
+        input: {
+          id: o.id,
+          connectionId: o.connectionId,
+          messageId: o.messageId,
+          provider: o.provider,
+          model: o.model,
+          usage: null,
+          inputChars: Number(o.inputChars),
+          outputChars: Number(o.outputChars),
+          at: o.updatedAt,
+        },
+      }));
+    },
+  };
+}
 
 export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKeys: PersonalKeys | undefined): LlmConnections {
   /** Хранилище ключей; не настроено (нет SYSTEM_KEYS_ADDR) — как не отвечает. */
@@ -760,44 +802,20 @@ export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKe
     },
 
     async openSpend(actor, input) {
-      await pool.query(
+      // Кому можно — те же, чей расход примет recordSpend: владелец, получатель или тот, чей ответ на этом подключении уже идёт.
+      const r = await pool.query(
         `INSERT INTO "llm_spend_open" ("id", "spenderId", "connectionId", "messageId", "provider", "model", "inputChars", "startedAt", "updatedAt")
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
-         ON CONFLICT ("id") DO UPDATE SET "inputChars" = excluded."inputChars", "outputChars" = 0, "updatedAt" = excluded."updatedAt"`,
+         SELECT $1::uuid, $2::uuid, c."id", $4::uuid, $5, $6, $7::bigint, $8::timestamptz, $8::timestamptz
+           FROM "llm_connection" c
+          WHERE c."id" = $3::uuid AND (c."ownerId" = $2::uuid
+             OR EXISTS (SELECT 1 FROM "llm_share" s WHERE s."connectionId" = c."id" AND s."granteeId" = $2::uuid)
+             OR EXISTS (SELECT 1 FROM "chat_message" m JOIN "chat" h ON h."id" = m."chatId"
+                         WHERE m."id" = $4::uuid AND m."connectionId" = c."id" AND h."ownerId" = $2::uuid))
+         ON CONFLICT ("id") DO UPDATE SET "inputChars" = excluded."inputChars", "outputChars" = 0, "updatedAt" = excluded."updatedAt"
+          WHERE "llm_spend_open"."spenderId" = excluded."spenderId"`,
         [input.id, actor.id, input.connectionId, input.messageId, input.provider, input.model, input.inputChars, input.at],
       );
-    },
-
-    async spendLeftovers() {
-      const r = await pool.query<{
-        id: string;
-        spenderId: string;
-        email: string;
-        connectionId: string;
-        messageId: string | null;
-        provider: LlmProvider;
-        model: string;
-        inputChars: string;
-        outputChars: string;
-        updatedAt: Date;
-      }>(
-        `SELECT o."id", o."spenderId", u."email", o."connectionId", o."messageId", o."provider", o."model", o."inputChars", o."outputChars", o."updatedAt"
-         FROM "llm_spend_open" o JOIN "user" u ON u."id" = o."spenderId" ORDER BY o."startedAt", o."id"`,
-      );
-      return r.rows.map((o) => ({
-        actor: { id: o.spenderId, email: o.email },
-        input: {
-          id: o.id,
-          connectionId: o.connectionId,
-          messageId: o.messageId,
-          provider: o.provider,
-          model: o.model,
-          usage: null,
-          inputChars: Number(o.inputChars),
-          outputChars: Number(o.outputChars),
-          at: o.updatedAt,
-        },
-      }));
+      if (r.rowCount === 0) throw Object.assign(new Error('учёт расхода: начать запрос на этом подключении нельзя'), { code: 'NO_ACCESS' });
     },
 
     async recordSpend(actor, input) {
@@ -819,7 +837,7 @@ export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKe
           ).rowCount ?? 0) > 0;
         if (!started) {
           // Писать некуда и потом будет некуда: начатый запрос не должен всплывать при каждом подъёме.
-          if (input.id !== undefined) await pool.query('DELETE FROM "llm_spend_open" WHERE "id" = $1', [input.id]);
+          if (input.id !== undefined) await pool.query('DELETE FROM "llm_spend_open" WHERE "id" = $1 AND "spenderId" = $2', [input.id, actor.id]);
           return notFound;
         }
       }
@@ -865,7 +883,7 @@ export function createLlmConnections(pool: pg.Pool, journal: Journal, personalKe
            VALUES ($1, $2, $3, (SELECT "id" FROM msg), $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, coalesce($15::uuid, gen_random_uuid()))
            ON CONFLICT ("id") DO NOTHING RETURNING 1
          )
-         DELETE FROM "llm_spend_open" WHERE "id" = $15::uuid AND (SELECT count(*) FROM spent) >= 0`,
+         DELETE FROM "llm_spend_open" WHERE "id" = $15::uuid AND "spenderId" = $2 AND (SELECT count(*) FROM spent) >= 0`,
         [
           row.ownerId,
           actor.id,

@@ -23,12 +23,14 @@ function book(limit: number | null = LIMIT) {
     /** Начатые прошлым запуском и не записанные (3.36). */
     left: [] as SpendLeftover[],
     readFails: false,
-    connections: {
-      openSpend: async () => undefined,
+    recovery: {
       spendLeftovers: async () => {
         if (b.readFails) throw Object.assign(new Error('нет связи'), { code: 'ECONNRESET' });
         return b.left.filter((l) => !rows.has(l.input.id));
       },
+    },
+    connections: {
+      openSpend: async () => undefined,
       recordSpend: async (_who: unknown, x: SpendInput) => {
         b.calls += 1;
         if (b.mode === 'hang') await new Promise<void>((r) => (b.release = r));
@@ -53,7 +55,7 @@ function book(limit: number | null = LIMIT) {
 }
 
 const log: string[] = [];
-const make = (b: ReturnType<typeof book>, options: SpendDebtOptions = {}) => createSpendDebts(b.connections, { log: (m) => void log.push(m), ...options });
+const make = (b: ReturnType<typeof book>, options: SpendDebtOptions = {}) => createSpendDebts(b.connections, b.recovery, { log: (m) => void log.push(m), ...options });
 /** Записать и пройти сразу все быстрые попытки. */
 async function failed(debts: ReturnType<typeof make>, x: SpendInput, who = ANNA): Promise<void> {
   const r = expect(debts.recordSpend(who, x)).rejects.toMatchObject({ code: '53100' });

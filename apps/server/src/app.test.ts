@@ -110,12 +110,12 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
       spendStatus: async () => ({ ok: false as const, error: 'not-found' as const }),
       recordSpend: async () => ({ ok: false as const, error: 'not-found' as const }),
       openSpend: async () => undefined,
-      spendLeftovers: async () => [],
       shares: async () => ({ ok: false as const, error: 'not-found' as const }),
       grant: async () => ({ ok: false as const, error: 'not-found' as const }),
       revoke: async () => ({ ok: false as const, error: 'not-found' as const }),
       setPersonLimit: async () => ({ ok: false as const, error: 'not-found' as const }),
     }),
+    openSpendRecovery: () => ({ spendLeftovers: async () => [] }),
     // Таблица цен (карточка 3.9): в этом тесте не нужна.
     openLlmPrices: () => ({
       canEdit: async () => false,
