@@ -1,3 +1,4 @@
+// Окно «Поделиться» — одно для чата и для файла (карточка 5.26; Т16.64, Т16.65): различаются только слова.
 // Видимость чата и «Поделиться» в строке над чатом (карточка 5.23; Т05.27, Т05.29–Т05.36, Т05.38, Т05.39, Т05.42, Т05.43). Сервер — 5.15: круг
 // видящих, числа и строку подтверждения даёт он, своих правил у экрана нет. Отказ confirm-required и есть предупреждение.
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
@@ -38,6 +39,9 @@ export function chatAccessError(err: unknown): ChatAccessError {
   return CHAT_ACCESS_ERRORS.find((e) => e === err.code) ?? 'failed';
 }
 
+/** Отказы, где у чата названо слово «чат». */
+const FILE_ERRORS = ['forbidden', 'not-found', 'personal-closed'] as const;
+
 /** Предупреждение, если отказ — оно. */
 export const noticeOf = (err: unknown): OpeningNotice | null =>
   err instanceof ApiError && err.status === 409 && err.code === 'confirm-required' ? (err.body as OpeningNotice) : null;
@@ -53,12 +57,13 @@ interface Act {
   kind: 'open' | 'earlier' | 'person' | 'hide';
 }
 
-function AccessError({ code, testId }: { code: ChatAccessError | null; testId: string }): ReactNode {
+function AccessError({ code, testId, file = false }: { code: ChatAccessError | null; testId: string; file?: boolean }): ReactNode {
   const { tr } = useApp();
   if (code === null) return null;
+  const own = file ? FILE_ERRORS.find((e) => e === code) : undefined;
   return (
     <p role="alert" className="save-error" data-testid={testId} data-error={code}>
-      {tr(`chatAccessError_${code}`)}
+      {tr(own ? `fileAccessError_${own}` : `chatAccessError_${code}`)}
     </p>
   );
 }
@@ -212,7 +217,7 @@ export function ChatAccess({ chat, onChanged }: { chat: Chat; onChanged: () => v
           <OpenWarning act={act} from={now} onCancel={() => setAct(null)} />
         </Dialog>
       )}
-      {sharing && <ShareDialog chat={chat} visibility={now} onShared={() => done(closed ? 'hidden' : undefined)} onPersonal={() => done('personal')} onClose={() => setSharing(false)} />}
+      {sharing && <ShareDialog thing={chat} visibility={now} onShared={() => done(closed ? 'hidden' : undefined)} onPersonal={() => done('personal')} onClose={() => setSharing(false)} />}
     </div>
   );
 }
@@ -235,7 +240,7 @@ function Dialog({ labelledBy, testId, onClose, children }: { labelledBy: string;
 }
 
 /** Кто увидит, что откроется и что останется закрытым. Подтверждают ровно то, что показано: строку даёт сервер. */
-function OpenWarning({ act, from, onCancel }: { act: Act; from: CategoryVisibility | null; onCancel: () => void }): ReactNode {
+function OpenWarning({ act, from, onCancel, file = false }: { act: Act; from: CategoryVisibility | null; onCancel: () => void; file?: boolean }): ReactNode {
   const { tr, lang } = useApp();
   const [notice, setNotice] = useState(act.notice);
   const [chosen, setChosen] = useState<OpeningHistory | null>(act.kind === 'earlier' ? 'all' : null);
@@ -244,7 +249,8 @@ function OpenWarning({ act, from, onCancel }: { act: Act; from: CategoryVisibili
   const [changed, setChanged] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ChatAccessError | null>(null);
-  const choice = notice.visibility === 'public' && act.kind === 'open';
+  // У файла истории нет, а «публичное» бывает: название уже открыто всем (Т16.69).
+  const choice = !file && notice.visibility === 'public' && act.kind === 'open';
   const seen = notice.seenAfter;
   const asksHide = notice.answers !== undefined && notice.history === 'all';
 
@@ -266,8 +272,9 @@ function OpenWarning({ act, from, onCancel }: { act: Act; from: CategoryVisibili
     }
   };
 
-  const title =
-    act.kind === 'hide' ? 'chatHideTitle' : act.kind === 'earlier' ? 'chatOpenEarlierTitle' : act.kind === 'person' ? 'chatOpenPersonTitle' : from === 'personal' || from === null ? 'chatOpenTitle' : 'chatOpenPublicTitle';
+  const title = file
+    ? 'fileOpenTitle'
+    : act.kind === 'hide' ? 'chatHideTitle' : act.kind === 'earlier' ? 'chatOpenEarlierTitle' : act.kind === 'person' ? 'chatOpenPersonTitle' : from === 'personal' || from === null ? 'chatOpenTitle' : 'chatOpenPublicTitle';
   return (
     <div className="chat-open" data-testid="chat-open-warning" data-visibility={notice.visibility} data-history={notice.history ?? ''}>
       <h2 id="chat-open-title">{tr(title)}</h2>
@@ -291,7 +298,7 @@ function OpenWarning({ act, from, onCancel }: { act: Act; from: CategoryVisibili
           </li>
         ))}
       </ul>
-      {seen.title && !seen.everyone && <p className="hint">{tr('chatOpenTitleOnly')}</p>}
+      {seen.title && !seen.everyone && <p className="hint">{tr(file ? 'fileOpenTitleOnly' : 'chatOpenTitleOnly')}</p>}
       {choice && (
         <fieldset data-testid="chat-open-history">
           <legend>{tr('chatOpenChoose')}</legend>
@@ -314,7 +321,7 @@ function OpenWarning({ act, from, onCancel }: { act: Act; from: CategoryVisibili
           ))}
         </fieldset>
       )}
-      {notice.history !== null && (
+      {!file && notice.history !== null && (
         <div data-testid="chat-open-counts" data-messages={notice.messages} data-files={notice.files} data-personal-files={notice.personalFiles}>
           <p>{fill(lang, 'chatOpenMessages', { n: String(notice.messages) })}</p>
           {notice.files > 0 && <p>{fill(lang, 'chatOpenFiles', { n: String(notice.files) })}</p>}
@@ -334,8 +341,8 @@ function OpenWarning({ act, from, onCancel }: { act: Act; from: CategoryVisibili
           }}
         />
       )}
-      <p className="hint">{tr('chatOpenBack')}</p>
-      <AccessError code={error} testId="chat-open-error" />
+      <p className="hint">{tr(file ? 'fileOpenBack' : 'chatOpenBack')}</p>
+      <AccessError code={error} testId="chat-open-error" file={file} />
       <div className="actions">
         <button
           type="button"
@@ -344,7 +351,7 @@ function OpenWarning({ act, from, onCancel }: { act: Act; from: CategoryVisibili
           disabled={busy || notice.confirm === null || (choice && notice.history !== chosen) || (asksHide && hide !== null && notice.hide !== hide)}
           onClick={() => void run(chosen, hide, notice.confirm ?? undefined)}
         >
-          {tr(act.kind === 'hide' ? 'chatHideConfirm' : act.kind === 'person' ? 'chatShare' : 'chatOpenConfirm')}
+          {tr(act.kind === 'hide' ? 'chatHideConfirm' : file || act.kind === 'person' ? 'chatShare' : 'chatOpenConfirm')}
         </button>
         <button type="button" data-testid="chat-open-cancel" onClick={onCancel}>
           {tr('chatOpenCancel')}
@@ -414,15 +421,79 @@ function HiddenChoice({
   );
 }
 
-function ShareDialog({
-  chat,
-  visibility,
+/** Дать доступ по просьбе к своему личному файлу: предупреждение то же, что у «Поделиться» (Т16.69). */
+export function GrantDialog({ notice, run, onClose }: { notice: OpeningNotice; run: Act['run']; onClose: () => void }): ReactNode {
+  return (
+    <Dialog labelledBy="chat-open-title" testId="access-grant-dialog" onClose={onClose}>
+      <OpenWarning act={{ run, notice, kind: 'open' }} from="personal" onCancel={onClose} file />
+    </Dialog>
+  );
+}
+
+/** Название своего личного файла увидят все (Т16.69); содержимое от этого никому не открывается. */
+export function TitleDialog({ id, first, onDone, onClose }: { id: string; first: OpeningNotice; onDone: () => void; onClose: () => void }): ReactNode {
+  const { tr } = useApp();
+  const [notice, setNotice] = useState(first);
+  const [changed, setChanged] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<ChatAccessError | null>(null);
+  const shared = notice.seenAfter.master;
+
+  const confirm = async (): Promise<void> => {
+    setBusy(true);
+    setError(null);
+    setChanged(false);
+    try {
+      await patchVisibility(id, 'public', notice.confirm === null ? {} : { confirm: notice.confirm });
+      onDone();
+    } catch (err) {
+      if (signedOut(err)) return;
+      const next = noticeOf(err);
+      if (next) {
+        setNotice(next);
+        setChanged(true);
+      } else setError(chatAccessError(err));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog labelledBy="file-title-title" testId="file-title-dialog" onClose={onClose}>
+      <h2 id="file-title-title">{tr('fileTitleAsk')}</h2>
+      {changed && (
+        <p role="alert" className="notice" data-testid="file-title-changed">
+          {tr('chatOpenChanged')}
+        </p>
+      )}
+      <p>{tr('fileTitleWhat')}</p>
+      <p data-testid="file-title-readers" data-shared={shared}>
+        {tr(shared ? 'fileTitleReadersShared' : 'fileTitleReadersMe')}
+      </p>
+      <AccessError code={error} testId="file-title-error" file />
+      <div className="actions">
+        <button type="button" className="primary" data-testid="file-title-confirm" disabled={busy || notice.confirm === null} onClick={() => void confirm()}>
+          {tr('fileTitleConfirm')}
+        </button>
+        <button type="button" data-testid="file-title-cancel" onClick={onClose}>
+          {tr('chatOpenCancel')}
+        </button>
+      </div>
+    </Dialog>
+  );
+}
+
+export function ShareDialog({
+  thing,
+  file = false,
+  visibility = null,
   onShared,
   onPersonal,
   onClose,
 }: {
-  chat: Chat;
-  visibility: CategoryVisibility | null;
+  thing: { id: string; personal: boolean };
+  /** Слова о файле, а не о чате. */
+  file?: boolean;
+  visibility?: CategoryVisibility | null;
   onShared: () => void;
   onPersonal: () => void;
   onClose: () => void;
@@ -436,10 +507,10 @@ function ShareDialog({
   const [error, setError] = useState<ChatAccessError | null>(null);
 
   const load = useCallback((): Promise<void> => {
-    return getThingGrants(chat.id).then(setGrants, (err: unknown) => {
+    return getThingGrants(thing.id).then(setGrants, (err: unknown) => {
       if (!signedOut(err)) setError(chatAccessError(err));
     });
-  }, [chat.id]);
+  }, [thing.id]);
   useEffect(() => void load(), [load]);
 
   const attempt = async (work: () => Promise<void>): Promise<void> => {
@@ -459,7 +530,7 @@ function ShareDialog({
     const to = email.trim();
     if (to === '') return setError('bad-email');
     const run = async (opening: Opening): Promise<void> => {
-      await shareThing(chat.id, to, opening);
+      await shareThing(thing.id, to, opening);
       setAct(null);
       setEmail('');
       setOffer(false);
@@ -472,14 +543,14 @@ function ShareDialog({
       } catch (err) {
         const notice = noticeOf(err);
         if (!notice) throw err;
-        setAct({ run, notice, kind: chat.personal ? 'open' : 'person' });
+        setAct({ run, notice, kind: thing.personal ? 'open' : 'person' });
       }
     });
   };
 
   const revoke = (personId: string): void =>
     void attempt(async () => {
-      const { offerPersonal } = await revokeAccess(chat.id, personId);
+      const { offerPersonal } = await revokeAccess(thing.id, personId);
       setOffer(offerPersonal);
       await load();
     });
@@ -487,14 +558,14 @@ function ShareDialog({
   if (act) {
     return (
       <Dialog labelledBy="chat-open-title" testId="chat-share-dialog" onClose={onClose}>
-        <OpenWarning act={act} from={visibility} onCancel={() => setAct(null)} />
+        <OpenWarning act={act} from={visibility} onCancel={() => setAct(null)} file={file} />
       </Dialog>
     );
   }
   return (
     <Dialog labelledBy="chat-share-title" testId="chat-share-dialog" onClose={onClose}>
-      <h2 id="chat-share-title">{tr('chatShareTitle')}</h2>
-      <p className="hint">{tr('chatShareHint')}</p>
+      <h2 id="chat-share-title">{tr(file ? 'fileShareTitle' : 'chatShareTitle')}</h2>
+      <p className="hint">{tr(file ? 'fileShareHint' : 'chatShareHint')}</p>
       <form onSubmit={submit} noValidate>
         <label className="field">
           {tr('llmShareAddEmail')}
@@ -509,31 +580,20 @@ function ShareDialog({
           </button>
         </div>
       </form>
-      <AccessError code={error} testId="chat-share-error" />
+      <AccessError code={error} testId="chat-share-error" file={file} />
       {offer && (
-        <div className="notice" role="status" data-testid="chat-offer-personal">
-          <p>{tr('chatOfferPersonal')}</p>
-          <div className="actions">
-            <button
-              type="button"
-              className="primary"
-              data-testid="chat-offer-personal-yes"
-              disabled={busy}
-              onClick={() =>
-                void attempt(async () => {
-                  await patchVisibility(chat.id, 'personal');
-                  setOffer(false);
-                  onPersonal();
-                })
-              }
-            >
-              {tr('chatOfferPersonalYes')}
-            </button>
-            <button type="button" data-testid="chat-offer-personal-no" onClick={() => setOffer(false)}>
-              {tr('chatOfferPersonalNo')}
-            </button>
-          </div>
-        </div>
+        <OfferPersonal
+          file={file}
+          busy={busy}
+          onYes={() =>
+            void attempt(async () => {
+              await patchVisibility(thing.id, 'personal');
+              setOffer(false);
+              onPersonal();
+            })
+          }
+          onNo={() => setOffer(false)}
+        />
       )}
       {grants !== null && (
         <>
@@ -560,5 +620,23 @@ function ShareDialog({
         </>
       )}
     </Dialog>
+  );
+}
+
+/** Доступ забрали у последнего: Мастер всё ещё видит, вернуть «личное» предлагает Система (Т05.31). */
+export function OfferPersonal({ file, busy, onYes, onNo }: { file: boolean; busy: boolean; onYes: () => void; onNo: () => void }): ReactNode {
+  const { tr } = useApp();
+  return (
+    <div className="notice" role="status" data-testid="chat-offer-personal">
+      <p>{tr(file ? 'fileOfferPersonal' : 'chatOfferPersonal')}</p>
+      <div className="actions">
+        <button type="button" className="primary" data-testid="chat-offer-personal-yes" disabled={busy} onClick={onYes}>
+          {tr('chatOfferPersonalYes')}
+        </button>
+        <button type="button" data-testid="chat-offer-personal-no" onClick={onNo}>
+          {tr('chatOfferPersonalNo')}
+        </button>
+      </div>
+    </div>
   );
 }

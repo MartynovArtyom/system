@@ -1,8 +1,9 @@
 // Запрос доступа (карточка 5.7; Т11.24, Т11.27, Т11.29–Т11.33): карточка «нет доступа» с кнопкой (Э64) и запрос
 // в чате уведомлений (Э70). Метки — #271 7948843863, договор сервера — #253 7945444432.
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { answerAccessRequest, ApiError, askAccess, getAccessRequest, openThing, type AccessRequest, type ClosedThing, type SystemEvent, type ThingRef } from './api';
+import { answerAccessRequest, ApiError, askAccess, getAccessRequest, openThing, type AccessRequest, type ClosedThing, type OpeningNotice, type SystemEvent, type ThingRef } from './api';
 import { useApp } from './app-context';
+import { GrantDialog, noticeOf } from './chat-access';
 import { Link } from './link';
 import { dateTime } from './llm-limits';
 import { fill } from './notification-text';
@@ -114,6 +115,9 @@ export function AccessRequestCard({ event, children }: { event: SystemEvent; chi
   );
 }
 
+const decidedBy = (err: unknown): AccessRequest | undefined =>
+  err instanceof ApiError && err.code === 'already-decided' ? (err.body as { request?: AccessRequest }).request : undefined;
+
 /** Получателю: ответить можно, пока не ответил другой; состояние — с сервера, а не из события. */
 function Answer({ id, children }: { id: string; children: ReactNode }): ReactNode {
   const { tr, lang } = useApp();
@@ -122,6 +126,7 @@ function Answer({ id, children }: { id: string; children: ReactNode }): ReactNod
   const [busy, setBusy] = useState(false);
   const [fail, setFail] = useState<ThingFail | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [notice, setNotice] = useState<OpeningNotice | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -147,12 +152,26 @@ function Answer({ id, children }: { id: string; children: ReactNode }): ReactNod
       setRequest(await answerAccessRequest(id, what));
     } catch (err) {
       if (signedOut(err)) return;
-      const decided = err instanceof ApiError && err.code === 'already-decided' ? (err.body as { request?: AccessRequest }).request : undefined;
-      if (decided) setRequest(decided);
+      const warning = noticeOf(err);
+      const decided = decidedBy(err);
+      if (warning) setNotice(warning);
+      else if (decided) setRequest(decided);
       else setFail(thingFail(err));
     } finally {
       setBusy(false);
     }
+  };
+
+  /** Подтверждённое в предупреждении; пока его читали, на просьбу могли ответить в другой вкладке. */
+  const grant = async ({ confirm }: { confirm?: string }): Promise<void> => {
+    try {
+      setRequest(await answerAccessRequest(id, 'grant', confirm));
+    } catch (err) {
+      const decided = decidedBy(err);
+      if (!decided) throw err;
+      setRequest(decided);
+    }
+    setNotice(null);
   };
 
   // Право отвечать пропало (роль сменили): запрос больше не виден, отвечать нечем.
@@ -170,6 +189,7 @@ function Answer({ id, children }: { id: string; children: ReactNode }): ReactNod
           </button>
         </div>
       )}
+      {notice && <GrantDialog notice={notice} run={grant} onClose={() => setNotice(null)} />}
       {request && request.state !== 'open' && (
         <p className="hint" data-testid="access-decided-by">
           {fill(lang, request.state === 'granted' ? 'accessGrantedBy' : 'accessDeniedBy', { person: request.decidedBy?.email ?? tr('eventSomeone') })}
