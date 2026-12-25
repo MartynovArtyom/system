@@ -513,6 +513,8 @@ export interface MessageUpdate {
   checking?: boolean;
   /** Следующий ответ, который агент начал сам: пункты плана идут подряд (6.59). */
   nextMessageId?: string | null;
+  /** Растёт, когда изменились свои ждущие сообщения (6.63). */
+  waitingRevision?: number;
 }
 export const CHATS_API = '/api/chats';
 const chatOne = (id: string): string => `${CHATS_API}/${encodeURIComponent(id)}`;
@@ -534,6 +536,17 @@ export const putChatModel = async (id: string, choice: ChatModelChoice): Promise
 export const deleteChatModel = async (id: string): Promise<Chat> =>
   (await call<{ chat: Chat }>(`${chatOne(id)}/model`, { method: 'DELETE' })).chat;
 export const getChat = async (id: string): Promise<Chat> => (await call<{ chat: Chat }>(chatOne(id))).chat;
+/** Своё сообщение, которое ждёт, пока агент отвечает (6.63). held — ответ не принят, решает человек; problem — уйти не смогло и само не уйдёт. */
+export interface WaitingMessage {
+  id: string;
+  text: string;
+  files: FilePart[];
+  createdAt: string;
+  held?: boolean;
+  problem?: string;
+  /** Вещь, о которой пишет человек (5.10). */
+  about?: string;
+}
 /** Страница переписки: от новых к старым. before — старше; after — новее (3.16); around — окно вокруг сообщения (3.16). */
 export interface MessagesPage {
   messages: ChatMessage[];
@@ -543,6 +556,8 @@ export interface MessagesPage {
   focus?: string;
   /** Откуда спрашивать новое в чате (5.35): приходит с концом переписки. */
   mark?: string;
+  /** Свои ждущие, по порядку; на любой странице — все. */
+  waiting?: WaitingMessage[];
 }
 /**
  * Новое в чате (5.35, #448 8031676034, 8032383574). Права сервер проверяет при каждой отдаче. Владельцу чата messages и
@@ -575,6 +590,14 @@ export const answerForOthers = (chatId: string, messageId: string, open: boolean
 /** Ждёт нового до 20 с; ничего не случилось — ответ пустой, с новой отметкой. */
 export const getChatNews = (id: string, mark: string, signal: AbortSignal): Promise<ChatNews> =>
   call(`${chatOne(id)}/news?after=${encodeURIComponent(mark)}`, { signal });
+/** Сообщения и ответ на них — уже в чате; person — последнее из ушедших. */
+export interface Sent {
+  person: { id: string; seq: number };
+  agent: { id: string; seq: number; status: MessageStatus; errorReason?: string | null; provider: string | null; model: string | null; event?: SystemEvent | null };
+  /** Лимит достигнут (3.9): ответ 202, у агента limit-reached, здесь — лимит на сейчас; scope — чей (3.10). */
+  limit?: ChatLimit;
+}
+/** Агент отвечает — сообщение принято и ждёт (6.63); отправка взамен непринятого ответа и просьба в новый чат не ждут. */
 export const sendMessage = (
   id: string,
   text: string,
@@ -583,20 +606,22 @@ export const sendMessage = (
   about?: string,
   /** Непринятый ответ, запрос которого изменён (6.48): новая пара встаёт вместо прежней. */
   replaces?: string,
-): Promise<{
-  person: { id: string; seq: number };
-  agent: { id: string; seq: number; status: MessageStatus; errorReason?: string | null; provider: string | null; model: string | null; event?: SystemEvent | null };
-  /** Лимит достигнут (3.9): ответ 202, у агента limit-reached, здесь — лимит на сейчас; scope — чей (3.10). */
-  limit?: ChatLimit;
-}> =>
-  postJson(`${chatOne(id)}/messages`, { text, ...(files.length > 0 ? { files } : {}), ...(about === undefined ? {} : { about }), ...(replaces === undefined ? {} : { replaces }) });
+  wait = about === undefined && replaces === undefined,
+): Promise<Sent | { waiting: { id: string; createdAt: string } }> =>
+  postJson(`${chatOne(id)}/messages`, { text, ...(files.length > 0 ? { files } : {}), ...(about === undefined ? {} : { about }), ...(replaces === undefined ? {} : { replaces }), ...(wait ? { wait: true } : {}) });
+/** «Не отправлять»: ждущее снято, его содержимое — для поля ввода. Уже ушло — 404. */
+export const cancelWaiting = (id: string, waitingId: string): Promise<{ text: string; files: FilePart[]; about?: string }> =>
+  call(`${chatOne(id)}/waiting/${encodeURIComponent(waitingId)}`, { method: 'DELETE' });
+/** Отправить придержанные: уходят все вместе. */
+export const sendWaiting = (id: string): Promise<Sent> => postJson(`${chatOne(id)}/waiting/send`, {});
 /** Принять непринятый ответ как есть (Т07.45). */
 export const acceptMessage = (id: string, messageId: string): Promise<unknown> => postJson(`${chatOne(id)}/messages/${encodeURIComponent(messageId)}/accept`, {});
 /** away — вкладка скрыта: человек в чат не смотрит, и готовый ответ станет уведомлением (4.1, п. 4). */
-/** tasks — известное экрану число tasksRevision: другое у сервера — ответ приходит сразу (6.45). */
-export const getMessageUpdates = (chatId: string, messageId: string, after: number, away: boolean, signal?: AbortSignal, tasks?: number): Promise<MessageUpdate> =>
+/** tasks и waiting — известные экрану tasksRevision и waitingRevision: другое у сервера — ответ приходит сразу (6.45, 6.63). */
+/** next — ответ закончен: сервер скажет, когда ушли (или не смогли уйти) ждущие (6.63). */
+export const getMessageUpdates = (chatId: string, messageId: string, after: number, away: boolean, signal?: AbortSignal, seen: { tasks?: number | undefined; waiting?: number; next?: true } = {}): Promise<MessageUpdate> =>
   call<MessageUpdate>(
-    `${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/updates?after=${after}${away ? '&away=1' : ''}${tasks === undefined ? '' : `&tasks=${tasks}`}`,
+    `${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/updates?after=${after}${away ? '&away=1' : ''}${seen.tasks === undefined ? '' : `&tasks=${seen.tasks}`}${seen.waiting === undefined ? '' : `&waiting=${seen.waiting}`}${seen.next ? '&next=1' : ''}`,
     signal ? { signal } : undefined,
   );
 export const stopChat = (id: string): Promise<{ stopped: boolean; messageId: string | null }> => postJson(`${chatOne(id)}/stop`, {});

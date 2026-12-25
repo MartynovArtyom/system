@@ -36,8 +36,8 @@ export interface Attachments {
   ready: FilePart[];
   /** Ушло сообщением — убрать из поля. */
   sent: (ids: readonly string[]) => void;
-  /** Поставить в поле файлы отправленного сообщения, без загрузки заново (6.48). */
-  put: (files: readonly FilePart[]) => void;
+  /** Поставить в поле файлы без загрузки заново: отправленного сообщения (6.48) или, kept = false, так и не отправленного (6.63). */
+  put: (files: readonly FilePart[], kept?: boolean) => void;
   /** Опустошить поле: ушедшее сообщением остаётся, добавленное и не отправленное удаляется. */
   clear: (sent?: readonly string[]) => void;
   /** Сервер не принял файлы сообщения: узнать, какой из них не загрузился. */
@@ -158,14 +158,14 @@ export function useAttachments(chatId: string): Attachments {
   );
 
   const put = useCallback(
-    (files: readonly FilePart[]): void => {
+    (files: readonly FilePart[], kept = true): void => {
       const fresh = files.flatMap((f): Attachment[] => {
         // Удалён или больше не открыт: отправить его нельзя.
         if (f.state === null) return [];
         const key = ++seq.current;
         held.current.add(key);
         if (f.state === 'processing') watching.current.set(key, watchFile(f.fileId, (state) => patch(key, { state: state ?? 'failed' })));
-        return [{ key, id: f.fileId, name: f.name, mime: f.mime, sizeBytes: f.sizeBytes, state: f.state ?? 'ready', progress: 100, kept: true }];
+        return [{ key, id: f.fileId, name: f.name, mime: f.mime, sizeBytes: f.sizeBytes, state: f.state ?? 'ready', progress: 100, ...(kept ? { kept } : {}) }];
       });
       setList((prev) => [...prev, ...fresh]);
     },
