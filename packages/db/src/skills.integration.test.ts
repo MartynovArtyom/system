@@ -631,6 +631,26 @@ describe.skipIf(url === '')('скиллы на настоящем PostgreSQL', {
       expect(await numbers(master, open.id)).toEqual([3, 2, 1]);
     });
 
+    it('Т10.41: откат — по той же границе, что просмотр: версии до открытия как нет, видимая возвращается; автору — любая', async () => {
+      const s = await make(ann, 'Граница отката', { visibility: 'personal', text: 'тайна' });
+      await good(skills.update(ann, s.id, { revision: 1, text: 'на людях' }));
+      await good(things.update(ann, s.id, { visibility: 'hidden' }));
+      // Правок после открытия ещё не было: граница — нынешняя версия.
+      const untouched = async (revision: number, text: string) => {
+        const before = entries(s.id).length;
+        for (const n of [1, 99]) expect(await skills.restore(master, s.id, n, revision)).toEqual({ ok: false, error: 'not-found' });
+        expect(await good(skills.get(master, s.id))).toMatchObject({ text, revision });
+        expect([await numbers(ann, s.id), entries(s.id).length]).toEqual([Array.from({ length: revision }, (_, i) => revision - i), before]);
+      };
+      await untouched(2, 'на людях');
+      await good(skills.update(ann, s.id, { revision: 2, text: 'правка' }));
+      await untouched(3, 'правка');
+      // Номер правки устарел — ответ один и тот же, есть версия или нет.
+      expect([await refused(skills.restore(master, s.id, 1, 2)), await refused(skills.restore(master, s.id, 99, 2))]).toEqual(['changed', 'changed']);
+      expect(await good(skills.restore(master, s.id, 2, 3))).toMatchObject({ text: 'на людях', revision: 4 });
+      expect(await good(skills.restore(ann, s.id, 1, 4))).toMatchObject({ text: 'тайна', revision: 5 });
+    });
+
     it('Мастер не ставит «личное» чужому скиллу ни прямо, ни через категорию; своему и чужой вещи не скиллу — ставит', async () => {
       const s = await make(sam, 'Чужой');
       await good(roles.changeRole(master, traders, { rights: { createCategories: true } }));

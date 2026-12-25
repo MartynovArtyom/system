@@ -244,10 +244,9 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
   }
 
   /** Первая видимая человеку версия (Т10.39, Т10.41): автору — с начала истории, остальным — с открытия; неличный скилл Мастеру открыт сразу. */
-  async function firstSeen(actor: JournalActor, skill: Thing): Promise<number> {
-    if (skill.authorId === actor.id) return 1;
-    const now = await pool.query<{ revision: number }>('SELECT "revision" FROM "skill" WHERE "id" = $1', [skill.id]);
-    return readsSince(pool, skill.id, actor.id, now.rows[0]?.revision ?? 1);
+  async function firstSeen(q: pg.Pool | pg.PoolClient, actor: JournalActor, id: string): Promise<number> {
+    const r = await q.query<{ mine: boolean; revision: number | null }>('SELECT t."authorId" = $2 AS "mine", s."revision" FROM "thing" t LEFT JOIN "skill" s ON s."id" = t."id" WHERE t."id" = $1', [id, actor.id]);
+    return r.rows[0]?.mine === true ? 1 : readsSince(q, id, actor.id, r.rows[0]?.revision ?? 1);
   }
 
   const upsertText = (client: pg.PoolClient, id: string, now: { text: string; whenToUse: string | null }, revision: number) =>
@@ -370,7 +369,7 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
       const size = Math.min(Math.max(1, Math.trunc(limit)), SKILL_LIMITS.pageMax);
       const r = await pool.query<VersionRow>(
         `SELECT ${VERSION} FROM ${VERSIONS} WHERE v."skillId" = $1 AND v."number" >= $2 AND ($3::integer IS NULL OR v."number" < $3) ORDER BY v."number" DESC LIMIT $4`,
-        [id, await firstSeen(actor, may.value), before ?? null, size + 1],
+        [id, await firstSeen(pool, actor, id), before ?? null, size + 1],
       );
       const rows = r.rows.slice(0, size);
       return { ok: true, value: { items: rows.map(toVersion), next: r.rows.length > size ? (rows.at(-1)?.number ?? null) : null } };
@@ -381,7 +380,7 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
       if (!may.ok) return may;
       const r = await pool.query<VersionRow & { text: string; was: string | null }>(
         `SELECT ${VERSION}, v."text", p."text" AS "was" FROM ${VERSIONS} WHERE v."skillId" = $1 AND v."number" >= $2 AND v."number" = $3`,
-        [id, await firstSeen(actor, may.value), number],
+        [id, await firstSeen(pool, actor, id), number],
       );
       const row = r.rows[0];
       if (row === undefined) return NOT_FOUND;
@@ -395,7 +394,8 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
         gate: async (client) => {
           const now = await current(client, id);
           if (now.revision !== revision) return 'changed';
-          const v = (await client.query<{ text: string }>('SELECT "text" FROM "skill_version" WHERE "skillId" = $1 AND "number" = $2', [id, number])).rows[0];
+          // Граница та же, что у просмотра (Т10.41): версии раньше неё для человека нет.
+          const v = (await client.query<{ text: string }>('SELECT "text" FROM "skill_version" WHERE "skillId" = $1 AND "number" = $2 AND "number" >= $3', [id, number, await firstSeen(client, actor, id)])).rows[0];
           if (v === undefined) return 'not-found';
           next = { text: v.text, whenToUse: now.whenToUse };
           return next.text === now.text ? 'same' : null;
