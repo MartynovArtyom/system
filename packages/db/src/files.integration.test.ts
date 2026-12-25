@@ -507,7 +507,7 @@ describe.skipIf(url === '')('файлы на настоящих PostgreSQL и Op
         expect([got.key, got.file]).toMatchObject([key, { name: 'смета ремонта.txt', personal: false, ask: false }]);
       }
       expect(await files.get(bob, a.id)).toEqual({ ok: false, error: 'not-found' });
-      expect(await row(a.id)).toEqual({ title: 'смета ремонта.txt', visibility: 'personal', personalOrigin: false });
+      expect(await row(a.id)).toEqual({ title: 'смета ремонта.txt', visibility: 'hidden', personalOrigin: false });
       expect((await good(things.get(alice, a.id))).categoryIds).toEqual([category]);
       const raw = await admin.query('SELECT "sealedKey", "nameSealed", "originAnswer" FROM "file" WHERE "id" = $1', [a.id]);
       expect(raw.rows).toEqual([{ sealedKey: null, nameSealed: null, originAnswer: 'work' }]);
@@ -528,6 +528,53 @@ describe.skipIf(url === '')('файлы на настоящих PostgreSQL и Op
       expect(await base.saveText(a.id, 'сумма ремонта крыши', false, null)).toBe('ready');
       expect((await admin.query('SELECT "textSealed", "text" FROM "file_text" WHERE "id" = $1', [a.id])).rows).toEqual([{ textSealed: null, text: 'сумма ремонта крыши' }]);
       expect([await word(master, 'крыши'), await word(bob, 'крыши')]).toEqual([[a.id], []]);
+    });
+
+    it('«рабочее»: файл видят роли с доступом к категориям загрузок автора, видимость — от категорий; прежний файл сам не открывается (5.41)', async () => {
+      const make = async (name: string, over: object = {}): Promise<string> => (await good(things.createCategory(master, { name: `${name} ${randomUUID()}`, ...over }))).id;
+      const role = async (who: Person, categoryIds: string[], uploadCategoryIds: string[] = []): Promise<void> => {
+        const id = (await good(roles.createRole(master, { name: `Роль ${randomUUID()}` }))).id;
+        await good(roles.setRoleAccess(master, id, { categoryIds, upload: ['file'], uploadCategoryIds }));
+        await good(roles.assignRole(master, who.id, id));
+      };
+      const person = async (): Promise<Person> => {
+        const email = `${randomUUID()}@example.invalid`;
+        return { id: (await admin.query<{ id: string }>('INSERT INTO "user" ("name", "email", "emailVerified") VALUES ($1, $1, true) RETURNING "id"', [email])).rows[0]?.id ?? '', email };
+      };
+      const [near, far] = [await person(), await person()];
+      const parent = await make('Ремонт');
+      const [plain, open, shut] = [await make('Сметы', { parentId: parent }), await make('Общее', { parentId: parent, visibility: 'public' }), await make('Закрытое', { parentId: parent, visibility: 'personal' })];
+      // Роль коллеги видит верхнюю категорию, а с ней и подкатегории.
+      await role(near, [parent]);
+      await role(far, [await make('Чужое')]);
+      const work = async (categories: string[]): Promise<string> => {
+        await role(alice, [parent], categories);
+        const f = await upload(alice, personal, `ремонт ${randomUUID().slice(0, 8)}.txt`);
+        await good(files.pass(f.id).then(() => ({ ok: true as const, value: undefined })));
+        await good(files.answerOrigin(alice, [f.id], 'work'));
+        return f.id;
+      };
+      const sees = async (id: string): Promise<unknown[]> => [...(await Promise.all([near, far, master].map(async (who) => (await files.access(who, id)).ok))), (await word(near, 'ремонт')).includes(id), (await word(far, 'ремонт')).includes(id)];
+      const from = async (id: string) => (await admin.query('SELECT "visibility", "visibilityFrom" FROM "thing" WHERE "id" = $1', [id])).rows[0];
+
+      const hidden = await work([plain]);
+      expect([await from(hidden), await sees(hidden)]).toEqual([{ visibility: 'hidden', visibilityFrom: null }, [true, false, true, true, false]]);
+      // Публичная категория: постороннему — одно название.
+      const named = await work([open]);
+      expect([await from(named), await sees(named)]).toEqual([{ visibility: 'public', visibilityFrom: open }, [true, false, true, true, true]]);
+      expect(await files.get(far, named)).toEqual({ ok: false, error: 'forbidden' });
+      // Самая закрытая из нескольких.
+      const closed = await work([open, shut]);
+      expect([await from(closed), await sees(closed)]).toEqual([{ visibility: 'personal', visibilityFrom: shut }, [false, false, true, false, false]]);
+      const none = await work([]);
+      expect([await from(none), await sees(none)]).toEqual([{ visibility: 'hidden', visibilityFrom: null }, [false, false, true, false, false]]);
+
+      // Ответ до этой карточки: «личное» стоит, категории тоже. Открывает его только сам автор или Мастер.
+      await admin.query(`UPDATE "thing" SET "visibility" = 'personal' WHERE "id" = $1`, [hidden]);
+      await db.migrate();
+      expect(await sees(hidden)).toEqual([false, false, true, false, false]);
+      await good(things.update(alice, hidden, { visibility: 'hidden' }));
+      expect(await sees(hidden)).toEqual([true, false, true, true, false]);
     });
 
     it('журнал не записался — ни один файл не изменился; два ответа разом — один', async () => {
