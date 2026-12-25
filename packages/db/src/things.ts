@@ -422,6 +422,12 @@ export function visibilityOf(tree: CategoryTree, ids: readonly string[]): { read
   return visibility === null || from === undefined ? null : { visibility, from };
 }
 
+/** Видимость новой в базе вещи: от категорий, а не дала ни одна — по умолчанию (Т16.40, Т16.41). */
+export function placedVisibility(tree: CategoryTree, ids: readonly string[]): Pick<Placement, 'visibility' | 'visibilityFrom'> {
+  const given = visibilityOf(tree, ids);
+  return { visibility: given?.visibility ?? DEFAULT_VISIBILITY, visibilityFrom: given?.from ?? null };
+}
+
 /** Где вещь и кому видна. */
 export interface Place {
   readonly categoryIds: readonly string[];
@@ -551,8 +557,8 @@ export async function placeThing(
   if (refused !== null) return { ok: false, error: refused };
   // Кому видно загруженное, задаёт роль (Т11.18): её категории Система ставит сама, права присваивать для них не нужно.
   const all = [...new Set([...categoryIds, ...(upload ? await uploadCategories(client, access) : [])])];
-  const given = personalOrigin || named !== undefined ? null : visibilityOf(tree, all);
-  return { ok: true, value: { visibility: named ?? given?.visibility ?? DEFAULT_VISIBILITY, visibilityFrom: given?.from ?? null, categoryIds: all, tree } };
+  const place = named !== undefined ? { visibility: named, visibilityFrom: null } : placedVisibility(tree, personalOrigin ? [] : all);
+  return { ok: true, value: { ...place, categoryIds: all, tree } };
 }
 
 /** Виды, у которых имя не повторяется в одном месте (Т10.28). Процессы добавит их карточка. */
