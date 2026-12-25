@@ -26,7 +26,10 @@ import {
   putChatModel,
   putChatRead,
   acceptMessage,
+  cancelWaiting,
+  FILES_PER_MESSAGE,
   sendMessage,
+  sendWaiting,
   stopChat,
   type Agent,
   type AnswerCut,
@@ -46,8 +49,10 @@ import {
   type LlmConnection,
   type ChatLimit,
   type MessageStatus,
+  type MessagesCursor,
   type MessagesPage,
   type SystemEvent,
+  type WaitingMessage,
 } from "./api";
 import { AccessRequestCard, isAccessEvent, NoAccess } from "./access-request";
 import { ChatAccess } from "./chat-access";
@@ -78,11 +83,12 @@ import {
   type PickerValue,
 } from "./chat-model";
 import { AnswerMark, EditBar, NotAccepted, RetryButton, requestOf, withoutRefused } from "./not-accepted";
-import { capped, eventLink, eventText } from "./notification-text";
+import { capped, eventLink, eventText, fill } from "./notification-text";
 import { signedOut, useNotifications, useVisible } from "./notifications-context";
 import { ProposalCard } from "./proposal";
 import { navigate, replace, useSearch } from "./router";
 import { TaskPlan } from "./task-plan";
+import { leavesItself, returned, typedAfter, Waiting } from "./waiting";
 import { SkillStops, usedAfter, withoutKey, type SkillCtx } from "./skill-always";
 import { SkillsUsed } from "./skills-used";
 
@@ -202,6 +208,10 @@ interface Msg {
   canAccept?: boolean;
   acceptedByPerson?: boolean;
 }
+
+/** Сколько раз и с какой паузой спросить, ушли ли ждущие: между концом ответа и их уходом сервер занят (6.63). */
+const LEAVE_TRIES = 20;
+const LEAVE_PAUSE_MS = 700;
 
 const openMsg = (m: ChatMessage): Msg => ({
   id: m.id,
@@ -735,7 +745,7 @@ function ChatPane({
   onActivity,
   onOpened,
 }: PaneProps): ReactNode {
-  const { tr, me } = useApp();
+  const { tr, lang, me } = useApp();
   const { version: unreadVersion, setCounters } = useNotifications();
   const visible = useVisible();
   const { conns, reload: reloadConns } = useConnections();
@@ -771,6 +781,32 @@ function ChatPane({
   const input = edit ? edit.text : draft;
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const [sending, setSending] = useState(false);
+  /** Свои сообщения, которые ждут на сервере (6.63). */
+  const [waiting, setWaiting] = useState<WaitingMessage[]>([]);
+  const waitingNow = useRef<WaitingMessage[]>([]);
+  const waitingRevision = useRef(0);
+  const waitingTurn = useRef({ asked: 0, applied: 0 });
+  const applyWaiting = useCallback((list: WaitingMessage[], turn = ++waitingTurn.current.asked): void => {
+    // Ответ, спрошенный раньше последней перемены, устарел.
+    if (turn < waitingTurn.current.applied) return;
+    waitingTurn.current.applied = turn;
+    waitingNow.current = list;
+    setWaiting(list);
+  }, []);
+  /** Страница переписки; ждущие приходят с любой. */
+  const readPage = useCallback(
+    async (...args: [cursor?: number | MessagesCursor, limit?: number]): Promise<MessagesPage> => {
+      const turn = ++waitingTurn.current.asked;
+      const page = await getMessages(id, ...args);
+      applyWaiting(page.waiting ?? [], turn);
+      return page;
+    },
+    [id, applyWaiting],
+  );
+  /** Вещь, о которой возвращённое в поле сообщение (6.63): уходит с ним же; поле очистили — не о ней. */
+  const about = useRef<string | undefined>(undefined);
+  /** Отказ, у которого в тексте числа или своё слово: предел ждущих, файлы не помещаются в поле. */
+  const [waitingError, setWaitingError] = useState<string | null>(null);
   // План задачи (6.46): перечитать, когда сервер назвал другое число tasksRevision и когда ответ закончен.
   const [planTick, setPlanTick] = useState(0);
   const planRevision = useRef<number | undefined>(undefined);
@@ -810,7 +846,7 @@ function ChatPane({
   const reread = useCallback(
     async (msgId: string, seq?: number): Promise<void> => {
       try {
-        const page = await getMessages(id, seq === undefined ? { around: msgId } : { after: seq - 1 }, 1);
+        const page = await readPage(seq === undefined ? { around: msgId } : { after: seq - 1 }, 1);
         const fresh = page.messages.find((x) => x.id === msgId);
         if (fresh)
           patch(msgId, (m) => ({
@@ -831,7 +867,7 @@ function ChatPane({
         signedOut(err);
       }
     },
-    [id, patch],
+    [readPage, patch],
   );
 
   /** Ответ раскрыли или закрыли обратно: перечитать его, а при «и следующие» — всё показанное после него. */
@@ -897,13 +933,20 @@ function ChatPane({
         let pos = after;
         let failures = 0;
         let next: string | null = null;
+        let moved = false;
         while (!signal.aborted) {
           try {
             request = new AbortController();
-            const u = await getMessageUpdates(id, msgId, pos, document.visibilityState === "hidden", request.signal, planRevision.current);
+            const u = await getMessageUpdates(id, msgId, pos, document.visibilityState === "hidden", request.signal, { tasks: planRevision.current, waiting: waitingRevision.current });
             if (u.tasksRevision !== undefined && u.tasksRevision !== planRevision.current) {
               planRevision.current = u.tasksRevision;
               setPlanTick((n) => n + 1);
+            }
+            if (u.waitingRevision !== undefined && u.waitingRevision !== waitingRevision.current) {
+              waitingRevision.current = u.waitingRevision;
+              // Очередь изменили здесь или в другой вкладке; закончился ответ — она читается ниже.
+              if (u.status === "streaming") await readPage(undefined, 1).catch(signedOut);
+              else moved = true;
             }
             failures = 0;
             pos = u.position;
@@ -950,13 +993,18 @@ function ChatPane({
         // Число считается, пока идёт ответ: у следующего ответа оно своё.
         planRevision.current = undefined;
         setPlanTick((n) => n + 1);
+        // «Готово» приходит раньше, чем ушли ждущие: спросить ещё раз, когда уйдут.
+        const waited = moved || waitingNow.current.some((w) => w.problem === undefined);
+        if (waited)
+          await getMessageUpdates(id, msgId, pos, document.visibilityState === "hidden", signal, { next: true }).catch(signedOut);
+        if (signal.aborted) return;
         await reread(msgId, seq);
         await refreshStops();
         // Агент пошёл к следующему пункту плана сам (6.62, Т07.49): его ответ встаёт ниже и показывается дальше.
-        if (next !== null) await goOn.current(seq);
+        if (next !== null || waited) await goOn.current(seq);
       })();
     },
-    [id, patch, onActivity, reread, refreshStops],
+    [id, patch, onActivity, reread, readPage, refreshStops],
   );
 
   // Загрузка чата и последней страницы истории; идущий ответ продолжает показываться (Т05.05).
@@ -997,14 +1045,14 @@ function ChatPane({
         let page: MessagesPage | null = null;
         if (initialFocus) {
           try {
-            page = await getMessages(id, { around: initialFocus });
+            page = await readPage({ around: initialFocus });
           } catch (err) {
             // Сообщения нет (удалено или не этого чата): открыть чат как обычно и сказать об этом (#238 7938010821).
             if (!(err instanceof ApiError && err.status === 404)) throw err;
             if (on) setFocusMissing(true);
           }
         }
-        if (page === null) page = await getMessages(id);
+        if (page === null) page = await readPage();
         if (!on) return;
         const list = page.messages.map(toMsg).reverse();
         setMsgs(list);
@@ -1017,9 +1065,10 @@ function ChatPane({
         }
         setView("ready");
         // В чужом чате ход ответа не отдаётся (5.5): его начало и конец приходят новостями.
-        for (const m of list)
-          if (m.role === "agent" && m.status === "streaming" && canSend)
-            follow(m.id, m.position, m.seq);
+        const going = list.filter((m) => m.role === "agent" && m.status === "streaming" && canSend);
+        for (const m of going) follow(m.id, m.position, m.seq);
+        // Открыли между концом ответа и уходом ждущих.
+        if (going.length === 0 && (page.nextAfter ?? null) === null && waitingNow.current.some(leavesItself)) void goOn.current(list.at(-1)?.seq ?? 0);
       } catch (err) {
         if (!on || signedOut(err)) return;
         const e = err instanceof ApiError ? err : null;
@@ -1037,14 +1086,14 @@ function ChatPane({
     return () => {
       on = false;
     };
-  }, [id, follow, applyChat, setView, initialFocus]);
+  }, [id, follow, applyChat, setView, initialFocus, readPage]);
 
   /** Т05.03: страница истории раньше самой ранней показанной. */
   const loadOlder = useCallback(async () => {
     if (nextBefore === null || loadingOlder) return;
     setLoadingOlder(true);
     try {
-      const page = await getMessages(id, nextBefore);
+      const page = await readPage(nextBefore);
       const older = page.messages.map(toMsg).reverse();
       prependRef.current = historyRef.current?.scrollHeight ?? null;
       setMsgs((prev) => [
@@ -1057,13 +1106,13 @@ function ChatPane({
     } finally {
       setLoadingOlder(false);
     }
-  }, [id, nextBefore, loadingOlder]);
+  }, [readPage, nextBefore, loadingOlder]);
 
   /** Окно из журнала: страница новее показанной (after). Возвращает курсор следующей; null — дошли до конца. */
   const loadNewer = useCallback(
     async (from: number | null = nextAfter): Promise<number | null> => {
       if (from === null) return null;
-      const page = await getMessages(id, { after: from });
+      const page = await readPage({ after: from });
       const newer = page.messages.map(toMsg).reverse();
       setMsgs((prev) => addNew(prev, newer));
       const next = page.nextAfter ?? null;
@@ -1073,7 +1122,7 @@ function ChatPane({
         if (m.role === "agent" && m.status === "streaming" && !readOnly) follow(m.id, m.position, m.seq);
       return next;
     },
-    [id, nextAfter, follow, readOnly],
+    [readPage, nextAfter, follow, readOnly],
   );
   /** Показанная переписка заново, до самого конца: закрытое становится прямоугольником, заменённое уходит. */
   const rereadShown = useCallback(async (): Promise<void> => {
@@ -1168,7 +1217,7 @@ function ChatPane({
       el.scrollTop += el.scrollHeight - prependRef.current;
       prependRef.current = null;
     } else if (stickRef.current) el.scrollTop = el.scrollHeight;
-  }, [msgs]);
+  }, [msgs, waiting]);
 
   // Поворот телефона или смена размера окна: кто был внизу, остаётся внизу (иначе идущий ответ уходит под поле ввода).
   useEffect(() => {
@@ -1216,20 +1265,31 @@ function ChatPane({
     );
   }, [id, view, visible, lastDone, unreadVersion, setCounters, onActivity]);
 
+  // Новое после этого сообщения. Ждущие уходят не в тот же миг: спрашивать, пока не ушли или не названа причина.
   useEffect(() => {
     goOn.current = async (seq) => {
-      await loadNewer(seq).catch((err: unknown) => void signedOut(err));
+      const signal = alive.current.signal;
+      for (let i = 0; i < LEAVE_TRIES && !signal.aborted; i++) {
+        if (i > 0) await sleep(LEAVE_PAUSE_MS, signal);
+        try {
+          await loadNewer(seq);
+        } catch (err) {
+          if (signedOut(err)) return;
+        }
+        // Начался следующий ответ — дальше следит он.
+        if (followers.current.size > 0 || !waitingNow.current.some(leavesItself)) return;
+      }
     };
   }, [loadNewer]);
   /** Конец переписки, как он есть на сервере: после правки запроса прежней пары в нём нет. */
   const refresh = useCallback(async (): Promise<void> => {
-    const page = await getMessages(id);
+    const page = await readPage();
     const fresh = page.messages.map(toMsg).reverse();
     // Страница одна — переписка вся на ней; иначе показанное раньше неё остаётся.
     const first = page.nextBefore === null ? 0 : (fresh[0]?.seq ?? 0);
     setMsgs((prev) => [...prev.filter((m) => first > m.seq), ...fresh]);
     for (const m of fresh) if (m.role === "agent" && m.status === "streaming") follow(m.id, m.position, m.seq);
-  }, [id, follow]);
+  }, [readPage, follow]);
 
   // Счётчики изменились, пока чат открыт: в нём могло появиться новое (событие Системы, ответ на вопрос из другой вкладки).
   const lastSeq = msgs.at(-1)?.seq ?? 0;
@@ -1279,7 +1339,7 @@ function ChatPane({
     let asked = requestOf(msgs, m.id);
     if (!asked) {
       // Ответ стоит первым в показанной части переписки: его запрос — на странице раньше.
-      const page = await getMessages(id, m.seq).catch((err: unknown) => {
+      const page = await readPage(m.seq).catch((err: unknown) => {
         if (!signedOut(err)) setSendError(chatRequestError(err));
         return null;
       });
@@ -1302,10 +1362,74 @@ function ChatPane({
     try {
       await acceptMessage(id, m.id);
       patch(m.id, (x) => ({ ...x, canAccept: false, canRetry: false, acceptedByPerson: true }));
+      // Ответ принят — придержанные уходят сами.
+      if (waitingNow.current.length > 0) {
+        applyWaiting(waitingNow.current.map((w) => ({ ...w, held: false })));
+        void goOn.current(m.seq);
+      }
     } catch (err) {
       if (signedOut(err)) return;
       if (err instanceof ApiError && err.status === 409) await reread(m.id, m.seq);
       setSendError(chatRequestError(err));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  /** Ждавшие ушли вместе с ответом на них: показать их так, как их записал сервер. */
+  const wentTogether = async (): Promise<void> => {
+    setMsgs((prev) => prev.map(noRetry));
+    applyWaiting([]);
+    setPlanTick((n) => n + 1);
+    await loadNewer(lastSeq).catch(signedOut);
+    reloadConns();
+    onActivity();
+  };
+
+  /** Отправить придержанные непринятым ответом. */
+  const sendHeld = async (): Promise<void> => {
+    setSending(true);
+    setSendError(null);
+    setWaitingError(null);
+    try {
+      await toEnd();
+      await sendWaiting(id);
+      setBanner(null);
+      stickRef.current = true;
+      await wentTogether();
+    } catch (err) {
+      if (signedOut(err)) return;
+      // Уже ушли или сняты в другой вкладке: показать, как есть.
+      const gone = err instanceof ApiError && err.status === 404;
+      await loadNewer(lastSeq).catch(signedOut);
+      if (gone) return;
+      const code = err instanceof ApiError && err.code === "limit-reached" ? "limit-reached" : chatRequestError(err);
+      if (!bannerFor(code)) setSendError(code);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  /** «Не отправлять»: содержимое возвращается в поле, перед набранным. */
+  const cancelWaited = async (m: WaitingMessage): Promise<void> => {
+    setWaitingError(null);
+    if (m.files.length > 0 && draftFiles.list.length + m.files.length > FILES_PER_MESSAGE) {
+      setWaitingError(tr("chatWaitingFiles"));
+      return;
+    }
+    setSending(true);
+    setSendError(null);
+    try {
+      const back = await cancelWaiting(id, m.id);
+      applyWaiting(waitingNow.current.filter((w) => w.id !== m.id));
+      setDraft((prev) => returned(back.text, prev));
+      about.current = back.about ?? about.current;
+      draftFiles.put(back.files, false);
+      inputRef.current?.focus();
+    } catch (err) {
+      if (signedOut(err)) return;
+      if (err instanceof ApiError && err.status === 404) await loadNewer(lastSeq).catch(signedOut);
+      else setSendError(chatRequestError(err));
     } finally {
       setSending(false);
     }
@@ -1321,19 +1445,38 @@ function ChatPane({
     }
     setSending(true);
     setSendError(null);
+    setWaitingError(null);
     const ids = attached.map((f) => f.fileId);
     try {
       await toEnd();
-      const r = await sendMessage(id, text, ids, undefined, edit?.answer.id);
+      const queue = waitingNow.current.length > 0;
+      const r = await sendMessage(id, text, ids, edit ? undefined : about.current, edit?.answer.id, !edit);
+      if (!edit) about.current = undefined;
       setBanner(null);
+      if ("waiting" in r) {
+        // Агент отвечает: сообщение принято и ждёт. Ответ мог начаться в другой вкладке — показать его.
+        applyWaiting([...waitingNow.current, { ...r.waiting, text, files: attached }]);
+        setDraft((now) => typedAfter(text, now));
+        files.sent(ids);
+        stickRef.current = true;
+        if (!running) void goOn.current(lastSeq);
+        return;
+      }
       if (edit) {
         setEdit(null);
         files.clear(ids);
+        // Новый ответ взамен: до его конца ждущие не придержаны.
+        if (queue) void readPage(undefined, 1).catch(signedOut);
       } else {
-        setDraft("");
+        setDraft((now) => typedAfter(text, now));
         files.sent(ids);
       }
       stickRef.current = true;
+      if (queue && !edit) {
+        // Ждавшие ушли перед ним: порядок и номера — у сервера.
+        await wentTogether();
+        return;
+      }
       setMsgs((prev) => addNew((edit ? withoutRefused(prev, edit.answer.id) : prev).map(noRetry), [
         {
           id: r.person.id,
@@ -1384,6 +1527,11 @@ function ChatPane({
         reloadConns();
         return;
       }
+      if (err instanceof ApiError && err.code === "too-many-waiting") {
+        const { count, chars } = (err.body as { limit: { count: number; chars: number } }).limit;
+        setWaitingError(fill(lang, "chatWaitingFull", { count: String(count), chars: String(chars) }));
+        return;
+      }
       const code = chatRequestError(err);
       if (code === "not-retryable") await refresh().catch(signedOut);
       if (!bannerFor(code)) setSendError(code);
@@ -1400,11 +1548,13 @@ function ChatPane({
     }
   };
 
+  /** Есть что отправить: тогда «Отправить» стоит рядом со «Стоп» и пока агент отвечает. */
+  const filled = input.trim() !== "" || files.ready.length > 0;
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
     // Enter — отправить, Shift+Enter — новая строка; набор через IME не отправляет.
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      if (!running && !sending) void send();
+      if (!sending && (!running || filled)) void send();
     }
   };
 
@@ -1529,7 +1679,7 @@ function ChatPane({
             </p>
           )
         )}
-        {msgs.length === 0 && (
+        {msgs.length === 0 && waiting.length === 0 && (
           <p className="empty" data-testid={chat?.system ? "chat-notifications-empty" : "chat-empty"}>
             {tr(chat?.system ? "notificationsChatEmpty" : "chatEmpty")}
           </p>
@@ -1554,6 +1704,9 @@ function ChatPane({
             focus={m.id === focusId}
           />
         ))}
+        {nextAfter === null && !readOnly && waiting.length > 0 && (
+          <Waiting list={waiting} busy={sending || edit !== null} onCancel={(m) => void cancelWaited(m)} onSend={() => void sendHeld()} />
+        )}
         {nextAfter !== null && (
           <button
             type="button"
@@ -1593,6 +1746,11 @@ function ChatPane({
           )}
         </p>
       )}
+      {waitingError && (
+        <p role="alert" className="save-error" data-testid="chat-waiting-error">
+          {waitingError}
+        </p>
+      )}
       {edit && sendError === "limit-reached" && (
         <>
           {sendLimit && <ChatLimitLine limit={sendLimit} />}
@@ -1621,7 +1779,7 @@ function ChatPane({
             noValidate
             onSubmit={(e) => {
               e.preventDefault();
-              if (!running) void send();
+              if (!sending && (!running || filled)) void send();
             }}
           >
             {!chat?.system && <AttachButton files={files} />}
@@ -1636,31 +1794,38 @@ function ChatPane({
                 onChange={(e) => {
                   const text = e.target.value;
                   if (edit) setEdit({ ...edit, text });
-                  else setDraft(text);
+                  else {
+                    if (text === "") about.current = undefined;
+                    setDraft(text);
+                  }
                   setSendError(null);
+                  setWaitingError(null);
                 }}
                 onKeyDown={onKey}
               />
             </label>
-            {running ? (
-              <button
-                type="button"
-                className="chat-stop"
-                data-testid="chat-stop"
-                onClick={() => void stop()}
-              >
-                {tr("chatStop")}
-              </button>
-            ) : (
-              <button
-                type="submit"
-                className="primary"
-                data-testid="chat-send"
-                disabled={sending || files.uploading}
-              >
-                {tr("chatSend")}
-              </button>
-            )}
+            <div className="chat-compose-buttons">
+              {running && (
+                <button
+                  type="button"
+                  className="chat-stop"
+                  data-testid="chat-stop"
+                  onClick={() => void stop()}
+                >
+                  {tr("chatStop")}
+                </button>
+              )}
+              {(!running || filled) && (
+                <button
+                  type="submit"
+                  className="primary"
+                  data-testid="chat-send"
+                  disabled={sending || files.uploading}
+                >
+                  {tr("chatSend")}
+                </button>
+              )}
+            </div>
             <span className="hint" id="chat-input-hint">
               {tr("chatInputHint")}
             </span>
