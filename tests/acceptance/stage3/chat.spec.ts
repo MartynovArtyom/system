@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { request as playwrightRequest, type Browser, type Locator, type Page } from '@playwright/test';
+import { request as playwrightRequest, type Browser, type BrowserContext, type Locator, type Page } from '@playwright/test';
 import { expect, test } from '../../support/test';
 import { browserFetch, type BrowserResponse } from '../stage1/support/browser-api';
 import { baseUrl, ensureInstalled, expectSignedIn, readState, submitLogin, withMasterCredentials, writeState, type MasterState } from '../stage1/support/install';
@@ -122,6 +122,34 @@ test.afterAll(async () => {
   await stubA?.close();
   await stubB?.close();
 });
+
+/**
+ * Когда отправлены сообщения чата: Мастером — со страницы `page` самого теста, приглашённым — в `asGrantee`. Предел — 30
+ * отправок в минуту на человека, отказанные тоже считаем. Новый процесс (прошлый тест упал)
+ * прежних отправок не знает: считает, что предел исчерпан.
+ */
+const unknownSends = () => (process.env.TEST_WORKER_INDEX === '0' ? [] : Array<number>(30).fill(Date.now()));
+const sentAt = { master: unknownSends(), grantee: unknownSends() };
+type Sender = keyof typeof sentAt;
+function countSends(context: BrowserContext, who: Sender): void {
+  context.on('request', (r) => {
+    if (r.method() === 'POST' && /^\/api\/chats\/[^/]+\/messages$/.test(new URL(r.url()).pathname)) sentAt[who].push(Date.now());
+  });
+}
+test.beforeEach(({ context }) => countSends(context, 'master'));
+
+/**
+ * Дождаться места на n отправок, пока ответ не начат: на 429 помощники отправки ждут 65 с, и ответ, во время которого надо
+ * было написать, успевает кончиться. Окно предела не длиннее минуты, поэтому в нём не больше отправок, чем за последнюю минуту.
+ * Отправка Мастера из другого контекста или через `request` в счёт не попадёт.
+ */
+async function roomForSends(page: Page, n = 10, who: Sender = 'master'): Promise<void> {
+  const extra = sentAt[who].at(-(31 - n)); // она и всё до неё должны уйти из минуты
+  const wait = extra === undefined ? 0 : extra + 61_000 - Date.now();
+  if (wait <= 0) return;
+  test.info().setTimeout(test.info().timeout + wait);
+  await page.waitForTimeout(wait);
+}
 
 const marker = (what: string) => `${what} ${Math.random().toString(36).slice(2, 10)}`;
 
@@ -1752,6 +1780,7 @@ test('Т02.34: два ответа сразу при израсходованн�
   await expect.poll(async () => (await limitOf(page, a))?.spent, { message: 'израсходованное не равно сумме первого ответа', timeout: 10_000 }).toBe(fastCost(t1));
 
   const [c1, c2] = [await createQuietChat(page), await createQuietChat(page)];
+  await roomForSends(page);
   const [s1, s2] = await Promise.all([sendWithinLimit(page, c1, marker('сразу 1')), sendWithinLimit(page, c2, marker('сразу 2'))]);
   for (const s of [s1, s2]) expect(s.status, `одновременная отправка не принята (${s.text.slice(0, 200)})`).toBe(202);
   const results = await Promise.all([waitAgent(page, c1, parse<Sent>(s1).agent.id), waitAgent(page, c2, parse<Sent>(s2).agent.id)]);
@@ -2074,6 +2103,7 @@ async function shareWith(page: Page, id: string, email: string): Promise<ShareVi
 async function asGrantee<T>(browser: Browser, fn: (other: Page, email: string) => Promise<T>): Promise<T> {
   const ctx = await browser.newContext();
   try {
+    countSends(ctx, 'grantee');
     const other = await ctx.newPage();
     const person = await signInAsInvitedUser(other, browser);
     return await fn(other, person.email);
@@ -6228,22 +6258,10 @@ test('Т07.49, Т07.48: человек вмешался в ход — попыт
   stubA.addModel(slow, { steps: 8 });
   await masterWithKey(page, browser, slow);
   const running = async (chatId: string) => ((await getChat(page, chatId)) as { runningMessageId?: string | null }).runningMessageId ?? null;
-  /**
-   * Начать окно отправок заново, пока ответ не начат. Отправок 30 в минуту на человека, окно фиксированное, и предел
-   * проверяется раньше занятости чата: если «подожди» упрётся в 429, sendFiles ждёт 65 с и ответ успевает кончиться.
-   * Пустое сообщение засчитывается в предел и отклоняется (400), ход не начинается; 429 — окно исчерпано, ждём нового.
-   */
-  const freshSendWindow = async (chatId: string) => {
-    const empty = () => browserFetch(page, chatMessagesApi(chatId), { method: 'POST', ...json({ text: '' }) });
-    let res = await empty();
-    for (let i = 0; i < 30 && res.status === 400; i++) res = await empty();
-    expect(res.status, `подготовка: окно отправок не исчерпано (${res.text.slice(0, 200)})`).toBe(429);
-    await expect.poll(async () => (res = await empty()).status, { message: 'подготовка: окно отправок не началось заново', timeout: 70_000, intervals: [1_000] }).toBe(400);
-  };
   /** Модель уже закрыла первый пункт, а ответ ещё идёт. */
   const midFirst = async (m: string, freeSends = false) => {
     const chatId = await chatAwaitingOk(page, m);
-    if (freeSends) await freshSendWindow(chatId);
+    if (freeSends) await roomForSends(page, 3);
     const since = stubA.completions().length;
     const id = await begin(page, chatId, `ок ${m}`, [[taskCall(...FIRST_DONE)]]);
     // «Готово» записывается вместе с концом ответа (Т07.26); что вызовы приняты, видно по второму запросу к модели.
@@ -8072,6 +8090,7 @@ type WaitingMessage = { id: string; text: string; files?: Array<{ fileId: string
 async function queueChat(page: Page, browser: Browser): Promise<string> {
   stubA.addModel(QUEUE_STUB, { steps: 12 });
   await masterSharing(page, browser, QUEUE_STUB);
+  await roomForSends(page);
   return createChatApi(page);
 }
 
@@ -8220,6 +8239,7 @@ test('Т05.45: ждущее не может уйти — модели больш
   stubA.addModel(QUEUE_STUB, { steps: 12 });
   const { conn } = await masterWithKey(page, browser, QUEUE_STUB);
   const chatId = await createChatApi(page);
+  await roomForSends(page);
   const m = rand();
   const [stuck, next] = [`застряло ${m}`, `следующее ${m}`];
   await sendForIdNow(page, chatId, `начало ${m}`);
@@ -8241,6 +8261,7 @@ test('Т05.45: ждать могут не больше десяти сообще
   stubA.addModel(long, { steps: 60 });
   await masterSharing(page, browser, long);
   const chatId = await createChatApi(page);
+  await roomForSends(page, 15);
   const m = rand();
   await sendForIdNow(page, chatId, `начало ${m}`);
   const ids: string[] = [];
@@ -8699,6 +8720,7 @@ test('Т05.53, Т05.45: сообщение, которое ждёт конца �
   test.setTimeout(180_000);
   await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
     const chatId = await slowCommonChat(master, author, connId, peerId);
+    await roomForSends(author, 10, 'grantee');
     const open = await follow(peer, chatId, 'коллега');
     const id = await sendForIdNow(author, chatId, `Первый вопрос ${rand()}`);
     await open.until(() => open.writing().includes(id), '«Пишет…»');
