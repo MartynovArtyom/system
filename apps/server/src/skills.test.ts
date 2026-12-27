@@ -63,7 +63,7 @@ describe('адреса скиллов', () => {
   const skills: Skills = {
     list: async (actor, query) => {
       calls.push(['list', actor, query]);
-      return query?.cursor === 'bad' ? { ok: false, error: 'bad-cursor' } : { ok: true, value: { items: [ITEM], next: 'дальше' } };
+      return query?.cursor === 'bad' ? { ok: false, error: 'bad-cursor' } : { ok: true, value: { items: [{ ...ITEM, chars: 7 }], next: 'дальше' } };
     },
     get: (...args) => (calls.push(['get', ...args]), answer()),
     create: (...args) => (calls.push(['create', ...args]), answer()),
@@ -148,7 +148,7 @@ describe('адреса скиллов', () => {
   });
 
   it('список: условия уходят в ядро, текста в ответе нет; неверные условия — 400', async () => {
-    expect(await call('GET', '/api/skills')).toMatchObject({ status: 200, json: { items: [ITEM_JSON], next: 'дальше' } });
+    expect(await call('GET', '/api/skills')).toMatchObject({ status: 200, json: { items: [{ ...ITEM_JSON, chars: 7 }], next: 'дальше' } });
     await call('GET', '/api/skills?mine=true&q=%D0%BE%D1%82&limit=200&cursor=abc');
     expect(calls.map((c) => c[2])).toEqual([{ mine: false, query: '' }, { mine: true, query: 'от', limit: 200, cursor: 'abc' }]);
     for (const [query, field] of [['mine=1', 'mine'], ['limit=0', 'limit'], ['limit=201', 'limit'], ['q=%00', 'q'], [`q=${'x'.repeat(301)}`, 'q'], ['cursor=bad', 'cursor']]) {

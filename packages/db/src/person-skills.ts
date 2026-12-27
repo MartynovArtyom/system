@@ -14,6 +14,8 @@ export const PERSON_SKILL_LIMITS = {
   here: 10,
   /** Знаков текста всех скиллов на один ответ: включённых человеком, скиллов задачи и взятых агентом. */
   chars: 100_000,
+  /** Названных у одного сообщения (6.78, договор #504 8069578502). */
+  named: 5,
 } as const;
 
 /** off бывает только в чате: человек отключил скилл здесь. */
@@ -24,7 +26,8 @@ export type SkillStopState = Exclude<OwnSkillState, 'on' | 'off'>;
 
 /** Чем скилл включён; agent — его брал сам агент, а человек отключил. */
 export type OwnSkillSource = 'here' | 'always' | 'agent';
-export type SkillStopSource = Exclude<OwnSkillSource, 'agent'>;
+/** named — человек назвал его у сообщения (6.78): действует на один запрос, снимать нечего. */
+export type SkillStopSource = Exclude<OwnSkillSource, 'agent'> | 'named';
 
 /** Скилл глазами того, кто его включил или отключил. id — только пока скилл ему открыт. source — только в списке чата. */
 export interface OwnSkill {
@@ -68,7 +71,8 @@ export interface SkillMark {
 
 export interface SkillLens {
   mark(messageId: string, skill: { readonly id: string; readonly how: string }): SkillMark;
-  stops(messageId: string, stored: readonly SkillStop[]): ShownStop[];
+  /** names — имена названных у сообщения скиллов, какими их видел спросивший (6.78): они в самом сообщении. */
+  stops(messageId: string, stored: readonly SkillStop[], names?: ReadonlyMap<string, string>): ShownStop[];
 }
 
 export interface PersonSkills {
@@ -150,8 +154,9 @@ export async function ownRows(q: Q, personId: string, chatId: string | null): Pr
 }
 
 /** Что из включённого ставится в запрос, а что нет и почему: единственное место. */
-export function inForce(rows: readonly OwnRow[]): { readonly row: OwnRow; readonly state: OwnSkillState }[] {
-  let chars = 0;
+export function inForce(rows: readonly OwnRow[], used = 0): { readonly row: OwnRow; readonly state: OwnSkillState }[] {
+  // used — сколько знаков уже заняли названные у сообщения (6.78): они сильнее (Т07.55).
+  let chars = used;
   return rows.map((row) => {
     // Отключённый работу не держит, что бы с ним ни стало (Т07.36).
     if (row.off) return { row, state: 'off' };
@@ -164,8 +169,8 @@ export function inForce(rows: readonly OwnRow[]): { readonly row: OwnRow; readon
 }
 
 /** Включённые, которых не поставить. */
-export const stopsOf = (rows: readonly OwnRow[]): { readonly row: OwnRow; readonly state: SkillStopState; readonly source: SkillStopSource }[] =>
-  inForce(rows).flatMap(({ row, state }) => (state === 'on' || state === 'off' || row.source === 'agent' ? [] : [{ row, state, source: row.source }]));
+export const stopsOf = (rows: readonly OwnRow[], used = 0): { readonly row: OwnRow; readonly state: SkillStopState; readonly source: SkillStopSource }[] =>
+  inForce(rows, used).flatMap(({ row, state }) => (state === 'on' || state === 'off' || row.source === 'agent' ? [] : [{ row, state, source: row.source }]));
 
 function viewOf(rows: readonly OwnRow[], inChat: boolean): OwnSkills {
   const items = inForce(rows).map(({ row, state }): OwnSkill => {
@@ -382,10 +387,11 @@ export function createPersonSkills(pool: pg.Pool, journal: Journal): PersonSkill
           if (!mine.has(messageId) || !REMOVABLE.includes(how)) return { remove: null, removed: false };
           return now.get(id)?.off === true ? { remove: null, removed: true } : { remove: 'chat', removed: false };
         },
-        stops(messageId, stored) {
+        stops(messageId, stored, names) {
           if (stored.length === 0) return [];
           if (!mine.has(messageId)) return [{ state: 'unavailable' }];
           return stored.map(({ skillId, state, source }): ShownStop => {
+            if (source === 'named') return { title: names?.get(skillId) ?? '', state, source };
             const own = now.get(skillId);
             const title = own?.title ?? titles.get(skillId);
             return title === undefined ? { state: 'unavailable' } : { ...(own === undefined || own.off ? {} : { key: own.key }), title, state, source };

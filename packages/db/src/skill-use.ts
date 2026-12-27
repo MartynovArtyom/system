@@ -17,7 +17,7 @@ export const SKILL_USE_LIMITS = {
 } as const;
 
 /** Как скилл попал в ответ. */
-export const SKILL_WAYS = ['chosen', 'here', 'always', 'prescribed', 'mode'] as const;
+export const SKILL_WAYS = ['chosen', 'named', 'here', 'always', 'prescribed', 'mode'] as const;
 export type SkillWay = (typeof SKILL_WAYS)[number];
 
 /** Скилл, который агент может взять. */
@@ -72,6 +72,8 @@ export interface PutSkill {
 }
 
 export interface PlacedSkills {
+  /** Названные у сообщения (6.78, Т07.34): сильнее остальных, на один запрос. */
+  readonly named: readonly PutSkill[];
   /** Включённые спросившим в этом чате (6.61, Т10.06) и «всегда» (Т07.53): сильные первыми. */
   readonly here: readonly PutSkill[];
   readonly always: readonly PutSkill[];
@@ -88,7 +90,16 @@ export type ShownSkill =
   | { readonly hidden: true }
   | { readonly deleted: true };
 
+/** Скилл, названный у сообщения, глазами назвавшего (6.78). Имя — только открытого. usable — его можно назвать: открыт и не пуст. */
+export interface NamedSkill {
+  readonly title: string | null;
+  readonly state: 'on' | 'closed' | 'deleted';
+  readonly usable: boolean;
+}
+
 export interface SkillUse {
+  /** Каковы сейчас эти скиллы для человека: до отправки и для отметок у сообщений (6.78). Отключение в чате здесь ни при чём (Т07.39). Несуществующий — deleted. */
+  named(viewer: { readonly id: string }, skillIds: readonly string[]): Promise<ReadonlyMap<string, NamedSkill>>;
   /** Скиллы, открытые человеку: и свои, и чужие (Т07.12); отключённых им в этом чате нет (Т07.35). Скиллов без текста здесь нет. */
   offers(actor: JournalActor, chatId: string): Promise<SkillOffer[]>;
   /**
@@ -97,11 +108,12 @@ export interface SkillUse {
    */
   take(taker: SkillTaker, input: TakeSkill): Promise<TakenSkill>;
   /**
-   * Поставить в ответ включённые спросившим скиллы (6.61) и скиллы идущей работы (6.53), нынешними версиями (Т10.18), пока помещаются.
-   * Включённый не поставить — причина в stops; закрытый, удалённый и отключённый скилл работы пропускается.
+   * Поставить в ответ названные у сообщения скиллы (6.78), включённые спросившим (6.61) и скиллы идущей работы (6.53), нынешними версиями
+   * (Т10.18), пока помещаются, в порядке силы. Скилл ставится один раз. Названный действует и отключённым в чате (Т07.39).
+   * Названный или включённый не поставить — причина в stops; закрытый, удалённый и отключённый скилл работы пропускается.
    * Записано у ответа и в журнал до выдачи текста: не записалось — ошибка, текста нет.
    */
-  place(taker: SkillTaker, node: readonly NodeSkillUse[]): Promise<PlacedSkills>;
+  place(taker: SkillTaker, node: readonly NodeSkillUse[], named?: readonly string[]): Promise<PlacedSkills>;
   /** Скиллы под ответами на вопросы этого человека, по его правам (Т07.35). Чужие ответы и чаты, которых он не открывает, пропускаются. */
   shown(viewer: { readonly id: string }, messageIds: readonly string[]): Promise<ReadonlyMap<string, readonly ShownSkill[]>>;
 }
@@ -116,13 +128,15 @@ async function recordTaken(
   personal: boolean,
   task?: TakeSkill['task'],
 ): Promise<void> {
-  const r = await client.query('INSERT INTO "answer_skill" ("messageId", "skillId", "version", "how", "task", "item") VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING', [
+  const r = await client.query('INSERT INTO "answer_skill" ("messageId", "skillId", "version", "how", "task", "item", "named") VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING', [
     taker.messageId,
     skill.id,
     skill.version,
-    how,
+    // Названный предписан (Т07.34); что он назван — отдельным столбцом (миграция 1797535000000).
+    how === 'named' ? 'prescribed' : how,
     task?.number ?? null,
     task === undefined ? null : [...task.item],
+    how === 'named',
   ]);
   if (r.rowCount === 0) return;
   await journal.record({
@@ -155,7 +169,33 @@ export function skillHint(whenToUse: string | null, start: string): string {
 }
 
 export function createSkillUse(pool: pg.Pool, journal: Journal): SkillUse {
+  /** Скиллы по id глазами человека; text — только у открытых. */
+  async function look(q: pg.Pool | pg.PoolClient, personId: string, ids: readonly string[]): Promise<Map<string, PutSkill & { readonly open: boolean; readonly gone: boolean }>> {
+    const wanted = ids.filter(isUuid);
+    if (!isUuid(personId) || wanted.length === 0) return new Map();
+    const r = await q.query<PutSkill & { open: boolean; gone: boolean }>(
+      `SELECT x."id", x."gone", x."open", x."version", CASE WHEN x."open" THEN x."title" ELSE '' END AS "title", CASE WHEN x."open" THEN x."text" ELSE '' END AS "text", x."owner"
+         FROM (SELECT t."id", t."title", s."text", s."revision" AS "version", CASE WHEN t."authorId" <> $2 THEN u."email" END AS "owner",
+                      t."deletedAt" IS NOT NULL AS "gone", coalesce(NOT t."system" AND ${opens('t', '$2', '$3')}, FALSE) AS "open"
+                 FROM "thing" t JOIN "skill" s ON s."id" = t."id" JOIN "user" u ON u."id" = t."authorId"
+                WHERE t."id" = ANY($1::uuid[]) AND t."kind" = 'skill') x`,
+      [wanted, personId, await isMaster(q, personId)],
+    );
+    return new Map(r.rows.map((x) => [x.id, x]));
+  }
+
   return {
+    async named(viewer, skillIds) {
+      const seen = await look(pool, viewer.id, skillIds);
+      return new Map(
+        skillIds.map((id): [string, NamedSkill] => {
+          const s = seen.get(id);
+          if (s === undefined || s.gone) return [id, { title: null, state: 'deleted', usable: false }];
+          return [id, s.open ? { title: s.title, state: 'on', usable: s.text !== '' } : { title: null, state: 'closed', usable: false }];
+        }),
+      );
+    },
+
     async offers(actor, chatId) {
       if (!isUuid(actor.id)) return [];
       const master = await isMaster(pool, actor.id);
@@ -209,7 +249,7 @@ export function createSkillUse(pool: pg.Pool, journal: Journal): SkillUse {
       }
     },
 
-    async place(taker, node) {
+    async place(taker, node, named = []) {
       if (![taker.actor.id, taker.chatId, taker.messageId].every(isUuid)) throw new Error('скиллы ответа: ответа нет');
       const client = await pool.connect();
       try {
@@ -221,7 +261,27 @@ export function createSkillUse(pool: pg.Pool, journal: Journal): SkillUse {
         const own = await ownRows(client, taker.actor.id, taker.chatId);
         const byPerson = { here: [] as PutSkill[], always: [] as PutSkill[] };
         let chars = 0;
-        for (const { row, state } of inForce(own)) {
+        const said: PutSkill[] = [];
+        const stops: SkillStop[] = [];
+        const seen = await look(client, taker.actor.id, named);
+        for (const skillId of new Set(named)) {
+          const s = seen.get(skillId);
+          const state = s === undefined || s.gone ? 'deleted' : !s.open ? 'closed' : chars + s.text.length > SKILL_USE_LIMITS.chars ? 'no-room' : null;
+          if (s === undefined || state !== null) {
+            // Включён и сам по себе — причину назовёт включение ниже: его можно отключить, и дважды о нём не говорится.
+            if (!own.some((r) => r.skillId === skillId && !r.off && r.source !== 'agent')) stops.push({ skillId, state: state ?? 'deleted', source: 'named' });
+            continue;
+          }
+          const skill = { id: s.id, title: s.title, owner: s.owner, version: s.version, text: s.text };
+          await recordTaken(client, journal, taker, skill, 'named', personal);
+          placed.set(skill.id, skill);
+          said.push(skill);
+          chars += skill.text.length;
+        }
+        const rest = own.filter((r) => !placed.has(r.skillId));
+        const forced = inForce(rest, chars);
+        stops.push(...stopsOf(rest, chars).map(({ row, state, source }) => ({ skillId: row.skillId, state, source })));
+        for (const { row, state } of forced) {
           if (state !== 'on' || row.source === 'agent') continue;
           const skill = { id: row.skillId, title: row.title, owner: row.owner, version: row.version, text: row.text };
           await recordTaken(client, journal, taker, skill, row.source, personal);
@@ -246,7 +306,7 @@ export function createSkillUse(pool: pg.Pool, journal: Journal): SkillUse {
           chars += skill.text.length;
         }
         await client.query('COMMIT');
-        return { ...byPerson, node: forWork, stops: stopsOf(own).map(({ row, state, source }) => ({ skillId: row.skillId, state, source })), chars };
+        return { named: said, ...byPerson, node: forWork, stops, chars };
       } catch (err) {
         await client.query('ROLLBACK').catch(() => undefined);
         throw err;
@@ -261,7 +321,7 @@ export function createSkillUse(pool: pg.Pool, journal: Journal): SkillUse {
       if (!isUuid(viewer.id) || ids.length === 0) return out;
       const master = await isMaster(pool, viewer.id);
       const r = await pool.query<{ messageId: string; skillId: string; version: number; how: SkillWay; title: string | null; open: boolean | null; gone: boolean; secret: boolean | null }>(
-        `SELECT a."messageId", a."skillId", a."version", a."how", t."title", ${opens('t', '$1', '$2')} AS "open",
+        `SELECT a."messageId", a."skillId", a."version", CASE WHEN a."named" THEN 'named' ELSE a."how" END AS "how", t."title", ${opens('t', '$1', '$2')} AS "open",
                 (t."id" IS NULL OR (t."deletedAt" IS NOT NULL AND (t."authorId" = $1 OR t."visibility" <> 'hidden'))) AS "gone",
                 (t."visibility" = 'hidden' OR t."system") AS "secret"
            FROM "answer_skill" a JOIN "chat_message" m ON m."id" = a."messageId" JOIN "chat" c ON c."id" = m."chatId" JOIN "thing" ct ON ct."id" = c."id"
