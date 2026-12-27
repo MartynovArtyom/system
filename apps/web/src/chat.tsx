@@ -750,10 +750,17 @@ function ChatPane({
   const visible = useVisible();
   const { conns, reload: reloadConns } = useConnections();
   const [chat, setChatLocal] = useState<Chat | null>(null);
+  const chatNow = useRef(chat);
+  const chatTurn = useRef({ asked: 0, applied: 0 });
+  /** Показать чат. Спрошенный раньше последней перемены (сменили модель, перечитали позже) устарел: false. */
   const applyChat = useCallback(
-    (c: Chat) => {
+    (c: Chat, turn = ++chatTurn.current.asked): boolean => {
+      if (turn < chatTurn.current.applied) return false;
+      chatTurn.current.applied = turn;
+      chatNow.current = c;
       setChatLocal(c);
       setChat(c);
+      return true;
     },
     [setChat],
   );
@@ -903,7 +910,19 @@ function ChatPane({
     [id, patch],
   );
 
-  const rereadChat = useCallback((): Promise<void> => getChat(id).then(applyChat, (err: unknown) => void signedOut(err)), [id, applyChat]);
+  const rereadChat = useCallback(async (): Promise<void> => {
+    const { signal } = alive.current;
+    try {
+      // Пока читали, чат сменили на экране: прочитанное устарело, читаем ещё раз.
+      for (let done = false; !done && !signal.aborted; ) {
+        const turn = ++chatTurn.current.asked;
+        const fresh = await getChat(id);
+        done = signal.aborted || applyChat(fresh, turn);
+      }
+    } catch (err) {
+      signedOut(err);
+    }
+  }, [id, applyChat]);
   /** Скилл могли закрыть, пока писался ответ: причина над полем берётся у сервера заново. */
   const stopsKnown = useRef(false);
   stopsKnown.current = chat?.skillStops !== undefined;
@@ -1644,7 +1663,7 @@ function ChatPane({
           setOpen={setPickerOpen}
           onChat={(c) => {
             // В ответе на смену модели причин остановки нет: прежние остаются.
-            applyChat({ ...chat, ...c });
+            applyChat({ ...chatNow.current, ...c });
             setSendError(null);
             setBanner(null);
           }}
