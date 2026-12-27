@@ -5804,6 +5804,29 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
 
     const once = (rule: string, bad: string): AnswerCheck => ({ text }) => (text.includes(bad) ? [{ rule, tell: `Do not write ${bad}.` }] : []);
 
+    it('пока ответ на переделке, участник чата видит «Пишет…»: ни черновика, ни пометки «проверяется»; её видит только спросивший (6.49, Т05.53, Т07.44)', async () => {
+      await start({ answerChecks: [once('no-foo', 'foo')] });
+      const chatId = await claudeChat();
+      const [read, messages] = [store.getChat.bind(store), store.readMessages.bind(store)];
+      store.transcriptOpen = async (_a, ids) => new Set(ids);
+      store.getChat = (_a, id) => read(ALICE_ACTOR, id);
+      store.readMessages = (_a, id, q) => messages(ALICE_ACTOR, id, q);
+      type Seen = ListedMessage & { checking: boolean };
+      const agentAt = async (who: string) => must(((await (await get(who, `/api/chats/${chatId}/messages`)).json()) as { messages: Seen[] }).messages.find((m) => m.role === 'agent'));
+      const during: Seen[] = [];
+      models.scripts = [
+        answer('foo'),
+        async () => {
+          during.push(await agentAt(BOB), await agentAt(ALICE));
+          return { chunks: ['хорошо'], end: DONE };
+        },
+      ];
+      await put(chatId, 'x', []);
+      expect(during.map((m) => [m.status, m.checking])).toEqual([['streaming', false], ['streaming', true]]);
+      expect(JSON.stringify(during[0])).not.toContain('foo');
+      expect(textOf((await agentAt(BOB)).parts)).toBe('хорошо');
+    });
+
     it('другая проверка встаёт в тот же возврат (6.8); без нарушений лишних запросов нет', async () => {
       await start({ answerChecks: [once('no-foo', 'foo')] });
       const chatId = await claudeChat();

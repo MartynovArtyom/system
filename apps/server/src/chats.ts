@@ -105,7 +105,7 @@ import { ownSkillsJson, sendOwnSkills } from './skills.js';
 import { badFileCall, FILE_TOOLS, NOT_TEXT, parseFileCall, readSpan, READ_FILE, READ_FILE_TOOL, SEARCH_FILE, SEARCH_FILE_TOOL } from './file-tools.js';
 import { TEXTUAL } from './file-type.js';
 import { CODE_TOOL, CODE_UNAVAILABLE, FILE_IN_CODE, NO_MORE_RUNS, ONE_RUN_PER_TURN, RUN_CODE, RUN_CODE_TOOL, runCode, type CodeToolDeps } from './code-tool.js';
-import { ALREADY_DONE, alreadyDone, brokenRules, readingCheck, REDO_MAX, redoNote, retryable, retryNote, retryTarget, SHOW_DRAFTS, shownRules, toBeChecked, callsIn, type AnswerCheck, type Attempt, type MadeCall, type Violation } from './redo.js';
+import { ALREADY_DONE, alreadyDone, readingCheck, retryable, retryNote, retryTarget, reviewAnswer, SHOW_DRAFTS, shownRules, toBeChecked, callsIn, type AnswerCheck, type Attempt, type MadeCall } from './redo.js';
 import { RateLimiter, RULES, type RateRule } from './rate-limit.js';
 
 export const AGENTS_API = '/api/agents';
@@ -1853,43 +1853,44 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   async function redo(run: Run, usage: Usage | undefined, cut: MessageCut | null): Promise<AsyncIterable<ModelEvent> | null> {
     await keepRead(run);
     const draft = run.text.slice(run.roundStart);
-    const broken: Violation[] = [];
-    for (const check of [readingCheck, ...(options.answerChecks ?? [])]) broken.push(...(await check({ text: draft, tasks: run.tasks, reading: run.reading, fileChars: run.fileChars, calls: run.calls })));
+    let closed: SpendGate | null = null;
+    const review = await reviewAnswer({
+      answer: { text: draft, tasks: run.tasks, reading: run.reading, fileChars: run.fileChars, calls: run.calls },
+      checks: [readingCheck, ...(options.answerChecks ?? [])],
+      request: run.request,
+      tools: run.tools,
+      redone: run.redone,
+      cutByLength: cut === 'length',
+      mayRedo: async () => {
+        if (run.status !== 'streaming') return false;
+        await recordRound(run, usage);
+        const gate = await models().spend(run.owner, run.target, new Date(now()));
+        if (!gateOpen(gate)) closed = gate;
+        return closed === null;
+      },
+    });
     if (run.status !== 'streaming') return null;
-    if (broken.length === 0) {
+    if (review.verdict === 'accepted') {
       await keepClosed(run);
       return null;
     }
-    const rules = brokenRules(broken);
-    // Оборвался по длине — повтор, скорее всего, оборвётся там же (#322, 7982513781).
-    if (run.redone >= REDO_MAX || cut === 'length') {
-      run.notAccepted = rules;
-      return null;
-    }
-    await recordRound(run, usage);
-    const gate = await models().spend(run.owner, run.target, new Date(now()));
-    if (run.status !== 'streaming') return null;
-    if (!gateOpen(gate)) {
+    if (review.verdict === 'not-accepted') {
+      run.notAccepted = review.rules;
       // Денег на переделку нет: ответ остаётся, но не принят.
-      run.notAccepted = rules;
-      await tellLimit(run.owner, run.target, gate);
+      if (closed !== null) await tellLimit(run.owner, run.target, closed);
       return null;
     }
     run.redone += 1;
     run.requests += 1;
     run.round = 1;
-    run.draft = { text: draft, rules };
+    run.draft = { text: draft, rules: review.rules };
     replaceText(run, '');
     run.usage = undefined;
     run.cut = null;
     run.finalParts = undefined;
     run.tasks.unread.clear();
     run.tasks.unopened = null;
-    run.request = {
-      ...run.request,
-      messages: [...run.request.messages, ...(draft === '' ? [] : [{ role: 'agent' as const, parts: partsOf(draft) }]), { role: 'person', parts: [{ type: 'text', text: redoNote(broken) }] }],
-      ...(run.tools ? { tools: run.tools } : {}),
-    };
+    run.request = review.request;
     return ask(run);
   }
 
