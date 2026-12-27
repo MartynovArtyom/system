@@ -8043,6 +8043,72 @@ test('Т07.35, Т07.39: «снять» отключает скилл челов�
   });
 });
 
+// Кто скиллом пользуется (6.71, #459; случаи — #508, 8071054859): признаки, которым нужен агент. Остальное — stage5/roles.spec.ts.
+/** Пометка «обновлён» у скилла и число уведомлений о его правке: уведомление пишется вместе с правкой. */
+async function toldAbout(page: Page, id: string): Promise<{ mark: boolean | undefined; notices: number }> {
+  const [card, events] = [await browserFetch(page, `${SKILLS_API}/${id}`), await browserFetch(page, `${NOTIFICATIONS_API}?kind=system&limit=100`)];
+  expect([card.status, events.status], 'скилл или уведомления не читаются').toEqual([200, 200]);
+  const { notifications } = parse<{ notifications: Array<{ code?: string; params?: { thing?: { id?: string } } }> }>(events);
+  return { mark: parse<{ updated?: boolean }>(card).updated, notices: notifications.filter((e) => e.code === 'skill.updated' && e.params?.thing?.id === id).length };
+}
+
+test('Т10.43, Т10.19: уведомление о правке скилла приходит тому, у кого он включён «в этом агенте», кто назвал его у сообщения и кому его взял агент; выключил или снял в этом чате до правки — уведомления нет', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ master, asker, askerId }) => {
+    const [here, named, taken, hereOff, takenOff] = [await makeSkill(master), await makeSkill(master), await makeSkill(master), await makeSkill(master), await makeSkill(master)];
+    const all = [here, named, taken, hereOff, takenOff];
+    for (const skill of all) await skillAccess(master, skill, askerId, 'PUT');
+    const chatId = await createChatApi(asker);
+    const inChat = (skill: SkillCard) => `${chatSkillsApi(chatId)}/${skill.id}`;
+
+    const { reply } = await askSkilled(asker, chatId, `возьми ${rand()}`, [takeSkill(taken.id), takeSkill(takenOff.id)]);
+    expect(reply.skillsUsed?.map((s) => [s.id, s.how]).sort(), 'подготовка: агент взял не оба скилла').toEqual([[taken.id, 'chosen'], [takenOff.id, 'chosen']].sort());
+    const since = stubA.completions().length;
+    const sent = await browserFetch(asker, `${CHATS_API}/${chatId}/messages`, { method: 'POST', ...json({ text: `с названным ${rand()}`, skills: [named.id] }) });
+    expect(sent.status, `сообщение со скиллом не отправлено (${sent.text.slice(0, 200)})`).toBe(202);
+    const withNamed = (await answered(asker, chatId, parse<Sent>(sent).agent.id, since, [])).reply as SkillReply;
+    expect(withNamed.skillsUsed?.map((s) => [s.id, s.how]), 'подготовка: названный скилл не стоит под ответом').toEqual([[named.id, 'named']]);
+    for (const skill of [here, hereOff]) await setSkill(asker, inChat(skill), 'PUT');
+    await setSkill(asker, inChat(hereOff), 'DELETE');
+    await setSkill(asker, `${inChat(takenOff)}/off`, 'PUT');
+
+    for (const skill of all) await rewriteSkill(master, skill, `Поправлено ${rand()}`);
+    for (const [what, skill, notices] of [
+      ['включён «в этом агенте»', here, 1],
+      ['назван у сообщения', named, 1],
+      ['взял агент', taken, 1],
+      ['«в этом агенте» выключен до правки', hereOff, 0],
+      ['взятый агентом снят в этом чате', takenOff, 0],
+    ] as const) expect(await toldAbout(asker, skill.id), what).toEqual({ mark: true, notices });
+  });
+});
+
+test('Т10.43, Т13.23: в общем чате скилл взял агент для ответа одному — уведомление о правке только ему, у соседа по чату одна пометка; то, что скилл прочёл агент, пометку спросившему не снимает', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ master, asker, askerId }) => {
+    const peer = await rolePerson(browser);
+    try {
+      const peerId = await idOf(peer.page);
+      const skill = await makeSkill(master);
+      for (const id of [askerId, peerId]) await skillAccess(master, skill, id, 'PUT');
+      const chatId = await createChatApi(asker);
+      const { confirm } = needsConfirm(await giveAccess(asker, chatId, peerId), 'hidden', 'поделиться');
+      expect((await giveAccess(asker, chatId, peerId, { confirm })).status, 'подготовка: чат коллеге не открыт').toBe(204);
+      const { id, results } = await askSkilled(asker, chatId, `возьми ${rand()}`, [takeSkill(skill.id)]);
+      expect(results[0], 'подготовка: агент скилл не взял').toContain(skill.text);
+      expect((await readAllMessages(peer.page, chatId)).some((m) => m.id === id), 'подготовка: ответа у соседа нет').toBe(true);
+
+      const edited = await rewriteSkill(master, skill, `Поправлено ${rand()}`);
+      expect(await toldAbout(asker, skill.id), 'спросивший').toEqual({ mark: true, notices: 1 });
+      expect(await toldAbout(peer.page, skill.id), 'сосед по чату').toEqual({ mark: true, notices: 0 });
+      expect((await askSkilled(asker, chatId, `ещё раз ${rand()}`, [takeSkill(skill.id)])).results[0], 'агент взял не новую версию').toContain(edited.text);
+      expect((await toldAbout(asker, skill.id)).mark, 'агент прочёл скилл, и пометка пропала').toBe(true);
+    } finally {
+      await peer.context.close();
+    }
+  });
+});
+
 test('Т07.14, Т07.38, Т07.36: включённый человеком скилл ему закрыли — агент отвечает, но ничего не меняет, причина названа у чата и у ответа; сняли скилл в этом чате — работа идёт', async ({ browser, page }) => {
   test.setTimeout(150_000);
   await withAsker(page, browser, async ({ master, asker, askerId }) => {
@@ -10396,4 +10462,306 @@ test('Т05.45: «Стоп» останавливает ответ — ждавш
   expect(sent, 'после «Стоп» ждавшее сообщение не ушло').toBeTruthy();
   await expect(page.getByTestId('chat-waiting'), 'ушедшее сообщение всё ещё показано ждущим').toHaveCount(0, { timeout: 15_000 });
   await expect(messageById(page, sent!.id), 'ушедшее сообщение не встало в ленту').toBeVisible({ timeout: 15_000 });
+});
+
+// --- Архив чата, сервер (карточка 6.118, #555) ---
+// Договор — #553, 8077941611 (разделы 3 и 4) с ответами #555, 8078043610; случаи — 8077999016; «да» на 1–11 — 8078011992, решения по 4 и 12–15 —
+// 8078064552 (решение координатора, не слова владельца), строки Т05.03 и Т05.60. Удалить своё сообщение (Т05.22), «Принять», процессы и
+// сборка в архивном чате — в их карточках: в main их ещё нет. Архив и отправка в один миг — тест разработчика. Пометка «6.118».
+
+const archiveApi = (chatId: string) => `${CHATS_API}/${chatId}/archive`;
+const ARCHIVED = { status: 409, error: 'archived' };
+type ArchivableChat = ListedChat & { archived?: boolean };
+
+const putArchived = (page: Page, chatId: string, archived: boolean) => browserFetch(page, archiveApi(chatId), { method: 'PUT', ...json({ archived }) });
+
+/** Убрать чат в архив или вернуть. */
+async function setArchived(page: Page, chatId: string, archived: boolean): Promise<void> {
+  const res = await putArchived(page, chatId, archived);
+  const what = archived ? 'чат не убран в архив' : 'чат не возвращён из архива';
+  expect(res.status, `${what} (${res.text.slice(0, 200)})`).toBe(200);
+  expect(parse(res), what).toEqual({ archived });
+}
+
+/** Чаты человека: обычный список или архив. */
+async function chatsIn(page: Page, archive: boolean): Promise<ArchivableChat[]> {
+  const res = await browserFetch(page, `${CHATS_API}?limit=100${archive ? '&archived=1' : ''}`);
+  expect(res.status, `${archive ? 'архив' : 'список'} чатов не читается (${res.text.slice(0, 200)})`).toBe(200);
+  return listOf<ArchivableChat>(res);
+}
+
+const canSendIn = async (page: Page, chatId: string) => parse<{ canSend?: boolean }>(await messagesPage(page, chatId, 'limit=50')).canSend;
+
+test('Т05.03: чат убрали в архив — в обычном списке его нет, в архиве есть, читается целиком; вернули — наоборот; повтор ничего не меняет и второй записи в журнале не даёт, названия личного чата в записи нет; чат уведомлений в архив не уходит', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ master, asker, askerId }) => {
+    const m = rand();
+    const [chatId, other] = [await createChatApi(asker), await createChatApi(asker)];
+    await sendForId(asker, chatId, `В архив ${m}`);
+    await sendForId(asker, other, `Остаётся ${rand()}`);
+    const named = await browserFetch(asker, sharedThing(chatId), { method: 'PATCH', ...json({ title: `Личное ${m}` }) });
+    expect(named.status, `подготовка: чат не назван (${named.text.slice(0, 200)})`).toBe(200);
+    const feed = await feedOf(asker, chatId);
+    /** Где стоят оба чата и что о них сказано. */
+    const places = async () => {
+      const of = (list: ArchivableChat[]) => list.filter((c) => [chatId, other].includes(c.id)).map((c) => [c.id === chatId ? 'первый' : 'второй', c.archived]).sort();
+      return { list: of(await chatsIn(asker, false)), archive: of(await chatsIn(asker, true)) };
+    };
+    const outside = { list: [['второй', false], ['первый', false]], archive: [] };
+    expect(await places(), 'до архива чаты стоят не в обычном списке').toEqual(outside);
+
+    for (const [archived, action, place] of [
+      [true, 'chat.archived', { list: [['второй', false]], archive: [['первый', true]] }],
+      [false, 'chat.unarchived', outside],
+    ] as const) {
+      const seen = await seenOf(master, action);
+      await setArchived(asker, chatId, archived);
+      expect(await places(), `${action}: чаты стоят не там`).toEqual(place);
+      expect(((await getChat(asker, chatId)) as ArchivableChat).archived, `${action}: по прямому адресу сказано не то`).toBe(archived);
+      expect(await canSendIn(asker, chatId), `${action}: хозяину не то сказано о праве писать`).toBe(!archived);
+      expect(await feedOf(asker, chatId), `${action}: переписка не прежняя`).toEqual(feed);
+
+      const entry = await oneNewEntry(master, action, chatId, seen, `${action}, первый раз`);
+      expect(JSON.stringify(entry).includes(askerId), `${action}: в журнале не сказано, кто`).toBe(true);
+      expect(JSON.stringify(entry).includes(m), `${action}: Мастеру видно название или слова личного чата`).toBe(false);
+      await setArchived(asker, chatId, archived);
+      expect(await places(), `${action}: повтор что-то изменил`).toEqual(place);
+      // Запись появляется не сразу: ждём столько, сколько заведомо хватило первой.
+      await master.waitForTimeout(2_000);
+      expect((await journalOf(master, action)).entries.filter((e) => !seen.has(e.id) && e.object?.id === chatId), `${action}: повтор записан в журнал`).toEqual([]);
+    }
+
+    const { chatId: notices } = await noticeHome(asker);
+    expect(await refusal(putArchived(asker, notices, true)), 'чат уведомлений убран в архив').toEqual({ status: 409, error: 'system-agent' });
+    expect((await noticeHome(asker)).chatId, 'чат уведомлений пропал').toBe(notices);
+    expect((await chatsIn(asker, true)).map((c) => c.id), 'чат уведомлений стоит в архиве').not.toContain(notices);
+  });
+});
+
+test('Т05.60, Т05.03: в чат из архива не написать, план, модель и скиллы не сменить, файл не загрузить, на предложение не ответить — отказ, всё прежнее, модель не зовётся; имя и «прочитано» работают; вернули — всё на месте, и разговор идёт дальше', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const { chatId, book, answer } = await notAcceptedIn(page, m);
+  const [skill, second] = [await makeSkill(page), await makeSkill(page)];
+  const inChat = (s: SkillCard) => `${chatSkillsApi(chatId)}/${s.id}`;
+  await setSkill(page, inChat(skill), 'PUT');
+  /** Всё, что чат должен сохранить; можно ли попробовать непринятый ответ ещё раз — отдельно: в архиве нельзя. */
+  const retry = async () => (await replyOf(page, chatId, answer.id)).canRetry;
+  const kept = async () => {
+    const { connectionId, model } = await getChat(page, chatId);
+    const feed = (await feedOf(page, chatId)).map((x) => ({ ...x, canRetry: undefined }));
+    return { connectionId, model, feed, task: await readTask(page, chatId), skills: await skillList(page, chatSkillsApi(chatId)) };
+  };
+  const before = await kept();
+
+  const asking = await createChatApi(page);
+  const thing = await createThingApi(page, `Вещь архива ${m}`);
+  const category = await newCategoryApi(page);
+  await askTool(page, asking, 'change_thing', { id: thing, add_category_ids: [category], visibility: 'hidden' });
+  const proposal = await openProposal(page, asking, thing);
+  const place = await placeNow(page, thing);
+
+  await setArchived(page, chatId, true);
+  await setArchived(page, asking, true);
+  const since = stubA.completions().length;
+  const tries: Array<[string, () => Promise<BrowserResponse>]> = [
+    ['сообщение', () => sendWithinLimit(page, chatId, `в архив ${m}`)],
+    ['сообщение с «ждать»', () => sendWaiting(page, chatId, `подожду ${m}`)],
+    ['«изменить и попробовать ещё раз»', () => sendInstead(page, chatId, answer.id, `иначе ${m}`, [book])],
+    ['правка плана', () => patchTask(page, chatId, before.task.version, [{ op: 'set', path: '', deliverable: `иначе ${m}` }])],
+    ['модель чата', () => putChatModel(page, chatId, conn.id, GPT_STUB)],
+    ['ещё один скилл в чате', () => browserFetch(page, inChat(second), { method: 'PUT' })],
+    ['снять скилл чата', () => browserFetch(page, inChat(skill), { method: 'DELETE' })],
+    ['загрузка файла', () => uploadFile(page, chatId, `Поздний ${m}.txt`, Buffer.from(m))],
+    ['«да» на предложение', () => answerProposal(page, asking, proposal.id, 'yes')],
+    ['«нет» на предложение', () => answerProposal(page, asking, proposal.id, 'no')],
+  ];
+  for (const [what, act] of tries) expect(await refusal(act()), `архив: ${what}`).toEqual(ARCHIVED);
+  expect(await kept(), 'после отказов в чате что-то изменилось').toEqual(before);
+  expect(await retry(), 'в архиве непринятый ответ предлагают попробовать ещё раз').toBe(false);
+  expect(await waitingIn(page, chatId), 'после отказа сообщение осталось ждать').toEqual([]);
+  expect((await proposalsOf(page, asking)).map((p) => p.state), 'после отказа предложение не открыто').toEqual(['open']);
+  expect(await placeNow(page, thing), 'после отказа вещь изменилась').toEqual(place);
+  expect(answerCalls(stubA, since).length, 'отказанное дошло до модели').toBe(0);
+
+  const title = `Имя из архива ${m}`;
+  const named = await browserFetch(page, sharedThing(chatId), { method: 'PATCH', ...json({ title }) });
+  expect(named.status, `имя чата в архиве не меняется (${named.text.slice(0, 200)})`).toBe(200);
+  expect(((await getChat(page, chatId)) as ArchivableChat & { title?: string }).title, 'имя чата в архиве не то').toBe(title);
+  expect((await browserFetch(page, chatReadApi(chatId), { method: 'PUT', ...json({}) })).status, '«прочитано» в архиве не принято').toBe(200);
+
+  await setArchived(page, chatId, false);
+  await setArchived(page, asking, false);
+  expect(await kept(), 'чат вернули не прежним').toEqual(before);
+  expect(await retry(), 'чат вернули, а непринятый ответ нельзя попробовать ещё раз').toBe(true);
+  expect((await answerProposal(page, asking, proposal.id, 'no')).status, 'после возврата на предложение не ответить').toBe(200);
+  const next = `Продолжим ${m}`;
+  await sendForId(page, chatId, next);
+  const call = answerCalls(stubA, since)[0];
+  expect([firstRequest(m), next].map((words) => call?.raw.includes(words)), 'после возврата агент не видит прежнюю переписку или новое сообщение').toEqual([true, true]);
+});
+
+test('Т05.45, Т05.60: чат убрали в архив во время ответа — ответ дописан, ждущее стоит с причиной и не отправляется, снять его можно; вернули — само не уходит, а уходит перед следующим сообщением; «Стоп» в архиве работает', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  const chatId = await queueChat(page, browser);
+  const m = rand();
+  const [start, stuck, dropped, next] = [`начало ${m}`, `ждёт ${m}`, `передумал ${m}`, `следующее ${m}`];
+  const since = stubA.completions().length;
+  const id = await sendForIdNow(page, chatId, start);
+  const [stays, gone] = [await putWaiting(page, chatId, stuck), await putWaiting(page, chatId, dropped)];
+  await setArchived(page, chatId, true);
+  expect((await replyOf(page, chatId, id)).status, 'подготовка: ответ закончился раньше архива').toBe('streaming');
+
+  expect((await waitAgent(page, chatId, id)).status, 'ответ оборван архивом').toBe('done');
+  expect(textOf(await replyOf(page, chatId, id)), 'ответ дописан не до конца').toContain('слово 12');
+  await expect
+    .poll(async () => (await waitingIn(page, chatId)).map((w) => [w.id, w.problem ?? null]), { message: 'ждущие не стоят с причиной', timeout: 15_000 })
+    .toEqual([[stays, 'archived'], [gone, 'archived']]);
+  const back = await browserFetch(page, waitingApi(chatId, gone), { method: 'DELETE' });
+  expect(back.status, `«Не отправлять» в архиве не принято (${back.text.slice(0, 200)})`).toBe(200);
+  expect(parse(back), 'вернулось не то, что писал человек').toMatchObject({ text: dropped });
+  expect(await refusal(browserFetch(page, `${CHATS_API}/${chatId}/waiting/send`, { method: 'POST', ...json({}) })), 'ждущее отправлено из архива').toEqual(ARCHIVED);
+
+  await setArchived(page, chatId, false);
+  await page.waitForTimeout(3_000);
+  expect((await waitingIn(page, chatId)).map((w) => w.id), 'чат вернули — и ждущее ушло без человека').toEqual([stays]);
+  expect(answerCalls(stubA, since).length, 'модель звали не один раз').toBe(1);
+  expect((await sendWaiting(page, chatId, next)).status, 'после возврата сообщение не принято').toBe(202);
+  expect(saidBy(await feedAfterQueue(page, chatId)), 'ждавшее ушло не перед следующим').toEqual([start, 'agent', stuck, next, 'agent']);
+
+  const halted = await createChatApi(page);
+  const long = await sendForIdNow(page, halted, `остановлю ${m}`);
+  await setArchived(page, halted, true);
+  const stop = await browserFetch(page, chatStopApi(halted), { method: 'POST', ...json({}) });
+  expect({ status: stop.status, stopped: parse<{ stopped?: boolean }>(stop).stopped }, '«Стоп» в архиве не остановил ответ').toEqual({ status: 200, stopped: true });
+  expect((await waitAgent(page, halted, long)).status, 'ответ не остановлен').toBe('stopped');
+});
+
+test('Т05.60, Т07.49: чат убрали в архив посреди плана — начатый пункт закончен, следующий агент не берёт ни в архиве, ни сразу после возврата; человек написал — план идёт дальше', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  // Ответ идёт около двух секунд: чат успевают убрать.
+  const slow = 'gpt-stub-steps';
+  stubA.addModel(slow, { steps: 8 });
+  await masterWithKey(page, browser, slow);
+  const m = rand();
+  const chatId = await chatAwaitingOk(page, m);
+  const since = stubA.completions().length;
+  const id = await begin(page, chatId, `ок ${m}`, [[taskCall(...FIRST_DONE)]]);
+  await expect.poll(() => answerCalls(stubA, since).length, { message: 'подготовка: модель не получила результат вызовов', timeout: 10_000 }).toBe(2);
+  await setArchived(page, chatId, true);
+  expect((await replyOf(page, chatId, id)).status, 'подготовка: ответ закончился раньше архива').toBe('streaming');
+
+  const states = ['done', 'filling', 'filling'];
+  expect(went(await runFrom(page, chatId, id)), 'начатый ответ не закончен, или агент взял следующий пункт').toEqual([['done', false]]);
+  expect(await itemStates(page, chatId), 'пункты в архиве не те').toEqual(states);
+  await page.waitForTimeout(2_000);
+  await setArchived(page, chatId, false);
+  await page.waitForTimeout(3_000);
+  expect(answerCalls(stubA, since).length, 'агент взял следующий пункт без человека').toBe(2);
+  expect(await itemStates(page, chatId), 'после возврата пункты не те').toEqual(states);
+
+  const rest = await runFrom(page, chatId, await begin(page, chatId, 'дальше', [[taskCall(...doneItem(2))], [taskCall(...doneItem(3))]]));
+  expect(went(rest), 'после возврата агент не продолжил план').toEqual([['done', false], ['done', true]]);
+  expect(await itemStates(page, chatId), 'план не доделан').toEqual(['done', 'done', 'done']);
+});
+
+test('Т05.03, Т05.60: автор убрал открытый другим чат — он в архиве и у коллеги, открытая страница узнала сама, переписка и файл читаются; убрать и вернуть может только автор; доступ, видимость, раскрытие ответа в архиве работают', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    stubA.addModel(GPT_STUB);
+    const chatId = await commonChat(master, author, connId, peerId);
+    const bytes = Buffer.from(`Смета ${rand()}`);
+    const file = await uploadOk(author, chatId, `Смета ${rand()}.txt`, bytes);
+    expect((await browserFetch(author, '/api/files/origin', { method: 'POST', ...json({ ids: [file.id], answer: 'work' }) })).status, 'подготовка: ответ «рабочее» не принят').toBe(204);
+    await waitAgent(author, chatId, await sendWithFiles(author, chatId, `Вот смета ${rand()}`, [file.id]));
+    const told = await askAboutPayroll(author, chatId, await payroll(author));
+    // Ответ на вложенный файл коллеге закрыт, хотя сам файл из ленты он открывает: файл не разложен по категориям (5.41).
+    const shut = [false, true, true];
+    expect(await closedFor(peer, chatId, 'коллега'), 'подготовка: у коллеги закрыты не ответы по файлам').toEqual(shut);
+    expect((await browserFetch(peer, fileApi(file.id))).status, 'подготовка: коллега не открывает рабочий файл из ленты').toBe(200);
+    const feed = await feedOf(peer, chatId);
+    const seenBy = async (who: Page) => ((await getChat(who, chatId)) as ArchivableChat).archived;
+    const personal = await createChatApi(author);
+    const FORBIDDEN = { status: 403, error: 'forbidden' };
+    const onlyAuthor = async (when: string, now: boolean) => {
+      for (const [who, reader] of [['коллега', peer], ['Мастер', master]] as const) {
+        for (const to of [true, false]) {
+          expect(await refusal(putArchived(reader, chatId, to)), `${when}: ${who} ставит archived: ${to}`).toEqual(FORBIDDEN);
+          expect(await refusal(putArchived(reader, personal, to)), `${when}: ${who}, закрытый чат, archived: ${to}`).toEqual({ status: 404, error: 'not-found' });
+        }
+        expect(await seenBy(reader), `${when}: ${who} видит не то состояние`).toBe(now);
+      }
+    };
+    await onlyAuthor('до архива', false);
+
+    const open = await follow(peer, chatId, 'коллега');
+    for (const archived of [true, false]) {
+      const [news] = await Promise.all([open.next(), setArchived(author, chatId, archived)]);
+      expect(news.reload, `archived: ${archived}: открытой странице коллеги не сказано перечитать чат`).toBe(true);
+      expect(await seenBy(peer), `archived: ${archived}: коллега видит не то`).toBe(archived);
+    }
+    await setArchived(author, chatId, true);
+    await onlyAuthor('в архиве', true);
+    expect(await feedOf(peer, chatId), 'в архиве переписка у коллеги не прежняя').toEqual(feed);
+    for (const [who, reader] of [['автор', author], ['коллега', peer]] as const) {
+      expect((await browserFetch(reader, fileApi(file.id))).status, `${who}: файл чата в архиве не открывается`).toBe(200);
+      expect((await readContent(reader, file.id)).bytes.equals(bytes), `${who}: файл чата в архиве не скачивается`).toBe(true);
+    }
+
+    expect((await openAnswer(author, chatId, told.id, 'one')).status, 'ответ в архиве не раскрыт').toBe(200);
+    expect(await closedFor(peer, chatId, 'коллега'), 'раскрытый в архиве ответ коллеге закрыт').toEqual([false, true, false]);
+    expect((await browserFetch(author, answerOpenApi(chatId, told.id), { method: 'DELETE' })).status, 'ответ в архиве не закрыт обратно').toBe(200);
+    expect(await closedFor(peer, chatId, 'коллега'), 'закрытый обратно ответ коллеге открыт').toEqual(shut);
+
+    // Чат без закрытых ответов: добавить человека можно без вопроса о закрытом.
+    const plain = await commonChat(master, author, connId);
+    await setArchived(author, plain, true);
+    expect(await historyStatus(peer, plain), 'подготовка: коллега уже читает чат').toBe(404);
+    expect((await giveAccess(author, plain, peerId)).status, 'человек в чат из архива не добавлен').toBe(204);
+    expect([await historyStatus(peer, plain), ((await getChat(peer, plain)) as ArchivableChat).archived], 'добавленный не читает чат из архива').toEqual([200, true]);
+    expect((await browserFetch(author, `${sharedThing(plain)}/access/${peerId}`, { method: 'DELETE' })).status, 'доступ к чату из архива не забран').toBe(200);
+    expect(await historyStatus(peer, plain), 'доступ забрали, а чат из архива читается').toBe(404);
+    expect((await putVisibility(author, plain, 'personal')).status, 'чат из архива не сделан личным').toBe(200);
+    expect(await historyStatus(master, plain), 'личный чат из архива читает Мастер').toBe(404);
+    expect(((await getChat(author, plain)) as ArchivableChat).archived, 'смена видимости вернула чат из архива').toBe(true);
+  });
+});
+
+test('Т05.03: чат из архива остаётся в поиске и в памяти — у находок пометка «в архиве», вернули — пометки нет; агент в другом чате его находит и читает как прежде', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ asker }) => {
+    const [word, secret] = [`фламинго${rand()}`, `тайна${rand()}`];
+    const chatId = await createChatApi(asker);
+    await sendForId(asker, chatId, `Заметка ${secret} про ${word}`);
+    // Чат находится по названию, сообщение — по тексту: слово есть в обоих.
+    expect((await browserFetch(asker, sharedThing(chatId), { method: 'PATCH', ...json({ title: `Чат про ${word}` }) })).status, 'подготовка: чат не назван').toBe(200);
+    /** Что нашлось в базе от этого чата: он сам и его сообщения; о каждом — что сказано про архив. */
+    const found = async () => {
+      const items = (await inBase(asker, { q: word })).items as Array<{ id: string; chatId?: string; messageId?: string; archived?: boolean }>;
+      const own = items.filter((i) => i.id === chatId || i.chatId === chatId);
+      return own.map((i) => ({ what: i.id === chatId ? 'чат' : 'сообщение', id: i.messageId ?? i.id, archived: 'archived' in i ? i.archived : 'нет поля' }));
+    };
+    await expect.poll(async () => new Set((await found()).map((i) => i.what)), { message: 'подготовка: поиск не находит чат и его сообщение', timeout: 20_000 }).toEqual(new Set(['чат', 'сообщение']));
+    const before = await found();
+    expect(before.map((i) => i.archived), 'у обычного чата в поиске есть пометка архива').toEqual(before.map(() => 'нет поля'));
+    const record = { name: 'get_record', args: { id: `chat:${chatId}` } };
+    const read = async (what: string, archived: boolean) => {
+      const { call, answer } = await askInNewChat(asker, `Что известно про ${word}?`, record);
+      expect(indexLine(call, record.args.id), `${what}: агент не находит чат по слову`).toBeTruthy();
+      expect(answer, `${what}: агент не прочитал чат`).toContain(secret);
+      expect(answer.includes('Archived: yes'), `${what}: агенту о чате сказано не то`).toBe(archived);
+    };
+    await read('до архива', false);
+
+    await setArchived(asker, chatId, true);
+    const byId = <T extends { id: string }>(list: T[]) => [...list].sort((a, b) => a.id.localeCompare(b.id));
+    expect(byId(await found()), 'из архива нашлось не то, или у находки нет пометки').toEqual(byId(before.map((i) => ({ ...i, archived: true }))));
+    await read('в архиве', true);
+
+    await setArchived(asker, chatId, false);
+    expect(byId(await found()), 'чат вернули, а в поиске не как прежде').toEqual(byId(before));
+    await read('вернули', false);
+  });
 });

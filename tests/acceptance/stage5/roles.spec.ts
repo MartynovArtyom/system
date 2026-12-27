@@ -1395,6 +1395,16 @@ async function sharedSkill(cast: Cast, body: Record<string, unknown> = {}): Prom
   return skill;
 }
 
+/** Человек отметил скилл «всегда»: он им пользуется (Т10.43). Отметка живёт, пока человек её не снял. */
+const useAlways = async (page: Page, id: string) => expect((await browserFetch(page, `${skillApi(id)}/always`, { method: 'PUT' })).status, 'скилл не отмечен «всегда»').toBe(200);
+
+/** Снять все отметки «всегда»: иначе они действуют на запросы этого человека в других тестах. */
+async function dropAlways(page: Page): Promise<void> {
+  const res = await browserFetch(page, `${SKILLS_API}/always`);
+  expect(res.status, 'отметки «всегда» не читаются').toBe(200);
+  for (const { key } of parse<{ items: Array<{ key: string }> }>(res).items) expect((await browserFetch(page, `${SKILLS_API}/always/${key}`, { method: 'DELETE' })).status, 'отметка «всегда» не снята').toBe(200);
+}
+
 const updatesAbout = async (page: Page, id: string) => (await eventsOf(page)).filter((e) => e.code === 'skill.updated' && (e.params?.thing as { id?: string } | undefined)?.id === id);
 
 test('Т10.20, Т10.42, Т09.72: каждая правка скилла — версия; откат одним запросом возвращает прежний текст новой версией, имя остаётся нынешним, история цела; откат от прежнего номера — 409, скилл прежний', async ({ browser, page }) => {
@@ -1494,7 +1504,7 @@ test('Т10.41, Т10.39: откат ограничен теми же версия
   });
 });
 
-test('Т10.19, Т10.31: человек открывал скилл, автор его поправил — у человека пометка «обновлён» и видно, кто и что изменил; посмотрел — пометки нет; кто скилл не открывал и кто правил сам — без пометки', async ({ browser, page }) => {
+test('Т10.19, Т10.31: автор поправил скилл — у того, кому он открыт, пометка «обновлён», открывал он его или нет, и видно, кто и что изменил; посмотрел — пометки нет; кто правил сам — без пометки', async ({ browser, page }) => {
   await withCast(browser, page, async (cast) => {
     const { master, person } = cast;
     const masterId = await idOf(master);
@@ -1506,7 +1516,7 @@ test('Т10.19, Т10.31: человек открывал скилл, автор �
       return card.updated;
     };
     await editSkill(master, skill.id, { text: 'строка\nпока не открывал' });
-    expect(await mark(person), 'скилл, который человек не открывал, помечен «обновлён»').toBe(false);
+    expect(await mark(person), 'скилл открыт человеку, он его не открывал — пометки нет').toBe(true);
 
     await markSeen(master, skill.id);
     await markSeen(person, skill.id);
@@ -1525,26 +1535,124 @@ test('Т10.19, Т10.31: человек открывал скилл, автор �
   });
 });
 
-test('Т14.06, Т10.43: об обновлении скилла уведомление приходит тому, кто его открывал, — одно на несколько правок за час; правившему, не открывавшему и тому, у кого доступ забрали, — нет', async ({ browser, page }) => {
+test('Т14.06, Т10.43: об обновлении скилла уведомление приходит тому, кто им пользуется, — одно на несколько правок за час; правившему, тому, кто только открывал почитать, и тому, у кого доступ забрали, — нет', async ({ browser, page }) => {
   await withCast(browser, page, async (cast) => {
     const { master, person, peer } = cast;
     const peerId = await idOf(peer);
     const skill = await sharedSkill(cast);
-    const unread = await sharedSkill(cast);
+    const readOnly = await sharedSkill(cast);
     await shareWith(master, skill, peerId);
-    for (const who of [person, peer, master]) await markSeen(who, skill.id);
+    // «Пользуется» здесь — отметка «всегда»; остальные признаки — в новых тестах «6.71». Мастер — автор: о чужой правке узнал бы и без отметки.
+    for (const who of [person, peer]) await useAlways(who, skill.id);
+    await markSeen(master, skill.id);
+    await markSeen(person, readOnly.id);
     expect((await browserFetch(master, `${accessApi(skill.id)}/${peerId}`, { method: 'DELETE' })).status, 'доступ не забран').toBe(204);
-    await editSkill(master, unread.id, { text: 'правка неоткрытого' });
+    await editSkill(master, readOnly.id, { text: 'правка только прочитанного' });
     await editSkill(master, skill.id, { text: 'правка раз' });
     await editSkill(master, skill.id, { text: 'правка два' });
+    for (const who of [person, peer]) await dropAlways(who);
 
     await expect.poll(async () => (await updatesAbout(person, skill.id)).length, { message: 'уведомления об обновлении нет', timeout: 15_000 }).toBeGreaterThan(0);
     const got = await updatesAbout(person, skill.id);
     expect(got.length, 'на две правки подряд не одно уведомление').toBe(1);
     expect(got[0]!.params, 'в уведомлении не скилл и не тот, кто правил').toMatchObject({ thing: { id: skill.id, kind: 'skill', title: skill.title }, by: { id: await idOf(master) } });
-    expect((await updatesAbout(person, unread.id)).length, 'уведомление о скилле, который человек не открывал').toBe(0);
+    expect((await updatesAbout(person, readOnly.id)).length, 'уведомление о скилле, который человек только открывал').toBe(0);
     expect((await updatesAbout(peer, skill.id)).length, 'уведомление тому, у кого доступ забрали').toBe(0);
     expect((await updatesAbout(master, skill.id)).length, 'уведомление о своей правке').toBe(0);
+  });
+});
+
+// Кому пометка и кому уведомление (6.71, #459; договор 8070918616, случаи — #508, 8071054859). Признаки «в этом агенте», «назван у сообщения»
+// и «брал агент» — в stage3/chat.spec.ts; срок 35 дней и час между уведомлениями — тесты разработчика. Уведомление пишется вместе с правкой:
+// нет его сразу после неё — не будет и потом.
+
+/** Пометка «обновлён» и версия, от которой показывать изменения; в списке и в самом скилле — одно и то же. */
+async function updateMark(page: Page, id: string): Promise<{ updated: boolean | undefined; from: number | null | undefined }> {
+  const listed = (await skillsOf(page)).find((s) => s.id === id) as VersionedSkill | undefined;
+  const card = (await skillOf(page, id)) as VersionedSkill;
+  expect(listed?.updated, 'пометка в списке и в скилле разная').toBe(card.updated);
+  return { updated: card.updated, from: card.seenRevision };
+}
+
+/** Что человек знает о правке: стоит ли пометка и сколько пришло уведомлений. */
+const knows = async (page: Page, id: string) => ({ mark: (await updateMark(page, id)).updated, notices: (await updatesAbout(page, id)).length });
+
+test('Т10.43, Т10.31, Т10.41: скилл открыли, человек его не смотрел — пометка только о правках после этого дня и отсчёт от версии, которую он застал; доступ забрали и вернули — о правках без него пометки нет', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person, personId } = cast;
+    const category = await newCategory(master, 'Обновлён');
+    const { id } = await newSkill(master, { text: 'первый', categoryIds: [category.id] });
+    const found = await editSkill(master, id, { text: 'второй' });
+    await shareWith(master, found, personId);
+    expect((await updateMark(person, id)).updated, 'пометка о правке до открытия').toBe(false);
+    await editSkill(master, id, { text: 'третий' });
+    expect(await updateMark(person, id), 'после правки нет пометки или отсчёт не от застанной версии').toEqual({ updated: true, from: found.revision });
+
+    expect((await browserFetch(master, `${accessApi(id)}/${personId}`, { method: 'DELETE' })).status, 'доступ не забран').toBe(204);
+    const without = await editSkill(master, id, { text: 'без него' });
+    await shareWith(master, found, personId);
+    expect((await updateMark(person, id)).updated, 'пометка о правке, сделанной без доступа').toBe(false);
+    await editSkill(master, id, { text: 'снова при нём' });
+    expect(await updateMark(person, id), 'после возврата новая правка без пометки или отсчёт не от возврата').toEqual({ updated: true, from: without.revision });
+  });
+});
+
+test('Т10.43: Мастер и чужой скилл, открытый ему по должности — ни пометки, ни уведомления; открывал сам или с ним поделились — пометка; пользуется — и уведомление; перестал пользоваться — пометка о той правке осталась', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person } = cast;
+    const masterId = await idOf(master);
+    const { categories: [category] } = await authorWith(cast, ['Чужие скиллы']);
+    const make = () => newSkill(person, { categoryIds: [category!.id] });
+    const [office, seen, shared, used, left] = [await make(), await make(), await make(), await make(), await make()];
+    await markSeen(master, seen.id);
+    await shareWith(person, shared, masterId);
+    try {
+      await useAlways(master, left.id);
+      await dropAlways(master);
+      await useAlways(master, used.id);
+      for (const skill of [office, seen, shared, used, left]) await editSkill(person, skill.id, { text: `правка ${rand()}` });
+    } finally {
+      await dropAlways(master);
+    }
+    for (const [what, skill, expected] of [
+      ['открыт только по должности', office, { mark: false, notices: 0 }],
+      ['открывал сам', seen, { mark: true, notices: 0 }],
+      ['поделились по имени', shared, { mark: true, notices: 0 }],
+      ['«всегда» в миг правки, потом выключен', used, { mark: true, notices: 1 }],
+      ['«всегда» выключен до правки', left, { mark: false, notices: 0 }],
+    ] as const) expect(await knows(master, skill.id), what).toEqual(expected);
+  });
+});
+
+test('Т10.43: скиллом пользуются, а доступ к нему забрали — о правках без доступа уведомления нет ни сразу, ни после возврата; следующая правка уведомление даёт, отметка «всегда» цела', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person, personId } = cast;
+    const skill = await sharedSkill(cast);
+    try {
+      await useAlways(person, skill.id);
+      expect((await browserFetch(master, `${accessApi(skill.id)}/${personId}`, { method: 'DELETE' })).status, 'доступ не забран').toBe(204);
+      await editSkill(master, skill.id, { text: 'правка без доступа' });
+      expectError(await browserFetch(person, skillApi(skill.id)), 404, 'not-found', 'скилл без доступа');
+      expect((await updatesAbout(person, skill.id)).length, 'уведомление о закрытом скилле').toBe(0);
+      await shareWith(master, skill, personId);
+      expect(await knows(person, skill.id), 'после возврата сообщено о правке без доступа').toEqual({ mark: false, notices: 0 });
+      await editSkill(master, skill.id, { text: 'правка после возврата' });
+      expect(await knows(person, skill.id), 'после возврата о новой правке не сообщено').toEqual({ mark: true, notices: 1 });
+    } finally {
+      await dropAlways(person);
+    }
+  });
+});
+
+// Решение координатора 25.12 (#459, 8070970327), не слова владельца.
+test('Т10.43: чужой скилл поправил Мастер — автору пришло уведомление, кто правил, и стоит пометка, хотя сам он скиллом не пользуется', async ({ browser, page }) => {
+  await withCast(browser, page, async (cast) => {
+    const { master, person } = cast;
+    const { categories: [category] } = await authorWith(cast, ['Правка Мастера']);
+    const skill = await newSkill(person, { categoryIds: [category!.id] });
+    await editSkill(master, skill.id, { text: 'поправил Мастер' });
+    expect(await knows(person, skill.id), 'автору о чужой правке не сообщено').toEqual({ mark: true, notices: 1 });
+    expect((await updatesAbout(person, skill.id))[0]!.params, 'в уведомлении не тот, кто правил').toMatchObject({ thing: { id: skill.id }, by: { id: await idOf(master) } });
   });
 });
 
