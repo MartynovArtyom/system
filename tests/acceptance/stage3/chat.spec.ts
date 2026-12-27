@@ -10765,3 +10765,151 @@ test('Т05.03: чат из архива остаётся в поиске и в �
     await read('вернули', false);
   });
 });
+
+// --- Экран: кнопка «Скиллы» в чате и в окне нового чата (карточка 6.65, #370) ---
+// Тесты экранов — карточка 6.75 (#470), случаи — 8069397923, «да» тимлида с дополнением к тесту 4 — 8069407381. Сервер — 6.61
+// (тесты выше: `withAsker`, `makeSkill`, `setSkill`, `askSkilled`). Место кнопки — решение координатора (#370, 7995324579). Метки —
+// #370, 8069834283: `chat-skills` (`data-count`), `chat-skills-dialog`, `chat-skills-item` (`data-id`, `data-state`, `data-source`),
+// `chat-skills-words`, `skill-finder-search`, `skill-found`, `skill-found-card`, `skill-found-add`, `chat-create-skills`. Пометка «6.65».
+
+const CHAT_SKILLS_TEXTS = {
+  count: (n: number) => `Skills: ${n}`,
+  about: 'Only your requests use these skills. Others in the chat do not see this list.',
+  words: (n: number) => `Words added to each of your requests here: ${n}.`,
+} as const;
+const skillItem = (page: Page, id: string) => page.locator(`[data-testid="chat-skills-item"][data-id="${id}"]`);
+/** Чат спросившего с одним ответом, открытый на экране. */
+async function skilledChatOnScreen(asker: Page): Promise<string> {
+  const chatId = await createChatApi(asker);
+  await askSkilled(asker, chatId, `вопрос ${rand()}`);
+  await openFeed(asker, chatId, 'спросивший');
+  return chatId;
+}
+/** Открыть окно «Скиллы» у скрепки. */
+async function openChatSkills(page: Page, count: number): Promise<void> {
+  const button = page.getByTestId('chat-skills');
+  await expect(button, 'у скрепки нет кнопки «Скиллы» с числом действующих').toHaveAttribute('data-count', String(count), { timeout: 15_000 });
+  await button.click();
+  await expect(page.getByTestId('chat-skills-dialog'), 'окно «Скиллы» не открылось').toBeVisible();
+}
+/** В поиске окна найти скилл по имени и раскрыть его. */
+async function findSkill(page: Page, skill: SkillCard): Promise<Locator> {
+  await page.getByTestId('skill-finder-search').fill(skill.title);
+  const found = page.locator(`[data-testid="skill-found"][data-id="${skill.id}"]`);
+  await expect(found, 'поиск не нашёл открытый скилл').toBeVisible({ timeout: 15_000 });
+  await found.getByRole('button').first().click();
+  await expect(found.getByTestId('skill-found-card'), 'скилл в поиске не раскрылся').toBeVisible({ timeout: 15_000 });
+  return found;
+}
+
+test('Т07.56, Т10.06: кнопка «Скиллы» у скрепки — число действующих; в окне свои скиллы с тем, откуда они, сумма слов и подпись, что действуют только на свои запросы', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ asker }) => {
+    const [always, here] = [await makeSkill(asker, { visibility: 'personal' }), await makeSkill(asker, { visibility: 'personal' })];
+    await setSkill(asker, alwaysApi(always.id), 'PUT');
+    const chatId = await createChatApi(asker);
+    await setSkill(asker, `${chatSkillsApi(chatId)}/${here.id}`, 'PUT');
+    const words = parse<{ words: number }>(await browserFetch(asker, chatSkillsApi(chatId))).words;
+    await askSkilled(asker, chatId, `вопрос ${rand()}`);
+    await openFeed(asker, chatId, 'спросивший');
+
+    await expect(asker.getByTestId('chat-skills'), 'кнопка не называет число действующих').toHaveAccessibleName(CHAT_SKILLS_TEXTS.count(2), { timeout: 15_000 });
+    await openChatSkills(asker, 2);
+    for (const [s, source] of [[always, 'always'], [here, 'here']] as const) {
+      await expect(skillItem(asker, s.id), `${source}: скилла нет в списке или не сказано, откуда он`).toHaveAttribute('data-source', source);
+      await expect(skillItem(asker, s.id)).toHaveAttribute('data-state', 'on');
+      await expect(skillItem(asker, s.id)).toContainText(s.title);
+    }
+    await expect(asker.getByTestId('chat-skills-words'), 'не видна сумма слов на запрос').toHaveAttribute('data-words', String(words));
+    await expect(asker.getByTestId('chat-skills-words')).toHaveText(CHAT_SKILLS_TEXTS.words(words));
+    await expect(asker.getByTestId('chat-skills-dialog'), 'нет подписи, что скиллы действуют только на свои запросы').toContainText(CHAT_SKILLS_TEXTS.about);
+  });
+});
+
+test('Т07.56, Т10.06: «Добавить» в окне «Скиллы» — поиск находит открытый скилл, перед включением видны его слова; включил — он в списке и идёт в запрос; включённый поиск больше не предлагает', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ asker }) => {
+    const skill = await makeSkill(asker, { visibility: 'personal' });
+    const chatId = await skilledChatOnScreen(asker);
+    await openChatSkills(asker, 0);
+    const found = await findSkill(asker, skill);
+    await expect(found.getByTestId('skill-always-words'), 'перед включением не видны слова скилла').toBeVisible();
+    expect(await skillList(asker, chatSkillsApi(chatId)), 'скилл включён до нажатия').toEqual([]);
+    await found.getByTestId('skill-found-add').click();
+
+    await expect(skillItem(asker, skill.id), 'включённого скилла нет в списке').toHaveAttribute('data-source', 'here', { timeout: 15_000 });
+    await expect(asker.locator(`[data-testid="skill-found"][data-id="${skill.id}"]`), 'включённый скилл всё ещё предложен в поиске').toHaveCount(0);
+    await asker.getByTestId('skill-finder-search').fill(skill.title);
+    await expect(skillItem(asker, skill.id), 'список пропал после нового поиска').toBeVisible();
+    await expect(asker.locator(`[data-testid="skill-found"][data-id="${skill.id}"]`), 'поиск снова предлагает включённый скилл').toHaveCount(0);
+    expect(timesIn((await askSkilled(asker, chatId, `со скиллом ${rand()}`)).first, skill.text), 'включённый скилл не идёт в запрос').toBe(1);
+  });
+});
+
+test('Т07.56, Т07.35: в окне «Скиллы» «Снять в этом чате» — скилл остаётся в списке снятым и в запрос не идёт; «Вернуть» — снова идёт', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ asker }) => {
+    const skill = await makeSkill(asker, { visibility: 'personal' });
+    const chatId = await createChatApi(asker);
+    await setSkill(asker, `${chatSkillsApi(chatId)}/${skill.id}`, 'PUT');
+    await askSkilled(asker, chatId, `вопрос ${rand()}`);
+    await openFeed(asker, chatId, 'спросивший');
+    await openChatSkills(asker, 1);
+    const item = skillItem(asker, skill.id);
+    await item.getByTestId('chat-skill-remove').click();
+    await expect(item, 'снятый скилл пропал из списка или не назван снятым').toHaveAttribute('data-state', 'off', { timeout: 15_000 });
+    await expect(item.getByTestId('chat-skill-return'), 'у снятого нет «Вернуть»').toBeVisible();
+    expect(timesIn((await askSkilled(asker, chatId, `снят ${rand()}`)).first, skill.text), 'снятый скилл идёт в запрос').toBe(0);
+
+    await item.getByTestId('chat-skill-return').click();
+    await expect(item, 'после «Вернуть» скилл не включён').toHaveAttribute('data-state', 'on', { timeout: 15_000 });
+    expect(timesIn((await askSkilled(asker, chatId, `вернул ${rand()}`)).first, skill.text), 'возвращённый скилл не идёт в запрос').toBe(1);
+  });
+});
+
+test('Т07.56: в чужом чате, где человек не пишет, кнопки «Скиллы» нет, и включённое автором ему не открыто', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ master, asker }) => {
+    const skill = await makeSkill(asker, { visibility: 'personal' });
+    const chatId = await createChatApi(asker);
+    await setSkill(asker, `${chatSkillsApi(chatId)}/${skill.id}`, 'PUT');
+    await askSkilled(asker, chatId, `вопрос ${rand()}`);
+    const said = needsConfirm(await putVisibility(asker, chatId, 'hidden'), 'hidden', 'подготовка: открыть чат');
+    expect((await putVisibility(asker, chatId, 'hidden', { confirm: said.confirm })).status, 'подготовка: чат не открыт').toBe(200);
+    await openFeed(asker, chatId, 'автор');
+    await expect(asker.getByTestId('chat-skills'), 'у автора нет кнопки «Скиллы»').toHaveAttribute('data-count', '1', { timeout: 15_000 });
+
+    await openFeed(master, chatId, 'Мастер');
+    await expect(master.getByTestId('chat-attach-input'), 'Мастеру в чужом чате дано поле ввода').toHaveCount(0);
+    await expect(master.getByTestId('chat-skills'), 'в чужом чате есть кнопка «Скиллы»').toHaveCount(0);
+    // Список скиллов в чате у каждого свой (сервер 6.61): другому отдаётся его собственный, без скиллов автора.
+    const theirs = await browserFetch(master, chatSkillsApi(chatId));
+    expect(theirs.status, 'подготовка: свой список скиллов в чужом чате не прочитан').toBe(200);
+    expect(theirs.text.includes(skill.id) || theirs.text.includes(skill.title), 'другому отдан скилл автора').toBe(false);
+    expect((await master.content()).includes(skill.title), 'имя скилла автора видно другому').toBe(false);
+  });
+});
+
+test('Т10.06, Т07.56: в окне нового чата выбрал скилл — чат создан, скилл в нём включён и идёт в запрос', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ asker }) => {
+    const skill = await makeSkill(asker, { visibility: 'personal' });
+    await asker.goto(CABINET_COMP);
+    await asker.getByTestId('comp-new-chat').click();
+    const pick = asker.getByTestId('chat-create-skills');
+    await expect(pick, 'в окне нового чата нет кнопки «Скиллы»').toBeVisible({ timeout: 15_000 });
+    await pick.click();
+    const found = await findSkill(asker, skill);
+    await found.getByTestId('skill-found-add').click();
+    await expect(pick, 'выбранный скилл не посчитан').toHaveAttribute('data-count', '1', { timeout: 15_000 });
+    await asker.getByTestId('chat-create-submit').click();
+
+    const chat = asker.getByTestId('chat-page');
+    await expect(chat, 'после «Создать» не открылся чат').toBeVisible({ timeout: 15_000 });
+    const chatId = (await chat.getAttribute('data-chat-id')) ?? '';
+    await expect.poll(async () => (await skillList(asker, chatSkillsApi(chatId))).map((s) => [s.id, s.source, s.state]), { message: 'в новом чате скилл не включён', timeout: 15_000 }).toEqual([[skill.id, 'here', 'on']]);
+    await expect(asker.getByTestId('chat-skills'), 'у скрепки нового чата не посчитан скилл').toHaveAttribute('data-count', '1', { timeout: 15_000 });
+    await expect(asker.getByTestId('chat-skills-missed'), 'сказано, что скилл не включён').toHaveCount(0);
+    expect(timesIn((await askSkilled(asker, chatId, `в новом чате ${rand()}`)).first, skill.text), 'выбранный при создании скилл не идёт в запрос').toBe(1);
+  });
+});
