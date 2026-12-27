@@ -879,6 +879,69 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
     for (const p of [{ ...parts[0], extra: 1 }, { type: 'skill', skillId: 'x', title: 'Имя' }, { type: 'skill', skillId: bob.id, title: '' }]) expect(await chats.appendMessage(alice, c.value.id, { role: 'person', parts: [p] })).toEqual({ ok: false, error: 'bad-parts' });
   });
 
+  it('архив (6.118, Т05.03): список, запись закрыта под замком чата, начатый ответ допишется, ждущие стоят; журнал без названия', async () => {
+    const c = await chats.createChat(alice, { title: TITLE_MARKER });
+    if (!c.ok) throw new Error(c.error);
+    const chatId = c.value.id;
+    const parts = [{ type: 'text', text: 'вопрос' }];
+    const stream = { role: 'agent', status: 'streaming', parts: [] };
+    await chats.appendMessage(alice, chatId, { role: 'person', parts });
+    const answer = await chats.appendMessage(alice, chatId, stream);
+    if (!answer.ok) throw new Error(answer.error);
+    const kept = await chats.addWaiting(alice, chatId, parts);
+    if (!kept.ok) throw new Error(kept.error);
+    const inList = async (archived?: boolean) => ((r) => (r.ok ? r.value.chats.some((x) => x.id === chatId) : r.error))(await chats.listChats(alice, { limit: 100, ...(archived === undefined ? {} : { archived }) }));
+    journal.records.length = 0;
+    expect([await inList(), await inList(true), await chats.isArchived(alice, chatId)]).toEqual([true, false, false]);
+    for (const who of [bob, master]) expect(await chats.setArchived(who, chatId, true)).toEqual({ ok: false, error: 'not-found' });
+    for (const id of ['не-uuid', randomUUID()]) expect(await chats.setArchived(alice, id, true)).toEqual({ ok: false, error: 'not-found' });
+    expect(await chats.setArchived(alice, chatId, true)).toEqual({ ok: true, value: { archived: true } });
+    expect(await chats.setArchived(alice, chatId, true)).toEqual({ ok: true, value: { archived: true } });
+    expect([await inList(), await inList(true), await chats.isArchived(alice, chatId), await chats.isArchived(bob, chatId)]).toEqual([false, true, true, false]);
+    expect(await chats.getChat(alice, chatId)).toMatchObject({ ok: true, value: { archived: true, title: TITLE_MARKER } });
+    expect(await chats.closedView(alice, chatId)).toMatchObject({ archived: true });
+
+    const no = { ok: false, error: 'archived' };
+    expect(await chats.appendMessage(alice, chatId, { role: 'person', parts })).toEqual(no);
+    expect(await chats.appendMessage(alice, chatId, { ...stream, continued: true })).toEqual(no);
+    expect(await chats.addWaiting(alice, chatId, parts)).toEqual(no);
+    expect(await chats.sendWaiting(alice, chatId, { ids: [kept.value.id], agent: stream })).toEqual(no);
+    expect(await chats.replaceLast(alice, chatId, { answerId: answer.value.id, edited: false, person: { role: 'person', parts }, agent: stream })).toEqual(no);
+    expect(await chats.setChatModel(alice, chatId, null)).toEqual(no);
+    // Начатый ответ допишется; ответ на записанное сообщение — тоже начатый.
+    expect(await chats.updateMessage(alice, answer.value.id, { status: 'done', parts })).toMatchObject({ ok: true });
+    expect(await chats.appendMessage(alice, chatId, stream)).toMatchObject({ ok: true });
+    expect(await chats.readMessages(alice, chatId)).toMatchObject({ ok: true });
+    // Ждущее стоит с причиной и само не уходит ни сейчас, ни после возврата; снять его можно.
+    const mine = async () => (await chats.waitingPeople()).filter((w) => w.chatId === chatId);
+    expect([await mine(), await chats.listWaiting(alice, chatId)]).toMatchObject([[], { ok: true, value: [{ id: kept.value.id, problem: 'archived' }] }]);
+    expect(await chats.setArchived(alice, chatId, false)).toEqual({ ok: true, value: { archived: false } });
+    expect(await chats.setArchived(alice, chatId, false)).toEqual({ ok: true, value: { archived: false } });
+    expect([await mine(), await inList(), await inList(true)]).toEqual([[], true, false]);
+    expect(await chats.getChat(alice, chatId)).toMatchObject({ ok: true, value: expect.not.objectContaining({ archived: true }) });
+    expect(await chats.sendWaiting(alice, chatId, { ids: [kept.value.id], person: { role: 'person', parts }, agent: stream })).toMatchObject({ ok: true });
+    const by = { person: { id: alice.id, label: alice.email }, object: { type: 'thing', id: chatId }, place: { chatId } };
+    expect(journal.records.filter((e) => e.action.includes('archived'))).toEqual([{ action: 'chat.archived', ...by }, { action: 'chat.unarchived', ...by }]);
+    expect(JSON.stringify(journal.records)).not.toContain(TITLE_MARKER);
+
+    // Чужой открытый — нельзя, но видно, что есть.
+    const open = await chats.createChat(alice, { personal: false, title: 'Открытый для архива' });
+    if (!open.ok) throw new Error(open.error);
+    expect(await chats.setArchived(master, open.value.id, true)).toEqual({ ok: false, error: 'forbidden' });
+  });
+
+  it('архив и отправка разом (6.118): сообщение либо записано до архива, либо отказано', async () => {
+    const c = await chats.createChat(alice);
+    if (!c.ok) throw new Error(c.error);
+    const parts = [{ type: 'text', text: 'x' }];
+    for (let i = 0; i < 10; i += 1) {
+      const [said] = await Promise.all([chats.appendMessage(alice, c.value.id, { role: 'person', parts }), chats.setArchived(alice, c.value.id, true)]);
+      if (!said.ok) expect(said.error).toBe('archived');
+      expect(await chats.appendMessage(alice, c.value.id, { role: 'person', parts })).toEqual({ ok: false, error: 'archived' });
+      await chats.setArchived(alice, c.value.id, false);
+    }
+  });
+
   it('ждущие сообщения (6.63, Т05.45): до ухода их нет в чате и чужому не видно; уходят разом с теми же id; пределы; в личном — шифротекст', async () => {
     const c = await chats.createChat(alice);
     if (!c.ok) throw new Error(c.error);

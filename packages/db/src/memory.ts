@@ -233,11 +233,11 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     actor: JournalActor,
     chatId: string,
     lock = false,
-  ): Promise<{ id: string; ownerId: string; personal: boolean; plainTitle: string; titleSealed: Buffer | null } | null> {
+  ): Promise<{ id: string; ownerId: string; personal: boolean; plainTitle: string; titleSealed: Buffer | null; archived: boolean } | null> {
     if (!isUuid(chatId) || !isUuid(actor.id)) return null;
     const master = await isMaster(q, actor.id);
-    const r = await q.query<{ id: string; ownerId: string; personal: boolean; plainTitle: string; titleSealed: Buffer | null }>(
-      `SELECT c."id", c."ownerId", c."personal", t."title" AS "plainTitle", c."titleSealed"
+    const r = await q.query<{ id: string; ownerId: string; personal: boolean; plainTitle: string; titleSealed: Buffer | null; archived: boolean }>(
+      `SELECT c."id", c."ownerId", c."personal", t."title" AS "plainTitle", c."titleSealed", c."archivedAt" IS NOT NULL AS "archived"
          FROM "chat" c JOIN "thing" t ON t."id" = c."id"
         WHERE c."id" = $1 AND NOT t."system" AND ${opens('t', '$2', '$3')}${lock ? ' FOR UPDATE OF c' : ''}`,
       [chatId, actor.id, master],
@@ -616,7 +616,8 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
           const row = found !== null && holdsShut(found, shut) ? null : found;
           const summary = row ? await summaryText(row) : null;
           const title = await chatTitle(chat);
-          const head = `Title: ${title}\n${summary !== null ? 'Kind: chat summary\nSummary:' : 'Kind: chat\nLast messages:'}\n`;
+          // Архивный чат агент помнит, но знает, что он в архиве (6.118, Т05.03).
+          const head = `Title: ${title}\n${chat.archived ? 'Archived: yes\n' : ''}${summary !== null ? 'Kind: chat summary\nSummary:' : 'Kind: chat\nLast messages:'}\n`;
           const text = summary ?? (row ? '' : await lastMessages(chat, MEMORY_LIMITS.recordMax - [...head].length, [...(shut?.keys() ?? [])]));
           if (text !== '') record = { ref: `chat:${chat.id}`, title, text: [...(head + text)].slice(0, MEMORY_LIMITS.recordMax).join('') };
         } catch (err) {

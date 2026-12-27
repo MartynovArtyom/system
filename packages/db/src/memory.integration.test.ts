@@ -226,6 +226,16 @@ describe.skipIf(url === '')('память чата на настоящих Postg
     expect(bobs.some((r) => r === `thing:${own}` || r.startsWith('chat:'))).toBe(false);
   });
 
+  it('чат в архиве (6.118): агент его помнит и видит пометку; вернули — пометки нет', async () => {
+    const read = async () => (await memory.readRecord({ actor: alice, agentId, chatId: personal }, `chat:${other}`))?.text.split('\n').slice(0, 3);
+    const before = await read();
+    await admin.query('UPDATE "chat" SET "archivedAt" = now() WHERE "id" = $1', [other]);
+    expect((await memory.indexCandidates(alice, { exceptChatId: personal })).some((c) => c.ref === `chat:${other}`)).toBe(true);
+    expect(await read()).toEqual([before?.[0], 'Archived: yes', 'Kind: chat summary']);
+    await admin.query('UPDATE "chat" SET "archivedAt" = NULL WHERE "id" = $1', [other]);
+    expect(await read()).toEqual(before);
+  });
+
   it('get_record из своего личного чата: своё отдаётся, чужое и несуществующее — одинаково null; каждый вызов в журнале memory.read без содержания', async () => {
     const own = await thing(alice, 'Список поставщиков', 'personal');
     const bobs = await thing(bob, 'Тайный план', 'hidden');

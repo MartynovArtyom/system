@@ -449,6 +449,8 @@ const dict = {
   'field.task': { en: 'Task', uk: 'Задача' },
   'field.places': { en: 'Changed places', uk: 'Змінені місця' },
   'action.chat.model-changed': { en: 'Chat model changed', uk: 'Модель чату змінено' },
+  'action.chat.archived': { en: 'Chat archived', uk: 'Чат перенесено в архів' },
+  'action.chat.unarchived': { en: 'Chat returned from the archive', uk: 'Чат повернуто з архіву' },
   'action.chat.opened': { en: 'Someone else’s chat opened', uk: 'Відкрито чужий чат' },
   'action.agent.changed': { en: 'Agent changed', uk: 'Агента змінено' },
   // Обращение модели к инструменту «достать запись» (3.13, Т07.03): ссылка на запись и итог, без содержания.

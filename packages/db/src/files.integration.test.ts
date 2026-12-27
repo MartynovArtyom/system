@@ -234,6 +234,10 @@ describe.skipIf(url === '')('файлы на настоящих PostgreSQL и Op
     for (const who of [bob, master]) expect(await files.beginUpload(who, shared, 'x')).toEqual({ ok: false, error: 'not-found' });
     expect(await files.beginUpload(alice, 'не-uuid', 'x')).toEqual({ ok: false, error: 'not-found' });
     expect(await files.beginUpload(alice, shared, 'a/b')).toEqual({ ok: false, error: 'bad-name' });
+    // В архивный чат новый файл не положить (6.118).
+    await admin.query('UPDATE "chat" SET "archivedAt" = now() WHERE "id" = $1', [shared]);
+    expect(await files.beginUpload(alice, shared, 'a.txt')).toEqual({ ok: false, error: 'archived' });
+    await admin.query('UPDATE "chat" SET "archivedAt" = NULL WHERE "id" = $1', [shared]);
   });
 
   it('чат уведомлений файлов не принимает: files-not-here до приёма байтов; чужому он — not-found', async () => {

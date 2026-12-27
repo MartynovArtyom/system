@@ -113,7 +113,7 @@ export interface FileText {
   readonly why: NoTextReason | null;
 }
 
-export type FileError = 'answered' | 'not-found' | 'forbidden' | 'bad-name' | 'no-space' | 'files-not-here' | 'upload-forbidden' | 'bad-visibility' | 'bad-category';
+export type FileError = 'answered' | 'not-found' | 'forbidden' | 'bad-name' | 'no-space' | 'files-not-here' | 'archived' | 'upload-forbidden' | 'bad-visibility' | 'bad-category';
 export type FileResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: FileError };
 
 /** Ответ агента, под которым стоит его готовый файл (6.67). */
@@ -124,7 +124,7 @@ export interface AnswerPlace {
 
 export interface Files {
   /**
-   * Можно ли грузить в этот чат (пишет владелец; чужой и несуществующий — not-found; чат уведомлений — files-not-here)
+   * Можно ли грузить в этот чат (пишет владелец; чужой и несуществующий — not-found; чат уведомлений — files-not-here, в архиве — archived)
    * и чем шифровать. Личный чат при
    * запертом хранилище — ошибки шва 2.4 ещё до приёма байтов.
    */
@@ -303,10 +303,10 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
   }
 
   /** Чат, в который человек пишет: только свой (как сообщения, 3.1). */
-  async function ownChat(q: pg.Pool | pg.PoolClient, actor: JournalActor, chatId: string, lock = false): Promise<{ id: string; personal: boolean; system: boolean } | null> {
+  async function ownChat(q: pg.Pool | pg.PoolClient, actor: JournalActor, chatId: string, lock = false): Promise<{ id: string; personal: boolean; system: boolean; archived: boolean } | null> {
     if (!isUuid(chatId) || !isUuid(actor.id)) return null;
-    const r = await q.query<{ id: string; personal: boolean; system: boolean }>(
-      `SELECT c."id", c."personal", t."system" FROM "chat" c JOIN "thing" t ON t."id" = c."id"
+    const r = await q.query<{ id: string; personal: boolean; system: boolean; archived: boolean }>(
+      `SELECT c."id", c."personal", t."system", c."archivedAt" IS NOT NULL AS "archived" FROM "chat" c JOIN "thing" t ON t."id" = c."id"
         WHERE c."id" = $1 AND c."ownerId" = $2 AND t."deletedAt" IS NULL${lock ? ' FOR SHARE OF c, t' : ''}`,
       [chatId, actor.id],
     );
@@ -466,6 +466,8 @@ export function createFiles(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       const chat = await ownChat(pool, actor, chatId);
       if (!chat) return { ok: false, error: 'not-found' };
       if (chat.system) return { ok: false, error: 'files-not-here' };
+      // Начатую загрузку архив не обрывает (6.118).
+      if (chat.archived) return { ok: false, error: 'archived' };
       const name = cleanFileName(rawName);
       if (name === null) return { ok: false, error: 'bad-name' };
       const id = randomUUID();
