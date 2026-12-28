@@ -203,6 +203,9 @@ test('Т04.32: новый человек без своего языка выбр
   });
   try {
     await first.page.goto(HOME);
+    // Страница приходит с сервера на языке встречи, а выбор со входа применяет сам экран, когда нарисуется: ждём этого (карточка 6.133).
+    await expect(first.page.getByTestId('lang-uk'), 'главный экран после входа не нарисован').toBeVisible();
+    await expect.poll(() => lang(first.page), { message: 'главный экран после входа с выбором UK: язык страницы не стал uk' }).toBe('uk');
     await expectLanguage(first.page, 'uk', 'главный экран после входа с выбором UK');
   } finally {
     await first.close();
@@ -236,6 +239,8 @@ test('Т04.32: у человека сохранён EN, на входе выбр
   });
   try {
     await again.page.goto(HOME);
+    // Язык проверяем на нарисованном экране: до этого выбор со входа ещё не мог ничего изменить.
+    await expect(again.page.getByTestId('lang-uk'), 'главный экран после входа не нарисован').toBeVisible();
     await expectLanguage(again.page, 'en', 'главный экран у человека с сохранённым EN после выбора UK на входе');
   } finally {
     await again.close();
