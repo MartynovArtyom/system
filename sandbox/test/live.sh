@@ -6,7 +6,6 @@ set -Eeuo pipefail
 cd "$(dirname "$0")/../.."
 export SYSTEM_VERSION="${1:?полный хеш}"
 sandbox=docker-compose.sandbox.yml
-[[ -f "$sandbox" ]] || sandbox=sandbox/test/docker-compose.sandbox.yml
 [[ -z "$(docker volume ls --quiet --filter name=^system_)" ]] || { echo 'проект system здесь уже есть, его данные не трогаю' >&2; exit 1; }
 site() { docker compose --project-name system --project-directory . --file docker-compose.yml "$@"; }
 full() { site --file "$sandbox" "$@"; }
@@ -34,6 +33,8 @@ smoke
 expect 'песочницы нет' unavailable "$(run_code | xargs)"
 
 bash ops/server/sandbox-check.sh "$SYSTEM_VERSION"
+# Пропуск замера кончается кодом 0: без новой отметки ни одной проверки не было.
+[[ -s "${SANDBOX_MARK:-/etc/system/sandbox-ok}" ]] || { echo 'НЕ ПРОШЛО: замер пропущен' >&2; exit 1; }
 
 # Как в deploy.sh: сайт отдельно, песочница после него.
 full up --detach --no-build --remove-orphans $(site config --services)
