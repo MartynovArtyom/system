@@ -6,8 +6,8 @@
 # Робот слияния и сторож смотрят на одну задачу с именем «ci» — итоговую: она зелёная, только если зелёные все
 # части и каждый приёмочный тест из полного списка попал ровно в одну из них (.github/scripts/ci-gate.mjs).
 # Новая часть добавляется в needs у «ci» и в PARTS в ci-gate.mjs; без этого падают тесты робота.
-# Фильтры частей дополняют друг друга («X» и «всё, кроме X») или делят полный список (--shard), поэтому новый
-# файл тестов сам попадает в acceptance, а новый модульный — в checks.
+# Фильтры частей дополняют друг друга («X» и «всё, кроме X») или делят полный список (ci-chat-part.mjs), поэтому новый
+# файл тестов сам попадает в acceptance, а новый модульный — в checks. Тесты с пометкой @sandbox выполняет часть sandbox.
 # Карточка 0.8 (#114): PR, который меняет только тексты .md из docs/decisions/ или docs/reports/ (ни путь, ни имя
 # файла не встречаются в коде и тестах — .github/scripts/ci-scope.mjs), идёт коротким путём: поиск ключей, без сборки.
 # Части при этом пропущены, а «ci» есть и зелёная только по итогу scope.
@@ -65,6 +65,7 @@ jobs:
       contents: read
     outputs:
       all: ${{ steps.list.outputs.all }}
+      sandbox: ${{ steps.list.outputs.sandbox }}
     # Настоящий PostgreSQL для интеграционных тестов шва к базе (карточка 1.1, п. 6): тот же образ по digest,
     # что сервис db в docker-compose.yml. Только на этой одноразовой машине и только на 127.0.0.1; пароля нет
     # (trust), чтобы в репозитории не было ни одного пароля, даже тестового.
@@ -169,8 +170,8 @@ jobs:
       - name: Обход экранов
         run: pnpm exec vitest run apps/web/src/crawl.test.ts -t '^(?!.*плитки full)'
 
-  # Приёмка этапа 3 — один длинный файл: делится по тестам на шесть установок (карточки 0.17, #422, и 0.21, #478). Исполнитель один, поэтому
-  # внутри части тесты идут по порядку файла и не мешают друг другу на общей установке.
+  # Приёмка этапа 3 — один длинный файл: делится по тестам на семь установок (карточки 0.17, #422; 0.21, #478; 0.25, #557). Исполнитель один,
+  # поэтому внутри части тесты идут по порядку файла и не мешают друг другу на общей установке. Какие тесты в какой части — ci-chat-part.mjs.
   chat-1:
     name: chat-1
     needs: scope
@@ -197,10 +198,14 @@ jobs:
         uses: ./.github/actions/system
         with:
           up: 'true'
+      - name: Какие тесты в этой части
+        run: |
+          pnpm exec playwright test tests/acceptance/stage3/ --list --reporter=json > "$RUNNER_TEMP/list.json"
+          node .github/scripts/ci-chat-part.mjs 1 "$RUNNER_TEMP/list.json" > "$RUNNER_TEMP/part.txt"
       - name: Приёмочные тесты
         env:
           PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/report.json
-        run: pnpm exec playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=1/6 --reporter=list,json
+        run: pnpm exec playwright test tests/acceptance/stage3/ --test-list "$RUNNER_TEMP/part.txt" --workers=1 --reporter=list,json
       - name: Что выполнено
         id: tests
         run: node .github/scripts/ci-tests.mjs ran "$RUNNER_TEMP/report.json"
@@ -234,10 +239,14 @@ jobs:
         uses: ./.github/actions/system
         with:
           up: 'true'
+      - name: Какие тесты в этой части
+        run: |
+          pnpm exec playwright test tests/acceptance/stage3/ --list --reporter=json > "$RUNNER_TEMP/list.json"
+          node .github/scripts/ci-chat-part.mjs 2 "$RUNNER_TEMP/list.json" > "$RUNNER_TEMP/part.txt"
       - name: Приёмочные тесты
         env:
           PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/report.json
-        run: pnpm exec playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=2/6 --reporter=list,json
+        run: pnpm exec playwright test tests/acceptance/stage3/ --test-list "$RUNNER_TEMP/part.txt" --workers=1 --reporter=list,json
       - name: Что выполнено
         id: tests
         run: node .github/scripts/ci-tests.mjs ran "$RUNNER_TEMP/report.json"
@@ -271,10 +280,14 @@ jobs:
         uses: ./.github/actions/system
         with:
           up: 'true'
+      - name: Какие тесты в этой части
+        run: |
+          pnpm exec playwright test tests/acceptance/stage3/ --list --reporter=json > "$RUNNER_TEMP/list.json"
+          node .github/scripts/ci-chat-part.mjs 3 "$RUNNER_TEMP/list.json" > "$RUNNER_TEMP/part.txt"
       - name: Приёмочные тесты
         env:
           PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/report.json
-        run: pnpm exec playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=3/6 --reporter=list,json
+        run: pnpm exec playwright test tests/acceptance/stage3/ --test-list "$RUNNER_TEMP/part.txt" --workers=1 --reporter=list,json
       - name: Что выполнено
         id: tests
         run: node .github/scripts/ci-tests.mjs ran "$RUNNER_TEMP/report.json"
@@ -308,10 +321,14 @@ jobs:
         uses: ./.github/actions/system
         with:
           up: 'true'
+      - name: Какие тесты в этой части
+        run: |
+          pnpm exec playwright test tests/acceptance/stage3/ --list --reporter=json > "$RUNNER_TEMP/list.json"
+          node .github/scripts/ci-chat-part.mjs 4 "$RUNNER_TEMP/list.json" > "$RUNNER_TEMP/part.txt"
       - name: Приёмочные тесты
         env:
           PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/report.json
-        run: pnpm exec playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=4/6 --reporter=list,json
+        run: pnpm exec playwright test tests/acceptance/stage3/ --test-list "$RUNNER_TEMP/part.txt" --workers=1 --reporter=list,json
       - name: Что выполнено
         id: tests
         run: node .github/scripts/ci-tests.mjs ran "$RUNNER_TEMP/report.json"
@@ -345,10 +362,14 @@ jobs:
         uses: ./.github/actions/system
         with:
           up: 'true'
+      - name: Какие тесты в этой части
+        run: |
+          pnpm exec playwright test tests/acceptance/stage3/ --list --reporter=json > "$RUNNER_TEMP/list.json"
+          node .github/scripts/ci-chat-part.mjs 5 "$RUNNER_TEMP/list.json" > "$RUNNER_TEMP/part.txt"
       - name: Приёмочные тесты
         env:
           PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/report.json
-        run: pnpm exec playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=5/6 --reporter=list,json
+        run: pnpm exec playwright test tests/acceptance/stage3/ --test-list "$RUNNER_TEMP/part.txt" --workers=1 --reporter=list,json
       - name: Что выполнено
         id: tests
         run: node .github/scripts/ci-tests.mjs ran "$RUNNER_TEMP/report.json"
@@ -382,10 +403,55 @@ jobs:
         uses: ./.github/actions/system
         with:
           up: 'true'
+      - name: Какие тесты в этой части
+        run: |
+          pnpm exec playwright test tests/acceptance/stage3/ --list --reporter=json > "$RUNNER_TEMP/list.json"
+          node .github/scripts/ci-chat-part.mjs 6 "$RUNNER_TEMP/list.json" > "$RUNNER_TEMP/part.txt"
       - name: Приёмочные тесты
         env:
           PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/report.json
-        run: pnpm exec playwright test tests/acceptance/stage3/ --fully-parallel --workers=1 --shard=6/6 --reporter=list,json
+        run: pnpm exec playwright test tests/acceptance/stage3/ --test-list "$RUNNER_TEMP/part.txt" --workers=1 --reporter=list,json
+      - name: Что выполнено
+        id: tests
+        run: node .github/scripts/ci-tests.mjs ran "$RUNNER_TEMP/report.json"
+      - name: Журнал Системы при сбое
+        if: ${{ failure() }}
+        run: docker compose logs --no-color --tail 200
+
+  chat-7:
+    name: chat-7
+    needs: scope
+    if: ${{ needs.scope.outputs.full == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      ran: ${{ steps.tests.outputs.ran }}
+      skipped: ${{ steps.tests.outputs.skipped }}
+    env:
+      SYSTEM_VERSION: ${{ github.event.pull_request.head.sha }}
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_URL: http://127.0.0.1:3000
+    steps:
+      - name: Код PR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Подготовка, Система из образа PR
+        uses: ./.github/actions/system
+        with:
+          up: 'true'
+      - name: Какие тесты в этой части
+        run: |
+          pnpm exec playwright test tests/acceptance/stage3/ --list --reporter=json > "$RUNNER_TEMP/list.json"
+          node .github/scripts/ci-chat-part.mjs 7 "$RUNNER_TEMP/list.json" > "$RUNNER_TEMP/part.txt"
+      - name: Приёмочные тесты
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/report.json
+        run: pnpm exec playwright test tests/acceptance/stage3/ --test-list "$RUNNER_TEMP/part.txt" --workers=1 --reporter=list,json
       - name: Что выполнено
         id: tests
         run: node .github/scripts/ci-tests.mjs ran "$RUNNER_TEMP/report.json"
@@ -504,10 +570,11 @@ jobs:
         if: ${{ failure() }}
         run: docker compose logs --no-color --tail 200
 
-  # Песочница под настоящим gVisor (карточка 6.66, #384): образ, 24 проверки, Система с ней и без неё. Идёт, только если
-  # PR трогает то, от чего она зависит (ci-scope.mjs), иначе часть зелёная сразу; ci-gate.mjs сверяет, что она не
-  # промолчала. Ключ хранилища, версия gVisor и настройки Docker — те же, что на сервере. Настройки меняются только на
-  # этой одноразовой машине.
+  # Песочница под настоящим gVisor. Приёмочные тесты с пометкой @sandbox (карточка 0.26, #580) идут здесь в каждой полной
+  # проверке: в остальных частях песочницы нет, и там они пропущены. Долгий замер (карточка 6.66, #384: 24 проверки, Система
+  # с песочницей и без неё) — только если PR трогает то, от чего она зависит (ci-scope.mjs). ci-gate.mjs сверяет и то и
+  # другое. Ключ хранилища, версия gVisor и настройки Docker — те же, что на сервере. Настройки меняются только на этой
+  # одноразовой машине.
   sandbox:
     name: sandbox
     needs: scope
@@ -517,35 +584,57 @@ jobs:
     permissions:
       contents: read
     outputs:
-      ran: ${{ steps.live.outputs.ran }}
+      measured: ${{ steps.live.outputs.measured }}
+      ran: ${{ steps.tests.outputs.ran }}
+      skipped: ${{ steps.tests.outputs.skipped }}
+    env:
+      SYSTEM_VERSION: ${{ github.event.pull_request.head.sha }}
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_URL: http://127.0.0.1:3000
     steps:
       - name: Код PR
-        if: ${{ needs.scope.outputs.sandbox == 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-      # Читаем только хранилище gVisor: зеркало Ubuntu здесь не нужно, из-за него прогоны стояли (карточка 0.12).
-      - name: gVisor и настройки Docker, как на сервере
-        if: ${{ needs.scope.outputs.sandbox == 'true' }}
+      # Читаем только хранилище gVisor: зеркало Ubuntu здесь не нужно, из-за него прогоны стояли (карточка 0.12). От хранилища
+      # зависит каждый PR, поэтому три попытки и своя строка в журнале. Код 1 — ключ не тот (die): чужой он или адрес ответил
+      # пустым, видно только по ответу адреса. Подпись хранилища apt проверяет сам и отвечает тем же кодом 100, что и на сбой сети.
+      - name: gVisor из его хранилища
         run: |
-          sudo bash -c 'set -Eeuo pipefail
-            . ops/server/apt-lib.sh
-            gvisor_repo
-            apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/gvisor.list -o Dir::Etc::sourceparts=-
-            apt-get install -y -qq runsc
-            install -D -m 0644 ops/server/daemon.json /etc/docker/daemon.json
-            systemctl restart docker'
+          for n in 1 2 3; do
+            code=0
+            sudo timeout -k 10 120 bash -c 'set -Eeuo pipefail
+              . ops/server/apt-lib.sh
+              gvisor_repo
+              apt-get update -qq -o APT::Update::Error-Mode=any -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/gvisor.list -o Dir::Etc::sourceparts=-
+              apt-get install -y -qq runsc' > "$RUNNER_TEMP/gvisor.txt" 2>&1 || code=$?
+            cat "$RUNNER_TEMP/gvisor.txt"
+            (( code != 0 )) || exit 0
+            echo "::warning::gVisor не установился, попытка $n из 3, код $code"
+            (( n == 3 )) || sleep $(( n * 20 ))
+          done
+          if (( code == 1 )); then
+            echo '::error::КЛЮЧ ХРАНИЛИЩА GVISOR НЕ ТОТ: сначала посмотрите, что отдаёт адрес ключа'
+          elif grep -qE 'BADSIG|NO_PUBKEY|EXPKEYSIG|REVKEYSIG|is not signed' "$RUNNER_TEMP/gvisor.txt"; then
+            echo '::error::ПОДПИСЬ ХРАНИЛИЩА GVISOR НЕ СОШЛАСЬ: перезапуск не поможет'
+          else
+            echo '::error::ХРАНИЛИЩЕ GVISOR НЕДОСТУПНО: тесты не запускались, это не поломка кода. Перезапустите задачу sandbox'
+          fi
+          exit 1
+      - name: Настройки Docker, как на сервере
+        run: |
+          sudo install -D -m 0644 ops/server/daemon.json /etc/docker/daemon.json
+          sudo systemctl restart docker
           bash ops/server/runsc-check.sh
       # На машине GitHub Compose 2.38: он раскрывает env_file, и check-compose.sh видит не то, что на сервере.
       - name: Docker Compose той же линии, что на сервере
-        if: ${{ needs.scope.outputs.sandbox == 'true' }}
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/compose" https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-x86_64
           echo "cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359  $RUNNER_TEMP/compose" | sha256sum --check
           install -D -m 0755 "$RUNNER_TEMP/compose" "$HOME/.docker/cli-plugins/docker-compose"
           [[ "$(docker compose version --short)" == 5.8.1 ]]
-      - name: Образ Системы и файл пароля базы
+      - name: Образ Системы и файл пароля базы для замера
         if: ${{ needs.scope.outputs.sandbox == 'true' }}
         run: |
           docker build --build-arg SYSTEM_VERSION="$HEAD_SHA" -t "system:$HEAD_SHA" .
@@ -562,15 +651,44 @@ jobs:
           SANDBOX_LOG: ${{ runner.temp }}/sandbox.log
         run: |
           bash sandbox/test/live.sh "$HEAD_SHA"
-          echo ran=true >> "$GITHUB_OUTPUT"
-      - name: Журнал замера при сбое
+          echo measured=true >> "$GITHUB_OUTPUT"
+      - name: Образ песочницы
+        run: docker build -t "system-sandbox:$HEAD_SHA" sandbox
+      # С этого места docker compose поднимает и песочницу: подготовка та же, что у остальных частей.
+      - name: Состав Системы — с песочницей
+        run: echo COMPOSE_FILE=docker-compose.yml:docker-compose.sandbox.yml >> "$GITHUB_ENV"
+      - name: Подготовка, Система с песочницей из образа PR
+        uses: ./.github/actions/system
+        with:
+          up: 'true'
+      # Тот же модуль, что у Системы, из её контейнера: без этого упавшая песочница выглядела бы сбоем тестов экрана.
+      - name: Код выполняется внутри gVisor
+        run: |
+          out="$(docker compose exec -T system node --input-type=module -e "
+            import { createSandbox } from '/app/dist/sandbox.js';
+            const r = await createSandbox().run({ personId: 'p', code: 'import os; print(6 * 7, os.uname().release)' });
+            console.log(r.status, r.stdout?.text.trim() ?? '');")" || true
+          echo "$out"
+          [[ "$out" =~ ^ok\ 42\ .*gvisor$ ]] || { echo '::error::ПЕСОЧНИЦА НЕ РАБОТАЕТ: код в ней не выполнен, тесты не запускались'; exit 1; }
+      # Одним исполнителем: песочница берёт запуски по одному. Помеченных тестов может ещё не быть, тогда выполнено 0.
+      - name: Приёмочные тесты с песочницей
+        env:
+          SANDBOX: '1'
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/report.json
+        run: pnpm exec playwright test --grep @sandbox --pass-with-no-tests --workers=1 --reporter=list,json
+      - name: Что выполнено
+        id: tests
+        run: node .github/scripts/ci-tests.mjs sandbox "$RUNNER_TEMP/report.json"
+      - name: Журналы при сбое
         if: ${{ failure() }}
-        run: if [[ -f "$RUNNER_TEMP/sandbox.log" ]]; then tail -n 300 "$RUNNER_TEMP/sandbox.log"; fi
+        run: |
+          if [[ -f "$RUNNER_TEMP/sandbox.log" ]]; then tail -n 300 "$RUNNER_TEMP/sandbox.log"; fi
+          docker compose logs --no-color --tail 200
 
   # Итог. always(): задача идёт и после сбоя, отмены или пропуска частей и сама решает, зелёная ли проверка.
   ci:
     name: ci
-    needs: [scope, checks, crawl-1, crawl-2, chat-1, chat-2, chat-3, chat-4, chat-5, chat-6, acceptance, installs, sandbox]
+    needs: [scope, checks, crawl-1, crawl-2, chat-1, chat-2, chat-3, chat-4, chat-5, chat-6, chat-7, acceptance, installs, sandbox]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5

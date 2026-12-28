@@ -653,6 +653,16 @@ describe.skipIf(url === '')('база знаний на настоящих Postg
       }
     });
 
+    it('чат в архиве (6.118): находится и сам, и его сообщения — с пометкой; у остального её нет', async () => {
+      const [kept, usual] = [await chat(ann, 'Архивнаяслово', true), await chat(ann, 'Архивнаяслово живая', true)];
+      for (const id of [kept, usual]) await say(ann, id, 'person', [text('слово архивнаяслово')]);
+      await good(chats.setArchived(ann, kept, true));
+      const { items } = await page(ann, { q: 'архивнаяслово' });
+      expect(items).toHaveLength(4);
+      for (const i of items) expect('archived' in i ? i.archived : undefined).toBe((i.kind === 'message' ? i.chatId : i.id) === kept ? true : undefined);
+      expect((await page(ann, { kinds: ['chat'] } as BaseQuery)).items.find((i) => i.access && i.kind === 'chat' && i.id === kept)).toMatchObject({ archived: true });
+    });
+
     it('заменённая пара (6.48) не находится, новая находится; место страницы на заменённом — отказ', async () => {
       const own = await chat(ann, 'Замена', true);
       const word = 'заміненеслово';

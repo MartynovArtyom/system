@@ -169,7 +169,7 @@ export function createSkillRoutes(options: SkillRoutesOptions): SkillRoute {
         });
         if (!r.ok) badRequest('cursor');
         const marked = await options.personSkills?.marked(actor, r.value.items.map((s) => s.id));
-        sendJson(res, 200, { items: r.value.items.map((s) => ({ ...itemJson(s), ...(marked === undefined ? {} : { always: marked.has(s.id) }) })), next: r.value.next });
+        sendJson(res, 200, { items: r.value.items.map((s) => ({ ...itemJson(s), chars: s.chars, ...(marked === undefined ? {} : { always: marked.has(s.id) }) })), next: r.value.next });
         return true;
       }
       const body = await readJson(req, SKILL_BODY_MAX);

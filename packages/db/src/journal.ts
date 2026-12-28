@@ -47,6 +47,8 @@ export const JOURNAL_ACTIONS = [
   'chat.model-changed',
   'chat.opened',
   'chat.task-edited',
+  'chat.archived',
+  'chat.unarchived',
   'agent.changed',
   'thing.changed',
   'thing.access-granted',
@@ -97,6 +99,8 @@ export const JOURNAL_ACTIONS = [
   'file.origin-answered',
   'file.shared',
   'file.made-personal',
+  'code.started',
+  'code.finished',
 ] as const;
 export type JournalAction = (typeof JOURNAL_ACTIONS)[number];
 

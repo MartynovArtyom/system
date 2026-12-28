@@ -3,6 +3,7 @@
 import type pg from 'pg';
 import { UPLOAD_KINDS, isUploadKind, loadAccess, loadTree, lockAccess, type Access, type CategoryTree, type Rights, type UploadKind } from './access.js';
 import { isUuid as isUuidText, type FieldChange, type Journal, type JournalActor, type JsonValue } from './journal.js';
+import { noteLost, skillHolders } from './skill-lost.js';
 import { opens } from './things.js';
 import { forgetReaders } from './version-readers.js';
 
@@ -307,7 +308,10 @@ export function createRoles(pool: pg.Pool, journal: Journal): Roles {
           const next = mergeCategories(tree, value, before);
           if (next === null) return fail('bad-category');
           if (next.join() === [...before].sort().join()) continue;
+          const removed = table === 'role_category' ? before.filter((c) => !next.includes(c)) : [];
+          const holders = removed.length > 0 ? await skillHolders(client, { roleId: role.id, categoryIds: removed }) : null;
           await replaceCategories(client, table, role.id, next);
+          await noteLost(client, holders);
           change[field] = { before: names(before), after: names(next) };
         }
         if (Object.keys(change).length > 0) {
@@ -339,10 +343,12 @@ export function createRoles(pool: pg.Pool, journal: Journal): Roles {
         );
         const before = was.rows[0];
         if (before?.id === role.id) return { ok: true, value: undefined };
+        const holders = await skillHolders(client, { personId: to.id });
         await client.query('INSERT INTO "person_role" ("userId", "roleId") VALUES ($1, $2) ON CONFLICT ("userId") DO UPDATE SET "roleId" = EXCLUDED."roleId"', [
           to.id,
           role.id,
         ]);
+        await noteLost(client, holders);
         await journal.record({
           action: 'role.assigned',
           person: person(actor),

@@ -308,4 +308,38 @@ describe.skipIf(url === '')('язык и оформление в базе (ка�
       await db.close();
     }
   });
+
+  it('два одновременных первых выбора языка: оба получают один сохранённый язык, ошибки нет (Т04.32, карточка 6.134)', async () => {
+    const db = openDatabase({ connectionString: url }, { log: quiet });
+    const newPerson = async (id: string): Promise<string> => {
+      await admin.query(`INSERT INTO "user" (id, name, email, "emailVerified") VALUES ($1, $2, $2, false)`, [id, `${id}@example.test`]);
+      return id;
+    };
+    try {
+      await db.migrate();
+      // Порядок задан: сосед вставил язык и ещё не закончил, второй запрос ждёт его на строке.
+      const id = await newPerson('6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2d08');
+      await admin.query('BEGIN');
+      await admin.query(`INSERT INTO user_language (user_id, language) VALUES ($1, 'uk')`, [id]);
+      const second = db.userLanguage.setIfAbsent(id, 'en');
+      second.catch(quiet);
+      try {
+        await expect.poll(async () => (await admin.query(`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`)).rows[0]?.n).toBe(1);
+      } finally {
+        await admin.query('COMMIT');
+      }
+      expect(await second).toBe('uk');
+      expect(await db.userLanguage.get(id)).toBe('uk');
+
+      // Два настоящих вызова сразу, кто первый — неизвестно.
+      for (let n = 10; n < 30; n++) {
+        const both = await newPerson(`6f1c2b0e-8a8e-4c55-9a51-1f0a3c1b2e${n}`);
+        const got = await Promise.all([db.userLanguage.setIfAbsent(both, 'uk'), db.userLanguage.setIfAbsent(both, 'en')]);
+        const saved = await db.userLanguage.get(both);
+        expect(got).toEqual([saved, saved]);
+      }
+    } finally {
+      await db.close();
+    }
+  });
 });

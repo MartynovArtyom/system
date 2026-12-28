@@ -247,7 +247,7 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .llm-step h2 { margin: 0 0 8px; font-size: var(--fs-xxl); color: var(--text); }
 .llm-step p { margin: 0 0 16px; font-size: var(--fs-l); }
 a.button.primary { display: inline-flex; align-items: center; min-height: 40px; padding: 0 16px; border: 1px solid var(--accent); border-radius: var(--radius-m); background: var(--accent); color: var(--surface); text-decoration: none; }
-.dialog-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 30%); display: flex; align-items: center; justify-content: center; z-index: 40; padding: 16px; }
+.dialog-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 30%); display: flex; align-items: center; justify-content: center; z-index: 40; padding: 16px 16px calc(16px + var(--bottom-bar, 0px)); }
 .dialog { background: var(--surface); border-radius: var(--radius-l); padding: 16px 20px; max-width: 440px; width: 100%; box-sizing: border-box; }
 .dialog strong { overflow-wrap: anywhere; }
 button.danger { color: var(--danger); }
@@ -275,7 +275,8 @@ button.danger { color: var(--danger); }
 .chat-refusal { margin: 8px 0; }
 .chat-refusal p { margin: 0 0 8px; }
 .chat-refusal p:last-child { margin-bottom: 0; }
-.chat-refusal-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.chat-message.waiting { border-style: dashed; }
+.chat-waiting-actions, .chat-refusal-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .chat-who .tag { margin-left: 8px; }
 .chat-who .tag.bad { color: var(--danger); border-color: var(--danger); }
 .chat-edit { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; border-left: 3px solid var(--accent); padding: 4px 0 4px 12px; }
@@ -293,9 +294,20 @@ button.danger { color: var(--danger); }
 .md-table table { border-collapse: collapse; }
 .md-table th, .md-table td { border: 1px solid var(--border); padding: 4px 8px; vertical-align: top; }
 .chat-model, .chat-typing { margin: 6px 0 0; }
+/* Агент посчитал кодом (карточка 6.68) */
+.chat-code { margin-top: 6px; min-width: 0; font-size: var(--fs-s); }
+.chat-code summary { cursor: pointer; width: fit-content; color: var(--text-muted); }
+.chat-code figure { margin: 8px 0 0; min-width: 0; }
+.chat-code figcaption { color: var(--text-muted); margin-bottom: 4px; }
+.chat-code pre { margin: 0; max-height: 50vh; overflow: auto; background: var(--bg); border-radius: var(--radius-m); padding: 8px 12px; font-family: var(--mono); font-size: var(--fs-s); }
+.chat-code .hint { margin: 6px 0 0; }
+.chat-code-failed { margin: 6px 0 0; overflow-wrap: anywhere; }
+@media (max-width: 640px) { .chat-code summary { min-height: 44px; line-height: 44px; } }
 .chat-compose { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
 .chat-compose textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-m); resize: vertical; min-height: 64px; }
 .chat-compose .hint { grid-column: 1 / -1; }
+.chat-compose-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+@media (max-width: 640px) { .chat-compose-buttons { flex-direction: column-reverse; align-items: stretch; } }
 .chat-back { display: inline-flex; align-items: center; }
 .chat-model-bar { display: grid; gap: 6px; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); min-width: 0; }
 .chat-model-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; }
@@ -432,6 +444,17 @@ a.service-head { color: var(--text); text-decoration: none; box-sizing: border-b
 .file-failed { color: var(--danger); }
 .chat-compose.with-files { grid-template-columns: auto minmax(0, 1fr) auto; }
 .chat-attach { display: inline-flex; align-items: center; justify-content: center; width: 44px; min-height: 44px; padding: 0; }
+.chat-tools { display: grid; gap: 4px; }
+.chat-skills-button { position: relative; }
+.chat-skills-button .unread { position: absolute; top: -4px; right: -4px; }
+.chat-skills, .skill-finder { display: grid; gap: 8px; min-width: 0; }
+.chat-skills > *, .chat-skills h3, .chat-skills p, .chat-skills-head h2 { margin: 0; }
+.chat-skills-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.chat-skills section { display: grid; gap: 8px; }
+.skill-finder input { width: 100%; box-sizing: border-box; min-height: 44px; }
+.skill-found-name { display: grid; width: 100%; text-align: left; overflow-wrap: anywhere; min-height: 44px; }
+.create-skills { display: grid; gap: 8px; justify-items: start; margin: 12px 0; }
+.create-skills > .chat-skills { width: 100%; }
 .chat-attachments, .chat-files { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; min-width: 0; }
 .chat-attachments { max-height: 200px; overflow-y: auto; }
 .chat-attachments li { display: flex; align-items: center; gap: 4px 12px; border: 1px solid var(--border); border-radius: var(--radius-m); padding: 4px 4px 4px 12px; background: var(--surface); min-width: 0; }
@@ -439,8 +462,18 @@ a.service-head { color: var(--text); text-decoration: none; box-sizing: border-b
 .chat-attachments .hint, .chat-attachments .file-failed { flex: none; font-size: var(--fs-s); }
 .chat-attachment-remove { margin-left: auto; flex: none; border: 0; background: none; min-width: 36px; min-height: 36px; padding: 0; }
 .chat-attach-error { margin: 0; overflow-wrap: anywhere; }
+.chat-attachments li.chat-named-warning { border: 0; background: none; padding: 0; margin: 0; }
+.chat-attachments li[data-state='unavailable'] { border-color: var(--danger); }
+.chat-text + .chat-named-list, .chat-files + .chat-named-list { margin-top: 8px; }
+.chat-compose { position: relative; }
+.slash-menu { position: absolute; z-index: 5; bottom: calc(100% + 4px); left: 0; right: 0; max-height: min(320px, 40vh); overflow-y: auto; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); }
+.slash-menu p { margin: 0; padding: 4px 8px; }
+.slash-menu [role='option'] { display: grid; align-content: center; min-height: 44px; padding: 4px 8px; border-radius: var(--radius-m); overflow-wrap: anywhere; cursor: pointer; }
+.slash-menu [role='option'][aria-selected='true'] { background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .chat-text + .chat-files { margin-top: 8px; }
-.chat-files li { overflow-wrap: anywhere; width: fit-content; max-width: 100%; }
+.chat-files li { position: relative; overflow-wrap: anywhere; width: fit-content; max-width: 100%; }
+/* Щелчок по любой части строки открывает файл: отметка «личный» длиннее имени. */
+.chat-files a.file-name::after { content: ""; position: absolute; inset: 0; }
 .access-request { display: grid; gap: 8px; justify-items: start; }
 .access-request > * { margin: 0; overflow-wrap: anywhere; }
 .thing-page { display: grid; gap: 16px; max-width: 720px; min-width: 0; }
@@ -632,7 +665,7 @@ button.as-link { border: 0; background: none; padding: 0; min-height: 0; color: 
 .chat-access-menu { position: absolute; top: calc(100% + 4px); left: 0; z-index: 20; width: min(560px, 100%); display: grid; gap: 4px; margin: 0; box-shadow: 0 4px 16px rgb(0 0 0 / 15%); padding: 8px; list-style: none; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); box-sizing: border-box; }
 .chat-access-menu button { display: grid; gap: 2px; width: 100%; height: auto; padding: 8px; text-align: left; white-space: normal; }
 .chat-access-menu button[aria-pressed='true'] { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
-.dialog.chat-share { max-width: 560px; max-height: calc(100dvh - 32px); overflow-y: auto; }
+.dialog.chat-share { max-width: 560px; max-height: calc(100dvh - 32px - var(--bottom-bar, 0px)); overflow-y: auto; }
 .chat-share .field input { width: 100%; min-height: 40px; box-sizing: border-box; padding: 0 12px; font: inherit; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); color: var(--text); }
 .chat-share li, .chat-share dd { overflow-wrap: anywhere; min-width: 0; }
 .chat-share .list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
@@ -646,3 +679,24 @@ button.as-link { border: 0; background: none; padding: 0; min-height: 0; color: 
 .file-origin-answers > div { display: grid; gap: 4px; align-content: start; }
 .file-origin-answers button { width: 100%; }
 @media (max-width: 420px) { .file-origin-answers { grid-template-columns: 1fr; } }
+/* Карточка 6.57: скилл «всегда» и снятие под ответом. */
+.skill-always { display: grid; gap: 8px; margin: 12px 0; }
+.skill-always p { margin: 0 0 4px; }
+.skill-always ul { margin: 0 0 8px; padding-inline-start: 20px; }
+.skill-always-row, .skill-always-sure { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.always-skill-name { display: grid; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.always-skills li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-top: 8px; border-top: 1px solid var(--border); }
+.always-skill-name { flex-basis: 240px; }
+.base-list .tag { justify-self: start; }
+/* С кнопками каждый скилл на своей строке: видно, что чем снимается. */
+.chat-memory.with-acts { display: grid; gap: 4px; }
+.with-acts .chat-skill-used { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.chat-skill-stops { display: grid; gap: 4px; }
+.chat-skill-stops p { margin: 0; }
+.chat-skill-stop { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; overflow-wrap: anywhere; }
+.chat-skill-stop .skill-act, .chat-memory .skill-act { min-height: 0; padding: 0 8px; font-size: inherit; }
+@media (max-width: 640px) {
+  .chat-skill-stop .skill-act, .chat-memory .skill-act { min-height: 44px; }
+  /* Причин бывает до десяти, поле ввода они не вытесняют. */
+  .chat-skill-stops.notice { max-height: 30vh; overflow-y: auto; }
+}

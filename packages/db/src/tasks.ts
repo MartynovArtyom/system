@@ -5,8 +5,9 @@ import type pg from 'pg';
 import { closedToReader } from './answer-sources.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { decodeContent, openTranscripts } from './chats.js';
-import { KeysUnavailableError, openSealedNames, type PersonalKeys } from './personal-key.js';
+import { isPersonalForm, KeyGoneError, KeysUnavailableError, openSealedNames, type PersonalKeys } from './personal-key.js';
 import { historyFrom, isMasterSql, opens, sealedName, sharedPersonal } from './things.js';
+import { joinSplit, readSplit, SPLIT_FORMAT_VERSION } from './task-split.js';
 import { acceptClosed, applyTaskChanges, duringAnswer, namedTasks, TaskRefused, untilAccepted, withRead, bindSkill, type TaskRead, type TaskDoc, type TaskRefusal, type TaskStatus, type TaskWriting, type NodeSkill } from './task-rules.js';
 
 import { editedPlaces, EditMalformed, editReason, editToChanges, viewTask, withoutClosed, type EditReason, type MaterialFiles, type TaskReader, type TaskView } from './task-view.js';
@@ -159,26 +160,50 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     return r.rows[0] ?? null;
   }
 
-  async function docsOf(chat: OwnChat, rows: readonly TaskRow[]): Promise<Map<number, { row: TaskRow; doc: TaskDoc }>> {
+  /** Расшифровать; orGone — чужому: где ключ автора стёрт, там undefined (6.138). Заперто или испорчено — ошибка и тогда. */
+  async function unsealed(ownerId: string, items: readonly Buffer[], orGone: boolean): Promise<unknown[]> {
+    if (!orGone) return unsealMany(ownerId, items);
+    const out = new Array<unknown>(items.length).fill(undefined);
+    // Ключи врозь: без ключа автора открытое всё равно читается.
+    for (const own of [true, false]) {
+      const at = [...items.keys()].filter((i) => isPersonalForm(items[i] as Buffer) === own);
+      try {
+        (await unsealMany(ownerId, at.map((i) => items[i] as Buffer))).forEach((v, k) => (out[at[k] as number] = v));
+      } catch (err) {
+        if (!own || !(err instanceof KeyGoneError)) throw err;
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Содержимое строк. Закрытые коллегам места могут лежать отдельно под ключом автора (6.138). orGone — для коллеги: ключ автора стёрт —
+   * эти места остаются закрытыми, а задачи, закрытой им целиком, нет. Автору — ошибка: план без этих мест записать нельзя.
+   */
+  async function docsOf(chat: OwnChat, rows: readonly TaskRow[], orGone = false): Promise<Map<number, { row: TaskRow; doc: TaskDoc }>> {
     const sealed = rows.filter((r) => r.sealed !== null);
-    const opened = await unsealMany(chat.ownerId, sealed.map((r) => r.sealed as Buffer));
-    const plain = new Map(sealed.map((r, i) => [r.id, opened[i]]));
-    const docs = rows.map((row) => {
-      if (row.formatVersion !== TASK_FORMAT_VERSION) throw new Error(`задача: неизвестная версия формата ${row.formatVersion}`);
-      return { row, doc: (row.sealed !== null ? plain.get(row.id) : row.content) as TaskDoc };
+    const opened = await unsealed(chat.ownerId, sealed.map((r) => r.sealed as Buffer), orGone);
+    const plain = new Map<string, unknown>(rows.map((r) => [r.id, r.sealed === null ? r.content : opened[sealed.indexOf(r)]]));
+    const splits = sealed.filter((r) => r.formatVersion === SPLIT_FORMAT_VERSION && plain.get(r.id) !== undefined).map((row) => ({ row, split: readSplit(row.sealed as Buffer, plain.get(row.id)) }));
+    const parts = await unsealed(chat.ownerId, splits.map(({ split }) => split.own), orGone);
+    const joined = new Map(splits.map(({ row, split }, i) => [row.id, joinSplit(split, { chatId: chat.id, number: row.number }, parts[i])]));
+    const docs = rows.flatMap((row) => {
+      if (plain.get(row.id) === undefined) return [];
+      if (row.formatVersion !== TASK_FORMAT_VERSION && !joined.has(row.id)) throw new Error(`задача: неизвестная версия формата ${row.formatVersion}`);
+      return [{ row, doc: joined.get(row.id) ?? (plain.get(row.id) as TaskDoc) }];
     });
-    const now = await replacedIn(chat, docs.flatMap(({ doc }) => doc.given.messages));
+    const now = await replacedIn(chat, docs.flatMap(({ doc }) => doc.given.messages), orGone);
     return new Map(docs.map(({ row, doc }) => [row.number, { row, doc: now.size === 0 ? doc : withReplaced(doc, now) }]));
   }
 
   /** Сообщения из «дано», которые человек отправил заново (6.48): прежнее → новое и тот же ли в нём текст. */
-  async function replacedIn(chat: OwnChat, ids: readonly string[]): Promise<Map<string, { readonly id: string; readonly same: boolean }>> {
+  async function replacedIn(chat: OwnChat, ids: readonly string[], orGone: boolean): Promise<Map<string, { readonly id: string; readonly same: boolean }>> {
     if (ids.length === 0) return new Map();
     const r = await pool.query<{ id: string; replacedBy: string }>(
       'SELECT "id", "replacedBy" FROM "chat_message" WHERE "chatId" = $1 AND "id" = ANY($2::uuid[]) AND "replacedBy" IS NOT NULL',
       [chat.id, [...new Set(ids)]],
     );
-    const said = await texts(chat, r.rows.flatMap((x) => [x.id, x.replacedBy]));
+    const said = await texts(chat, r.rows.flatMap((x) => [x.id, x.replacedBy]), orGone);
     return new Map(r.rows.map((x) => [x.id, { id: x.replacedBy, same: said.get(x.id)?.text === said.get(x.replacedBy)?.text }]));
   }
 
@@ -195,26 +220,26 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     },
   });
 
-  /** Тексты сообщений этого чата: слова человека, как он их написал. */
-  async function texts(chat: OwnChat, ids: readonly string[]): Promise<Map<string, { id: string; seq: number; text: string }>> {
+  /** Тексты сообщений этого чата: слова человека, как он их написал. orGone — чужому: сообщения, закрытого стёртым ключом автора, нет. */
+  async function texts(chat: OwnChat, ids: readonly string[], orGone = false): Promise<Map<string, { id: string; seq: number; text: string }>> {
     if (ids.length === 0) return new Map();
     const r = await pool.query<{ id: string; seq: string; formatVersion: number; sealed: Buffer | null; parts: unknown }>(
       'SELECT "id", "seq", "formatVersion", "sealed", "parts" FROM "chat_message" WHERE "chatId" = $1 AND "id" = ANY($2::uuid[])',
       [chat.id, [...new Set(ids)]],
     );
     const sealed = r.rows.filter((x) => x.sealed !== null);
-    const opened = await unsealMany(chat.ownerId, sealed.map((x) => x.sealed as Buffer));
+    const opened = await unsealed(chat.ownerId, sealed.map((x) => x.sealed as Buffer), orGone);
     const plain = new Map(sealed.map((x, i) => [x.id, opened[i]]));
     return new Map(
-      r.rows.map((x) => {
+      r.rows.filter((x) => x.sealed === null || plain.get(x.id) !== undefined).map((x) => {
         const parts = decodeContent(x.formatVersion, x.sealed !== null ? plain.get(x.id) : x.parts);
         return [x.id, { id: x.id, seq: Number(x.seq), text: parts.flatMap((p) => (p.type === 'text' ? [p.text] : [])).join('') }];
       }),
     );
   }
 
-  async function withWords(chat: OwnChat, items: readonly { number: number; version: number; doc: TaskDoc }[]): Promise<ChatTask[]> {
-    const said = await texts(chat, items.flatMap((i) => i.doc.given.messages));
+  async function withWords(chat: OwnChat, items: readonly { number: number; version: number; doc: TaskDoc }[], orGone = false): Promise<ChatTask[]> {
+    const said = await texts(chat, items.flatMap((i) => i.doc.given.messages), orGone);
     return items
       .map(({ number, version, doc }) => ({
         number,
@@ -295,9 +320,9 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
     return new Set(maybe.filter((t) => said <= Math.max(t.doc.editedAfter ?? 0, t.status === 'awaiting-ok' ? (seqOf.get(t.doc.awaitingIn ?? '') ?? 0) : 0)).map((t) => t.number));
   }
 
-  async function rowsToTasks(chat: OwnChat, rows: readonly TaskRow[]): Promise<ChatTask[]> {
-    const docs = await docsOf(chat, rows);
-    return withWords(chat, [...docs].map(([number, { row, doc }]) => ({ number, version: row.version, doc })));
+  async function rowsToTasks(chat: OwnChat, reader: TaskReader, rows: readonly TaskRow[]): Promise<ChatTask[]> {
+    const docs = await docsOf(chat, rows, !reader.owner);
+    return withWords(chat, [...docs].map(([number, { row, doc }]) => ({ number, version: row.version, doc })), !reader.owner);
   }
 
   return {
@@ -312,7 +337,7 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         `SELECT ${COLUMNS} FROM "chat_task" WHERE "chatId" = $1 AND "status" = 'done' AND "planned" IS DISTINCT FROM false AND ($2::int IS NULL OR "number" < $2::int) ORDER BY "number" DESC LIMIT $3`,
         [chat.id, before ?? null, FINISHED_PAGE + 1],
       );
-      const all = (await rowsToTasks(chat, [...open, ...done.rows.slice(0, FINISHED_PAGE)])).filter((t) => visible(reader, t));
+      const all = (await rowsToTasks(chat, reader, [...open, ...done.rows.slice(0, FINISHED_PAGE)])).filter((t) => visible(reader, t));
       const files = await filesOf(actor.id, chat, reader, all);
       const waiting = await waitingFor(chat, reader, all);
       const shown = all.map((t) => viewTask(t, reader, files, waiting.has(t.number)));
@@ -334,7 +359,7 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       const { chat, reader } = found;
       if (reader === null) return { ok: true, value: null, canEdit: false };
       const r = await pool.query<TaskRow>(`SELECT ${COLUMNS} FROM "chat_task" WHERE "chatId" = $1 AND "number" = $2::int`, [chat.id, number]);
-      const [task] = (await rowsToTasks(chat, r.rows)).filter((t) => visible(reader, t));
+      const [task] = (await rowsToTasks(chat, reader, r.rows)).filter((t) => visible(reader, t));
       return { ok: true, value: task ? viewTask(task, reader, await filesOf(actor.id, chat, reader, [task]), (await waitingFor(chat, reader, [task])).has(number)) : null, canEdit: reader.owner };
     },
 
@@ -344,7 +369,7 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       const load = async (): Promise<TaskRow | undefined> => (await pool.query<TaskRow>(`SELECT ${COLUMNS} FROM "chat_task" WHERE "chatId" = $1 AND "number" = $2::int`, [chat.id, number])).rows[0];
       const own: TaskReader = { owner: true, readsFrom: 1, shut: await shutFor(actor.id, chat.id) };
       const show = async (t: ChatTask): Promise<TaskView> => viewTask(t, own, await filesOf(actor.id, chat, own, [t]), (await waitingFor(chat, own, [t])).has(number));
-      const changed = async (row: TaskRow): Promise<TaskEditResult> => ({ ok: false, error: 'changed', value: await show((await rowsToTasks(chat, [row]))[0] as ChatTask) });
+      const changed = async (row: TaskRow): Promise<TaskEditResult> => ({ ok: false, error: 'changed', value: await show((await rowsToTasks(chat, own, [row]))[0] as ChatTask) });
       const row = await load();
       if (!row) return { ok: false, error: 'not-found' };
       if (row.version !== version) return changed(row);

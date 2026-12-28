@@ -3,7 +3,7 @@
 // опора ответа и места узла задачи — все источники чата с номером не больше их собственного.
 import type pg from 'pg';
 import { isUuid, type JournalActor } from './journal.js';
-import { historyFrom, isMasterSql, opensKept, readsTranscript } from './things.js';
+import { historyFrom, isMasterSql, opensKept, readsAnswerOf, readsTranscript } from './things.js';
 
 /** read — модель получила содержимое; line — только строку индекса памяти. */
 export type SourceVia = 'read' | 'line';
@@ -69,7 +69,7 @@ function refOf(ref: string): { chat: boolean; id: string } | null {
 
 /**
  * Записать, что получила модель для ответа messageId: файлы этого чата, подсказку агента и refs. Вещь, которая не файл, — источник,
- * только если прочитана (read). Из другого чата, своего и чужого, переходят все его источники: его пересказ и сообщения могли
+ * только если прочитана (read). С прочитанным готовым файлом агента (6.67) переходит и то, на что опирался ответ, где он сделан. Из другого чата, своего и чужого, переходят все его источники: его пересказ и сообщения могли
  * их передать, а открыт ли сам чат, об этом не говорит. false — чат не этого человека или ответа в нём нет.
  */
 export async function noteSources(pool: pg.Pool, actor: JournalActor, chatId: string, messageId: string, via: SourceVia, refs: readonly string[]): Promise<boolean> {
@@ -117,6 +117,14 @@ export async function noteSources(pool: pg.Pool, actor: JournalActor, chatId: st
             WHERE t."id" = ANY($2::uuid[]) AND t."kind" NOT IN ('chat', 'agent') AND (f."id" IS NOT NULL OR $3 = 'read')) x ON CONFLICT DO NOTHING`,
           [messageId, files, via],
         );
+        if (via === 'read') {
+          const made = `SELECT b."kind", b."sourceId", b."via" FROM "file" f JOIN "chat_answer_source" b ON b."messageId" = f."answerId" WHERE f."id" = ANY($2::uuid[])`;
+          await client.query(
+            `INSERT INTO "chat_source" ("chatId", "kind", "sourceId", "via", "fromSeq") SELECT DISTINCT $1::uuid, x."kind", x."sourceId", x."via", $3::bigint FROM (${made}) x WHERE x."sourceId" <> $1::uuid ${KEEP}`,
+            [chatId, files, seq],
+          );
+          await client.query(`${own}(${made}) x WHERE x."sourceId" <> $3::uuid ON CONFLICT DO NOTHING`, [messageId, files, chatId]);
+        }
       }
       for (const id of new Set(parsed.filter((p) => p.chat && p.id !== chatId.toLowerCase()).map((p) => p.id))) {
         await client.query(
@@ -188,6 +196,7 @@ const LENT = `EXISTS (SELECT 1 FROM "file" lf WHERE lf."id" = ft."id" AND lf."se
  * Закрыт ли источник x хотя бы одному из людей $2 (Т05.14, Т05.33, Т05.39). Личный файл закрыт всем, кроме автора; другой файл и
  * вещь — кто их не открывает; чат — кто не читает его целиком. Нет в базе или записи не было — закрыто. Одна строка о неличном
  * (название) не закрывает; о личном файле, которым поделились (5.26), — закрывает тем, кто его не открывает. Подсказка агента сама не закрывает: её источники записаны рядом.
+ * Так и готовый файл агента (6.67) не закрыт тому, кто читает переписку до ответа с ним: из чего файл сделан, записано рядом с ним (noteSources).
  */
 const shutSql = (asker: boolean): string => `CASE x."kind"
   WHEN 'unknown' THEN ${String(!asker)}
@@ -197,7 +206,7 @@ const shutSql = (asker: boolean): string => `CASE x."kind"
       FROM "chat" bc JOIN "thing" bt ON bt."id" = bc."id" WHERE bc."id" = x."sourceId"), ${String(!asker)})
   ELSE coalesce((
     SELECT ${asker ? '' : 'ft."personalOrigin" OR '}((x."via" = 'read'${asker ? '' : ` OR ${LENT}`}) AND EXISTS (
-      SELECT 1 FROM unnest($2::uuid[]) AS r(id) WHERE NOT ${opensKept('ft', 'r.id', isMasterSql('r.id'))}))
+      SELECT 1 FROM unnest($2::uuid[]) AS r(id) WHERE NOT (${opensKept('ft', 'r.id', isMasterSql('r.id'))} OR ${readsAnswerOf('ft', 'r.id', isMasterSql('r.id'))})))
       FROM "thing" ft WHERE ft."id" = x."sourceId"), ${String(!asker)}) END`;
 const SHUT = shutSql(false);
 /** То же спросившему, $2 — он один: закрыто только то, к чему доступ у него забрали (решение 8005068671). Чего уже нет и о чём нет записи, он видел. */
@@ -285,7 +294,8 @@ const rangesOf = (text: string): (readonly [number, number])[] => [...text.match
  * У ответов личного чата до его открытия запись не применяется (правило 5.15): закрыты все с первого, у которого было закрытое.
  * Личному чату выбор автора: any — закрывает и строка памяти; hide — вместо записанного выбора. opened — ответ открыл спросивший.
  * asker — readers это сам спросивший: о чём нет записи, ему не закрыто, и сверки он не ждёт (Т05.48). Раскрытое другим ему не открывает
- * ни сам ответ, ни написанное по нему (Т05.51, Т16.70).
+ * ни сам ответ, ни написанное по нему (Т05.51, Т16.70). Скилл закрывает ему только ответ с отметкой askerShut и дальше не
+ * распространяется: прежние ответы открыты навсегда (6.54, слова владельца в #340).
  */
 async function everyShut(q: pg.Pool | pg.PoolClient, chatIds: readonly string[], readers: readonly string[], hide: HideAnswers | null, asker = false): Promise<ReadonlyMap<string, ReadonlyMap<string, ShutAnswer & { readonly opened: boolean }>>> {
   if (chatIds.length === 0 || readers.length === 0) return new Map();
@@ -298,10 +308,11 @@ async function everyShut(q: pg.Pool | pg.PoolClient, chatIds: readonly string[],
   );
   const keyOf = (x: { chatId: string; kind: string; sourceId: string; via: string }): string => `${x.chatId}:${x.kind}:${x.sourceId}:${x.via}`;
   const bad = new Map(src.rows.map((x) => [keyOf(x), { absent: x.absent, unknown: x.unknown, sources: [x.sourceId] }]));
-  const r = await q.query<{ chatId: string; id: string; seq: string; held: string | null; shown: string; checking: boolean; opened: boolean; personal: boolean; own: { kind: string; sourceId: string; via: string }[] | null }>(
+  const r = await q.query<{ chatId: string; id: string; seq: string; held: string | null; shown: string; checking: boolean; opened: boolean; personal: boolean; own: { kind: string; sourceId: string; via: string; skill: boolean; askerShut: boolean }[] | null }>(
     `SELECT m."chatId", m."id", m."seq", CASE WHEN $4 OR NOT c."personal" OR m."seq" >= c."sharedFrom" THEN coalesce(a."held"::text, CASE WHEN $4 THEN '{}' END) END AS "held", coalesce(a."opened"::text, '{}') AS "shown", NOT $4 AND coalesce(a."checking", false) AS "checking",
             ${answerOpened('m')} AS "opened", c."personal",
-            (SELECT json_agg(json_build_object('kind', o."kind", 'sourceId', o."sourceId", 'via', o."via")) FROM "chat_answer_source" o WHERE o."messageId" = m."id" AND o."sourceId" = ANY($2::uuid[])) AS "own"
+            (SELECT json_agg(json_build_object('kind', o."kind", 'sourceId', o."sourceId", 'via', o."via", 'askerShut', o."askerShut",
+              'skill', EXISTS (SELECT 1 FROM "thing" k WHERE k."id" = o."sourceId" AND k."kind" = 'skill'))) FROM "chat_answer_source" o WHERE o."messageId" = m."id" AND o."sourceId" = ANY($2::uuid[])) AS "own"
        FROM "chat_message" m JOIN "chat" c ON c."id" = m."chatId" LEFT JOIN "chat_answer" a ON a."messageId" = m."id"
       WHERE m."role" = 'agent' AND (m."chatId" = ANY($1::uuid[]) OR (m."chatId" = ANY($3::uuid[]) AND a."checking")) ORDER BY m."chatId", m."seq"`,
     [[...new Set(src.rows.map((x) => x.chatId))], [...new Set(src.rows.map((x) => x.sourceId))], chatIds, asker],
@@ -311,13 +322,15 @@ async function everyShut(q: pg.Pool | pg.PoolClient, chatIds: readonly string[],
   const out = new Map<string, Map<string, ShutAnswer & { opened: boolean }>>();
   for (const [chatId, rows] of chats) {
     const records = rows.map((x): AnswerRecord => {
-      const own = (x.own ?? []).map((o) => bad.get(keyOf({ chatId, ...o }))).filter((o) => o !== undefined);
+      const own = (x.own ?? []).filter((o) => !(asker && o.skill)).map((o) => bad.get(keyOf({ chatId, ...o }))).filter((o) => o !== undefined);
       return { seq: Number(x.seq), own: own.length === 0 ? null : { absent: own.some((o) => o.absent), unknown: own.some((o) => o.unknown), sources: own.flatMap((o) => o.sources) }, held: x.held === null ? null : rangesOf(x.held), opened: asker ? [] : rangesOf(x.shown), checking: x.checking };
     });
     const shut = new Map(closedAnswers(records, src.rows.filter((s) => s.chatId === chatId).map((s) => ({ seq: Number(s.seq), absent: s.absent, unknown: s.unknown, sources: [s.sourceId] })), rows[0]?.personal === true ? 'chain' : CLOSING.shared).map((s) => [s.seq, s]));
     const chat = new Map<string, ShutAnswer & { opened: boolean }>();
     for (const x of rows) {
-      const s = shut.get(Number(x.seq));
+      const lost = (x.own ?? []).filter((o) => asker && o.skill && o.askerShut).map((o) => bad.get(keyOf({ chatId, ...o }))).filter((o) => o !== undefined);
+      const by = shut.get(Number(x.seq));
+      const s = lost.length === 0 ? by : { seq: Number(x.seq), absent: by?.absent === true || lost.some((o) => o.absent), unknown: by?.unknown ?? false, sources: [...new Set([...(by?.sources ?? []), ...lost.flatMap((o) => o.sources)])] };
       if (s !== undefined) chat.set(x.id, { ...s, opened: x.opened });
     }
     if (chat.size > 0) out.set(chatId, chat);
@@ -434,18 +447,38 @@ export async function noteRequest(q: pg.Pool | pg.PoolClient, ownerId: string, m
   return r.rowCount === 1;
 }
 
-/** Сверка своего ответа закончена; used — закрытые источники, которые она в нём нашла: теперь это его опора. */
-export async function endCheck(q: pg.Pool | pg.PoolClient, ownerId: string, messageId: string, used: readonly Pick<AnswerSource, 'kind' | 'id'>[]): Promise<boolean> {
-  if (![ownerId, messageId, ...used.map((x) => x.id)].every(isUuid)) return false;
+/**
+ * Скилл отдают модели для ответа messageId (Т05.41, карточка 6.54): в ответе может оказаться его дословный кусок, поэтому до endCheck
+ * ответ закрыт читателям. Скилл открыт каждому нынешнему читателю — ответ виден сразу; читателей нет — отметка никому не мешает и
+ * остаётся, если сервер упадёт посреди ответа. Скилл, который ставит сама Система, приходит раньше записи о запросе. Вызывать до выдачи текста, в одной операции с записью о скилле.
+ */
+export async function holdForSkill(q: pg.PoolClient, chatId: string, messageId: string, skillId: string): Promise<void> {
+  await q.query(
+    `WITH readers AS (${READERS})
+     INSERT INTO "chat_answer" ("messageId", "checking") SELECT $2::uuid, true
+      WHERE (NOT EXISTS (SELECT 1 FROM readers)
+         OR EXISTS (SELECT 1 FROM readers r JOIN "thing" t ON t."id" = $3 WHERE t."personalOrigin" OR NOT ${opensKept('t', 'r."id"', isMasterSql('r."id"'))}))
+     ON CONFLICT ("messageId") DO UPDATE SET "checking" = true`,
+    [chatId, messageId, skillId],
+  );
+}
+
+/**
+ * Сверка своего ответа закончена; used — закрытые источники, которые она в нём нашла: теперь это его опора. lost — скиллы из его опоры,
+ * к которым у спросившего уже нет доступа: ответ закрыт и ему, пока доступ не вернут (Т05.41). Решается один раз, здесь.
+ */
+export async function endCheck(q: pg.Pool | pg.PoolClient, ownerId: string, messageId: string, used: readonly Pick<AnswerSource, 'kind' | 'id'>[], lost: readonly string[] = []): Promise<boolean> {
+  if (![ownerId, messageId, ...used.map((x) => x.id), ...lost].every(isUuid)) return false;
   const r = await q.query(
     `WITH done AS (
        UPDATE "chat_answer" a SET "checking" = false FROM "chat_message" m JOIN "chat" c ON c."id" = m."chatId"
         WHERE a."messageId" = $1 AND m."id" = a."messageId" AND c."ownerId" = $2 RETURNING a."messageId"),
      found AS (
        INSERT INTO "chat_answer_source" ("messageId", "kind", "sourceId", "via")
-       SELECT d."messageId", x."kind", x."id", 'read' FROM done d, unnest($3::text[], $4::uuid[]) AS x("kind", "id") ON CONFLICT DO NOTHING)
+       SELECT d."messageId", x."kind", x."id", 'read' FROM done d, unnest($3::text[], $4::uuid[]) AS x("kind", "id") ON CONFLICT DO NOTHING),
+     shut AS (UPDATE "chat_answer_source" o SET "askerShut" = true FROM done d WHERE o."messageId" = d."messageId" AND o."sourceId" = ANY($5::uuid[]) AND o."via" = 'read')
      SELECT 1 FROM done`,
-    [messageId, ownerId, used.map((x) => x.kind), used.map((x) => x.id)],
+    [messageId, ownerId, used.map((x) => x.kind), used.map((x) => x.id), lost],
   );
   return r.rowCount === 1;
 }

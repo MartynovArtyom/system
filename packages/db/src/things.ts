@@ -17,6 +17,7 @@ import { createCategories, type Categories } from './categories.js';
 import { isUuid as isUuidText, likePattern, type FieldChange, type Journal, type JournalActor, type JournalRecord } from './journal.js';
 import { cleanShareEmail } from './llm-connections.js';
 import { searchWords } from './search-words.js';
+import { noteLost, skillHolders } from './skill-lost.js';
 import { keepVersion } from './skill-versions.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
 import { withPersonalSubtypes } from './types.js';
@@ -294,6 +295,18 @@ export function readsTranscript(c: string, t: string, viewer: string, master: st
 export function historyFrom(c: string, viewer: string): string {
   return `(CASE WHEN ${c}."ownerId" = ${viewer} OR ${c}."openFrom" IS NULL THEN 1 ELSE least(${c}."openFrom",
     (SELECT er."openFrom" FROM "chat_earlier_reader" er WHERE er."chatId" = ${c}."id" AND er."userId" = ${viewer})) END)`;
+}
+
+/**
+ * Готовый файл агента (6.67, Т16.64) стоит под ответом, до которого человек читает переписку. Личный — никогда, и открытый через
+ * «поделиться» тоже: в предупреждении названы только человек и Мастер (5.26). Закрыт ли ему сам
+ * ответ, здесь не видно: это решает closedToReader, и отдающий файл обязан спросить его.
+ */
+export function readsAnswerOf(t: string, viewer: string, master: string): string {
+  return `(NOT ${t}."personalOrigin" AND EXISTS (
+    SELECT 1 FROM "file" af JOIN "chat_message" am ON am."id" = af."answerId" JOIN "chat" ac ON ac."id" = am."chatId" JOIN "thing" act ON act."id" = ac."id"
+     WHERE af."id" = ${t}."id" AND af."state" = 'ready' AND af."sealedKey" IS NULL AND am."replacedBy" IS NULL AND act."deletedAt" IS NULL AND ${readsTranscript('ac', 'act', viewer, master)}
+       AND am."seq" >= ${historyFrom('ac', viewer)}))`;
 }
 
 /**
@@ -784,6 +797,8 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       });
       if (stopped != null) return { ok: false, error: stopped };
       if (before.kind === 'skill') await rememberReaders(client, before.id, await skillRevision(client, before.id), opens);
+      const replaced = change['categories'] !== undefined || next.visibility !== before.visibility;
+      const holders = before.kind === 'skill' && replaced ? await skillHolders(client, { thingId: before.id }) : null;
       if (change['categories'] !== undefined) await setCategories(client, before.id, now);
       if (nameSealed !== null && before.kind === 'chat') {
         // Открытый чат назван и в списке вещей; у закрытого название есть только шифротекстом (5.15). В журнале — отметка у обоих (5.40).
@@ -814,6 +829,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         const version = await keepVersion(client, journal, actor, before.id, READER_OPENS, step.restoredFrom ?? null);
         if (version !== null) change['version'] = { after: version };
         if (step.restoredFrom !== undefined) change['restored-from'] = { after: step.restoredFrom };
+        await noteLost(client, holders);
         await forgetReaders(client, opens, before.id);
       }
       if (Object.keys(change).length > 0 || step.entry !== undefined) {
@@ -922,6 +938,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         if (access === undefined) return { ok: true, value: { offerPersonal: false } };
         // Роль забирает только выданное по запросу (Т11.34); чем поделился автор, забирают он и Мастер.
         if (!owner && access.requestId === null) return { ok: false, error: 'forbidden' };
+        const holders = row.kind === 'skill' ? await skillHolders(client, { thingId: row.id, personId }) : null;
         const r = await client.query<{ email: string }>(
           `DELETE FROM "thing_access" a USING "user" u
            WHERE a."thingId" = $1 AND a."userId" = $2 AND u."id" = a."userId" RETURNING u."email"`,
@@ -935,6 +952,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
             object: { type: 'thing', id: row.id },
             change: { 'shared-with': { before: email }, ...(access.requestId === null ? {} : { request: { before: access.requestId } }) },
           });
+          await noteLost(client, holders);
           await forgetReaders(client, opens, row.id);
         }
         // Забрали у последнего: чат или файл сам личным не становится, автору предлагают вернуть «личное» (Т05.31). «Публичный» чат открыт и без доступов, а у «публичного» файла всем видно только название (5.26).

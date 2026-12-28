@@ -64,6 +64,8 @@ export interface BaseItem {
   /** Где нашлись слова; без слов — null. */
   readonly match: 'title' | 'text' | null;
   readonly snippet: string | null;
+  /** Чат в архиве (6.118). */
+  readonly archived?: true;
 }
 
 /** Закрытая вещь: только название (Т11.23). */
@@ -91,9 +93,11 @@ export interface BaseMessageItem {
   readonly createdAt: Date;
   readonly match: 'text';
   readonly snippet: string;
+  /** Чат в архиве (6.118). */
+  readonly archived?: true;
 }
 
-export interface BaseCard extends Omit<BaseItem, 'match' | 'snippet'> {
+export interface BaseCard extends Omit<BaseItem, 'match' | 'snippet' | 'archived'> {
   /** Чат рождения файла; null — его нет или смотрящий его не открывает. */
   readonly chatId: string | null;
   /** Ищется ли файл по содержимому; pending — ещё не разобран; null — это не файл. */
@@ -212,7 +216,7 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
     }
   }
 
-  const item = (r: Row, title: string | null, tree: CategoryTree): Omit<BaseItem, 'match' | 'snippet'> => ({
+  const item = (r: Row, title: string | null, tree: CategoryTree): Omit<BaseItem, 'match' | 'snippet' | 'archived'> => ({
     access: true,
     id: r.id,
     kind: r.kind,
@@ -227,7 +231,7 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
   });
 
   /** Подтип личного файла в базе не хранится: автор видит его по имени (5.10). */
-  async function shown(r: Row, title: string | null, tree: CategoryTree): Promise<Omit<BaseItem, 'match' | 'snippet'>> {
+  async function shown(r: Row, title: string | null, tree: CategoryTree): Promise<Omit<BaseItem, 'match' | 'snippet' | 'archived'>> {
     const plain = item(r, title, tree);
     if (r.kind !== 'file' || r.sealed === null || title === null) return plain;
     return (await withPersonalSubtypes(pool, [{ ...plain, title }], new Set([r.id])))[0] ?? plain;
@@ -262,6 +266,13 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
       if (!vaultShut(err)) throw err;
     }
     return out;
+  }
+
+  /** Какие из найденных чатов в архиве (6.118): право на них уже проверено. */
+  async function archivedChats(ids: readonly string[]): Promise<ReadonlySet<string>> {
+    if (ids.length === 0) return new Set();
+    const r = await pool.query<{ id: string }>('SELECT "id" FROM "chat" WHERE "id" = ANY($1::uuid[]) AND "archivedAt" IS NOT NULL', [[...new Set(ids)]]);
+    return new Set(r.rows.map((x) => x.id));
   }
 
   /** Основы английских слов запроса из словаря PostgreSQL; служебное слово — пустая строка. */
@@ -533,11 +544,13 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
     }
     const page = hits.slice(0, limit);
     const chatTitles = await titlesOfChats(viewerId, page.flatMap((h) => ('message' in h ? [h.message.chatId] : [])));
+    const archived = await archivedChats(page.flatMap((h) => ('message' in h ? [h.message.chatId] : h.thing.row.kind === 'chat' && h.thing.row.open ? [h.id] : [])));
+    const mark = (id: string) => (archived.has(id) ? { archived: true as const } : {});
     const items: (BaseItem | BaseClosedItem | BaseMessageItem)[] = [];
     for (const h of page) {
       if ('message' in h) {
         const { chatId, role, createdAt, snippet } = h.message;
-        items.push({ access: true, kind: MESSAGE_TYPE, chatId, messageId: h.id, title: chatTitles.get(chatId) ?? null, role, createdAt, match: 'text', snippet });
+        items.push({ access: true, kind: MESSAGE_TYPE, chatId, messageId: h.id, title: chatTitles.get(chatId) ?? null, role, createdAt, match: 'text', snippet, ...mark(chatId) });
         continue;
       }
       const { row, title } = h.thing;
@@ -546,7 +559,7 @@ export function createBase(pool: pg.Pool, keys?: PersonalKeys): Base {
         continue;
       }
       const snippet = h.rank === 2 && !h.thing.personal ? await snippetOf(row.id, matcher) : h.thing.snippet;
-      items.push({ ...(await shown(row, title, tree)), match: h.rank === 1 ? 'title' : h.rank === 2 ? 'text' : null, snippet });
+      items.push({ ...(await shown(row, title, tree)), match: h.rank === 1 ? 'title' : h.rank === 2 ? 'text' : null, snippet, ...mark(row.id) });
     }
     const last = page.at(-1);
     let next: string | null = null;

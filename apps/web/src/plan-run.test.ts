@@ -1,4 +1,4 @@
-// Агент идёт по пунктам плана сам (карточка 6.62, сервер 6.59; Т07.49). Адреса чата подменены по договору #354 7990913983, остальное —
+// Агент идёт по пунктам плана сам (карточка 6.62, сервер 6.59; Т07.49); сообщения, которые ждут, — waiting.test.ts (6.63). Адреса чата подменены по договору #354 7990913983, остальное —
 // настоящий сервер с заглушкой входа и собранный интерфейс.
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
@@ -42,7 +42,7 @@ interface FakeMsg {
   text: string;
   continued: boolean;
 }
-/** Сервер хода: ответ за ответом, пока есть пункты. */
+/** Сервер хода: ответ за ответом, пока есть пункты; сообщение человека ждёт и останавливает ход после текущего. */
 class FakeRun {
   msgs: FakeMsg[] = [];
   /** Сколько ещё пунктов впереди. */
@@ -53,6 +53,7 @@ class FakeRun {
   /** Придержать чтение ленты после сообщения: человек успевает уйти из чата. */
   hold: Promise<void> | null = null;
   held = 0;
+  private queue: string[] = [];
   private readonly waiting = new Map<string, () => void>();
 
   private add(role: 'person' | 'agent', text: string, continued = false): FakeMsg {
@@ -70,7 +71,11 @@ class FakeRun {
     if (!m) throw new Error('ничего не идёт');
     m.status = status;
     m.text = `Ответ ${m.seq}.`;
-    if (status === 'done' && this.left > 0) {
+    if (this.queue.length > 0) {
+      for (const text of this.queue) this.add('person', text);
+      this.queue = [];
+      this.add('agent', '');
+    } else if (status === 'done' && this.left > 0) {
       this.left--;
       this.add('agent', '', true);
     }
@@ -119,7 +124,10 @@ class FakeRun {
       if (req.method() === 'POST') {
         const { text } = req.postDataJSON() as { text: string };
         this.sent.push(text);
-        if (this.now) return json(409, { error: 'busy' });
+        if (this.now) {
+          this.queue.push(text);
+          return json(202, { waiting: { id: `w-${this.queue.length}`, createdAt: '2026-12-23T08:00:00.000Z' } });
+        }
         const person = this.add('person', text);
         const agent = this.add('agent', '');
         return json(202, { person: { id: person.id, seq: person.seq }, agent: { id: agent.id, seq: agent.seq, status: 'streaming', provider: 'openai', model: 'm' } });
@@ -130,7 +138,7 @@ class FakeRun {
         await this.hold;
       }
       const messages = this.msgs.filter((m) => after === null || m.seq > Number(after)).map(({ text, ...m }) => ({ ...m, errorReason: null, parts: [{ type: 'text', text }], position: 0, provider: 'openai', model: 'm', createdAt: '2026-12-23T08:00:00.000Z' }));
-      return json(200, { messages: messages.reverse(), nextBefore: null, nextAfter: null });
+      return json(200, { messages: messages.reverse(), waiting: this.queue.map((text, i) => ({ id: `w-${i + 1}`, text, files: [], createdAt: '2026-12-23T08:00:00.000Z' })), nextBefore: null, nextAfter: null });
     }
     return json(200, { chat: { id: CHAT, title: 'Чат', system: null, agentId: null, connectionId: null, model: null, modelSource: 'default', connectionMissing: false, canSend: true, tools: true, runningMessageId: this.now?.id ?? null } });
   }
@@ -158,6 +166,23 @@ describe('агент идёт по пунктам сам', () => {
       await expect.poll(() => talk(page)).toEqual(['person done', 'agent done', 'agent done', 'agent done']);
       expect(await page.getByTestId('chat-stop').count()).toBe(0);
       expect(fake.sent).toEqual(['Ок']);
+    });
+  });
+
+  it('сообщение во время хода принято и ждёт; следующий пункт не начат, уходит оно', async () => {
+    const fake = new FakeRun();
+    fake.left = 5;
+    await fake.run(async (page) => {
+      await say(page, 'Ок');
+      await page.getByTestId('chat-stop').waitFor();
+      // Отправлять нечего — рядом со «Стоп» кнопки нет.
+      expect(await page.getByTestId('chat-send').count()).toBe(0);
+      await say(page, 'Подожди');
+      await page.getByTestId('chat-waiting').waitFor();
+      fake.finish();
+      await expect.poll(() => talk(page)).toEqual(['person done', 'agent done', 'person done', 'agent streaming']);
+      expect(await page.getByTestId('chat-waiting').count()).toBe(0);
+      expect(fake.sent).toEqual(['Ок', 'Подожди']);
     });
   });
 

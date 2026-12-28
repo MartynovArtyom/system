@@ -338,7 +338,10 @@ describe('проход проверки', () => {
         const r = rows.get(id);
         return r ? { id, name: r.name, personal: r.key !== null, sizeBytes: r.body.length, key: r.key } : null;
       },
-      pass: async (id) => void Object.assign(rows.get(id) ?? {}, { state: 'ready', checked: true }),
+      pass: async (id) => {
+        Object.assign(rows.get(id) ?? {}, { state: 'ready', checked: true });
+        return null;
+      },
       lost: async (id) => void Object.assign(rows.get(id) ?? {}, { state: 'ready' }),
       block: async (id, threat, signature) => {
         Object.assign(rows.get(id) ?? {}, { state: 'quarantined', checked: true, threat, signature });

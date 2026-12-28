@@ -44,3 +44,32 @@ export async function readsSince(q: Q, thingId: string, personId: string, revisi
   const r = await q.query<{ since: number }>('SELECT "since" FROM "version_reader" WHERE "thingId" = $1 AND "personId" = $2', [thingId, personId]);
   return r.rows[0]?.since ?? revision;
 }
+
+/** Где у вещей этого вида лежит увиденное, версии и нынешний номер. */
+export interface MarkedKind {
+  /** Таблица «до какой версии человек видел» и её столбец с id вещи. */
+  readonly seen: string;
+  readonly versions: string;
+  readonly id: string;
+  /** Нынешний номер версии вещи t — выражение SQL. */
+  readonly now: string;
+}
+
+/**
+ * С какой версии чужие правки для человека новые — sn."revision"; вещь зовётся t. Пометку «обновлён» получает и тот, кому вещь
+ * открыта, а он её не открывал (Т10.43): счёт — с версии, которую он застал. Доступ забрали и вернули — раньше дня возврата для
+ * него ничего нет (Т10.41). Мастеру открыто почти всё, поэтому ему — только если с ним поделились по имени или он видел сам.
+ * Автору вещь открыта всегда: у него только то, что он видел. NULL — пометки быть не может.
+ */
+export const markedFrom = (kind: MarkedKind, viewer: string): string => `LEFT JOIN LATERAL (
+  SELECT CASE WHEN n."revision" IS NULL AND r."since" IS NULL THEN NULL
+              WHEN t."authorId" = ${viewer} THEN n."revision"
+              WHEN n."revision" IS NULL AND ${isMaster(viewer)}
+                   AND NOT EXISTS (SELECT 1 FROM "thing_access" na WHERE na."thingId" = t."id" AND na."userId" = ${viewer}) THEN NULL
+              ELSE greatest(n."revision", coalesce(r."since", ${kind.now})) END AS "revision"
+    FROM (SELECT 1) one LEFT JOIN "${kind.seen}" n ON n."${kind.id}" = t."id" AND n."personId" = ${viewer}
+    LEFT JOIN "version_reader" r ON r."thingId" = t."id" AND r."personId" = ${viewer}) sn ON true`;
+
+/** Столбцы "seenRevision" и "updated" при markedFrom: своя правка пометки не даёт. */
+export const markColumns = (kind: MarkedKind, viewer: string): string => `sn."revision" AS "seenRevision", (sn."revision" IS NOT NULL AND EXISTS (
+  SELECT 1 FROM "${kind.versions}" nv WHERE nv."${kind.id}" = t."id" AND nv."number" > sn."revision" AND nv."authorId" IS DISTINCT FROM ${viewer})) AS "updated"`;

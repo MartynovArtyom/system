@@ -386,6 +386,8 @@ export interface Chat {
   openFrom?: number | null;
   /** Какие ответы закрыты от читающих открытый чат (5.15, Т05.43); видит только автор. */
   hide?: HideAnswers;
+  /** Почему работа смотрящего здесь стоит (6.61). Нет в ответах до 6.61. */
+  skillStops?: SkillStop[];
 }
 /** Признак вещи, которую ведёт сама Система (4.1, #245 7944319771 п. 1). */
 export type SystemKind = 'notifications';
@@ -419,6 +421,10 @@ export interface ChatMessage {
   memoryUsed?: { ref: string; title: string }[];
   /** Скиллы, которые агент взял для ответа (6.51); скрытое от читателя сервер не отдаёт. */
   skillsUsed?: SkillUsed[];
+  /** Скиллы, названные у этого сообщения (6.78); приходит только автору. */
+  skills?: MessageSkill[];
+  /** Предписанные скиллы, без которых дан ответ (6.61). */
+  skillStop?: SkillStop[];
   /** Агенты, созданные в этом ответе по просьбе человека (3.14). */
   agentsCreated?: { id: string; name: string }[];
   /** Событие вместо текста (4.1); null — обычное сообщение. */
@@ -448,14 +454,39 @@ export interface ChatMessage {
   /** Принять как есть (Т07.45): можно ли и принят ли человеком. */
   canAccept?: boolean;
   acceptedByPerson?: boolean;
+  /** Агент считает кодом (6.68): что идёт сейчас и чем кончился последний запуск. Кому ответ закрыт, тому поля нет. */
+  code?: CodeWork | null;
+  codeRun?: { status: string } | null;
   createdAt: string;
 }
 /** closed — кому-то закрыт; opened — спросивший раскрыл; hidden — раскрыть нельзя: опора из скрытой вещи. */
 export type ForOthers = 'closed' | 'opened' | 'hidden';
 /** one — этот ответ; following — и следующие, закрытые по той же причине (у закрытия обратно — и раскрытые после него). */
 export type AnswerScope = 'one' | 'following';
+/** Скилл у сообщения (6.78). Закрыт или удалён — id нет, имя то, каким его видел автор. */
+export interface MessageSkill {
+  id?: string;
+  title: string;
+  state: 'on' | 'closed' | 'deleted';
+}
 /** Закрытый читателю и удалённый скилл — без имени и id (6.52). */
-export type SkillUsed = { id: string; title: string } | { hidden: true } | { deleted: true };
+export type SkillUsed =
+  /** remove — спросивший может снять его в этом чате; removed — уже снят (6.61). */
+  { id: string; title: string; remove?: 'chat' | null; removed?: boolean } | { hidden: true } | { deleted: true };
+/** Предписанный скилл не поставлен, работа стоит (6.61). unavailable — вопрос чужой, о скилле не говорится; key — пока его можно снять. */
+export interface SkillStop {
+  key?: string;
+  title?: string;
+  state: 'closed' | 'deleted' | 'no-room' | 'unavailable';
+  source?: string;
+}
+export type CodeWork = 'running' | 'queued';
+/** Код и вывод удавшегося запуска: тот же текст, что получила модель; outputCut — вывод обрезан. */
+export interface CodeRun {
+  code: string;
+  output: string;
+  outputCut: boolean;
+}
 /** reason — код из договора #326 7983768417; незнакомый показывается без объяснения. */
 export interface FileUnread {
   fileId: string;
@@ -476,6 +507,8 @@ export interface FilePart {
   state?: FileState | null;
   /** Спросить автора, личный файл или рабочий (5.15, Т16.45); приходит только ему и только до ответа. */
   ask?: boolean;
+  /** Личный файл (6.68): приходит только тому, чей он. Остальным сервер самого файла не отдаёт. */
+  personal?: boolean;
   text?: never;
 }
 /** Проверка наружу не названа: «обрабатывается» и «не загрузился» (5.8, Т17.24). */
@@ -500,6 +533,10 @@ export interface MessageUpdate {
   checking?: boolean;
   /** Следующий ответ, который агент начал сам: пункты плана идут подряд (6.59). */
   nextMessageId?: string | null;
+  /** Растёт, когда изменились свои ждущие сообщения (6.63). */
+  waitingRevision?: number;
+  code?: CodeWork | null;
+  codeRun?: { status: string } | null;
 }
 export const CHATS_API = '/api/chats';
 const chatOne = (id: string): string => `${CHATS_API}/${encodeURIComponent(id)}`;
@@ -521,6 +558,18 @@ export const putChatModel = async (id: string, choice: ChatModelChoice): Promise
 export const deleteChatModel = async (id: string): Promise<Chat> =>
   (await call<{ chat: Chat }>(`${chatOne(id)}/model`, { method: 'DELETE' })).chat;
 export const getChat = async (id: string): Promise<Chat> => (await call<{ chat: Chat }>(chatOne(id))).chat;
+/** Своё сообщение, которое ждёт, пока агент отвечает (6.63). held — ответ не принят, решает человек; problem — уйти не смогло и само не уйдёт. */
+export interface WaitingMessage {
+  id: string;
+  text: string;
+  files: FilePart[];
+  createdAt: string;
+  held?: boolean;
+  problem?: string;
+  /** Вещь, о которой пишет человек (5.10). */
+  about?: string;
+  skills?: MessageSkill[];
+}
 /** Страница переписки: от новых к старым. before — старше; after — новее (3.16); around — окно вокруг сообщения (3.16). */
 export interface MessagesPage {
   messages: ChatMessage[];
@@ -530,6 +579,8 @@ export interface MessagesPage {
   focus?: string;
   /** Откуда спрашивать новое в чате (5.35): приходит с концом переписки. */
   mark?: string;
+  /** Свои ждущие, по порядку; на любой странице — все. */
+  waiting?: WaitingMessage[];
 }
 /**
  * Новое в чате (5.35, #448 8031676034, 8032383574). Права сервер проверяет при каждой отдаче. Владельцу чата messages и
@@ -562,6 +613,14 @@ export const answerForOthers = (chatId: string, messageId: string, open: boolean
 /** Ждёт нового до 20 с; ничего не случилось — ответ пустой, с новой отметкой. */
 export const getChatNews = (id: string, mark: string, signal: AbortSignal): Promise<ChatNews> =>
   call(`${chatOne(id)}/news?after=${encodeURIComponent(mark)}`, { signal });
+/** Сообщения и ответ на них — уже в чате; person — последнее из ушедших. */
+export interface Sent {
+  person: { id: string; seq: number };
+  agent: { id: string; seq: number; status: MessageStatus; errorReason?: string | null; provider: string | null; model: string | null; event?: SystemEvent | null };
+  /** Лимит достигнут (3.9): ответ 202, у агента limit-reached, здесь — лимит на сейчас; scope — чей (3.10). */
+  limit?: ChatLimit;
+}
+/** Агент отвечает — сообщение принято и ждёт (6.63); отправка взамен непринятого ответа и просьба в новый чат не ждут. */
 export const sendMessage = (
   id: string,
   text: string,
@@ -570,20 +629,25 @@ export const sendMessage = (
   about?: string,
   /** Непринятый ответ, запрос которого изменён (6.48): новая пара встаёт вместо прежней. */
   replaces?: string,
-): Promise<{
-  person: { id: string; seq: number };
-  agent: { id: string; seq: number; status: MessageStatus; errorReason?: string | null; provider: string | null; model: string | null; event?: SystemEvent | null };
-  /** Лимит достигнут (3.9): ответ 202, у агента limit-reached, здесь — лимит на сейчас; scope — чей (3.10). */
-  limit?: ChatLimit;
-}> =>
-  postJson(`${chatOne(id)}/messages`, { text, ...(files.length > 0 ? { files } : {}), ...(about === undefined ? {} : { about }), ...(replaces === undefined ? {} : { replaces }) });
+  wait = about === undefined && replaces === undefined,
+  /** Скиллы, названные у сообщения (6.78), по порядку выбора. */
+  skills: readonly string[] = [],
+): Promise<Sent | { waiting: { id: string; createdAt: string } }> =>
+  postJson(`${chatOne(id)}/messages`, { text, ...(files.length > 0 ? { files } : {}), ...(skills.length > 0 ? { skills } : {}), ...(about === undefined ? {} : { about }), ...(replaces === undefined ? {} : { replaces }), ...(wait ? { wait: true } : {}) });
+/** «Не отправлять»: ждущее снято, его содержимое — для поля ввода. Уже ушло — 404. */
+export const cancelWaiting = (id: string, waitingId: string): Promise<{ text: string; files: FilePart[]; about?: string; skills?: MessageSkill[] }> =>
+  call(`${chatOne(id)}/waiting/${encodeURIComponent(waitingId)}`, { method: 'DELETE' });
+/** Отправить придержанные: уходят все вместе. */
+export const sendWaiting = (id: string): Promise<Sent> => postJson(`${chatOne(id)}/waiting/send`, {});
+export const getAnswerCode = (id: string, messageId: string): Promise<CodeRun> => call(`${chatOne(id)}/messages/${encodeURIComponent(messageId)}/code`);
 /** Принять непринятый ответ как есть (Т07.45). */
 export const acceptMessage = (id: string, messageId: string): Promise<unknown> => postJson(`${chatOne(id)}/messages/${encodeURIComponent(messageId)}/accept`, {});
 /** away — вкладка скрыта: человек в чат не смотрит, и готовый ответ станет уведомлением (4.1, п. 4). */
-/** tasks — известное экрану число tasksRevision: другое у сервера — ответ приходит сразу (6.45). */
-export const getMessageUpdates = (chatId: string, messageId: string, after: number, away: boolean, signal?: AbortSignal, tasks?: number): Promise<MessageUpdate> =>
+/** tasks и waiting — известные экрану tasksRevision и waitingRevision: другое у сервера — ответ приходит сразу (6.45, 6.63). */
+/** next — ответ закончен: сервер скажет, когда ушли (или не смогли уйти) ждущие (6.63). */
+export const getMessageUpdates = (chatId: string, messageId: string, after: number, away: boolean, signal?: AbortSignal, seen: { tasks?: number | undefined; waiting?: number; next?: true; code?: CodeWork | null | undefined } = {}): Promise<MessageUpdate> =>
   call<MessageUpdate>(
-    `${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/updates?after=${after}${away ? '&away=1' : ''}${tasks === undefined ? '' : `&tasks=${tasks}`}`,
+    `${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/updates?after=${after}${away ? '&away=1' : ''}${seen.tasks === undefined ? '' : `&tasks=${seen.tasks}`}${seen.waiting === undefined ? '' : `&waiting=${seen.waiting}`}${seen.next ? '&next=1' : ''}${seen.code === undefined ? '' : `&code=${seen.code ?? ''}`}`,
     signal ? { signal } : undefined,
   );
 export const stopChat = (id: string): Promise<{ stopped: boolean; messageId: string | null }> => postJson(`${chatOne(id)}/stop`, {});
@@ -1025,6 +1089,10 @@ export interface SkillItem extends Thing {
   /** Только категории, которые смотрящий видит. */
   categoryIds: string[];
   updatedAt: string;
+  /** Смотрящий отметил его себе «всегда» (6.61). */
+  always?: boolean;
+  /** Знаков текста: по ним считается, поместится ли скилл (6.65); в списке — с 6.78, 0 — скилл пуст. */
+  chars?: number;
 }
 export interface Skill extends SkillItem {
   text: string;
@@ -1032,6 +1100,11 @@ export interface Skill extends SkillItem {
   revision: number;
   /** «Когда применять» (Т10.47). Поля нет — сервер старше 6.51. */
   whenToUse?: string | null;
+  /** Сколько слов скилл добавит в запрос (6.61). Поля нет — отметок «всегда» сервер не знает. */
+  words?: number;
+  /** Поместится ли вместе с уже отмеченными. */
+  willFit?: boolean;
+  checks?: { title: string; everyAnswer: boolean }[];
 }
 export interface SkillPatch {
   revision: number;
@@ -1058,6 +1131,47 @@ export const openSkill = async (id: string): Promise<{ skill: Skill } | { closed
 };
 export const postSkill = (input: { title: string; text: string; categoryIds: string[]; visibility?: CategoryVisibility; whenToUse?: string }): Promise<Skill> =>
   send('POST', SKILLS_API, input);
+/** Своя отметка «всегда» (6.61, Т07.53); id нет у закрытого и удалённого, имя есть: отмечал он сам. */
+export interface AlwaysSkill {
+  key: string;
+  id?: string;
+  title: string;
+  owner?: string;
+  state: 'on' | 'closed' | 'deleted' | 'no-room';
+  words: number;
+}
+export interface AlwaysSkills {
+  items: AlwaysSkill[];
+  words: number;
+  /** Знаков у действующих и предел на один запрос. */
+  chars: number;
+  charsMax: number;
+}
+const ALWAYS_API = `${SKILLS_API}/always`;
+export const getAlwaysSkills = (): Promise<AlwaysSkills> => call(ALWAYS_API);
+export const setAlways = async (id: string): Promise<{ warning?: string }> => {
+  const res = await checked(`${skillOne(id)}/always`, { method: 'PUT' });
+  return res.status === 204 ? {} : ((await res.json()) as { warning?: string });
+};
+export const removeAlways = (ref: string): Promise<void> => sendEmpty('DELETE', `${ALWAYS_API}/${encodeURIComponent(ref)}`);
+/** Снять скилл себе в этом чате и вернуть (Т07.35, Т07.56); ref — key или id. Ответ — свой список чата: по нему ключ сводится с id. */
+const switchSkill = async (method: 'PUT' | 'DELETE', chatId: string, ref: string): Promise<{ key: string; id?: string }[]> =>
+  ((await (await checked(`${chatOne(chatId)}/skills/${encodeURIComponent(ref)}/off`, { method })).json()) as { items: { key: string; id?: string }[] }).items;
+export const skipSkill = (chatId: string, ref: string) => switchSkill('PUT', chatId, ref);
+export const returnSkill = (chatId: string, ref: string) => switchSkill('DELETE', chatId, ref);
+/** Свой скилл в этом чате (Т07.56). source agent — его брал сам агент, а человек снял; off — снят здесь. */
+export interface ChatSkill extends Omit<AlwaysSkill, 'state'> {
+  source: 'here' | 'always' | 'agent';
+  state: AlwaysSkill['state'] | 'off';
+}
+export interface ChatSkills extends Omit<AlwaysSkills, 'items'> {
+  items: ChatSkill[];
+}
+export const getChatSkills = (chatId: string): Promise<ChatSkills> => call(`${chatOne(chatId)}/skills`);
+/** Включить себе «в этом агенте» (Т10.06). */
+export const turnOnSkill = async (chatId: string, id: string): Promise<void> => {
+  await checked(`${chatOne(chatId)}/skills/${encodeURIComponent(id)}`, { method: 'PUT' });
+};
 export const patchSkill = (id: string, patch: SkillPatch): Promise<Skill> => send('PATCH', skillOne(id), patch);
 
 // База знаний (карточка 5.12; сервер 5.6 — #268, типы 5.10 — #272, сообщения чатов 5.11 — #274).

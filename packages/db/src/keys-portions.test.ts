@@ -6,6 +6,8 @@ import { createPersonalKeys, KEYS_PORTION, KeysRequestTooLargeError, keysPortion
 
 const PERSON = '00000000-0000-4000-8000-0000000000aa';
 const MB = 1024 * 1024;
+/** Шифротекст хранилища: без этого начала строку не расшифровывают (6.138). */
+const V = 'vault:v1:';
 
 describe('keysPortions', () => {
   it('режет по числу и по объёму, порядок и состав те же', () => {
@@ -55,8 +57,8 @@ function keysWith(answer: (body: { batch_input: { ciphertext: string }[] }) => {
     now -= text.length;
     const body = JSON.parse(text) as { batch_input: { ciphertext: string }[]; plaintext?: string; ciphertext?: string };
     // Одна штука: шифрование и расшифровка возвращают то же содержимое.
-    if (body.plaintext !== undefined) return reply(200, { data: { ciphertext: body.plaintext } });
-    if (body.ciphertext !== undefined) return reply(200, { data: { plaintext: body.ciphertext } });
+    if (body.plaintext !== undefined) return reply(200, { data: { ciphertext: V + body.plaintext } });
+    if (body.ciphertext !== undefined) return reply(200, { data: { plaintext: body.ciphertext.slice(V.length) } });
     sent.push(body.batch_input.length);
     const r = answer(body);
     return reply(r.status, r.body);
@@ -74,9 +76,9 @@ const echo = (body: { batch_input: { ciphertext: string }[] }) => ({
 describe('decryptPersonalMany порциями', () => {
   it('много вызовов сразу: порядок верный, в работе не больше общего предела', async () => {
     const { keys, sent, most } = keysWith(echo);
-    const items = Array.from({ length: 20 }, (_, i) => Buffer.from(String(i).padEnd(MB / 2, '.')));
+    const items = Array.from({ length: 20 }, (_, i) => Buffer.from((V + String(i)).padEnd(MB / 2, '.')));
     const got = await Promise.all(Array.from({ length: 6 }, () => keys.decryptPersonalMany(PERSON, items)));
-    for (const one of got) expect(one.map((x) => Buffer.from(x.subarray(0, 2)).toString())).toEqual(items.map((x) => x.subarray(0, 2).toString()));
+    for (const one of got) expect(one.map((x) => Buffer.from(x.subarray(0, 11)).toString())).toEqual(items.map((x) => x.subarray(0, 11).toString()));
     expect(Math.max(...sent)).toBe(4);
     expect(most()).toBeGreaterThan(KEYS_PORTION.bytes);
     expect(most()).toBeLessThan(KEYS_PORTION.inFlight + MB / 16);
@@ -85,7 +87,7 @@ describe('decryptPersonalMany порциями', () => {
   it('одиночные шифрование и расшифровка — под тем же общим пределом, что и набор', async () => {
     const { keys, most } = keysWith(echo);
     const plain = Buffer.alloc((3 * MB) / 4, 'я');
-    const sealed = Buffer.from(plain.toString('base64'));
+    const sealed = Buffer.from(V + plain.toString('base64'));
     const set = Array.from({ length: 8 }, () => sealed);
     const got = await Promise.all([
       ...Array.from({ length: 8 }, () => keys.encryptPersonal(PERSON, plain)),
@@ -101,14 +103,28 @@ describe('decryptPersonalMany порциями', () => {
 
   it('сбой порции: ошибка наружу, остальные порции не отправляются', async () => {
     const { keys, sent } = keysWith(() => ({ status: 500, body: {} }));
-    await expect(keys.decryptPersonalMany(PERSON, new Array<Uint8Array>(2000).fill(Buffer.from('x')))).rejects.toBeInstanceOf(KeysUnavailableError);
+    await expect(keys.decryptPersonalMany(PERSON, new Array<Uint8Array>(2000).fill(Buffer.from(`${V}x`)))).rejects.toBeInstanceOf(KeysUnavailableError);
     expect(sent.length).toBeLessThanOrEqual(KEYS_PORTION.parallel);
   });
 
   it('отказ по размеру — не «недоступно»; обычный отказ 400 — как раньше', async () => {
     const big = keysWith(() => ({ status: 400, body: { errors: ['refused JSON input due to high complexity: exceeded maximum number of strings'] } }));
-    await expect(big.keys.decryptPersonalMany(PERSON, [Buffer.from('x')])).rejects.toBeInstanceOf(KeysRequestTooLargeError);
+    await expect(big.keys.decryptPersonalMany(PERSON, [Buffer.from(`${V}x`)])).rejects.toBeInstanceOf(KeysRequestTooLargeError);
     const bad = keysWith(() => ({ status: 400, body: { errors: ['invalid ciphertext'] } }));
-    await expect(bad.keys.decryptPersonalMany(PERSON, [Buffer.from('x')])).rejects.toBeInstanceOf(KeysUnavailableError);
+    await expect(bad.keys.decryptPersonalMany(PERSON, [Buffer.from(`${V}x`)])).rejects.toBeInstanceOf(KeysUnavailableError);
+  });
+});
+
+describe('вид шифротекста (6.138)', () => {
+  it('другой вид — ошибка до обращения к хранилищу; объём порций считается у каждого ключа свой', async () => {
+    const { keys, sent } = keysWith(echo);
+    for (const bad of ['', 'x', 'vault:', 'vault:vx:a', 'opened:', 'opened:x', 'opened:opened:vault:v1:a', 'OPENED:vault:v1:a', ' vault:v1:a', 'p-1:vault:v1:a']) {
+      await expect(keys.decryptPersonal(PERSON, Buffer.from(bad))).rejects.toBeInstanceOf(KeysUnavailableError);
+      await expect(keys.decryptPersonalMany(PERSON, [Buffer.from(`${V}a`), Buffer.from(bad)])).rejects.toBeInstanceOf(KeysUnavailableError);
+    }
+    expect(sent).toEqual([]);
+    const big = (mark: string) => Buffer.from(mark + V + '.'.repeat(MB - 100));
+    await keys.decryptPersonalMany(PERSON, [big(''), big('opened:'), big(''), big('opened:'), big('')]);
+    expect(sent.sort()).toEqual([1, 2, 2]);
   });
 });

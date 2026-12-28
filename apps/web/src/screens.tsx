@@ -12,6 +12,7 @@ import { navigate, replace } from './router';
 import { LlmConnectionsTab } from './llm-connections';
 import { MODELS_PATH } from './models-path';
 import { add, addable, move, remove, restoreAt, TILE_TARGET, type Tile, type TileId } from './tiles';
+import { AlwaysSettings } from './skill-always';
 import { PasswordChangeBlock } from './password-change';
 
 /** Переключатель EN / UK (Э10; Э95 «язык»). Выбор хранится за человеком на сервере (Т04.23). */
@@ -309,6 +310,7 @@ function GeneralSettings(): ReactNode {
           {tr('settingsHome')}
         </Link>
       </section>
+      <AlwaysSettings />
       <PasswordChangeBlock />
       <Link to="/cabinet" testId="settings-back-to-cabinet">
         {tr('backToCabinet')}

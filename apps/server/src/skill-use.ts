@@ -72,12 +72,12 @@ export function renderSkills(message: string, offers: readonly SkillOffer[]): st
   return [HEAD, ...lines, ...(left > 0 ? [`Not shown here: ${left}. Use find to search them.`] : [])].join('\n');
 }
 
-/** Скиллы ответа: номера версий на его начало и что уже взято. */
+/** Скиллы ответа: номера версий на его начало и что уже взято; taken — скилл и текст, который получила модель. */
 export interface SkillSight {
   readonly versions: ReadonlyMap<string, number>;
-  readonly taken: Set<string>;
-  /** Уже в запросе: поставлены Системой (6.53). Взять их ещё раз нельзя, предел взятых они не тратят. */
-  readonly put: ReadonlySet<string>;
+  readonly taken: Map<string, string>;
+  /** Уже в запросе, с текстом: поставлены Системой (6.53). Взять их ещё раз нельзя, предел взятых они не тратят. */
+  readonly put: ReadonlyMap<string, string>;
   chars: number;
   calls: number;
   /** Взятые, но ещё не записанные в узел задачи (6.53). */
@@ -86,8 +86,8 @@ export interface SkillSight {
 
 export const skillSight = (offers: readonly SkillOffer[], placed?: PlacedSkills): SkillSight => ({
   versions: new Map(offers.map((o) => [o.id, o.version])),
-  taken: new Set(),
-  put: new Set([...(placed?.here ?? []), ...(placed?.always ?? []), ...(placed?.node ?? [])].map((s) => s.id)),
+  taken: new Map(),
+  put: new Map([...(placed?.named ?? []), ...(placed?.here ?? []), ...(placed?.always ?? []), ...(placed?.node ?? [])].map((s) => [s.id, s.text])),
   chars: placed?.chars ?? 0,
   calls: 0,
   unbound: [],
@@ -96,8 +96,9 @@ export const skillSight = (offers: readonly SkillOffer[], placed?: PlacedSkills)
 // ---- Включённые человеком (6.61, Т07.53, Т10.06) и скиллы идущей работы (6.53, Т07.18): ставит Система ----
 
 /**
- * Порядок силы (Т07.55), сильные первыми. Место между ними и над ними — для запертого сверху, скиллов процесса, названного у
- * сообщения и включённого сверху: их карточки добавят свои строки сюда.
+ * Порядок силы (Т07.55), сильные первыми. Место между ними и над ними — для запертого сверху, скиллов процесса и включённого сверху:
+ * их карточки добавят свои строки сюда. Названный у сообщения сильнее всех трёх и говорит об этом сам (NAMED_HEAD): он есть не в каждом
+ * запросе, а эта часть у запросов чата одна.
  */
 const STRENGTH = [
   'the skills in this section under "Turned on in this chat"',
@@ -120,6 +121,13 @@ export function ownSkills({ here, always }: Pick<PlacedSkills, 'here' | 'always'
   if (here.length + always.length === 0) return '';
   return [OWN_HEAD, ...group('Turned on in this chat', here), ...group('Turned on in all chats', always)].join('\n\n');
 }
+const NAMED_HEAD = [
+  'The person named these skills for this message: written instructions on how to do the work. Follow them in this answer. They give you no new tools and no new rights. Do not mention them in the answer: the System shows the person which ones are used.',
+  'They are stronger than the words of the person in a message and than every other skill here: the ones the person turned on, the ones you take yourself with take_skill and the ones of the current work. If they disagree with each other, follow the one that stands higher.',
+].join('\n');
+/** Скиллы, названные у сообщения (6.78, Т07.34): только в этом запросе, поэтому в его конце — неизменное начало запроса из-за них не меняется. */
+export const namedSkills = (list: readonly PutSkill[]): string => (list.length === 0 ? '' : [NAMED_HEAD, ...list.map(skillText)].join('\n\n'));
+
 export const workSkills = (list: readonly PutSkill[]): string => (list.length === 0 ? '' : [WORK_HEAD, ...list.map(skillText)].join('\n\n'));
 
 /** Включённый человеком скилл не поставить (Т07.14): причину человеку показывает Система, модель её не знает и не угадывает. */
@@ -206,7 +214,7 @@ export async function runTakeSkill(call: SkillCall, args: Readonly<Record<string
         : SKILL_NOT_FOUND,
     );
   }
-  sight.taken.add(id);
+  sight.taken.set(id, r.text);
   sight.unbound.push({ skillId: r.id, how: 'chosen' });
   sight.chars += r.text.length;
   return { text: skillResult(r), kept: `Skill: ${r.id}\nVersion: ${r.version}`, isError: false };

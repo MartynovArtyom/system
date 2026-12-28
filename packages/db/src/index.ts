@@ -90,6 +90,7 @@ export {
 import { createLlmPrices, type LlmPrices } from './llm-spend.js';
 import { createBackups, type Backups, type PgTools } from './backups.js';
 import { createAgentBase, type AgentBase } from './agent-base.js';
+import { createCodeRuns, type CodeRuns } from './code-runs.js';
 import { createPersonalChats, type PersonalChats } from './personal-chats.js';
 import { createPersonalFiles, type PersonalFiles } from './personal-files.js';
 import { createThingProperties, type ThingPropertiesStore } from './thing-properties.js';
@@ -281,6 +282,7 @@ export {
   MAX_PAGE as MAX_CHAT_PAGE,
   MESSAGE_ERROR_REASONS,
   MESSAGE_FORMAT_FILES,
+  MESSAGE_FORMAT_SKILLS,
   MESSAGE_FORMAT_VERSION,
   MESSAGE_ROLES,
   MESSAGE_STATUSES,
@@ -297,6 +299,7 @@ export {
   type ChatResult,
   type Chats,
   type FilePart,
+  type SkillPart,
   type MessageErrorReason,
   type MessagePage,
   type ClosedView,
@@ -323,6 +326,7 @@ export {
   openTranscripts,
 } from './chats.js';
 export {
+  type AnswerPlace,
   FILE_FORMAT_VERSION,
   FILE_LIMITS,
   FILE_SOURCES,
@@ -363,6 +367,7 @@ export {
   type TextSource,
 } from './base.js';
 export { NO_TEXT_REASONS, TEXT_VIEW, type FileTextInfo, type NoTextReason } from './file-text.js';
+export { CODE_RUN_STATUSES, type CodeRunBody, type CodeRunEnd, type CodeRuns, type CodeRunStatus, type MadeFile } from './code-runs.js';
 export {
   FILE_TYPES,
   SUBTYPE_LANGUAGES,
@@ -429,7 +434,7 @@ export {
   type SkillStopState,
 } from './person-skills.js';
 export { countWords } from './words.js';
-export { SKILL_USE_LIMITS, SKILL_WAYS, type NodeSkillUse, type PlacedSkills, type PutSkill, type ShownSkill, type SkillOffer, type SkillTaker, type SkillUse, type SkillWay, type TakenSkill, type TakeSkill } from './skill-use.js';
+export { SKILL_USE_LIMITS, SKILL_WAYS, type NamedSkill, type NodeSkillUse, type PlacedSkills, type PutSkill, type ShownSkill, type SkillOffer, type SkillTaker, type SkillUse, type SkillWay, type TakenSkill, type TakeSkill } from './skill-use.js';
 export { FINISHED_PAGE, TASK_FORMAT_VERSION, type FinishedTasks, type ChatTask, type TaskChange, type TaskChangeResult, type TaskEditResult, type Tasks, type TasksView } from './tasks.js';
 export { acceptClosed, applyTaskChanges, closedItem, DEFAULT_DONE_WHEN, doneItems, currentPath, duringAnswer, mayAct, namedTasks, parseTaskRef, samePlan, TASK_LIMITS, TASK_STATUSES, TaskRefused, unreadMaterials, untilAccepted, withRead, writingsOf, bindSkill, skillsAtWork, type PersonField, type TaskField, type TaskRead, type TaskDoc, type TaskItem, type TaskRefusal, type TaskStatus, type TaskWriting, type NodeSkill } from './task-rules.js';
 export {
@@ -593,6 +598,8 @@ export interface Database {
   openThingTypes(journal: Journal): ThingTypes;
   /** Агент и база (карточка 5.10): предложения агента, ответ человека, тип по просьбе. keys — для своих личных файлов. */
   openAgentBase(journal: Journal, keys?: PersonalKeys): AgentBase;
+  /** Запуски кода агентом и готовые файлы (карточка 6.67); keys — для личного. */
+  openCodeRuns(journal: Journal, keys?: PersonalKeys): CodeRuns;
   /** Свойства вещи и предложения категорий (карточка 5.14). */
   openThingProperties(journal: Journal, keys?: PersonalKeys): ThingPropertiesStore;
   /** Скиллы (карточки 6.1 и 6.3): создать, открыть, исправить, версии и откат. */
@@ -677,7 +684,9 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
            LIMIT 1`,
           [userId, language],
         );
-        const effective = r.rows[0]?.language;
+        // Соседний запрос вставил язык одновременно: вставка пропущена, а чтение в том же запросе чужой строки не видит.
+        // Она уже сохранена, поэтому её видит следующий запрос.
+        const effective = r.rows[0]?.language ?? (await this.get(userId));
         if (effective === undefined) throw new Error('язык: база не вернула язык человека');
         return effective;
       },
@@ -828,6 +837,9 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
     openSkills(journal) {
       return createSkills(pool, createThings(pool, journal));
+    },
+    openCodeRuns(journal, keys) {
+      return createCodeRuns(pool, journal, keys);
     },
 
     fileIds() {

@@ -68,7 +68,7 @@ export function parseBaseQuery(params: URLSearchParams): BaseQuery {
   };
 }
 
-const openJson = (i: Omit<BaseItem, 'match' | 'snippet'>) => ({
+const openJson = (i: Omit<BaseItem, 'match' | 'snippet' | 'archived'>) => ({
   access: true,
   id: i.id,
   kind: i.kind,
@@ -82,6 +82,9 @@ const openJson = (i: Omit<BaseItem, 'match' | 'snippet'>) => ({
   file: i.file,
 });
 
+/** Найденное в архивном чате (6.118); у остального поля нет. */
+const archivedJson = (i: { readonly archived?: true }) => (i.archived ? { archived: true } : {});
+
 /** Сообщение своего чата (5.11): открыть его — GET /api/chats/<chatId>/messages?around=<messageId>. */
 const messageJson = (m: BaseMessageItem) => ({
   access: true,
@@ -93,12 +96,13 @@ const messageJson = (m: BaseMessageItem) => ({
   createdAt: m.createdAt.toISOString(),
   match: m.match,
   snippet: m.snippet,
+  ...archivedJson(m),
 });
 
 /** Закрытое — только эти поля (Т11.23). */
 const itemJson = (i: BaseItem | BaseClosedItem | BaseMessageItem) => {
   if (!i.access) return { access: false, id: i.id, kind: i.kind, type: i.type, subtype: i.subtype, title: i.title };
-  return i.kind === 'message' ? messageJson(i) : { ...openJson(i), match: i.match, snippet: i.snippet };
+  return i.kind === 'message' ? messageJson(i) : { ...openJson(i), match: i.match, snippet: i.snippet, ...archivedJson(i) };
 };
 
 const cardJson = (c: BaseCard) => ({ ...openJson(c), chatId: c.chatId, text: c.text });

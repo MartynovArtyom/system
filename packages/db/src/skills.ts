@@ -6,7 +6,8 @@ import { loadAccess, loadTree } from './access.js';
 import { decodeCursor, encodeCursor } from './cursor.js';
 import { isUuid, likePattern, type JournalActor } from './journal.js';
 import { lineDiff, type LineChange } from './line-diff.js';
-import { readsSince } from './version-readers.js';
+import { MARKED_SKILL } from './skill-versions.js';
+import { markColumns, markedFrom, readsSince } from './version-readers.js';
 import {
   opens,
   ownsAs,
@@ -38,9 +39,9 @@ export interface SkillItem extends Thing {
   readonly updatedAt: Date;
   /** Когда применять (Т10.47); null — автор не написал. */
   readonly whenToUse: string | null;
-  /** Человек скилл уже открывал, и с тех пор его правил кто-то другой (Т10.19). */
+  /** Кто-то другой правил скилл с тех пор, как человек его видел или, если не открывал, застал открытым (Т10.19, Т10.43). */
   readonly updated: boolean;
-  /** До какой правки человек скилл видел; null — ни разу не открывал. */
+  /** Правки после этой для человека новые: видел до неё или с неё скилл застал; null — сравнивать не с чем. */
   readonly seenRevision: number | null;
 }
 
@@ -103,7 +104,8 @@ export interface SkillQuery {
 }
 
 export interface SkillPage {
-  readonly items: SkillItem[];
+  /** chars — длина текста: пустой скилл у сообщения не назвать, большой может не поместиться (6.78). */
+  readonly items: (SkillItem & { readonly chars: number })[];
   readonly next: string | null;
 }
 
@@ -163,10 +165,8 @@ interface VersionRow {
   newWhen: boolean;
 }
 
-/** Что человек $viewer видел: строка "skill_seen" зовётся n. */
-const seenBy = (viewer: string): string => `n."revision" AS "seenRevision", (n."revision" IS NOT NULL AND EXISTS (
-  SELECT 1 FROM "skill_version" v WHERE v."skillId" = t."id" AND v."number" > n."revision" AND v."authorId" IS DISTINCT FROM ${viewer})) AS "updated"`;
-const SEEN = (viewer: string): string => `LEFT JOIN "skill_seen" n ON n."skillId" = t."id" AND n."personId" = ${viewer}`;
+const seenBy = (viewer: string): string => markColumns(MARKED_SKILL, viewer);
+const SEEN = (viewer: string): string => markedFrom(MARKED_SKILL, viewer);
 
 /** Номера идут подряд: предыдущая — с номером на единицу меньше. Раньше $2 для человека ничего нет, и сравнить с тем нельзя. */
 const VERSION = `v."number", v."title", v."whenToUse", v."authorId", u."email" AS "authorEmail", v."createdAt", CASE WHEN v."restoredFrom" >= $2 THEN v."restoredFrom" END AS "restoredFrom",
@@ -244,10 +244,9 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
   }
 
   /** Первая видимая человеку версия (Т10.39, Т10.41): автору — с начала истории, остальным — с открытия; неличный скилл Мастеру открыт сразу. */
-  async function firstSeen(actor: JournalActor, skill: Thing): Promise<number> {
-    if (skill.authorId === actor.id) return 1;
-    const now = await pool.query<{ revision: number }>('SELECT "revision" FROM "skill" WHERE "id" = $1', [skill.id]);
-    return readsSince(pool, skill.id, actor.id, now.rows[0]?.revision ?? 1);
+  async function firstSeen(q: pg.Pool | pg.PoolClient, actor: JournalActor, id: string): Promise<number> {
+    const r = await q.query<{ mine: boolean; revision: number | null }>('SELECT t."authorId" = $2 AS "mine", s."revision" FROM "thing" t LEFT JOIN "skill" s ON s."id" = t."id" WHERE t."id" = $1', [id, actor.id]);
+    return r.rows[0]?.mine === true ? 1 : readsSince(q, id, actor.id, r.rows[0]?.revision ?? 1);
   }
 
   const upsertText = (client: pg.PoolClient, id: string, now: { text: string; whenToUse: string | null }, revision: number) =>
@@ -277,8 +276,8 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
       const tree = await loadTree(pool, access);
       const size = Math.min(Math.max(1, Math.trunc(limit)), SKILL_LIMITS.pageMax);
       const q = query.trim();
-      const r = await pool.query<SkillRow & { at: string }>(
-        `SELECT ${THING_COLUMNS}, u."email" AS "authorEmail", coalesce(s."updatedAt", t."createdAt") AS "updatedAt", s."whenToUse", ${seenBy('$1')}, ${AT_TEXT} AS "at"
+      const r = await pool.query<SkillRow & { at: string; chars: number }>(
+        `SELECT ${THING_COLUMNS}, u."email" AS "authorEmail", coalesce(s."updatedAt", t."createdAt") AS "updatedAt", s."whenToUse", coalesce(length(s."text"), 0) AS "chars", ${seenBy('$1')}, ${AT_TEXT} AS "at"
            FROM "thing" t JOIN "user" u ON u."id" = t."authorId" LEFT JOIN "skill" s ON s."id" = t."id" ${SEEN('$1')}
           WHERE t."kind" = 'skill' AND NOT t."system" AND ${opens('t', '$1', '$2')}
             AND (NOT $3::boolean OR t."authorId" = $1)
@@ -301,6 +300,7 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
             whenToUse: row.whenToUse,
             updated: row.updated,
             seenRevision: row.seenRevision,
+            chars: row.chars,
           })),
           next: last ? encodeCursor(last.at, last.id) : null,
         },
@@ -370,7 +370,7 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
       const size = Math.min(Math.max(1, Math.trunc(limit)), SKILL_LIMITS.pageMax);
       const r = await pool.query<VersionRow>(
         `SELECT ${VERSION} FROM ${VERSIONS} WHERE v."skillId" = $1 AND v."number" >= $2 AND ($3::integer IS NULL OR v."number" < $3) ORDER BY v."number" DESC LIMIT $4`,
-        [id, await firstSeen(actor, may.value), before ?? null, size + 1],
+        [id, await firstSeen(pool, actor, id), before ?? null, size + 1],
       );
       const rows = r.rows.slice(0, size);
       return { ok: true, value: { items: rows.map(toVersion), next: r.rows.length > size ? (rows.at(-1)?.number ?? null) : null } };
@@ -381,7 +381,7 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
       if (!may.ok) return may;
       const r = await pool.query<VersionRow & { text: string; was: string | null }>(
         `SELECT ${VERSION}, v."text", p."text" AS "was" FROM ${VERSIONS} WHERE v."skillId" = $1 AND v."number" >= $2 AND v."number" = $3`,
-        [id, await firstSeen(actor, may.value), number],
+        [id, await firstSeen(pool, actor, id), number],
       );
       const row = r.rows[0];
       if (row === undefined) return NOT_FOUND;
@@ -395,7 +395,8 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
         gate: async (client) => {
           const now = await current(client, id);
           if (now.revision !== revision) return 'changed';
-          const v = (await client.query<{ text: string }>('SELECT "text" FROM "skill_version" WHERE "skillId" = $1 AND "number" = $2', [id, number])).rows[0];
+          // Граница та же, что у просмотра (Т10.41): версии раньше неё для человека нет.
+          const v = (await client.query<{ text: string }>('SELECT "text" FROM "skill_version" WHERE "skillId" = $1 AND "number" = $2 AND "number" >= $3', [id, number, await firstSeen(client, actor, id)])).rows[0];
           if (v === undefined) return 'not-found';
           next = { text: v.text, whenToUse: now.whenToUse };
           return next.text === now.text ? 'same' : null;

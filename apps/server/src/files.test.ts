@@ -184,8 +184,9 @@ class FakeFiles implements Files {
     const r = this.rows.get(id);
     if (r) this.rows.set(id, { ...r, file: { ...r.file, state } });
   }
-  async pass(id: string): Promise<void> {
+  async pass(id: string): Promise<null> {
     this.to(id, 'ready');
+    return null;
   }
   async lost(id: string): Promise<void> {
     this.to(id, 'ready');

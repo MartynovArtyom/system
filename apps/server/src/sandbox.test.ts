@@ -73,6 +73,22 @@ const job = { personId: 'p1', code: 'print(42)' };
 const inside = () => readdirSync(join(root, 'in'));
 
 describe('запуск и итог', () => {
+  it('есть ли песочница — по папкам обмена; onStart зовётся, когда очередь дошла, один раз на запуск (6.67)', async () => {
+    const sandbox = make();
+    expect(sandbox.available()).toBe(true);
+    const order: string[] = [];
+    runner(({ put }) => {
+      order.push('код');
+      put('result.json', OK);
+    });
+    const both = [1, 2].map((n) => sandbox.run({ ...job, personId: `p${String(n)}`, onStart: () => order.push(`начат ${String(n)}`) }));
+    expect((await Promise.all(both)).map((r) => r.status)).toEqual(['ok', 'ok']);
+    expect(order).toEqual(['начат 1', 'код', 'начат 2', 'код']);
+    rmSync(join(root, 'out'), { recursive: true });
+    expect(make().available()).toBe(false);
+    mkdirSync(join(root, 'out'));
+  });
+
   it('код и файлы доходят до песочницы, итог возвращается, вход после запуска пуст', async () => {
     let seen: unknown;
     runner(({ folder, own, put }) => {

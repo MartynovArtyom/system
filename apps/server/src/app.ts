@@ -34,6 +34,7 @@ import { createChatRoutes, createModelGateway, definePreviousChatsJob, interrupt
 import { createNotificationRoutes, isNotificationsPath, signInLimitReporter, type NotificationRoutes } from './notifications.js';
 import { createChatFiles, createFileRoutes, defineFileCleanup, isFilesPath, scheduleFileCleanup, type FileRoutes } from './files.js';
 import { DEFAULT_FILES_DIR, folderFileStore } from './file-store.js';
+import { createSandbox, DEFAULT_SANDBOX_DIR } from './sandbox.js';
 import { createUploadCheck } from './upload-check.js';
 import { DEFAULT_QUARANTINE_DIR, folderQuarantine } from './upload-quarantine.js';
 import { createSignatures, DEFAULT_SCAN_BASE_DIR, DEFAULT_SCAN_DIR } from './upload-signatures.js';
@@ -116,12 +117,12 @@ export interface HandlerOptions {
 const isModelErrorLike = (err: unknown): boolean => (err as { code?: unknown } | null)?.code === 'MODEL_ERROR';
 
 /** Адреса, которыми меняют права на вещи; после своей вещи в адресе — её id. */
-const RIGHTS_PATHS = /^\/api\/(?:(?:things|skills|base)\/([0-9A-Za-z-]{1,64})|files|categories|people|access-requests|system\/roles|chats\/[^/]+\/proposals)(?:\/|$)/;
+const RIGHTS_PATHS = /^\/api\/(?:(?:things|skills|base)\/([0-9A-Za-z-]{1,64})|files|categories|people|access-requests|system\/roles|chats\/[^/]+\/proposals|chats\/([0-9A-Za-z-]{1,64})\/archive)(?:\/|$)/;
 
 /** Чьи права мог изменить запрос (5.35): id вещи; null — чьи угодно; undefined — ничьи. */
 export function rightsTouched(path: string, method: string): readonly string[] | null | undefined {
   const m = method === 'GET' || method === 'HEAD' ? null : RIGHTS_PATHS.exec(path);
-  return m === null ? undefined : m[1] === undefined ? null : [m[1]];
+  return m === null ? undefined : (m[1] ?? m[2]) === undefined ? null : [(m[1] ?? m[2]) as string];
 }
 
 interface Ctx {
@@ -671,7 +672,10 @@ export async function startServer(
     queue: jobs,
     notifications: events,
     keys: personalKeys,
-    onReady: () => textWork.kick(),
+    onReady: (answer) => {
+      textWork.kick();
+      if (answer !== null) chats.answerChanged(answer.chatId, answer.messageId);
+    },
   });
   uploadCheck.define();
   // Резервные копии (карточка 2.5): задание очереди и расписание раз в сутки; папка места server — том backups.
@@ -731,6 +735,8 @@ export async function startServer(
     },
     agentBase: db.openAgentBase(journal, personalKeys),
     copies: copyBytes(fileStore),
+    // Агент считает кодом (карточка 6.67): инструмент появится, когда на установке есть сервис песочницы.
+    code: { sandbox: createSandbox({ dir: env['SYSTEM_SANDBOX_DIR']?.trim() || DEFAULT_SANDBOX_DIR }), runs: db.openCodeRuns(journal, personalKeys), memory, store: fileStore, onMade: () => uploadCheck.kick() },
     onCopied: () => textWork.kick(),
   });
   await jobs.start();

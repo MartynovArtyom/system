@@ -1,6 +1,7 @@
 // Возврат ответа на переделку (карточка 6.44; Т07.28, механизм для Т07.20). Законченный ответ проходит проверки Системы; нарушение —
 // тот же запрос с черновиком и тем, что не выполнено. Смысла ответа Система не судит: проверка видит только то, что сделано.
 import { describeRead, UNSTATED_IS_WHOLE, unreadMaterials, type ChatMessage, type NotAccepted, type TaskRead } from '@system/db';
+import type { ModelRequest } from './chats.js';
 import { FILE_TOOLS, READ_FILE } from './file-tools.js';
 import type { TaskSight } from './task.js';
 
@@ -25,19 +26,24 @@ export interface MadeCall {
   readonly ok: boolean;
 }
 
-export interface CheckedAnswer {
+/** Законченный ответ, чей бы он ни был: чата или шага процесса. */
+export interface FinishedAnswer {
   /** Текст последнего круга: то, что проверяется. */
   readonly text: string;
-  readonly tasks: TaskSight;
-  readonly reading: TaskRead;
-  /** Знаков из файлов, отданных инструментами в этом ответе. */
-  readonly fileChars: number;
   /** Все вызовы инструментов за ответ по порядку, вместе с возвращёнными вариантами. */
   readonly calls: readonly MadeCall[];
 }
 
+/** Ответ в чате: ещё задачи и прочитанное. */
+export interface CheckedAnswer extends FinishedAnswer {
+  readonly tasks: TaskSight;
+  readonly reading: TaskRead;
+  /** Знаков из файлов, отданных инструментами в этом ответе. */
+  readonly fileChars: number;
+}
+
 /** Проверка ответа. Признаки скиллов (Т07.18, карточка 6.8) добавляются в этот же список. */
-export type AnswerCheck = (answer: CheckedAnswer) => readonly Violation[] | Promise<readonly Violation[]>;
+export type AnswerCheck<A extends FinishedAnswer = CheckedAnswer> = (answer: A) => readonly Violation[] | Promise<readonly Violation[]>;
 
 /**
  * Материал задачи не дочитан, хотя прочитать можно было. Задача в один шаг должна закончиться этим ответом, любую другую модель
@@ -89,6 +95,51 @@ const canonical = (v: unknown): string =>
 /** Такое же действие в этом ответе уже выполнено. */
 export const alreadyDone = (calls: readonly MadeCall[], name: string, args: unknown): boolean =>
   calls.some((c) => c.ok && c.name === name && canonical(c.args) === canonical(args));
+
+/** again — тот же запрос с черновиком и тем, что не выполнено; его ответ проверяется снова, с redone на один больше. */
+export type Review =
+  | { readonly verdict: 'accepted' }
+  | { readonly verdict: 'not-accepted'; readonly rules: readonly NotAccepted[] }
+  | { readonly verdict: 'again'; readonly rules: readonly NotAccepted[]; readonly request: ModelRequest };
+
+/**
+ * Проверить законченный ответ и решить, что дальше (Т07.20). Общее для чата и процесса (6.49): сам ответ, его поток и запись — у того, кто
+ * спрашивает.
+ */
+export async function reviewAnswer<A extends FinishedAnswer>(p: {
+  readonly answer: A;
+  readonly checks: readonly AnswerCheck<A>[];
+  /** Запрос, на который дан ответ. */
+  readonly request: ModelRequest;
+  /** Инструменты ответа: в последнем круге их в запросе нет, а при переделке они нужны снова. */
+  readonly tools: ModelRequest['tools'];
+  /** Сколько раз ответ уже вернулся. */
+  readonly redone: number;
+  /** Оборвался по длине — повтор, скорее всего, оборвётся там же (#322, 7982513781). */
+  readonly cutByLength: boolean;
+  /** Можно ли платить за ещё одну попытку. Спрашивается, только когда ответ вернулся бы: здесь записывают расход черновика. */
+  readonly mayRedo: () => Promise<boolean>;
+}): Promise<Review> {
+  const broken: Violation[] = [];
+  for (const check of p.checks) broken.push(...(await check(p.answer)));
+  if (broken.length === 0) return { verdict: 'accepted' };
+  const rules = brokenRules(broken);
+  if (p.redone >= REDO_MAX || p.cutByLength || !(await p.mayRedo())) return { verdict: 'not-accepted', rules };
+  const draft = p.answer.text;
+  return {
+    verdict: 'again',
+    rules,
+    request: {
+      ...p.request,
+      messages: [
+        ...p.request.messages,
+        ...(draft === '' ? [] : [{ role: 'agent' as const, parts: [{ type: 'text' as const, text: draft }] }]),
+        { role: 'person', parts: [{ type: 'text', text: redoNote(broken) }] },
+      ],
+      ...(p.tools ? { tools: p.tools } : {}),
+    },
+  };
+}
 
 // ---- Непринятый ответ у человека и «Изменить и попробовать ещё раз» (карточка 6.48; Т07.50, Т07.20; договор #323 7989436725) ----
 

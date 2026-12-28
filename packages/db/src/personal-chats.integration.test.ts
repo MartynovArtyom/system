@@ -9,10 +9,11 @@ import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   openDatabase, PersonalClosedError, SEALED_CHAT_TITLE,
-  type AccessRequests, type Base, type Chats, type Database, type Files, type Memory, type OpeningHistory, type OpeningNotice, type PersonalChatResult, type PersonalChats, type PersonalKeys,
+  type AccessRequests, type Base, type Chats, type CodeRuns, type Database, type Files, type Memory, type MemoryReader, type OpeningHistory, type OpeningNotice, type PersonalChatResult, type PersonalChats, type PersonalKeys,
   type Roles, type StoredFile, type Tasks, type ThingPropertiesStore, type Things,
 } from './index.js';
 import { openPlaces } from './chats.js';
+import { FILE_LIMITS } from './files.js';
 import { CLOSED_FIELD } from './task-view.js';
 import { memoryJournal } from './memory-journal.test.js';
 
@@ -1189,6 +1190,216 @@ describe.skipIf(url === '')('личный чат на настоящих Postgre
         expect([await reads(bob), await reads(kim)]).toEqual([f.id, undefined]);
         await admin.query(`UPDATE "file" SET "originAnswer" = NULL, "source" = 'base-upload' WHERE "id" = $1`, [f.id]);
         expect(await chats.getMessage(kim, c, id)).toEqual({ ok: false, error: 'not-found' });
+      });
+
+      describe('агент считает кодом: записи и готовый файл (6.67; Т16.61, Т16.64–Т16.66)', () => {
+        const CODE = 'print("итого 4242")';
+        const OUTPUT = 'итого 4242';
+        const NAME = 'сводка недостач.xlsx';
+        let runs: CodeRuns;
+        beforeAll(() => {
+          runs = db.openCodeRuns(journal, keys);
+        });
+        const reader = (chatId: string, messageId: string, who: Person = ann): MemoryReader => ({ actor: who, agentId: 'agent-1', chatId, messageId });
+        /** Запуск, как его ведёт сервер: опора ответа, начало, места, итог. */
+        async function counted(c: string, id: string, sources: string[], who: Person = ann): Promise<{ personal: boolean; file: string }> {
+          expect(await memory.noteSources(who, c, id, 'read', sources.map((s) => `file:${s}`))).toBe(true);
+          const begun = await runs.begin(reader(c, id, who), sources);
+          if (begun === null) throw new Error('запуск не начат');
+          const [place] = await runs.places(who, begun.personal, [NAME]);
+          if (!place) throw new Error('нет места');
+          expect(await runs.finish(reader(c, id, who), { status: 'ok', ms: 7, code: CODE, output: OUTPUT, outputCut: false, files: [{ ...place, sizeBytes: 10, mime: 'text/csv' }] })).toBe('ok');
+          return { personal: begun.personal, file: place.id };
+        }
+        const opensFile = async (who: Person, id: string): Promise<string> => {
+          const r = await files.get(who, id);
+          return r.ok ? r.value.name : r.error;
+        };
+        const seesRun = async (who: Person, id: string) => [(await runs.statuses(who.id, [id])).get(id), (await runs.get(who.id, id))?.output];
+
+        it('рабочий источник: файл рождается «скрытым», пока не проверен — никому из читателей; потом открыт всем, кто видит ответ, и только им', async () => {
+          const [c, f] = [await plain(ann, bob, kim), await work(bob)];
+          const id = await answer(c, { text: 'посчитано' });
+          const { personal: own, file } = await counted(c, id, [f]);
+          expect(own).toBe(false);
+          expect(await row(file)).toEqual({ title: NAME, visibility: 'hidden', personalOrigin: false });
+          expect((await admin.query('SELECT "source", "state", "answerId", "originAnswer" FROM "file" WHERE "id" = $1', [file])).rows).toEqual([{ source: 'agent', state: 'checking', answerId: id, originAnswer: null }]);
+          expect(await opensFile(bob, file)).toBe('not-found');
+          // Проверка говорит, под каким ответом появился файл; второй раз и у загруженного человеком — ничего.
+          expect([await files.pass(file), await files.pass(file), await files.pass(f)]).toEqual([{ chatId: c, messageId: id }, null, null]);
+          // Ким закрыт исходный файл, значит, и ответ, и файл под ним.
+          expect(await shutTo(kim, c)).toEqual([1]);
+          expect([await opensFile(ann, file), await opensFile(master, file), await opensFile(bob, file), await opensFile(kim, file)]).toEqual([NAME, NAME, NAME, 'not-found']);
+          expect([...(await files.statesFor(bob, [file])).keys(), ...(await files.statesFor(kim, [file])).keys()]).toEqual([file]);
+          // Спросивший раскрыл ответ — открылся и файл; закрыл обратно — закрылся.
+          await good(chats.openAnswer(ann, c, id, 'one'));
+          expect(await opensFile(kim, file)).toBe(NAME);
+          await good(chats.closeAnswer(ann, c, id, 'one'));
+          expect(await opensFile(kim, file)).toBe('not-found');
+          // Чат у Боба забрали — файла нет.
+          await deny(c, bob);
+          expect(await opensFile(bob, file)).toBe('not-found');
+          // Им можно поделиться отдельно от чата, как всяким файлом (слова владельца 23.12).
+          await good(things.share(ann, file, bob.id));
+          expect(await opensFile(bob, file)).toBe(NAME);
+        });
+
+        it('код и вывод хранятся у удавшегося; новый запуск ответа прежний заменяет; неудачный вывода не хранит', async () => {
+          const [c, f] = [await plain(ann, bob), await work(bob)];
+          const id = await answer(c);
+          await counted(c, id, [f]);
+          for (const who of [ann, bob]) expect(await seesRun(who, id)).toEqual(['ok', OUTPUT]);
+          expect(await runs.get(bob.id, id)).toEqual({ code: CODE, output: OUTPUT, outputCut: false });
+          await runs.begin(reader(c, id), []);
+          expect(await seesRun(ann, id)).toEqual([undefined, undefined]);
+          for (const status of ['error', 'time', 'memory', 'output', 'input', 'failed', 'busy', 'unavailable'] as const) {
+            await runs.finish(reader(c, id), { status, ms: 1 });
+            expect(await seesRun(bob, id)).toEqual([status, undefined]);
+          }
+          await runs.finish(reader(c, id), { status: 'stopped', ms: 1 });
+          expect(await seesRun(ann, id)).toEqual([undefined, undefined]);
+          expect((await admin.query('SELECT "body", "sealed" FROM "chat_code_run" WHERE "messageId" = $1', [id])).rows).toEqual([{ body: null, sealed: null }]);
+        });
+
+        it('хоть один исходный файл личный: итог, код и файл — только запустившему, вопроса «личное или рабочее» нет; в базе всё закрыто ключом (Т16.65)', async () => {
+          const c = await empty();
+          const [own, id] = [await upload(c), await answer(c)];
+          const { personal: mine, file } = await counted(c, id, [own.id]);
+          await files.pass(file);
+          expect(mine).toBe(true);
+          expect(await files.asks(ann, [file])).toEqual(new Set());
+          expect(await opensFile(ann, file)).toBe(NAME);
+          expect(await seesRun(ann, id)).toEqual(['ok', OUTPUT]);
+          const raw = (await admin.query('SELECT f."sealedKey" IS NOT NULL AS "key", f."nameSealed" IS NOT NULL AS "name", t."title", r."body", r."sealed" IS NOT NULL AS "sealed" FROM "file" f JOIN "thing" t ON t."id" = f."id" JOIN "chat_code_run" r ON r."messageId" = f."answerId" WHERE f."id" = $1', [file])).rows;
+          expect(raw).toEqual([{ key: true, name: true, title: expect.not.stringContaining('сводка') as string, body: null, sealed: true }]);
+          await openAs(c, 'read');
+          for (const who of [bob, master]) {
+            expect(await opensFile(who, file)).toBe('not-found');
+            expect(await seesRun(who, id)).toEqual([undefined, undefined]);
+          }
+          expect(await things.share(ann, file, bob.id)).toEqual({ ok: false, error: 'forbidden' });
+          expect(await seesRun(ann, id)).toEqual(['ok', OUTPUT]);
+        });
+
+        it('личным итогом поделились (5.26): открывают коллега и Мастер, а читающим чат ни файл, ни ответ, ни код не открылись', async () => {
+          const c = await empty();
+          const [own, id] = [await upload(c), await answer(c)];
+          const { file } = await counted(c, id, [own.id]);
+          await files.pass(file);
+          await openAs(c, 'read');
+          const personalFiles = db.openPersonalFiles(journal, keys);
+          const asked = await personalFiles.share(ann, file, bob.id, undefined);
+          if (asked === null || asked.ok || asked.error !== 'confirm-required') throw new Error('подтверждение не спрошено');
+          expect(await personalFiles.share(ann, file, bob.id, asked.notice.confirm)).toMatchObject({ ok: true });
+          expect([await opensFile(ann, file), await opensFile(bob, file), await opensFile(master, file)]).toEqual([NAME, NAME, NAME]);
+          await allow(c, kim);
+          await chats.openAnswer(ann, c, id, 'one');
+          expect(await opensFile(kim, file)).toBe('not-found');
+          for (const who of [bob, master, kim]) expect(await seesRun(who, id)).toEqual([undefined, undefined]);
+        });
+
+        it('личный чат: рабочий источник — обычный файл; без источников или после прочитанного личного — личный', async () => {
+          const c = await empty();
+          const f = await upload(c);
+          await good(files.answerOrigin(ann, [f.id], 'work'));
+          expect((await counted(c, await answer(c), [f.id])).personal).toBe(false);
+          expect((await counted(c, await answer(c), [])).personal).toBe(true);
+          const other = await empty(ann, 'Чат Б');
+          const id = await answer(c, { read: [`chat:${other}`] });
+          expect((await counted(c, id, [f.id])).personal).toBe(true);
+          // В обычном чате без источников — обычный: переписку и так читают участники.
+          const open_ = await plain(ann);
+          expect((await counted(open_, await answer(open_), [])).personal).toBe(false);
+        });
+
+        it('один запуск ответа был личным — личный и следующий: прочитанное модель уже знает', async () => {
+          const c = await empty();
+          const [own, id] = [await upload(c), await answer(c)];
+          const f = await upload(c);
+          await good(files.answerOrigin(ann, [f.id], 'work'));
+          expect((await runs.begin(reader(c, id), [own.id]))?.personal).toBe(true);
+          expect((await runs.begin(reader(c, id), [f.id]))?.personal).toBe(true);
+        });
+
+        it('личный чат уже открыт: по личному файлу итог всё равно личный, и следующий запуск ответа тоже; раскрытый ответ ни файла, ни кода не открывает', async () => {
+          const c = await empty();
+          const [own, f] = [await upload(c), await upload(c)];
+          await good(files.answerOrigin(ann, [f.id], 'work'));
+          await openAs(c, 'read');
+          const id = await answer(c);
+          expect((await runs.begin(reader(c, id), [f.id]))?.personal).toBe(false);
+          expect((await counted(c, id, [own.id])).personal).toBe(true);
+          const { personal: mine, file } = await counted(c, id, [f.id]);
+          await files.pass(file);
+          expect(mine).toBe(true);
+          await chats.openAnswer(ann, c, id, 'one');
+          for (const who of [bob, master]) expect([await opensFile(who, file), await seesRun(who, id)]).toEqual(['not-found', [undefined, undefined]]);
+          expect([await opensFile(ann, file), await seesRun(ann, id)]).toEqual([NAME, ['ok', OUTPUT]]);
+        });
+
+        it('журнал: кто, какие файлы, чем кончилось и сколько шло — ни кода, ни вывода, ни имён; не записалось начало — запуска нет (Т16.66)', async () => {
+          const [c, f] = [await plain(ann), await work()];
+          const id = await answer(c);
+          journal.records.length = 0;
+          const { file } = await counted(c, id, [f]);
+          await runs.finish(reader(c, id), { status: 'time', ms: 60_000 });
+          const base_ = { person: { id: ann.id, label: ann.email }, via: { kind: 'agent', id: 'agent-1' }, object: { type: 'thing', id: c }, place: { chatId: c, messageId: id } };
+          expect(journal.records.filter((r) => r.action.startsWith('code.'))).toEqual([
+            { action: 'code.started', ...base_, change: { 'source-files': { after: [f] } } },
+            { action: 'code.finished', ...base_, change: { result: { after: 'code-ok' }, 'duration-ms': { after: 7 }, 'made-files': { after: [file] } } },
+            { action: 'code.finished', ...base_, change: { result: { after: 'code-time' }, 'duration-ms': { after: 60_000 } } },
+          ]);
+          expect(JSON.stringify(journal.records)).not.toMatch(/4242|print|сводка|смета/);
+          journal.down = true;
+          const two = await answer(c);
+          await expect(runs.begin(reader(c, two), [f])).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+          expect((await admin.query('SELECT 1 FROM "chat_code_run" WHERE "messageId" = $1', [two])).rowCount).toBe(0);
+          journal.down = false;
+          // Не записался итог — нет и файла.
+          await runs.begin(reader(c, two), [f]);
+          const [place] = await runs.places(ann, false, [NAME]);
+          if (!place) throw new Error('нет места');
+          journal.down = true;
+          await expect(runs.finish(reader(c, two), { status: 'ok', ms: 1, code: CODE, output: OUTPUT, outputCut: false, files: [{ ...place, sizeBytes: 10, mime: 'text/csv' }] })).rejects.toMatchObject({ code: 'JOURNAL_UNAVAILABLE' });
+          expect([await row(place.id), await seesRun(ann, two)]).toEqual([undefined, [undefined, undefined]]);
+        });
+
+        it('чужой ответ, слова человека и ответ другого чата запуском не занять; места нет — ничего не записано', async () => {
+          const [c, other] = [await plain(ann, bob), await plain(ann)];
+          const [id, asks] = [await answer(c), await say(c, 'вопрос')];
+          expect([await runs.begin(reader(c, id, bob), []), await runs.begin(reader(c, asks), []), await runs.begin(reader(other, id), []), await runs.begin(reader(c, 'x'), [])]).toEqual([null, null, null, null]);
+          await runs.begin(reader(c, id), []);
+          const [place] = await runs.places(ann, false, [NAME]);
+          if (!place) throw new Error('нет места');
+          const huge = { ...place, sizeBytes: FILE_LIMITS.totalMax, mime: 'text/csv' };
+          expect(await runs.finish(reader(c, id), { status: 'ok', ms: 1, code: CODE, output: OUTPUT, outputCut: false, files: [huge] })).toBe('no-space');
+          expect([await row(place.id), await seesRun(ann, id)]).toEqual([undefined, [undefined, undefined]]);
+        });
+
+        it('готовый файл в другом ответе: с ним переходит то, из чего он сделан; сам он читателю ответа не закрыт', async () => {
+          const [c, f] = [await plain(ann, bob, kim), await work(bob)];
+          const id = await answer(c);
+          const { file } = await counted(c, id, [f]);
+          await files.pass(file);
+          await answer(c, { read: [`file:${file}`] });
+          expect([await shutTo(bob, c), await shutTo(kim, c)]).toEqual([[], [1, 2]]);
+          // И в чате, где исходного файла никто не называл.
+          const other = await plain(ann, bob, kim);
+          await answer(other, { read: [`file:${file}`] });
+          expect(await shutTo(kim, other)).toEqual([1]);
+        });
+
+        it('право на исходный файл: второй взгляд видит отнятый доступ и журнал не пишет', async () => {
+          const f = await upload(await plain(bob), 'смета.txt', bob);
+          await allow(f.id, ann);
+          const c = await plain(ann);
+          const at = reader(c, await answer(c));
+          expect((await memory.openFile(at, f.id))?.file).toMatchObject({ id: f.id, name: 'смета.txt' });
+          journal.records.length = 0;
+          expect(await memory.stillOpen(at, f.id)).toBe(true);
+          await deny(f.id, ann);
+          expect([await memory.stillOpen(at, f.id), await memory.stillOpen(at, 'x'), journal.records.length]).toEqual([false, false, 0]);
+        });
       });
 
       it('ответ по скрытой вещи раскрыть нельзя; раскрытый до этого читателю тоже не виден (Т05.28)', async () => {

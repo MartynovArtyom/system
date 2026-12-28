@@ -372,17 +372,25 @@ describe('Э90 «Данные»: блок «Копии»', () => {
 
   it('сбой опроса заданий: кнопка остаётся «делается», опрос повторяется; задание кончилось неудачей — причина в последней копии', async () => {
     const fake = new FakeBackups();
-    fake.jobScript = ['error', 'error', 'active', 'failed'];
+    // Последний ответ повторяется, пока его не сменят: «ещё идёт» держится, сколько нужно проверкам.
+    fake.jobScript = ['error', 'error', 'active'];
     const { context, page } = await masterPage(fake);
+    // Секунды между опросами проматываются, а не ждутся.
+    const nextPoll = async <T>(seen: () => T | Promise<T>): Promise<T> => {
+      await page.clock.runFor(1_000);
+      return seen();
+    };
     try {
+      await page.clock.install();
       await page.goto(`${base}/system/data`);
       const run = page.getByTestId('backup-run');
       await run.click();
       // После двух сбоев опроса задание ещё идёт: кнопка недоступна, «последняя копия» прежняя.
-      await expect.poll(() => fake.jobPolls, { timeout: 10_000 }).toBeGreaterThanOrEqual(3);
+      await expect.poll(() => nextPoll(() => fake.jobPolls), { timeout: 10_000 }).toBeGreaterThanOrEqual(3);
       expect(await run.isDisabled()).toBe(true);
       expect(await page.getByTestId('backup-last').getAttribute('data-ok')).toBeNull();
-      await expect.poll(() => page.getByTestId('backup-last').getAttribute('data-ok'), { timeout: 10_000 }).toBe('false');
+      fake.jobScript = ['failed'];
+      await expect.poll(() => nextPoll(() => page.getByTestId('backup-last').getAttribute('data-ok')), { timeout: 10_000 }).toBe('false');
       expect(await page.getByTestId('backup-last').textContent()).toContain('failed: the database could not be read for the backup. (pg_dump: connection refused)');
       expect(await run.isDisabled()).toBe(false);
       expect(await page.getByTestId('backup-run-error').count()).toBe(0);

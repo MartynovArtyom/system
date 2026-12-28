@@ -16,7 +16,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler } from '../../server/src/app';
 import { stubWhoAmI } from '../../server/src/whoami-stub.test';
 import { ERROR_REASONS } from '../../server/src/chats';
-import { ApiError, type Agent, type AnswerCut, type Chat, type ChatLimit, type ChatMessage, type LlmConnection, type LlmLimit, type MessageStatus, type SkillUsed } from './api';
+import { ApiError, type Agent, type AnswerCut, type Chat, type ChatLimit, type ChatMessage, type LlmConnection, type LlmLimit, type MessageStatus, type SkillStop, type SkillUsed } from './api';
 import { canRaiseLimit, CHAT_ERRORS, chatReason, chatRequestError, createError } from './chat';
 import { CHOICE_ERRORS, choiceError, choiceText, PROVIDER_REASONS } from './chat-model';
 import { agentFail, agentFailText } from './agents';
@@ -141,6 +141,7 @@ interface FakeMsg {
   cut?: AnswerCut;
 }
 
+const STOP: SkillStop = { key: 'k-1', title: 'Тон', state: 'closed', source: 'here' };
 const pos = (text: string): number => text.length * 7 + 3;
 
 class FakeChats {
@@ -172,6 +173,16 @@ class FakeChats {
   /** Модель по умолчанию — чем отвечает чат без своего выбора. */
   defaultModel = 'm-main';
   requests: { method: string; path: string; body: unknown }[] = [];
+  /** Причины остановки из-за скиллов (6.51); null — сервер о них не знает. */
+  stops: SkillStop[] | null = null;
+  /** Придержать следующий ответ на такой запрос: что в нём, решено сразу, приходит он после open. */
+  held: { method: string; path: string; caught: boolean; gate: Promise<void> } | null = null;
+  hold(method: string, path: string): { caught: () => boolean; open: () => void } {
+    let open = (): void => undefined;
+    const held = { method, path, caught: false, gate: new Promise<void>((r) => (open = r)) };
+    this.held = held;
+    return { caught: () => held.caught, open };
+  }
 
   addChat(title: string | null = null): Chat {
     const c: Chat = {
@@ -245,8 +256,14 @@ class FakeChats {
     await context.route(/\/api\/chats(\/.*)?(\?.*)?$/, (route) => this.handle(route));
   }
 
-  private json(route: Route, status: number, body: unknown): Promise<void> {
-    return route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+  private async json(route: Route, status: number, body: unknown): Promise<void> {
+    const text = JSON.stringify(body);
+    const { held } = this;
+    if (held && !held.caught && held.method === route.request().method() && held.path === new URL(route.request().url()).pathname) {
+      held.caught = true;
+      await held.gate;
+    }
+    return route.fulfill({ status, contentType: 'application/json', body: text });
   }
 
   private async handle(route: Route): Promise<void> {
@@ -286,7 +303,7 @@ class FakeChats {
     const chat = this.chats.find((c) => c.id === m?.[1]);
     if (!m || !chat) return this.json(route, 404, { error: 'not-found' });
     const list = this.msgs.get(chat.id) ?? [];
-    if (!m[2]) return this.json(route, 200, { chat: { ...this.chatJson(chat), runningMessageId: list.find((x) => x.status === 'streaming')?.id ?? null } });
+    if (!m[2]) return this.json(route, 200, { chat: { ...this.chatJson(chat), ...(this.stops ? { skillStops: this.stops } : {}), runningMessageId: list.find((x) => x.status === 'streaming')?.id ?? null } });
     if (m[2] === '/stop') {
       const run = list.find((x) => x.status === 'streaming');
       if (run?.answer) {
@@ -521,6 +538,18 @@ async function open(
   return { context, page, errors };
 }
 
+/**
+ * Жать, пока кнопка есть. Пока страница грузится, кнопка стоит выключенной, а с последней страницей исчезает: нажатие, начатое
+ * в этот миг, ждало бы её до конца срока теста (0.30). Поэтому оно короткое; кнопка, которая не нажимается, но осталась, — по-прежнему срок теста.
+ */
+const pressUntilGone = async (page: Page, testId: string): Promise<void> => {
+  const button = page.getByTestId(testId);
+  while ((await button.count()) > 0) {
+    await button.click({ timeout: 300 }).catch(() => undefined);
+    await page.waitForTimeout(50);
+  }
+};
+
 const agentMsgs = (page: Page) => page.getByTestId('chat-message').and(page.locator('[data-role="agent"]'));
 const personMsgs = (page: Page) => page.getByTestId('chat-message').and(page.locator('[data-role="person"]'));
 const noHScroll = (page: Page): Promise<boolean> => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
@@ -684,10 +713,7 @@ describe('Э24 чат: история', () => {
       await page.getByTestId('chat-history-more').waitFor();
       expect(await page.getByTestId('chat-message').count()).toBe(50);
       expect(await page.getByTestId('chat-history-start').count()).toBe(0);
-      for (let i = 0; i < 5 && (await page.getByTestId('chat-history-start').count()) === 0; i++) {
-        await page.getByTestId('chat-history-more').click();
-        await page.waitForTimeout(200);
-      }
+      await pressUntilGone(page, 'chat-history-more');
       await page.getByTestId('chat-history-start').waitFor();
       expect(await page.getByTestId('chat-history-more').count()).toBe(0);
       const texts = await personMsgs(page).getByTestId('chat-message-text').allInnerTexts();
@@ -1021,6 +1047,66 @@ describe('выбор и смена модели (3.19)', () => {
       await context.close();
     }
   });
+
+  it('модель сменили, пока экран перечитывал чат после ответа: на экране новая, причина остановки свежая (6.127)', async () => {
+    const fake = new FakeChats();
+    fake.stops = [];
+    const chat = fake.addChat('Чат');
+    const at = `/api/chats/${chat.id}`;
+    fake.next = { chunks: ['ответ'], stepMs: 20 };
+    const { context, page, errors } = await open(fake, `/cabinet/comp/chats/${chat.id}`);
+    const ask = async (text: string): Promise<void> => {
+      await page.getByTestId('chat-input').fill(text);
+      await page.getByTestId('chat-send').click();
+    };
+    const pick = async (): Promise<void> => {
+      await page.getByTestId('chat-model-change').click();
+      await page.getByTestId('chat-model-connection').selectOption('conn-b');
+      await expect.poll(() => page.getByTestId('chat-model-select').inputValue()).toBe('m-b2');
+      await page.getByTestId('chat-model-save').click();
+    };
+    const reads = (): number => fake.requests.filter((r) => r.method === 'GET' && r.path === `/${chat.id}`).length;
+    const stops = page.locator('[data-testid=chat-skill-stop][data-where=input]');
+    try {
+      await expect.poll(() => source(page)).toBe('default');
+      // Чат прочитан с прежней моделью, ответ в пути; человек меняет модель, и только потом он приходит.
+      const reread = fake.hold('GET', at);
+      await ask('первый');
+      await expect.poll(reread.caught).toBe(true);
+      await pick();
+      await expect.poll(() => source(page)).toBe('own');
+      const before = reads();
+      fake.stops = [STOP];
+      reread.open();
+      await stops.waitFor();
+      expect(reads()).toBe(before + 1);
+      expect(await source(page)).toBe('own');
+      // То же с возвратом к умолчанию.
+      const again = fake.hold('GET', at);
+      await ask('второй');
+      await expect.poll(again.caught).toBe(true);
+      await page.getByTestId('chat-model-reset').click();
+      await expect.poll(() => source(page)).toBe('default');
+      fake.stops = [];
+      again.open();
+      await expect.poll(() => stops.count()).toBe(0);
+      expect(await source(page)).toBe('default');
+      // Наоборот: чат перечитан, пока шла смена модели. Ответ на смену причин не несёт и свежую не стирает.
+      const change = fake.hold('PUT', `${at}/model`);
+      await pick();
+      await expect.poll(change.caught).toBe(true);
+      fake.stops = [STOP];
+      await ask('третий');
+      await stops.waitFor();
+      change.open();
+      await expect.poll(() => page.getByTestId('chat-model-connection').count()).toBe(0);
+      expect(await source(page)).toBe('own');
+      expect(await stops.count()).toBe(1);
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  }, 15_000);
 
   it('свой выбор чата: выбор открывается с ним, список моделей того же подключения грузится сразу, смена модели внутри подключения', async () => {
     const fake = new FakeChats();
@@ -1947,14 +2033,8 @@ describe('Э24 окно из журнала: ?message= (3.23, Т13.05)', () => {
       })).toBe(true);
       expect(fake.requests.some((r) => r.path.includes(`around=${target}`))).toBe(true);
       // Пока конец не показан — нет «последнего ответа»: кнопки смены модели у ответов нет.
-      while ((await page.getByTestId('chat-history-newer').count()) > 0) {
-        await page.getByTestId('chat-history-newer').click();
-        await page.waitForTimeout(50);
-      }
-      while ((await page.getByTestId('chat-history-more').count()) > 0) {
-        await page.getByTestId('chat-history-more').click();
-        await page.waitForTimeout(50);
-      }
+      await pressUntilGone(page, 'chat-history-newer');
+      await pressUntilGone(page, 'chat-history-more');
       await expect.poll(async () => (await shownIds(page)).length).toBe(120);
       expect(await shownIds(page)).toEqual(ids);
       await page.getByTestId('chat-history-start').waitFor();

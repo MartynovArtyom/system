@@ -36,6 +36,8 @@ export const JOURNAL_ACTIONS = [
   'chat.model-changed',
   'chat.opened',
   'chat.task-edited',
+  'chat.archived',
+  'chat.unarchived',
   'agent.changed',
   'thing.changed',
   'thing.access-granted',
@@ -86,6 +88,8 @@ export const JOURNAL_ACTIONS = [
   'file.origin-answered',
   'file.shared',
   'file.made-personal',
+  'code.started',
+  'code.finished',
 ] as const;
 
 /**
@@ -211,6 +215,10 @@ export const JOURNAL_FIELDS = [
   'hide',
   'answers',
   'origin',
+  // Агент считает кодом (6.67): номера файлов, сколько шёл запуск.
+  'source-files',
+  'made-files',
+  'duration-ms',
 ] as const;
 export const JOURNAL_VALUES = [
   'read',
@@ -226,6 +234,7 @@ export const JOURNAL_VALUES = [
   'article',
   'chosen',
   'prescribed',
+  'named',
   'mode',
   'always',
   'here',
@@ -292,6 +301,16 @@ export const JOURNAL_VALUES = [
   'work',
   'all',
   'new',
+  'code-ok',
+  'code-error',
+  'code-time',
+  'code-memory',
+  'code-output',
+  'code-input',
+  'code-failed',
+  'code-busy',
+  'code-unavailable',
+  'code-stopped',
 ] as const;
 export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection', 'llm-price', 'role', 'subtype'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */
