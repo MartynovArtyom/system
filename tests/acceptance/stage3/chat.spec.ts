@@ -10923,7 +10923,7 @@ test('Т10.06, Т07.56: в окне нового чата выбрал скил�
 // --- Экран: агент считает кодом, с песочницей (карточка 6.68, #391) ---
 // Случаи — #509, 8072402658, «да» ведущего — 8072422711; две порции и место — 8134416062 и ответ координатора 28.12 00:36Z:
 // у робота идут только в задаче `sandbox` (карточка правил 0.26, #580; пометка — договор 8134477173, раздел 1), без пометки
-// «ждём падения»: экран к тому времени в main. Без песочницы `run_code` модели не предлагается. «Waiting in the queue» и «три
+// «ждём падения»: экран к тому времени в main. Песочницы на сервере нет — тесты «6.150» ниже. «Waiting in the queue» и «три
 // запуска, последний удался» — модульные тесты экрана (`code-run.test.ts`; «да» ведущего — #581, 8134860956).
 
 type CodeAnswer = { chatId: string; answerId: string };
@@ -11095,6 +11095,70 @@ test.describe('Агент посчитал кодом', { tag: '@sandbox' }, () 
       expect({ status: real.status, body: real.text }, 'адрес кода закрытого ответа отвечает не как несуществующий').toEqual({ status: none.status, body: none.text });
       expect(real.status, 'код закрытого ответа отдан').not.toBe(200);
     });
+  });
+});
+
+// --- Песочницы на сервере нет (карточка 6.150, #629) ---
+// Т16.67, ред. 1833: строка о неудаче стоит и тогда, когда изолированной среды нет совсем (решение координатора 28.12, не слова владельца).
+// Договор — #629, 8145166938; случаи — 8145136354, «да» ведущего — 8145261652. Обычные части чата идут на установке без песочницы, она
+// поднимается только в задаче `sandbox`. Модель, которая run_code не позвала или без инструментов, строки не даёт: принятый предел.
+
+const NO_SANDBOX = { en: `${CODE_FAILED} Calculation is not available right now. Ask again a little later.`, uk: 'Порахувати кодом не вдалося. Підрахунок зараз недоступний. Запитайте ще раз трохи згодом.' };
+
+/** Под ответом строка «недоступно», пометки о подсчёте и кода нет. */
+async function expectNoSandbox(answer: Locator, text: string, who: string): Promise<void> {
+  const line = answer.getByTestId('chat-message-code-failed');
+  await expect(line, `${who}: под ответом не сказано, что подсчёт недоступен`).toHaveText(text, { timeout: 15_000 });
+  await expect(line, `${who}: причина не та`).toHaveAttribute('data-reason', 'unavailable');
+  await expect(answer.getByTestId('chat-message-code'), `${who}: у неудачи есть пометка, код открывается`).toHaveCount(0);
+}
+
+test('Т16.67: на сервере нет изолированной среды, а агент считает кодом — ответ завершён, под ним «Could not calculate with code.» и «Calculation is not available right now», у спросившего и у коллеги; модели сказано, что ничего не посчитано; в журнале начало и отказ без кода', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withCodeCast(page, browser, async ({ master, author, peer }) => {
+    const chatId = await createChatApi(author);
+    await openChatToAll(author, chatId);
+    const secret = `zq${rand()}`;
+    const since = stubA.completions().length;
+    const a = await askCode(author, chatId, `Посчитай кодом ${rand()}`, [runCall(`print("${secret}")`)]);
+    await expectNoSandbox(await codeAnswered(author, a), NO_SANDBOX.en, 'спросивший');
+    expect(toolText(answerCalls(stubA, since).at(-1)), 'модели не сказано, что ничего не посчитано и чисел называть нельзя').toMatch(/Nothing was calculated\..*do not state any numbers/s);
+    await author.reload();
+    await expectNoSandbox(answerOf(author, a.answerId), NO_SANDBOX.en, 'спросивший после перезагрузки');
+    await peer.goto(chatPage(chatId));
+    await expectNoSandbox(answerOf(peer, a.answerId), NO_SANDBOX.en, 'коллега');
+
+    const about = async (action: string) => (await journalOf(master, action)).entries.filter((e) => e.object?.id === chatId);
+    const [started, finished] = [await about('code.started'), await about('code.finished')];
+    expect(started.map((e) => e.place?.messageId), 'в журнале не одно начало подсчёта у этого ответа').toEqual([a.answerId]);
+    expect(finished.map((e) => [e.place?.messageId, e.change?.['result']?.after]), 'в журнале не один отказ «недоступно» у этого ответа').toEqual([[a.answerId, 'code-unavailable']]);
+    expect(JSON.stringify([started, finished]).includes(secret), 'в журнале код').toBe(false);
+  });
+});
+
+test('Т16.67: изолированной среды нет, человек работает по-украински — под ответом «Порахувати кодом не вдалося. Підрахунок зараз недоступний»', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withCodeCast(page, browser, async ({ author }) => {
+    await inLanguage(author, 'uk', async () => {
+      const chatId = await createChatApi(author);
+      const a = await askCode(author, chatId, `Порахуй кодом ${rand()}`, [runCall('print(2 + 2)')]);
+      await expectNoSandbox(await codeAnswered(author, a), NO_SANDBOX.uk, 'спросивший');
+    });
+  });
+});
+
+test('Т16.67: изолированной среды нет, агент попробовал дважды в одном ответе — строка о неудаче одна; под обычным ответом, где кодом не считали, её нет', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withCodeCast(page, browser, async ({ master, author }) => {
+    const chatId = await createChatApi(author);
+    const twice = await askCode(author, chatId, `Посчитай дважды ${rand()}`, [runCall('print(1)'), runCall('print(2)')]);
+    await expectNoSandbox(await codeAnswered(author, twice), NO_SANDBOX.en, 'две попытки');
+    expect((await journalOf(master, 'code.finished')).entries.filter((e) => e.object?.id === chatId).length, 'подготовка: попыток не две').toBe(2);
+    const plain = await sendForId(author, chatId, `Просто ответь ${rand()}`);
+    await author.goto(chatPage(chatId));
+    await expect(answerOf(author, plain), 'обычного ответа нет на экране').toBeVisible({ timeout: 15_000 });
+    await expect(answerOf(author, plain).getByTestId('chat-message-code-failed'), 'под ответом без подсчёта строка о неудаче').toHaveCount(0);
+    await expect(author.getByTestId('chat-message-code-failed'), 'строк о неудаче в чате не одна').toHaveCount(1);
   });
 });
 
