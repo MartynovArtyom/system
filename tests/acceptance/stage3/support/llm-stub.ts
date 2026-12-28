@@ -27,6 +27,7 @@
 // - failModels(вид) — этот отказ на запрос списка моделей, ответы при этом идут (3.32);
 // - dropModel(id) — модели нет ни в списке, ни в ответе (404 model_not_found), пока не вернули restoreModels().
 
+import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { hostForSystem } from '../../stage1/support/smtp';
@@ -119,6 +120,8 @@ export type LlmStub = {
   /** То же, но несколько вызовов в одном ответе модели, по порядку (6.43); say — текст, которым модель ответит на их
    *  результаты вместо обычного (6.59); after — чего модель ждёт, прежде чем ответить вызовами. */
   queueToolCalls(calls: readonly StubToolCall[], say?: string, after?: Promise<void>): void;
+  /** Вызов следующего круга того же ответа (6.150): модель получила результат инструмента и вместо слов зовёт ещё раз. */
+  queueNextRound(name: string, args: Record<string, unknown>): void;
   /** Убрать вызовы, до которых дело не дошло; сколько их было (6.59). */
   dropQueued(): number;
   /** Действие, которое создаёт, меняет или отправляет (6.43, Т07.28): если в запросе есть инструмент task, перед вызовом
@@ -211,6 +214,8 @@ export async function startLlmStub(): Promise<LlmStub> {
   let noKeyOk = false;
   const stepsOf = new Map<string, number>([[SLOW_MODEL, SLOW_STEPS]]);
   const toolCalls: Array<{ calls: readonly StubToolCall[]; inTask: boolean; say?: string; after?: Promise<void> }> = [];
+  /** Вызовы следующих кругов: их получает запрос, который кончается результатом инструмента. */
+  const nextRounds: typeof toolCalls = [];
   let sayNext: string | undefined;
   const known = (m: string) => (m === FAST_MODEL || m === ALT_MODEL || m === SLOW_MODEL || extra.has(m)) && !dropped.has(m);
 
@@ -278,12 +283,13 @@ export async function startLlmStub(): Promise<LlmStub> {
       const id = `chatcmpl-stub-${++seq}`;
       const created = Math.floor(Date.now() / 1000);
       const last = call.messages.at(-1);
-      const queued = call.tools && call.tools.length > 0 && last?.role !== 'tool' ? toolCalls.shift() : undefined;
+      const next = last?.role === 'tool' ? nextRounds : toolCalls;
+      const queued = call.tools && call.tools.length > 0 ? next.shift() : undefined;
       if (queued) {
         await queued.after;
         sayNext = queued.say;
         const callOf = (c: StubToolCall, callId: string) => ({ id: callId, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.args) } });
-        const tcs = queued.calls.map((c, i) => callOf(c, i === 0 ? STUB_TOOL_CALL_ID : `${STUB_TOOL_CALL_ID}-${i + 1}`));
+        const tcs = queued.calls.map((c, i) => callOf(c, next === nextRounds ? `${STUB_TOOL_CALL_ID}-round-${randomUUID()}` : i === 0 ? STUB_TOOL_CALL_ID : `${STUB_TOOL_CALL_ID}-${i + 1}`));
         if (queued.inTask && JSON.stringify(call.tools).includes('"task"')) tcs.unshift(callOf(TASK_AT_WORK, STUB_TASK_CALL_ID));
         const usage = { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 };
         call.finished = true;
@@ -415,7 +421,10 @@ export async function startLlmStub(): Promise<LlmStub> {
     queueToolCalls: (list, say, after) => {
       toolCalls.push({ calls: list, inTask: false, ...(say !== undefined ? { say } : {}), ...(after ? { after } : {}) });
     },
-    dropQueued: () => toolCalls.splice(0).length,
+    queueNextRound: (name, args) => {
+      nextRounds.push({ calls: [{ name, args }], inTask: false });
+    },
+    dropQueued: () => toolCalls.splice(0).length + nextRounds.splice(0).length,
     queueAction: (name, args) => {
       toolCalls.push({ calls: [{ name, args }], inTask: true });
     },
