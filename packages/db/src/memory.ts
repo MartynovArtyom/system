@@ -4,6 +4,7 @@
 // Пересказ личного чата — шифротекст ключом владельца; при запертом хранилище он молча не попадает ни в индекс,
 // ни в ответ инструмента (правка 3), ответ в чате идёт.
 import type pg from 'pg';
+import { personalChatsMemory } from './agent-memory.js';
 import { closedToReader, closingLines, forbiddenIn, endCheck, noteRequest, type AnswerRequest, type AnswerSource, type Forbidden, noteSources, type ShutAnswer, type SourceVia } from './answer-sources.js';
 import { PENDING_TEXT, textInfos, textReader, type FileTextInfo } from './file-text.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
@@ -24,6 +25,8 @@ export const MEMORY_LIMITS = {
   thingCandidates: 500,
   /** Своих чатов-кандидатов за один запрос, с пересказом и без (по последнему сообщению). */
   chatCandidates: 100,
+  /** Личных чатов в индексе, когда человек выбрал «только факт» (5.37): последние по дате. */
+  factChats: 10,
   /** Шифротекст первого сообщения личного чата без пересказа, байт: больше — в индекс идёт только название. */
   firstSealedMax: 32 * 1024,
   /** Сообщений за одно чтение, когда запись — последние сообщения чата без пересказа (3.25). */
@@ -59,6 +62,11 @@ export interface IndexCandidate {
   readonly line: string;
   /** Весь пересказ чата (3.25): слова ищутся по нему, в индекс идёт только строка, где они нашлись. */
   readonly text?: string;
+  /**
+   * О личном чате известно только то, что он был, и дата (5.37, Т05.44): по словам вопроса такая строка не отбирается, а опорой
+   * ответа не считается.
+   */
+  readonly fact?: true;
   /** Когда запись появилась, у чата — последнее сообщение (для равенства в правиле отбора: новее первой). */
   readonly at: string;
 }
@@ -89,7 +97,8 @@ export interface Memory {
   putSummary(actor: JournalActor, chatId: string, input: { uptoSeq: number; text: string; responder: Responder; omitted?: readonly number[] }): Promise<MemoryResult<ChatSummary>>;
   /**
    * Кандидаты в индекс памяти: вещи, которые человек открывает, и его другие чаты — с пересказом или без него
-   * (название и начало первого сообщения человека, 3.25). exceptChatId — текущий чат: сам он не кандидат; если это не личный чат человека (или он не задан) — без личного (Т05.26).
+   * (название и начало первого сообщения человека, 3.25). Человек выбрал «только факт» — о личных чатах одна дата, последние
+   * MEMORY_LIMITS.factChats (5.37). exceptChatId — текущий чат: сам он не кандидат; если это не личный чат человека (или он не задан) — без личного (Т05.26).
    */
   indexCandidates(actor: JournalActor, options?: { exceptChatId?: string }): Promise<IndexCandidate[]>;
   /**
@@ -354,6 +363,19 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
     return r.rows[0] ?? null;
   }
 
+  /** Свои личные чаты одной датой (5.37). Названия, пересказа и слов запрос не достаёт, поэтому хранилище ключей не нужно. */
+  async function personalFacts(ownerId: string, except: string | null): Promise<IndexCandidate[]> {
+    const r = await pool.query<{ id: string; at: Date }>(
+      `SELECT c."id", coalesce(c."lastMessageAt", c."createdAt") AS "at" FROM "chat" c JOIN "thing" t ON t."id" = c."id"
+        WHERE c."ownerId" = $1 AND ($2::uuid IS NULL OR c."id" <> $2::uuid) AND c."personal" AND NOT t."system"
+          AND (EXISTS (SELECT 1 FROM "chat_summary" s WHERE s."chatId" = c."id")
+            OR EXISTS (SELECT 1 FROM "chat_message" m WHERE m."chatId" = c."id" AND m."role" = 'person' AND m."replacedBy" IS NULL))
+        ORDER BY 2 DESC, c."id" LIMIT $3`,
+      [ownerId, except, MEMORY_LIMITS.factChats],
+    );
+    return r.rows.map((x) => ({ ref: `chat:${x.id}`, title: 'personal chat', line: x.at.toISOString().slice(0, 10), fact: true, at: x.at.toISOString() }));
+  }
+
   async function journalRead(reader: MemoryReader, ref: string, objectId: string | null, found: boolean): Promise<void> {
     await journal.record({
       action: 'memory.read',
@@ -481,6 +503,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       // Свои другие чаты: только владелец (индекс строится для человека чата). Без пересказа — начало первого сообщения
       // человека (3.25); чат уведомлений и чат без сообщений не кандидаты.
       const except = options.exceptChatId !== undefined && isUuid(options.exceptChatId) ? options.exceptChatId : null;
+      const factOnly = personal && (await personalChatsMemory(pool, actor.id)) === 'fact';
       const chats = await pool.query<{
         chatId: string;
         personal: boolean;
@@ -507,7 +530,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
           WHERE c."ownerId" = $1 AND ($2::uuid IS NULL OR c."id" <> $2::uuid) AND ($4::boolean OR NOT c."personal")
             AND NOT t."system" AND (s."chatId" IS NOT NULL OR f."sealed" IS NOT NULL OR f."parts" IS NOT NULL)
           ORDER BY coalesce(c."lastMessageAt", c."createdAt") DESC, c."id" LIMIT $3`,
-        [actor.id, except, MEMORY_LIMITS.chatCandidates, personal, MEMORY_LIMITS.firstSealedMax],
+        [actor.id, except, MEMORY_LIMITS.chatCandidates, personal && !factOnly, MEMORY_LIMITS.firstSealedMax],
       );
       // Пересказ, куда вошёл ответ, закрытый и автору (доступ к источнику забрали), в индекс не идёт.
       const shut = await closedToReader(pool, actor.id, chats.rows.filter((r) => r.upto !== null).map((r) => r.chatId));
@@ -533,10 +556,12 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
           if (!vaultShut(err)) throw err;
         }
       }
-      if (except === null) return out;
+      const facts = factOnly ? await personalFacts(actor.id, except) : [];
+      if (except === null) return [...out, ...facts];
       const idOf = (c: IndexCandidate): string => c.ref.slice(c.ref.indexOf(':') + 1);
+      // Строка-факт ответа не закрывает: проверять её незачем.
       const closing = await closingLines(pool, except, out.map(idOf));
-      return out.filter((c) => !closing.has(idOf(c)));
+      return [...out.filter((c) => !closing.has(idOf(c))), ...facts];
     },
 
     openFile,

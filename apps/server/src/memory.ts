@@ -127,7 +127,8 @@ function foundLine(text: string, find: (text: string) => Set<string>): string | 
  * Отбор в индекс без поиска по смыслу (договор 3.13, п. 3; Т07.04 «при сомнении не класть»): запись берётся, если у её
  * названия, строки или всего пересказа есть общее значимое слово с последним сообщением человека, пусть и в другой
  * форме (3.25). Исключение из «при сомнении не класть» — последние чаты: INDEX_LIMITS.recentChats из них в индексе
- * всегда (решение тимлида по 3.25). Сначала — больше общих слов, при равенстве — новее. Потолок — INDEX_LIMITS. С
+ * всегда (решение тимлида по 3.25). Личные чаты, о которых известна только дата (5.37), по словам не отбираются и занимают
+ * место, оставшееся после остальных. Сначала — больше общих слов, при равенстве — новее. Потолок — INDEX_LIMITS. С
  * поиском по смыслу совпадение слов сменится порогом близости.
  */
 export function selectIndex(message: string, candidates: readonly IndexCandidate[]): IndexCandidate[] {
@@ -137,11 +138,11 @@ export function selectIndex(message: string, candidates: readonly IndexCandidate
   const recent = new Set(unique.filter((c) => c.ref.startsWith('chat:')).sort(newer).slice(0, INDEX_LIMITS.recentChats).map((c) => c.ref));
   const scored = unique
     .map((c) => {
-      const hits = find(`${c.title} ${c.text ?? c.line}`).size;
+      const hits = c.fact === true ? 0 : find(`${c.title} ${c.text ?? c.line}`).size;
       const line = hits > 0 && c.text !== undefined ? foundLine(c.text, find) : null;
-      return { c: line !== null ? { ...c, line } : c, hits, sure: recent.has(c.ref) };
+      return { c: line !== null ? { ...c, line } : c, hits, sure: recent.has(c.ref), fact: c.fact === true };
     })
-    .filter((x) => x.hits > 0 || x.sure)
+    .filter((x) => x.hits > 0 || x.sure || x.fact)
     .sort((a, b) => b.hits - a.hits || newer(a.c, b.c));
   // Место последних чатов занято заранее: совпавшие записи их не вытесняют.
   const taken = new Set<IndexCandidate>();

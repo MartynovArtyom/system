@@ -455,6 +455,12 @@ const dict = {
   'action.agent.changed': { en: 'Agent changed', uk: 'Агента змінено' },
   // Обращение модели к инструменту «достать запись» (3.13, Т07.03): ссылка на запись и итог, без содержания.
   'action.memory.read': { en: 'Agent read a memory record', uk: 'Агент прочитав запис пам’яті' },
+  // Личная настройка памяти агента (карточка 5.37)
+  'action.memory.setting-changed': { en: 'Agent memory setting changed', uk: 'Налаштування пам’яті агента змінено' },
+  'field.personal-chats': { en: 'What the agent remembers about personal chats', uk: 'Що агент пам’ятає про особисті чати' },
+  'value.line': { en: 'name and one line', uk: 'назву й один рядок' },
+  'value.fact': { en: 'only the date', uk: 'лише дату' },
+  'setting.agent-memory': { en: 'agent memory', uk: 'пам’ять агента' },
   // Скилл в ответе агента (карточка 6.51)
   'action.skill.taken': { en: 'Agent used a skill', uk: 'Агент застосував скіл' },
   'action.skill.always-on': { en: 'Skill set to always on for oneself', uk: 'Скіл позначено «завжди» для себе' },

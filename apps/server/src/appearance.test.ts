@@ -1,6 +1,7 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { AgentMemorySettings, PersonalChatsMemory } from '@system/db';
 import { createHandler } from './app.js';
 import { memoryAppearanceStore, parseBrand } from './appearance.js';
 import { stubWhoAmI } from './whoami-stub.test.js';
@@ -29,6 +30,32 @@ describe('язык человека (Т04.23)', () => {
     expect(((await (await as('employee:l1', '/api/me')).json()) as { language: string }).language).toBe('uk');
     expect(((await (await as('employee:l2', '/api/me')).json()) as { language: string }).language).toBe('en');
     expect((await as('employee:l1', '/api/me/language', { method: 'PUT', body: JSON.stringify({ language: 'ru' }) })).status).toBe(400);
+  });
+});
+
+describe('что агент помнит о личных чатах (Т05.44, карточка 5.37)', () => {
+  it('своя настройка: по умолчанию строка; чужое значение, не тот метод и без входа — отказ', async () => {
+    const saved = new Map<string, PersonalChatsMemory>();
+    const agentMemory: AgentMemorySettings = { get: async (a) => saved.get(a.id) ?? 'line', set: async (a, v) => void saved.set(a.id, v) };
+    const own = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, agentMemory }));
+    await new Promise<void>((r) => own.listen(0, '127.0.0.1', r));
+    try {
+      const at = `http://127.0.0.1:${(own.address() as AddressInfo).port}`;
+      const call = async (who: string, method: string, body?: unknown): Promise<unknown[]> => {
+        const r = await fetch(`${at}/api/me/agent-memory`, { method, headers: { 'Content-Type': 'application/json', cookie: `system-stub-user=${who}`, origin: at }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+        return [r.status, r.status === 405 ? null : await r.json()];
+      };
+      expect(await call('employee:m1', 'GET')).toEqual([200, { personalChats: 'line' }]);
+      expect(await call('employee:m1', 'PUT', { personalChats: 'fact' })).toEqual([200, { personalChats: 'fact' }]);
+      expect(await call('employee:m1', 'GET')).toEqual([200, { personalChats: 'fact' }]);
+      expect(await call('master:m2', 'GET')).toEqual([200, { personalChats: 'line' }]);
+      for (const personalChats of ['x', null, true, undefined]) expect(await call('employee:m1', 'PUT', { personalChats })).toEqual([400, { error: 'bad-request', field: 'personalChats' }]);
+      expect((await call('employee:m1', 'POST', {}))[0]).toBe(405);
+      expect((await call('nobody', 'GET'))[0]).toBe(401);
+    } finally {
+      await new Promise<void>((r) => own.close(() => r()));
+    }
+    expect((await as('employee:m1', '/api/me/agent-memory')).status).toBe(503);
   });
 });
 

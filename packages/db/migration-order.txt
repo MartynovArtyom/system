@@ -54,3 +54,4 @@
 1797590000000_chat_archive
 1797591000000_skill_quote
 1797592000000_skill_lost
+1797600000000_agent_memory_setting

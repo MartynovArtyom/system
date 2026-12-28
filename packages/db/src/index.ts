@@ -16,6 +16,7 @@ import { createChats, openPlaces, type Chats } from './chats.js';
 import { createMemory, type Memory } from './memory.js';
 import { createPersonSkills, type PersonSkills } from './person-skills.js';
 import { createSkillUse, type SkillUse } from './skill-use.js';
+import { createAgentMemorySettings, type AgentMemorySettings } from './agent-memory.js';
 import { createTasks, type Tasks } from './tasks.js';
 import { createNotifications, type Notifications } from './notifications.js';
 import { createFiles, listFileIds, type Files } from './files.js';
@@ -129,6 +130,7 @@ export {
   type Skills,
 } from './skills.js';
 export { type LineChange } from './line-diff.js';
+export { isPersonalChatsMemory, PERSONAL_CHATS_MEMORY, type AgentMemorySettings, type PersonalChatsMemory } from './agent-memory.js';
 export { databaseConfigFromEnv, type DatabaseConfig } from './config.js';
 export {
   AUTH_BASE_PATH,
@@ -588,6 +590,8 @@ export interface Database {
   openSkillUse(journal: Journal): SkillUse;
   /** Отметки «всегда» и снятые человеком скиллы (карточка 6.61). */
   openPersonSkills(journal: Journal): PersonSkills;
+  /** Личная настройка памяти агента (карточка 5.37). */
+  openAgentMemorySettings(journal: Journal): AgentMemorySettings;
   /** Уведомления и непрочитанное (карточка 4.1); keys — только названия личных чатов в списке. */
   openNotifications(journal: Journal, keys?: PersonalKeys): Notifications;
   /** Файлы (карточка 5.2): запись, право, ключ байтов, журнал. Байты — у сервера. */
@@ -803,6 +807,10 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
     },
     openSkillUse(journal) {
       return createSkillUse(pool, journal);
+    },
+
+    openAgentMemorySettings(journal) {
+      return createAgentMemorySettings(pool, journal);
     },
     openNotifications(journal, keys) {
       return createNotifications(pool, journal, keys);

@@ -14,7 +14,7 @@ import {
   type UserLanguageStore,
 } from './appearance.js';
 // Клиент базы и SQL живут в @system/db (шов, карточка 1.1); здесь — функции и типы, которые он отдаёт.
-import { journalOptionsFromEnv, type Database, type JobQueue, type LlmConnections, type LlmPrices, type PersonalKeys, type PersonRights } from '@system/db';
+import { isPersonalChatsMemory, journalOptionsFromEnv, type AgentMemorySettings, type Database, type JobQueue, type LlmConnections, type LlmPrices, type PersonalKeys, type PersonRights } from '@system/db';
 import { canOpenSystem, nobody, whoAmIFromSession, type WhoAmI } from './auth.js';
 import { createRoutes, type Routes } from './routes.js';
 import { DEFAULT_BRAND, sendManifest, sendServiceWorker } from './pwa.js';
@@ -101,6 +101,8 @@ export interface HandlerOptions {
   installed?: () => Promise<boolean>;
   /** Права человека по роли (карточка 5.1) для /api/me: что показывать; решает всё равно ядро. */
   rightsOf?: (personId: string) => Promise<PersonRights>;
+  /** Личная настройка памяти агента (карточка 5.37); без неё /api/me/agent-memory отвечает 503. */
+  agentMemory?: AgentMemorySettings;
   /** Чат с агентом (карточка 3.4); без него /api/agents и /api/chats отвечают 503. */
   chats?: ChatRoutes;
   /** Уведомления (карточка 4.1); без них /api/notifications отвечает 503. */
@@ -132,6 +134,7 @@ interface Ctx {
   appearance: AppearanceStore;
   languages: UserLanguageStore;
   rightsOf: ((personId: string) => Promise<PersonRights>) | undefined;
+  agentMemory: AgentMemorySettings | undefined;
 }
 
 const MAX_BODY = 16 * 1024;
@@ -139,7 +142,7 @@ const MAX_BODY = 16 * 1024;
 const MAX_BRAND_BODY = 720 * 1024;
 
 /** Адреса API каркаса (карточка 1.5) и языка и оформления (карточка 1.6). */
-const API_PATHS = new Set(['/api/me', '/api/tiles', '/api/brand', '/api/me/language', '/api/me/language/initial', '/api/appearance']);
+const API_PATHS = new Set(['/api/me', '/api/tiles', '/api/brand', '/api/me/language', '/api/me/language/initial', '/api/me/agent-memory', '/api/appearance']);
 
 function sendJson(res: ServerResponse, status: number, body: unknown, head: boolean): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -270,6 +273,19 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, path: string
       if (!isLanguage(body['language'])) return sendJson(res, 400, { error: 'bad-language' }, false);
       return sendJson(res, 200, { language: await ctx.languages.setIfAbsent(user.id, body['language']) }, false);
     }
+    case '/api/me/agent-memory': {
+      // Т05.44: что агент сам помнит о личных чатах человека. Только своя настройка.
+      if (!read && method !== 'PUT') return methodNotAllowed(res, 'GET, HEAD, PUT');
+      if (!ctx.agentMemory) return sendJson(res, 503, { error: 'unavailable' }, head);
+      const me = { id: user.id, email: user.email ?? user.id };
+      if (read) return sendJson(res, 200, { personalChats: await ctx.agentMemory.get(me) }, head);
+      const body = await jsonBody(req, res);
+      if (!body) return;
+      const value = body['personalChats'];
+      if (!isPersonalChatsMemory(value)) return sendJson(res, 400, { error: 'bad-request', field: 'personalChats' }, false);
+      await ctx.agentMemory.set(me, value);
+      return sendJson(res, 200, { personalChats: value }, false);
+    }
     case '/api/tiles': {
       if (read) return sendJson(res, 200, { tiles: await tilesFor(ctx.tiles, user, await ctx.rightsOf?.(user.id)) }, head);
       if (method !== 'PUT') return methodNotAllowed(res, 'GET, HEAD, PUT');
@@ -314,6 +330,7 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     appearance: options.appearanceStore ?? memoryAppearanceStore(),
     languages: options.userLanguageStore ?? memoryUserLanguageStore(),
     rightsOf: options.rightsOf,
+    agentMemory: options.agentMemory,
   };
   const webDir = options.webDir;
   const installed = options.installed ?? (async () => true);
@@ -775,6 +792,7 @@ export async function startServer(
       types: createTypeRoutes({ whoAmI: whoAmIFromSession(auth), types: db.openThingTypes(journal) }),
       installed: () => auth.hasMaster(),
       rightsOf: (personId) => roles.rightsOf(personId),
+      agentMemory: db.openAgentMemorySettings(journal),
     }),
   );
   server.listen(port, env['HOST']);

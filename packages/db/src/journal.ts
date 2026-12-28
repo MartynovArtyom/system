@@ -75,6 +75,7 @@ export const JOURNAL_ACTIONS = [
   'backup.completed',
   'backup.failed',
   'memory.read',
+  'memory.setting-changed',
   'skill.taken',
   'skill.always-on',
   'skill.always-off',

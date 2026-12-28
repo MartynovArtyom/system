@@ -2839,6 +2839,21 @@ describe('память чата: индекс и инструмент get_record
     expect(allText(must(models.requests[1]))).toContain('сумма 42 000');
   });
 
+  it('Т05.44: строка «личный чат и дата» — не опора ответа; открыл агент чат — опора', async () => {
+    const PAST = 'chat:33333333-3333-4333-8333-333333333333' as const;
+    memory.candidates.push({ ref: PAST, title: 'personal chat', line: '2026-12-20', fact: true, at: '2026-12-20T00:00:00.000Z' });
+    memory.records.set(PAST, { ref: PAST, title: 'Отпуск', text: 'Title: Отпуск\nГоры' });
+    const chatId = await claudeChat();
+    const sent = await send(chatId, 'Какой бюджет проекта Альфа?');
+    await readAll(chatId, sent.agent.id);
+    expect(allText(must(models.requests[0]))).toContain(`- ${PAST} — personal chat — 2026-12-20`);
+    expect(memory.noted.map((n) => [n.via, n.refs])).toEqual([['line', [T1]]]);
+    models.scripts = [() => ({ chunks: [], end: toolsDone([callOf('c1', PAST)]) }), answer('Горы')];
+    const next = await send(chatId, 'Вспомни тот чат');
+    await readAll(chatId, next.agent.id);
+    expect(memory.noted.filter((n) => n.messageId === next.agent.id).map((n) => [n.via, n.refs])).toEqual([['line', []], ['read', [PAST]]]);
+  });
+
   it('закрытое кому-то из читателей: ответ сверяется с тем, что было в запросе; совпало — назван источник; закрытого нет — сверки нет (5.25, Т05.46)', async () => {
     const chatId = await claudeChat();
     models.scripts = [answer('Фонд отдела составил 1 240 000 гривен, у Петренко 86 000.'), answer('Готово: список задач на пятницу.'), answer('Напоминаю: 1 240 000.'), answer('По бумаге «Ведомость отдела.txt» всё верно.')];

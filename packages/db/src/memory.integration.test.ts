@@ -294,6 +294,65 @@ describe.skipIf(url === '')('память чата на настоящих Postg
     expect((await memory.indexCandidates(alice, { exceptChatId: personal })).some((c) => c.ref === `chat:${other}`)).toBe(true);
   }, 60_000);
 
+  it('Т05.44: «только факт» — о личных чатах одна дата, и при запертом хранилище; своя настройка, в журнале «было» и «стало»', async () => {
+    const settings = db.openAgentMemorySettings(journal);
+    // Свой человек со своими чатами: прочие тесты этих чатов не видят.
+    const dana = await person('dana@example.invalid');
+    const [here, past, work] = [await newChat(dana, { title: 'Нынешний' }), await newChat(dana, { title: 'Бюджет квартала' }), await newChat(dana, { title: 'План релиза', personal: false })];
+    await thing(dana, 'Заметка', 'personal');
+    for (const [id, text] of [[past, 'Обсудили 40 тысяч на рекламу.'], [work, 'Выпускаем в мае.']] as const) expect((await memory.putSummary(dana, id, { uptoSeq: 2, text, responder: RESPONDER })).ok).toBe(true);
+    await admin.query(`UPDATE "chat" SET "lastMessageAt" = '2026-12-20T10:00:00Z' WHERE "id" = $1`, [past]);
+    const before = await memory.indexCandidates(dana, { exceptChatId: here });
+    expect(await settings.get(dana)).toBe('line');
+    journal.records.length = 0;
+    await settings.set(dana, 'line');
+    expect(journal.records).toEqual([]);
+    await settings.set(dana, 'fact');
+    await settings.set(dana, 'fact');
+    expect(journal.records).toEqual([
+      { action: 'memory.setting-changed', person: { id: dana.id, label: dana.email }, object: { type: 'setting', id: 'agent-memory' }, change: { 'personal-chats': { before: 'line', after: 'fact' } } },
+    ]);
+    expect([await settings.get(bob), await settings.get(master)]).toEqual(['line', 'line']);
+    const fact = { ref: `chat:${past}`, title: 'personal chat', line: '2026-12-20', fact: true, at: '2026-12-20T10:00:00.000Z' };
+    const chatsOf = async (exceptChatId?: string) => (await memory.indexCandidates(dana, exceptChatId === undefined ? {} : { exceptChatId })).filter((c) => c.ref.startsWith('chat:'));
+    const list = await memory.indexCandidates(dana, { exceptChatId: here });
+    expect(list.find((c) => c.ref === `chat:${past}`)).toEqual(fact);
+    expect(JSON.stringify(list)).not.toMatch(/Бюджет квартала|40 тысяч/);
+    // Вещи и неличные чаты — как были.
+    const rest = (l: typeof list) => l.filter((c) => c.ref !== `chat:${past}`);
+    expect(rest(list)).toEqual(rest(before));
+    // Личный чат открыли — он и дальше одна дата; из неличного чата о личных не видно и её.
+    await admin.query(`UPDATE "thing" SET "personalOrigin" = false, "visibility" = 'public' WHERE "id" = $1`, [past]);
+    expect((await chatsOf(here)).find((c) => c.ref === `chat:${past}`)).toEqual(fact);
+    await admin.query(`UPDATE "thing" SET "personalOrigin" = true, "visibility" = 'personal' WHERE "id" = $1`, [past]);
+    for (const from of [work, undefined]) expect((await chatsOf(from)).some((c) => c.fact === true)).toBe(false);
+    // Попросил человек — чат открывается целиком.
+    expect((await memory.readRecord({ actor: dana, agentId, chatId: here }, `chat:${past}`))?.text).toContain('40 тысяч');
+    // Последние десять, новые первыми; чата без слов нет.
+    const many: string[] = [];
+    for (let i = 1; i <= 11; i += 1) {
+      many.unshift(await newChat(dana, { title: `Чат ${i}` }));
+      expect((await chats.appendMessage(dana, many[0] ?? '', { role: 'person', status: 'done', parts: [{ type: 'text', text: 'слова' }] })).ok).toBe(true);
+      await admin.query(`UPDATE "chat" SET "lastMessageAt" = $2 WHERE "id" = $1`, [many[0], new Date(Date.UTC(2027, 0, i))]);
+    }
+    await newChat(dana, { title: 'Пустой' });
+    const latest = (await chatsOf(here)).filter((c) => c.fact === true).map((c) => c.ref);
+    expect(latest).toEqual(many.slice(0, 10).map((id) => `chat:${id}`));
+    docker('restart', container);
+    await waitKeys();
+    expect((await chatsOf(here)).filter((c) => c.fact === true).map((c) => c.ref)).toEqual(latest);
+    expect(await keys.open(code, { id: master.id, email: master.email })).toEqual({ ok: true });
+    // Журнал не записался — настройка прежняя.
+    const broken = db.openAgentMemorySettings({ ...journal, record: () => Promise.reject(new Error('журнал недоступен')) });
+    await expect(broken.set(dana, 'line')).rejects.toThrow('журнал недоступен');
+    expect(await settings.get(dana)).toBe('fact');
+    // Два одинаковых сохранения сразу — одна запись; выключили — название вернулось.
+    journal.records.length = 0;
+    await Promise.all([settings.set(dana, 'line'), settings.set(dana, 'line')]);
+    expect(journal.records).toHaveLength(1);
+    expect((await chatsOf(here)).find((c) => c.ref === `chat:${past}`)).toMatchObject({ title: 'Бюджет квартала' });
+  }, 60_000);
+
   it('Т05.26: личное не выходит в неличный чат — ни в индекс, ни через get_record; отказ как на несуществующее, в журнале denied', async () => {
     const mine = await thing(alice, 'Мой личный список', 'personal');
     const born = await thing(alice, 'Родилось в личном', 'hidden', true);
