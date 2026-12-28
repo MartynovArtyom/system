@@ -11,7 +11,8 @@ export T REAL_GIT="$(command -v git)"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 git init --quiet --initial-branch=main "$T/src"
 mkdir -p "$T/src/ops/server" "$T/bin"
-cp "$here/smoke.sh" "$T/src/ops/server/smoke.sh"
+# В каждой версии лежит свой smoke.sh, который всё пропускает и оставляет след: сервер не должен его запустить (0.35).
+printf '#!/bin/sh\ntouch "%s"\n' "$T/version-code-ran" > "$T/src/ops/server/smoke.sh"; chmod +x "$T/src/ops/server/smoke.sh"
 echo 'services: {}' > "$T/src/docker-compose.yml"
 echo 'FROM scratch' > "$T/src/Dockerfile"
 ln -s /etc "$T/src/outside"
@@ -53,6 +54,7 @@ EOF
 cat > "$T/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$T/docker.log"
+[[ "$*" != "compose --project-name "* || "$COMPOSE_EXPERIMENTAL_GIT_REMOTE$COMPOSE_EXPERIMENTAL_OCI_REMOTE" == falsefalse ]] || touch "$T/remote-allowed"
 case "$*" in
   'info --format {{json .Runtimes}}') if [[ -f "$T/bad-runtime" ]]; then echo '{"runc":{}}'; else echo '{"runc":{},"runsc":{"path":"/usr/bin/runsc"}}'; fi ;;
   'image inspect system-sandbox:'*) grep -qsx "${3#system-sandbox:}" "$T/sandbox-images" ;;
@@ -642,5 +644,14 @@ run; check 'smoke: / с ошибкой только после переключ�
 reset_env; answer 200 "$A"; run; answer 200 "$B"; echo "$A" > "$T/other-version"
 run; check 'smoke: /health показывает другую версию, старая остаётся' 1 "$A"
 grep -q 'smoke: /health показывает другую версию' "$T/out" || fail 'отказ не от сверки версии'
+
+# --- Из версии на сервере ничего не выполняется (0.35) ---
+[[ ! -e "$T/version-code-ran" ]] || fail 'сервер выполнил файл из версии'
+[[ ! -e "$T/remote-allowed" ]] || fail 'docker compose может скачать описание сервисов из чужого места'
+# Каждая команда с путём внутри каталога версии: разрешены только чтение и передача Docker.
+! grep -nE '(^|[;&|(!]|then|do|if)[[:space:]]*(bash|sh|source|\.|exec|python3?|node)[[:space:]]+"?\$(RELEASES|CURRENT)' "$here/deploy.sh" \
+  || fail 'deploy.sh выполняет файл из каталога версии'
+grep -q '"$here/smoke.sh"' "$here/setup.sh" || fail 'setup.sh не ставит smoke.sh'
+pass=$((pass + 1))
 
 echo "Прошло: $pass"
