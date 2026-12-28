@@ -35,7 +35,8 @@ export function choices(p: Proposal, assignable: readonly CategoryPath[]): Categ
 
 const sameSet = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((x) => b.includes(x));
 
-export function ProposalCard({ chatId, given }: { chatId: string; given: Proposal }): ReactNode {
+/** locked — чат в архиве: предложение видно, ответить на него нельзя. */
+export function ProposalCard({ chatId, given, locked = false }: { chatId: string; given: Proposal; locked?: boolean }): ReactNode {
   const { lang, tr } = useApp();
   /** Пришедшее в ответе на нажатие новее того, что в ленте. */
   const [answered, setAnswered] = useState<Proposal | null>(null);
@@ -55,7 +56,7 @@ export function ProposalCard({ chatId, given }: { chatId: string; given: Proposa
           </Link>
         </p>
       )}
-      {p.state === 'open' && p.thing !== null && (
+      {p.state === 'open' && p.thing !== null && !locked && (
         <OpenProposal
           // Круг стал другим: выбор начинается с того, что прислал сервер.
           key={`${p.expiresAt} ${changed} ${JSON.stringify([p.categories, p.visibility, p.seenAfter])}`}

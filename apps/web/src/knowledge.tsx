@@ -371,6 +371,7 @@ function Item(props: { item: BaseItem; filter: BaseFilter; subtypes: Subtype[]; 
       </div>
       <p className="hint base-item-facts">
         <span>{message ? tr(item.role === 'person' ? 'baseSaidYou' : 'baseSaidAgent') : typeText(item.type, item.subtype, props.subtypes, lang)}</span>
+        {item.access && item.archived && <span data-testid="base-item-archived">{tr('baseArchived')}</span>}
         {!item.access && <span data-testid="base-item-closed">{tr('baseClosed')}</span>}
         {item.access && !message && (filter.author === chosen || (mine && filter.author === me.user.id) ? (
           <span data-testid="base-item-author">{mine ? tr('baseYou') : item.author.email}</span>

@@ -8,7 +8,7 @@ import { AppContext, type AppState } from './app-context';
 import { INSTALL_PATH, InstallScreen, LOGIN_PATH, LoginScreen, RECOVER_PATH, RecoverScreen } from './auth/screens';
 import { applyBrand, applyLanguage } from './brand';
 import { isLang, t, type Lang } from './i18n';
-import { CHAT_PREFIX, ChatScreen, CompScreen } from './chat';
+import { ARCHIVE_PATH, CHAT_PREFIX, ChatScreen, CompScreen } from './chat';
 import { DESK_PATH, DeskScreen } from './desk';
 import { JournalScreen } from './journal';
 import { MODELS_PATH } from './models-path';
@@ -68,6 +68,8 @@ function route(path: string, me: Me): ReactNode {
       return <CabinetScreen />;
     case '/cabinet/comp':
       return <CompScreen />;
+    case ARCHIVE_PATH:
+      return <CompScreen archive />;
     case DESK_PATH:
       return <DeskScreen />;
     case SHELF_PATH:

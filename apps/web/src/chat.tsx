@@ -24,6 +24,7 @@ import {
   getMessageUpdates,
   openThing,
   putChatModel,
+  putArchived,
   putChatRead,
   acceptMessage,
   cancelWaiting,
@@ -59,6 +60,7 @@ import {
 } from "./api";
 import { AccessRequestCard, isAccessEvent, NoAccess } from "./access-request";
 import { ChatAccess } from "./chat-access";
+import { ArchivedLine, ChatMenu, isMine } from "./chat-archive";
 import { AgentsBlock, agentPath } from "./agents";
 import { AnswerForOthers, ClosedAnswer } from "./answer-access";
 import { useApp } from "./app-context";
@@ -88,7 +90,7 @@ import {
 import { CodeLine, workKey } from "./code-run";
 import { AnswerMark, EditBar, NotAccepted, RetryButton, requestOf, withoutRefused } from "./not-accepted";
 import { capped, eventLink, eventText, fill } from "./notification-text";
-import { signedOut, useNotifications, useVisible } from "./notifications-context";
+import { CHAT_ARCHIVED, signedOut, useNotifications, useVisible } from "./notifications-context";
 import { ProposalCard } from "./proposal";
 import { navigate, replace, useSearch } from "./router";
 import { TaskPlan } from "./task-plan";
@@ -102,6 +104,9 @@ export const COMP_PATH = "/cabinet/comp";
 export const CHAT_PREFIX = "/cabinet/comp/chats/";
 export const chatPath = (id: string): string =>
   `${CHAT_PREFIX}${encodeURIComponent(id)}`;
+/** Архив чатов (6.132). Чат, открытый оттуда, помнит это в адресе: слева остаётся архив, туда же ведёт «назад». */
+export const ARCHIVE_PATH = "/cabinet/comp/archive";
+const fromArchive = (search: string): boolean => new URLSearchParams(search).get("from") === "archive";
 const DATA_PATH = "/system/data";
 const CABINET: Key = "cabinetTitle";
 
@@ -327,9 +332,12 @@ function useNarrow(): boolean {
 function ChatList({
   activeId,
   version,
+  archive,
 }: {
   activeId: string | null;
   version: number;
+  /** Архив на месте обычного списка: без «Новый чат» и чата уведомлений. */
+  archive: boolean;
 }): ReactNode {
   const { tr } = useApp();
   const { version: unreadVersion } = useNotifications();
@@ -346,11 +354,11 @@ function ChatList({
     let alive = true;
     (async () => {
       try {
-        const first = await getChats();
+        const first = await getChats(undefined, archive);
         const all = [...first.chats];
         let next = first.nextCursor;
         for (let got = 1; next !== null && got < pages.current && alive; got++) {
-          const r = await getChats(next);
+          const r = await getChats(next, archive);
           all.push(...r.chats.filter((c) => !all.some((x) => x.id === c.id)));
           next = r.nextCursor;
         }
@@ -367,12 +375,12 @@ function ChatList({
     return () => {
       alive = false;
     };
-  }, [version, unreadVersion]);
+  }, [version, unreadVersion, archive]);
 
   const more = async (): Promise<void> => {
     if (!cursor) return;
     try {
-      const r = await getChats(cursor);
+      const r = await getChats(cursor, archive);
       setChats((prev) => [
         ...(prev ?? []),
         ...r.chats.filter((c) => !(prev ?? []).some((x) => x.id === c.id)),
@@ -387,8 +395,8 @@ function ChatList({
   return (
     <aside
       className="comp-list"
-      data-testid="comp-chat-list"
-      aria-label={tr("compMyChats")}
+      data-testid={archive ? "comp-archive-list" : "comp-chat-list"}
+      aria-label={tr(archive ? "compArchive" : "compMyChats")}
     >
       {system && (
         <p className="comp-chats">
@@ -396,16 +404,22 @@ function ChatList({
         </p>
       )}
       <div className="comp-list-head">
-        <h2>{tr("compMyChats")}</h2>
-        <button
-          type="button"
-          className="primary"
-          data-testid="comp-new-chat"
-          aria-expanded={creating}
-          onClick={() => setCreating((v) => !v)}
-        >
-          {tr("compNewChat")}
-        </button>
+        <h2>{tr(archive ? "compArchive" : "compMyChats")}</h2>
+        {archive ? (
+          <Link to={COMP_PATH} testId="comp-archive-back">
+            {tr("compMyChats")}
+          </Link>
+        ) : (
+          <button
+            type="button"
+            className="primary"
+            data-testid="comp-new-chat"
+            aria-expanded={creating}
+            onClick={() => setCreating((v) => !v)}
+          >
+            {tr("compNewChat")}
+          </button>
+        )}
       </div>
       {failed && (
         <p role="alert" className="save-error" data-testid="comp-chats-error">
@@ -418,15 +432,21 @@ function ChatList({
         </p>
       )}
       {chats !== null && chats.length === 0 && !failed && (
-        <p className="empty" data-testid="comp-chats-empty">
-          {tr("compChatsEmpty")}
+        <p className="empty" data-testid={archive ? "comp-archive-empty" : "comp-chats-empty"}>
+          {tr(archive ? "compArchiveEmpty" : "compChatsEmpty")}
         </p>
       )}
       {chats !== null && chats.length > 0 && (
         <ul className="list comp-chats">
           {chats.map((c) => (
             <li key={c.id}>
-              <ChatLink chat={c} active={c.id === activeId} testId="comp-chat" unreadId="comp-chat-unread" />
+              <ChatLink
+                chat={c}
+                archive={archive}
+                active={c.id === activeId}
+                testId={archive ? "comp-archived-chat" : "comp-chat"}
+                unreadId={archive ? "comp-archived-chat-unread" : "comp-chat-unread"}
+              />
             </li>
           ))}
         </ul>
@@ -434,11 +454,18 @@ function ChatList({
       {cursor && (
         <button
           type="button"
-          data-testid="comp-chats-more"
+          data-testid={archive ? "comp-archive-more" : "comp-chats-more"}
           onClick={() => void more()}
         >
           {tr("compChatsMore")}
         </button>
+      )}
+      {!archive && (
+        <p>
+          <Link to={ARCHIVE_PATH} testId="comp-archive-open">
+            {tr("compArchive")}
+          </Link>
+        </p>
       )}
       {creating && <CreateChat onClose={() => setCreating(false)} />}
     </aside>
@@ -448,20 +475,23 @@ function ChatList({
 /** Строка списка: название, «Пишет…» и отметка непрочитанного (Т14.01). */
 function ChatLink({
   chat: c,
+  archive = false,
   active,
   testId,
   unreadId,
 }: {
   chat: Chat;
+  archive?: boolean;
   active: boolean;
   testId: string;
   unreadId: string;
 }): ReactNode {
   const { tr } = useApp();
   const unread = c.unread ?? 0;
+  const to = `${chatPath(c.id)}${archive ? "?from=archive" : ""}`;
   return (
     <a
-      href={chatPath(c.id)}
+      href={to}
       data-testid={testId}
       data-id={c.id}
       data-unread={unread}
@@ -469,7 +499,7 @@ function ChatLink({
       onClick={(e) => {
         if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
         e.preventDefault();
-        navigate(chatPath(c.id));
+        navigate(to);
       }}
     >
       <span className="comp-chat-title">{titleOf(c, tr)}</span>
@@ -640,8 +670,8 @@ function CompOther(): ReactNode {
   );
 }
 
-/** Э23 Комп: слева список своих чатов и «Новый чат»; на широком экране справа — подсказка, на телефоне только список. */
-export function CompScreen(): ReactNode {
+/** Э23 Комп: слева список своих чатов и «Новый чат» или архив (6.132); на широком экране справа — подсказка, на телефоне только список. */
+export function CompScreen({ archive = false }: { archive?: boolean }): ReactNode {
   const { tr } = useApp();
   const narrow = useNarrow();
   return (
@@ -655,7 +685,7 @@ export function CompScreen(): ReactNode {
     >
       <div className="comp">
         <div className="comp-side">
-          <ChatList activeId={null} version={0} />
+          <ChatList key={String(archive)} activeId={null} version={0} archive={archive} />
           <AgentsBlock />
           <CompOther />
         </div>
@@ -693,7 +723,9 @@ export function ChatScreen({ id }: { id: string }): ReactNode {
   const onActivity = useCallback(() => setListVersion((v) => v + 1), []);
   // Переход к другому сообщению того же чата (из центра уведомлений) открывает переписку заново вокруг него.
   // Адрес без ?message= переписку не трогает: его ставит сама отправка сообщения.
-  const asked = focusFrom(useSearch());
+  const search = useSearch();
+  const asked = focusFrom(search);
+  const archive = fromArchive(search);
   const [pane, setPane] = useState({ id, focus: asked, n: 0 });
   if (pane.id !== id || (asked !== null && asked !== pane.focus)) {
     if (pane.id !== id) setChat(null);
@@ -721,7 +753,7 @@ export function ChatScreen({ id }: { id: string }): ReactNode {
       <div className="comp">
         {!narrow && (
           <div className="comp-side">
-            <ChatList activeId={id} version={listVersion} />
+            <ChatList key={String(archive)} activeId={id} version={listVersion} archive={archive} />
           </div>
         )}
         <ChatPane
@@ -729,6 +761,7 @@ export function ChatScreen({ id }: { id: string }): ReactNode {
           id={id}
           focus={asked}
           narrow={narrow}
+          fromArchive={archive}
           view={view}
           setView={setView}
           setChat={setChat}
@@ -745,6 +778,8 @@ interface PaneProps {
   /** Сообщение, к которому перешли; берётся один раз при открытии чата. */
   focus: string | null;
   narrow: boolean;
+  /** Чат открыли из архива: туда и «назад». */
+  fromArchive: boolean;
   view: View;
   setView: (v: View) => void;
   setChat: (c: Chat) => void;
@@ -757,6 +792,7 @@ function ChatPane({
   id,
   focus: focusAsked,
   narrow,
+  fromArchive: cameFromArchive,
   view,
   setView,
   setChat,
@@ -782,8 +818,14 @@ function ChatPane({
     },
     [setChat],
   );
-  // Чужой чат по выданному доступу: читать можно, писать и менять модель — нет (5.5).
+  // Писать и менять модель нельзя: чат чужой, открытый по доступу (5.5), или в архиве (6.132) — тогда и автору.
   const readOnly = chat?.canSend === false;
+  const archived = chat?.archived === true;
+  const foreign = chat !== null && !isMine(chat);
+  /** В архив убрали только что, с этой страницы. */
+  const [justArchived, setJustArchived] = useState(false);
+  const [archiving, setArchiving] = useState(false);
+  const [archiveFailed, setArchiveFailed] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [nextBefore, setNextBefore] = useState<number | null>(null);
@@ -1062,12 +1104,12 @@ function ChatPane({
   useEffect(() => {
     let on = true;
     (async () => {
-      let canSend: boolean;
+      let mine: boolean;
       try {
         const loaded = await getChat(id);
         if (!on) return;
         applyChat(loaded);
-        canSend = loaded.canSend !== false;
+        mine = isMine(loaded);
       } catch (err) {
         if (!on || signedOut(err)) return;
         const e = err instanceof ApiError ? err : null;
@@ -1116,7 +1158,7 @@ function ChatPane({
         }
         setView("ready");
         // В чужом чате ход ответа не отдаётся (5.5): его начало и конец приходят новостями.
-        const going = list.filter((m) => m.role === "agent" && m.status === "streaming" && canSend);
+        const going = list.filter((m) => m.role === "agent" && m.status === "streaming" && mine);
         for (const m of going) follow(m.id, m.position, m.seq);
         // Открыли между концом ответа и уходом ждущих.
         if (going.length === 0 && (page.nextAfter ?? null) === null && waitingNow.current.some(leavesItself)) void goOn.current(list.at(-1)?.seq ?? 0);
@@ -1170,10 +1212,10 @@ function ChatPane({
       setNextAfter(next);
       if (page.mark !== undefined) setMark(page.mark);
       for (const m of newer)
-        if (m.role === "agent" && m.status === "streaming" && !readOnly) follow(m.id, m.position, m.seq);
+        if (m.role === "agent" && m.status === "streaming" && !foreign) follow(m.id, m.position, m.seq);
       return next;
     },
-    [readPage, nextAfter, follow, readOnly],
+    [readPage, nextAfter, follow, foreign],
   );
   /** Показанная переписка заново, до самого конца: закрытое становится прямоугольником, заменённое уходит. */
   const rereadShown = useCallback(async (): Promise<void> => {
@@ -1199,8 +1241,34 @@ function ChatPane({
       return addNew(list, prev.filter((m) => !known.has(m.id)));
     });
     for (const m of fresh)
-      if (m.role === "agent" && m.status === "streaming" && !readOnly && !known.has(m.id)) follow(m.id, m.position, m.seq);
-  }, [id, readOnly, follow]);
+      if (m.role === "agent" && m.status === "streaming" && !foreign && !known.has(m.id)) follow(m.id, m.position, m.seq);
+  }, [id, foreign, follow]);
+  /** Чат убрали в архив или вернули, здесь или в другой вкладке: меняются и он сам, и ждущие, и что можно с ответами. */
+  const rereadAll = useCallback(async (): Promise<void> => {
+    await rereadChat();
+    await readPage(undefined, 1);
+    await rereadShown();
+  }, [rereadChat, readPage, rereadShown]);
+  // Действие отказано: чат уже в архиве (409 archived). Причиной служит сам архивный вид, красной строки нет.
+  useEffect(() => {
+    const on = (e: Event): void => {
+      e.preventDefault();
+      // Отказ уже сказал главное: архив виден сразу, даже если перечитать чат не выйдет.
+      const known = chatNow.current;
+      if (known) applyChat({ ...known, archived: true, canSend: false });
+      rereadAll().catch(signedOut);
+    };
+    window.addEventListener(CHAT_ARCHIVED, on);
+    return () => window.removeEventListener(CHAT_ARCHIVED, on);
+  }, [rereadAll, applyChat]);
+  // Сказанное над полем ввода относилось к отправке, а её больше нет.
+  useEffect(() => {
+    if (!archived) return;
+    setSendError(null);
+    setWaitingError(null);
+    setPickerOpen(false);
+    setBanner((b) => (b === "no-model" ? null : b));
+  }, [archived]);
 
   // Новое в чате (5.36, Т05.53). Чужой открытый: сообщение, «Пишет…» и готовый ответ приходят сами. Свой: только
   // «перечитай» — закрылся показанный ответ; ход своего ответа ведёт follow. Скрытая вкладка не ждёт.
@@ -1216,9 +1284,9 @@ function ChatPane({
       while (!signal.aborted && markRef.current !== null) {
         try {
           const news = await getChatNews(id, markRef.current, signal);
-          if (news.reload) await rereadShown();
+          if (news.reload) await rereadAll();
           if (signal.aborted) return;
-          if (!news.reload && readOnly) setMsgs((prev) => withNews(prev, news));
+          if (!news.reload && foreign) setMsgs((prev) => withNews(prev, news));
           failures = 0;
           setMark(news.mark);
           markRef.current = news.mark;
@@ -1234,7 +1302,7 @@ function ChatPane({
       }
     })();
     return () => ctl.abort();
-  }, [id, listening, readOnly, rereadShown, onOpened]);
+  }, [id, listening, foreign, rereadAll, onOpened]);
 
   const showNewer = useCallback(async () => {
     if (nextAfter === null || loadingNewer) return;
@@ -1643,6 +1711,27 @@ function ChatPane({
     }
   };
 
+  const archive = async (on: boolean): Promise<void> => {
+    setArchiving(true);
+    setArchiveFailed(false);
+    try {
+      await putArchived(id, on);
+      setJustArchived(on);
+      // Возвращённого в архиве больше нет: слева снова обычный список.
+      if (!on && cameFromArchive) replace(chatPath(id));
+      onActivity();
+      await rereadAll();
+    } catch (err) {
+      if (signedOut(err)) return;
+      const status = err instanceof ApiError ? err.status : 0;
+      if (status === 404) onOpened();
+      else if (status === 403) await rereadAll().catch(signedOut);
+      else setArchiveFailed(true);
+    } finally {
+      setArchiving(false);
+    }
+  };
+
   /** Есть что отправить: тогда «Отправить» стоит рядом со «Стоп» и пока агент отвечает. */
   const filled = input.trim() !== "" || files.ready.length > 0;
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
@@ -1657,7 +1746,7 @@ function ChatPane({
   const fileNames = new Map(msgs.flatMap((m) => (m.files ?? []).map((f) => [f.fileId, f.name] as const)));
 
   const back = narrow && (
-    <Link to={COMP_PATH} className="chat-back" testId="chat-back-to-list">
+    <Link to={cameFromArchive ? ARCHIVE_PATH : COMP_PATH} className="chat-back" testId="chat-back-to-list">
       {tr("chatBackToList")}
     </Link>
   );
@@ -1719,6 +1808,7 @@ function ChatPane({
       data-testid="chat-page"
       data-chat-id={id}
       data-system={chat?.system ?? undefined}
+      data-archived={archived ? "true" : undefined}
     >
       {back}
       {chat && !chat.system && (
@@ -1730,7 +1820,9 @@ function ChatPane({
             // Сменился круг читателей: пометки «закрыт части читателей» под прежними ответами — тоже.
             rereadShown().catch((err: unknown) => void signedOut(err));
           }}
-        />
+        >
+          <ChatMenu archived={archived} busy={archiving} failed={archiveFailed} onArchive={(on) => void archive(on)} />
+        </ChatAccess>
       )}
       {!chat?.system && !readOnly && (
         <ChatModelBar
@@ -1747,7 +1839,7 @@ function ChatPane({
           }}
         />
       )}
-      {!chat?.system && <TaskPlan chatId={id} tick={planTick} noTools={chat?.plan === "no-tools"} onRevision={onPlanRevision} />}
+      {!chat?.system && <TaskPlan chatId={id} tick={planTick} noTools={!archived && chat?.plan === "no-tools"} locked={archived} onRevision={onPlanRevision} />}
       {focusMissing && (
         <p className="notice" role="status" data-testid="chat-focus-missing">
           {tr("chatFocusMissing")}
@@ -1776,7 +1868,7 @@ function ChatPane({
             </p>
           )
         )}
-        {msgs.length === 0 && waiting.length === 0 && (
+        {msgs.length === 0 && waiting.length === 0 && !archived && (
           <p className="empty" data-testid={chat?.system ? "chat-notifications-empty" : "chat-empty"}>
             {tr(chat?.system ? "notificationsChatEmpty" : "chatEmpty")}
           </p>
@@ -1795,14 +1887,15 @@ function ChatPane({
             busy={sending}
             fileNames={fileNames}
             onFiles={rereadFiles}
-            foreign={readOnly}
+            foreign={foreign}
+            archived={archived}
             onAccessChanged={(scope) => rereadAccess(m, scope)}
             skills={skillCtx}
             focus={m.id === focusId}
           />
         ))}
-        {nextAfter === null && !readOnly && waiting.length > 0 && (
-          <Waiting list={waiting} busy={sending || edit !== null} onCancel={(m) => void cancelWaited(m)} onSend={() => void sendHeld()} />
+        {nextAfter === null && !foreign && waiting.length > 0 && (
+          <Waiting list={waiting} archived={archived} busy={sending || edit !== null} onCancel={(m) => void cancelWaited(m)} onSend={() => void sendHeld()} />
         )}
         {nextAfter !== null && (
           <button
@@ -1849,7 +1942,7 @@ function ChatPane({
           {waitingError}
         </p>
       )}
-      {edit && sendError === "limit-reached" && (
+      {!readOnly && edit && sendError === "limit-reached" && (
         <>
           {sendLimit && <ChatLimitLine limit={sendLimit} />}
           <div className="chat-message-actions">
@@ -1864,7 +1957,16 @@ function ChatPane({
           </div>
         </>
       )}
-      {readOnly ? (
+      {archived ? (
+        <ArchivedLine mine={!foreign} just={justArchived} busy={archiving} onReturn={() => void archive(false)}>
+          {/* Начатый ответ дописывается и в архиве; остановить его может автор. */}
+          {!foreign && running && (
+            <button type="button" className="chat-stop" data-testid="chat-stop" onClick={() => void stop()}>
+              {tr("chatStop")}
+            </button>
+          )}
+        </ArchivedLine>
+      ) : readOnly ? (
         <p className="notice" role="status" data-testid="chat-read-only">
           {tr("chatReadOnly")}
         </p>
@@ -2005,6 +2107,7 @@ function MessageView({
   onAccept,
   busy,
   foreign,
+  archived,
   onAccessChanged,
   focus = false,
   fileNames,
@@ -2024,6 +2127,8 @@ function MessageView({
   busy: boolean;
   /** Чат другого человека: его слова подписаны автором, а не «Вы». */
   foreign: boolean;
+  /** Чат в архиве: на предложения агента не ответить. */
+  archived: boolean;
   /** Свой ответ раскрыт читателям или закрыт обратно (5.32). */
   onAccessChanged: (scope: AnswerScope) => Promise<void>;
   /** Сообщение, к которому перешли из журнала (3.16): подсвечено. */
@@ -2154,7 +2259,7 @@ function MessageView({
       )}
       {/* Новая попытка сорвалась или остановлена: запрос возвращается той же кнопкой. */}
       {!refused && onRetry && <RetryButton onRetry={onRetry} busy={busy} />}
-      {agent && m.proposals?.map((p) => <ProposalCard key={p.id} chatId={chatId} given={p} />)}
+      {agent && m.proposals?.map((p) => <ProposalCard key={p.id} chatId={chatId} given={p} locked={archived} />)}
       {agent && m.agentsCreated && m.agentsCreated.length > 0 && (
         <p className="chat-agents-created" data-testid="chat-message-agents-created">
           {tr("chatAgentsCreated")}{" "}

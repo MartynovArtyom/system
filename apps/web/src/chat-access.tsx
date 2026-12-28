@@ -22,6 +22,8 @@ import {
   type ThingGrant,
 } from './api';
 import { useApp } from './app-context';
+import { isMine } from './chat-archive';
+import { useDismiss } from './dismiss';
 import { fill } from './notification-text';
 import { signedOut } from './notifications-context';
 
@@ -68,9 +70,10 @@ function AccessError({ code, testId, file = false }: { code: ChatAccessError | n
   );
 }
 
-export function ChatAccess({ chat, onChanged }: { chat: Chat; onChanged: () => void }): ReactNode {
+/** children — меню «⋯»: его видит только автор. */
+export function ChatAccess({ chat, onChanged, children }: { chat: Chat; onChanged: () => void; children?: ReactNode }): ReactNode {
   const { tr } = useApp();
-  const mine = chat.canSend !== false;
+  const mine = isMine(chat);
   const [given, setGiven] = useState<CategoryVisibility | null>(null);
   const [menu, setMenu] = useState(false);
   const [sharing, setSharing] = useState(false);
@@ -98,21 +101,7 @@ export function ChatAccess({ chat, onChanged }: { chat: Chat; onChanged: () => v
   const now: CategoryVisibility | null = closed ? 'personal' : given;
   // Список лежит поверх чата: закрывают его Esc и нажатие мимо.
   const bar = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!menu) return;
-    const key = (e: globalThis.KeyboardEvent): void => {
-      if (e.key === 'Escape') setMenu(false);
-    };
-    const away = (e: PointerEvent): void => {
-      if (e.target instanceof Node && !bar.current?.contains(e.target)) setMenu(false);
-    };
-    window.addEventListener('keydown', key);
-    window.addEventListener('pointerdown', away);
-    return () => {
-      window.removeEventListener('keydown', key);
-      window.removeEventListener('pointerdown', away);
-    };
-  }, [menu]);
+  useDismiss(menu, bar, useCallback(() => setMenu(false), []));
 
   const done = (visibility?: CategoryVisibility): void => {
     setAct(null);
@@ -183,6 +172,7 @@ export function ChatAccess({ chat, onChanged }: { chat: Chat; onChanged: () => v
       >
         {tr('chatShare')}
       </button>
+      {children}
       {menu && now !== null && (
         <ul className="chat-access-menu" data-testid="chat-visibility-menu">
           {CHAT_VISIBILITIES.map((v) => (

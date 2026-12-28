@@ -1,7 +1,7 @@
 // Счётчики непрочитанного (карточка 4.2; Т14.01, Т14.02): одно состояние на всю страницу — кнопка, центр
 // уведомлений, стол, плитка кабинета и список чатов смотрят сюда, поэтому открытое гаснет везде сразу.
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { getNotificationCounters, NotSignedIn, type NotificationCounters } from './api';
+import { ApiError, getNotificationCounters, NotSignedIn, type NotificationCounters } from './api';
 import { LOGIN_PATH } from './auth/screens';
 import { replace, usePath } from './router';
 
@@ -39,8 +39,16 @@ export function useVisible(): boolean {
   return visible;
 }
 
-/** Сессия кончилась: на экран входа. */
+/** Чат, в котором человек что-то делал, оказался в архиве (6.132): открытая страница чата перечитывает себя. */
+export const CHAT_ARCHIVED = 'system:chat-archived';
+
+/**
+ * Отказ, о котором на месте говорить не нужно. Сессия кончилась — на экран входа. Чат убрали в архив — страница чата
+ * показывает его архивным; нет её — отказ остаётся тому, кто спрашивал.
+ */
 export function signedOut(err: unknown): boolean {
+  if (err instanceof ApiError && err.status === 409 && err.code === 'archived')
+    return !window.dispatchEvent(new Event(CHAT_ARCHIVED, { cancelable: true }));
   if (!(err instanceof NotSignedIn)) return false;
   replace(LOGIN_PATH);
   return true;

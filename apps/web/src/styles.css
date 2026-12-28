@@ -700,3 +700,9 @@ button.as-link { border: 0; background: none; padding: 0; min-height: 0; color: 
   /* Причин бывает до десяти, поле ввода они не вытесняют. */
   .chat-skill-stops.notice { max-height: 30vh; overflow-y: auto; }
 }
+
+/* Архив чатов (карточка 6.132): меню «⋯» и строка на месте поля ввода. */
+.chat-menu { position: relative; margin-left: auto; }
+.chat-menu-list { position: absolute; top: calc(100% + 4px); right: 0; z-index: 20; display: grid; gap: 4px; min-width: 200px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); box-shadow: 0 4px 16px rgb(0 0 0 / 15%); }
+.chat-archived { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.chat-archived p { margin: 0; }
