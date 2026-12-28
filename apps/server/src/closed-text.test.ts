@@ -1,7 +1,7 @@
 // Набор случаев для сверки ответа с закрытым текстом (карточка 5.25, #393): утечки и чистые ответы на EN и UK поровну. Пороги
 // CLOSED_TEXT меняются только вместе с этим набором.
 import { describe, expect, it } from 'vitest';
-import { echoesOf, textSet } from './closed-text.js';
+import { echoesOf, quotesSkill, SKILL_QUOTE_WORDS, textSet } from './closed-text.js';
 
 const UK = `Постачальник Нордвінд підняв ціну на листову сталь до 1 487 грн за лист із 12.03.2027. Директор Олена Коваль погодила знижку 125 грн для партії від трьохсот листів.
 Договір можна розірвати достроково лише після письмового повідомлення за шістдесят календарних днів до завершення кварталу. Контакт: sales@nordwind.example, +38 067 123 45 67, рахунок INV-20441.
@@ -182,5 +182,38 @@ describe('сверка ответа с закрытым (Т05.46)', () => {
     const mail = `${'a'.repeat(64)}@${'b'.repeat(63)}.example`;
     expect(rules(`Пиши на ${mail}`, `Адрес: ${mail}`)).toContain('contact');
     expect(rules(`Пиши на a${mail}`, `Адрес: a${mail}`)).not.toContain('contact');
+  });
+});
+
+describe('дословный кусок скилла (Т05.41, карточка 6.54)', () => {
+  const EN = "Always open the letter with the client's name, then state the reason in one short sentence. Never promise a refund before the manager has approved it.";
+  const UK = 'Починай лист з імені клієнта, далі одним коротким реченням назви причину. Не обіцяй повернення коштів, доки керівник не погодив його об’єднаним листом.';
+  const cut = (text: string, from: number, n: number): string => text.split(' ').slice(from, from + n).join(' ');
+
+  it.each([EN, UK])('порог: %s', (skill) => {
+    expect(SKILL_QUOTE_WORDS).toBe(12);
+    for (const from of [0, 4, skill.split(' ').length - 12]) {
+      expect(quotesSkill(`Ось / Here: ${cut(skill, from, 12)} zzz`, skill)).toBe(true);
+      expect(quotesSkill(`Ось / Here: ${cut(skill, from, 11)} zzz`, skill)).toBe(false);
+    }
+  });
+
+  it.each([
+    ['регистр', (s: string) => s.toUpperCase()],
+    ['знаки и разметка', (s: string) => s.replace(/ /g, ' **').replace(/[.,]/g, ' —')],
+    ['переносы строк', (s: string) => s.replace(/ /g, '\n> ')],
+    ['апостроф', (s: string) => s.replace(/['’]/g, 'ʼ')],
+  ])('не важно: %s', (_, change) => {
+    for (const skill of [EN, UK]) for (const from of [2, skill.split(' ').length - 12]) expect(quotesSkill(change(cut(skill, from, 12)), skill)).toBe(true);
+  });
+
+  it('изменённое слово и форма слова рвут кусок, хотя основа та же; части из разных мест не складываются', () => {
+    expect(quotesSkill(cut(UK, 0, 16).replace('коротким', 'короткими'), UK)).toBe(false);
+    expect(quotesSkill(cut(EN, 0, 16).replace('state', 'stated'), EN)).toBe(false);
+    expect(quotesSkill(`${cut(EN, 0, 8)} ${cut(EN, 12, 8)}`, EN)).toBe(false);
+  });
+
+  it('скилл или ответ короче порога, пустые — нет', () => {
+    for (const [answer, skill] of [['', ''], ['', EN], [EN, ''], [cut(EN, 0, 11), cut(EN, 0, 11)]] as const) expect(quotesSkill(answer, skill)).toBe(false);
   });
 });

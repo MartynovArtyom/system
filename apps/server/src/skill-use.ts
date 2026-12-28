@@ -72,12 +72,12 @@ export function renderSkills(message: string, offers: readonly SkillOffer[]): st
   return [HEAD, ...lines, ...(left > 0 ? [`Not shown here: ${left}. Use find to search them.`] : [])].join('\n');
 }
 
-/** Скиллы ответа: номера версий на его начало и что уже взято. */
+/** Скиллы ответа: номера версий на его начало и что уже взято; taken — скилл и текст, который получила модель. */
 export interface SkillSight {
   readonly versions: ReadonlyMap<string, number>;
-  readonly taken: Set<string>;
-  /** Уже в запросе: поставлены Системой (6.53). Взять их ещё раз нельзя, предел взятых они не тратят. */
-  readonly put: ReadonlySet<string>;
+  readonly taken: Map<string, string>;
+  /** Уже в запросе, с текстом: поставлены Системой (6.53). Взять их ещё раз нельзя, предел взятых они не тратят. */
+  readonly put: ReadonlyMap<string, string>;
   chars: number;
   calls: number;
   /** Взятые, но ещё не записанные в узел задачи (6.53). */
@@ -86,8 +86,8 @@ export interface SkillSight {
 
 export const skillSight = (offers: readonly SkillOffer[], placed?: PlacedSkills): SkillSight => ({
   versions: new Map(offers.map((o) => [o.id, o.version])),
-  taken: new Set(),
-  put: new Set([...(placed?.named ?? []), ...(placed?.here ?? []), ...(placed?.always ?? []), ...(placed?.node ?? [])].map((s) => s.id)),
+  taken: new Map(),
+  put: new Map([...(placed?.named ?? []), ...(placed?.here ?? []), ...(placed?.always ?? []), ...(placed?.node ?? [])].map((s) => [s.id, s.text])),
   chars: placed?.chars ?? 0,
   calls: 0,
   unbound: [],
@@ -214,7 +214,7 @@ export async function runTakeSkill(call: SkillCall, args: Readonly<Record<string
         : SKILL_NOT_FOUND,
     );
   }
-  sight.taken.add(id);
+  sight.taken.set(id, r.text);
   sight.unbound.push({ skillId: r.id, how: 'chosen' });
   sight.chars += r.text.length;
   return { text: skillResult(r), kept: `Skill: ${r.id}\nVersion: ${r.version}`, isError: false };

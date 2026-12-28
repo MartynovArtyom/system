@@ -20,6 +20,9 @@ export const CLOSED_TEXT = {
   stem: 5,
 } as const;
 
+/** Слов скилла подряд, которые закрывают ответ тому, кому закрыт скилл (Т05.41, карточка 6.54). */
+export const SKILL_QUOTE_WORDS = 12;
+
 export type EchoRule = 'words' | 'sentence' | 'repeats' | 'number' | 'contact' | 'name' | 'file-name';
 
 /** Повтор закрытого и его место в ответе. quote наружу и в журнал не идёт: это закрытый текст. */
@@ -162,6 +165,19 @@ export interface TextSet {
   readonly plain: readonly string[];
   /** Есть ли предложение, где не меньше need из этих слов. */
   hasSentence(words: readonly string[], need: number): boolean;
+}
+
+/**
+ * Есть ли в ответе кусок текста скилла от SKILL_QUOTE_WORDS слов подряд (Т05.41). Слова сравниваются целиком, без основ: пересказ и
+ * изменённое слово не считаются. Регистр, пробелы, переводы строк и знаки не важны.
+ */
+export function quotesSkill(answer: string, skill: string): boolean {
+  const runsOf = (s: string): string[] => {
+    const words = tokensOf(flat(s)).map((t) => t.text.toLowerCase());
+    return words.slice(SKILL_QUOTE_WORDS - 1).map((_, i) => words.slice(i, i + SKILL_QUOTE_WORDS).join(' '));
+  };
+  const said = new Set(runsOf(answer));
+  return said.size > 0 && runsOf(skill).some((run) => said.has(run));
 }
 
 const plainOf = (s: string): string => ` ${tokensOf(s).map((t) => t.text.toLowerCase()).join(' ')} `;

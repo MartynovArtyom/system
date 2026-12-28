@@ -121,7 +121,7 @@ export interface Memory {
   /** Какие прежние сообщения чата ушли модели для своего ответа (Т05.50); без записи — считается, что все. */
   noteRequest(actor: JournalActor, messageId: string, request: AnswerRequest): Promise<boolean>;
   /** Сверка своего ответа закончена; used — закрытое, которое она в нём нашла. */
-  endCheck(actor: JournalActor, messageId: string, used: readonly Pick<AnswerSource, 'kind' | 'id'>[]): Promise<boolean>;
+  endCheck(actor: JournalActor, messageId: string, used: readonly Pick<AnswerSource, 'kind' | 'id'>[], lost?: readonly string[]): Promise<boolean>;
 }
 
 /** Что нужно серверу, чтобы прочитать байты файла; key — у личного. */
@@ -554,7 +554,7 @@ export function createMemory(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       return (await owns(actor.id, chatId)) ? forbiddenIn(pool, chatId) : null;
     },
     noteRequest: (actor, messageId, request) => noteRequest(pool, actor.id, messageId, request),
-    endCheck: (actor, messageId, used) => endCheck(pool, actor.id, messageId, used),
+    endCheck: (actor, messageId, used, lost) => endCheck(pool, actor.id, messageId, used, lost),
     noteSources: (actor, chatId, messageId, via, refs) => noteSources(pool, actor, chatId, messageId, via, refs),
 
     async chatsToSummarize(actor, options) {

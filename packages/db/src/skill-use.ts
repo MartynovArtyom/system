@@ -3,9 +3,10 @@
 // самому агенту скилл не добавляет. Нет, удалён или закрыт — один ответ. Личный — из пула спросившего, в любом его чате (Т07.12).
 import type pg from 'pg';
 import { ASKED_BY, NOT_SKIPPED } from './answer-person.js';
+import { holdForSkill } from './answer-sources.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { inForce, isMaster, ownRows, PERSON_SKILL_LIMITS, stopsOf, type SkillStop } from './person-skills.js';
-import { opens } from './things.js';
+import { isMasterSql, opens, opensKept } from './things.js';
 
 export const SKILL_USE_LIMITS = {
   /** Скиллов-кандидатов за один запрос, новые первыми. */
@@ -14,6 +15,8 @@ export const SKILL_USE_LIMITS = {
   hint: 200,
   /** Знаков текста всех скиллов на один ответ: поставленных Системой и взятых агентом. */
   chars: PERSON_SKILL_LIMITS.chars,
+  /** Текстов прежних скиллов, с которыми сверяется один ответ. */
+  quoted: 20,
 } as const;
 
 /** Как скилл попал в ответ. */
@@ -103,7 +106,7 @@ export interface SkillUse {
   /** Скиллы, открытые человеку: и свои, и чужие (Т07.12); отключённых им в этом чате нет (Т07.35). Скиллов без текста здесь нет. */
   offers(actor: JournalActor, chatId: string): Promise<SkillOffer[]>;
   /**
-   * Отдать текст скилла и записать его у ответа и в журнал (skill.taken) — одной операцией, до выдачи текста: не записалось —
+   * Отдать текст скилла, записать его у ответа и в журнал (skill.taken) и отложить показ ответа до сверки (holdForSkill) — одной операцией, до выдачи текста: не записалось —
    * ошибка, текста нет. Второй раз в том же ответе — та же версия, новой записи нет.
    */
   take(taker: SkillTaker, input: TakeSkill): Promise<TakenSkill>;
@@ -114,11 +117,17 @@ export interface SkillUse {
    * Записано у ответа и в журнал до выдачи текста: не записалось — ошибка, текста нет.
    */
   place(taker: SkillTaker, node: readonly NodeSkillUse[], named?: readonly string[]): Promise<PlacedSkills>;
+  /**
+   * Скиллы, кусок которых уже был в ответах этого чата и чатов, которые он прочитал (Т05.41), в версиях, что там выдавали; open —
+   * открыт ли скилл человеку сейчас. Кусок в новом ответе мог прийти из переписки. Не больше SKILL_USE_LIMITS.quoted, сначала
+   * закрытые, потом новые.
+   */
+  quotedBefore(actor: JournalActor, chatId: string): Promise<readonly { readonly id: string; readonly text: string; readonly open: boolean }[]>;
   /** Скиллы под ответами на вопросы этого человека, по его правам (Т07.35). Чужие ответы и чаты, которых он не открывает, пропускаются. */
   shown(viewer: { readonly id: string }, messageIds: readonly string[]): Promise<ReadonlyMap<string, readonly ShownSkill[]>>;
 }
 
-/** Записать скилл у ответа и в журнал (skill.taken). Второй раз в том же ответе — без записи. */
+/** Записать скилл у ответа и в журнал (skill.taken) и отложить показ ответа до сверки (holdForSkill). Второй раз в том же ответе — без записи. */
 async function recordTaken(
   client: pg.PoolClient,
   journal: Journal,
@@ -139,6 +148,7 @@ async function recordTaken(
     how === 'named',
   ]);
   if (r.rowCount === 0) return;
+  await holdForSkill(client, taker.chatId, taker.messageId, skill.id);
   await journal.record({
     action: 'skill.taken',
     person: { id: taker.actor.id, label: taker.actor.email },
@@ -313,6 +323,25 @@ export function createSkillUse(pool: pg.Pool, journal: Journal): SkillUse {
       } finally {
         client.release();
       }
+    },
+
+    async quotedBefore(actor, chatId) {
+      if (![actor.id, chatId].every(isUuid)) return [];
+      const r = await pool.query<{ id: string; text: string; open: boolean }>(
+        `SELECT t."id", v."text", ${opensKept('t', '$1::uuid', isMasterSql('$1::uuid'))} AS "open"
+           FROM (SELECT k."skillId", k."version", max(k."takenAt") AS "at"
+                   FROM (SELECT c."id" FROM "chat" c WHERE c."id" = $2 AND c."ownerId" = $1
+                         UNION
+                         SELECT o."sourceId" FROM "chat_source" o JOIN "chat" c ON c."id" = o."chatId" AND c."ownerId" = $1
+                          WHERE o."chatId" = $2 AND o."kind" = 'chat' AND o."via" = 'read') r
+                   JOIN "chat_message" m ON m."chatId" = r."id" JOIN "answer_skill" k ON k."messageId" = m."id"
+                  WHERE EXISTS (SELECT 1 FROM "chat_source" s WHERE s."chatId" = $2 AND s."sourceId" = k."skillId" AND s."via" = 'read')
+                  GROUP BY 1, 2) k
+           JOIN "thing" t ON t."id" = k."skillId" JOIN "skill_version" v ON v."skillId" = k."skillId" AND v."number" = k."version"
+          ORDER BY 3, k."at" DESC LIMIT $3`,
+        [actor.id, chatId, SKILL_USE_LIMITS.quoted],
+      );
+      return r.rows;
     },
 
     async shown(viewer, messageIds) {
