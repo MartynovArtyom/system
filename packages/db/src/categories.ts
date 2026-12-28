@@ -3,6 +3,7 @@
 import type pg from 'pg';
 import { loadAccess, loadTree, lockAccess, type CategoryNode, type CategoryTree, type CategoryVisibility } from './access.js';
 import { isUuid as isUuidText, type FieldChange, type Journal, type JournalActor } from './journal.js';
+import { noteLost, skillHolders } from './skill-lost.js';
 import { opens } from './things.js';
 import { forgetReaders } from './version-readers.js';
 
@@ -257,7 +258,9 @@ export function createCategories(pool: pg.Pool, journal: Journal): Categories {
         }
         if (visibility !== node.visibility) change['visibility'] = { before: node.visibility, after: visibility };
         if (Object.keys(change).length > 0) {
+          const holders = parentId === node.parentId ? null : await skillHolders(client, { categoryIds: [node.id] });
           await client.query('UPDATE "category" SET "name" = $2, "visibility" = $3, "parentId" = $4 WHERE "id" = $1', [node.id, name, visibility, parentId]);
+          await noteLost(client, holders);
           await journal.record({ action: 'category.changed', person: person(actor), object: { type: 'category', id: node.id }, change });
         }
         return { ok: true, value: await reread(client, actor, node.id) };
@@ -273,8 +276,10 @@ export function createCategories(pool: pg.Pool, journal: Journal): Categories {
         const n = await client.query<{ n: number }>('SELECT count(*)::int AS n FROM "thing_category" WHERE "categoryId" = $1', [node.id]);
         const count = n.rows[0]?.n ?? 0;
         if (count > 0 && confirmed !== count) return { ok: false, error: 'has-things', count };
+        const holders = await skillHolders(client, { categoryIds: [node.id] });
         await client.query('DELETE FROM "thing_category" WHERE "categoryId" = $1', [node.id]);
         await client.query('DELETE FROM "category" WHERE "id" = $1', [node.id]);
+        await noteLost(client, holders);
         await journal.record({
           action: 'category.deleted',
           person: person(actor),
