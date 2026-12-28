@@ -11293,6 +11293,8 @@ async function pickBySlash(page: Page, query: string, skill: SkillCard): Promise
 /** Нажать «Отправить» и дождаться ответа; запрос к модели, ушедший с этим текстом, и ответ. */
 async function sendOnScreen(page: Page, chatId: string, text: string): Promise<{ call: StubCall; person: EditedMessage; answer: EditedMessage }> {
   const before = new Set((await feedOf(page, chatId)).map((x) => x.id));
+  // Отправка с экрана не пережидает отказ 429 (предел 30 отправок в минуту): место ждётся заранее, у того, кто отправляет (#581, 6.131).
+  for (const who of ['grantee', 'master'] as const) await roomForSends(page, 1, who);
   const since = stubA.completions().length;
   await expect(page.getByTestId('chat-send'), '«Отправить» не нажимается').toBeEnabled();
   await page.getByTestId('chat-send').click();
