@@ -31,6 +31,10 @@ export const BACKUP_KEEP_DAYS = { default: 10, min: 1, max: 365 } as const;
 /** Сколько самых новых копий остаётся в пределах срока сверх последней каждого дня. */
 export const BACKUP_KEEP_NEWEST = 10;
 
+// Удачная последняя строка сама и есть последняя удачная: её могла записать версия, которая столбцов ok_* не знает.
+const OK_NAME = `CASE WHEN "backup_last"."ok" THEN "backup_last"."name" ELSE "backup_last"."ok_name" END`;
+const OK_AT = `CASE WHEN "backup_last"."ok" THEN "backup_last"."at" ELSE "backup_last"."ok_at" END`;
+
 /** Последняя удачная копия. */
 export interface BackupLastOk {
   readonly name: string;
@@ -376,15 +380,15 @@ export function createBackups(
 
     async lastOk() {
       const r = await pool.query<{ name: string; at: Date; same: boolean }>(
-        `SELECT "ok_name" AS "name", "ok_at" AS "at", NOT EXISTS (SELECT 1 FROM "backup_target" t WHERE t."updated_at" >= l."ok_at") AS "same"
-         FROM "backup_last" l WHERE "ok_name" IS NOT NULL AND "ok_at" IS NOT NULL`,
+        `SELECT "name", "at", NOT EXISTS (SELECT 1 FROM "backup_target" t WHERE t."updated_at" >= l."at") AS "same"
+         FROM (SELECT ${OK_NAME} AS "name", ${OK_AT} AS "at" FROM "backup_last") l WHERE "name" IS NOT NULL AND "at" IS NOT NULL`,
       );
       const row = r.rows[0];
       return row ? { name: row.name, at: row.at, sameTarget: row.same } : null;
     },
 
     async okSince() {
-      const r = await pool.query<{ at: Date | null }>('SELECT coalesce((SELECT "ok_at" FROM "backup_last"), (SELECT "installedAt" FROM "installation")) AS "at"');
+      const r = await pool.query<{ at: Date | null }>(`SELECT coalesce((SELECT ${OK_AT} FROM "backup_last"), (SELECT "installedAt" FROM "installation")) AS "at"`);
       return r.rows[0]?.at ?? null;
     },
 
@@ -426,7 +430,7 @@ export function createBackups(
            "cleanup_error_code" = EXCLUDED."cleanup_error_code", "cleanup_error_detail" = EXCLUDED."cleanup_error_detail",
            "keys_state" = EXCLUDED."keys_state", "keys_reason" = EXCLUDED."keys_reason",
            "files_state" = EXCLUDED."files_state", "files_reason" = EXCLUDED."files_reason",
-           "ok_name" = coalesce(EXCLUDED."ok_name", "backup_last"."ok_name"), "ok_at" = coalesce(EXCLUDED."ok_at", "backup_last"."ok_at")`,
+           "ok_name" = coalesce(EXCLUDED."ok_name", ${OK_NAME}), "ok_at" = coalesce(EXCLUDED."ok_at", ${OK_AT})`,
         [
           result.name,
           result.sizeBytes,

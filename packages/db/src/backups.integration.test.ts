@@ -220,6 +220,19 @@ describe.skipIf(url === '')('резервные копии на настояще
         await backups.recordResult({ name: 'b.dump', sizeBytes: null, ok: false, error: 'нет места' }, { kind: 'system' });
         expect(await backups.lastOk()).toEqual(ok);
         expect(await backups.okSince()).toEqual(ok?.at);
+        // Итог записала прежняя версия, которая последнюю удачную отдельно не ведёт: до обновления или пока при нём ещё жива.
+        const old = `INSERT INTO "backup_last" ("at", "name", "ok") VALUES ('2026-12-01T03:00:00Z', 'old.dump', true)
+          ON CONFLICT ("single") DO UPDATE SET "at" = EXCLUDED."at", "name" = EXCLUDED."name", "ok" = true`;
+        await c.query(old);
+        const before = { name: 'old.dump', at: new Date('2026-12-01T03:00:00Z') };
+        expect(await backups.lastOk()).toMatchObject(before);
+        await c.query('DELETE FROM "backup_last"');
+        await c.query(old);
+        expect(await backups.okSince()).toEqual(before.at);
+        await backups.recordResult({ name: 'c.dump', sizeBytes: null, ok: false, error: 'нет места' }, { kind: 'system' });
+        expect(await backups.lastOk()).toMatchObject(before);
+        expect(await backups.okSince()).toEqual(before.at);
+        await backups.recordResult({ name: 'a.dump', sizeBytes: 1, ok: true }, { kind: 'system' });
         // Место сменили: файл остался в прежнем.
         await backups.saveTarget({ kind: 's3', endpoint: 'https://s3.example.com', bucket: 'b1', prefix: '', accessKeyId: 'AK', secretAccessKey: 'S' }, master);
         expect(await backups.lastOk()).toMatchObject({ name: 'a.dump', sameTarget: false });
