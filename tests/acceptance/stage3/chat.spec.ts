@@ -4,7 +4,7 @@ import { expect, test } from '../../support/test';
 import { browserFetch, type BrowserResponse } from '../stage1/support/browser-api';
 import { baseUrl, ensureInstalled, expectSignedIn, readState, submitLogin, withMasterCredentials, writeState, type MasterState } from '../stage1/support/install';
 import { newInvitedPerson, signInAsInvitedUser } from '../stage1/support/people';
-import { allowUpload, assignRole, createRole, idOf, PEOPLE_API, rolePerson, setAccess } from '../stage5/support/roles';
+import { PEOPLE_API, allowUpload, assignRole, createRole, idOf, rolePerson, setAccess, withInvitedCategories } from '../stage5/support/roles';
 import { eicar } from '../stage5/support/threats';
 import { CABINET_COMP, CABINET_DESK, CABINET_SETTINGS, CABINET_SHELF, HOME, SYSTEM_SERVICES } from '../stage1/support/paths';
 import { TELLS, fileApi, thingPage, uploadFile, uploadOk, type Uploaded, readContent, uploadToBase } from '../stage5/support/files';
@@ -11088,5 +11088,177 @@ test.describe('Агент посчитал кодом', { tag: '@sandbox' }, () 
       expect({ status: real.status, body: real.text }, 'адрес кода закрытого ответа отвечает не как несуществующий').toEqual({ status: none.status, body: none.text });
       expect(real.status, 'код закрытого ответа отдан').not.toBe(200);
     });
+  });
+});
+
+// --- Ответ с дословным куском скилла, к которому забрали доступ (6.54) ---
+// Слова владельца (24.12): «прежние открыты. закрыты те что после закрытия доступа к скилу». Договор — #340, 8028013966 с поправкой 8028033205,
+// случаи — 8028535965; объём — #421, 8028033833, 8028552069 и 8029076790. Кусок — от 12 слов подряд (Т05.41). Пометка «6.54».
+
+/** Скилл Мастера с куском из 14 слов; word — слово из него, которого больше нигде нет. */
+async function quotable(master: Page, body: Record<string, unknown> = {}): Promise<SkillCard & { quote: string; word: string }> {
+  const word = `zs${rand()}`;
+  const quote = `Сначала ${word} собери цифры за месяц, потом сверь их с планом и подпиши отчёт`;
+  return { ...(await makeSkill(master, { visibility: 'public', text: `Правило отчёта. ${quote}. Больше ничего.`, ...body })), quote, word };
+}
+
+type Quoted = Awaited<ReturnType<typeof quotable>>;
+/** Агент берёт скилл и отвечает словами say; id ответа. */
+async function answerBySkill(author: Page, chatId: string, skill: Quoted, say: string): Promise<string> {
+  const since = stubA.completions().length;
+  stubA.queueToolCalls([takeSkill(skill.id)], say);
+  const id = await sendForId(author, chatId, `Как делать отчёт? ${rand()}`);
+  expect(toolText(answerCalls(stubA, since).at(-1)), 'подготовка: агент скилл не получил').toContain(skill.word);
+  return id;
+}
+
+/** «Повтори»: скилл не берут, агент списывает кусок со своего прежнего ответа. Вызов постороннего инструмента нужен заглушке, чтобы ответить этими словами. */
+async function repeatQuote(author: Page, chatId: string, skill: Quoted): Promise<string> {
+  const since = stubA.completions().length;
+  stubA.queueToolCalls([{ name: 'read_file', args: { id: MISSING_ID } }], `Повторяю: ${skill.quote}`);
+  const id = await sendForId(author, chatId, `Повтори ${rand()}`);
+  expect(toolText(answerCalls(stubA, since).at(-1)).includes(skill.word), 'подготовка: скилл взят заново').toBe(false);
+  return id;
+}
+
+/** Агент читает другой чат инструментом и отвечает словами say. */
+async function askSaying(author: Page, chatId: string, sourceId: string, say: string): Promise<{ id: string; results: string }> {
+  const since = stubA.completions().length;
+  stubA.queueToolCalls([{ name: 'get_record', args: { id: `chat:${sourceId}` } }], say);
+  const id = await sendForId(author, chatId, `Что было в том чате? ${rand()}`);
+  return { id, results: toolText(answerCalls(stubA, since).at(-1)) };
+}
+
+/** Каким ответ виден читателю: целиком, заглушкой или никак. */
+async function seenAs(reader: Page, chatId: string, ids: string[]): Promise<string[]> {
+  const all = await readAllMessages(reader, chatId);
+  return ids.map((id) => {
+    const m = all.find((x) => x.id === id);
+    return m === undefined ? 'нет' : JSON.stringify(m.parts) === JSON.stringify(CLOSED_ANSWER) ? 'закрыт' : textOf(m) === '' ? 'пуст' : 'открыт';
+  });
+}
+
+type SkillWay = { skill: Quoted; lose: () => Promise<void>; giveBack: () => Promise<void> };
+/** Видимость своего скилла; если Система просит подтвердить круг — подтвердить. */
+async function turnSkill(master: Page, id: string, visibility: string): Promise<void> {
+  let res = await putVisibility(master, id, visibility);
+  if (res.status === 409) res = await putVisibility(master, id, visibility, { confirm: needsConfirm(res, visibility, 'видимость скилла').confirm });
+  expect(res.status, `видимость скилла не поставлена (${res.text.slice(0, 200)})`).toBe(200);
+}
+
+const SKILL_WAYS: Array<[string, (master: Page, author: Page, fn: (way: SkillWay) => Promise<void>) => Promise<void>]> = [
+  ['«забрать»', async (master, author, fn) => {
+    const [skill, authorId] = [await quotable(master), await idOf(author)];
+    await skillAccess(master, skill, authorId, 'PUT');
+    await fn({ skill, lose: () => skillAccess(master, skill, authorId, 'DELETE'), giveBack: () => skillAccess(master, skill, authorId, 'PUT') });
+  }],
+  ['видимость', async (master, author, fn) => {
+    const category = await newCategoryApi(master);
+    await withInvitedCategories(master, author, [category], async () => {
+      const skill = await quotable(master, { categoryIds: [category] });
+      await fn({ skill, lose: () => turnSkill(master, skill.id, 'personal'), giveBack: () => turnSkill(master, skill.id, 'public') });
+    });
+  }],
+  ['категорию роли', async (master, author, fn) => {
+    const category = await newCategoryApi(master);
+    await withInvitedCategories(master, author, [category], async () => {
+      const skill = await quotable(master, { categoryIds: [category] });
+      const roleId = parse<{ roleId?: string | null }>(await browserFetch(author, '/api/me')).roleId ?? '';
+      await fn({ skill, lose: () => setAccess(master, roleId, { categoryIds: [] }), giveBack: () => setAccess(master, roleId, { categoryIds: [category] }) });
+    });
+  }],
+];
+
+const skillStatus = async (page: Page, skill: Quoted) => (await browserFetch(page, `${SKILLS_API}/${skill.id}`)).status;
+
+for (const [how, way] of SKILL_WAYS) {
+  test(`Т05.41: доступ к скиллу пропал через ${how} — прежние ответы с его куском спросившему открыты навсегда, читателю без доступа закрыты; новый ответ с куском закрыт и спросившему, пока доступ не вернут, без куска — открыт`, async ({ browser, page }) => {
+    test.setTimeout(240_000);
+    stubA.addModel(GPT_STUB);
+    await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+      const chatId = await commonChat(master, author, connId, peerId);
+      await way(master, author, async ({ skill, lose, giveBack }) => {
+        expect(await skillStatus(author, skill), 'подготовка: скилл спросившему не открыт').toBe(200);
+        const taken = await answerBySkill(author, chatId, skill, `Делай так: ${skill.quote}`);
+        const plain = await answerBySkill(author, chatId, skill, 'Отчёт готов.');
+        const repeated = await repeatQuote(author, chatId, skill);
+        const before = [taken, plain, repeated];
+        expect(await seenAs(author, chatId, before), 'подготовка: спросившему видно не всё').toEqual(['открыт', 'открыт', 'открыт']);
+        expect(await seenAs(peer, chatId, before), 'читателю без доступа закрыты не ответы с куском').toEqual(['закрыт', 'открыт', 'закрыт']);
+
+        await lose();
+        expect(await skillStatus(author, skill), 'подготовка: доступ не пропал').not.toBe(200);
+        expect(await seenAs(author, chatId, before), 'доступ пропал — прежний ответ закрылся спросившему').toEqual(['открыт', 'открыт', 'открыт']);
+        expect(await seenAs(peer, chatId, before), 'доступ пропал — читателю видно другое').toEqual(['закрыт', 'открыт', 'закрыт']);
+
+        const after = await repeatQuote(author, chatId, skill);
+        const clean = await sendForId(author, chatId, `Спасибо ${rand()}`);
+        const now = [...before, after, clean];
+        const shut = ['открыт', 'открыт', 'открыт', 'закрыт', 'открыт'];
+        expect(await seenAs(author, chatId, now), 'закрыт не только новый ответ с куском').toEqual(shut);
+        expect((await seenAs(peer, chatId, [after]))[0], 'новый ответ с куском открыт читателю без доступа').toBe('закрыт');
+        const refused = await openAnswer(author, chatId, after, 'one');
+        expect({ status: refused.status, error: parse<{ error?: string }>(refused).error }, 'закрытый себе ответ раскрыт другим').toEqual({ status: 409, error: 'closed-to-you' });
+        const link = await pageOf(author, chatId, `around=${after}&limit=1`, 'ссылка на закрытый ответ');
+        expect((link.messages ?? []).find((m) => m.id === after)?.parts, 'по ссылке не заглушка').toEqual(CLOSED_ANSWER);
+        const found = async () => (await inBase(author, { q: skill.word, type: 'message' })).items.filter((i) => i.chatId === chatId).length;
+        expect(await found(), 'поиск находит не два прежних ответа').toBe(2);
+
+        await giveBack();
+        expect(await seenAs(author, chatId, now), 'доступ вернули, а ответ закрыт').toEqual(['открыт', 'открыт', 'открыт', 'открыт', 'открыт']);
+        expect(await found(), 'доступ вернули, а поиск нового ответа не находит').toBe(3);
+        await lose();
+        expect(await seenAs(author, chatId, now), 'доступ пропал снова — исход другой').toEqual(shut);
+      });
+    });
+  });
+}
+
+test('Т05.41: личный чат, никому не открытый: доступ к скиллу забрали — прежний ответ с куском открыт, новый с куском закрыт спросившему и поиском не находится, без куска — открыт; вернули — открыт', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, connId }) => {
+    const chatId = await createChatApi(author);
+    expect((await putChatModel(author, chatId, connId, GPT_STUB)).status, 'подготовка: модель с инструментами не выбрана').toBe(200);
+    const [skill, authorId] = [await quotable(master), await idOf(author)];
+    await skillAccess(master, skill, authorId, 'PUT');
+    const taken = await answerBySkill(author, chatId, skill, `Делай так: ${skill.quote}`);
+    await skillAccess(master, skill, authorId, 'DELETE');
+    const after = await repeatQuote(author, chatId, skill);
+    const clean = await sendForId(author, chatId, `Спасибо ${rand()}`);
+    const state = async () => ({ seen: await seenAs(author, chatId, [taken, after, clean]), found: (await inBase(author, { q: skill.word, type: 'message' })).items.filter((i) => i.chatId === chatId).length });
+    expect(await state(), 'доступ забрали').toEqual({ seen: ['открыт', 'закрыт', 'открыт'], found: 1 });
+    await skillAccess(master, skill, authorId, 'PUT');
+    expect(await state(), 'доступ вернули').toEqual({ seen: ['открыт', 'открыт', 'открыт'], found: 2 });
+  });
+});
+
+test('Т05.41: доступ к скиллу забрали, а агент в другом чате прочитал чат с его куском — ответ там с этим куском закрыт спросившему, без куска открыт; вернули — открыт', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await withChatCast(page, browser, async ({ master, author, connId }) => {
+    const newChat = async () => {
+      const id = await createChatApi(author);
+      expect((await putChatModel(author, id, connId, GPT_STUB)).status, 'подготовка: модель с инструментами не выбрана').toBe(200);
+      return id;
+    };
+    const [skill, authorId] = [await quotable(master), await idOf(author)];
+    await skillAccess(master, skill, authorId, 'PUT');
+    const sourceId = await newChat();
+    const taken = await answerBySkill(author, sourceId, skill, `Делай так: ${skill.quote}`);
+    await skillAccess(master, skill, authorId, 'DELETE');
+
+    const chatId = await newChat();
+    const retell = async (say: string) => {
+      const told = await askSaying(author, chatId, sourceId, say);
+      expect(told.results, 'подготовка: агент чат с куском не прочитал').toContain(skill.word);
+      return told.id;
+    };
+    const quoted = await retell(`Там сказано: ${skill.quote}`);
+    const clean = await retell('Там про отчёт.');
+    expect(await seenAs(author, chatId, [quoted, clean]), 'доступ забрали').toEqual(['закрыт', 'открыт']);
+    expect(await seenAs(author, sourceId, [taken]), 'прежний ответ закрылся').toEqual(['открыт']);
+    await skillAccess(master, skill, authorId, 'PUT');
+    expect(await seenAs(author, chatId, [quoted, clean]), 'доступ вернули').toEqual(['открыт', 'открыт']);
   });
 });
