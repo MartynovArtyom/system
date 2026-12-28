@@ -4245,6 +4245,8 @@ test('Т07.01, Т05.04: признак tools говорит, даёт ли Си�
   stubA.addModel(CLAUDE_STUB);
   stubA.addModel(GPT_STUB);
   const { conn } = await masterWithKey(page, browser);
+  // Инструментов эта модель не принимает: Система узнаёт это из отказа сервера, поэтому сначала вопрос (3.37, #646).
+  expect((await sendAndWait(page, await createChatApi(page), marker('первый вопрос'))).status).toBe('done');
   const models = parse<{ models: Array<{ id: string; tools?: boolean }> }>(await browserFetch(page, llmModelsApi(conn.id))).models;
   const toolsOf = (id: string) => models.find((m) => m.id === id)?.tools;
   expect({ claude: toolsOf(CLAUDE_STUB), gpt: toolsOf(GPT_STUB), generic: toolsOf(FAST_MODEL) }, 'в списке моделей не тот признак').toEqual({ claude: true, gpt: true, generic: false });
@@ -4485,6 +4487,8 @@ test('Т07.01, Т05.04: у модели неизвестного семейст�
   stubA.addModel(GPT_STUB);
   const { conn } = await masterWithKey(page, browser);
   const chatId = await createChatApi(page);
+  // О том, что сервер инструментов не принимает, Система узнаёт из его отказа (3.37, #646).
+  expect((await sendAndWait(page, chatId, marker('первый вопрос'))).status).toBe('done');
   for (const [model, count] of [[FAST_MODEL, 1], [GPT_STUB, 0]] as const) {
     expect((await browserFetch(page, llmDefaultModelApi(conn.id), { method: 'PUT', ...json({ model }) })).status).toBe(200);
     await page.goto(SETTINGS_MODELS);
@@ -4871,6 +4875,110 @@ test('Т02.47, Т02.12: имя модели можно вписать рукам
     const asked = marker('агент');
     expect((await sendAndWait(page, await chatWithAgent(page, agent.id), asked)).text, 'агент с вписанной моделью не ответил').toBe(fastAnswer(asked));
     expect(stub.completions().at(-1)?.model, 'агент ответил не вписанной моделью').toBe(hidden);
+  });
+});
+
+// --- Любая модель по любому адресу: инструменты не по названию (карточка 3.37, #646) ---
+// Слова владельца 22.12: «я сказал любая модель по ключу. а не блять предопределенный ссаный дропдаун». Договор — #646, 8148385252, принят
+// 8148424191; случаи — #634, 8148354240 и 8148424486. Модель вписана руками, в её имени нет claude, gpt и gemini.
+
+/** Подключение по своему адресу, сервер без списка моделей, модель вписана руками; чат на ней. */
+async function chatByHand(page: Page, stub: LlmStub, model: string): Promise<{ conn: Connection; chatId: string }> {
+  stub.failModels('no-list');
+  const conn = await connectByKey(page, stub);
+  const set = await withProviderBudget(page, () => browserFetch(page, llmDefaultModelApi(conn.id), { method: 'PUT', ...json({ model }) }));
+  expect(set.status, `вписанное имя не принято (${set.text.slice(0, 200)})`).toBe(200);
+  return { conn, chatId: await chatOn(page, conn.id, model) };
+}
+async function chatOn(page: Page, connectionId: string, model: string): Promise<string> {
+  const res = await createChatWith(page, { connectionId, model, manual: true });
+  expect(res.status, `чат с вписанной моделью не создан (${res.text.slice(0, 200)})`).toBe(201);
+  return chatOf(res).id;
+}
+const chatNoTools = (page: Page) => page.getByTestId('chat-model-no-tools');
+
+test('Т02.06, Т02.47: у сервера нет списка моделей, имя вписано руками — ответ пришёл от этой модели', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  const model = `astra-${rand()}`;
+  await withOwnStub(page, browser, [model], async (stub) => {
+    const { chatId } = await chatByHand(page, stub, model);
+    const text = marker('без списка');
+    expect((await sendAndWait(page, chatId, text)).text, 'модель без списка не ответила').toBe(fastAnswer(text));
+    expect(stub.completions().at(-1)?.model, 'ответила не вписанная модель').toBe(model);
+  });
+});
+
+test('Т02.06, Т07.01, Т05.04: вписанная руками модель с незнакомым именем получает память и инструменты — находит запись, создаёт агента; о нехватке инструментов в чате не сказано', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  const model = `astra-${rand()}`;
+  await withOwnStub(page, browser, [], async (stub) => {
+    stub.addModel(model, { tools: true });
+    const { chatId } = await chatByHand(page, stub, model);
+    const word = `zebra${rand()}`;
+    const ref = `thing:${await createThingApi(page, `Заметка ${word}`)}`;
+    stub.queueToolCall('get_record', { id: ref });
+    const asked = await sendAndWait(page, chatId, `Что известно про ${word}?`);
+    expect(asked.status, 'ответ с инструментом не завершён').toBe('done');
+    const [first, second] = answerCalls(stub, 0);
+    expect(hasTool(first, 'get_record'), 'модели с незнакомым именем не переданы инструменты').toBe(true);
+    expect(first?.raw.includes(ref), 'в запросе нет индекса записей').toBe(true);
+    expect(toolText(second), 'запись не вернулась модели').toContain(word);
+
+    const name = `Помощник ${rand()}`;
+    stub.queueAction(CREATE_AGENT, { name });
+    expect((await sendAndWait(page, chatId, `Создай агента «${name}»`)).status, 'ответ с create_agent не завершён').toBe('done');
+    expect((await agentsOf(page)).filter((a) => a.name === name).length, 'агент не создан').toBe(1);
+    await page.goto(chatPage(chatId));
+    await expect(page.getByTestId('chat-model-current')).toContainText(model, { timeout: 15_000 });
+    await expect(chatNoTools(page), 'сказано, что инструментов нет, хотя они работают').toHaveCount(0);
+  });
+});
+
+test('Т02.06, Т02.28: сервер не принял инструменты — вопрос ушёл ещё раз без них и без памяти, один раз; ответ пришёл, человеку сказано о пределе; дальше Система инструменты не шлёт, на новом подключении пробует снова', async ({ browser, page }) => {
+  test.setTimeout(200_000);
+  const model = `local-${rand()}`;
+  await withOwnStub(page, browser, [model], async (stub) => {
+    const { conn, chatId } = await chatByHand(page, stub, model);
+    const word = `zebra${rand()}`;
+    const ref = `thing:${await createThingApi(page, `Заметка ${word}`)}`;
+    const tried = () => [stub.refusedForTools().length, stub.completions().length];
+    const text = `Что известно про ${word}?`;
+    const asked = await sendAndWait(page, chatId, text);
+    expect(asked.status, 'отказ из-за инструментов дошёл до человека ошибкой').toBe('done');
+    expect(asked.text, 'ответ не на вопрос человека').toBe(fastAnswer(text));
+    expect(tried(), 'не один запрос с инструментами и один без них').toEqual([1, 1]);
+    const again = stub.completions()[0];
+    expect(again?.tools ?? [], 'во втором запросе остались инструменты').toEqual([]);
+    expect(again?.raw.includes(ref), 'во втором запросе остался индекс записей, а прочитать их модели нечем').toBe(false);
+
+    const toolsOf = async () => (await listConnections(page)).find((c) => c.id === conn.id) as (Connection & { defaultModelTools?: boolean | null }) | undefined;
+    expect((await toolsOf())?.defaultModelTools, 'подключение не помнит отказ').toBe(false);
+    await page.goto(chatPage(chatId));
+    await expect(chatNoTools(page), 'в чате не сказано, что инструментов у модели нет').toBeVisible({ timeout: 15_000 });
+    await expect(page.locator('body'), 'на экране сырой текст поставщика').not.toContainText(RAW_PROVIDER_TEXT);
+
+    expect((await sendAndWait(page, chatId, marker('второй вопрос'))).status).toBe('done');
+    expect(tried(), 'Система снова потратила лишний запрос').toEqual([1, 2]);
+
+    // Отказ помнится за подключением: новое подключение к тому же серверу пробует инструменты заново.
+    const other = await chatByHand(page, stub, model);
+    expect((await sendAndWait(page, await chatOn(page, other.conn.id, model), marker('новое подключение'))).status).toBe('done');
+    expect(tried(), 'новое подключение не попробовало инструменты').toEqual([2, 3]);
+  });
+});
+
+test('Т02.06, Т02.28: незнакомый отказ сервера не повторяется — запрос один, у ответа причина, инструменты за моделью остаются', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  const model = `local-${rand()}`;
+  await withOwnStub(page, browser, [model], async (stub) => {
+    const { chatId } = await chatByHand(page, stub, model);
+    stub.refuseAs(`${RAW_PROVIDER_TEXT}: bad request`);
+    expect((await sendAndWait(page, chatId, marker('отказ'))).status, 'незнакомый отказ не показан ошибкой').toBe('error');
+    expect([stub.refusedForTools().length, stub.completions().length], 'незнакомый отказ повторён наугад').toEqual([1, 0]);
+    expect(agentReplies(await readAllMessages(page, chatId)).at(-1)?.errorReason, 'причина не «поставщик отказал»').toBe('other');
+    await page.goto(chatPage(chatId));
+    await expect(page.getByTestId('chat-model-current')).toContainText(model, { timeout: 15_000 });
+    await expect(chatNoTools(page), 'незнакомый отказ принят за отказ от инструментов').toHaveCount(0);
   });
 });
 
@@ -5642,8 +5750,9 @@ test('Т07.43: чат говорит, ведёт ли модель план за
   expect(refusedBy(opened.results[0]), `задача не записана: ${opened.results[0]}`).toBe(false);
 
   expect((await putChatModel(page, chatId, conn.id, FAST_MODEL)).status, 'модель чата не сменилась').toBe(200);
-  expect(await planField(), 'модель без инструментов: чат об этом не говорит').toBe('no-tools');
   const plain = await askWithCalls(page, chatId, `ок ${m}`, []);
+  // После ответа: о том, что сервер инструментов не принимает, Система узнаёт из его отказа (3.37, #646).
+  expect(await planField(), 'модель без инструментов: чат об этом не говорит').toBe('no-tools');
   expect(hasTool(plain.first, 'task'), 'модели без инструментов передан инструмент task').toBe(false);
 
   expect((await putChatModel(page, chatId, conn.id, GPT_STUB)).status, 'модель чата не вернулась').toBe(200);
@@ -9840,6 +9949,8 @@ test('Т07.43: у модели без инструментов вместо хо
   const m = rand();
   const { chatId } = await chatWithPlan(page, m);
   expect((await putChatModel(page, chatId, conn.id, FAST_MODEL)).status, 'подготовка: модель чата не сменилась').toBe(200);
+  // О том, что сервер инструментов не принимает, Система узнаёт из его отказа (3.37, #646).
+  expect((await sendAndWait(page, chatId, marker('первый вопрос'))).status).toBe('done');
 
   await openFeed(page, chatId, 'владелец');
   await expect(page.getByTestId('task-plan-no-tools'), 'не сказано, что модель чата план не ведёт').toContainText(PLAN_TEXTS.noTools, { timeout: 15_000 });
