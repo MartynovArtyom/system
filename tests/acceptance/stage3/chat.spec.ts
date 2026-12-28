@@ -5411,6 +5411,23 @@ async function askWithCalls(page: Page, chatId: string, text: string, calls: Arr
   return { first, results: tools.slice(-calls.length) };
 }
 
+// Правила плана останавливают всех, кроме Мастера (Т07.61, карточка 7.5), поэтому проверяет их человек с обычной ролью. Модель ему даёт Мастер.
+const employees: BrowserContext[] = [];
+test.afterEach(async () => {
+  for (const ctx of employees.splice(0)) await ctx.close();
+});
+
+/** Страница приглашённого человека, у которого есть модель Мастера. Страница закрывается после теста. */
+async function employeeWithModel(master: Page, browser: Browser, model: string): Promise<{ page: Page; conn: Connection }> {
+  const { conn } = await masterSharing(master, browser, model);
+  const ctx = await browser.newContext();
+  employees.push(ctx);
+  countSends(ctx, 'grantee');
+  const page = await ctx.newPage();
+  await shareOnce(master, conn.id, (await signInAsInvitedUser(page, browser)).email);
+  return { page, conn };
+}
+
 const refusedBy = (result: string | undefined) => (result ?? '').includes('refused:');
 
 test('Т07.22, Т07.23, Т07.29: задача из нескольких шагов записана узлом — слова человека дословно, пересланное отдельно, план и текущий пункт — и целиком идёт в следующий запрос; в переписке чата узла нет', async ({ browser, page }) => {
@@ -5459,10 +5476,10 @@ test('Т07.22, Т07.23, Т07.29: задача из нескольких шаго
   expect(texts.filter((t) => t.includes(TASKS_HEAD) || t.includes(aim)), 'узел попал в сообщения чата').toEqual([]);
 });
 
-test('Т07.24, Т07.26, Т07.28: поле ниже пробела и недопустимый переход Система отклоняет и ничего не записывает; вопрос — только по пробелу; задача в один шаг доходит до «готово» в одном ответе', async ({ browser, page }) => {
+test('Т07.24, Т07.26, Т07.28: поле ниже пробела и недопустимый переход Система отклоняет и ничего не записывает; вопрос — только по пробелу; задача в один шаг доходит до «готово» в одном ответе', async ({ browser, page: master }) => {
   test.setTimeout(120_000);
   stubA.addModel(GPT_STUB);
-  await masterWithKey(page, browser, GPT_STUB);
+  const { page } = await employeeWithModel(master, browser, GPT_STUB);
   const m = rand();
   const chatId = await createChatApi(page);
   const [aim, deliverable] = [`для встречи ${m}`, `перевод письма ${m}`];
@@ -5684,13 +5701,13 @@ async function replyOf(page: Page, chatId: string, id: string): Promise<CheckedR
 /** Узел задач, каким его увидит модель в следующем ответе. */
 const nodeNext = async (page: Page, chatId: string, m: string) => tasksIn((await askWithCalls(page, chatId, `что с задачей ${m}`, [])).first);
 
-test('Т07.28, Т07.20, Т07.26: прочитана часть документа, а ответ выдан за весь — Система возвращает его дважды и третьего раза нет: ответ не принят, задача «в работе», «готово» отклонено, расход всех попыток учтён', async ({ browser, page }) => {
+test('Т07.28, Т07.20, Т07.26: прочитана часть документа, а ответ выдан за весь — Система возвращает его дважды и третьего раза нет: ответ не принят, задача «в работе», «готово» отклонено, расход всех попыток учтён', async ({ browser, page: master }) => {
   test.setTimeout(120_000);
   stubA.addModel(GPT_STUB);
-  const { conn } = await masterWithKey(page, browser, GPT_STUB);
-  await setPrice(page, GPT_STUB);
+  const { page, conn } = await employeeWithModel(master, browser, GPT_STUB);
+  await setPrice(master, GPT_STUB);
   try {
-    await setLimit(page, conn.id, 1_000_000_000, 'лимит с запасом');
+    await setLimit(master, conn.id, 1_000_000_000, 'лимит с запасом');
     const m = rand();
     const chatId = await createChatApi(page);
     const book = await bookFor(page, chatId, m);
@@ -5713,10 +5730,10 @@ test('Т07.28, Т07.20, Т07.26: прочитана часть документ�
 
     // Круг с вызовами стоит 11 единиц (10 входа и 1 выхода), вариант ответа — как обычный ответ.
     const cost = calls.reduce((sum, c, i) => sum + (calls[i + 1] && lastOf(calls[i + 1]!)?.role === 'tool' ? 11 : fastCost(messageText(lastOf(c)?.content))), 0);
-    await expect.poll(async () => (await limitOf(page, conn.id))?.spent, { message: 'в расход вошли не все попытки', timeout: 10_000 }).toBe(cost);
+    await expect.poll(async () => (await limitOf(master, conn.id))?.spent, { message: 'в расход вошли не все попытки', timeout: 10_000 }).toBe(cost);
     expect(await nodeNext(page, chatId, m), 'после непринятого ответа задача не «в работе»').toContain('Task T1 [working]');
   } finally {
-    await deletePrice(page, GPT_STUB);
+    await deletePrice(master, GPT_STUB);
   }
 });
 
@@ -5745,10 +5762,10 @@ test('Т07.28, Т07.20, Т07.26: после возврата агент дочи
   });
 });
 
-test('Т07.28: длинный документ прочитан за два ответа — обе части засчитаны, возвратов нет; назван кусок — достаточно прочитать его', async ({ browser, page }) => {
+test('Т07.28: длинный документ прочитан за два ответа — обе части засчитаны, возвратов нет; назван кусок — достаточно прочитать его', async ({ browser, page: master }) => {
   test.setTimeout(120_000);
   stubA.addModel(GPT_STUB);
-  await masterWithKey(page, browser, GPT_STUB);
+  const { page } = await employeeWithModel(master, browser, GPT_STUB);
   const m = rand();
   const chatId = await createChatApi(page);
   const book = await bookFor(page, chatId, m);
@@ -5774,12 +5791,12 @@ test('Т07.28: длинный документ прочитан за два от
   for (const what of ['конспект', 'пересказ']) expect(list.results[0]?.[0], `${what}: задачи нет среди готовых`).toContain(`${what} ${m}`);
 });
 
-test('Т07.44, Т07.46: пока ответ ещё будет проверен, у него пометка «проверяется»; проверять нечего — пометки нет; ответ принят сразу — переделок ноль', async ({ browser, page }) => {
+test('Т07.44, Т07.46: пока ответ ещё будет проверен, у него пометка «проверяется»; проверять нечего — пометки нет; ответ принят сразу — переделок ноль', async ({ browser, page: master }) => {
   test.setTimeout(120_000);
   // Ответ идёт около двух секунд: пометку успевают прочитать.
   const slow = 'gpt-stub-steps';
   stubA.addModel(slow, { steps: 8 });
-  await masterWithKey(page, browser, slow);
+  const { page } = await employeeWithModel(master, browser, slow);
   const m = rand();
   const chatId = await createChatApi(page);
   /** Пометка у идущего ответа, когда его текст уже пишется: в «что нового» и в сообщениях; потом итог ответа. */
@@ -6015,10 +6032,10 @@ async function answeredInstead(page: Page, chatId: string, id: string, text: str
 type EditedMessage = CheckedReply & { edited?: boolean };
 const feedOf = async (page: Page, chatId: string) => (await readAllMessages(page, chatId)) as EditedMessage[];
 
-test('Т07.50, Т07.20, Т07.26: изменённый запрос с прежним файлом встаёт вместо прежнего с пометкой «изменено», непринятого ответа в переписке нет; модель видит новый запрос и что не выполнено, а прежний запрос и черновик — нет; принят — задача «готово»', async ({ browser, page }) => {
+test('Т07.50, Т07.20, Т07.26: изменённый запрос с прежним файлом встаёт вместо прежнего с пометкой «изменено», непринятого ответа в переписке нет; модель видит новый запрос и что не выполнено, а прежний запрос и черновик — нет; принят — задача «готово»', async ({ browser, page: master }) => {
   test.setTimeout(120_000);
   stubA.addModel(GPT_STUB);
-  await masterWithKey(page, browser, GPT_STUB);
+  const { page } = await employeeWithModel(master, browser, GPT_STUB);
   const m = rand();
   const { chatId, book, answer } = await notAcceptedIn(page, m);
   expect(parse(await browserFetch(page, messageUpdatesApi(chatId, answer.id, 0))), 'в «что нового» нет отметки').toMatchObject({ notAccepted: NOT_READ, canRetry: true });
@@ -6050,10 +6067,10 @@ test('Т07.50, Т07.20, Т07.26: изменённый запрос с прежн
   expect(first?.raw.includes(`прежний запрос ${m}`), 'прежний запрос вернулся в следующий запрос к модели').toBe(false);
 });
 
-test('Т07.50: без правки отправить тоже можно, пометки «изменено» тогда нет; снова не принят — его опять можно изменить и попробовать, в переписке всё та же одна пара', async ({ browser, page }) => {
+test('Т07.50: без правки отправить тоже можно, пометки «изменено» тогда нет; снова не принят — его опять можно изменить и попробовать, в переписке всё та же одна пара', async ({ browser, page: master }) => {
   test.setTimeout(120_000);
   stubA.addModel(GPT_STUB);
-  await masterWithKey(page, browser, GPT_STUB);
+  const { page } = await employeeWithModel(master, browser, GPT_STUB);
   const m = rand();
   const { chatId, book, answer } = await notAcceptedIn(page, m);
   const second = await answeredInstead(page, chatId, answer.id, firstRequest(m), [book], [readPiece(book, 0, 100)]);
@@ -6068,10 +6085,10 @@ test('Т07.50: без правки отправить тоже можно, по�
   expect((await feedOf(page, chatId)).map((x) => x.id), 'после третьей попытки в переписке не одна пара').toEqual([third.person, third.id]);
 });
 
-test('Т07.50, Т02.12: новая попытка оборвалась ошибкой поставщика — запрос снова можно изменить и отправить, в переписке одна пара, следующая попытка принята', async ({ browser, page }) => {
+test('Т07.50, Т02.12: новая попытка оборвалась ошибкой поставщика — запрос снова можно изменить и отправить, в переписке одна пара, следующая попытка принята', async ({ browser, page: master }) => {
   test.setTimeout(120_000);
   stubA.addModel(GPT_STUB);
-  await masterWithKey(page, browser, GPT_STUB);
+  const { page } = await employeeWithModel(master, browser, GPT_STUB);
   const m = rand();
   const { chatId, book, answer } = await notAcceptedIn(page, m);
   stubA.failCompletions('server-error');
@@ -6093,18 +6110,16 @@ test('Т07.50, Т02.12: новая попытка оборвалась ошиб�
   expect((await feedOf(page, chatId)).map((x) => x.id), 'после обрыва и новой попытки в переписке не одна пара').toEqual([again.person, again.id]);
 });
 
-test('Т07.50: заменить можно только последний непринятый ответ — выше по чату, принятый и сообщение человека дают 409 без запроса к модели; чужой чат отвечает 404, как несуществующий; переписка прежняя', async ({ browser, page }) => {
+test('Т07.50: заменить можно только последний непринятый ответ — выше по чату, принятый и сообщение человека дают 409 без запроса к модели; чужой чат отвечает 404, как несуществующий; переписка прежняя', async ({ browser, page: master }) => {
   test.setTimeout(120_000);
   stubA.addModel(GPT_STUB);
-  await masterWithKey(page, browser, GPT_STUB);
+  const { page } = await employeeWithModel(master, browser, GPT_STUB);
   const m = rand();
   const { chatId, answer } = await notAcceptedIn(page, m);
-  await asGrantee(browser, async (other) => {
-    const foreign = await sendInstead(other, chatId, answer.id, `чужая правка ${m}`);
-    const ghost = await sendInstead(other, MISSING_ID, answer.id, `чужая правка ${m}`);
-    expect([foreign.status, ghost.status], 'чужой ответ можно заменить').toEqual([404, 404]);
-    expect(foreign.text, 'ответ на чужой чат отличается от несуществующего').toBe(ghost.text);
-  });
+  const foreign = await sendInstead(master, chatId, answer.id, `чужая правка ${m}`);
+  const ghost = await sendInstead(master, MISSING_ID, answer.id, `чужая правка ${m}`);
+  expect([foreign.status, ghost.status], 'чужой ответ можно заменить').toEqual([404, 404]);
+  expect(foreign.text, 'ответ на чужой чат отличается от несуществующего').toBe(ghost.text);
   expect((await replyOf(page, chatId, answer.id)).canRetry, 'чужая попытка отняла право попробовать ещё раз').toBe(true);
 
   // Задачу человек оставил: следующий ответ её не трогает, но она в один шаг и не дочитана, поэтому агент возвращает её к плану.
@@ -6122,18 +6137,18 @@ test('Т07.50: заменить можно только последний не�
   expect(await ids(), 'отклонённая замена изменила переписку').toEqual(all);
 });
 
-test('Т07.50, Т02.34, Т02.37: лимит трат достигнут — отправка вместо непринятого ответа отклонена с причиной и суммой, запроса к модели нет, прежние сообщения на месте; лимит поднят — попытка идёт', async ({ browser, page }) => {
+test('Т07.50, Т02.34, Т02.37: лимит трат достигнут — отправка вместо непринятого ответа отклонена с причиной и суммой, запроса к модели нет, прежние сообщения на месте; лимит поднят — попытка идёт', async ({ browser, page: master }) => {
   test.setTimeout(120_000);
   stubA.addModel(GPT_STUB);
-  const { conn } = await masterWithKey(page, browser, GPT_STUB);
-  await setPrice(page, GPT_STUB);
+  const { page, conn } = await employeeWithModel(master, browser, GPT_STUB);
+  await setPrice(master, GPT_STUB);
   try {
     const m = rand();
-    await setLimit(page, conn.id, 1_000_000_000, 'лимит с запасом');
+    await setLimit(master, conn.id, 1_000_000_000, 'лимит с запасом');
     const { chatId, book, answer } = await notAcceptedIn(page, m);
     const before = (await feedOf(page, chatId)).map((x) => [x.id, x.canRetry]);
-    await expect.poll(async () => (await limitOf(page, conn.id))?.spent ?? 0, { message: 'расход ответа не записан', timeout: 10_000 }).toBeGreaterThan(1);
-    await setLimit(page, conn.id, 1, 'лимит 1 µUSD');
+    await expect.poll(async () => (await limitOf(master, conn.id))?.spent ?? 0, { message: 'расход ответа не записан', timeout: 10_000 }).toBeGreaterThan(1);
+    await setLimit(master, conn.id, 1, 'лимит 1 µUSD');
     const calls = stubA.completions().length;
     const text = `Перескажи главу целиком ${m}`;
     const res = await sendInstead(page, chatId, answer.id, text, [book]);
@@ -6142,11 +6157,11 @@ test('Т07.50, Т02.34, Т02.37: лимит трат достигнут — от
     expect(stubA.completions().length, 'при достигнутом лимите запрос ушёл к модели').toBe(calls);
     expect((await feedOf(page, chatId)).map((x) => [x.id, x.canRetry]), 'отказ изменил переписку или отнял право попробовать ещё раз').toEqual(before);
 
-    await setLimit(page, conn.id, 1_000_000_000, 'лимит поднят');
+    await setLimit(master, conn.id, 1_000_000_000, 'лимит поднят');
     const again = await answeredInstead(page, chatId, answer.id, text, [book], [readPiece(book, PIECE), taskCall(toStatus('T1', 'done'))]);
     expect(again.reply.notAccepted, 'после поднятия лимита попытка не принята').toEqual([]);
   } finally {
-    await deletePrice(page, GPT_STUB);
+    await deletePrice(master, GPT_STUB);
   }
 });
 
@@ -6328,10 +6343,10 @@ test('Т07.49, Т02.34, Т02.37: лимит трат проверяется пе
   }
 });
 
-test('Т07.49, Т07.20, Т07.50: ответ посреди хода не принят — ход встаёт; «Изменить и попробовать ещё раз» заменяет только его, прежнее сообщение человека и принятый ответ на месте', async ({ browser, page }) => {
+test('Т07.49, Т07.20, Т07.50: ответ посреди хода не принят — ход встаёт; «Изменить и попробовать ещё раз» заменяет только его, прежнее сообщение человека и принятый ответ на месте', async ({ browser, page: master }) => {
   test.setTimeout(120_000);
   stubA.addModel(GPT_STUB);
-  await masterWithKey(page, browser, GPT_STUB);
+  const { page } = await employeeWithModel(master, browser, GPT_STUB);
   const m = rand();
   const chatId = await createChatApi(page);
   const book = await bookFor(page, chatId, m);
@@ -8303,9 +8318,11 @@ test('Т05.45: «Стоп» и сбой ответа отпускают ждущ
   expect(failed.at(-1)!.status, 'ответ на ждавшее не завершён').toBe('done');
 });
 
-test('Т05.45, Т07.20: ответ не принят — ждущее сообщение придержано; человек отправляет его сам — уходит; следующий запрос взамен принят — придержанное уходит само', async ({ browser, page }) => {
+test('Т05.45, Т07.20: ответ не принят — ждущее сообщение придержано; человек отправляет его сам — уходит; следующий запрос взамен принят — придержанное уходит само', async ({ browser, page: master }) => {
   test.setTimeout(180_000);
-  await queueChat(page, browser);
+  stubA.addModel(QUEUE_STUB, { steps: 12 });
+  const { page } = await employeeWithModel(master, browser, QUEUE_STUB);
+  await roomForSends(page);
   for (const way of ['отправил сам', 'новый ответ принят'] as const) {
     const m = rand();
     const chatId = await createChatApi(page);
@@ -9825,10 +9842,10 @@ test('Т07.43: у модели без инструментов вместо хо
 const RETRY_TEXTS = { mark: 'not accepted', notRead: 'The agent has not read all the task materials.', retry: 'Edit and try again', edited: 'edited' } as const;
 const feedIds = (page: Page) => page.getByTestId('chat-message').evaluateAll((all) => all.map((x) => x.getAttribute('data-id')));
 
-test('Т07.20, Т07.50: под непринятым ответом человек видит пометку «не принят», причину и кнопку «Изменить и попробовать ещё раз» — сразу и после перезагрузки', async ({ browser, page }) => {
+test('Т07.20, Т07.50: под непринятым ответом человек видит пометку «не принят», причину и кнопку «Изменить и попробовать ещё раз» — сразу и после перезагрузки', async ({ browser, page: master }) => {
   test.setTimeout(150_000);
   stubA.addModel(GPT_STUB);
-  await masterWithKey(page, browser, GPT_STUB);
+  const { page } = await employeeWithModel(master, browser, GPT_STUB);
   const { chatId, answer } = await notAcceptedIn(page, rand());
   await openFeed(page, chatId, 'владелец');
   for (const when of ['открыл чат', 'перезагрузил']) {
@@ -9842,10 +9859,10 @@ test('Т07.20, Т07.50: под непринятым ответом челове�
   }
 });
 
-test('Т07.50: «Изменить и попробовать ещё раз» возвращает запрос с файлом в поле; отправил изменённый — новая пара встала вместо прежней, у сообщения пометка «изменено», ответ принят', async ({ browser, page }) => {
+test('Т07.50: «Изменить и попробовать ещё раз» возвращает запрос с файлом в поле; отправил изменённый — новая пара встала вместо прежней, у сообщения пометка «изменено», ответ принят', async ({ browser, page: master }) => {
   test.setTimeout(150_000);
   stubA.addModel(GPT_STUB);
-  await masterWithKey(page, browser, GPT_STUB);
+  const { page } = await employeeWithModel(master, browser, GPT_STUB);
   const m = rand();
   const { chatId, book, answer } = await notAcceptedIn(page, m);
   const before = (await feedOf(page, chatId)).map((x) => x.id);
@@ -9880,10 +9897,10 @@ test('Т07.50: «Изменить и попробовать ещё раз» во
   await expect(page.getByTestId('chat-attachment'), 'после отправки файл остался в поле').toHaveCount(0);
 });
 
-test('Т07.50: «Отменить» правку — переписка прежняя, в поле снова набранное раньше, к модели ничего не ушло, кнопка на месте', async ({ browser, page }) => {
+test('Т07.50: «Отменить» правку — переписка прежняя, в поле снова набранное раньше, к модели ничего не ушло, кнопка на месте', async ({ browser, page: master }) => {
   test.setTimeout(150_000);
   stubA.addModel(GPT_STUB);
-  await masterWithKey(page, browser, GPT_STUB);
+  const { page } = await employeeWithModel(master, browser, GPT_STUB);
   const m = rand();
   const { chatId, answer } = await notAcceptedIn(page, m);
   await openFeed(page, chatId, 'владелец');
@@ -10574,10 +10591,10 @@ test('Т05.03: чат убрали в архив — в обычном спис�
   });
 });
 
-test('Т05.60, Т05.03: в чат из архива не написать, план, модель и скиллы не сменить, файл не загрузить, на предложение не ответить — отказ, всё прежнее, модель не зовётся; имя и «прочитано» работают; вернули — всё на месте, и разговор идёт дальше', async ({ browser, page }) => {
+test('Т05.60, Т05.03: в чат из архива не написать, план, модель и скиллы не сменить, файл не загрузить, на предложение не ответить — отказ, всё прежнее, модель не зовётся; имя и «прочитано» работают; вернули — всё на месте, и разговор идёт дальше', async ({ browser, page: master }) => {
   test.setTimeout(180_000);
   stubA.addModel(GPT_STUB);
-  const { conn } = await masterWithKey(page, browser, GPT_STUB);
+  const { page, conn } = await employeeWithModel(master, browser, GPT_STUB);
   const m = rand();
   const { chatId, book, answer } = await notAcceptedIn(page, m);
   const [skill, second] = [await makeSkill(page), await makeSkill(page)];
@@ -10594,7 +10611,7 @@ test('Т05.60, Т05.03: в чат из архива не написать, пл�
 
   const asking = await createChatApi(page);
   const thing = await createThingApi(page, `Вещь архива ${m}`);
-  const category = await newCategoryApi(page);
+  const category = await newCategoryApi(master);
   await askTool(page, asking, 'change_thing', { id: thing, add_category_ids: [category], visibility: 'hidden' });
   const proposal = await openProposal(page, asking, thing);
   const place = await placeNow(page, thing);
@@ -11547,10 +11564,10 @@ test('Т05.45, Т07.34: написал со скиллом во время от�
   expect(await waitingIn(page, chatId), 'сервер всё ещё держит сообщение').toEqual([]);
 });
 
-test('Т07.50, Т07.35: «Изменить и попробовать ещё раз» возвращает в поле отметку скилла вместе с текстом; отправил, добавив скилл, — оба в запросе, «изменено» у сообщения нет', async ({ browser, page }) => {
+test('Т07.50, Т07.35: «Изменить и попробовать ещё раз» возвращает в поле отметку скилла вместе с текстом; отправил, добавив скилл, — оба в запросе, «изменено» у сообщения нет', async ({ browser, page: master }) => {
   test.setTimeout(180_000);
   stubA.addModel(GPT_STUB);
-  await masterWithKey(page, browser, GPT_STUB);
+  const { page } = await employeeWithModel(master, browser, GPT_STUB);
   const m = rand();
   const [first, second] = [await namedSkill(page, `Глава ${m}`), await namedSkill(page, `Пересказ ${m}`)];
   const chatId = await createChatApi(page);
