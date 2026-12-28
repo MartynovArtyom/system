@@ -11145,6 +11145,112 @@ test.describe('Агент посчитал кодом', { tag: '@sandbox' }, () 
   });
 });
 
+// --- Мастера правила плана не останавливают (карточка 7.5) ---
+// Слова владельца 28.12: «я не должен натыкаться на блокеры системы. Я мастер и бог системы». Предупреждение вместо остановки — решение
+// координатора из этих слов (ТЗ, Т07.61). Договор — #638, 8145708538, принят 8145760035; вид полей — 8148208802. Те же правила для
+// человека с обычной ролью проверяют тесты выше. «Принять» — с тестами 6.89, «без „ок“ на план» — с инструментами чтения (#633, третий PR).
+
+type WarnedReply = SkillReply & { warnings?: unknown; canSkip?: boolean };
+const warned = async (page: Page, chatId: string, id: string) => {
+  const { warnings, notAccepted, redone, canRetry } = (await replyOf(page, chatId, id)) as WarnedReply;
+  return { warnings, notAccepted, redone, canRetry };
+};
+const WARNED = (...rules: string[]) => ({ warnings: rules.map((rule) => ({ rule })), notAccepted: [], redone: 0, canRetry: false });
+
+test('Т07.61, Т07.28: Мастер просит создать агента, задачи «в работе» нет — агент создан, ответ не вернули на переделку, под ответом предупреждение; читатель открытого чата его не видит; обычный ответ — без предупреждения', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const chatId = await createChatApi(page);
+  const plain = await sendForId(page, chatId, `Привет ${m}`);
+  expect(await warned(page, chatId, plain), 'у обычного ответа есть предупреждение').toEqual(WARNED());
+
+  const name = `Без задачи ${m}`;
+  const { id, calls, results } = await answerWith(page, chatId, `Создай агента ${m}`, [], [[{ name: CREATE_AGENT, args: { name } }]]);
+  expect(refusedBy(results[0]?.[0]), `Мастеру отказано: ${results[0]?.[0]}`).toBe(false);
+  expect((await agentsOf(page)).filter((a) => a.name === name).length, 'агент не создан или создан дважды').toBe(1);
+  expect(returnsIn(calls).length, 'ответ возвращён на переделку').toBe(0);
+  for (const when of ['сразу', 'после перечитывания']) expect(await warned(page, chatId, id), `${when}: предупреждение не то`).toEqual(WARNED('no-task'));
+
+  await openChatToAll(page, chatId);
+  await asGrantee(browser, async (other) => {
+    expect((await warned(other, chatId, id)).warnings, 'читатель видит предупреждение Мастера').toEqual([]);
+  });
+});
+
+test('Т07.61, Т07.28, Т07.20: Мастеру ответили по недочитанному документу — переделки нет, ответ остаётся обычным, под ним предупреждение; сообщение, ждавшее во время ответа, уходит само', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  const chatId = await queueChat(page, browser);
+  const m = rand();
+  const book = await bookFor(page, chatId, m);
+  const since = stubA.completions().length;
+  stubA.queueToolCalls([readingTask(m, book), readPiece(book, 0)]);
+  const res = await sendFiles(page, chatId, `Перескажи всю книгу ${m}`, [book.id]);
+  expect(res.status, `сообщение не отправлено (${res.text.slice(0, 200)})`).toBe(202);
+  const { id } = parse<Sent>(res).agent;
+  const waiting = `потом ${m}`;
+  await putWaiting(page, chatId, waiting);
+  const feed = await feedAfterQueue(page, chatId);
+  expect(returnsIn(answerCalls(stubA, since)).length, 'ответ Мастеру возвращён на переделку').toBe(0);
+  expect(await warned(page, chatId, id), 'предупреждение не то').toEqual(WARNED('not-read'));
+  expect(saidBy(feed), 'ждавшее сообщение не ушло само').toEqual([`Перескажи всю книгу ${m}`, 'agent', waiting, 'agent']);
+});
+
+test('Т07.61, Т07.49: агент идёт по плану Мастера, документ не дочитан — ход не встаёт и нажатия не ждёт, предупреждение стоит у того ответа, где правило нарушено', async ({ browser, page }) => {
+  test.setTimeout(120_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const chatId = await createChatApi(page);
+  const book = await bookFor(page, chatId, m);
+  const plan = taskCall(...itemsPlan(m, 3, { materials: [{ file: book.id, scope: 'вся книга', whole: true }] }));
+  await answerWith(page, chatId, `Законспектируй книгу ${m}`, [book], [[plan]]);
+  // Второй ответ объявляет готовым и последний пункт, хотя книга не дочитана; сотруднику такой ответ возвращают (тест выше).
+  const run = await runFrom(
+    page,
+    chatId,
+    await begin(page, chatId, `ок ${m}`, [[taskCall(toStatus('T1', 'working')), readPiece(book, 0), taskCall(...doneItem(1))], [taskCall(...doneItem(2)), taskCall(...doneItem(3))], []]),
+  );
+  expect(went(run), 'после ответа с предупреждением ход встал').toEqual([['done', false], ['done', true], ['done', true]]);
+  expect((await Promise.all(run.map((x) => warned(page, chatId, x.id)))).slice(0, 2), 'предупреждение не у второго ответа').toEqual([WARNED(), WARNED('not-read')]);
+});
+
+test('Т07.61, Т07.42, Т07.14: включённый скилл не поместился — Мастеру названа причина и предложено продолжить без него; продолжил — действие выполнено, скилл в чате остался включён; сотруднику такого не предлагают, и адрес отказывает', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  const big = (word: string) => `Правило ${word} ${rand()}. `.padEnd(60_000, 'слово ');
+  const skip = (who: Page, chatId: string, id: string) => browserFetch(who, `${chatMessagesApi(chatId)}/${id}/continue-without-skill`, { method: 'POST', ...json({}) });
+  /** Чат с двумя скиллами, из которых в запрос входит один; агент пробует создать другого агента. */
+  const stoppedFor = async (who: Page, m: string) => {
+    const chatId = await createChatApi(who);
+    const skills = [await makeSkill(who, { visibility: 'personal', text: big('первое') }), await makeSkill(who, { visibility: 'personal', text: big('второе') })];
+    for (const s of skills) await setSkill(who, `${chatSkillsApi(chatId)}/${s.id}`, 'PUT');
+    const list = (await skillList(who, chatSkillsApi(chatId))).map((s) => [s.id, s.state]);
+    const out = skills.find((s) => list.some(([id, state]) => id === s.id && state === 'no-room'));
+    expect(out, 'подготовка: оба скилла поместились').toBeTruthy();
+    const create = { name: CREATE_AGENT, args: { name: `Без скилла ${m}` } };
+    const { id, results, reply } = await askSkilled(who, chatId, `создай агента ${m}`, [create]);
+    expect(refusedBy(results[0]), 'подготовка: действие прошло без включённого скилла').toBe(true);
+    expect((reply as WarnedReply).skillStop, 'причина не названа').toMatchObject([{ title: out!.title, state: 'no-room' }]);
+    return { chatId, id, create, list, canSkip: (reply as WarnedReply).canSkip };
+  };
+  await withAsker(page, browser, async ({ master, asker }) => {
+    const theirs = await stoppedFor(asker, rand());
+    expect(theirs.canSkip, 'сотруднику предлагают продолжить без скилла').toBe(false);
+    expect(await refusal(skip(asker, theirs.chatId, theirs.id)), 'сотрудник продолжил без скилла').toEqual({ status: 409, error: 'not-skippable' });
+
+    const m = rand();
+    const mine = await stoppedFor(master, m);
+    expect(mine.canSkip, 'Мастеру не предлагают продолжить без скилла').toBe(true);
+    stubA.queueToolCalls([mine.create], 'Сделано.');
+    const res = await skip(master, mine.chatId, mine.id);
+    expect(res.status, `«Продолжить без скилла» не принято (${res.text.slice(0, 200)})`).toBe(202);
+    expect((await waitAgent(master, mine.chatId, parse<Sent>(res).agent.id)).status, 'ответ без скилла не завершён').toBe('done');
+    expect((await agentsOf(master)).filter((a) => a.name === `Без скилла ${m}`).length, 'агент без скилла не создан').toBe(1);
+    expect((await skillList(master, chatSkillsApi(mine.chatId))).map((s) => [s.id, s.state]), 'скилл выключился в чате').toEqual(mine.list);
+  });
+});
+
 // --- Песочницы на сервере нет (карточка 6.150, #629) ---
 // Т16.67, ред. 1833: строка о неудаче стоит и тогда, когда изолированной среды нет совсем (решение координатора 28.12, не слова владельца).
 // Договор — #629, 8145166938; случаи — 8145136354, «да» ведущего — 8145261652. Обычные части чата идут на установке без песочницы, она
