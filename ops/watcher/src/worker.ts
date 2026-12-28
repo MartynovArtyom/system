@@ -10,7 +10,8 @@
 //  3. Новые правки main по первому родителю, по порядку, порциями (лимит запуска: 50 обращений наружу
 //     и 10 мс процессора). Курсор и очередь лежат в Workers KV. Каждая правка: годная, ждёт ручного
 //     решения (manual-approved; с карточки 2.7 — только правка .github/, ops/watcher/, ops/server/, слитая
-//     не роботом) или негодная (тревога в KV, письмо, issue «откатить»).
+//     не роботом) или негодная (тревога в KV, письмо, issue «откатить»). Правка Мастера, слитая приложением Системы
+//     из ветки master/…, годная при любом итоге CI, о ней и об итоге — письмо (карточка 0.34).
 //     Годный полный хеш пишется в KV под ключом `approved`, пока нет тревоги и ручных ожиданий.
 // GET /approved отдаёт годный хеш серверу.
 //
@@ -46,7 +47,15 @@ export interface Env {
   MAIL_TO?: string;
   /** Имена обязательных проверок CI через запятую. По умолчанию «ci». */
   CI_CHECKS?: string;
+  /**
+   * Номера учётных записей приложения Системы на GitHub через запятую (id у «имя[bot]»). Пусто — приложения нет,
+   * любое слияние не роботом разбирается как раньше. Именно номер: имя приложения может взять другой.
+   */
+  MASTER_APP_USERS?: string;
 }
+
+/** Ветки, в которых Система готовит правки Мастера (карточка 0.34, #648). */
+export const MASTER_BRANCH = 'master/';
 
 export const MAIN = 'main';
 export const MERGE_WORKFLOW = '.github/workflows/merge.yml';
@@ -91,6 +100,7 @@ const FOREIGN_KEEP_MS = 30 * 24 * 3_600_000;
 /** Если пуш головы PR неизвестен, ищем запуски ревью за столько до слияния. */
 const SLACK_MS = 5_000;
 const EVENTS_MAX_PAGES = 3;
+const LETTERS_PER_RUN = 3;
 /** Запас на задержку списка запусков GitHub. */
 const LIST_LAG_MS = 60_000;
 /** Запуск merge.yml, который «идёт» дольше этого, считаем зависшим и не ждём. */
@@ -147,6 +157,14 @@ export interface State {
   /** Запуски из чужих файлов workflow (кроме мягких, см. KEY_FOREIGN): делают негодными слияния, в окно которых попали. */
   foreignRuns: ForeignRunNote[];
   health: { fails: number; mismatchSince: string | null; mismatchMailedAt: string | null };
+  /** Письма, которые нельзя потерять: не ушло — повтор в следующий запуск. У состояния прежней версии поля нет. */
+  letters?: Letter[];
+}
+
+export interface Letter {
+  to: string;
+  subject: string;
+  text: string;
 }
 
 export interface Decided {
@@ -289,6 +307,7 @@ export interface GhPull {
   head: { sha: string; ref?: string; repo?: { full_name: string } | null };
   base: { ref: string };
   state?: string;
+  user?: { id: number; type?: string } | null;
 }
 
 /**
@@ -453,22 +472,49 @@ export function parseManualList(text: string | null): Set<string> {
 
 // ---------- Письма и issue ----------
 
-async function sendMail(env: Env, subject: string, text: string): Promise<void> {
+function mailTo(env: Env): string[] {
   const to = (env.MAIL_TO ?? '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  if (!env.MAIL || !env.MAIL_FROM || to.length === 0) {
-    console.warn(`письмо не отправлено (почта не настроена): ${subject}`);
-    return;
+  return env.MAIL && env.MAIL_FROM ? to : [];
+}
+
+/** false — письмо не ушло. */
+async function sendTo(env: Env, { to, subject, text }: Letter): Promise<boolean> {
+  try {
+    if (!env.MAIL || !env.MAIL_FROM) throw new Error('почта не настроена');
+    await env.MAIL.send({ from: env.MAIL_FROM, to, subject: `[Сторож] ${subject}`, text });
+    return true;
+  } catch (e) {
+    console.error(`письмо не ушло на ${to}: ${String(e)}`);
+    return false;
   }
-  for (const addr of to) {
-    try {
-      await env.MAIL.send({ from: env.MAIL_FROM, to: addr, subject: `[Сторож] ${subject}`, text });
-    } catch (e) {
-      console.error(`письмо не ушло на ${addr}: ${String(e)}`);
-    }
-  }
+}
+
+async function sendMail(env: Env, subject: string, text: string): Promise<void> {
+  const to = mailTo(env);
+  if (to.length === 0) console.warn(`письмо не отправлено (почта не настроена): ${subject}`);
+  for (const addr of to) await sendTo(env, { to: addr, subject, text });
+}
+
+/**
+ * Письмо, которое не теряется: ложится в состояние, уходит в конце запуска (sendLetters). Правку Мастера никто, кроме
+ * этого письма, снаружи Системы не покажет (карточка 0.34, условие П3).
+ */
+function keepLetter(env: Env, state: State, subject: string, text: string): void {
+  const to = mailTo(env);
+  if (to.length === 0) console.warn(`письмо не отправлено (почта не настроена): ${subject}`);
+  if (to.length > 0) state.letters = [...(state.letters ?? []), ...to.map((addr) => ({ to: addr, subject, text }))];
+}
+
+/** Не больше LETTERS_PER_RUN за запуск: каждая отправка тратит лимит Cloudflare. Не ушедшие — в конец очереди. */
+async function sendLetters(env: Env, state: State): Promise<void> {
+  const all = state.letters ?? [];
+  if (all.length === 0) return;
+  const failed: Letter[] = [];
+  for (const letter of all.slice(0, LETTERS_PER_RUN)) if (!(await sendTo(env, letter))) failed.push(letter);
+  state.letters = [...all.slice(LETTERS_PER_RUN), ...failed];
 }
 
 async function createIssue(gh: GitHub, title: string, body: string): Promise<number | null> {
@@ -576,16 +622,50 @@ async function addsSecretsUnderGithub(gh: GitHub, headSha: string): Promise<stri
   return null;
 }
 
-/** Смены базы PR (лента событий, base_ref_changed): у такого PR нельзя доказать, откуда файлы робота. */
-async function baseChanges(gh: GitHub, pr: number): Promise<string[]> {
-  const out: string[] = [];
+interface PrEvent {
+  event: string;
+  created_at?: string;
+  actor?: { id: number; type?: string } | null;
+}
+
+/** Лента событий PR: смены базы (base_ref_changed) и кто слил. */
+async function prEvents(gh: GitHub, pr: number): Promise<{ changed: string[]; mergedBy: PrEvent['actor'] }> {
+  const changed: string[] = [];
+  let mergedBy: PrEvent['actor'] = null;
   for (let page = 1; page <= EVENTS_MAX_PAGES; page++) {
-    const r = await gh.mustGet<{ event: string; created_at?: string }[]>(`/issues/${pr}/events?per_page=100&page=${page}`);
-    for (const e of r.body) if (e.event === 'base_ref_changed') out.push(`у PR #${pr} менялась база (${e.created_at ?? '?'})`);
-    if (!hasNext(r.link)) return out;
+    const r = await gh.mustGet<PrEvent[]>(`/issues/${pr}/events?per_page=100&page=${page}`);
+    for (const e of r.body) {
+      if (e.event === 'base_ref_changed') changed.push(`у PR #${pr} менялась база (${e.created_at ?? '?'})`);
+      if (e.event === 'merged') mergedBy = e.actor ?? null;
+    }
+    if (!hasNext(r.link)) return { changed, mergedBy };
   }
-  out.push(`лента событий PR #${pr} длиннее ${EVENTS_MAX_PAGES * 100}: смену базы не проверить`);
-  return out;
+  changed.push(`лента событий PR #${pr} длиннее ${EVENTS_MAX_PAGES * 100}: смену базы не проверить`);
+  return { changed, mergedBy };
+}
+
+/** Смены базы PR: у такого PR нельзя доказать, откуда файлы робота. */
+async function baseChanges(gh: GitHub, pr: number): Promise<string[]> {
+  return (await prEvents(gh, pr)).changed;
+}
+
+/** Номера из MASTER_APP_USERS. Хоть один не разобран — ни одного: опечатка не должна никому открыть дверь. */
+export function parseMasterApps(raw: string | undefined): number[] {
+  const parts = (raw ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (parts.every((s) => /^[1-9]\d{0,14}$/.test(s))) return parts.map(Number);
+  console.error('MASTER_APP_USERS не разобран: слияния приложения Системы не признаются');
+  return [];
+}
+
+/**
+ * Правка Мастера (карточка 0.34, #648): PR из ветки master/… этого репозитория открыло и слило приложение Системы.
+ * Слияние — нажатие Мастера «внедряем»; ревью и строки ROBOT-MERGED у такой правки не бывает. Самого нажатия сторож не
+ * видит, поэтому о каждой такой правке уходит письмо.
+ */
+function isMasterChange(env: Env, pull: GhPull, mergedBy: PrEvent['actor']): boolean {
+  const apps = parseMasterApps(env.MASTER_APP_USERS);
+  const byApp = (who: PrEvent['actor'] | undefined): boolean => who?.type === 'Bot' && apps.includes(who.id);
+  return byApp(pull.user) && byApp(mergedBy) && (pull.head.ref ?? '').startsWith(MASTER_BRANCH) && !isForkPull(pull, env.REPO);
 }
 
 const TITLE_PR_RE = /^(?:review|merge) PR #(\d+) @ ([0-9a-f]{40})$/;
@@ -856,6 +936,8 @@ export interface Verdict {
   /** Список защищённых путей после этой правки, если она его меняла (null — испорчен); undefined — не меняла. */
   newProtectedList: string[] | null | undefined;
   pr: number | null;
+  /** Правка Мастера, слитая приложением Системы: с какой CI внедрена. null — с зелёной; undefined — не его правка. */
+  master?: string | null;
 }
 
 /**
@@ -900,8 +982,9 @@ const newestFirst = (a: GhRun, b: GhRun): number => b.id - a.id;
 /**
  * CI (замечание W2): ищем через запуск, не по имени check-run. Последний по id запуск ci.yml на pull_request
  * с head_sha = голова PR, законченный до слияния; в нём успешны задачи с именами из CI_CHECKS.
+ * short — то же одной строкой для письма о правке Мастера; null — всё зелёное.
  */
-async function ciProblems(ctx: Ctx, names: string[], headRuns: GhRun[], pull: GhPull, mergedAt: number): Promise<string[]> {
+async function ciProblems(ctx: Ctx, names: string[], headRuns: GhRun[], pull: GhPull, mergedAt: number): Promise<{ problems: string[]; short: string | null }> {
   const run = headRuns
     .filter(
       (r) =>
@@ -911,9 +994,9 @@ async function ciProblems(ctx: Ctx, names: string[], headRuns: GhRun[], pull: Gh
         r.head_branch === pull.head.ref,
     )
     .sort(newestFirst)[0];
-  if (!run) return [`нет запуска ${CI_WORKFLOW} на голове PR #${pull.number} (${short(pull.head.sha)})`];
+  if (!run) return { problems: [`нет запуска ${CI_WORKFLOW} на голове PR #${pull.number} (${short(pull.head.sha)})`], short: 'внедрено без проверки' };
   if (run.status !== 'completed' || !(ms(run.updated_at) <= mergedAt)) {
-    return [`запуск CI ${run.id} не закончился до слияния`];
+    return { problems: [`запуск CI ${run.id} не закончился до слияния`], short: 'внедрено до конца проверки' };
   }
   const jobs = await latestJobs(ctx, run.id);
   const out: string[] = [];
@@ -923,7 +1006,7 @@ async function ciProblems(ctx: Ctx, names: string[], headRuns: GhRun[], pull: Gh
       out.push(`проверка «${n}» в запуске CI ${run.id}: ${job ? (job.conclusion ?? job.status) : 'задачи нет'}`);
     }
   }
-  return out;
+  return { problems: out, short: out.length > 0 ? 'внедрено при красной проверке' : null };
 }
 
 /** Запуски review.yml / merge.yml этого PR по правилам робота (PR #15), без run.pull_requests. */
@@ -1055,8 +1138,10 @@ export async function judge(ctx: Ctx, item: QueueItem): Promise<Verdict> {
   const newTrustedTree = githubTouched ? await githubTreeAt(gh, item.sha, ctx.trees) : null;
   // Запасной путь (карточка 2.7): правка, которую владелец назвал в manual-approved, годная без разбора.
   if (robotRules && ctx.manual.has(item.sha)) return { ...base, newTrustedTree, kind: 'good', reasons: [], pr: pull.number };
+  const events = await prEvents(gh, pull.number);
+  const master = isMasterChange(env, pull, events.mergedBy);
   const manualOnly = truncated ? ['(больше 300 файлов, список неполный)'] : names.filter((p) => MANUAL_ONLY_FILES.includes(p));
-  if (manualOnly.length > 0) {
+  if (manualOnly.length > 0 && !master) {
     return {
       ...base,
       newTrustedTree,
@@ -1065,7 +1150,7 @@ export async function judge(ctx: Ctx, item: QueueItem): Promise<Verdict> {
       pr: pull.number,
     };
   }
-  if (robotRules) {
+  if (robotRules && !master) {
     const appCode = names.filter((p) => APP_CODE.some((d) => p.startsWith(d)));
     if (appCode.length > 0) reasons.push(`PR #${pull.number} меняет ${ROBOT_RULES.join(', ')} вместе с кодом приложения: ${appCode.join(', ')}`);
   }
@@ -1111,8 +1196,14 @@ export async function judge(ctx: Ctx, item: QueueItem): Promise<Verdict> {
   }
   if (twins.length > 0) reasons.push(`двойник: ${twins.map((p) => `PR #${p.number}`).join(', ')} с той же головой ${short(pull.head.sha)}`);
 
-  reasons.push(...(await baseChanges(gh, pull.number)));
-  reasons.push(...(await ciProblems(ctx, ciChecks, headRuns, pull, mergedAt)));
+  reasons.push(...events.changed);
+  const ci = await ciProblems(ctx, ciChecks, headRuns, pull, mergedAt);
+  if (master) {
+    // Мастер вправе внедрить при красной, незаконченной и не начатой CI («всё равно»). Прощается только она.
+    const good = reasons.length === 0;
+    return { ...base, newTrustedTree: good ? newTrustedTree : null, kind: good ? 'good' : 'bad', reasons, pr: pull.number, master: ci.short };
+  }
+  reasons.push(...ci.problems);
 
   const mainAtIso =
     item.parentDate ?? (await gh.mustGet<GhCommit>(`/commits/${parent}`)).body.commit.committer?.date ?? undefined;
@@ -1226,7 +1317,15 @@ export async function apply(ctx: Ctx, v: Verdict, alarm: AlarmEntry[], now: numb
     await sendMail(env, `негодная правка main ${short(v.sha)}`, text);
   }
   record(state, { sha: v.sha, kind: v.kind, tree: v.newTrustedTree });
-  if (v.protectedTouched.length > 0 || v.kind === 'manual') {
+  if (v.master !== undefined && v.kind === 'good') {
+    const how = v.master === null ? '' : `, ${v.master}`;
+    keepLetter(
+      env,
+      state,
+      `вышла правка Мастера ${short(v.sha)}${how}`,
+      `Приложение Системы слило правку${how}.\nЕсли это были не вы: отключите приложение в GitHub и верните прежнюю версию.\n\n${verdictText(v, env.REPO)}`,
+    );
+  } else if (v.protectedTouched.length > 0 || v.kind === 'manual') {
     await sendMail(env, `правка защищённых файлов в main ${short(v.sha)}`, verdictText(v, env.REPO));
   }
   if (v.newProtectedList !== undefined) state.protectedList = v.newProtectedList;
@@ -1385,6 +1484,7 @@ export async function runOnce(env: Env, fetchFn: FetchFn, now: number): Promise<
     if (!(e instanceof BudgetExhausted)) errors.push(`main: ${String(e)}`);
   }
   await resolveManual(ctx);
+  await sendLetters(env, state);
 
   const alarmText = alarm.length > 0 ? JSON.stringify(alarm) : null;
   if (alarmText !== null && alarmText !== alarmRaw) await env.STATE.put(KEY_ALARM, alarmText);
