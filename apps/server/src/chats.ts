@@ -1172,14 +1172,18 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   });
 
   /** Сообщение для истории: у идущего ответа — свежий текст из памяти, а не из базы. */
-  function messageJson(stored: ChatMessage, writing: ReadonlySet<string>, states: ReadonlyMap<string, OutwardState>, proposals: ReadonlyMap<string, readonly Proposal[]>, own: boolean, retryId: string | null, skipId: string | null, asks: ReadonlySet<string>, personal: ReadonlySet<string>, codeRuns: ReadonlyMap<string, CodeRunStatus>, skillsUsed: readonly ShownSkill[], lens: SkillLens | undefined, names: ReadonlyMap<string, string>) {
+  function messageJson(stored: ChatMessage, writing: ReadonlySet<string>, states: ReadonlyMap<string, OutwardState>, proposals: ReadonlyMap<string, readonly Proposal[]>, own: boolean, retryId: string | null, skipId: string | null, asks: ReadonlySet<string>, personal: ReadonlySet<string>, codeRuns: ReadonlyMap<string, CodeRunStatus>, skillsUsed: readonly ShownSkill[], lens: SkillLens | undefined, names: ReadonlyMap<string, string>, going: ReadonlySet<string>) {
     // Пока ответ идёт, читатель видит только «Пишет…»: ни текста, ни заглушки — открыт ли ему этот ответ, ещё не известно (Т05.53).
     const still = !own && (writing.has(stored.id) || (runs.get(stored.id)?.status ?? stored.status) === 'streaming');
     const m: ChatMessage = still ? { ...stored, status: 'streaming', errorReason: null, parts: [], outcome: null } : stored;
     const closed = !still && stored.closed === true;
     // Закрытый ответ (Т05.33, Т05.39) приходит из шва пустым; живой текст его тоже не показывает.
     const run = closed || still ? undefined : runs.get(m.id);
-    const streaming = (run ? run.status : m.status) === 'streaming';
+    // Шёл, когда список начали читать, и закончился, пока читали: следующего ответа в этом списке ещё нет. Отдаётся как идущий: итог и
+    // номер следующего страница тут же получит ходом ответа, а «готово» здесь оставило бы её ни за кем не следить (6.158, Т07.49).
+    const ended = run !== undefined && run.status !== 'streaming' && going.has(m.id);
+    const status = ended ? 'streaming' : run ? run.status : m.status;
+    const streaming = status === 'streaming';
     // Готовый файл агента (6.67) показывается вместе с законченным ответом.
     const all = (run ? (run.finalParts ?? liveParts(run)) : m.parts).filter((p) => !(streaming && m.role === 'agent' && p.type === 'file'));
     const codeRun = closed || streaming ? undefined : codeRuns.get(m.id);
@@ -1192,17 +1196,17 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       id: m.id,
       seq: m.seq,
       role: m.role,
-      status: run ? run.status : m.status,
-      errorReason: run ? run.errorReason : m.errorReason,
+      status,
+      errorReason: ended ? null : run ? run.errorReason : m.errorReason,
       // Законченный ответ неполный (3.24): length — предел длины, filter — фильтр поставщика; иначе null.
-      cut: run ? run.cut : (m.outcome?.cut ?? null),
+      cut: ended ? null : run ? run.cut : (m.outcome?.cut ?? null),
       // Лимит трат на момент отказа (3.24, Т02.38): снимок, а не нынешние числа. Деньги владельца читающему не показываем.
-      limit: !own ? null : run ? run.limit : (m.outcome?.limit ?? null),
+      limit: !own || ended ? null : run ? run.limit : (m.outcome?.limit ?? null),
       // Файлы, которые модель не приняла: ответ дан без них (5.4). Файлы владельца читающему не показываем.
       filesNotSent: !own ? [] : run ? run.filesNotSent : (m.outcome?.filesNotSent ?? []),
       // Ответ не принят (6.44, 6.48): что не выполнено и можно ли изменить запрос и попробовать ещё раз.
       notAccepted: shownRules(run ? run.notAccepted : (m.outcome?.notAccepted ?? []), own),
-      canRetry: own && m.id === retryId,
+      canRetry: own && !ended && m.id === retryId,
       // Мастеру вместо остановки (Т07.61): что из плана нарушено.
       warnings: !own ? [] : shownRules(run ? run.warnings : (m.outcome?.warnings ?? []), true),
       // Файлы сообщения, содержимого которых модель не получила, и почему (5.18).
@@ -1227,7 +1231,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       // Включённые скиллы, без которых дан ответ (6.61, Т07.38): имя — только тому, кто включил.
       skillStop: lens?.stops(m.id, run ? run.skillStop : (m.outcome?.skillStop ?? []), run ? titlesOf(run.named) : names) ?? [],
       // Мастер может продолжить без них (Т07.42); skillsSkipped — уже продолжил.
-      canSkip: own && m.id === skipId,
+      canSkip: own && !ended && m.id === skipId,
       skillsSkipped: !own ? [] : (lens?.stops(m.id, run ? run.skillsSkipped : (m.outcome?.skillsSkipped ?? []), run ? titlesOf(run.named) : names) ?? []),
       // Агенты, созданные в этом ответе по просьбе человека (3.14): экран показывает ссылку.
       agentsCreated: agentsCreatedOf(parts),
@@ -3290,7 +3294,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   }
 
   /** Сообщения для ответа человеку: лента и «что нового» собираются одинаково. */
-  async function outward(actor: ChatActor, chatId: string, messages: readonly ChatMessage[], canSend: boolean, writing: ReadonlySet<string>, archived = false) {
+  async function outward(actor: ChatActor, chatId: string, messages: readonly ChatMessage[], canSend: boolean, writing: ReadonlySet<string>, archived = false, going: ReadonlySet<string> = new Set()) {
     // У ответа, который ещё пишется в базу, части — из памяти: там уже есть готовые файлы (6.67).
     const attachedIds = messages.flatMap((m) => filesOf(m.closed ? [] : (runs.get(m.id)?.transcript ?? m.parts)).map((p) => p.fileId));
     const states = attachedIds.length === 0 ? new Map<string, OutwardState>() : ((await options.files?.states(actor, attachedIds)) ?? new Map<string, OutwardState>());
@@ -3307,7 +3311,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const lens = await options.personSkills?.lens(actor, chatId, answers);
     const names = messages.some((m) => namedAside(m).length > 0) ? await namesBefore(actor, chatId, messages) : new Map<string, string>();
     const marks = await namedJson(actor, messages.map((m) => (m.role === 'person' && m.authorId === actor.id ? skillsOf(m.parts) : [])));
-    return messages.map((m, i) => ({ ...messageJson(m, writing, states, proposals, canSend, retryId, skipId, asks, personal, codeRuns, skills?.get(m.id) ?? [], lens, names), ...(marks[i]?.length ? { skills: marks[i] } : {}) }));
+    return messages.map((m, i) => ({ ...messageJson(m, writing, states, proposals, canSend, retryId, skipId, asks, personal, codeRuns, skills?.get(m.id) ?? [], lens, names, going), ...(marks[i]?.length ? { skills: marks[i] } : {}) }));
   }
 
   // ---- «Что нового» открытого чата (5.35, Т05.53) ----
@@ -3751,6 +3755,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const own = mayWrite(actor, chat);
       const writing = own ? new Set<string>() : await beingWritten(chat.id);
       const at = newsAt(chat.id);
+      const going = new Set([...runs.values()].filter((run) => run.chatId === chat.id && run.owner.id === actor.id && run.status === 'streaming').map((run) => run.messageId));
       const view = before === undefined ? await store().closedView(actor, chat.id) : null;
       const page = ok(
         await store().readMessages(actor, chatId, {
@@ -3764,7 +3769,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const latest = before === undefined && (page.nextAfter ?? null) === null;
       sendJson(res, 200, {
         waiting: await waitingJson(actor, chatId),
-        messages: await outward(actor, chatId, page.messages, own, writing, chat.archived === true),
+        messages: await outward(actor, chatId, page.messages, own, writing, chat.archived === true, going),
         ...(latest && view !== null ? { mark: at.mark(view) } : {}),
         canSend: own && !chat.archived,
         nextBefore: page.nextBefore,
