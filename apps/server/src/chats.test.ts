@@ -6411,6 +6411,41 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
         expect([r.status, await r.json()]).toEqual([409, { error: 'archived' }]);
       });
 
+      it('ответ закончился и агент начал следующий, пока читался список: ответ отдан ещё идущим, и ход его называет следующий (6.158)', async () => {
+        const chatId = await planned();
+        let go = (): void => undefined;
+        let there = false;
+        const wait = new Promise<void>((r) => (go = r));
+        models.scripts = [
+          FIRST,
+          answer('Раз готово.'),
+          item(2),
+          async () => {
+            there = true;
+            await wait;
+            return { chunks: ['Два готово.'], end: DONE };
+          },
+          item(3),
+          answer('Всё.'),
+        ];
+        expect((await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'ок' })).status).toBe(202);
+        await expect.poll(() => there).toBe(true);
+        const read = store.readMessages.bind(store);
+        store.readMessages = async (actor, id, o) => {
+          store.readMessages = read;
+          const page = await read(actor, id, o);
+          go();
+          await chats.idle();
+          return page;
+        };
+        const second = must((await agentSaid(chatId)).at(-1)) as Going & { position: number; cut: unknown };
+        expect([textOf(second.parts), second.status, second.errorReason, second.canRetry]).toEqual(['Два готово.', 'streaming', null, false]);
+        const now = await agentSaid(chatId);
+        expect(now.map((m) => m.status)).toEqual(['done', 'done', 'done', 'done']);
+        const update = (await (await get(ALICE, `/api/chats/${chatId}/messages/${second.id}/updates?after=${second.position}`)).json()) as { status: string; nextMessageId: string | null; text: string };
+        expect(update).toMatchObject({ status: 'done', nextMessageId: must(now.at(-1)).id, text: '' });
+      });
+
       it('ждущее сообщение останавливает ход после пункта и уходит само (6.63)', async () => {
         const chatId = await planned();
         const from = models.requests.length;
