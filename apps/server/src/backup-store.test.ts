@@ -107,6 +107,21 @@ describe('папка на сервере', () => {
   });
   afterAll(async () => rm(dir, { recursive: true, force: true }));
 
+  it('список стёртого лежит своей папкой и среди копий не показывается (карточка 7.11)', async () => {
+    const target = join(dir, 'with-removals');
+    const store = folderStore(target);
+    await writeFile(src, '{}');
+    expect(await store.listRemovals('o1')).toEqual([]);
+    for (const n of ['00000002', '00000001']) await store.put(`removals/o1/${n}.jsonl`, src);
+    await writeFile(join(target, 'removals', 'o1', 'чужой.txt'), 'y');
+    expect(await store.listRemovals('o1')).toEqual([1, 2]);
+    expect(await store.readRemovals('o1', 1)).toBe('{}');
+    await expect(store.readRemovals('o1', 3)).rejects.toThrow(/не прочитан/);
+    expect(await store.listRemovals('o2')).toEqual([]);
+    expect(await store.list()).toEqual([]);
+    expect((await readdir(join(target, 'removals', 'o1'))).filter((n) => n.endsWith('.part'))).toEqual([]);
+  });
+
   it('кладёт целиком (через временное имя), перечисляет только копии, удаляет', async () => {
     const target = join(dir, 'backups');
     const store = folderStore(target);
@@ -237,6 +252,21 @@ describe('хранилище S3 (заглушка по пути, подпись 
     expect(await store.list()).toEqual([]);
     expect(seen.filter((s) => s.url.includes('list-type')).every((s) => s.url.includes('delimiter=%2F'))).toBe(true);
     expect(seen.every((s) => !s.auth.includes('SECRET'))).toBe(true);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('список стёртого — под removals/ своего списка (карточка 7.11)', async () => {
+    const store = s3Store({ kind: 's3', endpoint, bucket: 'bk', prefix: '/list/', accessKeyId: 'AKID', secretAccessKey: 'SECRET' });
+    const dir = await mkdtemp(join(tmpdir(), 's3-list-'));
+    const file = join(dir, 'f');
+    await writeFile(file, '{}');
+    for (const n of ['00000002', '00000001']) await store.put(`removals/o1/${n}.jsonl`, file);
+    expect([...objects.keys()]).toContain('list/removals/o1/00000001.jsonl');
+    expect(await store.listRemovals('o1')).toEqual([1, 2]);
+    expect(await store.readRemovals('o1', 1)).toBe('{}');
+    await expect(store.readRemovals('o1', 3)).rejects.toThrow(/не прочитан/);
+    expect(await store.listRemovals('o2')).toEqual([]);
+    expect(await store.list()).toEqual([]);
     await rm(dir, { recursive: true, force: true });
   });
 

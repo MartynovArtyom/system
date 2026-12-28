@@ -3,7 +3,7 @@
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, readdir, rename, rm, stat, writeFile, readFile } from 'node:fs/promises';
 import { isIP } from 'node:net';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { randomBytes } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
@@ -23,6 +23,11 @@ export const KEYS_SNAP_NAME = /^\d{8}T\d{6}Z-[0-9a-f]{40}(?:[0-9a-f]{24})?\.keys
 
 /** Папка (префикс) файлов людей рядом с копиями базы (карточка 5.2). */
 export const FILES_FOLDER = 'files';
+
+/** Папка списка стёртого и снятых прав рядом с копиями (карточка 7.11): removals/<начало списка>/<номер файла>.jsonl. */
+export const REMOVALS_FOLDER = 'removals';
+export const removalFile = (origin: string, index: number): string => `${REMOVALS_FOLDER}/${origin}/${String(index).padStart(8, '0')}.jsonl`;
+const removalFiles = (names: readonly string[]): number[] => names.flatMap((n) => (/^\d{8}\.jsonl$/.test(n) ? [Number(n.slice(0, 8))] : [])).sort((a, b) => a - b);
 
 const FILE_KEY = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -58,6 +63,10 @@ export interface BackupStore {
   listFiles(signal?: AbortSignal): Promise<Set<string>>;
   /** Дослать файл человека в набор. Файл после записи не меняется, поэтому второй раз не посылается. */
   putFile(id: string, path: string, signal?: AbortSignal): Promise<void>;
+  /** Номера файлов списка стёртого, которые уже лежат в месте копий; кладёт их put. */
+  listRemovals(origin: string, signal?: AbortSignal): Promise<number[]>;
+  /** Содержимое одного файла списка стёртого. */
+  readRemovals(origin: string, index: number, signal?: AbortSignal): Promise<string>;
 }
 
 /**
@@ -107,9 +116,9 @@ export function folderStore(dir: string): BackupStore {
   const files = join(dir, FILES_FOLDER);
   return {
     async put(name, file) {
-      const part = join(dir, `.${name}.part`);
+      const part = join(dir, dirname(name), `.${basename(name)}.part`);
       try {
-        await mkdir(dir, { recursive: true });
+        await mkdir(dirname(part), { recursive: true });
         await pipeline(createReadStream(file), createWriteStream(part, { mode: 0o600 }));
         await rename(part, join(dir, name));
       } catch (err) {
@@ -169,6 +178,18 @@ export function folderStore(dir: string): BackupStore {
         throw folderError(err, 'файл не записан в папку копий');
       }
     },
+    async listRemovals(origin) {
+      try {
+        return removalFiles(await readdir(join(dir, REMOVALS_FOLDER, origin)));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+        throw folderError(err, 'список стёртого в папке не прочитан');
+      }
+    },
+    readRemovals: (origin, index) =>
+      readFile(join(dir, removalFile(origin, index)), 'utf8').catch((err: unknown) => {
+        throw folderError(err, 'список стёртого в папке не прочитан');
+      }),
   };
 }
 
@@ -352,6 +373,16 @@ export function s3Store(target: Extract<BackupTarget, { kind: 's3' }>, fetchImpl
     },
 
     putFile: (id, path, signal) => put(`${FILES_FOLDER}/${id}`, path, signal),
+
+    async listRemovals(origin, signal) {
+      return removalFiles((await keysUnder(`${root}${REMOVALS_FOLDER}/${origin}/`, 'список стёртого в хранилище не прочитан', signal)).map((k) => k.name));
+    },
+
+    async readRemovals(origin, index, signal) {
+      const res = await call('GET', urlOf(removalFile(origin, index)), signal ? { signal } : {});
+      if (!res.ok) await fail(res, 'список стёртого в хранилище не прочитан');
+      return res.text();
+    },
 
     async remove(name, signal) {
       const res = await call('DELETE', urlOf(name), signal ? { signal } : {});
