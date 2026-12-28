@@ -3,7 +3,8 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { Markdown, parseBlocks, safeHref } from './markdown';
+import { parseBlocks, safeHref } from '@system/markup';
+import { Markdown } from './markdown';
 
 const html = (text: string): string => renderToStaticMarkup(createElement(Markdown, { text }));
 
