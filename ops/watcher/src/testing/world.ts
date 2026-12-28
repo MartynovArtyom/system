@@ -29,6 +29,7 @@ interface Pull {
   head: { sha: string; ref: string; repo?: { full_name: string } | null };
   base: { ref: string };
   state?: string;
+  user?: { id: number; type: string };
 }
 
 interface Job {
@@ -78,7 +79,10 @@ export class MemoryKV implements KV {
 
 export class MemoryMail implements Mailer {
   sent: { from: string; to: string; subject: string; text: string }[] = [];
+  /** Адреса, на которые почта сейчас не уходит. */
+  down = new Set<string>();
   async send(m: { from: string; to: string; subject: string; text: string }): Promise<unknown> {
+    if (this.down.has(m.to)) throw new Error('почта недоступна');
     this.sent.push(m);
     return { messageId: String(this.sent.length) };
   }
@@ -110,6 +114,12 @@ export interface MergeOptions {
   extraRuns?: Partial<GhRun>[];
   /** Смена базы PR в ленте событий (base_ref_changed). */
   baseChanged?: boolean;
+  /** PR открыло и слило приложение: ревью и merge.yml нет (карточка 0.34). branch — по умолчанию master/task-N. */
+  app?: { openedBy?: { id: number; type: string }; mergedBy?: { id: number; type: string }; branch?: string; fork?: boolean };
+  /** Запуска CI нет вовсе; ещё идёт; закончился после слияния. */
+  ci?: 'none' | 'running' | 'late';
+  /** Слияние двумя родителями, а не squash. */
+  twoParents?: boolean;
   /** Запуски ревью и слияния созданы раньше коммита родителя (на столько мс). */
   targetRunsBeforeParentMs?: number;
 }
@@ -133,7 +143,7 @@ export class World {
   /** Ответ compare main...<голова ветки>: файлы с текстом правки. По умолчанию — пусто. */
   compares = new Map<string, { filename: string; status: string; patch?: string }[]>();
   /** Лента событий PR (/issues/<n>/events). */
-  events = new Map<number, { event: string; created_at: string }[]>();
+  events = new Map<number, { event: string; created_at: string; actor?: { id: number; type: string } }[]>();
   private nextId = 1000;
   private nextPr = 1;
 
@@ -236,7 +246,7 @@ export class World {
   merge(opts: MergeOptions = {}): string {
     const n = this.nextPr++;
     const files = opts.files ?? [{ filename: `apps/server/src/f${n}.ts`, status: 'added', sha: fakeSha(`f${n}`) }];
-    const branch = `claude/task-${n}`;
+    const branch = opts.app ? (opts.app.branch ?? `master/task-${n}`) : `claude/task-${n}`;
     this.tick(60_000);
     const headSha = fakeSha(`pr${n} head`);
     this.commits.set(headSha, { sha: headSha, parents: [this.head], date: iso(this.now), message: `pr ${n}`, files });
@@ -265,7 +275,7 @@ export class World {
     // Ревью на pull_request_target: файл из базы PR, path без @ref, head_sha = голова PR (живой запуск 12.12).
     const early = opts.targetRunsBeforeParentMs ?? 0;
     const parentDate = Date.parse(this.commits.get(this.head)?.date ?? iso(this.now));
-    const review = this.run({
+    const review = opts.app ? null : this.run({
       path: opts.reviewPath ?? '.github/workflows/review.yml',
       event: 'pull_request_target',
       head_branch: branch,
@@ -276,10 +286,13 @@ export class World {
       updated_at: iso(this.now + 180_000),
     });
     const reviews = opts.reviews ?? { review: 'success' };
-    this.jobs.set(review.id, [
+    if (review) this.jobs.set(review.id, [
       { id: this.nextId++, name: 'classify', status: 'completed', conclusion: 'success' },
       ...Object.entries(reviews).map(([name, c]) => ({ id: this.nextId++, name, status: 'completed', conclusion: c })),
     ]);
+    if (opts.ci === 'none') this.runs = this.runs.filter((r) => r.id !== ci.id);
+    if (opts.ci === 'running') Object.assign(ci, { status: 'in_progress', conclusion: null });
+    if (opts.ci === 'late') ci.updated_at = iso(this.now + 3_600_000);
     for (const extra of opts.extraRuns ?? []) this.run({ head_sha: headSha, head_branch: branch, ...extra });
     if (opts.baseChanged) {
       this.events.set(n, [
@@ -293,11 +306,21 @@ export class World {
     this.tick(20_000);
     const parent = this.head;
     const sha = fakeSha(`squash pr${n}`);
-    this.commits.set(sha, { sha, parents: [parent], date: iso(this.now), message: `PR (#${n})`, files });
+    this.commits.set(sha, { sha, parents: opts.twoParents ? [parent, headSha] : [parent], date: iso(this.now), message: `PR (#${n})`, files });
     this.head = sha;
     const mergedAt = iso(this.now);
-    this.pulls.push({ number: n, merged_at: mergedAt, merge_commit_sha: sha, head: { sha: headSha, ref: branch }, base: { ref: 'main' } });
-    if (opts.mergePath !== null) {
+    const owner = { id: 13981931, type: 'User' };
+    this.pulls.push({
+      number: n,
+      merged_at: mergedAt,
+      merge_commit_sha: sha,
+      head: { sha: headSha, ref: branch, ...(opts.app?.fork ? { repo: { full_name: 'other/system' } } : {}) },
+      base: { ref: 'main' },
+      user: opts.app?.openedBy ?? owner,
+    });
+    // У слияния роботом в ленте — github-actions[bot], как на живых PR.
+    this.events.set(n, [...(this.events.get(n) ?? []), { event: 'merged', created_at: mergedAt, actor: opts.app ? (opts.app.mergedBy ?? owner) : { id: 41898282, type: 'Bot' } }]);
+    if (opts.mergePath !== null && !opts.app) {
       const run = this.run({
         path: opts.mergePath ?? '.github/workflows/merge.yml',
         event: 'pull_request_target',

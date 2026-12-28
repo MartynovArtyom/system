@@ -14,6 +14,7 @@ import {
   isProtected,
   matchProtected,
   parseManualList,
+  parseMasterApps,
   parseProtectedList,
   runOnce,
   type Env,
@@ -541,6 +542,177 @@ describe('правки main', () => {
     // Порядок величины для отчёта: ~12 обращений на правку при лимите 47 за запуск.
     expect(runs).toBeLessThanOrEqual(160);
     console.log(`300 правок: ${runs} запусков сторожа, максимум ${max} обращений за запуск`);
+  });
+});
+
+describe('правка Мастера: слило приложение Системы (карточка 0.34, #648)', () => {
+  const APP = { id: 555001, type: 'Bot' };
+  const byApp = { openedBy: APP, mergedBy: APP };
+  const on = { MASTER_APP_USERS: '555001' };
+  const alarms = async (kv: MemoryKV): Promise<unknown[]> => JSON.parse((await kv.get(KEY_ALARM)) ?? '[]') as unknown[];
+
+  it('зелёная CI — годная, без тревоги, одно спокойное письмо без слов о проверке; следующая правка команды тоже годная', async () => {
+    const w = new World();
+    const { kv, mail, env } = setup(w, on);
+    await cron(w, env);
+    const sha = w.merge({ app: byApp });
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(sha);
+    expect([await alarms(kv), w.issues]).toEqual([[], []]);
+    expect(mail.sent.map((m) => m.subject)).toEqual([`[Сторож] вышла правка Мастера ${sha.slice(0, 7)}`]);
+    const next = w.merge();
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(next);
+    expect(mail.sent).toHaveLength(1);
+  });
+
+  it('.github/, ops/, smoke.sh и вместе с кодом приложения — годная; письмо одно и называет файлы; новому дереву .github/ доверяем', async () => {
+    const w = new World();
+    const { kv, mail, env } = setup(w, on);
+    await cron(w, env);
+    const names = ['.github/scripts/merge.mjs', 'ops/server/smoke.sh', 'ops/watcher/src/worker.ts', 'apps/server/src/app.ts'];
+    const sha = w.merge({ app: byApp, files: names.map((filename) => ({ filename, status: 'modified', sha: fakeSha(filename) })) });
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(sha);
+    expect(mail.sent).toHaveLength(1);
+    for (const f of names.slice(0, 3)) expect(mail.sent[0]?.text).toContain(`- ${f}`);
+    const next = w.merge();
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(next);
+    expect(w.issues).toEqual([]);
+  });
+
+  it('всё, что не подходит целиком, — тревога, как раньше', async () => {
+    const other = { id: 777, type: 'Bot' };
+    const variants: Record<string, { extra?: Partial<Env>; merge: MergeOptions }> = {
+      'номер не задан': { extra: { MASTER_APP_USERS: '' }, merge: { app: byApp } },
+      'номер с опечаткой': { extra: { MASTER_APP_USERS: '555001;x' }, merge: { app: byApp } },
+      'слило другое приложение': { merge: { app: { openedBy: APP, mergedBy: other } } },
+      'открыло другое приложение': { merge: { app: { openedBy: other, mergedBy: APP } } },
+      'слил человек': { merge: { app: { openedBy: APP } } },
+      'открыл человек': { merge: { app: { mergedBy: APP } } },
+      'человек с тем же номером': { merge: { app: { openedBy: { id: APP.id, type: 'User' }, mergedBy: { id: APP.id, type: 'User' } } } },
+      'ветка команды': { merge: { app: { ...byApp, branch: 'claude/x' } } },
+      'ветка похожа': { merge: { app: { ...byApp, branch: 'masterful' } } },
+      'ветка из форка': { merge: { app: { ...byApp, fork: true } } },
+      'красная CI у PR команды': { merge: { checks: { ci: 'failure' } } },
+      'красная CI, слил человек': { merge: { app: { openedBy: APP }, checks: { ci: 'failure' } } },
+    };
+    for (const [name, v] of Object.entries(variants)) {
+      const w = new World();
+      const { kv, mail, env } = setup(w, { ...on, ...v.extra });
+      await cron(w, env);
+      const before = await approvedOf(kv);
+      w.merge(v.merge);
+      await cron(w, env);
+      expect(await approvedOf(kv), name).toBe(before);
+      expect(await alarms(kv), name).toHaveLength(1);
+      expect(w.issues.map((i) => i.title.startsWith('Откатить правку')), name).toEqual([true]);
+      expect(mail.sent.some((m) => m.subject.includes('правка Мастера')), name).toBe(false);
+    }
+  });
+
+  it('CI красная, сломанная, незаконченная или её не было («всё равно») — годная, без тревоги, итог назван в письме', async () => {
+    const variants: Record<string, { merge: MergeOptions; says: string }> = {
+      красная: { merge: { checks: { ci: 'failure' } }, says: 'внедрено при красной проверке' },
+      отменённая: { merge: { checks: { ci: 'cancelled' } }, says: 'внедрено при красной проверке' },
+      'сломан сам ci.yml: запуск без задач': { merge: { checks: {} }, says: 'внедрено при красной проверке' },
+      'ещё идёт': { merge: { ci: 'running' }, says: 'внедрено до конца проверки' },
+      'позеленела после слияния': { merge: { ci: 'late' }, says: 'внедрено до конца проверки' },
+      'запуска не было': { merge: { ci: 'none' }, says: 'внедрено без проверки' },
+    };
+    for (const [name, v] of Object.entries(variants)) {
+      const w = new World();
+      const { kv, mail, env } = setup(w, on);
+      await cron(w, env);
+      // С правкой .github/: её дереву доверяем, иначе негодной стала бы следующая правка команды.
+      const sha = w.merge({ app: byApp, files: [{ filename: '.github/workflows/ci.yml', status: 'modified', sha: fakeSha('ci master') }], ...v.merge });
+      await cron(w, env);
+      expect(await approvedOf(kv), name).toBe(sha);
+      expect(mail.sent.map((m) => m.subject), name).toEqual([`[Сторож] вышла правка Мастера ${sha.slice(0, 7)}, ${v.says}`]);
+      expect(mail.sent[0]?.text, name).toContain(`Приложение Системы слило правку, ${v.says}.\nЕсли это были не вы: отключите приложение в GitHub и верните прежнюю версию.`);
+      const next = w.merge();
+      await cron(w, env);
+      expect(await approvedOf(kv), name).toBe(next);
+      expect([await alarms(kv), w.issues], name).toEqual([[], []]);
+    }
+  });
+
+  it('прощается только CI: смена базы, двойник, чужой запуск и два родителя — тревога и при зелёной, и при красной', async () => {
+    const foreign = fakeSha('чужая ветка');
+    const variants: Record<string, { merge?: MergeOptions; twin?: boolean; says: string }> = {
+      'менялась база': { merge: { baseChanged: true }, says: 'менялась база' },
+      'два родителя': { merge: { twoParents: true }, says: 'не один родитель' },
+      двойник: { twin: true, says: 'двойник: PR #99' },
+      'запуск двойника': { merge: { extraRuns: [{ path: '.github/workflows/ci.yml@refs/pull/98/merge', event: 'pull_request', head_branch: 'claude/twin' }] }, says: 'двойник: запуск' },
+      'чужой запуск': {
+        merge: { extraRuns: [{ path: '.github/workflows/ci.yml@refs/heads/claude/other', event: 'push', head_branch: 'claude/other', head_sha: foreign }] },
+        says: 'из чужого файла',
+      },
+    };
+    for (const [name, v] of Object.entries(variants)) {
+      for (const ci of ['success', 'failure']) {
+        const w = new World();
+        const { kv, mail, env } = setup(w, on);
+        await cron(w, env);
+        const before = await approvedOf(kv);
+        w.commits.set(foreign, { sha: foreign, parents: [w.head], date: new Date(w.now).toISOString(), message: 'x', files: [{ filename: '.github/workflows/ci.yml', status: 'modified', sha: fakeSha('ci other') }] });
+        w.branches.set('claude/other', foreign);
+        const sha = w.merge({ app: byApp, checks: { ci }, ...v.merge });
+        const pull = w.pulls.find((p) => p.merge_commit_sha === sha);
+        if (v.twin && pull) w.pulls.push({ number: 99, merged_at: null, merge_commit_sha: null, head: { ...pull.head }, base: { ref: 'main' } });
+        await cron(w, env);
+        const what = `${name}, ci: ${ci}`;
+        expect(await approvedOf(kv), what).toBe(before);
+        expect(w.issues.find((i) => i.title.startsWith('Откатить правку'))?.body, what).toContain(v.says);
+        expect(mail.sent.some((m) => m.subject.includes('правка Мастера')), what).toBe(false);
+      }
+    }
+  });
+
+  it('письмо о правке Мастера не теряется: не ушло — повтор в следующий запуск, и только на тот адрес', async () => {
+    const w = new World();
+    const { kv, mail, env } = setup(w, { ...on, MAIL_TO: 'a@example.com, b@example.com' });
+    await cron(w, env);
+    mail.down.add('b@example.com');
+    const sha = w.merge({ app: byApp });
+    await cron(w, env);
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(sha);
+    expect(mail.sent.map((m) => m.to)).toEqual(['a@example.com']);
+    mail.down.clear();
+    await cron(w, env);
+    await cron(w, env);
+    expect(mail.sent.map((m) => m.to)).toEqual(['a@example.com', 'b@example.com']);
+    expect(mail.sent[1]?.text).toBe(mail.sent[0]?.text);
+  });
+
+  it('после негодной правки и правка Мастера ждёт manual-approved, как все (W4)', async () => {
+    const w = new World();
+    const { kv, env } = setup(w, on);
+    await cron(w, env);
+    const before = await approvedOf(kv);
+    w.push();
+    w.merge({ app: byApp });
+    await cron(w, env);
+    expect(await approvedOf(kv)).toBe(before);
+  });
+
+  it('тридцать правок Мастера подряд — в лимите обращений за запуск', async () => {
+    const w = new World();
+    const { kv, mail, env } = setup(w, on);
+    let last = '';
+    for (let i = 0; i < 30; i++) last = w.merge({ app: byApp });
+    for (let i = 0; i < 15 && (await approvedOf(kv)) !== last; i++) await cron(w, env);
+    expect(await approvedOf(kv)).toBe(last);
+    for (let i = 0; i < 10; i++) await cron(w, env);
+    expect(mail.sent).toHaveLength(30);
+  });
+
+  it('номера: через запятую; одна опечатка — ни одного', () => {
+    expect(parseMasterApps(undefined)).toEqual([]);
+    expect(parseMasterApps(' 1, 22 ,')).toEqual([1, 22]);
+    for (const bad of ['1,x', '0', '-5', '1.5', '1 2', 'system[bot]']) expect(parseMasterApps(bad), bad).toEqual([]);
   });
 });
 
