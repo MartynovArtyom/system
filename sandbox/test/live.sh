@@ -32,9 +32,11 @@ site up --detach --no-build --wait --wait-timeout 90
 smoke
 expect 'песочницы нет' unavailable "$(run_code | xargs)"
 
+# Пропуск замера кончается кодом 0 и прежнюю отметку не трогает. Поэтому снимаем её сами: появилась — значит, от этого замера.
+mark="${SANDBOX_MARK:-/etc/system/sandbox-ok}"
+rm -f "$mark"
 bash ops/server/sandbox-check.sh "$SYSTEM_VERSION"
-# Пропуск замера кончается кодом 0: без новой отметки ни одной проверки не было.
-[[ -s "${SANDBOX_MARK:-/etc/system/sandbox-ok}" ]] || { echo 'НЕ ПРОШЛО: замер пропущен' >&2; exit 1; }
+[[ -s "$mark" ]] || { echo 'НЕ ПРОШЛО: замер пропущен' >&2; exit 1; }
 
 # Как в deploy.sh: сайт отдельно, песочница после него.
 full up --detach --no-build --remove-orphans $(site config --services)
@@ -42,6 +44,8 @@ smoke
 full up --detach --no-build --no-deps sandbox
 expect 'код выполнен в песочнице' 'ok 42 .+' "$(run_code)"
 
-full rm --stop --force sandbox
+# Те же команды, что в ops/server/README.md, «Остановить песочницу сразу».
+docker update --restart=no system-sandbox-1 >/dev/null
+docker rm --force system-sandbox-1 >/dev/null
 smoke
 expect 'песочница пропала во время работы' unavailable "$(run_code | xargs)"
