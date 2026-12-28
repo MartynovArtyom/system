@@ -75,7 +75,8 @@ bash "$here/db-env.sh" /etc/system/db.env
 step "скрипты и службы"
 install -d -m 0755 /usr/local/lib/system
 install -m 0644 "$here/github_known_hosts" /etc/system/github_known_hosts
-install -m 0755 "$here/deploy.sh" "$here/check-compose.sh" "$here/runsc-check.sh" "$here/public-url.sh" /usr/local/lib/system/
+install -m 0755 "$here/deploy.sh" "$here/check-compose.sh" "$here/runsc-check.sh" "$here/public-url.sh" \
+  "$here/smoke.sh" /usr/local/lib/system/
 install -m 0644 "$here/system-deploy.service" "$here/system-deploy.timer" "$here/system-tunnel.service" \
   "$here/system-quick-tunnel.service" /etc/systemd/system/
 systemctl daemon-reload
