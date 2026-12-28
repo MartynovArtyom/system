@@ -452,6 +452,9 @@ export interface ChatMessage {
   /** Принять как есть (Т07.45): можно ли и принят ли человеком. */
   canAccept?: boolean;
   acceptedByPerson?: boolean;
+  /** Агент считает кодом (6.68): что идёт сейчас и чем кончился последний запуск. Кому ответ закрыт, тому поля нет. */
+  code?: CodeWork | null;
+  codeRun?: { status: string } | null;
   createdAt: string;
 }
 /** closed — кому-то закрыт; opened — спросивший раскрыл; hidden — раскрыть нельзя: опора из скрытой вещи. */
@@ -468,6 +471,13 @@ export interface SkillStop {
   title?: string;
   state: 'closed' | 'deleted' | 'no-room' | 'unavailable';
   source?: string;
+}
+export type CodeWork = 'running' | 'queued';
+/** Код и вывод удавшегося запуска: тот же текст, что получила модель; outputCut — вывод обрезан. */
+export interface CodeRun {
+  code: string;
+  output: string;
+  outputCut: boolean;
 }
 /** reason — код из договора #326 7983768417; незнакомый показывается без объяснения. */
 export interface FileUnread {
@@ -489,6 +499,8 @@ export interface FilePart {
   state?: FileState | null;
   /** Спросить автора, личный файл или рабочий (5.15, Т16.45); приходит только ему и только до ответа. */
   ask?: boolean;
+  /** Личный файл (6.68): приходит только тому, чей он. Остальным сервер самого файла не отдаёт. */
+  personal?: boolean;
   text?: never;
 }
 /** Проверка наружу не названа: «обрабатывается» и «не загрузился» (5.8, Т17.24). */
@@ -515,6 +527,8 @@ export interface MessageUpdate {
   nextMessageId?: string | null;
   /** Растёт, когда изменились свои ждущие сообщения (6.63). */
   waitingRevision?: number;
+  code?: CodeWork | null;
+  codeRun?: { status: string } | null;
 }
 export const CHATS_API = '/api/chats';
 const chatOne = (id: string): string => `${CHATS_API}/${encodeURIComponent(id)}`;
@@ -614,14 +628,15 @@ export const cancelWaiting = (id: string, waitingId: string): Promise<{ text: st
   call(`${chatOne(id)}/waiting/${encodeURIComponent(waitingId)}`, { method: 'DELETE' });
 /** Отправить придержанные: уходят все вместе. */
 export const sendWaiting = (id: string): Promise<Sent> => postJson(`${chatOne(id)}/waiting/send`, {});
+export const getAnswerCode = (id: string, messageId: string): Promise<CodeRun> => call(`${chatOne(id)}/messages/${encodeURIComponent(messageId)}/code`);
 /** Принять непринятый ответ как есть (Т07.45). */
 export const acceptMessage = (id: string, messageId: string): Promise<unknown> => postJson(`${chatOne(id)}/messages/${encodeURIComponent(messageId)}/accept`, {});
 /** away — вкладка скрыта: человек в чат не смотрит, и готовый ответ станет уведомлением (4.1, п. 4). */
 /** tasks и waiting — известные экрану tasksRevision и waitingRevision: другое у сервера — ответ приходит сразу (6.45, 6.63). */
 /** next — ответ закончен: сервер скажет, когда ушли (или не смогли уйти) ждущие (6.63). */
-export const getMessageUpdates = (chatId: string, messageId: string, after: number, away: boolean, signal?: AbortSignal, seen: { tasks?: number | undefined; waiting?: number; next?: true } = {}): Promise<MessageUpdate> =>
+export const getMessageUpdates = (chatId: string, messageId: string, after: number, away: boolean, signal?: AbortSignal, seen: { tasks?: number | undefined; waiting?: number; next?: true; code?: CodeWork | null | undefined } = {}): Promise<MessageUpdate> =>
   call<MessageUpdate>(
-    `${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/updates?after=${after}${away ? '&away=1' : ''}${seen.tasks === undefined ? '' : `&tasks=${seen.tasks}`}${seen.waiting === undefined ? '' : `&waiting=${seen.waiting}`}${seen.next ? '&next=1' : ''}`,
+    `${chatOne(chatId)}/messages/${encodeURIComponent(messageId)}/updates?after=${after}${away ? '&away=1' : ''}${seen.tasks === undefined ? '' : `&tasks=${seen.tasks}`}${seen.waiting === undefined ? '' : `&waiting=${seen.waiting}`}${seen.next ? '&next=1' : ''}${seen.code === undefined ? '' : `&code=${seen.code ?? ''}`}`,
     signal ? { signal } : undefined,
   );
 export const stopChat = (id: string): Promise<{ stopped: boolean; messageId: string | null }> => postJson(`${chatOne(id)}/stop`, {});

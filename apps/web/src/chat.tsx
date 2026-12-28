@@ -37,6 +37,7 @@ import {
   type Chat,
   type ChatMessage,
   type ChatNews,
+  type CodeWork,
   type FileUnread,
   type ForOthers,
   type Proposal,
@@ -83,6 +84,7 @@ import {
   type ChoiceError,
   type PickerValue,
 } from "./chat-model";
+import { CodeLine, workKey } from "./code-run";
 import { AnswerMark, EditBar, NotAccepted, RetryButton, requestOf, withoutRefused } from "./not-accepted";
 import { capped, eventLink, eventText, fill } from "./notification-text";
 import { signedOut, useNotifications, useVisible } from "./notifications-context";
@@ -209,6 +211,9 @@ interface Msg {
   redone?: number;
   canAccept?: boolean;
   acceptedByPerson?: boolean;
+  /** Агент считает кодом (6.68). */
+  code?: CodeWork | null;
+  codeRun?: { status: string } | null;
 }
 
 /** Сколько раз и с какой паузой спросить, ушли ли ждущие: между концом ответа и их уходом сервер занят (6.63). */
@@ -245,6 +250,8 @@ const openMsg = (m: ChatMessage): Msg => ({
   ...(m.redone ? { redone: m.redone } : {}),
   ...(m.canAccept === undefined ? {} : { canAccept: m.canAccept }),
   ...(m.acceptedByPerson ? { acceptedByPerson: true } : {}),
+  ...(m.code ? { code: m.code } : {}),
+  ...(m.codeRun ? { codeRun: m.codeRun } : {}),
   createdAt: m.createdAt,
 });
 
@@ -874,6 +881,10 @@ function ChatPane({
             ...(fresh.canAccept === undefined ? {} : { canAccept: fresh.canAccept }),
             ...(fresh.redone ? { redone: fresh.redone } : {}),
             ...(fresh.acceptedByPerson ? { acceptedByPerson: true } : {}),
+            ...(fresh.codeRun ? { codeRun: fresh.codeRun } : {}),
+            // Файл, который сделал код агента (6.68), приходит только в истории.
+            files: filesOf(fresh),
+            personalFiles: personalFilesOf(fresh),
           }));
       } catch (err) {
         signedOut(err);
@@ -958,11 +969,13 @@ function ChatPane({
         let pos = after;
         let failures = 0;
         let next: string | null = null;
+        // Что о подсчёте уже показано: изменилось — сервер отвечает сразу, а не ждёт текста (6.68).
+        let code: CodeWork | null | undefined;
         let moved = false;
         while (!signal.aborted) {
           try {
             request = new AbortController();
-            const u = await getMessageUpdates(id, msgId, pos, document.visibilityState === "hidden", request.signal, { tasks: planRevision.current, waiting: waitingRevision.current });
+            const u = await getMessageUpdates(id, msgId, pos, document.visibilityState === "hidden", request.signal, { tasks: planRevision.current, waiting: waitingRevision.current, code });
             if (u.tasksRevision !== undefined && u.tasksRevision !== planRevision.current) {
               planRevision.current = u.tasksRevision;
               setPlanTick((n) => n + 1);
@@ -975,6 +988,7 @@ function ChatPane({
             }
             failures = 0;
             pos = u.position;
+            code = u.code;
             patch(msgId, (m) => ({
               ...m,
               text: u.reset ? u.text : m.text + u.text,
@@ -989,6 +1003,8 @@ function ChatPane({
               ...(u.notAccepted ? { notAccepted: u.notAccepted } : {}),
               ...(u.canRetry === undefined ? {} : { canRetry: u.canRetry }),
               checking: u.checking === true,
+              code: u.code ?? null,
+              ...(u.codeRun === undefined ? {} : { codeRun: u.codeRun }),
             }));
             next = u.nextMessageId ?? null;
             if (u.status !== "streaming") break;
@@ -2028,10 +2044,11 @@ function MessageView({
         </p>
       )}
       {agent && m.status === "streaming" && !m.checking && (
-        <p className="hint chat-typing" role="status">
-          {tr("chatTyping")}
+        <p className="hint chat-typing" role="status" data-testid="chat-message-work" data-code={m.code ?? undefined}>
+          {tr(workKey(m.code))}
         </p>
       )}
+      {agent && m.status !== "streaming" && m.status !== "stopped" && <CodeLine chatId={chatId} messageId={m.id} run={m.codeRun} />}
       {agent && m.cut && m.status !== "streaming" && (
         <p className="hint" data-testid="chat-message-cut" data-cut={m.cut}>
           {tr(m.cut === "filter" ? "chatCutFilter" : "chatCutLength")}
