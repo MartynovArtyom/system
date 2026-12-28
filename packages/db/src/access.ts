@@ -42,6 +42,8 @@ export interface Access extends Rights {
   readonly roleId: string | null;
   /** Получает уведомления безопасности (5.8; Т14.06). Не в Rights: рядовому человеку о них не сообщается (Т17.08). */
   readonly securityNotices: boolean;
+  /** Менять срок хранения копий (6.154; Т01.21). */
+  readonly backupKeep: boolean;
 }
 
 /** Права читаются из базы при каждом обращении: смена роли действует со следующего запроса. */
@@ -54,17 +56,18 @@ export async function loadAccess(q: Queryable, personId: string): Promise<Access
     grant: boolean | null;
     security: boolean | null;
     skills: boolean | null;
+    keep: boolean | null;
     upload: UploadKind[] | null;
   }>(
     `SELECT EXISTS (SELECT 1 FROM "installation" WHERE "masterUserId" = $1) AS "master", r."id" AS "roleId",
-            r."canCreateCategories" AS "create", r."canAssignCategories" AS "assign", r."canGrantAccess" AS "grant", r."securityNotices" AS "security", r."canCreateSkills" AS "skills",
+            r."canCreateCategories" AS "create", r."canAssignCategories" AS "assign", r."canGrantAccess" AS "grant", r."securityNotices" AS "security", r."canCreateSkills" AS "skills", r."canSetBackupKeep" AS "keep",
             r."uploadKinds" AS "upload"
      FROM (SELECT 1) one LEFT JOIN "person_role" p ON p."userId" = $1 LEFT JOIN "role" r ON r."id" = p."roleId"`,
     [personId],
   );
   const row = r.rows[0];
   if (row?.master === true) {
-    return { personId, master: true, roleId: null, createCategories: true, assignCategories: true, grantAccess: true, securityNotices: true, createSkills: true, upload: UPLOAD_KINDS };
+    return { personId, master: true, roleId: null, createCategories: true, assignCategories: true, grantAccess: true, securityNotices: true, createSkills: true, backupKeep: true, upload: UPLOAD_KINDS };
   }
   return {
     personId,
@@ -75,6 +78,7 @@ export async function loadAccess(q: Queryable, personId: string): Promise<Access
     grantAccess: row?.grant === true,
     securityNotices: row?.security === true,
     createSkills: row?.skills === true,
+    backupKeep: row?.keep === true,
     upload: row?.upload ?? [],
   };
 }

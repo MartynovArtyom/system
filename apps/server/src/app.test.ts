@@ -95,6 +95,11 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
       saveTarget: async () => ({ kind: 'server' as const, hasSecret: false as const }),
       recordResult: async () => undefined,
       dump: async () => undefined,
+      viewKeepDays: async () => 10,
+      saveKeepDays: async (days: number) => days,
+      keepDays: async () => 10,
+      lastOk: async () => null,
+      okSince: async () => null,
     }),
     openLlmConnections: () => ({
       list: async () => [],

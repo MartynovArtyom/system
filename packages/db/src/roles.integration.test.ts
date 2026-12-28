@@ -135,8 +135,8 @@ describe.skipIf(url === '')('роли, категории и доступ на �
         ['bob@example.com', 'user'],
         ['eve@example.com', 'user'],
       ]);
-      expect(await roles.rightsOf(ann.id)).toEqual({ roleId: expect.any(String) as string, createCategories: false, assignCategories: false, grantAccess: false, createSkills: true, upload: [] });
-      expect(await roles.rightsOf(master.id)).toEqual({ roleId: null, createCategories: true, assignCategories: true, grantAccess: true, createSkills: true, upload: ['file', 'record'] });
+      expect(await roles.rightsOf(ann.id)).toEqual({ roleId: expect.any(String) as string, createCategories: false, assignCategories: false, grantAccess: false, createSkills: true, backupKeep: false, upload: [] });
+      expect(await roles.rightsOf(master.id)).toEqual({ roleId: null, createCategories: true, assignCategories: true, grantAccess: true, createSkills: true, backupKeep: true, upload: ['file', 'record'] });
       expect(await roles.rightsOf('кто-то')).toMatchObject({ roleId: null, grantAccess: false, upload: [] });
       expect((await roles.rightsOf(ann.id)).roleId).toBe(list.find((r) => r.builtin === 'user')?.id);
     });

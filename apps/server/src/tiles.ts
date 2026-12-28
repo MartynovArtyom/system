@@ -34,14 +34,16 @@ export function isTileId(value: unknown): value is TileId {
 /** Права роли, от которых зависят плитки (карточка 5.1). */
 export interface TileRights {
   readonly grantAccess: boolean;
+  readonly backupKeep?: boolean;
 }
 
 /**
- * Плитки из коробки, которые видит этот человек. «Система» — у Мастера и у роли с правом задавать доступ: доступ задают
- * там (Т11.16–Т11.18). Остального в разделе плитка не открывает: его адреса по-прежнему спрашивают canOpenSystem.
+ * Плитки из коробки, которые видит этот человек. «Система» — у Мастера и у роли с правом задавать доступ или срок хранения
+ * копий: и то и другое задают там (Т11.16–Т11.18, Т01.22). Остального в разделе плитка не открывает: его адреса по-прежнему
+ * спрашивают canOpenSystem.
  */
 export function builtinFor(user: CurrentUser, rights?: TileRights): BuiltinTile[] {
-  return BUILTIN_TILES.filter((id) => id !== 'system' || canOpenSystem(user) || rights?.grantAccess === true);
+  return BUILTIN_TILES.filter((id) => id !== 'system' || canOpenSystem(user) || rights?.grantAccess === true || rights?.backupKeep === true);
 }
 
 /** Свежая установка, новый человек (Т04.08): «Мой кабинет», «База знаний» и «Система» по праву. */

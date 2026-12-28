@@ -46,4 +46,11 @@ describe('плитки', () => {
     expect((await saveTiles(store, employee, ['system', 'desk'], grant)).map((x) => x.id)).toEqual(['system', 'desk', 'cabinet', 'knowledge']);
     expect((await tilesFor(store, employee, { grantAccess: false })).map((x) => x.id)).toEqual(['desk', 'cabinet', 'knowledge']);
   });
+
+  it('Т01.22: у роли, где из прав только срок хранения копий, плитка «Система» тоже есть: иначе до экрана не дойти', async () => {
+    const [keep, none] = [{ grantAccess: false, backupKeep: true }, { grantAccess: false, backupKeep: false }];
+    const store = memoryTileStore();
+    expect((await saveTiles(store, employee, ['system', 'desk'], keep)).map((x) => x.id)).toEqual(['system', 'desk', 'cabinet', 'knowledge']);
+    expect((await tilesFor(store, employee, none)).map((x) => x.id)).toEqual(['desk', 'cabinet', 'knowledge']);
+  });
 });

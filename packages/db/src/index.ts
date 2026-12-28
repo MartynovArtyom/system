@@ -208,7 +208,8 @@ export {
   type JobState,
 } from './queue.js';
 export {
-  BACKUP_KEEP,
+  BACKUP_KEEP_DAYS,
+  BACKUP_KEEP_NEWEST,
   BACKUP_SCHEDULE_UTC,
   BACKUP_SECRET,
   PG_TOOLS,
@@ -218,6 +219,7 @@ export {
   restoreDatabase,
   checkRestoreTarget,
   type BackupLast,
+  type BackupLastOk,
   type PgTools,
   type BackupFilesState,
   type BackupKeysState,
