@@ -168,10 +168,78 @@ describe.skipIf(url === '')('резервные копии на настояще
     await fresh(TARGET);
     await restoreDatabase({ connectionString: urlOf(TARGET) }, file, { tools: pgTools });
     const applied = await withDb(TARGET, (db) => db.migrate());
-    expect(applied).toEqual(['1797160000000_job_checkpoint', '1797170000000_backups', '1797180000000_personal_key', '1797190000000_backup_reason_codes', '1797200000000_backup_keys', '1797210000000_chats', '1797220000000_llm_connections', '1797230000000_llm_connection_roles', '1797240000000_chat_model_choice', '1797250000000_llm_spend', '1797260000000_llm_shares', '1797270000000_chat_memory', '1797280000000_agent_prompt', '1797285000000_llm_price_dec22', '1797290000000_notifications', '1797300000000_files', '1797320000000_roles', '1797330000000_message_outcome', '1797340000000_access_requests', '1797390000000_answer_sources', '1797395000000_chat_task', '1797396000000_chat_task_planned', '1797400000000_upload_check', '1797402000000_base_search', '1797404000000_agent_base', '1797405000000_message_replaced', '1797410000000_message_continued', '1797411000000_thing_properties', '1797411500000_skills', '1797411700000_file_text_view', '1797412900000_file_origin', '1797413000000_open_personal_chat', '1797414000000_shared_answers', '1797414500000_skill_versions', '1797414600000_master_versions', '1797414700000_answer_skills', '1797415000000_open_file_name', '1797416000000_llm_spend_open', '1797510000000_person_skills', '1797520000000_chat_waiting', '1797530000000_code_runs', '1797535000000_named_skills', '1797540000000_skill_users', '1797590000000_chat_archive', '1797591000000_skill_quote', '1797592000000_skill_lost', '1797600000000_agent_memory_setting', '1797640000000_skill_signs', '1797160000000_pgboss_v49']);
+    expect(applied).toEqual(['1797160000000_job_checkpoint', '1797170000000_backups', '1797180000000_personal_key', '1797190000000_backup_reason_codes', '1797200000000_backup_keys', '1797210000000_chats', '1797220000000_llm_connections', '1797230000000_llm_connection_roles', '1797240000000_chat_model_choice', '1797250000000_llm_spend', '1797260000000_llm_shares', '1797270000000_chat_memory', '1797280000000_agent_prompt', '1797285000000_llm_price_dec22', '1797290000000_notifications', '1797300000000_files', '1797320000000_roles', '1797330000000_message_outcome', '1797340000000_access_requests', '1797390000000_answer_sources', '1797395000000_chat_task', '1797396000000_chat_task_planned', '1797400000000_upload_check', '1797402000000_base_search', '1797404000000_agent_base', '1797405000000_message_replaced', '1797410000000_message_continued', '1797411000000_thing_properties', '1797411500000_skills', '1797411700000_file_text_view', '1797412900000_file_origin', '1797413000000_open_personal_chat', '1797414000000_shared_answers', '1797414500000_skill_versions', '1797414600000_master_versions', '1797414700000_answer_skills', '1797415000000_open_file_name', '1797416000000_llm_spend_open', '1797510000000_person_skills', '1797520000000_chat_waiting', '1797530000000_code_runs', '1797535000000_named_skills', '1797540000000_skill_users', '1797590000000_chat_archive', '1797591000000_skill_quote', '1797592000000_skill_lost', '1797600000000_agent_memory_setting', '1797640000000_skill_signs', '1797641000000_backup_keep', '1797160000000_pgboss_v49']);
     expect(await withDb(TARGET, (db) => db.isReady())).toBe(true);
     const signedIn = await withDb(TARGET, async (db) => (await db.openAuth(memoryJournal())).signIn('master@example.com', PASSWORD, new Headers()));
     expect(signedIn.status).toBe(200);
+  });
+
+  it('срок хранения копий: 10 дней, меняет Мастер или роль с правом, смена в журнале; последняя удачная переживает неудачу (6.154)', async () => {
+    await fresh(TARGET);
+    await withDb(TARGET, async (db) => {
+      await db.migrate();
+      const auth = await db.openAuth(memoryJournal());
+      const m = await auth.createMaster('master@example.com', PASSWORD);
+      if (!m.ok) throw new Error('установщик не прошёл');
+      const journal = memoryJournal();
+      const backups = db.openBackups(journal);
+      const roles = db.openRoles(memoryJournal());
+      const master = { id: m.userId, email: 'master@example.com' };
+      const c = new pg.Client({ connectionString: urlOf(TARGET) });
+      await c.connect();
+      try {
+        const keeper = { id: crypto.randomUUID(), email: 'keeper@example.com' };
+        await c.query('INSERT INTO "user" ("id", "name", "email", "emailVerified") VALUES ($1, $2, $2, true)', [keeper.id, keeper.email]);
+        expect([await backups.keepDays(), await backups.viewKeepDays(master)]).toEqual([10, 10]);
+        for (const stranger of [keeper, { id: 'не-uuid', email: 'x' }]) {
+          await expect(backups.viewKeepDays(stranger)).rejects.toMatchObject({ code: 'BACKUPS_FORBIDDEN' });
+          await expect(backups.saveKeepDays(5, stranger)).rejects.toMatchObject({ code: 'BACKUPS_FORBIDDEN' });
+        }
+        const role = await roles.createRole(master, { name: 'Хранитель' });
+        if (!role.ok) throw new Error('роль не создана');
+        expect(role.value.rights.backupKeep).toBe(false);
+        expect(await roles.changeRole(master, role.value.id, { rights: { backupKeep: true } })).toMatchObject({ ok: true, value: { rights: { backupKeep: true } } });
+        await roles.assignRole(master, keeper.id, role.value.id);
+        expect(await backups.saveKeepDays(30, keeper)).toBe(30);
+        // То же значение — в журнал не пишется.
+        expect(await backups.saveKeepDays(30, master)).toBe(30);
+        expect(await backups.keepDays()).toBe(30);
+        expect(journal.records.map((r) => [r.action, r.person.label, r.object, r.change])).toEqual([
+          ['settings.changed', keeper.email, { type: 'setting', id: 'backup-keep' }, { 'backup-days': { before: 10, after: 30 } }],
+        ]);
+        for (const bad of [0, 366, 1.5]) await expect(backups.saveKeepDays(bad, master)).rejects.toThrow(/предел/);
+        // Место копий и список копий роль с этим правом не видит.
+        await expect(backups.viewTarget(keeper)).rejects.toMatchObject({ code: 'BACKUPS_FORBIDDEN' });
+
+        // Копий ещё не было: счёт от установки.
+        expect(await backups.lastOk()).toBeNull();
+        expect((await backups.okSince())?.getTime()).toBeLessThanOrEqual(Date.now());
+        await backups.recordResult({ name: 'a.dump', sizeBytes: 1, ok: true }, { kind: 'system' });
+        const ok = await backups.lastOk();
+        expect(ok).toMatchObject({ name: 'a.dump', sameTarget: true });
+        await backups.recordResult({ name: 'b.dump', sizeBytes: null, ok: false, error: 'нет места' }, { kind: 'system' });
+        expect(await backups.lastOk()).toEqual(ok);
+        expect(await backups.okSince()).toEqual(ok?.at);
+        // Итог записала прежняя версия, которая последнюю удачную отдельно не ведёт: до обновления или пока при нём ещё жива.
+        const old = `INSERT INTO "backup_last" ("at", "name", "ok") VALUES ('2026-12-01T03:00:00Z', 'old.dump', true)
+          ON CONFLICT ("single") DO UPDATE SET "at" = EXCLUDED."at", "name" = EXCLUDED."name", "ok" = true`;
+        await c.query(old);
+        const before = { name: 'old.dump', at: new Date('2026-12-01T03:00:00Z') };
+        expect(await backups.lastOk()).toMatchObject(before);
+        await c.query('DELETE FROM "backup_last"');
+        await c.query(old);
+        expect(await backups.okSince()).toEqual(before.at);
+        await backups.recordResult({ name: 'c.dump', sizeBytes: null, ok: false, error: 'нет места' }, { kind: 'system' });
+        expect(await backups.lastOk()).toMatchObject(before);
+        expect(await backups.okSince()).toEqual(before.at);
+        await backups.recordResult({ name: 'a.dump', sizeBytes: 1, ok: true }, { kind: 'system' });
+        // Место сменили: файл остался в прежнем.
+        await backups.saveTarget({ kind: 's3', endpoint: 'https://s3.example.com', bucket: 'b1', prefix: '', accessKeyId: 'AK', secretAccessKey: 'S' }, master);
+        expect(await backups.lastOk()).toMatchObject({ name: 'a.dump', sameTarget: false });
+      } finally {
+        await c.end();
+      }
+    });
   });
 
   it('место копий: только Мастер, секрет наружу не отдаётся, смена и итог — в журнале', async () => {

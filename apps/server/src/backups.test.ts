@@ -5,11 +5,11 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promis
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { KeysRestoreFailedError, RestoreRefusedError, type BackupLast, type BackupResult, type KeysSnapshot, type BackupTarget, type BackupTargetInput, type BackupTargetView, type Backups, type JobActor, type JobQueue, type JobSchedule } from '@system/db';
+import { KeysRestoreFailedError, RestoreRefusedError, type BackupLast, type BackupLastOk, type BackupResult, type KeysSnapshot, type BackupTarget, type BackupTargetInput, type BackupTargetView, type Backups, type JobActor, type JobQueue, type JobSchedule } from '@system/db';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHandler } from './app.js';
 import { TargetError, backupName, folderStore, keysSnapName, type BackupStore } from './backup-store.js';
-import { BACKUP_JOB, INVALID_REASON_CODES, KEYS_REASON_CODES, defineBackupJob, parseTarget, runBackup, scheduleBackups, type BackupDeps } from './backups.js';
+import { BACKUP_JOB, INVALID_REASON_CODES, KEYS_REASON_CODES, defineBackupJob, keptBackups, parseTarget, runBackup, scheduleBackups, type BackupDeps } from './backups.js';
 import { folderFileStore } from './file-store.js';
 import { EXIT, KEYS_STEP, main as restoreMain, parseArgs, resolveSource, restoreFiles, type RestoreSteps } from './restore.js';
 import { stubWhoAmI } from './whoami-stub.test.js';
@@ -22,12 +22,18 @@ function fakeBackups(): Backups & {
   results: { result: BackupResult; actor: JobActor }[];
   target: BackupTarget;
   lastValue: BackupLast | null;
+  days: number;
+  ok: BackupLastOk | null;
+  since: Date | null;
 } {
   const state = {
     saved: [] as BackupTargetInput[],
     results: [] as { result: BackupResult; actor: JobActor }[],
     target: { kind: 'server' } as BackupTarget,
     lastValue: null as BackupLast | null,
+    days: 10,
+    ok: null as BackupLastOk | null,
+    since: null as Date | null,
   };
   const view = (): BackupTargetView =>
     state.target.kind === 'server'
@@ -74,6 +80,17 @@ function fakeBackups(): Backups & {
     async dump(file: string) {
       await writeFile(file, 'dump-bytes');
     },
+    async viewKeepDays(viewer: { id: string }) {
+      if (viewer.id !== 'm1' && viewer.id !== 'keeper') throw Object.assign(new Error('x'), { code: 'BACKUPS_FORBIDDEN' });
+      return state.days;
+    },
+    async saveKeepDays(days: number) {
+      state.days = days;
+      return days;
+    },
+    keepDays: async () => state.days,
+    lastOk: async () => state.ok,
+    okSince: async () => state.since,
   });
 }
 
@@ -255,6 +272,138 @@ describe('адреса копий (Т11.03, Т01.11)', () => {
   });
 });
 
+describe('срок хранения копий (карточка 6.154; Т01.21)', () => {
+  const at = (iso: string): string => backupName(new Date(iso), SHA);
+  const now = new Date('2026-12-14T03:00:00Z');
+
+  it('старше срока — ни одной, кроме самой новой; в пределах срока — последняя каждого дня и десять самых новых', () => {
+    const days = Array.from({ length: 13 }, (_, i) => at(new Date(Date.UTC(2026, 11, 1 + i, 3)).toISOString()));
+    // Ровно десять суток — ещё в пределах срока.
+    expect([...keptBackups(days, 10, now)].sort()).toEqual(days.slice(3));
+    // Одни старые: остаётся последняя, иначе базу поднять не из чего.
+    expect([...keptBackups(days.slice(0, 3), 10, now)]).toEqual([days[2]]);
+    expect(keptBackups([], 10, now).size).toBe(0);
+    // Много ручных копий сегодня прошлые дни не вытесняют и сами не копятся.
+    const manual = Array.from({ length: 30 }, (_, i) => at(new Date(Date.UTC(2026, 11, 14, 1, i)).toISOString()));
+    const kept = keptBackups([...manual, ...days], 10, now);
+    expect(days.slice(3).every((n) => kept.has(n))).toBe(true);
+    expect(manual.filter((n) => kept.has(n))).toEqual(manual.slice(-10));
+    // Длинный срок: каждый день на месте, из двух копий дня — последняя.
+    const long = Array.from({ length: 60 }, (_, i) => at(new Date(Date.UTC(2026, 9, 16 + i, 2)).toISOString()));
+    const first = at('2026-10-20T01:00:00Z');
+    const all = keptBackups([first, ...long], 60, now);
+    expect(all.size).toBe(60);
+    expect(all.has(first)).toBe(false);
+  });
+
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'backup-keep-'));
+    return async () => rm(dir, { recursive: true, force: true });
+  });
+  const seed = async (...isos: string[]): Promise<void> => {
+    for (const iso of isos) await writeFile(join(dir, at(iso)), 'old');
+  };
+  const names = async (): Promise<string[]> => (await folderStore(dir).list()).map((b) => b.name).sort();
+  const told: [string, ...unknown[]][] = [];
+  const notify = {
+    backupMissing: async (...a: [string, Date]) => void told.push(['missing', ...a]),
+    backupStale: async (...a: [Date, number]) => void told.push(['stale', ...a]),
+  };
+  beforeEach(() => void told.splice(0));
+  const run = (backups: Backups, extra: Partial<BackupDeps> = {}): Promise<void> =>
+    runBackup({ backups, version: SHA, dir, now: () => now, notify, ...extra }, { actor: { kind: 'system' }, signal: new AbortController().signal });
+
+  it('новая копия не удалась: старше срока убраны и тогда, последняя удачная остаётся; копий нет дольше срока — Мастеру', async () => {
+    const backups = fakeBackups();
+    backups.dump = async () => Promise.reject(new Error('pg_dump: код 1'));
+    await seed('2026-11-20T03:00:00Z', '2026-11-21T03:00:00Z', '2026-11-22T03:00:00Z');
+    backups.since = new Date('2026-12-05T03:00:00Z');
+    await expect(run(backups)).rejects.toThrow('pg_dump');
+    expect(await names()).toEqual([at('2026-11-22T03:00:00Z')]);
+    expect(told).toEqual([]);
+    backups.since = new Date('2026-11-22T03:00:00Z');
+    await expect(run(backups)).rejects.toThrow('pg_dump');
+    expect(told).toEqual([['stale', backups.since, 10]]);
+    expect(await names()).toEqual([at('2026-11-22T03:00:00Z')]);
+  });
+
+  it('срок не прочитан — не удалено ничего', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const backups = fakeBackups();
+      backups.keepDays = async () => Promise.reject(new Error('база не ответила'));
+      await seed('2026-11-20T03:00:00Z', '2026-11-21T03:00:00Z');
+      await run(backups);
+      expect(await names()).toHaveLength(3);
+      expect(backups.results[0]?.result).toMatchObject({ ok: true, cleanupErrorCode: 'failed' });
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('последняя копия пропала из своего места — Мастеру; место сменили, есть новее, копий не было — молчим', async () => {
+    const last = { name: at('2026-12-13T03:00:00Z'), at: new Date('2026-12-13T03:00:10Z'), sameTarget: true };
+    const backups = fakeBackups();
+    await run(backups);
+    expect(told).toEqual([]);
+    await rm(join(dir, at(now.toISOString())));
+    await seed('2026-12-12T03:00:00Z');
+    backups.ok = { ...last, sameTarget: false };
+    await run(backups);
+    expect(told).toEqual([]);
+    await rm(join(dir, at(now.toISOString())));
+    backups.ok = last;
+    await run(backups);
+    expect(told).toEqual([['missing', last.name, last.at]]);
+    // Сейчас на месте копия новее записанной: базу подняли из копии.
+    await run(backups);
+    expect(told).toHaveLength(1);
+  });
+
+  it('место не ответило на проверку пропажи — копия всё равно снимается', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const backups = fakeBackups();
+      backups.lastOk = async () => Promise.reject(new Error('обрыв'));
+      await run(backups);
+      expect(backups.results[0]?.result.ok).toBe(true);
+      expect(told).toEqual([]);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('адрес: Мастер и человек с правом видят и меняют срок, остальным 403; вне пределов — 400 days-invalid', async () => {
+    const backups = fakeBackups();
+    const queue = { define: () => undefined, start: async () => undefined, stop: async () => undefined, enqueue: async () => 'j', schedule: async () => undefined, list: async () => [] } as JobQueue;
+    const server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, jobs: queue, backups: { backups, version: SHA, dir } }));
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/system/backups/keep`;
+    const call = (who: string, init: RequestInit = {}): Promise<Response> =>
+      fetch(url, { ...init, headers: { cookie: `system-stub-user=${who}`, 'content-type': 'application/json', origin: new URL(url).origin } });
+    const put = (who: string, days: unknown): Promise<Response> => call(who, { method: 'PUT', body: JSON.stringify({ days }) });
+    try {
+      expect((await call('nobody:x')).status).toBe(401);
+      expect((await call('employee:u1')).status).toBe(403);
+      expect((await put('employee:u1', 5)).status).toBe(403);
+      // Право проверяется раньше значения.
+      expect((await put('employee:u1', 'x')).status).toBe(403);
+      expect(await (await call('master:m1')).json()).toEqual({ days: 10, min: 1, max: 365 });
+      expect(await (await put('employee:keeper', 14)).json()).toEqual({ days: 14, min: 1, max: 365 });
+      for (const bad of [0, 366, 1.5, '10', null, undefined]) {
+        const res = await put('master:m1', bad);
+        expect(res.status, String(bad)).toBe(400);
+        expect(await res.json(), String(bad)).toMatchObject({ error: 'invalid', reasonCode: 'days-invalid' });
+      }
+      expect(backups.days).toBe(14);
+      expect((await call('master:m1', { method: 'DELETE' })).status).toBe(405);
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+});
+
 describe('parseTarget', () => {
   it('префикс по умолчанию пустой, адрес без хвостового слеша', () => {
     expect(parseTarget({ kind: 's3', endpoint: 'https://s3.example.com//', bucket: 'b.k-1', accessKeyId: ' A ', secretAccessKey: 'S' })).toEqual({
@@ -276,8 +425,9 @@ describe('задание backup.run (Т01.12)', () => {
   });
   const signal = new AbortController().signal;
 
-  it('копия ложится в папку под своим именем; хранятся последние 10, старые удаляются после успешной новой', async () => {
+  it('копия ложится в папку под своим именем; хранятся копии за срок, старше — удаляются', async () => {
     const backups = fakeBackups();
+    backups.days = 11;
     const store = folderStore(dir);
     const src = join(dir, '..', `seed-${Date.now()}`);
     await writeFile(src, 'old');
@@ -294,16 +444,17 @@ describe('задание backup.run (Т01.12)', () => {
     expect((await readdir(dir)).filter((n) => n.startsWith('.'))).toEqual([]);
   });
 
-  it('неудача: в журнал с причиной, старые копии не трогаются, ошибка уходит в очередь (повтор)', async () => {
+  it('неудача: в журнал с причиной, копии в пределах срока не трогаются, ошибка уходит в очередь (повтор)', async () => {
     const backups = fakeBackups();
     const store = folderStore(dir);
     const src = join(dir, '..', `seed2-${Date.now()}`);
     await writeFile(src, 'old');
     for (let i = 0; i < 12; i++) await store.put(backupName(new Date(Date.UTC(2026, 10, 1 + i, 3)), SHA), src);
     await rm(src);
+    backups.days = 12;
     const broken: BackupStore = { ...store, put: async () => Promise.reject(new TargetError('storage-refused', 'копия не записана: хранилище ответило', '507')) };
     await expect(
-      runBackup({ backups, version: SHA, dir, storeFor: () => broken }, { actor: { kind: 'person', id: 'm1', email: 'm@example.com' }, signal }),
+      runBackup({ backups, version: SHA, dir, now: () => new Date('2026-11-12T04:00:00Z'), storeFor: () => broken }, { actor: { kind: 'person', id: 'm1', email: 'm@example.com' }, signal }),
     ).rejects.toThrow(/507/);
     expect(backups.results[0]?.result).toMatchObject({
       ok: false,
@@ -486,8 +637,9 @@ describe('снимок хранилища ключей рядом с копие�
     }
   });
 
-  it('пара — одна копия: хранятся 10 пар, снимок удаляется со своей копией, снимок без копии — тоже', async () => {
+  it('пара — одна копия: пара хранится за срок, снимок удаляется со своей копией, снимок без копии — тоже', async () => {
     const backups = fakeBackups();
+    backups.days = 18;
     const store = folderStore(dir);
     const src = join(dir, '..', `seed-keys-${Date.now()}`);
     await writeFile(src, 'old');
@@ -724,11 +876,12 @@ describe('файлы людей в копии (карточка 5.2)', () => {
   const run = (backups: ReturnType<typeof fakeBackups>, extra: Partial<BackupDeps>, at = now) =>
     runBackup({ backups, version: SHA, dir, now: () => at, ...extra }, { actor: { kind: 'system' }, signal });
 
-  it('уборка и ротация копий файлы не трогают: 12 копий подряд, остаются 10, файл на месте', async () => {
+  it('уборка и ротация копий файлы не трогают: 12 копий подряд, остаются 10 за срок, файл на месте', async () => {
     const store = folderFileStore(join(dir, 'files'));
     const id = randomUUID();
     await store.put(id, one('байты'));
     const backups = fakeBackups();
+    backups.days = 9;
     for (let i = 0; i < 12; i++) await run(backups, { files: { ids: async () => [id], store } }, new Date(Date.UTC(2026, 11, 1 + i, 3)));
     expect((await folderStore(dir).list()).length).toBe(10);
     expect((await readFile(store.pathOf(id))).toString()).toBe('байты');

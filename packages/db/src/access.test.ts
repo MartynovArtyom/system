@@ -12,6 +12,7 @@ const access = (over: Partial<Access> = {}): Access => ({
   assignCategories: false,
   createSkills: true,
   grantAccess: false,
+  backupKeep: false,
   upload: [],
   ...over,
 });

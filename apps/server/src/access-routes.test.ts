@@ -153,10 +153,11 @@ describe('адреса ролей и категорий', () => {
   it('роль с правом задавать доступ видит плитку «Система», но остальной раздел ей закрыт; без права плитки нет (Т11.16–Т11.18)', async () => {
     await close();
     let grantAccess = true;
+    let backupKeep = false;
     server = createServer(
       createHandler(SHA, async () => true, createRoutes({ auth, people: {} as People, webRoot: '/nonexistent', things: things.seam, roles: roles.seam }), {
         whoAmI: async () => ({ id: USER_ID, role: 'employee' }),
-        rightsOf: async () => ({ roleId: OTHER, createCategories: false, assignCategories: false, grantAccess, createSkills: true, upload: [] }),
+        rightsOf: async () => ({ roleId: OTHER, createCategories: false, assignCategories: false, grantAccess, createSkills: true, backupKeep, upload: [] }),
       }),
     );
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -168,7 +169,7 @@ describe('адреса ролей и категорий', () => {
       canOpenSystem: false,
       language: 'en',
       roleId: OTHER,
-      rights: { createCategories: false, assignCategories: false, grantAccess: true, createSkills: true, upload: [] },
+      rights: { createCategories: false, assignCategories: false, grantAccess: true, createSkills: true, backupKeep: false, upload: [] },
     });
     for (const path of ['/api/appearance', '/api/system/jobs', '/api/system/backups', '/api/system/backups/target', '/api/system/personal-key', '/api/system/login-settings', '/api/people']) {
       expect((await call('GET', path)).status, path).toBe(403);
@@ -179,6 +180,10 @@ describe('адреса ролей и категорий', () => {
     expect(await tiles()).toEqual(['system', 'cabinet', 'knowledge']);
     grantAccess = false;
     expect(await tiles()).toEqual(['cabinet', 'knowledge']);
+    // Права от роли до плитки доходят и у срока хранения копий (Т01.21); остальной раздел по-прежнему закрыт.
+    backupKeep = true;
+    expect(await tiles()).toEqual(['system', 'cabinet', 'knowledge']);
+    expect((await call('GET', '/api/system/backups')).status).toBe(403);
   });
 
   it('без шва — 503', async () => {

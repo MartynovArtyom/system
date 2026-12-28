@@ -5,8 +5,9 @@
 import { spawn } from 'node:child_process';
 import pg from 'pg';
 import type { DatabaseConfig } from './config.js';
+import { loadAccess } from './access.js';
 import { toPoolConfig } from './config.js';
-import type { FieldChange, Journal, JournalActor, JournalRecord } from './journal.js';
+import { isUuid, type FieldChange, type Journal, type JournalActor, type JournalRecord } from './journal.js';
 import type { JobActor } from './queue.js';
 
 /** Имя секрета ключа S3 в system_secret (до карточки 2.4 секреты установки живут там). */
@@ -25,8 +26,22 @@ export interface PgTools {
 }
 export const PG_TOOLS: PgTools = { pgDump: 'pg_dump', pgRestore: 'pg_restore' };
 
-/** Сколько копий хранить: старые удаляются после успешной новой. */
-export const BACKUP_KEEP = 10;
+/** Срок хранения копий в днях (карточка 6.154; Т01.21): его задаёт Мастер или роль с правом, иначе — по умолчанию. */
+export const BACKUP_KEEP_DAYS = { default: 10, min: 1, max: 365 } as const;
+/** Сколько самых новых копий остаётся в пределах срока сверх последней каждого дня. */
+export const BACKUP_KEEP_NEWEST = 10;
+
+// Удачная последняя строка сама и есть последняя удачная: её могла записать версия, которая столбцов ok_* не знает.
+const OK_NAME = `CASE WHEN "backup_last"."ok" THEN "backup_last"."name" ELSE "backup_last"."ok_name" END`;
+const OK_AT = `CASE WHEN "backup_last"."ok" THEN "backup_last"."at" ELSE "backup_last"."ok_at" END`;
+
+/** Последняя удачная копия. */
+export interface BackupLastOk {
+  readonly name: string;
+  readonly at: Date;
+  /** Место копий после неё не меняли: файл должен лежать там, куда смотрит Система. */
+  readonly sameTarget: boolean;
+}
 
 /** Место копий, как его видит человек: секрет — только признак «задан». */
 export type BackupTargetView =
@@ -129,6 +144,16 @@ export interface Backups {
    * (settings.changed, setting backup-target) до фиксации; секрет — только «задан / заменён».
    */
   saveTarget(input: BackupTargetInput, by: JournalActor): Promise<BackupTargetView>;
+  /** Срок хранения копий: Мастер и роль с правом менять его. */
+  viewKeepDays(viewer: { id: string }): Promise<number>;
+  /** Сохранить срок (целое в пределах BACKUP_KEEP_DAYS); смена — в журнал до фиксации. */
+  saveKeepDays(days: number, by: JournalActor): Promise<number>;
+  /** Действующий срок. Только для сервера: уборка копий и предупреждения об удалении. */
+  keepDays(): Promise<number>;
+  /** Последняя удачная копия; не было — null. Только для сервера. */
+  lastOk(): Promise<BackupLastOk | null>;
+  /** С какого времени копий нет: последняя удачная, а без неё — установка Системы. Только для сервера. */
+  okSince(): Promise<Date | null>;
   /** Записать итог копии: backup.completed или backup.failed (с причиной) в журнал, затем последний итог. */
   recordResult(result: BackupResult, actor: JobActor): Promise<void>;
   /** Снять копию основной базы в файл (pg_dump, пользовательский формат). Журнала в ней нет: он в другой базе. */
@@ -179,6 +204,15 @@ export function createBackups(
 ): Backups {
   async function requireMaster(viewer: { id: string }): Promise<void> {
     if (!(await isMaster(viewer))) throw new BackupsForbiddenError();
+  }
+
+  async function requireKeepRight(q: pg.Pool | pg.PoolClient, viewer: { id: string }): Promise<void> {
+    if (!isUuid(viewer.id) || !(await loadAccess(q, viewer.id)).backupKeep) throw new BackupsForbiddenError();
+  }
+
+  async function readKeepDays(q: pg.Pool | pg.PoolClient): Promise<number> {
+    const r = await q.query<{ days: number }>('SELECT "days" FROM "backup_keep"');
+    return r.rows[0]?.days ?? BACKUP_KEEP_DAYS.default;
   }
 
   async function readTarget(q: pg.Pool | pg.PoolClient, lock = false): Promise<TargetRow | null> {
@@ -306,6 +340,58 @@ export function createBackups(
       }
     },
 
+    async viewKeepDays(viewer) {
+      await requireKeepRight(pool, viewer);
+      return readKeepDays(pool);
+    },
+
+    async saveKeepDays(days, by) {
+      if (!Number.isInteger(days) || days < BACKUP_KEEP_DAYS.min || days > BACKUP_KEEP_DAYS.max) throw new Error('копии: срок вне пределов');
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await requireKeepRight(client, by);
+        // Строки может ещё не быть, поэтому замок — на таблицу: «было» в журнале не расходится с соседней сменой.
+        await client.query('LOCK TABLE "backup_keep" IN SHARE ROW EXCLUSIVE MODE');
+        const before = await readKeepDays(client);
+        if (before !== days) {
+          await client.query(
+            `INSERT INTO "backup_keep" ("days") VALUES ($1) ON CONFLICT ("single") DO UPDATE SET "days" = EXCLUDED."days", "updated_at" = now()`,
+            [days],
+          );
+          await journal.record({
+            action: 'settings.changed',
+            person: { id: by.id, label: by.email },
+            object: { type: 'setting', id: 'backup-keep' },
+            change: { 'backup-days': { before, after: days } },
+          });
+        }
+        await client.query('COMMIT');
+        return days;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+
+    keepDays: () => readKeepDays(pool),
+
+    async lastOk() {
+      const r = await pool.query<{ name: string; at: Date; same: boolean }>(
+        `SELECT "name", "at", NOT EXISTS (SELECT 1 FROM "backup_target" t WHERE t."updated_at" >= l."at") AS "same"
+         FROM (SELECT ${OK_NAME} AS "name", ${OK_AT} AS "at" FROM "backup_last") l WHERE "name" IS NOT NULL AND "at" IS NOT NULL`,
+      );
+      const row = r.rows[0];
+      return row ? { name: row.name, at: row.at, sameTarget: row.same } : null;
+    },
+
+    async okSince() {
+      const r = await pool.query<{ at: Date | null }>(`SELECT coalesce((SELECT ${OK_AT} FROM "backup_last"), (SELECT "installedAt" FROM "installation")) AS "at"`);
+      return r.rows[0]?.at ?? null;
+    },
+
     async recordResult(result, actor) {
       const change: Record<string, FieldChange> = { 'backup-name': { after: result.name } };
       if (result.sizeBytes !== null) change['backup-size'] = { after: result.sizeBytes };
@@ -336,14 +422,15 @@ export function createBackups(
       const filesReason = result.files?.state === 'skipped' ? cut(result.files.reason ?? 'unavailable', 64) : null;
       await pool.query(
         `INSERT INTO "backup_last" ("at", "name", "size_bytes", "ok", "error", "cleanup_error", "error_code", "error_detail", "cleanup_error_code", "cleanup_error_detail",
-           "keys_state", "keys_reason", "files_state", "files_reason")
-         VALUES (now(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+           "keys_state", "keys_reason", "files_state", "files_reason", "ok_name", "ok_at")
+         VALUES (now(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, CASE WHEN $3::boolean THEN $1 END, CASE WHEN $3::boolean THEN now() END)
          ON CONFLICT ("single") DO UPDATE SET "at" = now(), "name" = EXCLUDED."name", "size_bytes" = EXCLUDED."size_bytes",
            "ok" = EXCLUDED."ok", "error" = EXCLUDED."error", "cleanup_error" = EXCLUDED."cleanup_error",
            "error_code" = EXCLUDED."error_code", "error_detail" = EXCLUDED."error_detail",
            "cleanup_error_code" = EXCLUDED."cleanup_error_code", "cleanup_error_detail" = EXCLUDED."cleanup_error_detail",
            "keys_state" = EXCLUDED."keys_state", "keys_reason" = EXCLUDED."keys_reason",
-           "files_state" = EXCLUDED."files_state", "files_reason" = EXCLUDED."files_reason"`,
+           "files_state" = EXCLUDED."files_state", "files_reason" = EXCLUDED."files_reason",
+           "ok_name" = coalesce(EXCLUDED."ok_name", ${OK_NAME}), "ok_at" = coalesce(EXCLUDED."ok_at", ${OK_AT})`,
         [
           result.name,
           result.sizeBytes,

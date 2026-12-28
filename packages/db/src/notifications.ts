@@ -33,6 +33,8 @@ export const SYSTEM_EVENTS = [
   'access.denied',
   'category.proposed',
   'skill.updated',
+  'backup.missing',
+  'backup.stale',
 ] as const;
 export type SystemEventCode = (typeof SYSTEM_EVENTS)[number];
 /** Ответ агента уведомлений на сообщение человека: модель здесь не отвечает. */
@@ -112,6 +114,10 @@ export interface Notifications {
    * сутки (UTC) на человека. since — с какого времени.
    */
   checkUnavailable(reason: 'check' | 'signatures', since: Date): Promise<void>;
+  /** Файла последней удачной копии нет в месте копий (карточка 6.154) — только Мастеру, один раз на копию. at — когда её сняли. */
+  backupMissing(name: string, at: Date): Promise<void>;
+  /** Копии не снимаются дольше срока хранения (карточка 6.154) — только Мастеру, не чаще раза в сутки (UTC). since — с какого времени. */
+  backupStale(since: Date, days: number): Promise<void>;
 }
 
 type Q = pg.Pool | pg.PoolClient;
@@ -253,6 +259,14 @@ export function createNotifications(pool: pg.Pool, journal: Journal, keys?: Pers
     LEFT JOIN "chat_read" r ON r."chatId" = n."chatId" AND r."personId" = n."recipientId"`;
   const READ = `(m."seq" <= coalesce(r."seq", 0))`;
   const AT = `to_char(n."createdAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+
+  /** Уведомление только Мастеру, один раз на ключ. */
+  async function toMaster(code: SystemEventCode, params: { readonly [key: string]: JsonValue }, key: string): Promise<void> {
+    await transaction(pool, async (client) => {
+      const r = await client.query<{ id: string; email: string }>('SELECT u."id", u."email" FROM "installation" i JOIN "user" u ON u."id" = i."masterUserId"');
+      for (const master of r.rows) await notifySystem(client, journal, master, code, params, { key, within: 'ever' });
+    });
+  }
 
   /** Названия личных чатов человека; заперто или недоступно — null (список есть и тогда). */
   async function titles(ownerId: string, sealed: readonly Buffer[]): Promise<unknown[] | null> {
@@ -439,12 +453,15 @@ export function createNotifications(pool: pg.Pool, journal: Journal, keys?: Pers
 
     async spendUnrecorded(since, requests, recorded) {
       const day = new Date().toISOString().slice(0, 10);
-      await transaction(pool, async (client) => {
-        const r = await client.query<{ id: string; email: string }>('SELECT u."id", u."email" FROM "installation" i JOIN "user" u ON u."id" = i."masterUserId"');
-        for (const master of r.rows) {
-          await notifySystem(client, journal, master, 'llm-spend.unrecorded', { since: since.toISOString(), requests, recorded }, { key: `llm-spend-unrecorded:${day}`, within: 'ever' });
-        }
-      });
+      await toMaster('llm-spend.unrecorded', { since: since.toISOString(), requests, recorded }, `llm-spend-unrecorded:${day}`);
+    },
+
+    async backupMissing(name, at) {
+      await toMaster('backup.missing', { name, at: at.toISOString() }, `backup-missing:${name}`);
+    },
+
+    async backupStale(since, days) {
+      await toMaster('backup.stale', { since: since.toISOString(), days }, `backup-stale:${new Date().toISOString().slice(0, 10)}`);
     },
 
     async signInLimit(kind, email) {

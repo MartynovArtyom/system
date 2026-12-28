@@ -1,12 +1,13 @@
 // Резервные копии (карточка 2.5; Т01.11, Т01.12, Т13.19): адреса для Мастера и задание очереди backup.run.
 // База и журнал — в @system/db (шов): место копий, итог, pg_dump. Здесь — HTTP, проверка ввода, пробная запись
-// и сама копия: снять во временный файл, положить в место, оставить последние BACKUP_KEEP.
+// и сама копия: снять во временный файл, положить в место, убрать старше срока хранения (keptBackups).
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  BACKUP_KEEP,
+  BACKUP_KEEP_DAYS,
+  BACKUP_KEEP_NEWEST,
   BACKUP_SCHEDULE_UTC,
   type BackupLast,
   type BackupTarget,
@@ -15,6 +16,7 @@ import {
   type Backups,
   type JobQueue,
   type JobRun,
+  type Notifications,
   type KeysSkipReason,
   type PersonalKeys,
 } from '@system/db';
@@ -26,12 +28,13 @@ import { HttpError, readJson } from './http.js';
 export const BACKUPS_API = '/api/system/backups';
 export const BACKUP_TARGET_API = '/api/system/backups/target';
 export const BACKUP_RUN_API = '/api/system/backups/run';
+export const BACKUP_KEEP_API = '/api/system/backups/keep';
 
 /** Задание очереди: снять копию (по расписанию — Система, по кнопке — человек). */
 export const BACKUP_JOB = 'backup.run';
 
 export function isBackupsPath(path: string): boolean {
-  return path === BACKUPS_API || path === BACKUP_TARGET_API || path === BACKUP_RUN_API;
+  return path === BACKUPS_API || path === BACKUP_TARGET_API || path === BACKUP_RUN_API || path === BACKUP_KEEP_API;
 }
 
 export interface BackupDeps {
@@ -43,6 +46,8 @@ export interface BackupDeps {
   /** Место по описанию (для тестов — подмена). */
   readonly storeFor?: (target: BackupTarget, dir: string) => BackupStore;
   readonly now?: () => Date;
+  /** Кому сказать, что копия пропала или копии не снимаются (карточка 6.154): Мастеру, уведомлением. */
+  readonly notify?: Pick<Notifications, 'backupMissing' | 'backupStale'>;
   /** Хранилище ключей личного (карточка 2.13): снимок кладётся рядом с копией. Нет хранилища — снимка нет (none). */
   readonly keys?: Pick<PersonalKeys, 'snapshot'>;
   /** Файлы людей (карточка 5.2): досылаются в место копий после копии базы. Нет — в итоге поля files нет. */
@@ -156,24 +161,76 @@ function reasonOf(err: unknown, fallback: 'dump-failed' | 'failed', aborted: boo
 
 const storeOf = (deps: BackupDeps, target: BackupTarget): BackupStore => (deps.storeFor ?? storeFor)(target, deps.dir);
 
+const DAY_MS = 86_400_000;
+
+/** Когда снята копия — из её имени. */
+const takenAt = (name: string): number => Date.parse(name.replace(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z.*$/, '$1-$2-$3T$4:$5:$6Z'));
+
 /**
- * Снять копию и положить её в место; после успеха удалить всё старше последних BACKUP_KEEP.
+ * Какие копии остаются (карточка 6.154; Т01.21). Старше срока — ни одна, кроме самой новой: без неё базу было бы не из
+ * чего поднять. В пределах срока — последняя каждого дня (UTC) и BACKUP_KEEP_NEWEST самых новых: много ручных копий за
+ * день не вытесняют прошлые дни и не забивают диск.
+ */
+export function keptBackups(names: readonly string[], days: number, now: Date): Set<string> {
+  const dumps = names.filter((n) => BACKUP_NAME.test(n)).sort();
+  const fresh = dumps.filter((n) => takenAt(n) >= now.getTime() - days * DAY_MS);
+  const lastOfDay = new Map(fresh.map((n) => [n.slice(0, 8), n]));
+  return new Set([...dumps.slice(-1), ...lastOfDay.values(), ...fresh.slice(-BACKUP_KEEP_NEWEST)]);
+}
+
+/** Убрать лишние копии. Пара «копия + снимок ключей» — одна копия (#154 п. 2): снимок без копии удаляется тоже. */
+async function removeOld(deps: BackupDeps, store: BackupStore, now: Date, signal: AbortSignal): Promise<void> {
+  const days = await deps.backups.keepDays();
+  const stored = (await store.list(signal)).map((b) => b.name).sort();
+  const keep = keptBackups(stored, days, now);
+  for (const dump of stored.filter((n) => BACKUP_NAME.test(n) && !keep.has(n))) await store.remove(dump, signal);
+  for (const snap of stored.filter((n) => KEYS_SNAP_NAME.test(n) && !keep.has(n.replace(/\.keys\.snap$/, '.dump')))) await store.remove(snap, signal);
+}
+
+/**
+ * Файл последней удачной копии пропал из своего места — сказать Мастеру. Место сменили — файл остался в прежнем. Есть копия
+ * новее — базу подняли из копии, и запись о последней устарела. Проверка копию не держит: её сбой — только в лог.
+ */
+async function noticeMissing(deps: BackupDeps, store: BackupStore, signal: AbortSignal): Promise<void> {
+  if (!deps.notify) return;
+  try {
+    const last = await deps.backups.lastOk();
+    if (!last?.sameTarget) return;
+    const stored = (await store.list(signal)).map((b) => b.name).filter((n) => BACKUP_NAME.test(n));
+    if (stored.every((n) => n < last.name)) await deps.notify.backupMissing(last.name, last.at);
+  } catch (err) {
+    console.error(`копии: на месте ли последняя копия, не проверено: ${messageOf(err)}`);
+  }
+}
+
+/** Копий нет дольше срока хранения — сказать Мастеру (прежняя последняя при этом остаётся). */
+async function noticeStale(deps: BackupDeps, now: Date): Promise<void> {
+  if (!deps.notify) return;
+  const days = await deps.backups.keepDays();
+  const since = await deps.backups.okSince();
+  if (since !== null && now.getTime() - since.getTime() > days * DAY_MS) await deps.notify.backupStale(since, days);
+}
+
+/**
+ * Снять копию и положить её в место, затем убрать лишние (keptBackups) — и тогда, когда новая не удалась.
  * Копия записана — значит удалась: сбой очистки старых не делает её неудачной и не ставит повтор,
  * его причина идёт в журнал (cleanup-error) и в лог. Неудача записи — backup.failed и повтор очередью.
  */
 export async function runBackup(deps: BackupDeps, run: Pick<JobRun, 'actor' | 'signal'>): Promise<void> {
-  const name = backupName((deps.now ?? (() => new Date()))(), deps.version);
+  const now = (deps.now ?? (() => new Date()))();
+  const name = backupName(now, deps.version);
   const work = await mkdtemp(join(tmpdir(), 'system-backup-'));
   try {
     const file = join(work, name);
     let sizeBytes: number | null = null;
-    let store: BackupStore;
+    let store: BackupStore | undefined;
     let dumped = false;
     try {
+      store = storeOf(deps, await deps.backups.loadTarget());
+      await noticeMissing(deps, store, run.signal);
       await deps.backups.dump(file, run.signal);
       dumped = true;
       sizeBytes = (await stat(file)).size;
-      store = storeOf(deps, await deps.backups.loadTarget());
       await store.put(name, file, run.signal);
     } catch (err) {
       const why = reasonOf(err, dumped ? 'failed' : 'dump-failed', run.signal.aborted);
@@ -182,21 +239,17 @@ export async function runBackup(deps: BackupDeps, run: Pick<JobRun, 'actor' | 's
       await deps.backups.recordResult(result, run.actor).catch((recordErr: unknown) => {
         console.error(`копии: итог неудачи не записан: ${recordErr instanceof Error ? recordErr.message : String(recordErr)}`);
       });
+      if (!run.signal.aborted) {
+        if (store) await removeOld(deps, store, now, run.signal).catch((e: unknown) => console.error(`копии: старые не удалены: ${messageOf(e)}`));
+        await noticeStale(deps, now).catch((e: unknown) => console.error(`копии: уведомление о том, что копий нет, не записано: ${messageOf(e)}`));
+      }
       throw err;
     }
     const keys = await putKeysSnapshot(deps, store, name, work, run.signal);
     const files = deps.files ? await putFiles(deps.files, store, name, run.signal) : undefined;
     let cleanup: Reason | undefined;
     try {
-      // Пара «копия + снимок ключей» — одна копия (#154 п. 2): хранятся последние BACKUP_KEEP копий, снимок удаляется
-      // вместе со своей копией; снимок без копии (осиротевший после сбоя) удаляется тоже.
-      const stored = (await store.list(run.signal)).map((b) => b.name).sort();
-      const dumps = stored.filter((n) => BACKUP_NAME.test(n));
-      const keep = new Set([...dumps.slice(Math.max(0, dumps.length - BACKUP_KEEP)), name]);
-      for (const dump of dumps.filter((n) => !keep.has(n))) await store.remove(dump, run.signal);
-      for (const snap of stored.filter((n) => KEYS_SNAP_NAME.test(n) && !keep.has(n.replace(/\.keys\.snap$/, '.dump')))) {
-        await store.remove(snap, run.signal);
-      }
+      await removeOld(deps, store, now, run.signal);
     } catch (err) {
       cleanup = reasonOf(err, 'failed', run.signal.aborted);
       console.error(`копии: копия ${name} записана, старые не удалены: ${cleanup.reason}`);
@@ -287,6 +340,15 @@ export function parseTarget(body: unknown): BackupTargetInput {
   };
 }
 
+/** Срок хранения копий: целое число дней в пределах BACKUP_KEEP_DAYS; иначе 400. */
+export function parseKeepDays(body: unknown): number {
+  const days = (body as { days?: unknown } | null)?.days;
+  if (typeof days === 'number' && Number.isInteger(days) && days >= BACKUP_KEEP_DAYS.min && days <= BACKUP_KEEP_DAYS.max) return days;
+  throw new HttpError(400, { error: 'invalid', reasonCode: 'days-invalid', reason: `days: целое от ${BACKUP_KEEP_DAYS.min} до ${BACKUP_KEEP_DAYS.max}` });
+}
+
+const keepView = (days: number): Record<string, number> => ({ days, min: BACKUP_KEEP_DAYS.min, max: BACKUP_KEEP_DAYS.max });
+
 const codeOf = (err: unknown): unknown => (err as { code?: unknown } | null)?.code;
 
 export async function handleBackups(
@@ -301,14 +363,23 @@ export async function handleBackups(
   const head = method === 'HEAD';
   const user = await whoAmI(req);
   if (!user) return send(res, 401, { error: 'not-signed-in' }, head);
-  // Право — у Мастера (Т11.03); ядро проверяет его ещё раз (Backups.viewTarget / saveTarget).
-  if (!canOpenSystem(user)) return send(res, 403, { error: 'forbidden' }, head);
+  // Право — у Мастера (Т11.03); ядро проверяет его ещё раз (Backups.viewTarget / saveTarget). Срок хранения меняет и роль
+  // с этим правом (Т01.21): её узнаёт только ядро.
+  if (path !== BACKUP_KEEP_API && !canOpenSystem(user)) return send(res, 403, { error: 'forbidden' }, head);
   if (!deps || !queue) return send(res, 503, { error: 'backups-unavailable' }, head);
   const viewer = { id: user.id };
   try {
     if (path === BACKUPS_API) {
       if (method !== 'GET' && !head) return send(res, 405, { error: 'method' }, false, { Allow: 'GET, HEAD' });
       return send(res, 200, stateView(await deps.backups.viewTarget(viewer), await deps.backups.last(viewer)), head);
+    }
+    if (path === BACKUP_KEEP_API) {
+      if (method === 'GET' || head) return send(res, 200, keepView(await deps.backups.viewKeepDays(viewer)), head);
+      if (method !== 'PUT') return send(res, 405, { error: 'method' }, false, { Allow: 'GET, HEAD, PUT' });
+      // Сначала право: человеку без него о сроке не отвечаем ничего.
+      await deps.backups.viewKeepDays(viewer);
+      const days = parseKeepDays(await readJson(req));
+      return send(res, 200, keepView(await deps.backups.saveKeepDays(days, { id: user.id, email: user.email ?? user.id })));
     }
     if (path === BACKUP_TARGET_API) {
       if (method !== 'PUT') return send(res, 405, { error: 'method' }, head, { Allow: 'PUT' });

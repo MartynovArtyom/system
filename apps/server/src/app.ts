@@ -703,6 +703,7 @@ export async function startServer(
     dir: env['SYSTEM_BACKUP_DIR']?.trim() || DEFAULT_BACKUP_DIR,
     ...(personalKeys ? { keys: personalKeys } : {}),
     files: { ids: () => fileSeam.backupIds(), store: fileStore },
+    notify: events,
   };
   defineBackupJob(jobs, backups);
   // Пересказ прежних чатов (карточка 3.25): чат собирается ниже, поэтому задания берутся после него.

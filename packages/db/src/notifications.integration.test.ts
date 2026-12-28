@@ -522,6 +522,31 @@ describe.skipIf(url === '')('уведомления на настоящем Post
       }
     });
 
+    it('копия пропала — один раз на копию; копии не снимаются — раз в сутки; только Мастеру (6.154)', async () => {
+      const guard = await person();
+      const role = await admin.query<{ id: string }>('INSERT INTO "role" ("name", "securityNotices", "canSetBackupKeep") VALUES ($1, true, true) RETURNING "id"', [`Роль ${guard.email}`]);
+      await admin.query('INSERT INTO "person_role" ("userId", "roleId") VALUES ($1, $2)', [guard.id, role.rows[0]?.id]);
+      await notes.ensure(guard);
+      const at = new Date('2026-12-20T03:00:00Z');
+      const told = async (code: string) => (await events(master)).filter((e) => e.code === code).map((e) => e.params);
+      try {
+        await notes.backupMissing('a.dump', at);
+        await notes.backupMissing('a.dump', at);
+        expect(await told('backup.missing')).toEqual([{ name: 'a.dump', at: at.toISOString() }]);
+        await notes.backupMissing('b.dump', at);
+        expect(await told('backup.missing')).toHaveLength(2);
+        await notes.backupStale(at, 10);
+        await notes.backupStale(at, 10);
+        expect(await told('backup.stale')).toEqual([{ since: at.toISOString(), days: 10 }]);
+        await admin.query(`UPDATE "notification" SET "dedupeKey" = 'backup-stale:2000-01-01' WHERE "dedupeKey" LIKE 'backup-stale:%'`);
+        await notes.backupStale(at, 10);
+        expect(await told('backup.stale')).toHaveLength(2);
+        expect(await events(guard)).toEqual([]);
+      } finally {
+        await admin.query('DELETE FROM "person_role" WHERE "userId" = $1', [guard.id]);
+      }
+    });
+
     it('само уведомление и «прочитано» в журнал не пишутся', async () => {
       const anna = await person();
       const boris = await person();
