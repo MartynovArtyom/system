@@ -72,6 +72,7 @@ import type { WhoAmI } from './auth.js';
 import { ChatNews, parseMark, shutPrint } from './chat-news.js';
 import { UPLOAD_LIMITS, type ChatFiles, type OutwardState } from './files.js';
 import { checkMaterial, retoldRanges, taskRanges, usedIn, withTasks, type CheckMaterial } from './closed-check.js';
+import { quotesSkill } from './closed-text.js';
 import { HttpError, readJson, seamThrown, sendJson } from './http.js';
 import { limitJson, type LlmService } from './llm-connections.js';
 import {
@@ -1423,12 +1424,25 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     return new Set(inChat().map((run) => run.messageId));
   }
 
-  /** Сверить законченный ответ с закрытым (Т05.46). Не вышло — отметка «сверяется» остаётся, и читателям без прав ответ закрыт. */
+  /** Сверить законченный ответ с закрытым (Т05.46) и с текстом скиллов: полученных моделью сейчас и процитированных раньше (Т05.41). Не вышло — отметка «сверяется» остаётся, и читателям без прав ответ закрыт. */
   async function checkClosed(run: Run): Promise<void> {
     const material = run.closedCheck;
-    if (material === undefined || !options.memory) return;
+    if (!options.memory) return;
     try {
-      if (!(await options.memory.endCheck(run.owner, run.messageId, usedIn(run.text, material)))) throw new Error('ответ не найден');
+      // Текст, который модель получила: поставленный Системой (6.53, 6.61, 6.78) и взятый. Спросившему он был открыт. Кому он открыт сейчас, не важно: доступ могут забрать и потом, а сверка одна.
+      const given = new Map([...run.skills.put, ...run.skills.taken]);
+      const quoted = new Set([...given].filter(([, text]) => quotesSkill(run.text, text)).map(([id]) => id));
+      // Скилл в этот раз не брали, а кусок мог прийти из прежнего ответа («повтори»). Нет доступа сейчас — ответ закрыт и спросившему.
+      const lost = new Set<string>();
+      for (const s of (await options.skills?.quotedBefore(run.owner, run.chatId)) ?? []) {
+        if (given.has(s.id) || !quotesSkill(run.text, s.text)) continue;
+        quoted.add(s.id);
+        if (!s.open) lost.add(s.id);
+      }
+      if (material === undefined && given.size === 0 && quoted.size === 0) return;
+      // Скилл до этого опорой не был: сначала он становится ею, и у ответа, и у чата, потом снимается отметка.
+      if (quoted.size > 0) await noteSources(run, 'read', [...quoted].map((id) => `thing:${id}`));
+      if (!(await options.memory.endCheck(run.owner, run.messageId, material === undefined ? [] : usedIn(run.text, material), [...lost]))) throw new Error('ответ не найден');
       run.closedCheck = undefined;
     } catch (err) {
       console.error(`чат: ответ не сверен с закрытым (${String(codeOf(err) ?? 'ошибка')})`);
@@ -2494,7 +2508,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (hasClosedLine(slots.tasks) || history.some((m) => hasClosedLine(m.text))) slots.closedNote = CLOSED_NOTE;
     // Есть закрытое кому-то из читателей — готовый ответ сверяется с ним, до того читателям он закрыт (Т05.46).
     if (forbidden !== null) run.closedCheck = withTasks(checkMaterial({ forbidden, history, page: input.page, asked: input.text, summary: retold }), written);
-    if (forbidden !== null) unchecked.set(run.messageId, run);
+    // Скилл мог прийти и из переписки («повтори»), это видно только по готовому тексту: читатель ждёт сверку у любого ответа.
+    if (forbidden !== null || options.skills) unchecked.set(run.messageId, run);
     if (memory && !(await memory.noteRequest(run.owner, run.messageId, { held, check: forbidden !== null }))) throw new Error('опора ответа не записана');
     const built = buildRequest({
       target: { provider: run.target.provider, model: run.target.model },

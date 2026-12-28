@@ -91,6 +91,7 @@ import {
   type OwnSkills,
   type OwnSkillsResult,
   type PlacedSkills,
+  type PutSkill,
 } from '@system/db';
 import {
   CHAT_LIMITS,
@@ -2413,10 +2414,10 @@ class FakeMemory implements Memory {
     this.requests.push({ messageId, request });
     return true;
   }
-  readonly checked: { messageId: string; used: string[] }[] = [];
+  readonly checked: { messageId: string; used: string[]; lost?: string[] }[] = [];
   checkFails = false;
-  async endCheck(_actor: ChatActor, messageId: string, used: readonly { id: string }[]): Promise<boolean> {
-    this.checked.push({ messageId, used: used.map((x) => x.id) });
+  async endCheck(_actor: ChatActor, messageId: string, used: readonly { id: string }[], lost: readonly string[] = []): Promise<boolean> {
+    this.checked.push({ messageId, used: used.map((x) => x.id), ...(lost.length > 0 ? { lost: [...lost] } : {}) });
     return !this.checkFails;
   }
   async noteSources(_actor: JournalActor, chatId: string, messageId: string, via: string, refs: readonly string[]): Promise<boolean> {
@@ -5271,6 +5272,7 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
     const asked: (readonly NodeSkillUse[])[] = [];
     const skills: SkillUse = {
       offers: async () => [],
+      quotedBefore: async () => [],
       take: async (_taker, input) => ({ ok: true, id: input.id, title: 'Отчёт', owner: null, version: 1, text: 'SKILLTEXT' }),
       shown: async () => new Map(),
       named: async () => new Map(),
@@ -6790,6 +6792,7 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
   let shown: ShownSkill[];
   let viewers: string[];
   let broken: Error | null;
+  let before: { id: string; text: string; open: boolean }[];
   const offer = (id: string, title: string, hint: string, owner: string | null = null): SkillOffer => ({ id, title, hint, owner, version: 4, updatedAt: '2026-12-01T00:00:00.000Z' });
   const NONE: PlacedSkills = { named: [], here: [], always: [], node: [], stops: [], chars: 0 };
   let placed = NONE;
@@ -6818,6 +6821,9 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
       if (text.length > input.maxChars) return { ok: false, error: 'too-long', chars: text.length };
       return { ok: true, id: input.id, title: `Скилл ${input.id.slice(0, 1)}`, owner: null, version: input.version ?? 1, text };
     },
+    async quotedBefore() {
+      return before;
+    },
     async shown(viewer, ids) {
       viewers.push(viewer.id);
       return new Map(ids.map((id) => [id, shown]));
@@ -6844,9 +6850,9 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
     }),
   } as Partial<PersonSkills> as PersonSkills;
 
-  async function start(): Promise<void> {
+  async function start(memory?: Memory): Promise<void> {
     await new Promise<void>((r) => server.close(() => r()));
-    chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, skills, personSkills: own, pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
+    chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, skills, personSkills: own, ...(memory ? { memory } : {}), pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
     server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -6857,6 +6863,7 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
     takes = [];
     shown = [];
     viewers = [];
+    before = [];
     broken = null;
     placed = NONE;
     placeBroken = null;
@@ -6905,6 +6912,96 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
     expect(JSON.stringify(store.messages)).not.toContain('SKILLTEXT');
     await ask(chatId, 'И ещё');
     expect(allText(must(models.requests[2]))).not.toContain('SKILLTEXT');
+  });
+
+  describe('дословный кусок скилла в ответе (карточка 6.54; Т05.41)', () => {
+    const QUOTE = 'начни с итога недели одной строкой затем назови три главных числа и причину';
+    let memory: FakeMemory;
+    beforeEach(async () => {
+      memory = new FakeMemory();
+      texts = new Map([[S1, `Отчёт. Всегда ${QUOTE} каждого изменения.`], [S2, 'Пиши вежливо и коротко, без общих слов и обещаний, которых никто не давал клиенту.']]);
+      await start(memory);
+    });
+    /** Что и для какого ответа стало опорой после сверки. */
+    const quotedIn = () => memory.noted.filter((n) => n.refs.some((r) => [S1, S2].includes(r.slice('thing:'.length)))).map((n) => [n.messageId, n.via, n.refs]);
+    const taking = (...ids: string[]) => use(...ids.map((id) => skillCall({ id })));
+
+    it('нашёлся — скилл становится опорой ответа; другой взятый, пересказ и ответ без скилла — нет', async () => {
+      const chatId = await claudeChat();
+      models.scripts = [taking(S1, S2), answer(`Вот правило: «${QUOTE.toUpperCase()}».`), taking(S1), answer('Сначала итог недели, потом три числа.'), answer(QUOTE)];
+      const quoted = await ask(chatId, 'Как писать отчёт?');
+      const retold = await ask(chatId, 'А своими словами?');
+      await ask(chatId, 'Повтори');
+      expect(quotedIn()).toEqual([[quoted.id, 'read', [`thing:${S1}`]]]);
+      expect(memory.checked).toEqual([{ messageId: quoted.id, used: [] }, { messageId: retold.id, used: [] }]);
+    });
+
+    it('скилл не брали, кусок из переписки: опора — при любом доступе, спросившему закрыт только без доступа; пересказ и взятый — нет', async () => {
+      const chatId = await claudeChat();
+      const text = must(texts.get(S1));
+      before = [{ id: S1, text, open: true }, { id: S2, text: must(texts.get(S2)), open: false }];
+      models.scripts = [answer(QUOTE)];
+      const had = await ask(chatId, 'Повтори');
+      before = [{ id: S1, text, open: false }];
+      models.scripts = [answer(QUOTE), answer('Сначала итог недели, потом три числа.'), taking(S1), answer(QUOTE)];
+      const lost = await ask(chatId, 'Повтори');
+      await ask(chatId, 'А своими словами?');
+      // Доступ забрали посреди ответа: скилл уже взят, ответ остаётся открыт.
+      const taken = await ask(chatId, 'Как писать отчёт?');
+      expect(quotedIn()).toEqual([had, lost, taken].map((m) => [m.id, 'read', [`thing:${S1}`]]));
+      expect(memory.checked).toEqual([{ messageId: had.id, used: [] }, { messageId: lost.id, used: [], lost: [S1] }, { messageId: taken.id, used: [] }]);
+    });
+
+    it('скилл поставила сама Система — названный, включённый человеком, для работы: кусок закрывает так же; спросившему не закрыт', async () => {
+      const chatId = await claudeChat();
+      const put: PutSkill = { id: S1, title: 'Недельный отчёт', owner: null, version: 4, text: must(texts.get(S1)) };
+      before = [{ id: S1, text: put.text, open: false }];
+      const ids: string[] = [];
+      for (const place of ['named', 'here', 'always', 'node'] as const) {
+        placed = { ...NONE, [place]: [put], chars: put.text.length };
+        models.scripts = [answer(QUOTE)];
+        ids.push((await ask(chatId, 'Как писать отчёт?')).id);
+      }
+      models.scripts = [answer('Сначала итог недели, потом три числа.')];
+      const retold = await ask(chatId, 'А своими словами?');
+      expect(quotedIn()).toEqual(ids.map((id) => [id, 'read', [`thing:${S1}`]]));
+      expect(memory.checked).toEqual([...ids, retold.id].map((messageId) => ({ messageId, used: [] })));
+    });
+
+    it('вместе со сверкой закрытого: опора — и файл, и скилл', async () => {
+      const chatId = await claudeChat();
+      memory.closed = { sources: [{ kind: 'file', id: 'f-1', title: 'Смета ремонта.xlsx' }], answers: [] };
+      models.scripts = [taking(S1), answer(`Смета ремонта.xlsx: ${QUOTE}`)];
+      const m = await ask(chatId, 'Что там?');
+      expect(memory.checked).toEqual([{ messageId: m.id, used: ['f-1'] }]);
+      expect(quotedIn()).toEqual([[m.id, 'read', [`thing:${S1}`]]]);
+    });
+
+    it('кусок, начатый до вызова инструмента и законченный после, — тоже кусок; отказанный скилл не сверяется', async () => {
+      const chatId = await claudeChat();
+      const words = QUOTE.split(' ');
+      models.scripts = [taking(S1), () => ({ chunks: [`${words.slice(0, 6).join(' ')} `], end: toolsDone([skillCall({ id: S2 })]) }), answer(words.slice(6).join(' '))];
+      const m = await ask(chatId, 'Как писать отчёт?');
+      expect(quotedIn()).toEqual([[m.id, 'read', [`thing:${S1}`]]]);
+      broken = new Error('журнал недоступен');
+      models.scripts = [taking(S1), answer(QUOTE)];
+      await ask(chatId, 'Ещё раз');
+      expect(memory.checked).toHaveLength(1);
+    });
+
+    it('ответ оборвался ошибкой — сверяется написанное; сверка не записалась — ответ цел, в журнале сервера нет текста', async () => {
+      const chatId = await claudeChat();
+      const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      models.scripts = [taking(S1), () => ((memory.noteFails = true), { chunks: [QUOTE], end: { type: 'error', reason: 'other' } })];
+      const m = await ask(chatId, 'Как писать отчёт?');
+      expect(m.status).toBe('error');
+      expect(quotedIn()).toEqual([[m.id, 'read', [`thing:${S1}`]]]);
+      // Опора не записалась — отметка «сверяется» не снята.
+      expect(memory.checked).toEqual([]);
+      expect(log.mock.calls.flat().join(' ')).toContain('ответ не сверен с закрытым');
+      expect(log.mock.calls.flat().join(' ')).not.toContain('итога');
+      log.mockRestore();
+    });
   });
 
   it('запись не прошла, скилла нет, не помещается — модель получает отказ с причиной, а не текст', async () => {
