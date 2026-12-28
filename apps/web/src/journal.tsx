@@ -64,6 +64,7 @@ export const JOURNAL_ACTIONS = [
   'backup.completed',
   'backup.failed',
   'memory.read',
+  'memory.setting-changed',
   'skill.taken',
   'skill.always-on',
   'skill.always-off',
@@ -173,6 +174,8 @@ export const JOURNAL_FIELDS = [
   // Обращение модели к инструменту «достать запись» (3.13): ссылка на запись (как есть) и итог.
   'ref',
   'result',
+  // Личная настройка памяти агента (5.37).
+  'personal-chats',
   // Агент (3.14): подсказка — только отметка «есть / нет» (текст личный), источник переноса — id агента.
   'prompt',
   'source',
@@ -311,10 +314,12 @@ export const JOURNAL_VALUES = [
   'code-busy',
   'code-unavailable',
   'code-stopped',
+  'line',
+  'fact',
 ] as const;
 export const JOURNAL_OBJECTS = ['session', 'installation', 'user', 'invitation', 'setting', 'thing', 'category', 'job', 'personal-key', 'backup', 'llm-connection', 'llm-price', 'role', 'subtype'] as const;
 /** Какая настройка установки изменена (объект «настройка», его код). */
-export const JOURNAL_SETTINGS = ['mail', 'login', 'login-google', 'login-microsoft', 'appearance', 'backup-target'] as const;
+export const JOURNAL_SETTINGS = ['mail', 'login', 'login-google', 'login-microsoft', 'appearance', 'backup-target', 'agent-memory'] as const;
 export const JOURNAL_VIA = ['agent', 'process', 'system'] as const;
 /** Так хранилище журнала заменяет секрет (HIDDEN в @system/db). */
 export const JOURNAL_HIDDEN = '[hidden]';

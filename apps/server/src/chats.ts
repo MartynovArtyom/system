@@ -2432,7 +2432,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const candidates = await memory.indexCandidates(run.owner, { exceptChatId: input.chat.id });
       const entries = selectIndex(input.text, shut.size === 0 ? candidates : candidates.filter((c) => !shut.has(c.ref.slice(c.ref.indexOf(':') + 1))));
       const index = renderIndex(entries);
-      shown = entries.map((e) => e.ref);
+      // «Чат был» и дата — не опора (5.37, Т05.44): открыл агент чат — его запишет инструмент.
+      shown = entries.filter((e) => e.fact !== true).map((e) => e.ref);
       if (index !== '') slots.memoryIndex = index;
       // Инструмент есть всегда, а не только когда записи нашлись: набор инструментов — начало запроса (3.24, З10).
       slots.memoryTool = true;

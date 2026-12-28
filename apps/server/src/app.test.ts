@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { AccessRequests, AgentBase, Auth, Base, Chats, CodeRuns, Database, Files, Journal, Memory, Notifications, People, Roles, Skills, SkillUse, Tasks, ThingPropertiesStore, ThingTypes, Things, PersonalChats, PersonalFiles, PersonSkills } from '@system/db';
+import type { AccessRequests, AgentBase, Auth, Base, Chats, CodeRuns, Database, Files, Journal, Memory, Notifications, People, Roles, Skills, SkillUse, Tasks, ThingPropertiesStore, ThingTypes, Things, PersonalChats, PersonalFiles, PersonSkills, AgentMemorySettings } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler, migrateWithRetry, resolveVersion, startServer } from './app.js';
 
@@ -138,6 +138,7 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     openTasks: () => ({}) as unknown as Tasks,
     openSkillUse: () => ({}) as unknown as SkillUse,
     openPersonSkills: () => ({}) as unknown as PersonSkills,
+    openAgentMemorySettings: () => ({}) as unknown as AgentMemorySettings,
     // Уведомления (4.1): открываются при старте, в этом тесте не вызываются.
     openNotifications: () => ({}) as unknown as Notifications,
     // Файлы (5.2): то же.

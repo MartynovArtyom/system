@@ -146,6 +146,16 @@ describe('прежние чаты в индексе (3.25; Т07.01, Т07.02)', (
     expect(picked.slice(-3).map((c) => c.title)).toEqual(['Четвёртый', 'Третий', 'Второй']);
   });
 
+  it('Т05.44: от личного чата — только дата: по словам не отбирается, порядок от вопроса не зависит, совпавшие записи не вытесняет', () => {
+    const fact = (n: number): IndexCandidate => ({ ref: chat(n, '').ref, title: 'personal chat', line: `2026-12-${String(n).padStart(2, '0')}`, fact: true, at: `2026-12-${String(n).padStart(2, '0')}T00:00:00.000Z` });
+    const facts = Array.from({ length: 10 }, (_, i) => fact(i + 1));
+    const newest = [...facts].reverse().map((c) => c.ref);
+    for (const question of ['Привіт!', 'personal chat 2026-12-01', '']) expect(selectIndex(question, facts).map((c) => c.ref)).toEqual(newest);
+    expect(renderIndex([fact(3)])).toContain('- chat:00000003-1111-4111-8111-111111111111 — personal chat — 2026-12-03');
+    const picked = selectIndex('бюджет', [...Array.from({ length: 8 }, (_, i) => cand(i + 1, 'Бюджет')), ...facts]);
+    expect(picked.map((c) => c.fact === true)).toEqual([...Array<boolean>(8).fill(false), ...Array<boolean>(4).fill(true)]);
+  });
+
   it('длинный вопрос и сотня полных пересказов отбираются быстро', () => {
     const words = (n: number, from: number) => Array.from({ length: n }, (_, i) => `слово${String.fromCharCode(1072 + ((i + from) % 32), 1072 + (((i + from) >> 5) % 32))}`).join(' ');
     const list = Array.from({ length: 100 }, (_, i) => chat(1 + (i % 28), `Чат ${i}`, '', words(900, i)));
