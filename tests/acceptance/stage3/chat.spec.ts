@@ -11057,6 +11057,7 @@ test.describe('Агент посчитал кодом', { tag: '@sandbox' }, () 
       await expect(item, 'у автора нет итога по личному файлу').toBeVisible();
       await expect(item.getByTestId('chat-message-file-personal'), 'итог по личному файлу не помечен личным').toBeVisible();
       const madeId = await item.getAttribute('data-id');
+      expect(madeId, 'у готового файла нет data-id').toBeTruthy();
       expect((await browserFetch(peer, fileApi(madeId ?? ''))).status, 'итог по личному файлу открыт коллеге').toBe(404);
       await peer.goto(chatPage(chatId));
       const closed = answerOf(peer, a.answerId);
@@ -11261,4 +11262,217 @@ test('Т05.41: доступ к скиллу забрали, а агент в д�
     await skillAccess(master, skill, authorId, 'PUT');
     expect(await seenAs(author, chatId, [quoted, clean]), 'доступ вернули').toEqual(['открыт', 'открыт']);
   });
+});
+
+// --- Экран: скилл у одного сообщения через косую черту (карточка 6.79, #506) ---
+// Тесты экранов — карточка 6.81 (#509), случаи — #470, 8069800807, «да» тимлида — 8069818201 (перенесены в #509). Сервер — 6.78
+// (#504, договор 8069578502: поле `skills` у сообщения, отказ 409 `skill-unavailable`, `how: 'named'` без снятия). Метки — #506,
+// 8070829534: `slash-menu`, `slash-item` (`data-id`), `chat-named` (`data-id`, `data-state`), `chat-named-remove`, `chat-named-error`
+// (`data-error`), `chat-message-named`; прежние — `chat-message-skills`, `chat-skill-remove`, `chat-waiting`, `chat-message-retry`,
+// `chat-message-edited`. Пометка «6.79».
+
+const NAMED_TEXTS = {
+  once: 'only for this message',
+  unavailable: (title: string) => `Not sent. Skills not available to you now: «${title}». Remove them and send again.`,
+} as const;
+const slashItem = (page: Page, id: string) => page.locator(`[data-testid="slash-item"][data-id="${id}"]`);
+const namedMark = (page: Page, id: string) => page.locator(`[data-testid="chat-named"][data-id="${id}"]`);
+/** Скилл со своим именем: по нему косая черта его и находит. */
+const namedSkill = (page: Page, title: string) => makeSkill(page, { visibility: 'personal', title });
+
+/** В конце набранного косая черта и начало имени; из списка выбран скилл — он встал отметкой над полем. */
+async function pickBySlash(page: Page, query: string, skill: SkillCard): Promise<void> {
+  const input = page.getByTestId('chat-input');
+  await input.press('End');
+  await input.pressSequentially(`/${query}`);
+  const item = slashItem(page, skill.id);
+  await expect(item, 'косая черта не предложила скилл').toBeVisible({ timeout: 15_000 });
+  await item.click();
+  await expect(namedMark(page, skill.id), 'выбранный скилл не встал отметкой над полем').toHaveAttribute('data-state', 'on');
+}
+/** Нажать «Отправить» и дождаться ответа; запрос к модели, ушедший с этим текстом, и ответ. */
+async function sendOnScreen(page: Page, chatId: string, text: string): Promise<{ call: StubCall; person: EditedMessage; answer: EditedMessage }> {
+  const before = new Set((await feedOf(page, chatId)).map((x) => x.id));
+  const since = stubA.completions().length;
+  await expect(page.getByTestId('chat-send'), '«Отправить» не нажимается').toBeEnabled();
+  await page.getByTestId('chat-send').click();
+  const isNew = (x: EditedMessage) => !before.has(x.id) && x.role !== 'agent' && textOf(x).trim() === text;
+  await expect.poll(async () => (await feedOf(page, chatId)).some(isNew), { message: 'сообщение не ушло', timeout: 30_000 }).toBe(true);
+  await expect.poll(async () => (await feedOf(page, chatId)).at(-1)?.status, { message: 'ответ не завершён', timeout: 30_000 }).toBe('done');
+  await waitIdle(page, chatId);
+  const feed = await feedOf(page, chatId);
+  const person = feed.find(isNew)!;
+  const answer = feed.at(-1)!;
+  expect(answer.role, 'на сообщение нет ответа').toBe('agent');
+  const call = answerCalls(stubA, since).find((c) => c.raw.includes(text));
+  expect(call, 'запрос к модели не ушёл').toBeTruthy();
+  return { call: call!, person, answer };
+}
+
+test('Т07.34: «/» в начале или после пробела открывает список своих скиллов, буквы сужают; выбрал — скилл ушёл из текста и встал отметкой над полем, крестик убирает; косая черта внутри слова и адреса список не открывает', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ asker }) => {
+    const m = rand();
+    const [report, plan] = [await namedSkill(asker, `Отчёт ${m}`), await namedSkill(asker, `План ${m}`)];
+    await skilledChatOnScreen(asker);
+    const input = asker.getByTestId('chat-input');
+    await input.fill(`смета/${m} и http://site/${m}`);
+    await asker.waitForTimeout(1_000);
+    await expect(asker.getByTestId('slash-menu'), 'косая черта внутри слова или адреса открыла список').toHaveCount(0);
+
+    await input.fill('Сделай ');
+    await input.press('End');
+    await input.pressSequentially('/');
+    await expect(slashItem(asker, report.id), 'после «/» в списке нет своего скилла').toBeVisible({ timeout: 15_000 });
+    await expect(slashItem(asker, plan.id)).toBeVisible();
+    await input.pressSequentially(`Отчёт ${m}`);
+    await expect(slashItem(asker, plan.id), 'буквы не сузили список').toHaveCount(0, { timeout: 15_000 });
+    await slashItem(asker, report.id).click();
+    await expect(namedMark(asker, report.id), 'выбранный скилл не встал отметкой над полем').toHaveAttribute('data-state', 'on');
+    await expect(namedMark(asker, report.id)).toContainText(report.title);
+    await expect(input, 'набранное после «/» осталось в тексте').toHaveValue(/^Сделай ?$/);
+    await expect(asker.getByTestId('slash-menu'), 'после выбора список не закрылся').toHaveCount(0);
+
+    await namedMark(asker, report.id).getByTestId('chat-named-remove').click();
+    await expect(asker.getByTestId('chat-named'), 'крестик не убрал отметку').toHaveCount(0);
+  });
+});
+
+test('Т07.34, Т07.35: отправил с отметкой — текст скилла в запросе этого сообщения, в следующем его нет; под ответом скилл назван без «Снять»; отметку у сообщения видит автор, а не коллега', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withAsker(page, browser, async ({ master, asker }) => {
+    const skill = await namedSkill(asker, `Письмо ${rand()}`);
+    const chatId = await skilledChatOnScreen(asker);
+    await asker.getByTestId('chat-input').fill('Напиши ');
+    await pickBySlash(asker, skill.title, skill);
+    const text = `Напиши ${rand()}`;
+    await asker.getByTestId('chat-input').fill(text);
+    const once = await sendOnScreen(asker, chatId, text);
+    expect(timesIn(once.call, skill.text), 'названный скилл не стоит в запросе своего сообщения').toBe(1);
+    await expect(asker.getByTestId('chat-named'), 'после отправки отметка осталась над полем').toHaveCount(0);
+
+    const mark = inMessage(asker, once.person.id, 'chat-message-named');
+    await expect(mark.locator(`[data-id="${skill.id}"]`), 'у своего сообщения нет отметки скилла').toContainText(skill.title, { timeout: 15_000 });
+    const used = inMessage(asker, once.answer.id, 'chat-message-skills');
+    await expect(used.locator(`[data-testid="chat-message-skill"][data-id="${skill.id}"]`), 'под ответом не назван скилл').toBeVisible({ timeout: 15_000 });
+    await expect(used.getByTestId('chat-skill-remove'), 'у названного скилла есть «Снять»').toHaveCount(0);
+
+    await asker.getByTestId('chat-input').fill(`Дальше ${rand()}`);
+    const next = await sendOnScreen(asker, chatId, await asker.getByTestId('chat-input').inputValue());
+    expect(timesIn(next.call, skill.text), 'названный скилл стоит и в следующем запросе').toBe(0);
+
+    const said = needsConfirm(await putVisibility(asker, chatId, 'hidden'), 'hidden', 'подготовка: открыть чат');
+    expect((await putVisibility(asker, chatId, 'hidden', { confirm: said.confirm })).status, 'подготовка: чат не открыт').toBe(200);
+    await openFeed(master, chatId, 'коллега');
+    await expect(messageById(master, once.answer.id), 'коллега не видит ответа').toBeVisible({ timeout: 15_000 });
+    await expect(master.getByTestId('chat-message-named'), 'коллега видит отметку скилла у сообщения').toHaveCount(0);
+    await expect(inMessage(master, once.answer.id, 'chat-message-skills'), 'коллега видит скилл под ответом').toHaveCount(0);
+  });
+});
+
+test('Т07.34, Т07.39: скилл, снятый в этом чате, есть в списке с подписью «только для этого сообщения» и действует на одно сообщение', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withAsker(page, browser, async ({ asker }) => {
+    const skill = await namedSkill(asker, `Сводка ${rand()}`);
+    const chatId = await createChatApi(asker);
+    await setSkill(asker, `${chatSkillsApi(chatId)}/${skill.id}`, 'PUT');
+    const key = (await skillList(asker, chatSkillsApi(chatId))).find((s) => s.id === skill.id)!.key;
+    await setSkill(asker, `${chatSkillsApi(chatId)}/${encodeURIComponent(key)}/off`, 'PUT');
+    expect((await skillList(asker, chatSkillsApi(chatId))).find((s) => s.id === skill.id)?.state, 'подготовка: скилл не снят в чате').toBe('off');
+    await askSkilled(asker, chatId, `вопрос ${rand()}`);
+    await openFeed(asker, chatId, 'спросивший');
+
+    await asker.getByTestId('chat-input').fill('Собери ');
+    await asker.getByTestId('chat-input').press('End');
+    await asker.getByTestId('chat-input').pressSequentially(`/${skill.title}`);
+    await expect(slashItem(asker, skill.id), 'снятого в чате скилла нет в списке').toBeVisible({ timeout: 15_000 });
+    await expect(slashItem(asker, skill.id), 'у снятого скилла нет подписи «только для этого сообщения»').toContainText(NAMED_TEXTS.once);
+    await slashItem(asker, skill.id).click();
+    const text = `Собери ${rand()}`;
+    await asker.getByTestId('chat-input').fill(text);
+    expect(timesIn((await sendOnScreen(asker, chatId, text)).call, skill.text), 'снятый скилл, названный у сообщения, не стоит в запросе').toBe(1);
+    expect((await skillList(asker, chatSkillsApi(chatId))).find((s) => s.id === skill.id)?.state, 'после сообщения скилл больше не снят в чате').toBe('off');
+    expect(timesIn((await askSkilled(asker, chatId, `следующее ${rand()}`)).first, skill.text), 'снятый скилл стоит и в следующем запросе').toBe(0);
+  });
+});
+
+test('Т07.34, Т07.14: скилл закрыли между выбором и отправкой — ничего не отправлено, сказано, какой скилл недоступен; текст и отметка в поле на месте', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ master, asker, askerId }) => {
+    const skill = await makeSkill(master, { title: `Договор ${rand()}` });
+    await skillAccess(master, skill, askerId, 'PUT');
+    const chatId = await skilledChatOnScreen(asker);
+    const before = (await feedOf(asker, chatId)).length;
+    await asker.getByTestId('chat-input').fill('Проверь ');
+    await pickBySlash(asker, skill.title, skill);
+    await skillAccess(master, skill, askerId, 'DELETE');
+    const calls = stubA.completions().length;
+
+    await expect(asker.getByTestId('chat-send'), '«Отправить» не нажимается').toBeEnabled();
+    await asker.getByTestId('chat-send').click();
+    const error = asker.getByTestId('chat-named-error');
+    await expect(error, 'не сказано, что скилл недоступен').toHaveAttribute('data-error', 'skill-unavailable', { timeout: 15_000 });
+    await expect(error, 'отказ не называет скилл').toHaveText(NAMED_TEXTS.unavailable(skill.title));
+    await expect(asker.getByTestId('chat-input'), 'текст ушёл из поля').toHaveValue(/^Проверь ?$/);
+    await expect(namedMark(asker, skill.id), 'отметка не осталась в поле или не показана недоступной').toHaveAttribute('data-state', 'unavailable');
+    expect((await feedOf(asker, chatId)).length, 'сообщение попало в ленту').toBe(before);
+    expect(stubA.completions().length, 'запрос ушёл к модели').toBe(calls);
+  });
+});
+
+test('Т05.45, Т07.34: написал со скиллом во время ответа — сообщение ждёт с отметкой; «Не отправлять» возвращает в поле и текст, и отметку', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  const chatId = await queueOnScreen(page, browser);
+  const skill = await namedSkill(page, `Ответ клиенту ${rand()}`);
+  await typeAndSend(page, `Долгий вопрос ${rand()}`);
+  await expect(page.getByTestId('chat-stop'), 'подготовка: ответ не идёт').toBeVisible({ timeout: 15_000 });
+  const text = `Потом ${rand()}`;
+  await page.getByTestId('chat-input').fill(`${text} `);
+  await pickBySlash(page, skill.title, skill);
+  await page.getByTestId('chat-input').fill(text);
+  await expect(page.getByTestId('chat-send'), '«Отправить» не нажимается').toBeEnabled();
+  await page.getByTestId('chat-send').click();
+
+  const waiting = page.getByTestId('chat-waiting');
+  await expect(waiting, 'написанное во время ответа не показано ждущим').toBeVisible({ timeout: 15_000 });
+  await expect(waiting.getByTestId('chat-message-named').locator(`[data-id="${skill.id}"]`), 'у ждущего сообщения нет отметки скилла').toContainText(skill.title);
+  await waiting.getByTestId('chat-waiting-cancel').click();
+  await expect(waiting, 'ждущее сообщение не убрано').toHaveCount(0, { timeout: 15_000 });
+  await expect(page.getByTestId('chat-input'), 'текст не вернулся в поле').toHaveValue(text);
+  await expect(namedMark(page, skill.id), 'отметка скилла не вернулась в поле').toHaveAttribute('data-state', 'on');
+  expect(await waitingIn(page, chatId), 'сервер всё ещё держит сообщение').toEqual([]);
+});
+
+test('Т07.50, Т07.35: «Изменить и попробовать ещё раз» возвращает в поле отметку скилла вместе с текстом; отправил, добавив скилл, — оба в запросе, «изменено» у сообщения нет', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const m = rand();
+  const [first, second] = [await namedSkill(page, `Глава ${m}`), await namedSkill(page, `Пересказ ${m}`)];
+  const chatId = await createChatApi(page);
+  const book = await bookFor(page, chatId, m);
+  const rounds = [[readingTask(m, book, CHAPTER), readPiece(book, 0)]];
+  for (const calls of rounds) stubA.queueToolCalls(calls);
+  const since = stubA.completions().length;
+  const res = await withProviderBudget(page, () => browserFetch(page, chatMessagesApi(chatId), { method: 'POST', ...json({ text: firstRequest(m), files: [book.id], skills: [first.id] }) }));
+  expect(res.status, `подготовка: сообщение со скиллом не отправлено (${res.text.slice(0, 200)})`).toBe(202);
+  const answer = await answered(page, chatId, parse<Sent>(res).agent.id, since, rounds);
+  expect(answer.reply.notAccepted, 'подготовка: ответ не отмечен непринятым').toEqual(NOT_READ);
+
+  await openFeed(page, chatId, 'владелец');
+  const retry = inMessage(page, answer.id, 'chat-message-retry');
+  await expect(retry, 'у непринятого ответа нет кнопки «Изменить и попробовать ещё раз»').toBeVisible({ timeout: 15_000 });
+  await retry.click();
+  await expect(page.getByTestId('chat-input'), 'в поле не прежний запрос').toHaveValue(firstRequest(m));
+  await expect(namedMark(page, first.id), 'отметка скилла не вернулась в поле с текстом').toHaveAttribute('data-state', 'on');
+
+  await page.getByTestId('chat-input').fill('');
+  await pickBySlash(page, second.title, second);
+  await page.getByTestId('chat-input').fill(firstRequest(m));
+  stubA.queueToolCalls([readPiece(book, PIECE), taskCall(toStatus('T1', 'done'))]);
+  const sent = await sendOnScreen(page, chatId, firstRequest(m));
+  for (const s of [first, second]) expect(timesIn(sent.call, s.text), `скилл «${s.title}» не стоит в запросе после правки`).toBe(1);
+  expect(sent.person.edited ?? false, 'поменялись только скиллы, а сообщение отмечено изменённым').toBe(false);
+  await expect(inMessage(page, sent.person.id, 'chat-message-named').locator('li'), 'у сообщения не оба скилла').toHaveCount(2, { timeout: 15_000 });
+  await expect(inMessage(page, sent.person.id, 'chat-message-edited'), 'на экране у сообщения пометка «изменено»').toHaveCount(0);
 });
