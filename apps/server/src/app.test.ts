@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { AccessRequests, AgentBase, Auth, Base, Chats, CodeRuns, Database, Files, Memory, Notifications, OpenedJournal, People, Roles, Skills, SkillUse, Tasks, ThingPropertiesStore, ThingTypes, Things, PersonalChats, PersonalFiles, PersonSkills, AgentMemorySettings } from '@system/db';
+import type { AccessRequests, AgentBase, Auth, Base, Chats, CodeRuns, Database, Files, Memory, Notifications, OpenedJournal, People, Roles, Skills, SkillUse, Tasks, ThingPropertiesStore, ThingTypes, Things, PersonalChats, PersonalFiles, PersonSkills, AgentMemorySettings, Repository } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler, migrateWithRetry, resolveVersion, startServer } from './app.js';
 
@@ -145,6 +145,7 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     openSkillUse: () => ({}) as unknown as SkillUse,
     openPersonSkills: () => ({}) as unknown as PersonSkills,
     openAgentMemorySettings: () => ({}) as unknown as AgentMemorySettings,
+    openRepository: () => ({}) as unknown as Repository,
     // Уведомления (4.1): открываются при старте, в этом тесте не вызываются.
     openNotifications: () => ({}) as unknown as Notifications,
     // Список стёртого (7.11): при старте переносится, здесь пуст.
@@ -197,6 +198,12 @@ describe('старт сервера', () => {
     const db = fakeDb();
     await expect(startServer({ PORT: '0', HOST: '127.0.0.1' }, db, quiet)).rejects.toThrow(/SYSTEM_VERSION/);
     await expect(startServer({ SYSTEM_VERSION: 'unknown', PORT: '0', HOST: '127.0.0.1' }, db, quiet)).rejects.toThrow(/SYSTEM_VERSION/);
+    expect(db.migrations).toBe(0);
+  });
+
+  it('учебный адрес репозитория не из частной сети — не стартует, базу не трогает (карточка 7.1)', async () => {
+    const db = fakeDb();
+    await expect(startServer({ SYSTEM_VERSION: SHA, REPO_API_URL: 'http://github.example', PORT: '0', HOST: '127.0.0.1' }, db, quiet)).rejects.toThrow(/REPO_API_URL/);
     expect(db.migrations).toBe(0);
   });
 

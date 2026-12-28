@@ -17,6 +17,7 @@ import { createChats, openPlaces, type Chats } from './chats.js';
 import { createMemory, type Memory } from './memory.js';
 import { createPersonSkills, type PersonSkills } from './person-skills.js';
 import { createSkillUse, type SkillUse } from './skill-use.js';
+import { createRepository, type Repository } from './repository.js';
 import { createAgentMemorySettings, type AgentMemorySettings } from './agent-memory.js';
 import { createTasks, type Tasks } from './tasks.js';
 import { createNotifications, type Notifications } from './notifications.js';
@@ -133,6 +134,16 @@ export {
 export { type Sign, type SkillSign } from './skill-signs.js';
 export { type LineChange } from './line-diff.js';
 export { isPersonalChatsMemory, PERSONAL_CHATS_MEMORY, type AgentMemorySettings, type PersonalChatsMemory } from './agent-memory.js';
+export {
+  REPOSITORY_RIGHTS,
+  type Repository,
+  type RepositoryAccess,
+  type RepositoryAccessResult,
+  type RepositoryCheck,
+  type RepositoryInput,
+  type RepositoryRight,
+  type RepositoryView,
+} from './repository.js';
 export { databaseConfigFromEnv, type DatabaseConfig } from './config.js';
 export {
   AUTH_BASE_PATH,
@@ -601,6 +612,8 @@ export interface Database {
   openPersonSkills(journal: Journal): PersonSkills;
   /** Личная настройка памяти агента (карточка 5.37). */
   openAgentMemorySettings(journal: Journal): AgentMemorySettings;
+  /** Подключение репозитория Системы (карточка 7.1): только Мастер. */
+  openRepository(journal: Journal): Repository;
   /** Уведомления и непрочитанное (карточка 4.1); keys — только названия личных чатов в списке. */
   openNotifications(journal: Journal, keys?: PersonalKeys): Notifications;
   /** Файлы (карточка 5.2): запись, право, ключ байтов, журнал. Байты — у сервера. */
@@ -824,6 +837,9 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
 
     openAgentMemorySettings(journal) {
       return createAgentMemorySettings(pool, journal);
+    },
+    openRepository(journal) {
+      return createRepository(pool, journal, config);
     },
     openNotifications(journal, keys) {
       return createNotifications(pool, journal, keys);
