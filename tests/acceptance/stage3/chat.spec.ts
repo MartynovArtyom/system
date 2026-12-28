@@ -11812,6 +11812,7 @@ test('Т05.45, Т05.60: архив при идущем ответе и ждущ�
 test('Т05.60: две вкладки автора — в одной чат убран в архив, во второй сразу после этого нажата отправка; красной ошибки нет, поле сменилось строкой архива, набранное не пропало', async ({ browser, page }) => {
   test.setTimeout(150_000);
   await withAsker(page, browser, async ({ asker }) => {
+    await roomForSends(asker, 2, 'grantee');
     const chatId = await createChatApi(asker);
     await sendForId(asker, chatId, `начало ${rand()}`);
     const second = await asker.context().newPage();
