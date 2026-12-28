@@ -5418,14 +5418,28 @@ test.afterEach(async () => {
 });
 
 /** Страница приглашённого человека, у которого есть модель Мастера. Страница закрывается после теста. */
-async function employeeWithModel(master: Page, browser: Browser, model: string): Promise<{ page: Page; conn: Connection }> {
-  const { conn } = await masterSharing(master, browser, model);
+async function employeePage(browser: Browser): Promise<{ page: Page; email: string }> {
   const ctx = await browser.newContext();
   employees.push(ctx);
   countSends(ctx, 'grantee');
   const page = await ctx.newPage();
-  await shareOnce(master, conn.id, (await signInAsInvitedUser(page, browser)).email);
+  return { page, email: (await signInAsInvitedUser(page, browser)).email };
+}
+
+async function employeeWithModel(master: Page, browser: Browser, model: string): Promise<{ page: Page; conn: Connection }> {
+  const { conn } = await masterSharing(master, browser, model);
+  const { page, email } = await employeePage(browser);
+  await shareOnce(master, conn.id, email);
   return { page, conn };
+}
+
+/** То же на новом подключении: расход на нём с нуля. Чат — до выдачи, пересказ прежних чатов человека в расход не попадёт. */
+async function employeeWithNew(master: Page, browser: Browser, model: string): Promise<{ page: Page; conn: Connection; chatId: string }> {
+  const { conn } = await masterWithKey(master, browser, model);
+  const { page, email } = await employeePage(browser);
+  const chatId = await chatBeforeShare(master, page);
+  await shareWith(master, conn.id, email);
+  return { page, conn, chatId };
 }
 
 const refusedBy = (result: string | undefined) => (result ?? '').includes('refused:');
@@ -5704,12 +5718,11 @@ const nodeNext = async (page: Page, chatId: string, m: string) => tasksIn((await
 test('Т07.28, Т07.20, Т07.26: прочитана часть документа, а ответ выдан за весь — Система возвращает его дважды и третьего раза нет: ответ не принят, задача «в работе», «готово» отклонено, расход всех попыток учтён', async ({ browser, page: master }) => {
   test.setTimeout(120_000);
   stubA.addModel(GPT_STUB);
-  const { page, conn } = await employeeWithModel(master, browser, GPT_STUB);
+  const { page, conn, chatId } = await employeeWithNew(master, browser, GPT_STUB);
   await setPrice(master, GPT_STUB);
   try {
     await setLimit(master, conn.id, 1_000_000_000, 'лимит с запасом');
     const m = rand();
-    const chatId = await createChatApi(page);
     const book = await bookFor(page, chatId, m);
     const rounds = [[readingTask(m, book), readPiece(book, 0)], [taskCall(toStatus('T1', 'done'))]];
     const { calls, results, reply } = await answerWith(page, chatId, `Перескажи всю книгу ${m}`, [book], rounds);
@@ -6142,13 +6155,16 @@ test('Т07.50, Т02.34, Т02.37: лимит трат достигнут — от
   stubA.addModel(GPT_STUB);
   const { page, conn } = await employeeWithModel(master, browser, GPT_STUB);
   await setPrice(master, GPT_STUB);
+  // Лимит — самого человека: суммы лимита на подключении получателю не видны, а своего видны (Т02.16).
+  const personLimit = llmShareLimitApi(conn.id, await idOf(page));
+  const limitTo = async (amount: number) => expect((await browserFetch(master, personLimit, { method: 'PUT', ...json({ amount }) })).status, `лимит человеку ${amount} не поставлен`).toBe(200);
   try {
     const m = rand();
-    await setLimit(master, conn.id, 1_000_000_000, 'лимит с запасом');
+    await limitTo(1_000_000_000);
     const { chatId, book, answer } = await notAcceptedIn(page, m);
     const before = (await feedOf(page, chatId)).map((x) => [x.id, x.canRetry]);
-    await expect.poll(async () => (await limitOf(master, conn.id))?.spent ?? 0, { message: 'расход ответа не записан', timeout: 10_000 }).toBeGreaterThan(1);
-    await setLimit(master, conn.id, 1, 'лимит 1 µUSD');
+    await expect.poll(async () => (await limitOf(page, conn.id))?.spent ?? 0, { message: 'расход ответа не записан', timeout: 10_000 }).toBeGreaterThan(1);
+    await limitTo(1);
     const calls = stubA.completions().length;
     const text = `Перескажи главу целиком ${m}`;
     const res = await sendInstead(page, chatId, answer.id, text, [book]);
@@ -6157,10 +6173,11 @@ test('Т07.50, Т02.34, Т02.37: лимит трат достигнут — от
     expect(stubA.completions().length, 'при достигнутом лимите запрос ушёл к модели').toBe(calls);
     expect((await feedOf(page, chatId)).map((x) => [x.id, x.canRetry]), 'отказ изменил переписку или отнял право попробовать ещё раз').toEqual(before);
 
-    await setLimit(master, conn.id, 1_000_000_000, 'лимит поднят');
+    await limitTo(1_000_000_000);
     const again = await answeredInstead(page, chatId, answer.id, text, [book], [readPiece(book, PIECE), taskCall(toStatus('T1', 'done'))]);
     expect(again.reply.notAccepted, 'после поднятия лимита попытка не принята').toEqual([]);
   } finally {
+    await browserFetch(master, personLimit, { method: 'DELETE' });
     await deletePrice(master, GPT_STUB);
   }
 });
@@ -10609,15 +10626,16 @@ test('Т05.60, Т05.03: в чат из архива не написать, пл�
   };
   const before = await kept();
 
-  const asking = await createChatApi(page);
-  const thing = await createThingApi(page, `Вещь архива ${m}`);
+  const asking = await createChatApi(master);
+  // Предложение агента — в чате Мастера: права раскладывать вещи по категориям у сотрудника нет.
+  const thing = await createThingApi(master, `Вещь архива ${m}`);
   const category = await newCategoryApi(master);
-  await askTool(page, asking, 'change_thing', { id: thing, add_category_ids: [category], visibility: 'hidden' });
-  const proposal = await openProposal(page, asking, thing);
-  const place = await placeNow(page, thing);
+  await askTool(master, asking, 'change_thing', { id: thing, add_category_ids: [category], visibility: 'hidden' });
+  const proposal = await openProposal(master, asking, thing);
+  const place = await placeNow(master, thing);
 
   await setArchived(page, chatId, true);
-  await setArchived(page, asking, true);
+  await setArchived(master, asking, true);
   const since = stubA.completions().length;
   const tries: Array<[string, () => Promise<BrowserResponse>]> = [
     ['сообщение', () => sendWithinLimit(page, chatId, `в архив ${m}`)],
@@ -10628,15 +10646,15 @@ test('Т05.60, Т05.03: в чат из архива не написать, пл�
     ['ещё один скилл в чате', () => browserFetch(page, inChat(second), { method: 'PUT' })],
     ['снять скилл чата', () => browserFetch(page, inChat(skill), { method: 'DELETE' })],
     ['загрузка файла', () => uploadFile(page, chatId, `Поздний ${m}.txt`, Buffer.from(m))],
-    ['«да» на предложение', () => answerProposal(page, asking, proposal.id, 'yes')],
-    ['«нет» на предложение', () => answerProposal(page, asking, proposal.id, 'no')],
+    ['«да» на предложение', () => answerProposal(master, asking, proposal.id, 'yes')],
+    ['«нет» на предложение', () => answerProposal(master, asking, proposal.id, 'no')],
   ];
   for (const [what, act] of tries) expect(await refusal(act()), `архив: ${what}`).toEqual(ARCHIVED);
   expect(await kept(), 'после отказов в чате что-то изменилось').toEqual(before);
   expect(await retry(), 'в архиве непринятый ответ предлагают попробовать ещё раз').toBe(false);
   expect(await waitingIn(page, chatId), 'после отказа сообщение осталось ждать').toEqual([]);
-  expect((await proposalsOf(page, asking)).map((p) => p.state), 'после отказа предложение не открыто').toEqual(['open']);
-  expect(await placeNow(page, thing), 'после отказа вещь изменилась').toEqual(place);
+  expect((await proposalsOf(master, asking)).map((p) => p.state), 'после отказа предложение не открыто').toEqual(['open']);
+  expect(await placeNow(master, thing), 'после отказа вещь изменилась').toEqual(place);
   expect(answerCalls(stubA, since).length, 'отказанное дошло до модели').toBe(0);
 
   const title = `Имя из архива ${m}`;
@@ -10646,10 +10664,10 @@ test('Т05.60, Т05.03: в чат из архива не написать, пл�
   expect((await browserFetch(page, chatReadApi(chatId), { method: 'PUT', ...json({}) })).status, '«прочитано» в архиве не принято').toBe(200);
 
   await setArchived(page, chatId, false);
-  await setArchived(page, asking, false);
+  await setArchived(master, asking, false);
   expect(await kept(), 'чат вернули не прежним').toEqual(before);
   expect(await retry(), 'чат вернули, а непринятый ответ нельзя попробовать ещё раз').toBe(true);
-  expect((await answerProposal(page, asking, proposal.id, 'no')).status, 'после возврата на предложение не ответить').toBe(200);
+  expect((await answerProposal(master, asking, proposal.id, 'no')).status, 'после возврата на предложение не ответить').toBe(200);
   const next = `Продолжим ${m}`;
   await sendForId(page, chatId, next);
   const call = answerCalls(stubA, since)[0];
