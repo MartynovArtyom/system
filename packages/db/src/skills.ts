@@ -1,11 +1,13 @@
 // Скиллы (карточка 6.1; Т09.72, Т10.04, Т10.15, Т10.28, Т10.32, Т10.33, Т11.37, Т16.49, Т16.50, Т19.03) и их версии (карточка 6.3;
 // Т10.18–Т10.20, Т10.31, Т10.39, Т10.41). Договоры — #292 7960010007 (решения 7960025159 и 7960090709) и #291 7960530275. Скилл — вещь: имя, категории, видимость и правило «кто открывает» — в things.ts, здесь только его текст.
 // Создание и правка идут теми же createStep и updateStep, одной транзакцией с вещью и записью журнала.
+// Признаки выполнения (карточка 6.87; Т07.18, Т10.19, Т10.42; договор #519) приходят сюда уже проверенными: signs.ts сервера.
 import type pg from 'pg';
 import { loadAccess, loadTree } from './access.js';
 import { decodeCursor, encodeCursor } from './cursor.js';
 import { isUuid, likePattern, type JournalActor } from './journal.js';
 import { lineDiff, type LineChange } from './line-diff.js';
+import { sameSigns, type SkillSign } from './skill-signs.js';
 import { MARKED_SKILL } from './skill-versions.js';
 import { markColumns, markedFrom, readsSince } from './version-readers.js';
 import {
@@ -47,11 +49,13 @@ export interface SkillItem extends Thing {
 
 export interface Skill extends SkillItem {
   readonly text: string;
-  /** Номер правки имени, текста или «когда применять»; 0 — скилл создан до 6.1 и ещё не правлен. */
+  /** Признаки выполнения (Т07.18): видны каждому, кому открыт скилл. */
+  readonly signs: readonly SkillSign[];
+  /** Номер правки имени, текста, «когда применять» или признаков; 0 — скилл создан до 6.1 и ещё не правлен. */
   readonly revision: number;
 }
 
-/** Версия — правка имени, текста или «когда применять»; номер тот же, что revision. Не меняется и не удаляется. */
+/** Версия — правка имени, текста, «когда применять» или признаков; номер тот же, что revision. Не меняется и не удаляется. */
 export interface SkillVersionItem {
   readonly number: number;
   readonly title: string;
@@ -60,13 +64,14 @@ export interface SkillVersionItem {
   readonly author: { readonly id: string; readonly email: string } | null;
   readonly createdAt: Date;
   /** Что изменилось против предыдущей; null — предыдущей в истории нет или она человеку не видна. */
-  readonly changed: readonly ('title' | 'text' | 'whenToUse')[] | null;
-  /** Версия, текст которой вернул откат; скрытой от человека версии здесь нет. */
+  readonly changed: readonly ('title' | 'text' | 'whenToUse' | 'signs')[] | null;
+  /** Версия, текст и признаки которой вернул откат; скрытой от человека версии здесь нет. */
   readonly restoredFrom: number | null;
 }
 
 export interface SkillVersion extends SkillVersionItem {
   readonly text: string;
+  readonly signs: readonly SkillSign[];
   /** Изменённые места текста против предыдущей версии; null — предыдущей нет или она человеку не видна. */
   readonly diff: readonly LineChange[] | null;
 }
@@ -82,6 +87,7 @@ export interface NewSkill {
   readonly text: unknown;
   /** Нет, null или пустое — не написано. */
   readonly whenToUse?: unknown;
+  readonly signs?: readonly SkillSign[];
   readonly categoryIds: unknown;
   readonly visibility?: unknown;
 }
@@ -93,6 +99,8 @@ export interface SkillPatch {
   readonly text?: unknown;
   /** null или пустое — убрать. */
   readonly whenToUse?: unknown;
+  /** Список целиком; пустой — убрать все. */
+  readonly signs?: readonly SkillSign[];
 }
 
 export interface SkillQuery {
@@ -114,7 +122,7 @@ export type SkillFailure =
   | { readonly ok: false; readonly error: SkillError; readonly suggestion?: string }
   /** Скилл успели изменить: ничего не записано, рядом нынешний (Т09.72). */
   | { readonly ok: false; readonly error: 'changed'; readonly skill: Skill }
-  /** Откат: текст и так такой. */
+  /** Откат: текст и признаки и так такие. */
   | { readonly ok: false; readonly error: 'same' };
 export type SkillResult<T> = { readonly ok: true; readonly value: T } | SkillFailure;
 
@@ -129,7 +137,7 @@ export interface Skills {
    * по умолчанию нет (Т19.03).
    */
   create(actor: JournalActor, input: NewSkill): Promise<SkillResult<Skill>>;
-  /** Исправить имя, текст и «когда применять». Категории и видимость меняют общие адреса вещи. */
+  /** Исправить имя, текст, «когда применять» и признаки. Категории и видимость меняют общие адреса вещи. */
   update(actor: JournalActor, id: string, patch: SkillPatch): Promise<SkillResult<Skill>>;
   /**
    * Версии, новые первыми. Автор видит все, Мастер — все, кроме написанных, пока скилл был личным; остальные — правки с тех пор, как скилл им открыли, и текст, который
@@ -137,7 +145,7 @@ export interface Skills {
    */
   versions(actor: JournalActor, id: string, query?: { readonly limit?: number; readonly before?: number }): Promise<SkillResult<SkillVersionPage>>;
   version(actor: JournalActor, id: string, number: number): Promise<SkillResult<SkillVersion>>;
-  /** Вернуть текст прошлой версии новой правкой (Т10.20); имя и «когда применять» остаются нынешними (Т10.42). Кто правит скилл, тот и откатывает. */
+  /** Вернуть текст и признаки прошлой версии новой правкой (Т10.20); имя и «когда применять» остаются нынешними (Т10.42). Кто правит скилл, тот и откатывает. */
   restore(actor: JournalActor, id: string, number: number, revision: number): Promise<SkillResult<Skill>>;
   /** Человек видел скилл до этой правки: пометка снимается, а назад увиденное не идёт. */
   seen(actor: JournalActor, id: string, revision: number): Promise<SkillResult<void>>;
@@ -163,6 +171,7 @@ interface VersionRow {
   newTitle: boolean;
   newText: boolean;
   newWhen: boolean;
+  newSigns: boolean;
 }
 
 const seenBy = (viewer: string): string => markColumns(MARKED_SKILL, viewer);
@@ -170,7 +179,7 @@ const SEEN = (viewer: string): string => markedFrom(MARKED_SKILL, viewer);
 
 /** Номера идут подряд: предыдущая — с номером на единицу меньше. Раньше $2 для человека ничего нет, и сравнить с тем нельзя. */
 const VERSION = `v."number", v."title", v."whenToUse", v."authorId", u."email" AS "authorEmail", v."createdAt", CASE WHEN v."restoredFrom" >= $2 THEN v."restoredFrom" END AS "restoredFrom",
-  p."number" IS NULL AS "first", v."title" IS DISTINCT FROM p."title" AS "newTitle", v."text" IS DISTINCT FROM p."text" AS "newText", v."whenToUse" IS DISTINCT FROM p."whenToUse" AS "newWhen"`;
+  p."number" IS NULL AS "first", v."title" IS DISTINCT FROM p."title" AS "newTitle", v."text" IS DISTINCT FROM p."text" AS "newText", v."whenToUse" IS DISTINCT FROM p."whenToUse" AS "newWhen", v."signs" <> coalesce(p."signs", '[]') AS "newSigns"`;
 const VERSIONS = `"skill_version" v LEFT JOIN "skill_version" p ON p."skillId" = v."skillId" AND p."number" = v."number" - 1 AND p."number" >= $2 LEFT JOIN "user" u ON u."id" = v."authorId"`;
 
 const toVersion = (r: VersionRow): SkillVersionItem => ({
@@ -181,7 +190,9 @@ const toVersion = (r: VersionRow): SkillVersionItem => ({
   createdAt: r.createdAt,
   // У первой версии сравнивать не с чем: новым считается всё, что в ней есть.
   changed:
-    r.first && r.number !== 1 ? null : [...(r.newTitle ? (['title'] as const) : []), ...(r.newText ? (['text'] as const) : []), ...(r.newWhen ? (['whenToUse'] as const) : [])],
+    r.first && r.number !== 1
+      ? null
+      : [...(r.newTitle ? (['title'] as const) : []), ...(r.newText ? (['text'] as const) : []), ...(r.newWhen ? (['whenToUse'] as const) : []), ...(r.newSigns ? (['signs'] as const) : [])],
   restoredFrom: r.restoredFrom,
 });
 
@@ -202,6 +213,18 @@ function skillWhen(v: unknown): string | null | undefined {
 
 const NOT_FOUND = { ok: false, error: 'not-found' } as const;
 
+/** То, что правят в самом скилле; имя — у вещи. */
+interface Body {
+  readonly text: string;
+  readonly whenToUse: string | null;
+  readonly signs: readonly SkillSign[];
+}
+const EMPTY: Body = { text: '', whenToUse: null, signs: [] };
+
+/** Журнал знает, что признаки меняли, но не какие: в них слова автора. */
+const signsChange = (was: readonly SkillSign[], now: readonly SkillSign[]) =>
+  sameSigns(was, now) ? {} : { signs: { after: now.length === 0 ? 'none' : was.length === 0 ? 'set' : 'replaced' } };
+
 export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Skills {
   async function isSkill(id: string): Promise<boolean> {
     if (!isUuid(id)) return false;
@@ -212,8 +235,8 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
     if (!(await isSkill(id))) return NOT_FOUND;
     const thing = await things.get(actor, id);
     if (!thing.ok) return thing;
-    const r = await pool.query<{ email: string; master: boolean; text: string | null; whenToUse: string | null; revision: number | null; updatedAt: Date | null; updated: boolean; seenRevision: number | null }>(
-      `SELECT u."email", s."text", s."whenToUse", s."revision", s."updatedAt", ${seenBy('$2')},
+    const r = await pool.query<{ email: string; master: boolean; text: string | null; whenToUse: string | null; signs: SkillSign[] | null; revision: number | null; updatedAt: Date | null; updated: boolean; seenRevision: number | null }>(
+      `SELECT u."email", s."text", s."whenToUse", s."signs", s."revision", s."updatedAt", ${seenBy('$2')},
               EXISTS (SELECT 1 FROM "installation" WHERE "masterUserId" = $2) AS "master"
          FROM "thing" t JOIN "user" u ON u."id" = t."authorId" LEFT JOIN "skill" s ON s."id" = t."id" ${SEEN('$2')} WHERE t."id" = $1`,
       [id, actor.id],
@@ -233,6 +256,7 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
         updated: row.updated,
         seenRevision: row.seenRevision,
         text: row.text ?? '',
+        signs: row.signs ?? [],
         revision: row.revision ?? 0,
       },
     };
@@ -249,17 +273,17 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
     return r.rows[0]?.mine === true ? 1 : readsSince(q, id, actor.id, r.rows[0]?.revision ?? 1);
   }
 
-  const upsertText = (client: pg.PoolClient, id: string, now: { text: string; whenToUse: string | null }, revision: number) =>
+  const upsertText = (client: pg.PoolClient, id: string, now: Body, revision: number) =>
     client.query(
-      `INSERT INTO "skill" ("id", "text", "whenToUse", "revision") VALUES ($1, $2, $3, $4)
-       ON CONFLICT ("id") DO UPDATE SET "text" = excluded."text", "whenToUse" = excluded."whenToUse", "revision" = excluded."revision", "updatedAt" = now()`,
-      [id, now.text, now.whenToUse, revision],
+      `INSERT INTO "skill" ("id", "text", "whenToUse", "signs", "revision") VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT ("id") DO UPDATE SET "text" = excluded."text", "whenToUse" = excluded."whenToUse", "signs" = excluded."signs", "revision" = excluded."revision", "updatedAt" = now()`,
+      [id, now.text, now.whenToUse, JSON.stringify(now.signs), revision],
     );
 
-  /** Нынешние текст, «когда применять» и номер под замком вещи; у скилла прежних версий строки нет. */
-  async function current(client: pg.PoolClient, id: string): Promise<{ text: string; whenToUse: string | null; revision: number }> {
-    const r = await client.query<{ text: string; whenToUse: string | null; revision: number }>('SELECT "text", "whenToUse", "revision" FROM "skill" WHERE "id" = $1', [id]);
-    return r.rows[0] ?? { text: '', whenToUse: null, revision: 0 };
+  /** Нынешнее содержимое и номер под замком вещи; у скилла прежних версий строки нет. */
+  async function current(client: pg.PoolClient, id: string): Promise<Body & { readonly revision: number }> {
+    const r = await client.query<Body & { revision: number }>('SELECT "text", "whenToUse", "signs", "revision" FROM "skill" WHERE "id" = $1', [id]);
+    return r.rows[0] ?? { ...EMPTY, revision: 0 };
   }
 
   async function changedNow(actor: JournalActor, id: string): Promise<SkillFailure> {
@@ -315,7 +339,7 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
       const whenToUse = skillWhen(input.whenToUse);
       if (whenToUse === undefined) return { ok: false, error: 'bad-when-to-use' };
       if (!Array.isArray(input.categoryIds)) return { ok: false, error: 'bad-category' };
-      const { title, categoryIds, visibility } = input;
+      const { title, categoryIds, visibility, signs = [] } = input;
       const made = await things.createStep<'bad-visibility' | 'bad-category'>(actor, { kind: 'skill', title, categoryIds, ...(visibility === undefined ? {} : { visibility }) }, {}, {
         gate: async (_client, { after, tree, visibilityFrom }) => {
           // Без категории — только когда выбрать не из чего (Т16.50).
@@ -323,10 +347,10 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
           return visibility === undefined && visibilityFrom === null ? 'bad-visibility' : null;
         },
         done: async (client, id) => {
-          await client.query('INSERT INTO "skill" ("id", "text", "whenToUse", "revision") VALUES ($1, $2, $3, 1)', [id, text, whenToUse]);
+          await client.query('INSERT INTO "skill" ("id", "text", "whenToUse", "signs", "revision") VALUES ($1, $2, $3, $4, 1)', [id, text, whenToUse, JSON.stringify(signs)]);
         },
         // Текст в журнал не пишется: только отметка, что он есть.
-        entry: { change: { text: { after: 'set' }, ...(whenToUse === null ? {} : { 'when-to-use': { after: 'set' } }) } },
+        entry: { change: { text: { after: 'set' }, ...(whenToUse === null ? {} : { 'when-to-use': { after: 'set' } }), ...signsChange([], signs) } },
       });
       return made.ok ? get(actor, made.value.id) : made;
     },
@@ -338,23 +362,24 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
       if (whenToUse === undefined) return { ok: false, error: 'bad-when-to-use' };
       if (!(await isSkill(id))) return NOT_FOUND;
       let writes = false;
-      let next: { text: string; whenToUse: string | null } = { text: '', whenToUse: null };
+      let next = EMPTY;
       const step: { -readonly [K in keyof ThingStep<'changed'>]: ThingStep<'changed'>[K] } = {
         // Вещь уже под замком: правки одного скилла идут по очереди, и номер сверяется с последним записанным.
         gate: async (client) => {
           const now = await current(client, id);
           if (now.revision !== patch.revision) return 'changed';
-          next = { text: text ?? now.text, whenToUse: patch.whenToUse === undefined ? now.whenToUse : whenToUse };
+          next = { text: text ?? now.text, whenToUse: patch.whenToUse === undefined ? now.whenToUse : whenToUse, signs: patch.signs ?? now.signs };
           const change = {
             ...(next.text === now.text ? {} : { text: { after: now.text === '' ? 'set' : 'replaced' } }),
             ...(next.whenToUse === now.whenToUse ? {} : { 'when-to-use': { after: next.whenToUse === null ? 'none' : now.whenToUse === null ? 'set' : 'replaced' } }),
+            ...signsChange(now.signs, next.signs),
           };
           writes = Object.keys(change).length > 0;
           if (writes) step.entry = { change };
           return null;
         },
         done: async (client) => {
-          // Имя, текст и «когда применять» одним сохранением — одна правка: номер от имени уже мог вырасти.
+          // Всё, что изменилось одним сохранением, вместе с именем — одна правка: номер от имени уже мог вырасти.
           if (writes) await upsertText(client, id, next, patch.revision + 1);
         },
       };
@@ -379,32 +404,34 @@ export function createSkills(pool: pg.Pool, things: Things & SteppedThings): Ski
     async version(actor, id, number) {
       const may = await opened(actor, id);
       if (!may.ok) return may;
-      const r = await pool.query<VersionRow & { text: string; was: string | null }>(
-        `SELECT ${VERSION}, v."text", p."text" AS "was" FROM ${VERSIONS} WHERE v."skillId" = $1 AND v."number" >= $2 AND v."number" = $3`,
+      const r = await pool.query<VersionRow & { text: string; signs: SkillSign[]; was: string | null }>(
+        `SELECT ${VERSION}, v."text", v."signs", p."text" AS "was" FROM ${VERSIONS} WHERE v."skillId" = $1 AND v."number" >= $2 AND v."number" = $3`,
         [id, await firstSeen(pool, actor, id), number],
       );
       const row = r.rows[0];
       if (row === undefined) return NOT_FOUND;
-      return { ok: true, value: { ...toVersion(row), text: row.text, diff: row.was === null ? null : lineDiff(row.was, row.text) } };
+      return { ok: true, value: { ...toVersion(row), text: row.text, signs: row.signs, diff: row.was === null ? null : lineDiff(row.was, row.text) } };
     },
 
     async restore(actor, id, number, revision) {
       if (!(await isSkill(id))) return NOT_FOUND;
-      let next: { text: string; whenToUse: string | null } = { text: '', whenToUse: null };
-      const r = await things.updateStep<'changed' | 'same' | 'not-found'>(actor, id, {}, {
+      let next = EMPTY;
+      const step: { -readonly [K in keyof ThingStep<'changed' | 'same' | 'not-found'>]: ThingStep<'changed' | 'same' | 'not-found'>[K] } = {
         gate: async (client) => {
           const now = await current(client, id);
           if (now.revision !== revision) return 'changed';
           // Граница та же, что у просмотра (Т10.41): версии раньше неё для человека нет.
-          const v = (await client.query<{ text: string }>('SELECT "text" FROM "skill_version" WHERE "skillId" = $1 AND "number" = $2 AND "number" >= $3', [id, number, await firstSeen(client, actor, id)])).rows[0];
+          const v = (await client.query<{ text: string; signs: SkillSign[] }>('SELECT "text", "signs" FROM "skill_version" WHERE "skillId" = $1 AND "number" = $2 AND "number" >= $3', [id, number, await firstSeen(client, actor, id)])).rows[0];
           if (v === undefined) return 'not-found';
-          next = { text: v.text, whenToUse: now.whenToUse };
-          return next.text === now.text ? 'same' : null;
+          next = { text: v.text, whenToUse: now.whenToUse, signs: v.signs };
+          const change = { ...(next.text === now.text ? {} : { text: { after: 'replaced' } }), ...signsChange(now.signs, next.signs) };
+          step.entry = { change };
+          return Object.keys(change).length === 0 ? 'same' : null;
         },
         done: async (client) => void (await upsertText(client, id, next, revision + 1)),
-        entry: { change: { text: { after: 'replaced' } } },
         restoredFrom: number,
-      });
+      };
+      const r = await things.updateStep(actor, id, {}, step);
       if (r.ok) return get(actor, id);
       return r.error === 'changed' ? changedNow(actor, id) : { ok: false, error: r.error };
     },
