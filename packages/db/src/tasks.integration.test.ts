@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { openDatabase, PersonalClosedError, type ChatTask, type Chats, type Database, type Memory, type PersonalKeys, type TaskRead, type Tasks } from './index.js';
+import { openDatabase, PersonalClosedError, ROLE_ID_SECRET, SECRET_ID_SECRET, type ChatTask, type Chats, type Database, type Memory, type PersonalKeys, type TaskRead, type Tasks } from './index.js';
 import { memoryJournal } from './memory-journal.test.js';
 
 const url = process.env['TEST_DATABASE_URL'] ?? '';
@@ -497,6 +497,202 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
       expect(await tasks.change(alice, chatId, { ...now, seen: seenOf(await current(chatId)), reading, changes: [{ op: 'fill', node: 'T1', deliverable: 'b' }] })).toMatchObject({ ok: true });
       expect((await current(chatId))[0]?.doc.given.messages).toEqual([now.messageId]);
     }
+  });
+
+  describe('план, у которого закрытое коллегам лежит под ключом автора отдельно (6.138, Т19.01)', () => {
+    type Closed = { path: string; field: string; value: unknown }[];
+    /** Общий ключ пишет только вторая версия, поэтому строку в её виде тест собирает сам, доступом Системы. */
+    async function opened(ownerId: string, content: unknown): Promise<Buffer> {
+      const ids = new Map((await admin.query<{ name: string; value: string }>('SELECT "name", "value" FROM "system_secret"')).rows.map((r) => [r.name, r.value]));
+      const post = async (path: string, body: unknown, token = ''): Promise<{ data: { ciphertext: string }; auth: { client_token: string } }> => {
+        const r = await fetch(`${address}/v1/${path}`, { method: 'POST', headers: token === '' ? {} : { 'X-Vault-Token': token }, body: JSON.stringify(body) });
+        expect(r.status).toBe(200);
+        return (await r.json()) as { data: { ciphertext: string }; auth: { client_token: string } };
+      };
+      const { client_token } = (await post('auth/approle/login', { role_id: ids.get(ROLE_ID_SECRET), secret_id: ids.get(SECRET_ID_SECRET) })).auth;
+      const b64 = (x: string): string => Buffer.from(x).toString('base64');
+      const r = await post('personal/encrypt/opened', { plaintext: b64(JSON.stringify(content)), associated_data: b64(ownerId) }, client_token);
+      return Buffer.from(`opened:${r.data.ciphertext}`);
+    }
+    const mine = async (ownerId: string, value: unknown): Promise<Buffer> => Buffer.from(await keys.encryptPersonal(ownerId, Buffer.from(JSON.stringify(value))));
+    /** Часть под ключом автора: её место — чат и номер задачи. */
+    const own = async (ownerId: string, chatId: string, places: unknown, number = 1): Promise<string> => (await mine(ownerId, { chatId, number, places })).toString('utf8');
+    const put = async (chatId: string, sealed: Buffer, version = 2, number = 1): Promise<void> => {
+      await admin.query('UPDATE "chat_task" SET "sealed" = $2, "formatVersion" = $3 WHERE "chatId" = $1 AND "number" = $4', [chatId, sealed, version, number]);
+    };
+    const sealedOf = async (chatId: string, number = 1): Promise<{ sealed: Buffer; formatVersion: number }> =>
+      (await admin.query<{ sealed: Buffer; formatVersion: number }>('SELECT "sealed", "formatVersion" FROM "chat_task" WHERE "chatId" = $1 AND "number" = $2', [chatId, number])).rows[0] as never;
+
+    /** Личный чат, открытый Бобу: задача с планом, её «зачем» и «что отдаёт» второго пункта закрыты ему. */
+    async function shared(email: string): Promise<{ author: Person; chatId: string; before: readonly ChatTask[]; closed: Closed; doc: Record<string, unknown> }> {
+      const author = await person(email);
+      const chatId = await newChat(true, author);
+      const t = await turn(chatId, 'сделай', author);
+      const made = await tasks.change(author, chatId, { ...t, seen: new Map(), reading, changes: [
+        { op: 'open', aim: 'ЗАЧЕМ', deliverable: 'отчёт', done_when: 'сдан' },
+        { op: 'plan', node: 'new', items: [{ deliverable: 'первый' }, { deliverable: 'ВТОРОЙ' }] },
+      ] });
+      expect(made).toMatchObject({ ok: true });
+      await admin.query('INSERT INTO "thing_access" ("thingId", "userId") VALUES ($1, $2)', [chatId, bob.id]);
+      // Как после «поделиться» (5.15): чат больше не личный по происхождению, прежние слова всё ещё зашифрованы.
+      await admin.query('UPDATE "thing" SET "personalOrigin" = false WHERE "id" = $1', [chatId]);
+      const before = await current(chatId, author);
+      const doc = structuredClone(before[0]?.doc) as unknown as { aim: unknown; items: { deliverable: unknown }[] };
+      doc.aim = null;
+      (doc.items[1] as { deliverable: unknown }).deliverable = null;
+      const closed = [{ path: '', field: 'aim', value: 'ЗАЧЕМ' }, { path: '2', field: 'deliverable', value: 'ВТОРОЙ' }];
+      return { author, chatId, before, closed, doc: doc as never };
+    }
+    /** Слова, с которых началась задача, тоже под общим ключом: так их закроет вторая версия. */
+    async function openWords(ownerId: string, chatId: string): Promise<void> {
+      const r = await admin.query<{ id: string; sealed: Buffer }>(`SELECT "id", "sealed" FROM "chat_message" WHERE "chatId" = $1 AND "sealed" IS NOT NULL AND "role" = 'person'`, [chatId]);
+      for (const m of r.rows) {
+        const words = JSON.parse(Buffer.from(await keys.decryptPersonal(ownerId, m.sealed)).toString('utf8')) as unknown;
+        await admin.query('UPDATE "chat_message" SET "sealed" = $2 WHERE "id" = $1', [m.id, await opened(ownerId, words)]);
+      }
+    }
+    const lostFile = randomUUID();
+    const places = (closed: Closed): unknown => closed.map(({ path, field }) => ({ path, field }));
+    const seen = async (who: Person, chatId: string) => {
+      const r = await tasks.view(who, chatId);
+      if (!r.ok) throw new Error(r.error);
+      return r.value.tasks.map((x) => ({ aim: x.aim, deliverable: x.deliverable, closed: x.closed, items: x.items.map((i) => [i.deliverable, i.closed]) }));
+    };
+
+    it('автору и модели — та же задача; ключ автора стёрт — коллеге видно открытое, остальное закрыто; автор пишет прежним видом', async () => {
+      const { author, chatId, before, closed, doc } = await shared('split-a@example.invalid');
+      await put(chatId, await opened(author.id, { doc, closed: places(closed), own: await own(author.id, chatId, closed) }));
+      expect(await current(chatId, author)).toEqual(before);
+      const all = [{ aim: 'ЗАЧЕМ', deliverable: 'отчёт', closed: [], items: [['первый', []], ['ВТОРОЙ', []]] }];
+      expect(await seen(author, chatId)).toEqual(all);
+      expect(await seen(bob, chatId)).toEqual(all);
+      // Правка автора: строка снова целиком под его ключом, ничего не потеряно.
+      expect(await tasks.edit(author, chatId, 1, 1, [{ op: 'set', path: '', deliverable: 'отчёт-2' }])).toMatchObject({ ok: true });
+      const row = await sealedOf(chatId);
+      expect([row.formatVersion, row.sealed.toString('utf8').startsWith('vault:v')]).toEqual([1, true]);
+      expect((await current(chatId, author))[0]?.doc).toMatchObject({ aim: 'ЗАЧЕМ', deliverable: 'отчёт-2', items: [{ deliverable: 'первый' }, { deliverable: 'ВТОРОЙ' }] });
+
+      await put(chatId, await opened(author.id, { doc, closed: places(closed), own: await own(author.id, chatId, closed) }));
+      await openWords(author.id, chatId);
+      await keys.deletePersonalKey(author.id);
+      expect(await seen(bob, chatId)).toEqual([{ aim: null, deliverable: 'отчёт', closed: ['aim'], items: [['первый', []], [null, ['deliverable']]] }]);
+      expect(await tasks.viewOne(bob, chatId, 1)).toMatchObject({ ok: true, value: { aim: null, deliverable: 'отчёт' } });
+      // Автору и модели — отказ: план без этих мест записать нельзя.
+      await expect(tasks.current(author, chatId)).rejects.toThrow('ключа нет');
+      await expect(tasks.view(author, chatId)).rejects.toThrow('ключа нет');
+      await expect(tasks.edit(author, chatId, 1, 2, [{ op: 'set', path: '', deliverable: 'x' }])).rejects.toThrow('ключа нет');
+    });
+
+    it('материал закрывается целиком: ни файла, ни объёма, ни прочитанного', async () => {
+      const { author, chatId, before, doc } = await shared('split-m@example.invalid');
+      const value = { fileId: randomUUID(), scope: 'ГЛАВА 3', read: { whole: true } };
+      const given = { ...before[0]?.doc.given, materials: [{ writtenIn: 2 }] };
+      const closed = [{ path: 'given.0', field: 'material', value }];
+      await put(chatId, await opened(author.id, { doc: { ...doc, given }, closed: places(closed), own: await own(author.id, chatId, closed) }));
+      expect((await current(chatId, author))[0]?.doc.given.materials).toEqual([{ ...value, writtenIn: 2 }]);
+      // Возвращённое проходит те же правила, что и обычно: файла нет — чужому закрыт.
+      expect(await tasks.view(bob, chatId)).toMatchObject({ ok: true, value: { tasks: [{ given: { materials: [{ closed: true }] } }] } });
+      await openWords(author.id, chatId);
+      await keys.deletePersonalKey(author.id);
+      const r = await tasks.view(bob, chatId);
+      expect(r).toMatchObject({ ok: true, value: { tasks: [{ given: { materials: [{ closed: true }] } }] } });
+      expect(JSON.stringify(r)).not.toContain('ГЛАВА');
+    });
+
+    it('место из части под ключом автора закрыто коллеге по правам, хотя часть и открылась', async () => {
+      const { author, chatId, before, closed, doc } = await shared('split-r@example.invalid');
+      await put(chatId, await opened(author.id, { doc, closed: places(closed), own: await own(author.id, chatId, closed) }));
+      const lost = randomUUID();
+      const seq = before[0]?.doc.writtenIn.aim;
+      const answer = await admin.query<{ id: string }>('SELECT "id" FROM "chat_message" WHERE "chatId" = $1 AND "seq" = $2', [chatId, seq]);
+      await admin.query(`INSERT INTO "chat_source" ("chatId", "kind", "sourceId", "via", "fromSeq") VALUES ($1, 'file', $3, 'read', $2)`, [chatId, seq, lost]);
+      await admin.query(`INSERT INTO "chat_answer_source" ("messageId", "kind", "sourceId", "via") VALUES ($1, 'file', $2, 'read')`, [answer.rows[0]?.id, lost]);
+      expect((await seen(bob, chatId)).map((x) => x.aim)).toEqual([null]);
+      expect((await seen(author, chatId)).map((x) => x.aim)).toEqual(['ЗАЧЕМ']);
+    });
+
+    it('части не сходятся, не тот ключ, часть другой задачи или чата — ошибка, а не план с дырой', async () => {
+      const { author, chatId, closed, doc } = await shared('split-b@example.invalid');
+      const good = await own(author.id, chatId, closed);
+      const one = (path: string, field: string, value: unknown = 'x') => ({ path, field, value });
+      const whole = async (list: Closed) => ({ doc, closed: places(list), own: await own(author.id, chatId, list) });
+      const wrong: [string, unknown][] = [
+        ['лишнее место', { doc, closed: places(closed.slice(0, 1)), own: good }],
+        ['места не хватает', { doc, closed: places(closed), own: await own(author.id, chatId, closed.slice(0, 1)) }],
+        ['дважды одно место', { doc, closed: places(closed), own: await own(author.id, chatId, [closed[0], closed[0]]) }],
+        ['нет такого пункта', await whole([one('7', 'result')])],
+        ['нет такого поля', await whole([one('', 'items')])],
+        ['нет такого материала', await whole([one('given.5', 'material', { fileId: lostFile, scope: '' })])],
+        ['материал без файла', await whole([one('given.0', 'material')])],
+        ['другой чат', { doc, closed: places(closed), own: await own(author.id, randomUUID(), closed) }],
+        ['другая задача', { doc, closed: places(closed), own: await own(author.id, chatId, closed, 2) }],
+        ['пустая часть', { doc, closed: places(closed), own: (await mine(author.id, null)).toString('utf8') }],
+        ['закрытое под общим ключом', { doc, closed: places(closed), own: (await opened(author.id, { chatId, number: 1, places: closed })).toString('utf8') }],
+        ['ключ другого', { doc, closed: places(closed), own: await own(bob.id, chatId, closed) }],
+        ['нет части', { doc, closed: places(closed) }],
+      ];
+      const rows: [string, Buffer][] = [];
+      for (const [what, content] of wrong) rows.push([what, await opened(author.id, content)]);
+      rows.push(['вся строка под ключом автора', await mine(author.id, { doc, closed: places(closed), own: good })]);
+      for (const [what, row] of rows) {
+        await put(chatId, row);
+        for (const who of [author, bob]) await expect(tasks.view(who, chatId), what).rejects.toThrow();
+        await expect(tasks.current(author, chatId), what).rejects.toThrow();
+      }
+    });
+
+    it('«закрыто» — только когда ключа нет: испорчено и ключ создан заново — ошибка и коллеге', async () => {
+      const { author, chatId, closed, doc } = await shared('split-e@example.invalid');
+      const part = await own(author.id, chatId, closed);
+      const row = await opened(author.id, { doc, closed: places(closed), own: part });
+      const at = part.length - 6;
+      await put(chatId, await opened(author.id, { doc, closed: places(closed), own: `${part.slice(0, at)}${part[at] === 'A' ? 'B' : 'A'}${part.slice(at + 1)}` }));
+      await expect(tasks.view(bob, chatId)).rejects.toThrow(/ответ 400/);
+      await put(chatId, row);
+      await openWords(author.id, chatId);
+      await keys.deletePersonalKey(author.id);
+      expect((await seen(bob, chatId)).map((x) => [x.aim, x.deliverable])).toEqual([[null, 'отчёт']]);
+      // Ключ с тем же именем появился снова: прежнее им не открыть, и это не «стёрт».
+      await keys.encryptPersonal(author.id, Buffer.from('новое'));
+      await expect(tasks.view(bob, chatId)).rejects.toThrow(/ответ 400/);
+    });
+
+    it('задача до границы истории — целиком под ключом автора: коллега её не видит, и без ключа она не роняет ему остальной план', async () => {
+      const { author, chatId } = await shared('split-h@example.invalid');
+      const later = await turn(chatId, 'ещё', author);
+      expect(await tasks.change(author, chatId, { ...later, seen: new Map(), reading, changes: [{ op: 'open', aim: 'ПОЗЖЕ', deliverable: 'письмо' }] })).toMatchObject({ ok: true });
+      const list = [{ path: '', field: 'aim', value: 'ПОЗЖЕ' }];
+      const second = (await current(chatId, author))[1]?.doc;
+      await put(chatId, await opened(author.id, { doc: { ...second, aim: null }, closed: places(list), own: await own(author.id, chatId, list, 2) }), 2, 2);
+      const said = await admin.query<{ seq: string; parts: unknown; sealed: Buffer }>('SELECT "seq", "sealed" FROM "chat_message" WHERE "id" = $1', [later.messageId]);
+      await admin.query('UPDATE "chat" SET "openFrom" = $2 WHERE "id" = $1', [chatId, said.rows[0]?.seq]);
+      // Сообщение после границы вторая версия тоже закроет общим ключом.
+      const words = JSON.parse(Buffer.from(await keys.decryptPersonal(author.id, said.rows[0]?.sealed as Buffer)).toString('utf8')) as unknown;
+      await admin.query('UPDATE "chat_message" SET "sealed" = $2 WHERE "id" = $1', [later.messageId, await opened(author.id, words)]);
+      expect([(await sealedOf(chatId)).formatVersion, (await sealedOf(chatId)).sealed.toString('utf8').startsWith('vault:v')]).toEqual([1, true]);
+      expect((await seen(author, chatId)).map((x) => x.aim)).toEqual(['ЗАЧЕМ', 'ПОЗЖЕ']);
+      expect((await seen(bob, chatId)).map((x) => x.aim)).toEqual(['ПОЗЖЕ']);
+      await keys.deletePersonalKey(author.id);
+      expect((await seen(bob, chatId)).map((x) => [x.aim, x.deliverable])).toEqual([[null, 'письмо']]);
+      expect(await tasks.viewOne(bob, chatId, 1)).toEqual({ ok: true, value: null, canEdit: false });
+    });
+
+    it('слова, с которых началась задача, под стёртым ключом — задача не видна, а не ошибка', async () => {
+      const { author, chatId, closed, doc } = await shared('split-w@example.invalid');
+      await put(chatId, await opened(author.id, { doc, closed: places(closed), own: await own(author.id, chatId, closed) }));
+      await keys.deletePersonalKey(author.id);
+      expect(await seen(bob, chatId)).toEqual([]);
+    });
+
+    it('хранилище заперто — ошибка и коллеге, а не «закрыто»', async () => {
+      const { author, chatId, closed, doc } = await shared('split-z@example.invalid');
+      await put(chatId, await opened(author.id, { doc, closed: places(closed), own: await own(author.id, chatId, closed) }));
+      docker('restart', container);
+      await waitKeys();
+      await expect(tasks.view(bob, chatId)).rejects.toThrow(PersonalClosedError);
+      expect(await keys.open(code, { id: master.id, email: master.email })).toMatchObject({ ok: true });
+      expect((await seen(bob, chatId)).map((x) => x.aim)).toEqual(['ЗАЧЕМ']);
+    });
   });
 
   it('удаляется вместе с чатом', async () => {

@@ -68,8 +68,12 @@ export interface TaskReader {
 /** Файлы, названные в узлах: имя и личный ли. Нет в карте — файла больше нет. */
 export type MaterialFiles = ReadonlyMap<string, { readonly name: string; readonly personal: boolean }>;
 
+/** writtenIn места, которое лежало под стёртым ключом автора (6.138): закрыто всем. */
+export const LOST_PART = -1;
+
 /** Закрыто ли поле: записано в закрытом ответе. Не известно, в каком, — закрыто; слова человека — нет. */
 function isClosed(node: TaskItem | TaskDoc, field: TaskField, { shut }: Pick<TaskReader, 'shut'>): boolean {
+  if (node.writtenIn[field] === LOST_PART) return true;
   const value = (node as Partial<TaskDoc>)[field] ?? null;
   if (shut.size === 0 || value === null) return false;
   if (field === 'doneWhen' && value === DEFAULT_DONE_WHEN) return false;
@@ -117,7 +121,7 @@ function fields(node: TaskItem | TaskDoc, names: readonly ShownField[], prefix: 
 function material(m: TaskMaterial, reader: TaskReader, files: MaterialFiles): MaterialView {
   const file = files.get(m.fileId);
   // Файла нет — личный ли он, уже не узнать: чужому закрыто.
-  if (reader.shut.has(m.writtenIn) || (!reader.owner && (file === undefined || file.personal))) return { closed: true };
+  if (m.writtenIn === LOST_PART || reader.shut.has(m.writtenIn) || (!reader.owner && (file === undefined || file.personal))) return { closed: true };
   const read = m.read === undefined ? null : 'whole' in m.read ? ('all' as const) : { done: m.read.spans.reduce((n, [a, b]) => n + b - a, 0), total: m.read.total };
   return { closed: false, fileId: m.fileId, name: file?.name ?? null, scope: m.scope, need: m.need ?? null, read };
 }

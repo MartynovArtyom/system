@@ -38,6 +38,13 @@ export class KeysUnavailableError extends Error {
   }
 }
 
+/** Ключа, которым закрыта строка, в хранилище нет: его стёрли (6.138). Само хранилище открыто и отвечает. */
+export class KeyGoneError extends KeysUnavailableError {
+  constructor() {
+    super('расшифровка: ключа нет');
+  }
+}
+
 /** Хранилище не приняло запрос из-за размера: порции (KEYS_PORTION) этого не допускают, значит, это ошибка в Системе. */
 export class KeysRequestTooLargeError extends Error {
   constructor(status: number) {
@@ -93,6 +100,7 @@ export interface PersonalKeys {
   open(code: string, by: JournalActor): Promise<OpenResult>;
   /** Зашифровать личное человека его ключом; ключ создаётся при первом обращении. */
   encryptPersonal(personId: string, bytes: Uint8Array): Promise<Uint8Array>;
+  /** Расшифровать строку этого человека: каким ключом она закрыта, говорит начало шифротекста (sealedWith). */
   decryptPersonal(personId: string, bytes: Uint8Array): Promise<Uint8Array>;
   /** Расшифровать несколько одним запросом к хранилищу (страница чата, карточка 3.1); порядок ответа — порядок входа. */
   decryptPersonalMany(personId: string, items: readonly Uint8Array[]): Promise<Uint8Array[]>;
@@ -209,6 +217,30 @@ function keyName(personId: string): string {
   return `p-${personId.toLowerCase()}`;
 }
 
+/**
+ * Общий ключ того, что открыто другим (карточка 6.138, Т19.01): открытое читается и тогда, когда ключ автора стёрт. Имя не
+ * начинается с `p-`, поэтому с ключом человека не совпадёт и `deletePersonalKey` до него не дотянется.
+ */
+const OPENED_KEY = 'opened';
+/** Шифротекст хранилища как есть — ключ человека; с отметкой впереди — общий ключ. */
+const PERSONAL_FORM = /^vault:v[0-9]+:/;
+/** Закрыто ли ключом человека, а не общим. */
+export const isPersonalForm = (bytes: Uint8Array): boolean => PERSONAL_FORM.test(Buffer.from(bytes).toString('utf8'));
+const OPENED_FORM = /^opened:(?=vault:v[0-9]+:)/;
+
+/**
+ * Каким ключом закрыта строка и что отдать хранилищу. Другой вид — ошибка: второй ключ после отказа первого не пробуется.
+ * Общий ключ один на всех, поэтому его шифротекст привязан к владельцу строки (associated_data): переставленный к другому
+ * человеку, он не расшифруется.
+ */
+function sealedWith(personId: string, bytes: Uint8Array): { key: string; item: { ciphertext: string; associated_data?: string } } {
+  const own = keyName(personId);
+  const text = Buffer.from(bytes).toString('utf8');
+  if (PERSONAL_FORM.test(text)) return { key: own, item: { ciphertext: text } };
+  if (!OPENED_FORM.test(text)) throw new KeysUnavailableError('расшифровка: неизвестный вид шифротекста');
+  return { key: OPENED_KEY, item: { ciphertext: text.replace(OPENED_FORM, ''), associated_data: Buffer.from(personId.toLowerCase(), 'utf8').toString('base64') } };
+}
+
 interface BaoResponse {
   readonly status: number;
   readonly body: Record<string, unknown> | null;
@@ -256,6 +288,12 @@ export function createPersonalKeys(pool: pg.Pool, journal: Journal, options: Per
     const errors = r.body?.['errors'];
     const text = Array.isArray(errors) ? errors.join(' ') : '';
     if (r.status === 413 || (r.status === 400 && /too large|high complexity/i.test(text))) throw new KeysRequestTooLargeError(r.status);
+  }
+
+  /** Отказ расшифровки: ключа с этим именем в хранилище больше нет. */
+  function refuseGone(r: BaoResponse): void {
+    const errors = r.body?.['errors'];
+    if (r.status === 400 && Array.isArray(errors) && errors.some((e) => typeof e === 'string' && /encryption key not found/i.test(e))) throw new KeyGoneError();
   }
 
   function data(r: BaoResponse): Record<string, unknown> {
@@ -467,10 +505,11 @@ export function createPersonalKeys(pool: pg.Pool, journal: Journal, options: Per
     },
 
     async decryptPersonal(personId, bytes) {
-      const name = keyName(personId);
+      const { key, item } = sealedWith(personId, bytes);
       await requireOpen();
-      const r = await inFlight(bytes.length, () => withToken('POST', `${MOUNT}/decrypt/${name}`, { ciphertext: Buffer.from(bytes).toString('utf8') }));
+      const r = await inFlight(bytes.length, () => withToken('POST', `${MOUNT}/decrypt/${key}`, item));
       refuseSize(r);
+      refuseGone(r);
       const pt = data(r)['plaintext'];
       if (r.status !== 200 || typeof pt !== 'string') fail('расшифровка', r);
       return new Uint8Array(Buffer.from(pt, 'base64'));
@@ -478,29 +517,34 @@ export function createPersonalKeys(pool: pg.Pool, journal: Journal, options: Per
 
     async decryptPersonalMany(personId, items) {
       if (items.length === 0) return [];
-      const name = keyName(personId);
+      const sealed = items.map((x) => sealedWith(personId, x));
       await requireOpen();
-      const portions = keysPortions(items.map((x) => x.length));
+      // Один запрос — один ключ: у каждого свои порции, места в ответе прежние.
+      const portions = [...new Set(sealed.map((x) => x.key))].flatMap((key) => {
+        const at = [...sealed.keys()].filter((i) => sealed[i]?.key === key);
+        return keysPortions(at.map((i) => (items[i] as Uint8Array).length)).map(({ from, to, bytes }) => ({ key, at: at.slice(from, to), bytes }));
+      });
       const out: Uint8Array[] = new Array<Uint8Array>(items.length);
       let next = 0;
       let failed = false;
       const work = async (): Promise<void> => {
         for (let p = portions[next++]; p !== undefined && !failed; p = portions[next++]) {
-          const { from, to, bytes } = p;
+          const { key, at, bytes } = p;
           try {
             const r = await inFlight(bytes, () =>
-              withToken('POST', `${MOUNT}/decrypt/${name}`, {
-                batch_input: items.slice(from, to).map((x) => ({ ciphertext: Buffer.from(x).toString('utf8') })),
+              withToken('POST', `${MOUNT}/decrypt/${key}`, {
+                batch_input: at.map((i) => sealed[i]?.item),
               }),
             );
             refuseSize(r);
+            refuseGone(r);
             const results = data(r)['batch_results'];
-            if (r.status !== 200 || !Array.isArray(results) || results.length !== to - from) fail('расшифровка', r);
+            if (r.status !== 200 || !Array.isArray(results) || results.length !== at.length) fail('расшифровка', r);
             for (const [i, item] of (results as unknown[]).entries()) {
               const pt = (item as { plaintext?: unknown } | null)?.plaintext;
               const err = (item as { error?: unknown } | null)?.error;
               if (typeof pt !== 'string' || (typeof err === 'string' && err !== '')) fail('расшифровка', r);
-              out[from + i] = new Uint8Array(Buffer.from(pt, 'base64'));
+              out[at[i] as number] = new Uint8Array(Buffer.from(pt, 'base64'));
             }
           } catch (err) {
             failed = true;
