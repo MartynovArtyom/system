@@ -242,10 +242,12 @@ interface TaskPlanProps {
   tick: number;
   /** Модель чата план не ведёт (Т07.43). */
   noTools: boolean;
+  /** Чат в архиве: план видно, править его нельзя, и агент по нему не ждёт. */
+  locked: boolean;
   /** Какой по счёту план прочитан: чат не перечитывает его зря. */
   onRevision: (n: number) => void;
 }
-export function TaskPlan({ chatId, tick, noTools, onRevision }: TaskPlanProps): ReactNode {
+export function TaskPlan({ chatId, tick, noTools, locked, onRevision }: TaskPlanProps): ReactNode {
   const { tr } = useApp();
   const [page, setPage] = useState<TasksPage | null>(null);
   const [failed, setFailed] = useState(false);
@@ -324,8 +326,8 @@ export function TaskPlan({ chatId, tick, noTools, onRevision }: TaskPlanProps): 
       key={t.number}
       chatId={chatId}
       task={t}
-      canEdit={canEdit}
-      editing={editing?.number === t.number}
+      canEdit={canEdit && !locked}
+      editing={!locked && editing?.number === t.number}
       onEdit={() => setEditing(t)}
       onCancel={() => setEditing(null)}
       onSaved={() => {
@@ -347,7 +349,7 @@ export function TaskPlan({ chatId, tick, noTools, onRevision }: TaskPlanProps): 
           {tr(list.length > 0 ? 'taskNoTools' : 'taskNoPlan')}
         </p>
       )}
-      {!noTools && page?.canEdit && list.some((t) => t.waits) && (
+      {!noTools && !locked && page?.canEdit && list.some((t) => t.waits) && (
         <p role="status" className="task-plan-note" data-testid="task-waits">
           {tr('taskWaits')}
         </p>
