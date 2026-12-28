@@ -10,6 +10,7 @@ import { browserFetch, expectSessionCarried } from './support/browser-api';
 import { expectSignedIn, newPassword, runInstaller, submitLogin, type MasterState } from './support/install';
 import { CABINET_COMP, HOME, INSTALL, LOGIN, SYSTEM_PEOPLE } from './support/paths';
 import { acceptInvitation, invite, shownInviteLink } from './support/people';
+import { hostForSystem } from './support/smtp';
 import {
   BACKUPS_API,
   BACKUPS_RUN_API,
@@ -24,6 +25,7 @@ import {
   THINGS_API,
 } from '../stage2/support/paths';
 import { startS3Stub } from '../stage2/support/s3stub';
+import { OWNER, REPO as STUB_REPO, startRepoStub } from '../master/support/repo-stub';
 import { connectStub, createChatApi, json, listConnections, messages, parse, sendAndWait, sendApi, type Sent } from '../stage3/support/llm';
 import { FAST_MODEL, SLOW_MODEL, fastAnswer, messageText, startLlmStub } from '../stage3/support/llm-stub';
 import { AGENTS_API, LLM_PRICES_API, SETTINGS_MODELS, agentPage, chatMessagesApi, chatPage, llmDefaultModelApi, llmLimitApi } from '../stage3/support/paths';
@@ -51,7 +53,7 @@ test.use({ actionTimeout: 5_000, navigationTimeout: 15_000 });
 const REPO = fileURLToPath(new URL('../../../', import.meta.url));
 const SHA = (process.env.EXPECTED_SHA ?? '').trim().toLowerCase();
 
-type Install = { name: string; port: number; base: string; envDir: string; master?: MasterState };
+type Install = { name: string; port: number; base: string; envDir: string; master?: MasterState; systemEnv?: Record<string, string> };
 
 const suffix = randomBytes(3).toString('hex');
 const A: Install = { name: `system-a-${suffix}`, port: 3101, base: 'http://127.0.0.1:3101', envDir: '' };
@@ -81,13 +83,17 @@ const M: Install = { name: `system-m-${suffix}`, port: 3114, base: 'http://127.0
 const N: Install = { name: `system-n-${suffix}`, port: 3115, base: 'http://127.0.0.1:3115', envDir: '' };
 /** Расход ответа, посреди которого сервер убит (Т02.50, карточка 3.36). */
 const O: Install = { name: `system-o-${suffix}`, port: 3116, base: 'http://127.0.0.1:3116', envDir: '' };
+/** Ключ репозитория (Т18.11, карточка 7.1): адрес заглушки GitHub задаётся только окружением сервера. */
+const R: Install = { name: `system-r-${suffix}`, port: 3119, base: 'http://127.0.0.1:3119', envDir: '' };
 
 // Идентификатор записи: UUID или длинный шестнадцатеричный/числовой код. В пути — только сегмент целиком.
 const ID_IN_PATH = /\/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\d+)(?:\/|$)/i;
 const ID_IN_BODY = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 
 function compose(inst: Install, args: string[]): string {
-  return execFileSync('docker', ['compose', '-p', inst.name, ...args], {
+  // Окружение сервера сверх обычного — вторым файлом compose во временной папке: сам docker-compose.yml о заглушках не знает.
+  const extra = inst.systemEnv ? ['-f', 'docker-compose.yml', '-f', join(inst.envDir, 'extra.json')] : [];
+  return execFileSync('docker', ['compose', '-p', inst.name, ...extra, ...args], {
     cwd: REPO,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -104,6 +110,7 @@ function compose(inst: Install, args: string[]): string {
 function prepare(inst: Install): void {
   inst.envDir = mkdtempSync(join(tmpdir(), `${inst.name}-`));
   writeFileSync(join(inst.envDir, 'db.env'), `POSTGRES_PASSWORD=${randomBytes(24).toString('hex')}\n`, { mode: 0o600 });
+  if (inst.systemEnv) writeFileSync(join(inst.envDir, 'extra.json'), JSON.stringify({ services: { system: { environment: inst.systemEnv } } }));
 }
 
 function up(inst: Install): void {
@@ -163,7 +170,7 @@ function bothInstalls(browser: Browser): Promise<void> {
 }
 
 test.afterAll(() => {
-  for (const inst of [A, B, C, D, E, F, G, H, I, J, K, L, M, N, O]) {
+  for (const inst of [A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, R]) {
     try {
       down(inst);
     } catch (e) {
@@ -1345,5 +1352,123 @@ test('Т16.48: подтип из коробки удаляется, как лю�
     expect(await codes(), 'после перезапуска подтип коробки вернулся').toEqual(left);
   } finally {
     await ctx.close();
+  }
+});
+
+/** Порт заглушки GitHub постоянный: адрес в окружении установки R один на все её тесты. */
+const GITHUB_PORT = 4119;
+const REPOSITORY_API = '/api/system/repository';
+
+/** Установка R поднимается один раз; каждый раз — новый вход Мастера. */
+async function repoInstall(browser: Browser): Promise<{ master: MasterState; page: Page }> {
+  if (!R.master) {
+    R.systemEnv = { REPO_API_URL: `http://${hostForSystem()}:${GITHUB_PORT}` };
+    up(R);
+    R.master = await runInstaller(browser, R.base);
+  }
+  const page = await (await context(browser, R)).newPage();
+  await submitLogin(page, R.master.email, R.master.password);
+  await expectSignedIn(page);
+  return { master: R.master, page };
+}
+
+/** Новый сотрудник установки R. */
+async function repoGuest(browser: Browser, master: Page): Promise<{ email: string; page: Page }> {
+  const email = `r-${randomBytes(4).toString('hex')}@example.test`;
+  await invite(master, email);
+  const link = await shownInviteLink(master);
+  expect(link, 'подготовка: ссылки приглашения нет').toBeTruthy();
+  const { pathname, search, hash } = new URL(link as string);
+  const invited = await acceptInvitation(browser, new URL(pathname + search + hash, R.base).toString());
+  await invited.context.close();
+  const page = await (await context(browser, R)).newPage();
+  await submitLogin(page, email, invited.password);
+  await expectSignedIn(page);
+  return { email, page };
+}
+
+// Карточка 7.1 (#633), PR ключа. Договор — 8145708232 и 8148565344, случаи 15 и 16 — #634, 8145682797; ключ не попадает никуда — решение
+// 8145703880, п. 3. GitHub — заглушка; что ключ не уходит в запрос к модели и в ответ инструмента, проверят тесты инструментов чтения.
+// Пометка «7.1».
+test('Т18.11: репозиторий Системы подключает только Мастер; ключа нет ни в ответах, ни в журнале, ни в логах, ни в базе; отозван, без права или GitHub молчит — сказано, что не так, прежнее подключение цело; отключил — ключ забыт', async ({ browser }) => {
+  test.setTimeout(400_000);
+  const key = `stubrepokey${randomBytes(20).toString('hex')}`;
+  const wrong = `stubrepokey${randomBytes(20).toString('hex')}`;
+  const github = await startRepoStub(key, { 'README.md': 'система' }, GITHUB_PORT);
+  let ctx: BrowserContext | undefined;
+  let guest: BrowserContext | undefined;
+  let open = true;
+  try {
+    const { master, page } = await repoInstall(browser);
+    ctx = page.context();
+    const seen: string[] = [];
+    const call = async (method: string, body?: Record<string, string>, who = page) => {
+      const res = await browserFetch(who, REPOSITORY_API, method === 'GET' ? undefined : { method, ...json(body ?? {}) });
+      seen.push(res.text);
+      return { status: res.status, body: res.text.startsWith('{') ? parse<Record<string, unknown>>(res) : {} };
+    };
+    const repo = { owner: OWNER, name: STUB_REPO };
+    const connected = { state: 'connected', kind: 'key', ...repo, missingRights: [], keyLast4: key.slice(-4), training: true };
+    const none = { state: 'none', kind: null, owner: null, name: null, keyLast4: null, training: true };
+    const expectView = async (view: Record<string, unknown>, what: string) => expect(await call('GET'), what).toMatchObject({ status: 200, body: view });
+
+    // Не Мастеру адреса нет; ключ, присланный им, никуда не ушёл.
+    const guestPage = (await repoGuest(browser, page)).page;
+    guest = guestPage.context();
+    for (const [method, body] of [['GET', undefined], ['PUT', { ...repo, key }], ['DELETE', {}]] as const) {
+      expect(await call(method, body, guestPage), `сотрудник: ${method}`).toEqual({ status: 404, body: { error: 'not-found' } });
+    }
+    expect(github.calls, 'от сотрудника запрос ушёл в репозиторий').toEqual([]);
+    await expectView(none, 'до подключения');
+
+    // Негодный ключ не принят, годный подключён; проверка в репозитории ничего не создала.
+    expect(await call('PUT', { ...repo, key: wrong }), 'негодный ключ').toEqual({ status: 409, body: { error: 'bad-key' } });
+    await expectView(none, 'после негодного ключа');
+    expect(await call('PUT', { ...repo, key }), 'годный ключ').toMatchObject({ status: 200, body: connected });
+    await expectView(connected, 'подключён');
+    expect(await call('PUT', { ...repo, key: wrong }), 'замена негодным ключом').toEqual({ status: 409, body: { error: 'bad-key' } });
+    await expectView(connected, 'негодная замена стёрла прежнее подключение');
+
+    // Проверить ещё раз, без ключа: чего не хватает.
+    const recheck = async () => (await call('PUT', repo)).body;
+    github.refuse('read-only');
+    expect(await recheck(), 'ключ без права на запись').toMatchObject({ state: 'missing-rights', missingRights: ['contents', 'pull-requests', 'issues', 'actions'] });
+    github.refuse('revoked');
+    expect(await recheck(), 'ключ отозван').toMatchObject({ state: 'expired', keyLast4: key.slice(-4) });
+    github.refuse(null);
+    compose(R, ['restart', 'system']);
+    await expect.poll(async () => (await page.goto('/').catch(() => null))?.status(), { message: 'Система не поднялась', timeout: 60_000 }).toBe(200);
+    if ((await browserFetch(page, '/api/me')).status !== 200) {
+      await submitLogin(page, master.email, master.password);
+      await expectSignedIn(page);
+    }
+    expect(await recheck(), 'после перезапуска ключ не открылся').toMatchObject(connected);
+    expect({ branches: github.branches(), issues: github.issues(), unknown: github.unknown }, 'проверка ключа что-то создала').toEqual({ branches: ['main'], issues: [], unknown: [] });
+    expect(await call('PUT', { owner: OWNER, name: 'other' }), 'прежний ключ ушёл к другому репозиторию').toEqual({ status: 409, body: { error: 'key-required' } });
+
+    await github.close();
+    open = false;
+    expect(await recheck(), 'GitHub не отвечает').toMatchObject({ state: 'unreachable', keyLast4: key.slice(-4) });
+
+    // Ключа нет нигде: пока он подключён, в базе лежит шифротекст.
+    const dump = execFileSync('docker', ['exec', compose(R, ['ps', '-q', 'db']).trim(), 'pg_dumpall', '-U', 'postgres', '--inserts'], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+    expect(dump.includes(STUB_REPO), 'подготовка: в выгрузке базы нет подключения').toBe(true);
+    expect(await call('DELETE'), 'отключение').toMatchObject({ status: 200, body: none });
+    await expectView(none, 'после отключения');
+    expect(await call('PUT', repo), 'после отключения ключ ещё помнят').toEqual({ status: 409, body: { error: 'key-required' } });
+
+    const journal = await browserFetch(page, `${JOURNAL_API}?pageSize=100`);
+    expect(journal.status, 'журнал не открылся').toBe(200);
+    for (const action of ['repository.connected', 'repository.disconnected']) expect(journal.text.split(`"${action}"`).length - 1, `в журнале не одна запись ${action}`).toBe(1);
+    const places = { ответы: seen.join('\n'), журнал: journal.text, логи: compose(R, ['logs', '--no-color']), база: dump };
+    for (const [where, text] of Object.entries(places)) {
+      for (const k of [key, wrong]) {
+        for (const form of [k, Buffer.from(k).toString('hex'), Buffer.from(k).toString('base64').replace(/=+$/, '')]) expect(text.includes(form), `${where}: виден ключ репозитория`).toBe(false);
+      }
+    }
+  } finally {
+    await guest?.close();
+    await ctx?.close();
+    if (open) await github.close();
   }
 });
