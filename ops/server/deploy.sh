@@ -30,6 +30,9 @@ PROJECT=system
 SANDBOX_FILE=docker-compose.sandbox.yml
 SANDBOX_SERVICE=sandbox
 SANDBOX_READY=/var/lib/system/sandbox/out/r/ready
+# Описание сервисов берём только из каталога версии: include и extends умеют скачивать файлы из чужого репозитория или
+# реестра, и это случилось бы на сервере ещё до сверки (0.35). Значение из .env версии эти переменные не меняет.
+export COMPOSE_EXPERIMENTAL_GIT_REMOTE=false COMPOSE_EXPERIMENTAL_OCI_REMOTE=false
 sandbox_checked='' # хеши версий, чей файл песочницы прошёл check-compose.sh в этом запуске
 no_sandbox='' # почему этот сервер сейчас не поднимает песочницу; пусто — поднимает
 MAX_ATTEMPTS=3
@@ -293,13 +296,14 @@ main() {
   # Миграции выполняет он, поэтому они только добавляющие: текущая версия работает на новой схеме.
   remove_candidate
   trap remove_candidate EXIT
+  # Проверка — установленная копия: из самой версии на сервере не выполняется ничего, только в её контейнерах (карточка 0.35).
   run_candidate "$approved" "$compose_model" || reject "$approved" "новая сборка не запустилась"
-  bash "$RELEASES/$approved/ops/server/smoke.sh" "http://127.0.0.1:$CANDIDATE_PORT" "$approved" \
+  bash "$HERE/smoke.sh" "http://127.0.0.1:$CANDIDATE_PORT" "$approved" \
     || reject "$approved" "проверка новой сборки не прошла"
   remove_candidate
 
   if start_site "$approved" \
-    && bash "$RELEASES/$approved/ops/server/smoke.sh" "http://127.0.0.1:$SITE_PORT" "$approved"; then
+    && bash "$HERE/smoke.sh" "http://127.0.0.1:$SITE_PORT" "$approved"; then
     ln -sfn "$RELEASES/$approved" "$CURRENT.new"
     mv -T "$CURRENT.new" "$CURRENT"
     rm -f "$FAILED"
@@ -313,7 +317,7 @@ main() {
     log "после переключения проверка не прошла, возвращаю $current" >&2
     if [[ -f "$RELEASES/$current/$SANDBOX_FILE" ]]; then check_sandbox "$current" || true; fi # не прошла — сайт без песочницы
     start_site "$current" \
-      && bash "$RELEASES/$current/ops/server/smoke.sh" "http://127.0.0.1:$SITE_PORT" "$current" \
+      && bash "$HERE/smoke.sh" "http://127.0.0.1:$SITE_PORT" "$current" \
       || log "ВНИМАНИЕ: прежняя версия $current тоже не отвечает" >&2
     start_sandbox "$current"
   else
