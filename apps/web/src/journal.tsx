@@ -36,6 +36,8 @@ export const JOURNAL_ACTIONS = [
   'chat.model-changed',
   'chat.opened',
   'chat.task-edited',
+  'chat.archived',
+  'chat.unarchived',
   'agent.changed',
   'thing.changed',
   'thing.access-granted',

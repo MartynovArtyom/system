@@ -64,6 +64,7 @@ describe('какой запрос мог изменить права (5.35)', ()
   it('свой адрес вещи — её id; роли, категории, люди, файлы, запросы доступа и ответ на предложение агента — чьи угодно; чтение и прочее — ничьи', () => {
     const id = '11111111-1111-4111-8111-111111111111';
     for (const path of [`/api/things/${id}`, `/api/things/${id}/access/x`, `/api/skills/${id}`, `/api/base/${id}`]) expect(rightsTouched(path, 'DELETE')).toEqual([id]);
+    expect(rightsTouched(`/api/chats/${id}/archive`, 'PUT')).toEqual([id]);
     for (const path of ['/api/files/origin', '/api/categories/x/people', '/api/people', '/api/access-requests/x/grant', '/api/system/roles/x', '/api/chats/c/proposals/p']) expect(rightsTouched(path, 'POST')).toBeNull();
     for (const [path, method] of [[`/api/things/${id}`, 'GET'], ['/api/chats/c/messages', 'POST'], ['/api/filesx', 'POST'], ['/api/tiles', 'PUT']] as const) expect(rightsTouched(path, method)).toBeUndefined();
   });

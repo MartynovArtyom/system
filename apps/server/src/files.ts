@@ -68,7 +68,7 @@ function fail(error: FileError): never {
   if (error === 'forbidden') throw new HttpError(403, { error: 'forbidden' });
   // Чат уведомлений (4.1) файлов не принимает: решение #250 7947105688.
   if (error === 'files-not-here') throw new HttpError(409, { error: 'files-not-here' });
-  if (error === 'answered') throw new HttpError(409, { error });
+  if (error === 'answered' || error === 'archived') throw new HttpError(409, { error });
   if (error === 'no-space') throw new HttpError(507, { error: 'no-space' });
   if (error === 'upload-forbidden') throw new HttpError(403, { error });
   if (error === 'bad-visibility' || error === 'bad-category') throw new HttpError(400, { error });

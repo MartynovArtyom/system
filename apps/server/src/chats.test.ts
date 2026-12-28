@@ -260,6 +260,7 @@ class FakeStore implements Chats {
     const i = this.chats.findIndex((c) => c.id === chatId && c.ownerId === actor.id);
     const cur = this.chats[i];
     if (!cur) return fail('not-found');
+    if (cur.archived) return fail('archived');
     if (choice !== null && this.connections.get(String(choice.connectionId)) !== actor.id) return fail('unknown-connection');
     const next = { connectionId: (choice?.connectionId as string | undefined) ?? null, model: (choice?.model as string | undefined) ?? null };
     if (cur.connectionId !== next.connectionId || cur.model !== next.model) {
@@ -269,9 +270,28 @@ class FakeStore implements Chats {
     this.chats[i] = c;
     return okv(c);
   }
-  async listChats(actor: ChatActor, options: { readonly cursor?: string; readonly limit?: number } = {}): Promise<ChatResult<ChatPage>> {
+  /** Архив (6.118) — как шов: владелец, чужой открытый — forbidden, повтор — без записи. */
+  archivings: [string, boolean][] = [];
+  async setArchived(actor: ChatActor, chatId: string, archived: boolean): Promise<ChatResult<{ archived: boolean }>> {
+    const i = this.chats.findIndex((c) => c.id === chatId);
+    const cur = this.chats[i];
+    if (!cur) return fail('not-found');
+    if (cur.ownerId !== actor.id) return fail(this.writers.has(`${chatId} ${actor.id}`) ? 'forbidden' : 'not-found');
+    if (cur.system !== null) return fail('system-agent');
+    if ((cur.archived === true) === archived) return okv({ archived });
+    const rest = { ...cur };
+    delete (rest as { archived?: true }).archived;
+    this.chats[i] = archived ? { ...rest, archived: true } : rest;
+    if (archived) this.waiting = this.waiting.map((w) => (w.chatId === chatId && w.problem === null ? { ...w, problem: 'archived' } : w));
+    this.archivings.push([chatId, archived]);
+    return okv({ archived });
+  }
+  async isArchived(actor: ChatActor, chatId: string): Promise<boolean> {
+    return this.chatOf(actor, chatId)?.archived === true;
+  }
+  async listChats(actor: ChatActor, options: { readonly cursor?: string; readonly limit?: number; readonly archived?: boolean } = {}): Promise<ChatResult<ChatPage>> {
     const limit = options.limit ?? 50;
-    const mine = this.chats.filter((c) => c.ownerId === actor.id).reverse();
+    const mine = this.chats.filter((c) => c.ownerId === actor.id && (c.archived === true) === (options.archived === true)).reverse();
     const start = options.cursor ? Number(options.cursor) : 0;
     const page = mine.slice(start, start + limit).map((c) => (this.locked && c.title !== null ? { ...c, title: null, titleHidden: true } : c));
     return okv({ chats: page, nextCursor: start + limit < mine.length ? String(start + limit) : null });
@@ -281,7 +301,9 @@ class FakeStore implements Chats {
     return c ? okv(c) : fail('not-found');
   }
   async appendMessage(actor: ChatActor, chatId: string, m: NewMessage): Promise<ChatResult<{ id: string; seq: number }>> {
-    if (!this.chatOf(actor, chatId)) return fail('not-found');
+    const to = this.chatOf(actor, chatId);
+    if (!to) return fail('not-found');
+    if (to.archived && (m.role === 'person' || m.continued === true)) return fail('archived');
     this.seal();
     const seq = this.messages.filter((x) => x.chatId === chatId).length + 1;
     const r = (m.responder ?? { connectionId: null, provider: null, model: null }) as Responder;
@@ -441,7 +463,7 @@ class FakeStore implements Chats {
   shutFor = new Map<string, Map<string, { absent: boolean }>>();
   async closedView(actor: ChatActor, chatId: string): Promise<ClosedView | null> {
     if (!(await this.transcriptOpen(actor, [chatId])).has(chatId)) return null;
-    return { own: this.chatOf(actor, chatId) !== undefined, from: 1, answers: this.shutFor.get(actor.id) ?? new Map<string, { absent: boolean }>() };
+    return { own: this.chatOf(actor, chatId) !== undefined, from: 1, answers: this.shutFor.get(actor.id) ?? new Map<string, { absent: boolean }>(), ...(this.chats.find((c) => c.id === chatId)?.archived ? { archived: true as const } : {}) };
   }
   /** Чаты, чьи ответы опирались на вещь. */
   relying = new Map<string, string[]>();
@@ -1185,6 +1207,89 @@ describe('сообщение ждёт, пока агент отвечает (к�
     expect((await post(ALICE, `/api/chats/${chatId}/messages`, { text: 'x', wait: 'yes' })).status).toBe(400);
     await release();
     expect(store.waiting).toEqual([]);
+  });
+
+  describe('архив чатов (6.118, Т05.03; договор #553 8077941611)', () => {
+    const archive = (chatId: string, archived: unknown, who: string | null = ALICE) =>
+      fetch(`${base}/api/chats/${chatId}/archive`, { method: 'PUT', headers: { ...cookie(who), origin: base, 'content-type': 'application/json' }, body: JSON.stringify({ archived }) });
+    const chatIds = async (query = ''): Promise<[string, boolean][]> => ((await (await get(ALICE, `/api/chats${query}`)).json()) as { chats: { id: string; archived: boolean }[] }).chats.map((c) => [c.id, c.archived]);
+    const card = async (chatId: string) => ((await (await get(ALICE, `/api/chats/${chatId}`)).json()) as { chat: { archived: boolean; canSend: boolean } }).chat;
+    const ARCHIVED = [409, { error: 'archived' }];
+    const said = async (r: Response) => [r.status, await r.json()];
+
+    it('убрали: в обычном списке нет, в архиве есть, читается, писать нельзя, к модели ничего; вернули — пишется; повтор — успех без записи', async () => {
+      const [chatId, other] = [await newChat(), await newChat()];
+      const { agent } = await send(chatId, 'вопрос');
+      await readAll(chatId, agent.id);
+      await chats.idle();
+      const before = [feed(chatId), models.requests.length];
+      expect([await said(await archive(chatId, true)), await said(await archive(chatId, true))]).toEqual([[200, { archived: true }], [200, { archived: true }]]);
+      expect(store.archivings).toEqual([[chatId, true]]);
+      expect([await chatIds(), await chatIds('?archived=1')]).toEqual([[[other, false]], [[chatId, true]]]);
+      expect((await (await get(ALICE, '/api/chats?archived=1')).json()) as object).not.toHaveProperty('notifications');
+      expect(await said(await get(ALICE, '/api/chats?archived=0'))).toEqual([400, { error: 'bad-request', field: 'archived' }]);
+      expect(await card(chatId)).toMatchObject({ archived: true, canSend: false });
+      const page = (await (await get(ALICE, `/api/chats/${chatId}/messages`)).json()) as { canSend: boolean; messages: { canRetry: boolean }[] };
+      expect([page.canSend, page.messages.map((m) => m.canRetry)]).toEqual([false, [false, false]]);
+      for (const body of [{ text: 'x' }, { text: 'x', wait: true }, { text: 'x', replaces: agent.id }]) expect(await said(await post(ALICE, `/api/chats/${chatId}/messages`, body))).toEqual(ARCHIVED);
+      expect(await said(await sendHeld(chatId))).toEqual(ARCHIVED);
+      for (const [method, body] of [['PUT', { connectionId: 'conn-a', model: 'm' }], ['DELETE', {}]] as const) {
+        expect(await said(await fetch(`${base}/api/chats/${chatId}/model`, { method, headers: { ...cookie(ALICE), origin: base, 'content-type': 'application/json' }, body: JSON.stringify(body) }))).toEqual(ARCHIVED);
+      }
+      expect([feed(chatId), models.requests.length]).toEqual(before);
+      expect(await said(await archive(chatId, false))).toEqual([200, { archived: false }]);
+      expect(await card(chatId)).toMatchObject({ archived: false, canSend: true });
+      expect((await chatIds()).map(([id]) => id).sort()).toEqual([chatId, other].sort());
+      await readAll(chatId, (await send(chatId, 'снова')).agent.id);
+    });
+
+    it('кому нельзя: не вошёл — 401, чат закрыт — 404, открыт не владельцу — 403, чат уведомлений — 409; тело не то — 400; личное заперто — можно', async () => {
+      const chatId = await newChat();
+      expect((await archive(chatId, true, null)).status).toBe(401);
+      for (const id of [chatId, 'нет']) expect((await archive(encodeURIComponent(id), true, BOB)).status).toBe(404);
+      store.writers.add(`${chatId} bob`);
+      expect(await said(await archive(chatId, true, BOB))).toEqual([403, { error: 'forbidden' }]);
+      for (const bad of [undefined, 1, 'true', null]) expect(await said(await archive(chatId, bad))).toEqual([400, { error: 'bad-request', field: 'archived' }]);
+      expect((await get(ALICE, `/api/chats/${chatId}/archive`)).status).toBe(405);
+      expect(store.archivings).toEqual([]);
+      store.locked = true;
+      expect((await archive(chatId, true)).status).toBe(200);
+      store.locked = false;
+      store.chats = store.chats.map((c) => (c.id === chatId ? { ...c, archived: undefined as never, system: 'notifications' as const } : c));
+      expect(await said(await archive(chatId, true))).toEqual([409, { error: 'system-agent' }]);
+    });
+
+    it('посреди ответа: он дописан, ждущее не ушло и после возврата само не уходит — только со следующим сообщением', async () => {
+      const chatId = await newChat();
+      const { release } = await answering(chatId);
+      const id = await kept(chatId, 'ждало');
+      expect((await archive(chatId, true)).status).toBe(200);
+      await release();
+      expect(feed(chatId)).toEqual(['вопрос', '[раз]']);
+      expect(await waitingOf(chatId)).toMatchObject([{ id, problem: 'archived' }]);
+      expect(await said(await sendHeld(chatId))).toEqual(ARCHIVED);
+      await archive(chatId, false);
+      await chats.resumeWaiting();
+      await chats.idle();
+      expect(feed(chatId)).toEqual(['вопрос', '[раз]']);
+      await send(chatId, 'новое');
+      await chats.idle();
+      expect(feed(chatId)).toEqual(['вопрос', '[раз]', 'ждало', 'новое', '[Привет!]']);
+    });
+
+    it('убрали в миг, когда ждущее уже уходит: остаётся с причиной', async () => {
+      const chatId = await newChat();
+      const { release } = await answering(chatId);
+      await kept(chatId, 'ждало');
+      const real = store.sendWaiting.bind(store);
+      store.sendWaiting = async (...args) => {
+        await store.setArchived({ id: 'alice', email: 'alice' }, chatId, true);
+        return real(...args);
+      };
+      await release();
+      expect(feed(chatId)).toEqual(['вопрос', '[раз]']);
+      expect(await waitingOf(chatId)).toMatchObject([{ problem: 'archived' }]);
+    });
   });
 
   it('между ответом и ждущими не вклиниться: чат занят сразу, как ответ закончился', async () => {
@@ -3025,6 +3130,17 @@ describe('память чата: индекс и инструмент get_record
       }
       expect((await newsAt(BOB, chatId, mark)).status).toBe(404);
       expect((await newsAt(BOB, 'нет-такого', mark)).status).toBe(404);
+    });
+
+    it('чат убрали в архив и вернули (6.118) — «перечитай» сразу, и коллеге, и владельцу', async () => {
+      const { chatId } = await shared();
+      for (const archived of [true, false]) {
+        const waiting = await Promise.all([ALICE, BOB].map(async (who) => news(who, chatId, await markOf(who, chatId))).map((p) => ({ p })));
+        await sleep(30);
+        const r = await fetch(`${base}/api/chats/${chatId}/archive`, { method: 'PUT', headers: { ...cookie(ALICE), origin: base, 'content-type': 'application/json' }, body: JSON.stringify({ archived }) });
+        expect(r.status).toBe(200);
+        for (const { p } of waiting) expect(await p).toMatchObject({ reload: true, messages: [] });
+      }
     });
 
     it('вышел, пока ждал, — 401', async () => {
@@ -6152,6 +6268,22 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
         expect(allText(must(models.requests.at(-1)))).not.toContain('NAMEDTEXT');
       });
 
+      it('чат убрали в архив (6.118): пункт дописан, следующий не начат; план руками не правится', async () => {
+        const chatId = await planned();
+        models.scripts = [
+          FIRST,
+          async () => {
+            expect(await store.setArchived({ id: 'alice', email: 'alice' }, chatId, true)).toMatchObject({ ok: true });
+            return { chunks: ['Раз готово.'], end: DONE };
+          },
+        ];
+        await ok(chatId);
+        await chats.idle();
+        expect(await feed(chatId)).toEqual([['Раз готово.', 'done', false]]);
+        const r = await fetch(`${base}/api/chats/${chatId}/tasks/1`, { method: 'PATCH', headers: { ...cookie(ALICE), origin: base, 'content-type': 'application/json' }, body: JSON.stringify({ version: 1, changes: [] }) });
+        expect([r.status, await r.json()]).toEqual([409, { error: 'archived' }]);
+      });
+
       it('ждущее сообщение останавливает ход после пункта и уходит само (6.63)', async () => {
         const chatId = await planned();
         const from = models.requests.length;
@@ -6600,6 +6732,13 @@ describe('агент и база: инструменты, заметки, пре
     expect(models.requests).toHaveLength(0);
   });
 
+  it('в архивном чате на предложение не ответить (6.118)', async () => {
+    const chatId = await claudeChat();
+    await store.setArchived({ id: 'alice', email: 'alice' }, chatId, true);
+    const r = await post(ALICE, `/api/chats/${chatId}/proposals/p1`, { answer: 'yes' });
+    expect([r.status, await r.json(), calls]).toEqual([409, { error: 'archived' }, []]);
+  });
+
   it.each([
     ['not-found', 404],
     ['answered', 409],
@@ -6994,5 +7133,18 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
       expect(namedAt.at(-1)).toEqual([S2]);
       expect((await feed(chatId)).at(-2)).toMatchObject({ skills: [{ id: S2 }], edited });
     }
+  });
+
+  it('в архивном чате свои скиллы видны, но не меняются (6.118)', async () => {
+    const chatId = await claudeChat();
+    await store.setArchived({ id: 'alice', email: 'alice' }, chatId, true);
+    did.length = 0;
+    const call = (method: string, path = '') => fetch(`${base}/api/chats/${chatId}/skills${path}`, { method, headers: { ...cookie(ALICE), origin: base } });
+    expect((await call('GET')).status).toBe(200);
+    for (const [method, path] of [['PUT', `/${S1}`], ['DELETE', `/${S1}`], ['PUT', `/${S1}/off`], ['DELETE', `/${S1}/off`]] as const) {
+      const r = await call(method, path);
+      expect([r.status, await r.json()]).toEqual([409, { error: 'archived' }]);
+    }
+    expect(did).toEqual([]);
   });
 });

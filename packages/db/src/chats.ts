@@ -179,6 +179,8 @@ export interface Chat {
   readonly openFrom: number | null;
   /** Какие ответы закрыты остальным (Т05.43); null — чат личный или никогда им не был. */
   readonly hide: HideAnswers | null;
+  /** Чат в архиве (6.118, Т05.03): читать можно, писать нельзя — никому. */
+  readonly archived?: true;
 }
 
 export interface ChatMessage {
@@ -355,6 +357,7 @@ export type ChatError =
   | 'bad-prompt'
   | 'unknown-connection'
   | 'system-agent'
+  | 'archived'
   | OpenRefusal;
 
 /** Почему ответ не раскрыть: источник — скрытая вещь (Т05.28); он закрыт и самому спросившему. */
@@ -390,6 +393,8 @@ export interface ClosedView {
   readonly from: number;
   /** Закрытые ему ответы; absent — ответа для него нет вовсе (Т05.28). */
   readonly answers: ReadonlyMap<string, { readonly absent: boolean }>;
+  /** Чат в архиве (6.118): убрали или вернули — открытая страница перечитывает. */
+  readonly archived?: true;
 }
 
 export interface ChatPage {
@@ -433,8 +438,15 @@ export interface Chats {
    * Пишется в журнал (chat.model-changed); тот же выбор повторно — без записи.
    */
   setChatModel(actor: JournalActor, chatId: string, choice: ModelChoiceInput | null): Promise<ChatResult<Chat>>;
+  /**
+   * Убрать чат в архив и вернуть (6.118, Т05.03): только владелец (чужой открытый — forbidden), для всех сразу. Чат уведомлений — system-agent.
+   * Начатый ответ допишется, нового не начать: запись отвечает archived. Повтор — успех без записи в журнал.
+   */
+  setArchived(actor: JournalActor, chatId: string, archived: boolean): Promise<ChatResult<{ readonly archived: boolean }>>;
+  /** В архиве ли чат; переписка человеку не открыта или нет такого — false: об этом скажет сам адрес. Название не расшифровывается. */
+  isArchived(actor: { readonly id: string; readonly email: string }, chatId: string): Promise<boolean>;
   /** Чаты, которые человек открывает (без чата уведомлений, 4.1), от последнего сообщения к первому. Название личного — если хранилище открыто. */
-  listChats(actor: JournalActor, options?: { readonly cursor?: string; readonly limit?: number }): Promise<ChatResult<ChatPage>>;
+  listChats(actor: JournalActor, options?: { readonly cursor?: string; readonly limit?: number; readonly archived?: boolean }): Promise<ChatResult<ChatPage>>;
   getChat(actor: JournalActor, chatId: string): Promise<ChatResult<Chat>>;
   /** Добавить сообщение (пишет владелец чата). */
   appendMessage(actor: JournalActor, chatId: string, message: NewMessage): Promise<ChatResult<MessageRef>>;
@@ -774,6 +786,7 @@ interface ChatRow {
   unread: number;
   openFrom: string | null;
   hideAnswers: HideAnswers | null;
+  archived: boolean;
   /** С какого сообщения читает смотрящий; есть только у чата, найденного для него (lookupChat). */
   readsFrom?: string;
 }
@@ -784,7 +797,7 @@ const readsFrom = (r: ChatRow): number => {
 };
 
 const CHAT_COLUMNS = `c."id", c."ownerId", c."agentId", c."personal", t."personalOrigin" AS "closed", t."title" AS "plainTitle", c."titleSealed",
-  c."connectionId", c."model", c."createdAt", c."lastMessageAt", t."system", c."openFrom", c."hideAnswers", ${UNREAD_SQL} AS "unread"`;
+  c."connectionId", c."model", c."createdAt", c."lastMessageAt", t."system", c."openFrom", c."hideAnswers", c."archivedAt" IS NOT NULL AS "archived", ${UNREAD_SQL} AS "unread"`;
 
 const hideOf = (r: ChatRow): HideAnswers | null => (r.personal && !r.closed ? (r.hideAnswers ?? DEFAULT_HIDE) : null);
 
@@ -946,6 +959,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       unread: r.unread,
       openFrom: r.openFrom === null ? null : Number(r.openFrom),
       hide: hideOf(r),
+      ...(r.archived ? { archived: true as const } : {}),
     };
   }
 
@@ -1399,11 +1413,11 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       const r = await pool.query<ChatRow & { sortAt: string }>(
         `SELECT ${CHAT_COLUMNS}, ${SORT_AT_TEXT} AS "sortAt"
          FROM "chat" c JOIN "thing" t ON t."id" = c."id"
-         WHERE ${opens('t', '$1', '$2')} AND NOT t."system"
+         WHERE ${opens('t', '$1', '$2')} AND NOT t."system" AND (c."archivedAt" IS NOT NULL) = $6
            AND ($3::timestamptz IS NULL OR (${SORT_AT}, c."id") < ($3::timestamptz, $4::uuid))
          ORDER BY ${SORT_AT} DESC, c."id" DESC
          LIMIT $5`,
-        [actor.id, master, cursor?.at ?? null, cursor?.id ?? null, limit + 1],
+        [actor.id, master, cursor?.at ?? null, cursor?.id ?? null, limit + 1, options.archived === true],
       );
       const rows = r.rows.slice(0, limit);
       const chats: Chat[] = rows.map((row) => ({
@@ -1421,6 +1435,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         unread: row.unread,
         openFrom: row.openFrom === null ? null : Number(row.openFrom),
         hide: hideOf(row),
+        ...(row.archived ? { archived: true as const } : {}),
       }));
       // Названия личных чатов — одним запросом к хранилищу на владельца; заперто или недоступно — список без них.
       const owners = new Map<string, number[]>();
@@ -1467,6 +1482,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         const row = await lookupChat(client, actor, chatId, true);
         if (!row) return { ok: false, error: 'not-found' };
         if (row.ownerId !== actor.id) return { ok: false, error: 'forbidden' };
+        if (row.archived) return { ok: false, error: 'archived' };
         const provider = choice === null ? null : await ownProvider(client, actor.id, choice.connectionId);
         if (choice !== null && provider === null) return { ok: false, error: 'unknown-connection' };
         const next = { connectionId: choice?.connectionId ?? null, model: choice?.model ?? null };
@@ -1491,6 +1507,27 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       });
     },
 
+    async setArchived(actor, chatId, archived) {
+      return inTransaction(async (client): Promise<ChatResult<{ archived: boolean }>> => {
+        const row = await lookupChat(client, actor, chatId, true);
+        if (!row) return { ok: false, error: 'not-found' };
+        if (row.ownerId !== actor.id) return { ok: false, error: 'forbidden' };
+        if (row.system) return { ok: false, error: 'system-agent' };
+        // Повтор — без записи и без журнала.
+        if (row.archived === archived) return { ok: true, value: { archived } };
+        await client.query('UPDATE "chat" SET "archivedAt" = CASE WHEN $2 THEN now() END WHERE "id" = $1', [row.id, archived]);
+        // Ждущие получают причину и сами больше не уходят, в том числе после возврата: уйдут со следующим сообщением человека (Т05.45).
+        if (archived) await client.query(`UPDATE "chat_waiting" SET "problem" = 'archived' WHERE "chatId" = $1 AND "problem" IS NULL`, [row.id]);
+        await journal.record({ action: archived ? 'chat.archived' : 'chat.unarchived', person: person(actor), object: { type: 'thing', id: row.id }, place: { chatId: row.id } });
+        return { ok: true, value: { archived } };
+      });
+    },
+
+    async isArchived(actor, chatId) {
+      const row = await lookupChat(pool, actor, chatId);
+      return row?.archived === true && (await openTranscripts(pool, actor.id, [row.id])).has(row.id);
+    },
+
     async appendMessage(actor, chatId, message) {
       const checked = checkNew(message);
       if (!checked.ok) return checked;
@@ -1504,6 +1541,8 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       return inTransaction(async (client): Promise<ChatResult<MessageRef>> => {
         const locked = await lookupChat(client, actor, chatId, true);
         if (!locked || locked.ownerId !== actor.id) return { ok: false, error: 'not-found' };
+        // Архив (6.118): нового не начать; ответ на уже записанное сообщение человека — начатый, он допишется.
+        if (locked.archived && (checked.role === 'person' || message.continued === true)) return { ok: false, error: 'archived' };
         return { ok: true, value: await insertNew(client, actor, chatId, message, checked, body) };
       });
     },
@@ -1521,6 +1560,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       return inTransaction(async (client): Promise<ChatResult<{ person: MessageRef; agent: MessageRef }>> => {
         const locked = await lookupChat(client, actor, chatId, true);
         if (!locked || locked.ownerId !== actor.id) return { ok: false, error: 'not-found' };
+        if (locked.archived) return { ok: false, error: 'archived' };
         // Последний ответ чата и сообщение человека, на которое он дан: между ними только ответы агента.
         const tail = await client.query<{ id: string; seq: string; role: string }>(
           `SELECT m."id", m."seq", m."role" FROM "chat_message" m WHERE m."chatId" = $1 AND ${SHOWN}
@@ -1556,6 +1596,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
         // Замок чата: предел не обойти двумя запросами сразу.
         const locked = await lookupChat(client, actor, chatId, true);
         if (!locked || locked.ownerId !== actor.id) return { ok: false, error: 'not-found' };
+        if (locked.archived) return { ok: false, error: 'archived' };
         const have = await client.query<{ n: number; chars: number }>('SELECT count(*)::int AS "n", coalesce(sum("chars"), 0)::int AS "chars" FROM "chat_waiting" WHERE "chatId" = $1 AND "personId" = $2', [chatId, actor.id]);
         const { n = 0, chars: used = 0 } = have.rows[0] ?? {};
         if (n >= WAITING_LIMITS.count || used + chars > WAITING_LIMITS.chars) return { ok: false, error: 'too-many-waiting' };
@@ -1599,6 +1640,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       return inTransaction(async (client): Promise<ChatResult<{ person: MessageRef; agent: MessageRef }>> => {
         const locked = await lookupChat(client, actor, chatId, true);
         if (!locked || locked.ownerId !== actor.id) return { ok: false, error: 'not-found' };
+        if (locked.archived) return { ok: false, error: 'archived' };
         const ours = '"chatId" = $1 AND "personId" = $2 AND "id" = ANY($3::uuid[])';
         const args = [chatId, actor.id, input.ids];
         const still = await client.query(`SELECT 1 FROM "chat_waiting" WHERE ${ours} FOR UPDATE`, args);
@@ -1812,7 +1854,7 @@ export function createChats(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
       if (!(await openTranscripts(pool, actor.id, [chatId])).has(chatId.toLowerCase())) return null;
       const chat = await lookupChat(pool, actor, chatId);
       if (!chat) return null;
-      return { own: chat.ownerId === actor.id, from: readsFrom(chat), answers: (await closedToReader(pool, actor.id, [chat.id])).get(chat.id) ?? new Map<string, ShutAnswer>() };
+      return { own: chat.ownerId === actor.id, from: readsFrom(chat), answers: (await closedToReader(pool, actor.id, [chat.id])).get(chat.id) ?? new Map<string, ShutAnswer>(), ...(chat.archived ? { archived: true as const } : {}) };
     },
 
     async relyingOn(ids, among) {

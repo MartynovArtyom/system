@@ -797,6 +797,7 @@ const STOP_RE = new RegExp(`^${CHATS_API}/${ID}/stop$`);
 const WAITING_SEND_RE = new RegExp(`^${CHATS_API}/${ID}/waiting/send$`);
 const WAITING_RE = new RegExp(`^${CHATS_API}/${ID}/waiting/${ID}$`);
 const MODEL_RE = new RegExp(`^${CHATS_API}/${ID}/model$`);
+const ARCHIVE_RE = new RegExp(`^${CHATS_API}/${ID}/archive$`);
 const TASKS_RE = new RegExp(`^${CHATS_API}/${ID}/tasks$`);
 const TASK_RE = new RegExp(`^${CHATS_API}/${ID}/tasks/([1-9]\\d{0,8})$`);
 const READ_RE = new RegExp(`^${CHATS_API}/${ID}/read$`);
@@ -873,7 +874,7 @@ const FIELD: Partial<Record<ChatError, string>> = {
 /** Отказ шва → HTTP. Чужое (forbidden, чужой агент) отвечает как несуществующее (Т11.04). */
 function storeFail(error: ChatError): never {
   if (error === 'not-found' || error === 'forbidden' || error === 'bad-agent') throw new HttpError(404, NOT_FOUND);
-  if (error === 'system-agent') throw new HttpError(409, { error: 'system-agent' });
+  if (error === 'system-agent' || error === 'archived') throw new HttpError(409, { error });
   if (error === 'hidden-source' || error === 'closed-to-you') throw new HttpError(409, { error });
   if (error === 'unknown-connection') throw new HttpError(400, { error: 'unknown-connection', field: 'connectionId' });
   throw new HttpError(400, { error: 'bad-request', field: FIELD[error] ?? 'body' });
@@ -920,7 +921,7 @@ const proposalJson = (p: Proposal) => ({
 const codeOf = (err: unknown): unknown => (err as { code?: unknown } | null)?.code;
 
 /** Почему ждущее сообщение не ушло (6.63): слова отказа обычной отправки, договор #367; прочее — unavailable. */
-const WAITING_PROBLEMS: ReadonlySet<unknown> = new Set(['no-model', 'no-connection', 'no-price', 'limit-reached', 'personal-closed', 'keys-unavailable']);
+const WAITING_PROBLEMS: ReadonlySet<unknown> = new Set(['no-model', 'no-connection', 'no-price', 'limit-reached', 'personal-closed', 'keys-unavailable', 'archived']);
 
 function waitingProblem(err: unknown): string {
   let known: unknown = err;
@@ -1136,7 +1137,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     unread: mayWrite(actor, c) ? c.unread : 0,
     system: c.system,
     // Вправе ли человек писать сюда (5.5): тем же правилом, что отправка. Чужой чат, открытый по доступу, — только чтение.
-    canSend: mayWrite(actor, c),
+    canSend: mayWrite(actor, c) && !c.archived,
+    // В архиве (6.118): читать можно, писать нельзя никому.
+    archived: c.archived === true,
     // С какого сообщения чат открыт остальным (Т05.34); null — с начала. Прежнее закрыто — автор может открыть и его (Т05.36).
     openFrom: mayWrite(actor, c) ? c.openFrom : null,
     // Какие ответы закрыты остальным: выбор автора при открытии (Т05.43); null — чат личный или никогда им не был.
@@ -1980,7 +1983,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const agent = (await s.listAgents(run.owner)).find((a) => a.id === chat.agentId);
       const picked = await models().pick(run.owner, chat, agent);
       // Модели нет или план ей не вести (Т07.43) — ждём человека.
-      if (!picked.ok || !modelHasTools(picked.target.provider, picked.target.model)) return;
+      if (chat.archived || !picked.ok || !modelHasTools(picked.target.provider, picked.target.model)) return;
       const agentPrompt = agent?.hasPrompt ? ok(await s.agentPrompt(run.owner, agent.id)) : null;
       const call = await models().open(run.owner, picked.target);
       if (run.yields || waitingChats.has(run.chatId) || (run.status as MessageStatus) !== 'streaming') return;
@@ -2568,6 +2571,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       sendJson(res, 202, { person, agent: { ...agent, status: 'done', errorReason: null, provider: null, model: null, event } });
       return;
     }
+    if (chat.archived) storeFail('archived');
     // Файлы — до всего: чужой, удалённый, из другого чата и несуществующий отвечают одинаково, ничего не сохранено.
     const attached = fileIds.length === 0 ? [] : ((await options.files?.attach(actor, chat.id, fileIds)) ?? null);
     if (attached === null) badRequest('files');
@@ -2785,6 +2789,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
             const chat = ok(await s.getChat(person, chatId));
             // Пока ждали, право писать могли забрать.
             if (!mayWrite(person, chat)) notFound();
+            if (chat.archived) storeFail('archived');
             const sent = await begin(person, chat, null, null, () => {
               started = true;
               inc(runningOf, person.id, 1);
@@ -3166,11 +3171,11 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
   }
 
   /** Сообщения для ответа человеку: лента и «что нового» собираются одинаково. */
-  async function outward(actor: ChatActor, chatId: string, messages: readonly ChatMessage[], canSend: boolean, writing: ReadonlySet<string>) {
+  async function outward(actor: ChatActor, chatId: string, messages: readonly ChatMessage[], canSend: boolean, writing: ReadonlySet<string>, archived = false) {
     // У ответа, который ещё пишется в базу, части — из памяти: там уже есть готовые файлы (6.67).
     const attachedIds = messages.flatMap((m) => filesOf(m.closed ? [] : (runs.get(m.id)?.transcript ?? m.parts)).map((p) => p.fileId));
     const states = attachedIds.length === 0 ? new Map<string, OutwardState>() : ((await options.files?.states(actor, attachedIds)) ?? new Map<string, OutwardState>());
-    const maybe = canSend && messages.some((m) => m.role === 'agent' && retryable({ status: runs.get(m.id)?.status ?? m.status, outcome: m.outcome }, true));
+    const maybe = canSend && !archived && messages.some((m) => m.role === 'agent' && retryable({ status: runs.get(m.id)?.status ?? m.status, outcome: m.outcome }, true));
     const retryId = maybe ? await retryIdOf(actor, chatId) : null;
     const asks = attachedIds.length === 0 ? new Set<string>() : ((await options.files?.asks(actor, attachedIds)) ?? new Set<string>());
     // Владельцу — его личные файлы (5.26, Т16.64), остальным — все личные: на их месте отметка (Т05.32).
@@ -3193,7 +3198,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     const tick = news.position();
     // Идущий ответ закрыт, пока не сверен: в закрытое он войдёт, когда закончится, и сам придёт новым.
     const print = (view: ClosedView, except: ReadonlySet<string> = new Set()): string =>
-      shutPrint([String(view.from), ...[...view.answers].filter(([id]) => !writing.has(id) && !except.has(id)).map(([id, a]) => `${id}${a.absent ? '-' : ''}`).sort()]);
+      shutPrint([String(view.from), ...(view.archived ? ['archived'] : []), ...[...view.answers].filter(([id]) => !writing.has(id) && !except.has(id)).map(([id, a]) => `${id}${a.absent ? '-' : ''}`).sort()]);
     return { writing, print, mark: (view: ClosedView): string => news.mark(tick, print(view)) };
   }
 
@@ -3283,6 +3288,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1) return badRequest('version');
     for (const k of Object.keys(body)) if (k !== 'version' && k !== 'changes') badRequest(k);
     if (!mayWrite(actor, ok(await store().getChat(actor, chatId)))) throw new HttpError(404, NOT_FOUND);
+    await writable(actor, chatId);
     if (!taskEditLimit.take(actor.id)) throw new HttpError(429, { error: 'too-many' }, { 'Retry-After': String(taskEditLimit.retryAfterSeconds(actor.id)) });
     const r = await taskStore().edit(actor, chatId, number, version, body['changes']);
     if (r.ok) {
@@ -3335,6 +3341,11 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     openedAt.set(key, at);
   }
 
+  /** В архивный чат не пишут (6.118); не открыт человеку — решит сам адрес. */
+  async function writable(actor: ChatActor, chatId: string): Promise<void> {
+    if (await store().isArchived(actor, chatId)) storeFail('archived');
+  }
+
   /** Свой чат (владелец); чужой, даже открытый как вещь, отвечает как несуществующий. */
   async function ownChat(actor: ChatActor, chatId: string): Promise<Chat> {
     const chat = ok(await store().getChat(actor, chatId));
@@ -3359,6 +3370,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
     if (!agentBase || !copies) throw new HttpError(503, { error: 'unavailable' });
     const { answer, categoryIds, visibility } = await readJson(req);
     if (answer !== 'yes' && answer !== 'no') badRequest('answer');
+    await writable(actor, chatId);
     const r = await agentBase.answer(actor, chatId, id, { answer, categoryIds: categoryIds ?? undefined, visibility: visibility ?? undefined }, copies);
     if (!r.ok) throw new HttpError(ANSWER_STATUS[r.error], { error: r.error, ...(r.proposal ? { proposal: proposalJson(r.proposal) } : {}) });
     if (r.value.resultId !== null && r.value.resultId !== r.value.thing?.id) options.onCopied?.();
@@ -3448,18 +3460,20 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         const limit = intParam(params, 'limit', 1, 100) ?? 50;
         const cursor = params.get('cursor') ?? undefined;
         if (cursor !== undefined && (cursor === '' || cursor.length > 200)) badRequest('cursor');
-        const page = ok(await store().listChats(actor, { limit, ...(cursor !== undefined ? { cursor } : {}) }));
+        const archived = params.get('archived');
+        if (archived !== null && archived !== '1') badRequest('archived');
+        const page = ok(await store().listChats(actor, { limit, ...(cursor !== undefined ? { cursor } : {}), ...(archived !== null ? { archived: true } : {}) }));
         // Только свои чаты: чужие, открытые как вещь, здесь не показываются (карточка, п. 7).
         const mine = page.chats.filter((c) => c.ownerId === actor.id);
         const view = await chatView(actor);
         // Чат уведомлений — рядом с первой страницей, не среди рабочих чатов (4.1, договор #245, п. 7).
-        const home = cursor === undefined ? await notificationsHome(actor) : null;
+        const home = cursor === undefined && archived === null ? await notificationsHome(actor) : null;
         const special = home === null ? null : ok(await store().getChat(actor, home.chatId));
         sendJson(res, 200, {
           chats: mine.map(view),
           nextCursor: page.nextCursor,
           titlesLocked: mine.some((c) => c.titleHidden),
-          ...(cursor === undefined ? { notifications: special ? { chat: view(special) } : null } : {}),
+          ...(cursor === undefined && archived === null ? { notifications: special ? { chat: view(special) } : null } : {}),
         });
         return;
       }
@@ -3513,6 +3527,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
         return;
       }
       const [chatId, ref, off] = [skill?.[1] ?? '', skill?.[2] ?? '', skill?.[3] !== undefined];
+      await writable(actor, chatId);
       if (method === 'PUT') sendOwnSkills(res, await (off ? own.skip(actor, chatId, ref) : own.turnOn(actor, chatId, ref)));
       else sendOwnSkills(res, await (off ? own.restore(actor, chatId, ref) : own.turnOff(actor, chatId, ref)));
       return;
@@ -3534,10 +3549,23 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const choice = choiceOf(body, true) as Choice;
       const manual = manualOf(body);
       // Чужой чат — 404 до обращения к поставщику. Идущий ответ не мешает: новая модель — со следующего ответа.
-      await ownChat(actor, chatId);
+      if ((await ownChat(actor, chatId)).archived) storeFail('archived');
       await checkChoice(actor, choice, manual);
       const changed = ok(await store().setChatModel(actor, chatId, choice));
       sendJson(res, 200, { chat: (await chatView(actor))(changed) });
+      return;
+    }
+
+    // Архив чатов (6.118, Т05.03): убирает и возвращает владелец, для всех сразу.
+    const arch = ARCHIVE_RE.exec(path);
+    if (arch) {
+      allow(method, ['PUT']);
+      const actor = await signedIn(req);
+      const { archived } = await readJson(req);
+      if (typeof archived !== 'boolean') badRequest('archived');
+      const done = await store().setArchived(actor, arch[1] ?? '', archived);
+      if (!done.ok && done.error === 'forbidden') throw new HttpError(403, { error: 'forbidden' });
+      sendJson(res, 200, ok(done));
       return;
     }
 
@@ -3600,8 +3628,8 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       if ([before, after, around].filter((x) => x !== undefined).length > 1) badRequest('cursor');
       // Чтение переписки — по одному правилу с местом записи журнала (3.16): чужое и несуществующее — 404.
       const chat = await readableChat(actor, chatId);
-      const canSend = mayWrite(actor, chat);
-      const writing = canSend ? new Set<string>() : await beingWritten(chat.id);
+      const own = mayWrite(actor, chat);
+      const writing = own ? new Set<string>() : await beingWritten(chat.id);
       const at = newsAt(chat.id);
       const view = before === undefined ? await store().closedView(actor, chat.id) : null;
       const page = ok(
@@ -3616,9 +3644,9 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const latest = before === undefined && (page.nextAfter ?? null) === null;
       sendJson(res, 200, {
         waiting: await waitingJson(actor, chatId),
-        messages: await outward(actor, chatId, page.messages, canSend, writing),
+        messages: await outward(actor, chatId, page.messages, own, writing, chat.archived === true),
         ...(latest && view !== null ? { mark: at.mark(view) } : {}),
-        canSend,
+        canSend: own && !chat.archived,
         nextBefore: page.nextBefore,
         ...(page.nextAfter !== undefined ? { nextAfter: page.nextAfter } : {}),
         ...(page.focus !== undefined ? { focus: page.focus } : {}),
@@ -3638,6 +3666,7 @@ export function createChatRoutes(options: ChatRoutesOptions): ChatRoutes {
       const actor = await signedIn(req);
       await readJson(req);
       const chat = await ownChat(actor, wSend[1] ?? '');
+      if (chat.archived) storeFail('archived');
       if (ok(await store().listWaiting(actor, chat.id)).length === 0) notFound();
       await reserved(actor, chat.id, async (started) => sendJson(res, 202, (await begin(actor, chat, null, null, started)) ?? notFound()));
       return;
