@@ -538,6 +538,18 @@ async function open(
   return { context, page, errors };
 }
 
+/**
+ * Жать, пока кнопка есть. Пока страница грузится, кнопка стоит выключенной, а с последней страницей исчезает: нажатие, начатое
+ * в этот миг, ждало бы её до конца срока теста (0.30). Поэтому оно короткое; кнопка, которая не нажимается, но осталась, — по-прежнему срок теста.
+ */
+const pressUntilGone = async (page: Page, testId: string): Promise<void> => {
+  const button = page.getByTestId(testId);
+  while ((await button.count()) > 0) {
+    await button.click({ timeout: 300 }).catch(() => undefined);
+    await page.waitForTimeout(50);
+  }
+};
+
 const agentMsgs = (page: Page) => page.getByTestId('chat-message').and(page.locator('[data-role="agent"]'));
 const personMsgs = (page: Page) => page.getByTestId('chat-message').and(page.locator('[data-role="person"]'));
 const noHScroll = (page: Page): Promise<boolean> => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
@@ -701,10 +713,7 @@ describe('Э24 чат: история', () => {
       await page.getByTestId('chat-history-more').waitFor();
       expect(await page.getByTestId('chat-message').count()).toBe(50);
       expect(await page.getByTestId('chat-history-start').count()).toBe(0);
-      for (let i = 0; i < 5 && (await page.getByTestId('chat-history-start').count()) === 0; i++) {
-        await page.getByTestId('chat-history-more').click();
-        await page.waitForTimeout(200);
-      }
+      await pressUntilGone(page, 'chat-history-more');
       await page.getByTestId('chat-history-start').waitFor();
       expect(await page.getByTestId('chat-history-more').count()).toBe(0);
       const texts = await personMsgs(page).getByTestId('chat-message-text').allInnerTexts();
@@ -2024,14 +2033,8 @@ describe('Э24 окно из журнала: ?message= (3.23, Т13.05)', () => {
       })).toBe(true);
       expect(fake.requests.some((r) => r.path.includes(`around=${target}`))).toBe(true);
       // Пока конец не показан — нет «последнего ответа»: кнопки смены модели у ответов нет.
-      while ((await page.getByTestId('chat-history-newer').count()) > 0) {
-        await page.getByTestId('chat-history-newer').click();
-        await page.waitForTimeout(50);
-      }
-      while ((await page.getByTestId('chat-history-more').count()) > 0) {
-        await page.getByTestId('chat-history-more').click();
-        await page.waitForTimeout(50);
-      }
+      await pressUntilGone(page, 'chat-history-newer');
+      await pressUntilGone(page, 'chat-history-more');
       await expect.poll(async () => (await shownIds(page)).length).toBe(120);
       expect(await shownIds(page)).toEqual(ids);
       await page.getByTestId('chat-history-start').waitFor();
