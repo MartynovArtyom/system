@@ -40,6 +40,7 @@ import {
   type CodeWork,
   type FileUnread,
   type ForOthers,
+  type MessageSkill,
   type Proposal,
   type Refusal,
   type ClosedThing,
@@ -95,6 +96,7 @@ import { leavesItself, returned, typedAfter, Waiting } from "./waiting";
 import { ChatSkillsButton, CreateSkills, MissedSkills, turnOnChosen } from "./chat-skills";
 import { SkillStops, usedAfter, withoutKey, type SkillCtx } from "./skill-always";
 import { SkillsUsed } from "./skills-used";
+import { addNamed, namedAfter, namedFail, NamedInField, NamedOf, namedStop, useSlashMenu, type NamedFail, type NamedSkill } from "./named-skills";
 
 export const COMP_PATH = "/cabinet/comp";
 export const CHAT_PREFIX = "/cabinet/comp/chats/";
@@ -184,6 +186,8 @@ interface Msg {
   /** Записи памяти, использованные в ответе (3.13), и созданные в нём агенты (3.14) — экран 3.23. */
   memoryUsed?: { ref: string; title: string }[];
   skillsUsed?: SkillUsed[];
+  /** Скиллы, названные у этого сообщения (6.79). */
+  skills?: MessageSkill[];
   /** Предписанные скиллы, без которых дан ответ (6.57): приходят только в истории. */
   skillStop?: SkillStop[];
   agentsCreated?: { id: string; name: string }[];
@@ -234,6 +238,7 @@ const openMsg = (m: ChatMessage): Msg => ({
   provider: m.provider,
   ...(m.memoryUsed ? { memoryUsed: m.memoryUsed } : {}),
   ...(m.skillsUsed ? { skillsUsed: m.skillsUsed } : {}),
+  ...(m.skills ? { skills: m.skills } : {}),
   ...(m.skillStop ? { skillStop: m.skillStop } : {}),
   ...(m.agentsCreated ? { agentsCreated: m.agentsCreated } : {}),
   ...(m.event ? { event: m.event } : {}),
@@ -267,9 +272,10 @@ interface Edit {
   answer: Msg;
   asked: Msg;
   text: string;
+  skills: NamedSkill[];
 }
 
-/** Отправлено то же самое — пометки «изменено» нет, как и на сервере (#323 7989436725). */
+/** Отправлено то же самое — пометки «изменено» нет, как и на сервере (#323 7989436725). Поменялись только скиллы — тоже нет: о них другим знать нельзя. */
 const changed = (e: Edit, files: readonly string[]): boolean => {
   const before = (e.asked.files ?? []).map((f) => f.fileId);
   return e.text !== e.asked.text || before.length !== files.length || before.some((f) => !files.includes(f));
@@ -798,6 +804,10 @@ function ChatPane({
   const [draft, setDraft] = useState("");
   const [edit, setEdit] = useState<Edit | null>(null);
   const input = edit ? edit.text : draft;
+  /** Скиллы, названные у сообщения в поле (6.79). */
+  const [draftSkills, setDraftSkills] = useState<NamedSkill[]>([]);
+  const named = edit ? edit.skills : draftSkills;
+  const [namedError, setNamedError] = useState<NamedFail | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const [sending, setSending] = useState(false);
   /** Свои сообщения, которые ждут на сервере (6.63). */
@@ -1388,12 +1398,14 @@ function ChatPane({
       if (!asked) return;
     }
     editFiles.put(asked.files ?? []);
-    setEdit({ answer: m, asked, text: asked.text });
+    setNamedError(null);
+    setEdit({ answer: m, asked, text: asked.text, skills: asked.skills ?? [] });
   };
   const cancelEdit = (): void => {
     editFiles.clear();
     setEdit(null);
     setSendError(null);
+    setNamedError(null);
     inputRef.current?.focus();
   };
 
@@ -1465,6 +1477,7 @@ function ChatPane({
       applyWaiting(waitingNow.current.filter((w) => w.id !== m.id));
       setDraft((prev) => returned(back.text, prev));
       about.current = back.about ?? about.current;
+      setDraftSkills((now) => addNamed(back.skills ?? [], now));
       draftFiles.put(back.files, false);
       inputRef.current?.focus();
     } catch (err) {
@@ -1476,6 +1489,35 @@ function ChatPane({
     }
   };
 
+  const setNamed = (f: (list: NamedSkill[]) => NamedSkill[]): void => {
+    setNamedError(null);
+    if (edit) setEdit({ ...edit, skills: f(edit.skills) });
+    else setDraftSkills(f);
+  };
+  /** Куда поставить курсор, когда выбранное ушло из текста. */
+  const caretTo = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (caretTo.current === null) return;
+    inputRef.current?.setSelectionRange(caretTo.current, caretTo.current);
+    caretTo.current = null;
+  }, [input]);
+  const slash = useSlashMenu({
+    chatId: id,
+    // Сервер старше 6.61 своих скиллов в чате не знает; в чате уведомлений их нет.
+    on: !readOnly && !chat?.system && chat?.skillStops !== undefined,
+    text: input,
+    input: inputRef,
+    onPick: (s, text, caret) => {
+      caretTo.current = caret;
+      if (edit) setEdit({ ...edit, text, skills: addNamed(edit.skills, [s]) });
+      else {
+        setDraft(text);
+        setDraftSkills((now) => addNamed(now, [s]));
+      }
+      setNamedError(null);
+    },
+  });
+
   const send = async (): Promise<void> => {
     const text = input;
     const attached = files.ready;
@@ -1484,20 +1526,25 @@ function ChatPane({
       setSendError("bad-request");
       return;
     }
+    const stop = namedStop(named, lang);
+    setNamedError(stop);
+    if (stop) return;
     setSending(true);
     setSendError(null);
     setWaitingError(null);
     const ids = attached.map((f) => f.fileId);
+    const marks = named.length === 0 ? {} : { skills: named };
     try {
       await toEnd();
       const queue = waitingNow.current.length > 0;
-      const r = await sendMessage(id, text, ids, edit ? undefined : about.current, edit?.answer.id, !edit);
+      const r = await sendMessage(id, text, ids, edit ? undefined : about.current, edit?.answer.id, !edit, named.flatMap((s) => s.id ?? []));
       if (!edit) about.current = undefined;
       setBanner(null);
       if ("waiting" in r) {
         // Агент отвечает: сообщение принято и ждёт. Ответ мог начаться в другой вкладке — показать его.
-        applyWaiting([...waitingNow.current, { ...r.waiting, text, files: attached }]);
+        applyWaiting([...waitingNow.current, { ...r.waiting, text, files: attached, ...marks }]);
         setDraft((now) => typedAfter(text, now));
+        setDraftSkills((now) => namedAfter(named, now));
         files.sent(ids);
         stickRef.current = true;
         if (!running) void goOn.current(lastSeq);
@@ -1510,6 +1557,7 @@ function ChatPane({
         if (queue) void readPage(undefined, 1).catch(signedOut);
       } else {
         setDraft((now) => typedAfter(text, now));
+        setDraftSkills((now) => namedAfter(named, now));
         files.sent(ids);
       }
       stickRef.current = true;
@@ -1527,6 +1575,7 @@ function ChatPane({
           error: null,
           text,
           files: attached,
+          ...marks,
           position: text.length,
           model: null,
           provider: null,
@@ -1573,6 +1622,11 @@ function ChatPane({
         setWaitingError(fill(lang, "chatWaitingFull", { count: String(count), chars: String(chars) }));
         return;
       }
+      const refusedSkills = namedFail(err, named, lang);
+      if (refusedSkills) {
+        setNamedError(refusedSkills);
+        return;
+      }
       const code = chatRequestError(err);
       if (code === "not-retryable") await refresh().catch(signedOut);
       if (!bannerFor(code)) setSendError(code);
@@ -1592,6 +1646,7 @@ function ChatPane({
   /** Есть что отправить: тогда «Отправить» стоит рядом со «Стоп» и пока агент отвечает. */
   const filled = input.trim() !== "" || files.ready.length > 0;
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
+    if (slash.onKey(e)) return;
     // Enter — отправить, Shift+Enter — новая строка; набор через IME не отправляет.
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
@@ -1817,6 +1872,7 @@ function ChatPane({
         <>
           {edit && <EditBar busy={sending} onCancel={cancelEdit} />}
           {!chat?.system && <AttachmentList files={files} />}
+          <NamedInField chatId={id} named={named} fail={namedError} onRemove={(s) => setNamed((list) => list.filter((x) => x !== s))} />
           <form
             className={`chat-compose${chat?.system ? "" : " with-files"}`}
             noValidate
@@ -1825,6 +1881,7 @@ function ChatPane({
               if (!sending && (!running || filled)) void send();
             }}
           >
+            {slash.view}
             {!chat?.system && (
               <div className="chat-tools">
                 <AttachButton files={files} />
@@ -1844,6 +1901,7 @@ function ChatPane({
                 aria-describedby="chat-input-hint"
                 onChange={(e) => {
                   const text = e.target.value;
+                  slash.field.onSelect();
                   if (edit) setEdit({ ...edit, text });
                   else {
                     if (text === "") about.current = undefined;
@@ -1853,6 +1911,7 @@ function ChatPane({
                   setWaitingError(null);
                 }}
                 onKeyDown={onKey}
+                {...slash.field}
               />
             </label>
             <div className="chat-compose-buttons">
@@ -2036,6 +2095,7 @@ function MessageView({
           ))}
         </ul>
       )}
+      {m.skills && <NamedOf skills={m.skills} />}
       {m.files && m.files.length > 0 && <FileOrigin ids={askedFiles(m.files)} reread={() => onFiles(m.id, m.seq)} />}
       {m.personalFiles !== undefined && m.personalFiles > 0 && (
         <p className="hint" data-testid="chat-message-personal-file" data-count={m.personalFiles}>

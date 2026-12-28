@@ -421,6 +421,8 @@ export interface ChatMessage {
   memoryUsed?: { ref: string; title: string }[];
   /** Скиллы, которые агент взял для ответа (6.51); скрытое от читателя сервер не отдаёт. */
   skillsUsed?: SkillUsed[];
+  /** Скиллы, названные у этого сообщения (6.78); приходит только автору. */
+  skills?: MessageSkill[];
   /** Предписанные скиллы, без которых дан ответ (6.61). */
   skillStop?: SkillStop[];
   /** Агенты, созданные в этом ответе по просьбе человека (3.14). */
@@ -461,6 +463,12 @@ export interface ChatMessage {
 export type ForOthers = 'closed' | 'opened' | 'hidden';
 /** one — этот ответ; following — и следующие, закрытые по той же причине (у закрытия обратно — и раскрытые после него). */
 export type AnswerScope = 'one' | 'following';
+/** Скилл у сообщения (6.78). Закрыт или удалён — id нет, имя то, каким его видел автор. */
+export interface MessageSkill {
+  id?: string;
+  title: string;
+  state: 'on' | 'closed' | 'deleted';
+}
 /** Закрытый читателю и удалённый скилл — без имени и id (6.52). */
 export type SkillUsed =
   /** remove — спросивший может снять его в этом чате; removed — уже снят (6.61). */
@@ -560,6 +568,7 @@ export interface WaitingMessage {
   problem?: string;
   /** Вещь, о которой пишет человек (5.10). */
   about?: string;
+  skills?: MessageSkill[];
 }
 /** Страница переписки: от новых к старым. before — старше; after — новее (3.16); around — окно вокруг сообщения (3.16). */
 export interface MessagesPage {
@@ -621,10 +630,12 @@ export const sendMessage = (
   /** Непринятый ответ, запрос которого изменён (6.48): новая пара встаёт вместо прежней. */
   replaces?: string,
   wait = about === undefined && replaces === undefined,
+  /** Скиллы, названные у сообщения (6.78), по порядку выбора. */
+  skills: readonly string[] = [],
 ): Promise<Sent | { waiting: { id: string; createdAt: string } }> =>
-  postJson(`${chatOne(id)}/messages`, { text, ...(files.length > 0 ? { files } : {}), ...(about === undefined ? {} : { about }), ...(replaces === undefined ? {} : { replaces }), ...(wait ? { wait: true } : {}) });
+  postJson(`${chatOne(id)}/messages`, { text, ...(files.length > 0 ? { files } : {}), ...(skills.length > 0 ? { skills } : {}), ...(about === undefined ? {} : { about }), ...(replaces === undefined ? {} : { replaces }), ...(wait ? { wait: true } : {}) });
 /** «Не отправлять»: ждущее снято, его содержимое — для поля ввода. Уже ушло — 404. */
-export const cancelWaiting = (id: string, waitingId: string): Promise<{ text: string; files: FilePart[]; about?: string }> =>
+export const cancelWaiting = (id: string, waitingId: string): Promise<{ text: string; files: FilePart[]; about?: string; skills?: MessageSkill[] }> =>
   call(`${chatOne(id)}/waiting/${encodeURIComponent(waitingId)}`, { method: 'DELETE' });
 /** Отправить придержанные: уходят все вместе. */
 export const sendWaiting = (id: string): Promise<Sent> => postJson(`${chatOne(id)}/waiting/send`, {});
@@ -1080,6 +1091,8 @@ export interface SkillItem extends Thing {
   updatedAt: string;
   /** Смотрящий отметил его себе «всегда» (6.61). */
   always?: boolean;
+  /** Знаков текста: по ним считается, поместится ли скилл (6.65); в списке — с 6.78, 0 — скилл пуст. */
+  chars?: number;
 }
 export interface Skill extends SkillItem {
   text: string;
@@ -1089,8 +1102,6 @@ export interface Skill extends SkillItem {
   whenToUse?: string | null;
   /** Сколько слов скилл добавит в запрос (6.61). Поля нет — отметок «всегда» сервер не знает. */
   words?: number;
-  /** Знаков текста: по ним считается, поместится ли скилл (6.65). */
-  chars?: number;
   /** Поместится ли вместе с уже отмеченными. */
   willFit?: boolean;
   checks?: { title: string; everyAnswer: boolean }[];

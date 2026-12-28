@@ -234,6 +234,7 @@ export const JOURNAL_VALUES = [
   'article',
   'chosen',
   'prescribed',
+  'named',
   'mode',
   'always',
   'here',
