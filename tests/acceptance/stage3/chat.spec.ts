@@ -11210,10 +11210,11 @@ test('Т07.61, Т07.49: агент идёт по плану Мастера, до
   const run = await runFrom(
     page,
     chatId,
-    await begin(page, chatId, `ок ${m}`, [[taskCall(toStatus('T1', 'working')), readPiece(book, 0), taskCall(...doneItem(1))], [taskCall(...doneItem(2)), taskCall(...doneItem(3))], []]),
+    await begin(page, chatId, `ок ${m}`, [[taskCall(toStatus('T1', 'working')), readPiece(book, 0), taskCall(...doneItem(1))], [taskCall(...doneItem(2)), taskCall(...doneItem(3))]]),
   );
-  expect(went(run), 'после ответа с предупреждением ход встал').toEqual([['done', false], ['done', true], ['done', true]]);
-  expect((await Promise.all(run.map((x) => warned(page, chatId, x.id)))).slice(0, 2), 'предупреждение не у второго ответа').toEqual([WARNED(), WARNED('not-read')]);
+  expect(went(run), 'агент не прошёл план сам').toEqual([['done', false], ['done', true]]);
+  expect(await Promise.all(run.map((x) => warned(page, chatId, x.id))), 'предупреждение не у второго ответа').toEqual([WARNED(), WARNED('not-read')]);
+  expect([await itemStates(page, chatId), (await readTask(page, chatId)).status], 'план Мастера не закрыт').toEqual([['done', 'done', 'done'], 'done']);
 });
 
 test('Т07.61, Т07.42, Т07.14: включённый скилл не поместился — Мастеру названа причина и предложено продолжить без него; продолжил — действие выполнено, скилл в чате остался включён; сотруднику такого не предлагают, и адрес отказывает', async ({ browser, page }) => {
