@@ -17,6 +17,7 @@ import { createCategories, type Categories } from './categories.js';
 import { isUuid as isUuidText, likePattern, type FieldChange, type Journal, type JournalActor, type JournalRecord } from './journal.js';
 import { cleanShareEmail } from './llm-connections.js';
 import { searchWords } from './search-words.js';
+import { noteLost, skillHolders } from './skill-lost.js';
 import { keepVersion } from './skill-versions.js';
 import { KeysUnavailableError, openSealedNames, vaultShut, type PersonalKeys } from './personal-key.js';
 import { withPersonalSubtypes } from './types.js';
@@ -796,6 +797,8 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
       });
       if (stopped != null) return { ok: false, error: stopped };
       if (before.kind === 'skill') await rememberReaders(client, before.id, await skillRevision(client, before.id), opens);
+      const replaced = change['categories'] !== undefined || next.visibility !== before.visibility;
+      const holders = before.kind === 'skill' && replaced ? await skillHolders(client, { thingId: before.id }) : null;
       if (change['categories'] !== undefined) await setCategories(client, before.id, now);
       if (nameSealed !== null && before.kind === 'chat') {
         // Открытый чат назван и в списке вещей; у закрытого название есть только шифротекстом (5.15). В журнале — отметка у обоих (5.40).
@@ -826,6 +829,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         const version = await keepVersion(client, journal, actor, before.id, READER_OPENS, step.restoredFrom ?? null);
         if (version !== null) change['version'] = { after: version };
         if (step.restoredFrom !== undefined) change['restored-from'] = { after: step.restoredFrom };
+        await noteLost(client, holders);
         await forgetReaders(client, opens, before.id);
       }
       if (Object.keys(change).length > 0 || step.entry !== undefined) {
@@ -934,6 +938,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
         if (access === undefined) return { ok: true, value: { offerPersonal: false } };
         // Роль забирает только выданное по запросу (Т11.34); чем поделился автор, забирают он и Мастер.
         if (!owner && access.requestId === null) return { ok: false, error: 'forbidden' };
+        const holders = row.kind === 'skill' ? await skillHolders(client, { thingId: row.id, personId }) : null;
         const r = await client.query<{ email: string }>(
           `DELETE FROM "thing_access" a USING "user" u
            WHERE a."thingId" = $1 AND a."userId" = $2 AND u."id" = a."userId" RETURNING u."email"`,
@@ -947,6 +952,7 @@ export function createThings(pool: pg.Pool, journal: Journal, keys?: PersonalKey
             object: { type: 'thing', id: row.id },
             change: { 'shared-with': { before: email }, ...(access.requestId === null ? {} : { request: { before: access.requestId } }) },
           });
+          await noteLost(client, holders);
           await forgetReaders(client, opens, row.id);
         }
         // Забрали у последнего: чат или файл сам личным не становится, автору предлагают вернуть «личное» (Т05.31). «Публичный» чат открыт и без доступов, а у «публичного» файла всем видно только название (5.26).
