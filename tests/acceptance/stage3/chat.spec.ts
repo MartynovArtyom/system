@@ -11558,3 +11558,220 @@ test('Т05.44, Т07.03: включено «помнит только факт»,
     expect(answer.text, 'ответ не опирается на открытый чат').toContain(word);
   });
 });
+
+// --- Экран: архив чатов (карточка 6.132, #588) ---
+// Договор экрана — #588, 8137287970 (случаи 1–6 в его конце), «да» ведущего — 8137301484 и 8137555040, место — 8137743738. Сервер —
+// 6.118 (тесты выше, раздел «Архив чата, сервер»). Вопроса перед «Архивировать» нет — решение ведущего и координатора (8136977096),
+// не слова владельца. Тексты — английские строки договора. Пометка «6.132».
+
+const archivedPage = (page: Page) => page.getByTestId('chat-page');
+const compRow = (page: Page, testId: string, chatId: string) => page.locator(`[data-testid="${testId}"][data-id="${chatId}"]`);
+const ARCHIVE_ERRORS = ['chat-send-error', 'chat-waiting-error', 'chat-archive-error', 'chat-load-error'];
+
+/** Ни одной красной строки, которую страница могла бы показать на отказ «чат в архиве». */
+async function expectNoArchiveErrors(page: Page, where: string): Promise<void> {
+  for (const id of ARCHIVE_ERRORS) await expect(page.getByTestId(id), `${where}: красная строка ${id}`).toHaveCount(0);
+}
+
+/** Чат в архиве на экране: строка «Chat is in the archive», поля ввода нет. */
+async function expectArchivedScreen(page: Page, where: string): Promise<void> {
+  await expect(page.getByTestId('chat-archived'), `${where}: нет строки «чат в архиве»`).toContainText('Chat is in the archive', { timeout: 15_000 });
+  await expect(archivedPage(page), `${where}: страница не помечена архивной`).toHaveAttribute('data-archived', 'true');
+  await expect(page.getByTestId('chat-input'), `${where}: в архиве есть поле ввода`).toHaveCount(0);
+  await expect(page.getByTestId('chat-send'), `${where}: в архиве есть «Send»`).toHaveCount(0);
+}
+
+/** Автор открыл меню «⋯» своего чата и нажал пункт. */
+async function chatMenu(page: Page, item: 'chat-archive' | 'chat-menu-unarchive'): Promise<void> {
+  const menu = page.getByTestId('chat-menu');
+  await expect(menu, 'у своего чата нет меню «⋯»').toBeVisible({ timeout: 15_000 });
+  await expect(menu).toHaveAccessibleName('Chat menu');
+  await menu.click();
+  await page.getByTestId('chat-menu-list').getByTestId(item).click();
+}
+
+async function inCompList(page: Page, chatId: string, archive: boolean): Promise<Locator> {
+  await page.goto(CABINET_COMP);
+  if (archive) {
+    const open = page.getByTestId('comp-archive-open');
+    await expect(open, 'под списком чатов нет входа «Chat archive»').toHaveText('Chat archive', { timeout: 15_000 });
+    await open.click();
+    await expect(page.getByTestId('comp-archive-list'), 'архив чатов не открылся').toBeVisible({ timeout: 15_000 });
+    return compRow(page, 'comp-archived-chat', chatId);
+  }
+  await expect(page.getByTestId('comp-chat-list'), 'список чатов не открылся').toBeVisible({ timeout: 15_000 });
+  return compRow(page, 'comp-chat', chatId);
+}
+
+test('Т05.03: автор архивирует чат из меню «⋯» — без вопроса строка «Chat is in the archive · Undo», чата нет в списке, он в «Chat archive»; «Undo» возвращает поле и чат в список', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ asker }) => {
+    const chatId = await createChatApi(asker);
+    const said = `до архива ${rand()}`;
+    await sendForId(asker, chatId, said);
+    await asker.goto(chatPage(chatId));
+    await expect(asker.getByTestId('chat-input'), 'подготовка: нет поля ввода').toBeVisible({ timeout: 15_000 });
+    await chatMenu(asker, 'chat-archive');
+    await expect(asker.getByTestId('chat-open-warning'), 'перед архивом задан вопрос').toHaveCount(0);
+    await expectArchivedScreen(asker, 'после «Archive»');
+    await expect(asker.getByTestId('chat-archive-undo'), 'нет «Undo»').toHaveText('Undo');
+    await expect.poll(async () => ((await getChat(asker, chatId)) as ArchivableChat).archived, { message: 'чат на сервере не в архиве' }).toBe(true);
+    await expectNoArchiveErrors(asker, 'после «Archive»');
+
+    await expect(await inCompList(asker, chatId, false), 'архивный чат остался в обычном списке').toHaveCount(0);
+    await expect(await inCompList(asker, chatId, true), 'чата нет в «Chat archive»').toBeVisible();
+
+    await asker.goto(chatPage(chatId));
+    await expect(asker.getByTestId('chat-unarchive'), 'архивный чат открыт заново, а на месте «Undo» не «Return»').toHaveText('Return', { timeout: 15_000 });
+    await chatMenu(asker, 'chat-menu-unarchive');
+    await expect(asker.getByTestId('chat-input'), 'после возврата из меню нет поля').toBeVisible({ timeout: 15_000 });
+    await chatMenu(asker, 'chat-archive');
+    await asker.getByTestId('chat-archive-undo').click();
+    await expect(asker.getByTestId('chat-input'), '«Undo» не вернул поле').toBeVisible({ timeout: 15_000 });
+    await expect(asker.getByTestId('chat-archived'), 'после «Undo» осталась строка архива').toHaveCount(0);
+    await expect(await inCompList(asker, chatId, false), '«Undo» не вернул чат в список').toBeVisible();
+    await expect(await inCompList(asker, chatId, true), 'после «Undo» чат остался в архиве').toHaveCount(0);
+  });
+});
+
+test('Т05.03, Т05.60: архивный чат открыт заново — переписка целиком, поля нет, на его месте «Return»; видимость и «Поделиться» работают; «Return» возвращает поле', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ asker }) => {
+    const chatId = await createChatApi(asker);
+    const said = [`первое ${rand()}`, `второе ${rand()}`];
+    const ids = [await sendForId(asker, chatId, said[0]!), await sendForId(asker, chatId, said[1]!)];
+    await setArchived(asker, chatId, true);
+    await asker.goto(`${CABINET_COMP}/archive`);
+    await compRow(asker, 'comp-archived-chat', chatId).click({ timeout: 15_000 });
+    await expect(asker, 'чат из архива открыт без пометки в адресе').toHaveURL(new RegExp(`${chatId}\\?from=archive`));
+    await expectArchivedScreen(asker, 'архивный чат');
+    for (const [i, id] of ids.entries()) await expect(messageById(asker, id), `в архивном чате нет сообщения ${i + 1}`).toContainText(said[i]!);
+    await expect(asker.locator('[data-testid="chat-message"][data-role="agent"]'), 'в архивном чате видны не все ответы').toHaveCount(2);
+    for (const id of ['chat-attach', 'chat-model']) await expect(asker.getByTestId(id), `в архиве есть ${id}`).toHaveCount(0);
+
+    await asker.getByTestId('chat-visibility').click();
+    await expect(asker.locator('[data-testid="chat-visibility-option"][data-visibility="public"]'), 'в архиве видимость не меняется').toBeVisible();
+    await asker.keyboard.press('Escape');
+    await expect(asker.getByTestId('chat-share'), 'в архиве нет «Поделиться»').toBeVisible();
+    await asker.getByTestId('chat-share').click();
+    await expect(asker.getByTestId('chat-share-email'), '«Поделиться» в архиве не открывается').toBeVisible();
+    await asker.keyboard.press('Escape');
+
+    await asker.getByTestId('chat-unarchive').click();
+    await expect(asker.getByTestId('chat-input'), '«Return» не вернул поле').toBeVisible({ timeout: 15_000 });
+    await expect(archivedPage(asker), 'после «Return» страница архивная').not.toHaveAttribute('data-archived', 'true');
+    expect(((await getChat(asker, chatId)) as ArchivableChat).archived, 'чат на сервере остался в архиве').toBe(false);
+  });
+});
+
+test('Т05.03: чат открыт коллеге, его страница открыта — после архива она сама показывает «Chat is in the archive» без кнопки, после возврата «Read only»; меню «⋯» у коллеги нет', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withChatCast(page, browser, async ({ master, author, peer, peerId, connId }) => {
+    stubA.addModel(GPT_STUB);
+    const chatId = await commonChat(master, author, connId, peerId);
+    await peer.goto(chatPage(chatId));
+    await expect(peer.getByTestId('chat-read-only'), 'подготовка: у коллеги нет «только чтение»').toBeVisible({ timeout: 15_000 });
+    await expect(peer.getByTestId('chat-menu'), 'у коллеги есть меню «⋯» чужого чата').toHaveCount(0);
+
+    await setArchived(author, chatId, true);
+    await expect(peer.getByTestId('chat-archived'), 'открытая страница коллеги не узнала об архиве').toContainText('Chat is in the archive', { timeout: 30_000 });
+    for (const id of ['chat-unarchive', 'chat-archive-undo', 'chat-menu', 'chat-read-only']) await expect(peer.getByTestId(id), `у коллеги в архиве есть ${id}`).toHaveCount(0);
+    await expectNoArchiveErrors(peer, 'коллега, архив');
+
+    await setArchived(author, chatId, false);
+    await expect(peer.getByTestId('chat-read-only'), 'после возврата у коллеги нет «только чтение»').toBeVisible({ timeout: 30_000 });
+    await expect(peer.getByTestId('chat-archived'), 'после возврата у коллеги осталась строка архива').toHaveCount(0);
+  });
+});
+
+test('Т05.45, Т05.60: архив при идущем ответе и ждущем сообщении — ответ дописан, у ждущего причина «чат в архиве»; после возврата само не ушло, ушло со следующим', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  const chatId = await queueChat(page, browser);
+  const m = rand();
+  const [start, stuck, next] = [`начало ${m}`, `ждёт ${m}`, `следующее ${m}`];
+  await page.goto(chatPage(chatId));
+  const id = await sendForIdNow(page, chatId, start);
+  const waiting = await putWaiting(page, chatId, stuck);
+  await chatMenu(page, 'chat-archive');
+  await expectArchivedScreen(page, 'архив при идущем ответе');
+  expect((await waitAgent(page, chatId, id)).status, 'ответ оборван архивом').toBe('done');
+  await expect(messageById(page, id), 'ответ на экране не дописан').toContainText('слово 12', { timeout: 15_000 });
+  const row = page.locator(`[data-testid="chat-waiting"][data-id="${waiting}"]`);
+  await expect(row, 'у ждущего нет причины «чат в архиве»').toHaveAttribute('data-problem', 'archived', { timeout: 15_000 });
+  await expect(row.getByTestId('chat-waiting-note'), 'у ждущего в архиве не та строка').toHaveText('Not sent. The chat is in the archive. After you return it, this will be sent together with your next message.');
+  await expect(row.getByTestId('chat-waiting-send'), 'в архиве под ждущим есть «Send»').toHaveCount(0);
+
+  await page.getByTestId('chat-archive-undo').click();
+  await expect(page.getByTestId('chat-input'), 'после возврата нет поля').toBeVisible({ timeout: 15_000 });
+  await expect(row.getByTestId('chat-waiting-note'), 'после возврата у ждущего не та строка').toHaveText('Not sent. The chat was in the archive. It will be sent together with your next message.', { timeout: 15_000 });
+  await page.waitForTimeout(3_000);
+  expect((await waitingIn(page, chatId)).map((w) => w.id), 'чат вернули — и ждущее ушло без человека').toEqual([waiting]);
+  await page.getByTestId('chat-input').fill(next);
+  await page.getByTestId('chat-send').click();
+  await expect(row, 'ждущее не ушло со следующим').toHaveCount(0, { timeout: 30_000 });
+  await expect(page.locator('[data-testid="chat-message"][data-role="person"]').last(), 'следующее сообщение не в ленте').toContainText(next, { timeout: 30_000 });
+  await expect(page.locator('[data-testid="chat-message"][data-role="person"]').filter({ hasText: stuck }), 'ждавшее не в ленте').toHaveCount(1);
+});
+
+test('Т05.60: две вкладки автора — в одной чат убран в архив, во второй сразу после этого нажата отправка; красной ошибки нет, поле сменилось строкой архива, набранное не пропало', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ asker }) => {
+    const chatId = await createChatApi(asker);
+    await sendForId(asker, chatId, `начало ${rand()}`);
+    const second = await asker.context().newPage();
+    // Вторая вкладка не узнаёт об архиве из канала новостей (его ответы до неё не доходят): она отправляет, получает отказ
+    // 409 archived и узнаёт из него.
+    const silent = `**/api/chats/${chatId}/news*`;
+    await second.route(silent, () => undefined);
+    try {
+      await second.goto(chatPage(chatId));
+      await expect(second.getByTestId('chat-input'), 'подготовка: во второй вкладке нет поля').toBeVisible({ timeout: 15_000 });
+      const typed = `не отправится ${rand()}`;
+      await second.getByTestId('chat-input').fill(typed);
+      await asker.goto(chatPage(chatId));
+      await chatMenu(asker, 'chat-archive');
+      await expectArchivedScreen(asker, 'первая вкладка');
+      await expect(second.getByTestId('chat-send'), 'подготовка: вторая вкладка узнала об архиве до отправки').toBeVisible();
+      await second.getByTestId('chat-send').click();
+      await expectArchivedScreen(second, 'вторая вкладка после отправки');
+      await second.unroute(silent);
+      await expectNoArchiveErrors(second, 'вторая вкладка');
+      expect((await readAllMessages(second, chatId)).some((x) => textOf(x) === typed), 'из архива ушло сообщение').toBe(false);
+      await second.getByTestId('chat-unarchive').click();
+      await expect(second.getByTestId('chat-input'), 'после возврата во второй вкладке пропало набранное').toHaveValue(typed, { timeout: 15_000 });
+    } finally {
+      await second.close();
+    }
+  });
+});
+
+test('Т05.03: на экране «База знаний» у найденного архивного чата и его сообщения пометка «in the archive»; после возврата её нет', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withAsker(page, browser, async ({ asker }) => {
+    const word = `фламинго${rand()}`;
+    const chatId = await createChatApi(asker);
+    const said = await sendForId(asker, chatId, `Заметка про ${word}`);
+    expect((await browserFetch(asker, sharedThing(chatId), { method: 'PATCH', ...json({ title: `Чат про ${word}` }) })).status, 'подготовка: чат не назван').toBe(200);
+    await expect.poll(async () => (await inBase(asker, { q: word })).items.length, { message: 'подготовка: поиск не находит чат и сообщение', timeout: 20_000 }).toBeGreaterThanOrEqual(2);
+    const chatRow = asker.locator(`[data-testid="base-item"][data-id="${chatId}"]`);
+    const messageRow = asker.locator(`[data-testid="base-item"][data-kind="message"][data-message-id="${said}"]`);
+    const search = async () => {
+      await asker.goto('/home/knowledge');
+      await asker.getByTestId('base-search').fill(word);
+      await asker.getByTestId('base-search-submit').click();
+      await expect(chatRow, 'чат не найден на экране').toBeVisible({ timeout: 15_000 });
+      await expect(messageRow, 'сообщение не найдено на экране').toBeVisible();
+    };
+    await search();
+    await expect(asker.getByTestId('base-item-archived'), 'у обычного чата пометка архива').toHaveCount(0);
+
+    await setArchived(asker, chatId, true);
+    await search();
+    await expect(chatRow.getByTestId('base-item-archived'), 'у архивного чата нет пометки').toHaveText('in the archive');
+    await expect(messageRow.getByTestId('base-item-archived'), 'у сообщения архивного чата нет пометки').toHaveText('in the archive');
+
+    await setArchived(asker, chatId, false);
+    await search();
+    await expect(asker.getByTestId('base-item-archived'), 'после возврата пометка осталась').toHaveCount(0);
+  });
+});
