@@ -12125,3 +12125,115 @@ test('Т05.03: на экране «База знаний» у найденног
     await expect(asker.getByTestId('base-item-archived'), 'после возврата пометка осталась').toHaveCount(0);
   });
 });
+
+// --- Сохранённые запросы к модели и файл, доступ к которому забрали (карточка 6.155, #662) ---
+// Т05.62, ревизия ТЗ 2122 — решение координатора, не слова владельца. Случаи 1–3 из #662, 8149683352, приняты 8149728281. Стирание насовсем —
+// случаи 4–10, отдельным PR после его кода. Запросы видны только агенту Мастера инструментом read_harness (#633). Файл закрывает от Мастера
+// автор: поделился личным, потом вернул ему «личное» (Т16.65). Пометка «6.155».
+
+/** Что вернул модели read_harness; тело — между его отметками. */
+async function harnessSays(page: Page, chatId: string, args: Record<string, unknown>): Promise<{ raw: string; body: string }> {
+  const { results } = await answerWith(page, chatId, `Что ушло в модель ${rand()}`, [], [[{ name: 'read_harness', args }]]);
+  const raw = results[0]?.[0] ?? '';
+  return { raw, body: /\[begin [^\]]+\]\n([\s\S]*)\n\[end [^\]]+\]$/.exec(raw)?.[1] ?? '' };
+}
+/** Сохранённые запросы чата; ответ, который не список, — падение. Хранятся последние 20, а каждый вопрос сам добавляет два: лишних не задавать. */
+async function keptOf(page: Page, chatId: string, what: string): Promise<{ id: string; messageId: string; round: number }[]> {
+  const { raw, body } = await harnessSays(page, chatId, { part: 'requests' });
+  expect(body, `${what}: списка сохранённых запросов нет (${raw.slice(0, 200)})`).not.toBe('');
+  return JSON.parse(body) as { id: string; messageId: string; round: number }[];
+}
+const idsOf = (kept: { id: string }[]) => kept.map((k) => k.id);
+/**
+ * Память о прежних личных чатах на время теста — «только факт». Иначе Система кладёт в запрос строку о каждом прежнем чате, это тоже опора
+ * (Т05.62), и вещь, закрытая другим тестом, закрыла бы запросы и здесь.
+ */
+async function withoutRecall(page: Page, fn: () => Promise<void>): Promise<void> {
+  await setAgentMemory(page, 'fact');
+  try {
+    await fn();
+  } finally {
+    await setAgentMemory(page, 'line');
+  }
+}
+
+test('Т05.62: файл закрыли от Мастера — сохранённых запросов чата, где на него опирался ответ, агент не показывает ни списком, ни по номеру; соседний чат цел; доступ вернули — запросы снова открываются', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  stubA.addModel(GPT_STUB);
+  await masterWithKey(page, browser, GPT_STUB);
+  const masterId = await idOf(page);
+  await withoutRecall(page, () => asGrantee(browser, async (author) => {
+    const words = `содержимое zq${rand()}`;
+    const file = await uploadOk(author, await createChatApi(author), `Анализы ${rand()}.txt`, Buffer.from(words));
+    await expect.poll(async () => parse<{ state?: string }>(await browserFetch(author, fileApi(file.id))).state, { message: 'подготовка: файл не обработан', timeout: 60_000 }).toBe('ready');
+    const origin = await browserFetch(author, '/api/files/origin', { method: 'POST', ...json({ ids: [file.id], answer: 'personal' }) });
+    expect(origin.status, 'подготовка: файл не отмечен личным').toBe(204);
+    const give = (body: Record<string, unknown>) => browserFetch(author, `${THINGS_API}/${file.id}/access/${masterId}`, { method: 'PUT', ...json(body) });
+    const share = async () => {
+      const { confirm } = parse<{ confirm?: string }>(await give({}));
+      expect((await give({ confirm })).status, 'подготовка: файлом не поделились с Мастером').toBe(204);
+    };
+    await share();
+
+    const [chatId, beside] = [await createChatApi(page), await createChatApi(page)];
+    await answerWith(page, chatId, `до файла ${rand()}`, [], []);
+    const { id: readAnswer, results } = await answerWith(page, chatId, `что в файле ${rand()}`, [], [[{ name: 'read_file', args: { id: file.id } }]]);
+    expect(results[0]?.[0], 'подготовка: агент не прочитал файл').toContain(words);
+    await answerWith(page, chatId, `после файла ${rand()}`, [], []);
+    await answerWith(page, beside, `соседний чат ${rand()}`, [], []);
+
+    // Открыт: запросы в списке, в одном из них дословный текст файла.
+    const kept = await keptOf(page, chatId, 'файл открыт');
+    const besideKept = idsOf(await keptOf(page, beside, 'соседний чат'));
+    expect(besideKept.length, 'запрос соседнего чата не сохранён').toBeGreaterThan(0);
+    // Второй запрос того ответа, где агент прочитал файл: в нём результат чтения.
+    const withFile = kept.find((k) => k.messageId === readAnswer && k.round === 2)?.id ?? '';
+    expect(withFile, 'запрос с прочитанным файлом не сохранён').not.toBe('');
+    expect((await harnessSays(page, chatId, { part: 'request', id: withFile })).body, 'в сохранённом запросе нет текста файла').toContain(words);
+
+    // Закрыли: ни одного запроса чата, и прежних до файла; номер отвечает как несуществующий.
+    expect((await browserFetch(author, `${THINGS_API}/${file.id}`, { method: 'PATCH', ...json({ visibility: 'personal' }) })).status, 'автор не вернул «личное»').toBe(200);
+    expect((await browserFetch(page, `${THINGS_API}/${file.id}`)).status, 'подготовка: файл Мастеру ещё открыт').toBe(404);
+    expect(await keptOf(page, chatId, 'файл закрыт'), 'запросы чата с закрытым файлом в списке').toEqual([]);
+    const unknown = (await harnessSays(page, chatId, { part: 'request', id: '999999999999' })).raw;
+    expect(unknown, 'о несуществующем запросе ничего не сказано').not.toBe('');
+    expect((await harnessSays(page, chatId, { part: 'request', id: withFile })).raw, 'запрос закрытого чата отличается от несуществующего').toBe(unknown);
+    expect(idsOf(await keptOf(page, beside, 'соседний чат после')), 'пропали запросы чата без этого файла').toEqual(expect.arrayContaining(besideKept));
+
+    // Вернули: тот же запрос с тем же номером.
+    await share();
+    expect(idsOf(await keptOf(page, chatId, 'доступ вернули')), 'запрос с файлом не вернулся').toContain(withFile);
+    expect((await harnessSays(page, chatId, { part: 'request', id: withFile })).body, 'в вернувшемся запросе нет текста файла').toContain(words);
+  }));
+});
+
+// Ревизия ТЗ 2140 и #662, 8149794615: со скиллом то же, но прежний ответ по нему остаётся открыт (Т05.41). Прежний ответ по файлу закрыт, это держат тесты Т05.51.
+test('Т05.62, Т05.41: доступ к скиллу у Мастера забрали — сохранённых запросов чата, где он применялся, агент не показывает, а прежний ответ Мастер читает; доступ вернули — запросы снова открыты', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  await withAsker(page, browser, ({ master, asker }) => withoutRecall(master, async () => {
+    const skill = await makeSkill(asker, { visibility: 'personal' });
+    const masterId = await idOf(master);
+    await skillAccess(asker, skill, masterId, 'PUT');
+    const [chatId, beside] = [await createChatApi(master), await createChatApi(master)];
+    const taken = await askSkilled(master, chatId, `со скиллом ${rand()}`, [takeSkill(skill.id)]);
+    expect(taken.results[0], 'подготовка: агент скилл не взял').toContain(skill.text);
+    await askSkilled(master, beside, `соседний чат ${rand()}`);
+
+    const withSkill = (await keptOf(master, chatId, 'скилл открыт')).find((k) => k.messageId === taken.id && k.round === 2)?.id ?? '';
+    expect(withSkill, 'запрос со взятым скиллом не сохранён').not.toBe('');
+    expect((await harnessSays(master, chatId, { part: 'request', id: withSkill })).body, 'в сохранённом запросе нет текста скилла').toContain(skill.text);
+    const besideKept = idsOf(await keptOf(master, beside, 'соседний чат'));
+    expect(besideKept.length, 'запрос соседнего чата не сохранён').toBeGreaterThan(0);
+
+    await skillAccess(asker, skill, masterId, 'DELETE');
+    expect(await keptOf(master, chatId, 'скилл закрыт'), 'запросы чата с закрытым скиллом в списке').toEqual([]);
+    const unknown = (await harnessSays(master, chatId, { part: 'request', id: '999999999999' })).raw;
+    expect((await harnessSays(master, chatId, { part: 'request', id: withSkill })).raw, 'запрос закрытого чата отличается от несуществующего').toBe(unknown);
+    expect(idsOf(await keptOf(master, beside, 'соседний чат после')), 'пропали запросы чата без этого скилла').toEqual(expect.arrayContaining(besideKept));
+    expect(textOf(await replyOf(master, chatId, taken.id)), 'прежний ответ по скиллу закрыт').toBe('Сделано.');
+
+    await skillAccess(asker, skill, masterId, 'PUT');
+    expect(idsOf(await keptOf(master, chatId, 'доступ вернули')), 'запрос со скиллом не вернулся').toContain(withSkill);
+    expect((await harnessSays(master, chatId, { part: 'request', id: withSkill })).body, 'в вернувшемся запросе нет текста скилла').toContain(skill.text);
+  }));
+});
