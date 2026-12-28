@@ -10913,3 +10913,180 @@ test('Т10.06, Т07.56: в окне нового чата выбрал скил�
     expect(timesIn((await askSkilled(asker, chatId, `в новом чате ${rand()}`)).first, skill.text), 'выбранный при создании скилл не идёт в запрос').toBe(1);
   });
 });
+
+// --- Экран: агент считает кодом, с песочницей (карточка 6.68, #391) ---
+// Случаи — #509, 8072402658, «да» ведущего — 8072422711; две порции и место — 8134416062 и ответ координатора 28.12 00:36Z:
+// у робота идут только в задаче `sandbox` (карточка правил 0.26, #580; пометка — договор 8134477173, раздел 1), без пометки
+// «ждём падения»: экран к тому времени в main. Без песочницы `run_code` модели не предлагается. «Waiting in the queue» и «три
+// запуска, последний удался» — модульные тесты экрана (`code-run.test.ts`; «да» ведущего — #581, 8134860956).
+
+type CodeAnswer = { chatId: string; answerId: string };
+const runCall = (code: string, fileIds?: string[]) => ({ name: 'run_code', args: { code, ...(fileIds ? { file_ids: fileIds } : {}) } as unknown as TaskArgs });
+const answerCodeApi = (chatId: string, messageId: string) => `${CHATS_API}/${chatId}/messages/${encodeURIComponent(messageId)}/code`;
+const CODE_FAILED = 'Could not calculate with code.';
+
+/** Мастер, автор и коллега, как в withChatCast, но у модели есть инструменты. */
+async function withCodeCast(page: Page, browser: Browser, fn: (cast: ChatCast) => Promise<void>): Promise<void> {
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterSharing(page, browser, GPT_STUB);
+  await asGrantee(browser, async (author, email) => {
+    await shareOnce(page, conn.id, email);
+    const peer = await rolePerson(browser);
+    try {
+      await fn({ master: page, author, peer: peer.page, peerId: await idOf(peer.page), connId: conn.id });
+    } finally {
+      await peer.context.close();
+    }
+  });
+}
+
+/** Модель по кругам вызывает run_code (первый раз — с задачей), потом отвечает текстом; ответ отправлен, но его конца не ждём. */
+async function askCode(page: Page, chatId: string, text: string, rounds: Array<ReturnType<typeof runCall>>, files: string[] = []): Promise<CodeAnswer> {
+  // run_code меняет вещи (готовые файлы): первый вызов идёт вместе с задачей «в работе» (6.43), следующие — по кругам.
+  rounds.forEach((call, i) => (i === 0 ? stubA.queueAction(call.name, call.args) : stubA.queueToolCalls([call])));
+  const since = stubA.completions().length;
+  const res = files.length > 0 ? await sendFiles(page, chatId, text, files) : await sendWithinLimit(page, chatId, text);
+  expect(res.status, `вопрос не отправлен (${res.text.slice(0, 200)})`).toBe(202);
+  await expect.poll(() => stubA.completions().length, { message: 'запрос к модели не ушёл', timeout: 30_000 }).toBeGreaterThan(since);
+  expect(hasTool(stubA.completions()[since], 'run_code'), 'модели не предложен run_code: песочница не поднята').toBe(true);
+  return { chatId, answerId: parse<Sent>(res).agent.id };
+}
+
+const answerOf = (page: Page, id: string) => page.locator(`[data-testid="chat-message"][data-id="${id}"]`);
+
+async function codeAnswered(page: Page, a: CodeAnswer): Promise<Locator> {
+  expect((await waitAgent(page, a.chatId, a.answerId, 90_000)).status, 'ответ не завершён').toBe('done');
+  await page.goto(chatPage(a.chatId));
+  const answer = answerOf(page, a.answerId);
+  await expect(answer, 'ответа нет на экране').toBeVisible({ timeout: 15_000 });
+  return answer;
+}
+
+/** Личный файл автора в этом чате: загружен сюда, на вопрос отвечено «личный». Код открывает только вложения своего чата. */
+async function personalHere(author: Page, chatId: string): Promise<{ id: string; name: string }> {
+  const name = `Зарплаты zq${rand()}`;
+  const file = await uploadOk(author, chatId, `${name}.txt`, Buffer.from(`фонд ${rand()}`));
+  await expect.poll(() => fileState(author, file.id), { message: 'подготовка: файл не обработан', timeout: 60_000 }).toBe('ready');
+  expect((await browserFetch(author, '/api/files/origin', { method: 'POST', ...json({ ids: [file.id], answer: 'personal' }) })).status, 'подготовка: ответ «личное» не принят').toBe(204);
+  return { id: file.id, name };
+}
+
+/** Открыть чат читателю: «публичное», подтверждение, если его спросили. */
+async function openChatToAll(author: Page, chatId: string): Promise<void> {
+  let res = await putVisibility(author, chatId, 'public');
+  if (res.status === 409) res = await putVisibility(author, chatId, 'public', { confirm: parse<{ confirm: string }>(res).confirm });
+  expect(res.status, `чат не стал публичным (${res.text.slice(0, 200)})`).toBe(200);
+}
+
+test.describe('Агент посчитал кодом', { tag: '@sandbox' }, () => {
+  test.skip(process.env['SANDBOX'] !== '1', 'нужна песочница: идёт в задаче sandbox');
+
+  test('Т16.61, Т16.63: пока код работает, на месте ответа «The agent is calculating with code…»; потом под ответом «Calculated with code», по нажатию код и вывод простым текстом — разметка и ссылка из вывода остаются текстом', async ({ browser, page }) => {
+    test.setTimeout(180_000);
+    await withCodeCast(page, browser, async ({ author }) => {
+      const chatId = await createChatApi(author);
+      const out = `<b>жирно</b> [ссылка](https://example.com/zq) <a href="https://example.com">a</a> ${rand()}`;
+      const code = `import time\ntime.sleep(15)\nprint(${JSON.stringify(out)})`;
+      const a = await askCode(author, chatId, `Посчитай кодом ${rand()}`, [runCall(code)]);
+      await author.goto(chatPage(chatId));
+      const work = answerOf(author, a.answerId).getByTestId('chat-message-work');
+      await expect(work, 'пока код работает, нет строки хода').toHaveText('The agent is calculating with code…', { timeout: 20_000 });
+      await expect(work).toHaveAttribute('data-code', 'running');
+      const answer = await codeAnswered(author, a);
+      await expect(answer.getByTestId('chat-message-code-failed'), 'у удачного подсчёта строка неудачи').toHaveCount(0);
+      const toggle = answer.getByTestId('chat-message-code-toggle');
+      await expect(toggle, 'под ответом нет пометки').toHaveText('Calculated with code');
+      await toggle.click();
+      await expect(answer.getByTestId('chat-message-code-text'), 'код показан не так, как его написал агент').toHaveText(code, { useInnerText: true });
+      const shown = answer.getByTestId('chat-message-code-output');
+      await expect(shown, 'вывод показан не текстом как есть').toHaveText(out);
+      await expect(shown.locator('b, a, strong, em'), 'разметка из вывода стала разметкой страницы').toHaveCount(0);
+    });
+  });
+
+  test('Т16.63: код упал — под ответом «Could not calculate with code.» с причиной, пометки нет, код не открывается', async ({ browser, page }) => {
+    test.setTimeout(180_000);
+    await withCodeCast(page, browser, async ({ author }) => {
+      const chatId = await createChatApi(author);
+      const boom = runCall(`raise ValueError("zq${rand()}")`);
+      const failed = await codeAnswered(author, await askCode(author, chatId, `Посчитай ${rand()}`, [boom]));
+      const line = failed.getByTestId('chat-message-code-failed');
+      await expect(line, 'нет строки неудачи с причиной').toHaveText(`${CODE_FAILED} The agent’s code had an error.`);
+      await expect(line).toHaveAttribute('data-reason', 'error');
+      await expect(failed.getByTestId('chat-message-code'), 'у неудачи есть пометка, код открывается').toHaveCount(0);
+
+    });
+  });
+
+  test('Т16.63, Т07.20: «Стоп» во время подсчёта — под ответом «Stopped», строки неудачи и пометки нет', async ({ browser, page }) => {
+    test.setTimeout(180_000);
+    await withCodeCast(page, browser, async ({ author }) => {
+      const chatId = await createChatApi(author);
+      const a = await askCode(author, chatId, `Посчитай долго ${rand()}`, [runCall('import time\ntime.sleep(40)\nprint(1)')]);
+      await author.goto(chatPage(chatId));
+      const answer = answerOf(author, a.answerId);
+      await expect(answer.getByTestId('chat-message-work'), 'нет строки хода').toHaveText('The agent is calculating with code…', { timeout: 20_000 });
+      await expect(author.getByTestId('chat-stop'), 'нет «Стоп»').toBeVisible();
+      await author.getByTestId('chat-stop').click();
+      await expect(answer.getByText('Stopped', { exact: true }), 'после «Стоп» нет «Stopped»').toBeVisible({ timeout: 20_000 });
+      await expect(answer.getByTestId('chat-message-code-failed'), 'после «Стоп» строка неудачи').toHaveCount(0);
+      await expect(answer.getByTestId('chat-message-code'), 'после «Стоп» пометка подсчёта').toHaveCount(0);
+    });
+  });
+
+  test('Т16.61, Т16.62, Т05.33: готовый файл под ответом видят и автор, и коллега в общем чате, вместе с пометкой; итог по личному файлу помечен личным у спросившего, коллеге он закрыт, пометки с кодом у коллеги нет', async ({ browser, page }) => {
+    test.setTimeout(240_000);
+    await withCodeCast(page, browser, async ({ author, peer }) => {
+      const chatId = await createChatApi(author);
+      await openChatToAll(author, chatId);
+      const name = `itog-${rand()}.csv`;
+      const first = await askCode(author, chatId, `Сделай файл ${rand()}`, [runCall(`open("out/${name}", "w").write("a,b\\n1,2\\n")\nprint("ok")`)]);
+      const made = await codeAnswered(author, first);
+      await expect(made.getByTestId('chat-message-file').filter({ hasText: name }), 'у автора нет готового файла').toBeVisible();
+      await peer.goto(chatPage(chatId));
+      const seen = answerOf(peer, first.answerId);
+      await expect(seen.getByTestId('chat-message-file').filter({ hasText: name }), 'коллега не видит готовый файл').toBeVisible({ timeout: 15_000 });
+      await expect(seen.getByTestId('chat-message-file-personal'), 'итог по рабочему файлу помечен личным').toHaveCount(0);
+      await expect(seen.getByTestId('chat-message-code-toggle'), 'коллега не видит пометку').toHaveText('Calculated with code');
+
+      const secret = await personalHere(author, chatId);
+      const fromSecret = `svod-${rand()}.csv`;
+      const a = await askCode(author, chatId, `Посчитай по личному ${rand()}`, [runCall(`import json\nfiles = json.load(open("in/files.json"))\nopen("out/${fromSecret}", "w").write(str(len(files)))\nprint(len(files))`, [secret.id])]);
+      const mine = await codeAnswered(author, a);
+      const item = mine.getByTestId('chat-message-file').filter({ hasText: fromSecret });
+      await expect(item, 'у автора нет итога по личному файлу').toBeVisible();
+      await expect(item.getByTestId('chat-message-file-personal'), 'итог по личному файлу не помечен личным').toBeVisible();
+      const madeId = await item.getAttribute('data-id');
+      expect((await browserFetch(peer, fileApi(madeId ?? ''))).status, 'итог по личному файлу открыт коллеге').toBe(404);
+      await peer.goto(chatPage(chatId));
+      const closed = answerOf(peer, a.answerId);
+      await expect(closed, 'у коллеги нет места ответа').toBeVisible({ timeout: 15_000 });
+      await expect(closed.getByTestId('chat-message-code'), 'у коллеги пометка с кодом по личному файлу').toHaveCount(0);
+      await expect(closed.getByText(fromSecret), 'коллега видит имя итога по личному файлу').toHaveCount(0);
+    });
+  });
+
+  test('Т16.61, Т05.33: ответ закрыт читателю — ни пометки, ни кода; адрес кода отвечает так же, как на несуществующий ответ', async ({ browser, page }) => {
+    test.setTimeout(240_000);
+    await withCodeCast(page, browser, async ({ author, peer }) => {
+      const chatId = await createChatApi(author);
+      await openChatToAll(author, chatId);
+      const secret = await personalHere(author, chatId);
+      const a = await askCode(author, chatId, `Посчитай по личному ${rand()}`, [runCall('import json\nprint(len(json.load(open("in/files.json"))))', [secret.id])]);
+      const mine = await codeAnswered(author, a);
+      await expect(mine.getByTestId('chat-message-code-toggle'), 'подготовка: у автора нет пометки').toHaveText('Calculated with code');
+      expect((await browserFetch(author, answerCodeApi(chatId, a.answerId))).status, 'подготовка: автору код не отдаётся').toBe(200);
+
+      expect(await closedFor(peer, chatId, 'коллега'), 'подготовка: ответ коллеге не закрыт').toEqual([true]);
+      await peer.goto(chatPage(chatId));
+      const closed = answerOf(peer, a.answerId);
+      await expect(closed, 'у коллеги нет места ответа').toBeVisible({ timeout: 15_000 });
+      await expect(closed.getByTestId('chat-message-code'), 'у закрытого ответа пометка').toHaveCount(0);
+      await expect(closed.getByTestId('chat-message-code-failed'), 'у закрытого ответа строка неудачи').toHaveCount(0);
+      const real = await browserFetch(peer, answerCodeApi(chatId, a.answerId));
+      const none = await browserFetch(peer, answerCodeApi(chatId, crypto.randomUUID()));
+      expect({ status: real.status, body: real.text }, 'адрес кода закрытого ответа отвечает не как несуществующий').toEqual({ status: none.status, body: none.text });
+      expect(real.status, 'код закрытого ответа отдан').not.toBe(200);
+    });
+  });
+});
