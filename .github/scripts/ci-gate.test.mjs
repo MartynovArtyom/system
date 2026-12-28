@@ -1,12 +1,15 @@
 // Итоговая задача ci и учёт приёмочных тестов по частям (карточка 2.24, #266).
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { gate, PARTS, SPLIT } from './ci-gate.mjs';
+import { gate as realGate, NOWHERE, PARTS, SPLIT } from './ci-gate.mjs';
 import { lines, part, SHARES } from './ci-chat-part.mjs';
 import { outputs, testsOf } from './ci-tests.mjs';
 
+// В примерах ниже t-5 — единственный тест, которому у робота идти негде (0.27).
+const gate = (n) => realGate(n, { nowhere: ['t-5'] });
 const ALL = ['t-1', 't-2', 't-3', 't-4', 't-5', 't-6', 't-7', 't-8', 't-9', 't-10'];
 /** Зелёная полная проверка; over правит отдельные части. */
 function needs(over = {}) {
@@ -122,11 +125,34 @@ test('@sandbox: забыта пометка, в части чата тест п�
   red(boxed({ checks: { outputs: { all: ALL_BOX, sandbox: '' } }, sandbox: { outputs: {} } }), /chat-7: тест t-10 пропущен, а пометки @sandbox у него нет/);
 });
 
+test('@sandbox: помеченный тест выполнен в acceptance → красный (0.27)', () => {
+  red(boxed({ acceptance: { outputs: { ran: 't-3 t-10', skipped: 't-4 t-5' } }, 'chat-7': { outputs: { ran: 't-11', skipped: '' } } }), /тест t-10 с пометкой @sandbox выполнен в acceptance/);
+});
+
+test('тест не выполнен ни в одной части → красный, кроме названного в NOWHERE (0.27)', () => {
+  const n = needs({ acceptance: { outputs: { ran: 't-3', skipped: 't-4 t-5' } }, installs: { outputs: { ran: 't-3', skipped: '' } } });
+  red(n, /✗ тест t-4 не выполнен ни в одной части/);
+  assert.doesNotMatch(gate(n).lines.join('\n'), /✗ тест t-5/);
+  assert.equal(realGate(needs()).ok, false, 'без исключения t-5 — красный');
+  assert.equal(NOWHERE.length, 1);
+  const own = { checks: { outputs: { all: [...ALL.slice(0, 4), ...ALL.slice(5), ...NOWHERE].join(' ') } }, acceptance: { outputs: { ran: 't-3', skipped: `t-4 ${NOWHERE[0]}` } } };
+  const g = realGate(needs(own));
+  assert.equal(g.ok, true, g.lines.join('\n'));
+  // Запуск из ci.yml: своих исключений он не добавляет.
+  const run = (x) => spawnSync(process.execPath, [fileURLToPath(new URL('./ci-gate.mjs', import.meta.url))], { env: { ...process.env, NEEDS: JSON.stringify(x) }, encoding: 'utf8' });
+  assert.equal(run(needs(own)).status, 0);
+  const lost = run(needs());
+  assert.equal(lost.status, 1);
+  assert.match(lost.stdout, /✗ тест t-5 не выполнен ни в одной части/);
+});
+
 test('ci.yml: gVisor ставится с закреплённым ключом и сверяется с минимальной версией; по ответу scope идёт только замер', () => {
   const box = jobs.get('sandbox');
   assert.match(box, /\. ops\/server\/apt-lib\.sh\n\s+gvisor_repo\n/);
   assert.match(box, /for n in 1 2 3; do/);
   assert.match(box, /::error::ХРАНИЛИЩЕ GVISOR НЕДОСТУПНО/);
+  assert.match(box, /::error::КЛЮЧ ХРАНИЛИЩА GVISOR НЕ ТОТ/);
+  assert.match(box, /::error::ПОДПИСЬ ХРАНИЛИЩА GVISOR НЕ СОШЛАСЬ/);
   assert.match(box, /\n\s+bash ops\/server\/runsc-check\.sh\n/);
   assert.match(box, /live\.sh "\$HEAD_SHA"\n\s+echo measured=true >> "\$GITHUB_OUTPUT"\n/);
   const steps = box.split(/^ {6}- name: /m).slice(1).map((s) => [s.split('\n')[0], /^ {8}if: \$\{\{ (.+) \}\}$/m.exec(s)?.[1]]);
@@ -139,9 +165,10 @@ test('ci.yml: gVisor ставится с закреплённым ключом �
 
 test('ci.yml: тесты @sandbox идут с песочницей и включаются там, итог сверяется со списком checks', () => {
   const box = jobs.get('sandbox');
-  const order = ['COMPOSE_FILE=docker-compose.yml:docker-compose.sandbox.yml >> "$GITHUB_ENV"', 'uses: ./.github/actions/system', 'ПЕСОЧНИЦА НЕ РАБОТАЕТ', 'playwright test --grep @sandbox', 'ci-tests.mjs sandbox "$RUNNER_TEMP/report.json"'].map((s) => box.indexOf(s));
+  const order = ['COMPOSE_FILE=docker-compose.yml:docker-compose.sandbox.yml >> "$GITHUB_ENV"', 'uses: ./.github/actions/system', 'ПЕСОЧНИЦА НЕ РАБОТАЕТ', 'playwright test --grep @sandbox --pass-with-no-tests --workers=1', 'ci-tests.mjs sandbox "$RUNNER_TEMP/report.json"'].map((s) => box.indexOf(s));
   assert.ok(order.every((at, i) => at > (order[i - 1] ?? 0)), String(order));
   assert.match(box, /^ {10}SANDBOX: '1'$/m);
+  assert.match(box, /console\.log\(r\.status, .+\);"\)" \|\| true\n/, 'проба упала сама — строка о песочнице всё равно печатается');
   for (const [name, step] of [['measured', 'live'], ['ran', 'tests'], ['skipped', 'tests']]) assert.ok(box.includes(`      ${name}: \${{ steps.${step}.outputs.${name} }}\n`), name);
   assert.ok(jobs.get('checks').includes('      sandbox: ${{ steps.list.outputs.sandbox }}\n'));
   for (const [name, body] of jobs) if (name !== 'sandbox') assert.doesNotMatch(body, /SANDBOX: |COMPOSE_FILE/, name);
