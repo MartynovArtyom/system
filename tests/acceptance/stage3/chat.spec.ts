@@ -11484,3 +11484,77 @@ test('Т07.50, Т07.35: «Изменить и попробовать ещё ра
   await expect(inMessage(page, sent.person.id, 'chat-message-named').locator('li'), 'у сообщения не оба скилла').toHaveCount(2, { timeout: 15_000 });
   await expect(inMessage(page, sent.person.id, 'chat-message-edited'), 'на экране у сообщения пометка «изменено»').toHaveCount(0);
 });
+
+// --- Личная настройка: агент помнит о личных чатах только факт (5.37) ---
+// Карточка #357, договор — 7992199277, принят — 8037066014; объём — #421, 8037066699, четыре случая. Настройка — решение координатора по словам
+// владельца «даем юзеру выбор». Журнал, число строк и источники ответа — модульные тесты разработчика. Пометка «5.37».
+
+const AGENT_MEMORY_API = '/api/me/agent-memory';
+type PersonalChatsMemory = 'line' | 'fact';
+const agentMemory = async (page: Page) => {
+  const res = await browserFetch(page, AGENT_MEMORY_API);
+  expect(res.status, `настройка памяти не читается (${res.text.slice(0, 200)})`).toBe(200);
+  return parse<{ personalChats?: string }>(res);
+};
+async function setAgentMemory(page: Page, personalChats: PersonalChatsMemory): Promise<void> {
+  const res = await browserFetch(page, AGENT_MEMORY_API, { method: 'PUT', ...json({ personalChats }) });
+  expect(res.status, `настройка памяти не записана (${res.text.slice(0, 200)})`).toBe(200);
+  expect(await agentMemory(page), 'настройка не та, что записана').toEqual({ personalChats });
+}
+
+/** Человек с доступом к модели и его личный чат: в названии name, в сообщении word, больше их нигде нет; после — настройка по умолчанию. */
+async function withPersonalChat(page: Page, browser: Browser, fn: (own: { me: Page; chatId: string; name: string; word: string }) => Promise<void>): Promise<void> {
+  stubA.addModel(GPT_STUB);
+  const { conn } = await masterSharing(page, browser, GPT_STUB);
+  await asGrantee(browser, async (me, email) => {
+    await shareOnce(page, conn.id, email);
+    const [name, word] = [`zn${rand()}`, `zq${rand()}`];
+    const chatId = await createChatApi(me);
+    expect((await sendAndWait(me, chatId, `Поездка ${word} в горы`)).status, 'подготовка: ответ не завершён').toBe('done');
+    expect((await browserFetch(me, sharedThing(chatId), { method: 'PATCH', ...json({ title: `План ${name}` }) })).status, 'подготовка: чат не назван').toBe(200);
+    expect(await agentMemory(me), 'настройка по умолчанию не «название и строка»').toEqual({ personalChats: 'line' });
+    try {
+      await fn({ me, chatId, name, word });
+    } finally {
+      await setAgentMemory(me, 'line');
+    }
+  });
+}
+
+test('Т05.44: по умолчанию название личного чата есть в запросе к модели; человек включил «помнит только факт» — вместо названия и пересказа там «личный чат» и дата; выключил — название вернулось', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withPersonalChat(page, browser, async ({ me, chatId, name, word }) => {
+    // В вопросе слова из чата нет: в индекс он попадает как один из последних.
+    const lineNow = async () => {
+      const { call } = await askInNewChat(me, `О чём мы говорили раньше? ${rand()}`);
+      return { line: indexLine(call, `chat:${chatId}`) ?? '', known: [name, word].filter((w) => call?.raw.includes(w)) };
+    };
+    const before = await lineNow();
+    expect(before.line, 'по умолчанию в строке о личном чате нет его названия').toContain(name);
+    expect(before.line, 'по умолчанию в строке о личном чате нет строки о содержании').toContain(word);
+
+    await setAgentMemory(me, 'fact');
+    const fact = await lineNow();
+    expect(fact.line.trim(), 'в строке о личном чате не только «личный чат» и дата').toMatch(new RegExp(`^(- )?chat:${chatId} — personal chat — \\d{4}-\\d{2}-\\d{2}$`));
+    expect(fact.known, 'название или слова личного чата ушли в запрос').toEqual([]);
+
+    await setAgentMemory(me, 'line');
+    expect((await lineNow()).line, 'настройку выключили, а названия в строке нет').toContain(name);
+  });
+});
+
+test('Т05.44, Т07.03: включено «помнит только факт», человек попросил вспомнить — агент открывает личный чат инструментом и отвечает по нему', async ({ browser, page }) => {
+  test.setTimeout(150_000);
+  await withPersonalChat(page, browser, async ({ me, chatId, name, word }) => {
+    await setAgentMemory(me, 'fact');
+    const fresh = await createChatApi(me);
+    const since = stubA.completions().length;
+    stubA.queueToolCall('get_record', { id: `chat:${chatId}` });
+    const answer = await sendAndWait(me, fresh, `Вспомни, куда я собирался ${rand()}`);
+    const [first, second] = answerCalls(stubA, since);
+    expect([name, word].filter((w) => first?.raw.includes(w)), 'название или слова личного чата ушли в запрос раньше, чем агент его открыл').toEqual([]);
+    expect((second?.messages ?? []).filter((m) => m.role === 'tool').map((m) => messageText(m.content)).join('\n'), 'агент не открыл личный чат').toContain(word);
+    expect(answer.status, 'ответ не завершён').toBe('done');
+    expect(answer.text, 'ответ не опирается на открытый чат').toContain(word);
+  });
+});
