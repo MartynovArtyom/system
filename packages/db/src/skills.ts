@@ -6,7 +6,8 @@ import { loadAccess, loadTree } from './access.js';
 import { decodeCursor, encodeCursor } from './cursor.js';
 import { isUuid, likePattern, type JournalActor } from './journal.js';
 import { lineDiff, type LineChange } from './line-diff.js';
-import { readsSince } from './version-readers.js';
+import { MARKED_SKILL } from './skill-versions.js';
+import { markColumns, markedFrom, readsSince } from './version-readers.js';
 import {
   opens,
   ownsAs,
@@ -38,9 +39,9 @@ export interface SkillItem extends Thing {
   readonly updatedAt: Date;
   /** Когда применять (Т10.47); null — автор не написал. */
   readonly whenToUse: string | null;
-  /** Человек скилл уже открывал, и с тех пор его правил кто-то другой (Т10.19). */
+  /** Кто-то другой правил скилл с тех пор, как человек его видел или, если не открывал, застал открытым (Т10.19, Т10.43). */
   readonly updated: boolean;
-  /** До какой правки человек скилл видел; null — ни разу не открывал. */
+  /** Правки после этой для человека новые: видел до неё или с неё скилл застал; null — сравнивать не с чем. */
   readonly seenRevision: number | null;
 }
 
@@ -164,10 +165,8 @@ interface VersionRow {
   newWhen: boolean;
 }
 
-/** Что человек $viewer видел: строка "skill_seen" зовётся n. */
-const seenBy = (viewer: string): string => `n."revision" AS "seenRevision", (n."revision" IS NOT NULL AND EXISTS (
-  SELECT 1 FROM "skill_version" v WHERE v."skillId" = t."id" AND v."number" > n."revision" AND v."authorId" IS DISTINCT FROM ${viewer})) AS "updated"`;
-const SEEN = (viewer: string): string => `LEFT JOIN "skill_seen" n ON n."skillId" = t."id" AND n."personId" = ${viewer}`;
+const seenBy = (viewer: string): string => markColumns(MARKED_SKILL, viewer);
+const SEEN = (viewer: string): string => markedFrom(MARKED_SKILL, viewer);
 
 /** Номера идут подряд: предыдущая — с номером на единицу меньше. Раньше $2 для человека ничего нет, и сравнить с тем нельзя. */
 const VERSION = `v."number", v."title", v."whenToUse", v."authorId", u."email" AS "authorEmail", v."createdAt", CASE WHEN v."restoredFrom" >= $2 THEN v."restoredFrom" END AS "restoredFrom",

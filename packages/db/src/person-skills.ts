@@ -2,7 +2,8 @@
 // «всегда» во всех его чатах, «в этом агенте» — в одном чате, и отключён в одном чате. Всё это — про него одного: чужим запросам не
 // добавляется и другим не видно. Права на скилл — его же, на каждом обращении.
 import type pg from 'pg';
-import { ASKED_BY, openTranscripts } from './chats.js';
+import { ASKED_BY } from './answer-person.js';
+import { openTranscripts } from './chats.js';
 import { isUuid, type Journal, type JournalActor } from './journal.js';
 import { opens } from './things.js';
 import { countWords } from './words.js';
@@ -121,10 +122,6 @@ const NOT_FOUND = { ok: false, error: 'not-found' } as const;
 
 export const isMaster = async (q: Q, id: string): Promise<boolean> =>
   (await q.query<{ master: boolean }>('SELECT EXISTS (SELECT 1 FROM "installation" WHERE "masterUserId" = $1) AS "master"', [id])).rows[0]?.master === true;
-
-/** Скилл не отключён этим человеком в этом чате: условие SQL. */
-export const NOT_SKIPPED = (skill: string, chat: string, person: string): string =>
-  `NOT EXISTS (SELECT 1 FROM "chat_person_skill" k WHERE k."chatId" = ${chat} AND k."skillId" = ${skill} AND k."personId" = ${person} AND k."off")`;
 
 /**
  * Что человек включил и отключил, сильные первыми (Т07.55): «в этом агенте», потом «всегда», внутри — в порядке включения. Скилл,
