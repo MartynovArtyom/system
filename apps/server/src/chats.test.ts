@@ -5236,6 +5236,7 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
           message: { id: m.id, text: textOf(m.parts) },
           fileIds: new Set(liveFiles),
           reading: input.reading,
+          ...(input.warnOnly ? { warnOnly: true } : {}),
           answerSeq: must(store.messages.find((x) => x.id === input.answerId)).seq,
         });
         for (const [n, doc] of next) own.set(n, { version: (own.get(n)?.version ?? 0) + 1, doc: untilAccepted(doc, input.answerId) });
@@ -5694,7 +5695,7 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
       ownPersonal: async () => new Set(),
       checked: async () => undefined,
     };
-    async function start(extra: { answerChecks?: AnswerCheck[]; showDrafts?: boolean; notifications?: Notifications; now?: () => number; memory?: Memory; tasks?: undefined; skills?: SkillUse } = {}): Promise<void> {
+    async function start(extra: { answerChecks?: AnswerCheck[]; showDrafts?: boolean; notifications?: Notifications; now?: () => number; memory?: Memory; tasks?: undefined; skills?: SkillUse; isMaster?: (id: string) => Promise<boolean> } = {}): Promise<void> {
       await new Promise<void>((r) => server.close(() => r()));
       chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, tasks, files, pollWaitMs: POLL_MS, flushMs: FLUSH_MS, ...extra });
       server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
@@ -5753,6 +5754,89 @@ describe('узел задачи в чате (карточка 6.43; Т07.22–Т
       // Каждый запрос — в расходе, и относится к этому же ответу.
       expect(models.recorded).toHaveLength(6);
       expect(new Set(models.recorded.map((e) => e.messageId))).toEqual(new Set([m.id]));
+    });
+
+    describe('спрашивает Мастер: предупреждение вместо остановки (карточка 7.5; Т07.61, Т07.28, Т07.20)', () => {
+      type Warned = CheckedMessage & { warnings: { rule: string }[]; canRetry: boolean };
+      const MASTER = { isMaster: async (id: string) => id === 'alice' };
+      beforeEach(() => start(MASTER));
+
+      it('действие без задачи «в работе» выполнено, под ответом предупреждение; у других — отказ, как прежде', async () => {
+        const chatId = await claudeChat();
+        models.scripts = [use(agentCall('Сразу')), answer('Готово.')];
+        const m = (await put(chatId, 'Сделай агента', [])) as Warned;
+        expect(results(must(models.requests[1])).map((r) => r[0])).toEqual([false]);
+        expect([m.status, m.warnings, m.notAccepted, m.canRetry]).toEqual(['done', [{ rule: 'no-task' }], [], false]);
+        expect(stored(m).outcome).toEqual({ warnings: [{ rule: 'no-task' }] });
+        // Действие не вышло — предупреждать не о чем.
+        models.scripts = [use(agentCall('')), answer('Не вышло.')];
+        expect((await put(chatId, 'Ещё', []) as Warned).warnings).toEqual([]);
+
+        for (const isMaster of [async () => false, async () => Promise.reject(new Error('база'))]) {
+          await start({ isMaster });
+          const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+          const from = models.requests.length;
+          models.scripts = [use(agentCall('Рано')), answer('Нет.')];
+          expect((await put(await claudeChat(), 'Сделай агента', []) as Warned).warnings).toEqual([]);
+          expect(results(must(models.requests[from + 1]))).toEqual([[true, NO_TASK_AT_WORK]]);
+          log.mockRestore();
+        }
+        expect(store.agents.map((a) => a.name).filter((n) => n !== 'agent')).toEqual(['Сразу']);
+      });
+
+      it('не дочитал и закрыл — задача «готово», один запрос вместо переделок, предупреждение; план идёт дальше сам', async () => {
+        const chatId = await claudeChat();
+        const plan = taskCall({ op: 'open', materials: WHOLE, aim: 'a', deliverable: 'b' }, { op: 'plan', node: 'new', items: [{ deliverable: 'x' }, { deliverable: 'y' }] }, to('new', 'awaiting-ok'));
+        models.scripts = [use(plan), answer('Так?')];
+        await put(chatId, 'Прочитай весь', [F]);
+        models.scripts = [
+          use(taskCall(to('T1', 'working'), to('T1.1', 'awaiting-ok'), to('T1.1', 'working'), to('T1.1', 'done'))),
+          answer('Первое есть.'),
+          use(taskCall(to('T1.2', 'awaiting-ok'), to('T1.2', 'working'), to('T1.2', 'done'))),
+          answer('И второе.'),
+        ];
+        const from = models.requests.length;
+        models.delayMs = 20;
+        const sent = await send(chatId, 'ок');
+        const live = await poll(chatId, sent.agent.id, 0);
+        expect(live).toMatchObject({ status: 'streaming', checking: false });
+        models.delayMs = 0;
+        await readAll(chatId, sent.agent.id);
+        await chats.idle();
+        const feed = ((await listed(chatId)) as Warned[]).reverse().slice(-2);
+        expect(feed.map((m) => [textOf(m.parts), m.status, m.notAccepted, m.redone, m.warnings])).toEqual([
+          ['Первое есть.', 'done', [], 0, []],
+          ['И второе.', 'done', [], 0, [{ rule: 'not-read' }]],
+        ]);
+        expect(models.requests.length - from).toBe(4);
+        expect(kept.get(chatId)?.get(1)?.doc.status).toBe('done');
+      });
+
+      it('нарушено любое другое правило ответа — тоже один запрос и предупреждение', async () => {
+        await start({ ...MASTER, answerChecks: [() => [{ rule: 'no-foo', tell: 'нет foo' }]] });
+        models.scripts = [answer('foo')];
+        const m = (await put(await claudeChat(), 'x', [])) as Warned;
+        expect([models.requests.length, m.redone, m.notAccepted, m.warnings]).toEqual([1, 0, [], [{ rule: 'no-foo' }]]);
+      });
+
+      it('сам сменил план посреди ответа — по старому плану агент не действует, пока не увидит новый', async () => {
+        const chatId = await claudeChat();
+        let edited: Promise<Response> | undefined;
+        models.scripts = [
+          use(work([])),
+          () => {
+            edited = fetch(`${base}/api/chats/${chatId}/tasks/1`, { method: 'PATCH', headers: { ...cookie(ALICE), origin: base, 'Content-Type': 'application/json' }, body: JSON.stringify({ version: 1, changes: [{ op: 'set', path: '', deliverable: 'другое' }] }) });
+            return { chunks: ['a', 'b', 'c', 'd'], end: toolsDone([agentCall('По старому'), taskCall(to('T1', 'done')), agentCall('По новому')]) };
+          },
+          answer('Понял.'),
+        ];
+        models.delayMs = 40;
+        const m = (await put(chatId, 'Сделай', [])) as Warned;
+        models.delayMs = 0;
+        expect((await must(edited)).status).toBe(200);
+        expect(results(must(models.requests[2])).map((r) => r[0])).toEqual([true, true, false]);
+        expect(m.warnings).toEqual([{ rule: 'no-task' }]);
+      });
     });
 
     it(`не выполнил и после ${REDO_MAX} переделок — ответ остаётся, помечен непринятым`, async () => {
@@ -6868,9 +6952,9 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
     }),
   } as Partial<PersonSkills> as PersonSkills;
 
-  async function start(memory?: Memory): Promise<void> {
+  async function start(memory?: Memory, isMaster?: (id: string) => Promise<boolean>): Promise<void> {
     await new Promise<void>((r) => server.close(() => r()));
-    chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, skills, personSkills: own, ...(memory ? { memory } : {}), pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
+    chats = createChatRoutes({ whoAmI: stubWhoAmI, store, models, skills, personSkills: own, isMaster, ...(memory ? { memory } : {}), pollWaitMs: POLL_MS, flushMs: FLUSH_MS });
     server = createServer(createHandler(SHA, async () => true, undefined, { whoAmI: stubWhoAmI, chats }));
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -6952,6 +7036,17 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
       await ask(chatId, 'Повтори');
       expect(quotedIn()).toEqual([[quoted.id, 'read', [`thing:${S1}`]]]);
       expect(memory.checked).toEqual([{ messageId: quoted.id, used: [] }, { messageId: retold.id, used: [] }]);
+    });
+
+    it('ответ Мастера сверяется так же, хотя правила плана его не останавливают (Т07.61)', async () => {
+      await start(memory, async () => true);
+      const chatId = await claudeChat();
+      before = [{ id: S2, text: must(texts.get(S2)), open: false }];
+      models.scripts = [taking(S1), answer(`Вот правило: «${QUOTE}».`), answer(must(texts.get(S2)))];
+      const quoted = await ask(chatId, 'Как писать отчёт?');
+      const lost = await ask(chatId, 'Повтори');
+      expect(quotedIn()).toEqual([[quoted.id, 'read', [`thing:${S1}`]], [lost.id, 'read', [`thing:${S2}`]]]);
+      expect(memory.checked).toEqual([{ messageId: quoted.id, used: [] }, { messageId: lost.id, used: [], lost: [S2] }]);
     });
 
     it('скилл не брали, кусок из переписки: опора — при любом доступе, спросившему закрыт только без доступа; пересказ и взятый — нет', async () => {
@@ -7121,6 +7216,52 @@ describe('скилл в ответе агента (карточка 6.51; Т07.1
     const next = await ask(chatId, 'Создай агента');
     expect(next).toMatchObject({ skillStop: [] });
     expect((next as unknown as { agentsCreated: unknown[] }).agentsCreated).toHaveLength(1);
+  });
+
+  it('Мастер продолжает без скилла (карточка 7.5; Т07.42, Т07.61): новый ответ на то же сообщение, действие проходит, скилл остаётся включён', async () => {
+    type Stopped = ListedMessage & { skillStop: unknown[]; skillsSkipped: unknown[]; canSkip: boolean; agentsCreated: unknown[]; continued?: boolean };
+    await start(undefined, async (id) => id === 'alice');
+    const stop = { title: 'для alice', state: 'closed', source: 'here' };
+    placed = { ...NONE, stops: [{ skillId: S1, state: 'closed', source: 'here' }] };
+    const chatId = await claudeChat();
+    const make = (id: string) => () => ({ chunks: [], end: toolsDone([{ type: 'tool-call', id, name: 'create_agent', args: { name: 'Помощник' } }]) });
+    models.scripts = [make('c1'), answer('не вышло'), make('c2'), answer('создал')];
+    const sent = await send(chatId, 'Создай агента');
+    expect((await readAll(chatId, sent.agent.id)).last).toMatchObject({ status: 'done', canSkip: true });
+    await chats.idle();
+    const feed = async () => ((await listed(chatId)) as Stopped[]).reverse();
+    expect((await feed()).map((m) => [m.role, m.canSkip])).toEqual([['person', false], ['agent', true]]);
+    const go = (id: string, who = ALICE) => post(who, `/api/chats/${chatId}/messages/${id}/continue-without-skill`);
+    const answered = async (r: Response) => [r.status, await r.json()];
+    expect((await go(sent.agent.id, BOB)).status).toBe(404);
+    expect(await answered(await go(must(store.messages[0]).id))).toEqual([409, { error: 'not-stopped' }]);
+
+    const r = await go(sent.agent.id);
+    expect(r.status).toBe(202);
+    const pair = (await r.json()) as Sent;
+    expect(pair.person).toEqual(sent.person);
+    const next = pair.agent;
+    await readAll(chatId, next.id);
+    await chats.idle();
+    const [, before, after] = await feed();
+    expect(before).toMatchObject({ skillStop: [stop], canSkip: false });
+    expect(after).toMatchObject({ id: next.id, status: 'done', skillStop: [], skillsSkipped: [stop], canSkip: false });
+    expect(must(after).agentsCreated).toHaveLength(1);
+    expect(store.messages).toHaveLength(3);
+    const asked = must(models.requests[2]);
+    expect(lastPerson(asked)).toContain('go on without the skills');
+    expect(lastPerson(asked)).not.toContain('do not guess the reason');
+    expect(allText(asked)).toContain('Создай агента');
+    expect(must(store.messages.find((x) => x.id === next.id)).outcome).toEqual({ skillsSkipped: [{ skillId: S1, state: 'closed', source: 'here' }] });
+    expect(await answered(await go(next.id))).toEqual([409, { error: 'not-stopped' }]);
+    // На следующий запрос он снова действует.
+    models.scripts = [make('c3'), answer('нельзя')];
+    expect(await ask(chatId, 'Ещё одного')).toMatchObject({ skillStop: [stop], canSkip: true, agentsCreated: [] });
+    // Роль сняли — ни кнопки, ни адреса.
+    await start(undefined, async () => false);
+    const last = must((await feed()).at(-1));
+    expect(last).toMatchObject({ skillStop: [stop], canSkip: false });
+    expect((await go(last.id)).status).toBe(404);
   });
 
   it('свой список в чате: включить, убрать, отключить, вернуть; предупреждение, предел и отказ; причины — в чате; у отключённого под ответом removed', async () => {

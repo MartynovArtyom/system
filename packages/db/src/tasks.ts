@@ -65,6 +65,8 @@ export interface TaskChange {
   readonly seen: ReadonlyMap<number, number>;
   /** Что из файлов прочитано (6.44): без этого «готово» не засчитать. */
   readonly reading: TaskRead;
+  /** Спрашивает Мастер (Т07.61): недочитанный материал «готово» не держит, о нём скажет предупреждение. */
+  readonly warnOnly?: boolean;
   readonly changes: unknown;
 }
 
@@ -533,6 +535,7 @@ export function createTasks(pool: pg.Pool, journal: Journal, keys?: PersonalKeys
           fileIds: new Set(files.rows.map((f) => f.id)),
           answerSeq: Number(answerSeq),
           reading: input.reading,
+          ...(input.warnOnly === true ? { warnOnly: true } : {}),
         });
       } catch (err) {
         if (err instanceof TaskRefused) return { ok: false, error: 'refused', at: err.at, code: err.code, detail: err.detail };

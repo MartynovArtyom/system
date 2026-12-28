@@ -701,6 +701,10 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
       { status: 'done', outcome: { redone: 0 } },
       { status: 'done', outcome: { notAccepted: [] } },
       { status: 'done', outcome: { notAccepted: ['not-read'] } },
+      { status: 'done', outcome: { warnings: [] } },
+      { status: 'done', outcome: { warnings: ['no-task'] } },
+      { status: 'done', outcome: { skillsSkipped: [] } },
+      { status: 'done', outcome: { skillsSkipped: [{ skillId: FILE_ID }] } },
       { status: 'done', outcome: { notAccepted: [{ rule: 'Не код' }] } },
       { status: 'done', outcome: { notAccepted: [{ rule: 'sign', text: 'есть таблица' }] } },
       { status: 'done', outcome: { notAccepted: [{ rule: 'sign', skillId: FILE_ID }] } },
@@ -740,6 +744,9 @@ describe.skipIf(url === '')('агенты, чаты и сообщения на �
       [{ status: 'error', errorReason: 'other' }, { filesNotSent: [FILE_ID] }],
       [{ status: 'done' }, { redone: 2, notAccepted: [{ rule: 'not-read' }, { rule: 'sign', skillId: FILE_ID, version: 3, sign: 0 }] }],
       [{ status: 'stopped' }, { redone: 1 }],
+      // Предупреждения Мастеру (7.5) — и у остановленного ответа: действие уже сделано.
+      [{ status: 'stopped' }, { warnings: [{ rule: 'no-task' }] }],
+      [{ status: 'done' }, { warnings: [{ rule: 'no-task' }, { rule: 'not-read' }], skillsSkipped: [{ skillId: FILE_ID, state: 'closed', source: 'here' }] }],
     ] as const) {
       expect(await chats.updateMessage(alice, await start(), { ...patch, outcome })).toMatchObject({ ok: true, value: { outcome } });
     }

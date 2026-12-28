@@ -75,8 +75,12 @@ export const toBeChecked = (tasks: TaskSight, answerId: string): boolean =>
     (t) => (t.status === 'working' || t.doc.closingIn === answerId) && t.doc.given.materials.some((m) => m.need !== undefined || UNSTATED_IS_WHOLE),
   );
 
+/** Задачи, которые этот ответ закрыл, не дочитав материал: так бывает только у Мастера (Т07.61). */
+export const closedUnread = (tasks: TaskSight, reading: TaskRead, answerId: string): NotAccepted[] =>
+  [...tasks.tasks.values()].some((t) => t.status === 'done' && t.doc.closingIn === answerId && unreadMaterials(t.doc, reading).length > 0) ? [{ rule: 'not-read' }] : [];
+
 /** Записи для ответа: без слов для модели и без повторов. */
-export function brokenRules(violations: readonly Violation[]): NotAccepted[] {
+export function brokenRules(violations: readonly NotAccepted[]): NotAccepted[] {
   const all = violations.map(({ rule, skillId, version, sign }): NotAccepted => ({
     rule,
     ...(skillId !== undefined ? { skillId } : {}),

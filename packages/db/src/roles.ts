@@ -66,6 +66,8 @@ export interface PersonRights extends Rights {
 export interface Roles {
   /** Права человека сейчас. */
   rightsOf(personId: string): Promise<PersonRights>;
+  /** Мастер ли он сейчас. */
+  isMaster(personId: string): Promise<boolean>;
   /** Список ролей: Мастер и роль с правом задавать доступ. Роли коробки первыми. */
   listRoles(actor: JournalActor): Promise<RoleResult<Role[]>>;
   /** Создать, переименовать, дать права, удалить, назначить — только Мастер (Т11.01). */
@@ -210,6 +212,8 @@ export function createRoles(pool: pg.Pool, journal: Journal): Roles {
       const { roleId, createCategories, assignCategories, grantAccess, createSkills, backupKeep, upload } = await loadAccess(pool, personId);
       return { roleId, createCategories, assignCategories, grantAccess, createSkills, backupKeep, upload };
     },
+
+    isMaster: async (personId) => isUuid(personId) && (await loadAccess(pool, personId)).master,
 
     async listRoles(actor) {
       if (!isUuid(actor.id)) return fail('forbidden');
