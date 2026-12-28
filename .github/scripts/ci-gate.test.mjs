@@ -81,28 +81,88 @@ test('installs: тест не включился (пропущен) → крас
   red(needs({ installs: { outputs: { ran: 't-4', skipped: 't-5' } } }), /installs: тесты не включились: t-5/);
 });
 
-test('песочница: нужна и шла → зелёный; нужна и промолчала или scope не ответил → красный', () => {
+test('замер песочницы: нужен и шёл → зелёный; нужен и промолчал или scope не ответил → красный', () => {
   const scope = (sandbox) => ({ outputs: { full: 'true', sandbox } });
-  assert.equal(gate(needs({ scope: scope('true'), sandbox: { outputs: { ran: 'true' } } })).ok, true);
-  for (const ran of [undefined, '', 'false']) red(needs({ scope: scope('true'), sandbox: { outputs: { ran } } }), /sandbox: проверка нужна, но не шла/);
-  for (const v of [undefined, '', 'yes']) red(needs({ scope: scope(v) }), /нужна ли проверка песочницы/);
+  assert.equal(gate(needs({ scope: scope('true'), sandbox: { outputs: { measured: 'true' } } })).ok, true);
+  for (const measured of [undefined, '', 'false']) red(needs({ scope: scope('true'), sandbox: { outputs: { measured } } }), /sandbox: замер нужен, но не шёл/);
+  for (const v of [undefined, '', 'yes']) red(needs({ scope: scope(v) }), /нужен ли замер песочницы/);
 });
 
-test('ci.yml: gVisor ставится с закреплённым ключом и сверяется с минимальной версией, каждый шаг песочницы — по ответу scope', () => {
+/** Проверка, где t-10 — тест с пометкой @sandbox: в chat-7 пропущен, выполнен в sandbox. */
+const ALL_BOX = [...ALL, 't-11'].join(' ');
+const boxed = (over = {}) =>
+  needs({
+    checks: { outputs: { all: ALL_BOX, sandbox: 't-10' } },
+    'chat-7': { outputs: { ran: 't-11', skipped: 't-10' } },
+    sandbox: { outputs: { ran: 't-10', skipped: '' } },
+    ...over,
+  });
+
+test('@sandbox: пропущен в части чата и выполнен в sandbox → зелёный, среди невыполненных его нет', () => {
+  const g = gate(boxed());
+  assert.equal(g.ok, true, g.lines.join('\n'));
+  assert.match(g.lines.join('\n'), / {2}sandbox: выполнено 1\nПриёмочных тестов 11: выполнено 10, не выполнялись нигде 1 \(t-5\)/);
+});
+
+test('@sandbox: не выполнен или пропущен в sandbox → красный', () => {
+  for (const outputs of [{}, { ran: '', skipped: '' }]) red(boxed({ sandbox: { outputs } }), /тест t-10 с пометкой @sandbox не выполнен в sandbox/);
+  red(boxed({ sandbox: { outputs: { ran: 't-10', skipped: 't-5' } } }), /sandbox: тест t-5 не включился/);
+});
+
+test('@sandbox: в sandbox выполнен тест без пометки → красный', () => {
+  red(boxed({ sandbox: { outputs: { ran: 't-10 t-5', skipped: '' } } }), /sandbox: тест t-5 без пометки/);
+  red(needs({ sandbox: { outputs: { ran: 't-5', skipped: '' } } }), /sandbox: тест t-5 без пометки/);
+});
+
+test('@sandbox: забыт пропуск, тест выполнен и без песочницы → красный', () => {
+  red(boxed({ 'chat-7': { outputs: { ran: 't-11 t-10', skipped: '' } } }), /тест t-10 с пометкой @sandbox выполнен в chat-7/);
+});
+
+test('@sandbox: забыта пометка, в части чата тест просто пропущен → красный', () => {
+  red(boxed({ checks: { outputs: { all: ALL_BOX, sandbox: '' } }, sandbox: { outputs: {} } }), /chat-7: тест t-10 пропущен, а пометки @sandbox у него нет/);
+});
+
+test('ci.yml: gVisor ставится с закреплённым ключом и сверяется с минимальной версией; по ответу scope идёт только замер', () => {
   const box = jobs.get('sandbox');
   assert.match(box, /\. ops\/server\/apt-lib\.sh\n\s+gvisor_repo\n/);
+  assert.match(box, /for n in 1 2 3; do/);
+  assert.match(box, /::error::ХРАНИЛИЩЕ GVISOR НЕДОСТУПНО/);
   assert.match(box, /\n\s+bash ops\/server\/runsc-check\.sh\n/);
-  assert.match(box, /live\.sh "\$HEAD_SHA"\n\s+echo ran=true >> "\$GITHUB_OUTPUT"\n/);
-  const steps = box.split(/^ {6}- name: /m).slice(1);
-  for (const s of steps) assert.match(s, /^ {8}if: \$\{\{ (needs\.scope\.outputs\.sandbox == 'true'|failure\(\)) \}\}$/m, s.split('\n')[0]);
+  assert.match(box, /live\.sh "\$HEAD_SHA"\n\s+echo measured=true >> "\$GITHUB_OUTPUT"\n/);
+  const steps = box.split(/^ {6}- name: /m).slice(1).map((s) => [s.split('\n')[0], /^ {8}if: \$\{\{ (.+) \}\}$/m.exec(s)?.[1]]);
+  assert.deepEqual(steps.filter(([, when]) => when !== undefined), [
+    ['Образ Системы и файл пароля базы для замера', "needs.scope.outputs.sandbox == 'true'"],
+    ['Система без песочницы, замер, Система с песочницей', "needs.scope.outputs.sandbox == 'true'"],
+    ['Журналы при сбое', 'failure()'],
+  ]);
 });
 
-const spec = (id, status) => ({ id, file: 'a.spec.ts', title: id, tests: [{ status }] });
+test('ci.yml: тесты @sandbox идут с песочницей и включаются там, итог сверяется со списком checks', () => {
+  const box = jobs.get('sandbox');
+  const order = ['COMPOSE_FILE=docker-compose.yml:docker-compose.sandbox.yml >> "$GITHUB_ENV"', 'uses: ./.github/actions/system', 'ПЕСОЧНИЦА НЕ РАБОТАЕТ', 'playwright test --grep @sandbox', 'ci-tests.mjs sandbox "$RUNNER_TEMP/report.json"'].map((s) => box.indexOf(s));
+  assert.ok(order.every((at, i) => at > (order[i - 1] ?? 0)), String(order));
+  assert.match(box, /^ {10}SANDBOX: '1'$/m);
+  for (const [name, step] of [['measured', 'live'], ['ran', 'tests'], ['skipped', 'tests']]) assert.ok(box.includes(`      ${name}: \${{ steps.${step}.outputs.${name} }}\n`), name);
+  assert.ok(jobs.get('checks').includes('      sandbox: ${{ steps.list.outputs.sandbox }}\n'));
+  for (const [name, body] of jobs) if (name !== 'sandbox') assert.doesNotMatch(body, /SANDBOX: |COMPOSE_FILE/, name);
+});
+
+const spec = (id, status, tags = []) => ({ id, file: 'a.spec.ts', title: id, tags, tests: [{ status }] });
 
 test('отчёт Playwright: вложенные группы, «ждём падения» выполнен, пропуск отдельно', () => {
   const report = { errors: [], suites: [{ specs: [spec('a', 'expected')], suites: [{ specs: [spec('b', 'skipped'), spec('c', 'unexpected')] }] }] };
   assert.deepEqual(outputs('ran', [report]), { ran: 'a c', skipped: 'b' });
-  assert.deepEqual(outputs('list', [report]), { all: 'a b c' });
+  assert.deepEqual(outputs('list', [report]), { all: 'a b c', sandbox: '' });
+});
+
+test('отчёт Playwright: пометка @sandbox — отдельным списком; без поля tags — исключение; часть sandbox может быть пустой', () => {
+  const report = { errors: [], suites: [{ specs: [spec('a', 'expected'), spec('b', 'skipped', ['sandbox']), spec('c', 'skipped', ['@sandbox', 'x']), spec('d', 'skipped', ['sandbox-2'])] }] };
+  assert.equal(outputs('list', [report]).sandbox, 'b c');
+  assert.throws(() => outputs('list', [{ suites: [{ specs: [{ ...spec('a', 'expected'), tags: undefined }] }] }]), /нет пометок/);
+  assert.deepEqual(outputs('sandbox', [{ errors: [], suites: [] }]), { ran: '', skipped: '' });
+  for (const mode of ['list', 'ran']) assert.throws(() => outputs(mode, [{ errors: [], suites: [] }]), /ни одного теста/);
+  assert.deepEqual(outputs('sandbox', [report]), { ran: 'a', skipped: 'b c d' });
+  assert.throws(() => outputs('sandbox', [{ errors: [{ message: 'нет модуля' }], suites: [] }]), /нет модуля/);
 });
 
 test('отчёт с ошибкой загрузки, пустой или чужой → исключение', () => {
