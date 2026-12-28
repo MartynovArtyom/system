@@ -498,6 +498,11 @@ const dict = {
   // Агент считает кодом (6.67, Т16.66).
   'action.code.started': { en: 'Agent started a calculation with code', uk: 'Агент почав рахувати кодом' },
   'action.code.finished': { en: 'Calculation with code ended', uk: 'Підрахунок кодом закінчено' },
+  'action.repository.connected': { en: 'System repository connected', uk: 'Репозиторій Системи підключено' },
+  'action.repository.key-replaced': { en: 'System repository key replaced', uk: 'Ключ репозиторію Системи замінено' },
+  'action.repository.disconnected': { en: 'System repository disconnected', uk: 'Репозиторій Системи відключено' },
+  'object.repository': { en: 'Repository', uk: 'Репозиторій' },
+  'field.repository': { en: 'Repository', uk: 'Репозиторій' },
   'field.source-files': { en: 'Source files', uk: 'Вихідні файли' },
   'field.made-files': { en: 'Result files', uk: 'Готові файли' },
   'field.duration-ms': { en: 'Duration, ms', uk: 'Тривалість, мс' },

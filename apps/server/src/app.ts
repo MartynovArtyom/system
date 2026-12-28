@@ -28,6 +28,8 @@ import { createLlmConnectionRoutes, createLlmService, isLlmConnectionsPath, type
 import type { Resolve } from './model-address.js';
 import { sendMail } from '@system/mail';
 import { DEFAULT_BACKUP_DIR } from './backup-store.js';
+import { createRepositoryRoute, REPOSITORY_API, type RepositoryDeps } from './repository.js';
+import { repoServerFromEnv } from './repo-api.js';
 import { defineBackupJob, handleBackups, isBackupsPath, scheduleBackups, type BackupDeps } from './backups.js';
 import { refuseForeignOrigin, setSecurityHeaders } from './security.js';
 import { createChatRoutes, createModelGateway, definePreviousChatsJob, interruptLeftovers, isChatsPath, PREVIOUS_CHATS_JOB, type ChatRoutes } from './chats.js';
@@ -104,6 +106,8 @@ export interface HandlerOptions {
   rightsOf?: (personId: string) => Promise<PersonRights>;
   /** Личная настройка памяти агента (карточка 5.37); без неё /api/me/agent-memory отвечает 503. */
   agentMemory?: AgentMemorySettings;
+  /** Подключение репозитория Системы (карточка 7.1); без него /api/system/repository отвечает 503. */
+  repository?: RepositoryDeps;
   /** Чат с агентом (карточка 3.4); без него /api/agents и /api/chats отвечают 503. */
   chats?: ChatRoutes;
   /** Уведомления (карточка 4.1); без них /api/notifications отвечает 503. */
@@ -334,6 +338,7 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
     agentMemory: options.agentMemory,
   };
   const webDir = options.webDir;
+  const repositoryRoute = options.repository ? createRepositoryRoute(ctx.whoAmI, options.repository) : undefined;
   const installed = options.installed ?? (async () => true);
   const personalKeyRoute = createPersonalKeyRoutes({ keys: options.personalKeys, whoAmI: ctx.whoAmI });
   // Без шва чата и слоя моделей адреса чата отвечают 503 (после проверки входа).
@@ -405,6 +410,18 @@ export function createHandler(version: string, isReady: Readiness, routes?: Rout
       llmRoute(req, res, path, method).catch((err: unknown) => {
         console.error(isModelErrorLike(err) ? 'подключения к моделям: отказ поставщика' : 'подключения к моделям: ошибка');
         if (!res.headersSent) sendJson(res, 500, { error: 'internal' }, false);
+        else res.end();
+      });
+      return;
+    }
+
+    // Репозиторий Системы: ключ, права, отключение, только Мастер (карточка 7.1). В лог — только факт.
+    if (path === REPOSITORY_API) {
+      if (!repositoryRoute) return sendJson(res, 503, { error: 'unavailable' }, method === 'HEAD');
+      repositoryRoute(req, res, method).catch((err: unknown) => {
+        const refused = err instanceof HttpError ? err : null;
+        if (!refused) console.error('репозиторий Системы: ошибка');
+        if (!res.headersSent) sendJson(res, refused?.status ?? 500, refused?.body ?? { error: 'internal' }, false);
         else res.end();
       });
       return;
@@ -597,6 +614,8 @@ export interface StartOptions {
   /** Пауза между попытками, мс (по умолчанию 1000). */
   readonly retryMs?: number;
   readonly log?: (message: string) => void;
+  /** Запросы к GitHub (карточка 7.1); подмена — только в тестах. */
+  readonly repoFetch?: typeof fetch;
   /** Папка собранного интерфейса; по умолчанию SYSTEM_WEB_DIR, иначе ../web рядом с dist сервера. */
   readonly webRoot?: string;
 }
@@ -653,6 +672,9 @@ export async function startServer(
   options: StartOptions = {},
 ): Promise<{ server: Server; version: string; jobs: JobQueue; spendDebts: SpendDebts }> {
   const version = resolveVersion(env);
+  // Негодный REPO_API_URL — отказ сразу, до базы: ключ репозитория не должен уйти на чужой адрес (карточка 7.1).
+  const repoServer = repoServerFromEnv(env, options.repoFetch);
+  if (repoServer.training) (options.log ?? console.log)(`репозиторий Системы: учебный адрес ${repoServer.baseUrl}, это не GitHub`);
   await migrateWithRetry(db, options);
   // Журнал — до входа: действие входа без записи в журнал невозможно (карточка 2.2).
   const journal = await db.openJournal(journalOptionsFromEnv(env));
@@ -799,6 +821,7 @@ export async function startServer(
       installed: () => auth.hasMaster(),
       rightsOf: (personId) => roles.rightsOf(personId),
       agentMemory: db.openAgentMemorySettings(journal),
+      repository: { repository: db.openRepository(journal), server: repoServer },
     }),
   );
   server.listen(port, env['HOST']);

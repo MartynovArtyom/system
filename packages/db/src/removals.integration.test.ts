@@ -90,6 +90,10 @@ const NOT_NOTED: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   mail_settings: { single: 'не меняется', updatedAt: 'когда правили' },
   backup_target: { updated_at: 'когда правили' },
   backup_keep: { updated_at: 'когда правили' },
+  repository: {
+    keyLast4: 'следует за ключом', keyExpiresAt: 'срок', oldKind: 'следует за ключом', public: 'вид репозитория', state: 'итог проверки', missingRights: 'итог проверки', stamp: 'следует за ключом',
+    createdAt: 'не меняется', updatedAt: 'когда правили',
+  },
   llm_connection: { provider: 'не меняется', name: 'имя', keyLast4: 'следует за ключом', defaultModel: 'выбор модели', createdAt: 'не меняется', updatedAt: 'когда правили', role: 'выбор модели' },
   llm_share: { role: 'выбор модели', createdAt: 'не меняется', updatedAt: 'когда правили' },
 };
@@ -273,6 +277,27 @@ describe.skipIf(url === '')('список стёртого и снятых пр�
       ]);
       const text = JSON.stringify((await admin.query('SELECT * FROM "removal"')).rows);
       for (const secret of ['HASH', 'SECRET', 'acc-777', 'example.invalid', 'Секретна', 'Нова назва', 'Продажі', 'Роль']) expect(text).not.toContain(secret);
+    });
+
+    it('репозиторий Системы: подключили, сменили ключ, отключили; проверка ключа не пишется, ни ключа, ни имени в списке нет', async () => {
+      const ann = await person('ann');
+      const notes = await noted(async () => {
+        await admin.query(
+          `INSERT INTO "repository" ("ownerId", "kind", "owner", "name", "keySealed", "keyLast4", "oldKind", "public", "state") VALUES ($1, 'key', 'repo-owner', 'repo-name', 'SEALED-1', 'QQ11', false, true, 'connected')`,
+          [ann],
+        );
+        await admin.query(`UPDATE "repository" SET "state" = 'expired', "updatedAt" = now()`);
+        await admin.query(`UPDATE "repository" SET "keySealed" = 'SEALED-2', "keyLast4" = 'QQ22', "stamp" = gen_random_uuid()`);
+        await admin.query('DELETE FROM "repository"');
+      });
+      const [subject, state] = [{ only: true }, { ownerId: ann, kind: 'key', keySealed: true, owner: true, name: true }];
+      expect(notes).toEqual([
+        { kind: 'repository', subject, state, changed: ['keySealed', 'owner', 'name'] },
+        { kind: 'repository', subject, state, changed: ['keySealed'] },
+        { kind: 'repository', subject, state: null, changed: [] },
+      ]);
+      const text = JSON.stringify((await admin.query('SELECT * FROM "removal"')).rows);
+      for (const secret of ['repo-owner', 'repo-name', 'SEALED', 'QQ11', 'QQ22']) expect(text).not.toContain(secret);
     });
 
     it('чат стёрт целиком — одна строка о чате; стёрто одно сообщение — строка о нём', async () => {

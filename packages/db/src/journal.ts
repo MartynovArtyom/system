@@ -103,6 +103,9 @@ export const JOURNAL_ACTIONS = [
   'file.made-personal',
   'code.started',
   'code.finished',
+  'repository.connected',
+  'repository.key-replaced',
+  'repository.disconnected',
 ] as const;
 export type JournalAction = (typeof JOURNAL_ACTIONS)[number];
 
