@@ -382,6 +382,8 @@ export interface Chat {
   system?: SystemKind | null;
   /** Вправе ли смотрящий писать сюда (5.5, #253 7950520653). Нет в ответах до 5.5 — считается, что вправе. */
   canSend?: boolean;
+  /** В архиве (6.118): читать можно, писать нельзя никому, canSend тогда false и у автора. */
+  archived?: boolean;
   /** С какого сообщения чат открыт остальным: выбрано «только новое» (5.15, Т05.34). Приходит только автору. */
   openFrom?: number | null;
   /** Какие ответы закрыты от читающих открытый чат (5.15, Т05.43); видит только автор. */
@@ -547,8 +549,12 @@ export interface ChatsPage {
   titlesLocked: boolean;
   notifications?: { chat: Chat } | null;
 }
-export const getChats = (cursor?: string): Promise<ChatsPage> =>
-  call(`${CHATS_API}${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''}`);
+export const getChats = (cursor?: string, archived = false): Promise<ChatsPage> => {
+  const query = new URLSearchParams({ ...(archived ? { archived: '1' } : {}), ...(cursor ? { cursor } : {}) }).toString();
+  return call(`${CHATS_API}${query ? `?${query}` : ''}`);
+};
+/** Убрать свой чат в архив или вернуть (6.118); повтор — успех. */
+export const putArchived = (id: string, archived: boolean): Promise<unknown> => putJson(`${chatOne(id)}/archive`, { archived });
 export const createChat = async (title?: string, choice?: ChatModelChoice): Promise<Chat> =>
   (await postJson<{ chat: Chat }>(CHATS_API, { ...(title ? { title } : {}), ...(choice ?? {}) })).chat;
 /** Смена модели чата (3.7): действует со следующего ответа. */
@@ -1193,6 +1199,8 @@ export interface BaseThing {
 export interface BaseFound extends BaseThing {
   match: 'title' | 'text' | null;
   snippet: string | null;
+  /** Чат в архиве (6.118). */
+  archived?: true;
 }
 /** Закрытая вещь: видна только названием (Т11.23). */
 export interface BaseClosed {
@@ -1213,6 +1221,8 @@ export interface BaseMessage {
   createdAt: string;
   match: 'text';
   snippet: string;
+  /** Чат в архиве (6.118). */
+  archived?: true;
 }
 export type BaseItem = BaseFound | BaseClosed | BaseMessage;
 export interface BasePage {
