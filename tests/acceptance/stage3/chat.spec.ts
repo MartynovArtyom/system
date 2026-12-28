@@ -2512,6 +2512,12 @@ test('Т05.06: длинный чат сжимается после ответа 
   expect(summaryCall?.tools ?? [], 'в запросе пересказа есть инструменты').toEqual([]);
   expect(dialogOf(summaryCall).map((m) => m.role), 'в запросе пересказа не одно сообщение человека').toEqual(['user']);
 
+  // Факт лежит и во втором сообщении: заглушка отвечает эхом (0.28, #600). Пересказ, взявший только первое сообщение, обновляется после
+  // круга 7 уже после ответа (3.24), а до того запрос идёт со всеми сообщениями после пересказа. Ждём запрос пересказа со вторым сообщением.
+  const echo = `${ANSWER_PREFIX}Запомни: ${fact}`;
+  await expect
+    .poll(() => summariesOf(stubA, echo).length, { message: 'нет запроса пересказа, взявшего и второе сообщение', timeout: 30_000 })
+    .toBeGreaterThanOrEqual(1);
   const before = stubA.completions().length;
   expect((await sendAndWait(page, chatId, marker('после сжатия'))).status).toBe('done');
   const next = answerCalls(stubA, before).at(-1);
