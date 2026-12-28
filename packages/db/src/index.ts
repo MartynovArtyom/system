@@ -194,6 +194,7 @@ export {
   type Person,
 } from './people.js';
 export { INVITE_TTL_MS, type InviteState } from './invite-token.js';
+export { carryLogin, closeLogins, LOGIN_PARTS, LoginEmailTakenError, type CarriedLogin, type ClosedLogins, type LoginPart } from './login-carry.js';
 export {
   QUEUE_MIGRATIONS_DIR,
   QUEUE_SCHEMA,

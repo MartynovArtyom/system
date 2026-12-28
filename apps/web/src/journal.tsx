@@ -252,6 +252,7 @@ export const JOURNAL_VALUES = [
   'replaced',
   'wrong-email-or-password',
   'wrong-login-code',
+  'login-closed',
   'too-many-attempts',
   'used',
   'revoked',
