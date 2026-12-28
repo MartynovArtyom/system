@@ -1316,3 +1316,34 @@ test('Т02.50: сервер убит посреди ответа — после 
     await stub.close();
   }
 });
+
+// Карточка 5.29 (#433), договор 8037128034, решение 8037141353, п. 1: удалённый подтип коробки не вернуть, поэтому тест идёт на своей
+// установке и последним. Остальное об удалении — stage5/base.spec.ts. Пометка «5.29».
+test('Т16.48: подтип из коробки удаляется, как любой другой, — остальные четыре на месте, после перезапуска он не возвращается', async ({ browser }) => {
+  await bothInstalls(browser);
+  const ctx = await context(browser, A);
+  try {
+    const page = await ctx.newPage();
+    await submitLogin(page, A.master!.email, A.master!.password);
+    await expectSignedIn(page);
+    const codes = async () => {
+      const res = await browserFetch(page, '/api/types');
+      expect(res.status, `список типов не ответил (${res.text.slice(0, 200)})`).toBe(200);
+      return parse<{ items: Array<{ code: string; subtypes: Array<{ code: string; builtin?: boolean }> }> }>(res).items.find((t) => t.code === 'document')!.subtypes.filter((s) => s.builtin).map((s) => s.code).sort();
+    };
+    expect(await codes(), 'в коробке не пять подтипов').toEqual(['article', 'book', 'procedure', 'regulation', 'report']);
+    const api = '/api/system/types/document/subtypes/book';
+    const info = await browserFetch(page, api);
+    expect(info.status, `о подтипе коробки не сказано (${info.text.slice(0, 200)})`).toBe(200);
+    expect(parse(info), 'подтип не назван коробочным или у него есть вещи').toMatchObject({ code: 'book', builtin: true, count: 0 });
+    expect((await browserFetch(page, api, { method: 'DELETE' })).status, 'подтип коробки не удалён').toBe(204);
+    const left = ['article', 'procedure', 'regulation', 'report'];
+    expect(await codes(), 'удалён не один подтип').toEqual(left);
+
+    compose(A, ['restart', 'system']);
+    await expect.poll(async () => (await browserFetch(page, '/health').catch(() => ({ status: 0 }))).status, { message: 'Система не поднялась', timeout: 60_000, intervals: [500, 1_000] }).toBe(200);
+    expect(await codes(), 'после перезапуска подтип коробки вернулся').toEqual(left);
+  } finally {
+    await ctx.close();
+  }
+});

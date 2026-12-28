@@ -364,7 +364,7 @@ test('Т16.34, Т04.04: подтип документа узнаётся по и
   });
 });
 
-test('Т16.48: в коробке у документа пять подтипов; Мастер добавляет и переименовывает подтип без сборки, вещь остаётся с ним; повтор названия и не-Мастер — отказ, удаления нет', async ({ browser, page }) => {
+test('Т16.48: в коробке у документа пять подтипов; Мастер добавляет и переименовывает подтип без сборки, вещь остаётся с ним; повтор названия и не-Мастер — отказ', async ({ browser, page }) => {
   await withPeople(browser, page, async (master) => {
     const box = (await documentSubtypes(page)).filter((s) => s.builtin);
     expect(box.map((s) => s.code).sort(), 'в коробке не пять подтипов').toEqual(['article', 'book', 'procedure', 'regulation', 'report']);
@@ -390,7 +390,71 @@ test('Т16.48: в коробке у документа пять подтипов
     expect((await rename(master)).status, 'подтип не переименован').toBe(200);
     expect((await documentSubtypes(page)).find((s) => s.code === code)?.names, 'переименование не видно другому').toEqual({ en: `Memo ${m}`, uk: `Нотатка ${m}` });
     expect(await kindOf(master, file.id), 'после переименования вещь потеряла подтип').toEqual({ type: 'document', subtype: code });
-    expect((await browserFetch(master, `${SUBTYPES_API}/${code}`, { method: 'DELETE' })).status, 'подтип можно удалить').toBe(405);
+  });
+});
+
+// Удаление подтипа, сервер (карточка 5.29, #433): договор 8037128034, решение тимлида 8037141353, объём — #421, 8037142137. Само удаление —
+// решение координатора (Т16.48). Открытое предложение агента — stage3/chat.spec.ts; подтип из коробки вернуть нельзя, поэтому его удаляет
+// тест на своей установке, stage1/two-installs.spec.ts. Гонка с загрузкой и сбой журнала — тесты разработчика. Пометка «5.29».
+const subtypeApi = (code: string, things?: number) => `${SUBTYPES_API}/${code}${things === undefined ? '' : `?things=${things}`}`;
+const dropSubtype = (page: Page, code: string, things?: number) => browserFetch(page, subtypeApi(code, things), { method: 'DELETE' });
+
+function expectRefusal(res: BrowserResponse, status: number, body: Record<string, unknown>, what: string): void {
+  expect({ status: res.status, body: parse<unknown>(res) }, what).toEqual({ status, body });
+}
+
+/** Новый подтип и документы с ним: название подтипа узнаётся в имени файла. */
+async function subtypeWith(master: Page, documents: number): Promise<{ names: { en: string; uk: string }; code: string; files: Uploaded[]; text: string }> {
+  const m = word();
+  const [names, text] = [{ en: `Waybill ${m}`, uk: `Накладна ${m}` }, `груз ${word()}`];
+  const made = await browserFetch(master, SUBTYPES_API, { method: 'POST', ...json({ names }) });
+  expect(made.status, `подтип не добавлен (${made.text.slice(0, 200)})`).toBe(201);
+  const { code } = parse<Subtype>(made);
+  const files: Uploaded[] = [];
+  for (let i = 1; i <= documents; i++) files.push(await put(master, `Накладна ${m} номер ${i}.txt`, text));
+  for (const file of files) {
+    await textReady(master, file);
+    await expect.poll(() => kindOf(master, file.id), { message: 'добавленный подтип не узнан', timeout: 30_000, intervals: [1_000, 3_000] }).toEqual({ type: 'document', subtype: code });
+  }
+  return { names, code, files, text };
+}
+
+test('Т16.48: Мастер удаляет подтип — без числа вещей или со старым числом отказ называет нынешнее и ничего не меняет, с верным числом подтипа нет; вещи остаются документами без подтипа и находятся, а новый с тем же названием их не возвращает', async ({ browser, page }) => {
+  await withPeople(browser, page, async (master) => {
+    const { names, code, files, text } = await subtypeWith(master, 2);
+    const info = await browserFetch(master, subtypeApi(code));
+    expect(info.status, `число вещей подтипа не названо (${info.text.slice(0, 200)})`).toBe(200);
+    expect(parse(info), 'о подтипе сказано не то').toEqual({ code, names, builtin: false, count: 2 });
+
+    for (const things of [undefined, 0, 1, 3]) expectRefusal(await dropSubtype(master, code, things), 409, { error: 'has-things', count: 2 }, `удаление с числом ${things}: не отказ с нынешним числом`);
+    expect((await documentSubtypes(page)).some((s) => s.code === code), 'отказ удалил подтип').toBe(true);
+    for (const file of files) expect(await kindOf(master, file.id), 'отказ снял подтип с вещи').toEqual({ type: 'document', subtype: code });
+
+    expect((await dropSubtype(master, code, 2)).status, 'подтип с верным числом не удалён').toBe(204);
+    expect((await documentSubtypes(page)).some((s) => s.code === code), 'удалённый подтип остался в списке').toBe(false);
+    for (const file of files) expect(await kindOf(master, file.id), 'вещь удалённого подтипа — не документ без подтипа').toEqual({ type: 'document', subtype: null });
+    expect((await search(master, { q: text.split(' ')[1]!, type: 'document' })).ids.sort(), 'документы не находятся по типу и слову').toEqual(files.map((f) => f.id).sort());
+    expect((await search(master, { subtype: code })).ids, 'по удалённому подтипу что-то находится').toEqual([]);
+    expectRefusal(await dropSubtype(master, code, 0), 404, { error: 'not-found' }, 'второе удаление');
+    expectRefusal(await browserFetch(master, subtypeApi(code)), 404, { error: 'not-found' }, 'число вещей удалённого подтипа');
+
+    const again = await browserFetch(master, SUBTYPES_API, { method: 'POST', ...json({ names }) });
+    expect(again.status, `освободившееся название не принято (${again.text.slice(0, 200)})`).toBe(201);
+    const fresh = parse<Subtype>(again).code;
+    expect(parse(await browserFetch(master, subtypeApi(fresh))), 'у нового подтипа с тем же названием есть вещи').toMatchObject({ count: 0 });
+    for (const file of files) expect(await kindOf(master, file.id), 'прежняя вещь перешла к новому подтипу').toEqual({ type: 'document', subtype: null });
+    expect((await dropSubtype(master, fresh)).status, 'подтип без вещей не удалился без числа').toBe(204);
+  });
+});
+
+test('Т16.48: число вещей подтипа и удаление — только Мастеру; у остальных отказ, и подтип с вещью на месте', async ({ browser, page }) => {
+  await withPeople(browser, page, async (master) => {
+    const { code, files } = await subtypeWith(master, 1);
+    expectRefusal(await browserFetch(page, subtypeApi(code)), 403, { error: 'forbidden' }, 'число вещей не Мастеру');
+    for (const things of [undefined, 1]) expectRefusal(await dropSubtype(page, code, things), 403, { error: 'forbidden' }, `удаление не Мастером, число ${things}`);
+    expect((await documentSubtypes(page)).some((s) => s.code === code), 'отказ удалил подтип').toBe(true);
+    expect(await kindOf(master, files[0]!.id), 'отказ снял подтип с вещи').toEqual({ type: 'document', subtype: code });
+    expect((await dropSubtype(master, code, 1)).status, 'Мастер не удалил подтип').toBe(204);
   });
 });
 

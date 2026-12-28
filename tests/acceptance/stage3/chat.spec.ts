@@ -6982,6 +6982,36 @@ test('Т16.06, Т16.10: файл из личного чата агент кла�
   });
 });
 
+// Удаление подтипа, пока ждёт предложение (карточка 5.29, #433, договор 8037128034). Пометка «5.29».
+test('Т16.48, Т16.33: подтип удалён, пока ждало предложение агента с ним, — предложение остаётся открытым, «да» кладёт файл документом без подтипа', async ({ browser, page }) => {
+  test.setTimeout(180_000);
+  const chatId = await chatWithTools(page, browser);
+  const api = '/api/system/types/document/subtypes';
+  const m = rand();
+  const added = await browserFetch(page, api, { method: 'POST', ...json({ names: { en: `Waybill ${m}`, uk: `Накладна ${m}` } }) });
+  expect(added.status, `подтип не добавлен (${added.text.slice(0, 200)})`).toBe(201);
+  const { code } = parse<{ code: string }>(added);
+  // В имени файла названия подтипа нет: иначе копия получила бы его и без предложения.
+  const file = await uploadOk(page, chatId, `Скан ${rand()}.txt`, Buffer.from(`груз ${rand()}`));
+  await expect.poll(() => fileState(page, file.id), { message: 'файл не готов', timeout: 60_000 }).toBe('ready');
+  const category = await newCategoryApi(page);
+  await askTool(page, chatId, 'put_in_base', { file_id: file.id, category_ids: [category], visibility: 'hidden', type: 'document', subtype: code });
+  const proposal = await openProposal(page, chatId, file.id);
+  expect(JSON.stringify(proposal).includes(code), 'предложение не называет подтип: проверять нечего').toBe(true);
+
+  expect((await browserFetch(page, `${api}/${code}`, { method: 'DELETE' })).status, 'подтип без вещей не удалён').toBe(204);
+  const kept = await openProposal(page, chatId, file.id);
+  expect(kept.id, 'вместо прежнего предложения другое').toBe(proposal.id);
+  expect(JSON.stringify(kept).includes(code), 'предложение называет удалённый подтип').toBe(false);
+  const yes = await answerProposal(page, chatId, proposal.id, 'yes');
+  expect(yes.status, `согласие не принято (${yes.text.slice(0, 200)})`).toBe(200);
+  const copies = parse<{ items: Array<{ id: string }> }>(await browserFetch(page, `${THINGS_API}?q=${encodeURIComponent(file.name)}`)).items.filter((i) => i.id !== file.id);
+  expect(copies.length, 'в базе не одна копия файла').toBe(1);
+  await expect.poll(() => fileState(page, copies[0]!.id), { message: 'копия не готова', timeout: 60_000 }).toBe('ready');
+  const copy = parse<BaseThing>(await browserFetch(page, `/api/base/${copies[0]!.id}`));
+  expect({ type: copy.type, subtype: copy.subtype ?? null, categoryIds: copy.categoryIds }, 'файл лёг не документом без подтипа').toEqual({ type: 'document', subtype: null, categoryIds: [category] });
+});
+
 test('Т16.36, Т16.34: тип меняется по просьбе в чате сразу; неизвестный тип и подтип — отказ, тип прежний; у неизвестной модели инструментов базы нет', async ({ browser, page }) => {
   test.setTimeout(120_000);
   const chatId = await chatWithTools(page, browser);
