@@ -11151,7 +11151,9 @@ test('Т16.67: изолированной среды нет, агент попр
   test.setTimeout(180_000);
   await withCodeCast(page, browser, async ({ master, author }) => {
     const chatId = await createChatApi(author);
-    const twice = await askCode(author, chatId, `Посчитай дважды ${rand()}`, [runCall('print(1)'), runCall('print(2)')]);
+    const again = runCall('print(2)');
+    stubA.queueNextRound(again.name, again.args);
+    const twice = await askCode(author, chatId, `Посчитай дважды ${rand()}`, [runCall('print(1)')]);
     await expectNoSandbox(await codeAnswered(author, twice), NO_SANDBOX.en, 'две попытки');
     expect((await journalOf(master, 'code.finished')).entries.filter((e) => e.object?.id === chatId).length, 'подготовка: попыток не две').toBe(2);
     const plain = await sendForId(author, chatId, `Просто ответь ${rand()}`);
