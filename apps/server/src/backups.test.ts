@@ -124,6 +124,8 @@ describe('адреса копий (Т11.03, Т01.11)', () => {
       },
       listFiles: async () => new Set<string>(),
       putFile: async () => undefined,
+      listRemovals: async () => [],
+      readRemovals: async () => '',
     }),
   };
   let server: Server;

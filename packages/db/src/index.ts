@@ -6,7 +6,8 @@ import pg from 'pg';
 import { runner } from 'node-pg-migrate';
 import { toPoolConfig, type DatabaseConfig } from './config.js';
 import { createAuth, type Auth } from './auth.js';
-import { isUuid, openJournalStore, type Journal, type JournalOptions } from './journal.js';
+import { isUuid, openJournalStore, type Journal, type JournalOptions, type OpenedJournal } from './journal.js';
+import { createRemovals, type Removals } from './removals.js';
 import { createPeople, type People } from './people.js';
 import { createAppearance, type AppearanceRepository } from './appearance.js';
 import { createThings, type Things } from './things.js';
@@ -173,6 +174,7 @@ export {
   type JournalPlace,
   type PlaceAccess,
   type JournalOptions,
+  type OpenedJournal,
   type JournalPage,
   type JournalQuery,
   type JournalRecord,
@@ -229,6 +231,7 @@ export {
   type BackupTargetView,
   type Backups,
 } from './backups.js';
+export { noteRemoval, removalHash, type Removal, type Removals, type RemovalStore } from './removals.js';
 export { appearanceChange, type AppearanceRepository, type StoredAppearance } from './appearance.js';
 export {
   DEFAULT_VISIBILITY,
@@ -549,7 +552,9 @@ export interface Database {
    * учётной записью приложения (только INSERT и SELECT). Вызывать после migrate(). Не хватает прав — ошибка.
    * Право читать журнал — у Мастера (проверка внутри, Т11.03).
    */
-  openJournal(options?: JournalOptions): Promise<Journal>;
+  openJournal(options?: JournalOptions): Promise<OpenedJournal>;
+  /** Список стёртого и снятых прав (карточка 7.11): перенос строк из основной базы и чтение для файлов рядом с копиями. */
+  openRemovals(journal: OpenedJournal): Removals;
   /** Вход, установщик и запасной код (карточка 1.3); каждое действие пишется в журнал. Вызывать после migrate(). */
   openAuth(journal: Journal): Promise<Auth>;
   /** Люди, приглашения и почтовый сервис (карточка 1.4); приглашения и настройки почты пишутся в журнал (2.2). */
@@ -746,6 +751,10 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
     openJournal(journalOptions = {}) {
       // Место записи открывается по правилу чтения переписки (3.16, договор #229).
       return openJournalStore(config, pool, isMasterViewer, journalOptions, log, (viewer, places) => openPlaces(pool, viewer.id, places));
+    },
+
+    openRemovals(journal) {
+      return createRemovals(pool, journal.removals);
     },
 
     openAuth(journal) {

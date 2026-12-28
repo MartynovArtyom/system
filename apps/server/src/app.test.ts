@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { AccessRequests, AgentBase, Auth, Base, Chats, CodeRuns, Database, Files, Journal, Memory, Notifications, People, Roles, Skills, SkillUse, Tasks, ThingPropertiesStore, ThingTypes, Things, PersonalChats, PersonalFiles, PersonSkills, AgentMemorySettings } from '@system/db';
+import type { AccessRequests, AgentBase, Auth, Base, Chats, CodeRuns, Database, Files, Memory, Notifications, OpenedJournal, People, Roles, Skills, SkillUse, Tasks, ThingPropertiesStore, ThingTypes, Things, PersonalChats, PersonalFiles, PersonSkills, AgentMemorySettings } from '@system/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHandler, migrateWithRetry, resolveVersion, startServer } from './app.js';
 
@@ -44,13 +44,14 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     async isReady() {
       return opts.ready ?? true;
     },
-    async openJournal(): Promise<Journal> {
+    async openJournal(): Promise<OpenedJournal> {
       return {
         record: async () => ({ id: '00000000-0000-4000-8000-000000000001' }),
         list: async () => ({ entries: [], total: 0, page: 1, pageSize: 50 }),
         get: async () => null,
         isReady: async () => true,
         close: async () => undefined,
+        removals: { add: async () => new Map(), range: async () => [], last: async () => 0, origin: async () => null },
       };
     },
     async openAuth(): Promise<Auth> {
@@ -146,6 +147,8 @@ function fakeDb(opts: { failMigrations?: number; ready?: boolean; brokenMigratio
     openAgentMemorySettings: () => ({}) as unknown as AgentMemorySettings,
     // Уведомления (4.1): открываются при старте, в этом тесте не вызываются.
     openNotifications: () => ({}) as unknown as Notifications,
+    // Список стёртого (7.11): при старте переносится, здесь пуст.
+    openRemovals: () => ({ carry: async () => 0, last: async () => 0, origin: async () => null, range: async () => [] }),
     // Файлы (5.2): то же.
     openFiles: () => ({ unchecked: async () => [], typeOld: async () => 0 }) as unknown as Files,
     // База знаний (5.6): при старте спрашивает, что не разобрано.

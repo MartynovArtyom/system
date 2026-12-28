@@ -32,6 +32,7 @@ import { defineBackupJob, handleBackups, isBackupsPath, scheduleBackups, type Ba
 import { refuseForeignOrigin, setSecurityHeaders } from './security.js';
 import { createChatRoutes, createModelGateway, definePreviousChatsJob, interruptLeftovers, isChatsPath, PREVIOUS_CHATS_JOB, type ChatRoutes } from './chats.js';
 import { createNotificationRoutes, isNotificationsPath, signInLimitReporter, type NotificationRoutes } from './notifications.js';
+import { createRemovalFiles } from './removal-files.js';
 import { createChatFiles, createFileRoutes, defineFileCleanup, isFilesPath, scheduleFileCleanup, type FileRoutes } from './files.js';
 import { DEFAULT_FILES_DIR, folderFileStore } from './file-store.js';
 import { createSandbox, DEFAULT_SANDBOX_DIR } from './sandbox.js';
@@ -706,6 +707,8 @@ export async function startServer(
     notify: events,
   };
   defineBackupJob(jobs, backups);
+  // Список стёртого и снятых прав (карточка 7.11): из основной базы — в базу журнала и в файлы рядом с копиями.
+  const removalFiles = createRemovalFiles({ removals: db.openRemovals(journal), target: () => backups.backups.loadTarget(), dir: backups.dir });
   // Пересказ прежних чатов (карточка 3.25): чат собирается ниже, поэтому задания берутся после него.
   definePreviousChatsJob(jobs, async () => chats);
   if (personalKeys) {
@@ -759,6 +762,7 @@ export async function startServer(
     onCopied: () => textWork.kick(),
   });
   await jobs.start();
+  removalFiles.start();
   await scheduleBackups(jobs);
   await scheduleFileCleanup(jobs);
   await uploadCheck.start();
@@ -799,6 +803,7 @@ export async function startServer(
   );
   server.listen(port, env['HOST']);
   await once(server, 'listening');
+  server.once('close', () => removalFiles.stop());
   void chats.resumeWaiting();
   return { server, version, jobs, spendDebts };
 }

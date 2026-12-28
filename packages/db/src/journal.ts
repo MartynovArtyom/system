@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { runner } from 'node-pg-migrate';
 import { toPoolConfig, type DatabaseConfig } from './config.js';
+import { createRemovalStore, type RemovalStore } from './removals.js';
 
 /** Миграции базы журнала: packages/db/journal-migrations. */
 export const JOURNAL_MIGRATIONS_DIR = fileURLToPath(new URL('../journal-migrations/', import.meta.url));
@@ -227,6 +228,11 @@ export interface Journal {
   /** База журнала отвечает. Не бросает. */
   isReady(): Promise<boolean>;
   close(): Promise<void>;
+}
+
+/** Журнал на своей базе; рядом с ним лежит вторая копия списка стёртого и снятых прав (карточка 7.11). */
+export interface OpenedJournal extends Journal {
+  readonly removals: RemovalStore;
 }
 
 /** Ключи, под которыми может оказаться секрет: значение в журнал не пишется (#76 п. 3). */
@@ -529,7 +535,7 @@ export async function openJournalStore(
   options: JournalOptions = {},
   log: (message: string) => void = (m) => console.log(m),
   placeAccess?: PlaceAccess,
-): Promise<Journal> {
+): Promise<OpenedJournal> {
   const database = options.database ?? JOURNAL_DATABASE;
   if (!IDENT.test(database)) throw new Error(`журнал: плохое имя базы ${JSON.stringify(database)}`);
   const migrationsDir = options.migrationsDir ?? JOURNAL_MIGRATIONS_DIR;
@@ -593,7 +599,7 @@ export async function openJournalStore(
            format('GRANT USAGE ON SCHEMA public TO %I', $2::text),
            format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', $2::text),
            format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', $2::text),
-           format('GRANT SELECT, INSERT ON journal_entry TO %I', $2::text)
+           format('GRANT SELECT, INSERT ON journal_entry, removal TO %I', $2::text)
          ]) AS s`,
         [database, appRole],
       );
@@ -625,5 +631,5 @@ export async function openJournalStore(
     await pool.end().catch(() => undefined);
     throw startError(`учётная запись ${appRole} не читает журнал`, err);
   }
-  return createJournal(pool, canRead, placeAccess);
+  return { ...createJournal(pool, canRead, placeAccess), removals: createRemovalStore(pool) };
 }
