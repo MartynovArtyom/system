@@ -598,7 +598,8 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       # Читаем только хранилище gVisor: зеркало Ubuntu здесь не нужно, из-за него прогоны стояли (карточка 0.12). От хранилища
-      # зависит каждый PR, поэтому три попытки и своя строка в журнале. Код 1 — ключ не тот (die), это не сбой сети: без повтора.
+      # зависит каждый PR, поэтому три попытки и своя строка в журнале. Код 1 — ключ не тот (die): чужой он или адрес ответил
+      # пустым, видно только по ответу адреса. Подпись хранилища apt проверяет сам и отвечает тем же кодом 100, что и на сбой сети.
       - name: gVisor из его хранилища
         run: |
           for n in 1 2 3; do
@@ -607,13 +608,19 @@ jobs:
               . ops/server/apt-lib.sh
               gvisor_repo
               apt-get update -qq -o APT::Update::Error-Mode=any -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/gvisor.list -o Dir::Etc::sourceparts=-
-              apt-get install -y -qq runsc' || code=$?
+              apt-get install -y -qq runsc' > "$RUNNER_TEMP/gvisor.txt" 2>&1 || code=$?
+            cat "$RUNNER_TEMP/gvisor.txt"
             (( code != 0 )) || exit 0
-            (( code != 1 )) || { echo '::error::КЛЮЧ ХРАНИЛИЩА GVISOR НЕ ТОТ: перезапуск не поможет'; exit 1; }
             echo "::warning::gVisor не установился, попытка $n из 3, код $code"
             (( n == 3 )) || sleep $(( n * 20 ))
           done
-          echo '::error::ХРАНИЛИЩЕ GVISOR НЕДОСТУПНО: тесты не запускались, это не поломка кода. Перезапустите задачу sandbox'
+          if (( code == 1 )); then
+            echo '::error::КЛЮЧ ХРАНИЛИЩА GVISOR НЕ ТОТ: сначала посмотрите, что отдаёт адрес ключа'
+          elif grep -qE 'BADSIG|NO_PUBKEY|EXPKEYSIG|REVKEYSIG|is not signed' "$RUNNER_TEMP/gvisor.txt"; then
+            echo '::error::ПОДПИСЬ ХРАНИЛИЩА GVISOR НЕ СОШЛАСЬ: перезапуск не поможет'
+          else
+            echo '::error::ХРАНИЛИЩЕ GVISOR НЕДОСТУПНО: тесты не запускались, это не поломка кода. Перезапустите задачу sandbox'
+          fi
           exit 1
       - name: Настройки Docker, как на сервере
         run: |
@@ -660,7 +667,7 @@ jobs:
           out="$(docker compose exec -T system node --input-type=module -e "
             import { createSandbox } from '/app/dist/sandbox.js';
             const r = await createSandbox().run({ personId: 'p', code: 'import os; print(6 * 7, os.uname().release)' });
-            console.log(r.status, r.stdout?.text.trim() ?? '');")"
+            console.log(r.status, r.stdout?.text.trim() ?? '');")" || true
           echo "$out"
           [[ "$out" =~ ^ok\ 42\ .*gvisor$ ]] || { echo '::error::ПЕСОЧНИЦА НЕ РАБОТАЕТ: код в ней не выполнен, тесты не запускались'; exit 1; }
       # Одним исполнителем: песочница берёт запуски по одному. Помеченных тестов может ещё не быть, тогда выполнено 0.

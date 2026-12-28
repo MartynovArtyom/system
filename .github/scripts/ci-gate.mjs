@@ -7,10 +7,16 @@ export const PARTS = ['checks', 'crawl-1', 'crawl-2', 'chat-1', 'chat-2', 'chat-
 /** Части, между которыми поделён полный список приёмочных тестов: каждый тест — ровно в одной. */
 export const SPLIT = ['chat-1', 'chat-2', 'chat-3', 'chat-4', 'chat-5', 'chat-6', 'chat-7', 'acceptance'];
 
+/**
+ * Тесты, которым у робота идти негде (карточка 0.27, #585); любой другой тест, не выполненный нигде, — красный.
+ * «Т01.18: адрес Системы открыт по https» (stage0/version-page.spec.ts): сайта с https у робота нет.
+ */
+export const NOWHERE = ['7faf6f6ced879af5248e-7f8d15785de949ca7fe0'];
+
 const ids = (value) => String(value ?? '').split(' ').filter(Boolean);
 
 /** Решение: { ok, lines }. */
-export function gate(needs) {
+export function gate(needs, { nowhere = NOWHERE } = {}) {
   const lines = [];
   let ok = true;
   const bad = (s) => {
@@ -90,6 +96,7 @@ export function gate(needs) {
   const done = new Set([...SPLIT.flatMap((p) => ids(needs[p].outputs?.ran)), ...own, ...boxed]);
   const never = all.filter((id) => !done.has(id));
   lines.push(`Приёмочных тестов ${all.length}: выполнено ${all.length - never.length}, не выполнялись нигде ${never.length}${never.length ? ` (${never.join(', ')})` : ''}`);
+  for (const id of never) if (!nowhere.includes(id)) bad(`тест ${id} не выполнен ни в одной части`);
   return { ok, lines };
 }
 
