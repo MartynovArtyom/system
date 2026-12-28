@@ -1,5 +1,5 @@
 // Запись версии скилла (карточка 6.3; Т10.18–Т10.20, Т10.31, Т14.06; договор #291 7960530275). Зовётся швом вещей после
-// любой правки имени, текста или «когда применять», каким бы адресом её ни сделали, — той же транзакцией. Чтение и откат — в skills.ts.
+// любой правки имени, текста, «когда применять» или признаков, каким бы адресом её ни сделали, — той же транзакцией. Чтение и откат — в skills.ts.
 import type pg from 'pg';
 import type { Journal, JournalActor } from './journal.js';
 import { notifySystem } from './notifications.js';
@@ -22,8 +22,8 @@ export async function keepVersion(
   restoredFrom: number | null,
 ): Promise<number | null> {
   const made = await client.query<{ number: number; title: string }>(
-    `INSERT INTO "skill_version" ("skillId", "number", "title", "text", "whenToUse", "authorId", "restoredFrom")
-     SELECT s."id", s."revision", t."title", s."text", s."whenToUse", $2, $3 FROM "skill" s JOIN "thing" t ON t."id" = s."id" WHERE s."id" = $1
+    `INSERT INTO "skill_version" ("skillId", "number", "title", "text", "whenToUse", "signs", "authorId", "restoredFrom")
+     SELECT s."id", s."revision", t."title", s."text", s."whenToUse", s."signs", $2, $3 FROM "skill" s JOIN "thing" t ON t."id" = s."id" WHERE s."id" = $1
      ON CONFLICT ("skillId", "number") DO NOTHING RETURNING "number", "title"`,
     [skillId, actor.id, restoredFrom],
   );

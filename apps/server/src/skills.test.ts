@@ -3,9 +3,11 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { AccessRequests, Auth, OwnSkillsResult, People, PersonSkills, Skill, SkillFailure, SkillItem, Skills, SkillVersion } from '@system/db';
+import type { AccessRequests, Auth, OwnSkillsResult, People, PersonSkills, Skill, SkillFailure, SkillItem, Skills, SkillSign, SkillVersion } from '@system/db';
+import { AGENT_TOOLS } from './agent-tools.js';
 import { createHandler } from './app.js';
 import { createRoutes } from './routes.js';
+import { readSigns } from './sign-input.js';
 
 const SHA = 'a'.repeat(40);
 const ID = '00000000-0000-4000-8000-000000000001';
@@ -30,9 +32,10 @@ const ITEM: SkillItem = {
   updated: true,
   seenRevision: 2,
 };
-const SKILL: Skill = { ...ITEM, text: 'Шаг первый', revision: 3 };
+const SIGNS: SkillSign[] = [{ kind: 'max-words', value: 5, everyAnswer: true }, { kind: 'table', everyAnswer: false }, { kind: 'min-words', value: 10, everyAnswer: false }];
+const SKILL: Skill = { ...ITEM, text: 'Шаг первый', signs: SIGNS, revision: 3 };
 const ITEM_JSON = { ...ITEM, createdAt: '1970-01-01T00:00:00.000Z', updatedAt: '1970-01-01T00:00:01.000Z' };
-const SKILL_JSON = { ...ITEM_JSON, text: 'Шаг первый', revision: 3 };
+const SKILL_JSON = { ...ITEM_JSON, text: 'Шаг первый', signs: SIGNS, conflicts: [[0, 2]], revision: 3 };
 /** Карточка (6.61): с отметкой и её ценой. */
 const CARD_JSON = { ...SKILL_JSON, always: true, chars: 10, words: 2, willFit: false, checks: [] };
 
@@ -45,6 +48,7 @@ const VERSION: SkillVersion = {
   changed: ['text', 'whenToUse'],
   restoredFrom: 1,
   text: 'Шаг первый',
+  signs: SIGNS,
   diff: [{ line: 1, removed: ['Шаг'], added: ['Шаг первый'] }],
 };
 const VERSION_JSON = { ...VERSION, createdAt: '1970-01-01T00:00:01.000Z' };
@@ -182,6 +186,38 @@ describe('адреса скиллов', () => {
       expect(await call('PATCH', `/api/skills/${ID}`, body)).toMatchObject({ status: 400, json: { error: 'bad-request', field } });
     }
     expect(calls).toHaveLength(1);
+  });
+
+  it('признаки (6.87): уходят в ядро проверенными и с everyAnswer; негодные — 400 bad-signs с местом, до ядра не доходят', async () => {
+    const at = `/api/skills/${ID}`;
+    const signs = [{ kind: 'heading', value: '  Итоги ' }, { kind: 'table', everyAnswer: true }];
+    const kept = [{ kind: 'heading', value: 'Итоги', everyAnswer: false }, { kind: 'table', everyAnswer: true }];
+    expect((await call('POST', '/api/skills', { title: 'а', text: 'б', categoryIds: [CAT], signs })).status).toBe(201);
+    expect((await call('PATCH', at, { revision: 3, signs })).status).toBe(200);
+    expect((await call('PATCH', at, { revision: 3, signs: [] })).status).toBe(200);
+    expect(calls.splice(0)).toEqual([
+      ['create', USER, { title: 'а', text: 'б', categoryIds: [CAT], signs: kept }],
+      ['update', USER, ID, { revision: 3, signs: kept }],
+      ['update', USER, ID, { revision: 3, signs: [] }],
+    ]);
+    for (const [method, path, body] of [['POST', '/api/skills', { title: 'а', text: 'б', categoryIds: [CAT] }], ['PATCH', at, { revision: 3 }]] as const) {
+      const bad = async (value: unknown) => {
+        const r = await call(method, path, { ...body, signs: value });
+        return [r.status, r.json];
+      };
+      expect(await bad([{ kind: 'table' }, { kind: 'file' }])).toEqual([400, { error: 'bad-signs', index: 1 }]);
+      expect(await bad(null)).toEqual([400, { error: 'bad-signs' }]);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('признаки (6.87): список инструментов — каждому вошедшему; каждый из него годится в признак', async () => {
+    const r = await call('GET', '/api/skills/sign-tools');
+    expect([r.status, r.json]).toEqual([200, { items: AGENT_TOOLS }]);
+    expect(readSigns(AGENT_TOOLS.slice(0, 10).map((value) => ({ kind: 'tool', value })))).toMatchObject({ ok: true });
+    expect((await call('GET', '/api/skills/sign-tools', undefined, '')).status).toBe(401);
+    expect(await call('PATCH', '/api/skills/sign-tools', {})).toMatchObject({ status: 405, allow: 'GET' });
+    expect(calls).toEqual([]);
   });
 
   it('отказы ядра: коды и что рядом', async () => {

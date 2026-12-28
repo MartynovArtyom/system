@@ -1,7 +1,8 @@
 // Признаки скилла (6.49; Т07.21): на каждый вид — ответ с ним принят, без него возвращён.
 import { describe, expect, it } from 'vitest';
 import type { MadeCall } from './redo.js';
-import { conflictingSigns, unmetSigns, type Sign } from './signs.js';
+import { readSigns, SIGN_LIMITS } from './sign-input.js';
+import { conflictingSigns, type Sign, unmetSigns } from './signs.js';
 
 const unmet = (text: string, signs: Sign[], calls: MadeCall[] = []): number[] => unmetSigns({ text, calls }, signs).map((x) => x.sign);
 const ok = (text: string, sign: Sign, calls: MadeCall[] = []): boolean => unmet(text, [sign], calls).length === 0;
@@ -90,5 +91,49 @@ describe('спорящие признаки', () => {
     expect(conflictingSigns([max(100), min(100), max(50)])).toEqual([[1, 2]]);
     expect(conflictingSigns([max(2), { kind: 'heading', value: 'Итоги за май' }, words('срок', 'цена'), words('один два три')])).toEqual([[0, 1], [0, 3]]);
     expect(conflictingSigns([max(500), min(100), { kind: 'list' }])).toEqual([]);
+  });
+});
+
+describe('readSigns: какие признаки можно записать у скилла (6.87; Т07.18, Т07.21)', () => {
+  const read = (v: unknown) => readSigns(v);
+  const one = (sign: unknown) => {
+    const r = read([sign]);
+    return r.ok ? r.signs[0] : r;
+  };
+
+  it('каждый вид проходит; everyAnswer без значения — false; пробелы по краям убраны', () => {
+    const { heading, word, words, length } = SIGN_LIMITS;
+    const good = [
+      { kind: 'table' },
+      { kind: 'list', everyAnswer: true },
+      { kind: 'heading', value: 'я'.repeat(heading) },
+      { kind: 'words', value: Array.from({ length: words }, () => 'я'.repeat(word)) },
+      { kind: 'max-words', value: length },
+      { kind: 'min-words', value: 1 },
+      { kind: 'tool', value: 'read_file' },
+    ];
+    expect(read(good)).toEqual({ ok: true, signs: good.map((s) => ({ everyAnswer: false, ...s })) });
+    expect(one({ kind: 'words', value: [' акт ', 'договор\t'] })).toEqual({ kind: 'words', value: ['акт', 'договор'], everyAnswer: false });
+    expect(read([])).toEqual({ ok: true, signs: [] });
+  });
+
+  it('негодный признак — отказ с его местом', () => {
+    const bad = { ok: false, index: 0 };
+    for (const sign of [
+      null, 'table', ['table'], {}, { kind: 'file' }, { kind: 'meaning', value: 'вежливо' }, { kind: 'toString' },
+      { kind: 'table', value: 1 }, { kind: 'list', value: null }, { kind: 'table', everyAnswer: 'yes' }, { kind: 'table', everyAnswer: null }, { kind: 'table', title: 'x' },
+      { kind: 'heading' }, { kind: 'heading', value: '  ' }, { kind: 'heading', value: 'я'.repeat(SIGN_LIMITS.heading + 1) }, { kind: 'heading', value: 'а\0' }, { kind: 'heading', value: 'а\ud800' },
+      { kind: 'words', value: 'акт' }, { kind: 'words', value: [] }, { kind: 'words', value: ['акт', ''] }, { kind: 'words', value: ['акт', 1] },
+      { kind: 'words', value: ['я'.repeat(SIGN_LIMITS.word + 1)] }, { kind: 'words', value: Array.from({ length: SIGN_LIMITS.words + 1 }, () => 'а') },
+      ...['max-words', 'min-words'].flatMap((kind) => [undefined, '5', 0, -1, 1.5, SIGN_LIMITS.length + 1].map((value) => ({ kind, value }))),
+      { kind: 'tool' }, { kind: 'tool', value: 'rm' }, { kind: 'tool', value: ['read_file'] },
+    ]) expect([sign, one(sign)]).toEqual([sign, bad]);
+    expect(read([{ kind: 'table' }, { kind: 'list' }, { kind: 'x' }, { kind: 'y' }])).toEqual({ ok: false, index: 2 });
+  });
+
+  it('негоден сам список — места нет', () => {
+    const many = (n: number) => Array.from({ length: n }, () => ({ kind: 'table' }));
+    for (const v of [undefined, null, {}, 'table', many(SIGN_LIMITS.count + 1)]) expect(read(v)).toEqual({ ok: false });
+    expect(read(many(SIGN_LIMITS.count))).toMatchObject({ ok: true });
   });
 });

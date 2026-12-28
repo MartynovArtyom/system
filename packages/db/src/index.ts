@@ -129,6 +129,7 @@ export {
   type SkillVersionPage,
   type Skills,
 } from './skills.js';
+export { type Sign, type SkillSign } from './skill-signs.js';
 export { type LineChange } from './line-diff.js';
 export { isPersonalChatsMemory, PERSONAL_CHATS_MEMORY, type AgentMemorySettings, type PersonalChatsMemory } from './agent-memory.js';
 export { databaseConfigFromEnv, type DatabaseConfig } from './config.js';
