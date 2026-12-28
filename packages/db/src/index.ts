@@ -684,7 +684,9 @@ export function openDatabase(config: DatabaseConfig, options: DatabaseOptions = 
            LIMIT 1`,
           [userId, language],
         );
-        const effective = r.rows[0]?.language;
+        // Соседний запрос вставил язык одновременно: вставка пропущена, а чтение в том же запросе чужой строки не видит.
+        // Она уже сохранена, поэтому её видит следующий запрос.
+        const effective = r.rows[0]?.language ?? (await this.get(userId));
         if (effective === undefined) throw new Error('язык: база не вернула язык человека');
         return effective;
       },
