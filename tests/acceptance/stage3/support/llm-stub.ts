@@ -122,8 +122,6 @@ export type LlmStub = {
   queueToolCalls(calls: readonly StubToolCall[], say?: string, after?: Promise<void>): void;
   /** Вызов следующего круга того же ответа (6.150): модель получила результат инструмента и вместо слов зовёт ещё раз. */
   queueNextRound(name: string, args: Record<string, unknown>): void;
-  /** То же, но несколько вызовов в одном круге, по порядку (7.1). */
-  queueNextCalls(calls: readonly StubToolCall[]): void;
   /** Убрать вызовы, до которых дело не дошло; сколько их было (6.59). */
   dropQueued(): number;
   /** Действие, которое создаёт, меняет или отправляет (6.43, Т07.28): если в запросе есть инструмент task, перед вызовом
@@ -425,9 +423,6 @@ export async function startLlmStub(): Promise<LlmStub> {
     },
     queueNextRound: (name, args) => {
       nextRounds.push({ calls: [{ name, args }], inTask: false });
-    },
-    queueNextCalls: (list) => {
-      nextRounds.push({ calls: list, inTask: false });
     },
     dropQueued: () => toolCalls.splice(0).length + nextRounds.splice(0).length,
     queueAction: (name, args) => {
