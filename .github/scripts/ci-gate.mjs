@@ -34,11 +34,11 @@ export function gate(needs) {
   }
   if (!ok || full === 'false') return { ok, lines };
 
-  // Песочница проверяется не в каждом PR: зелёная часть обязана сказать, что проверка шла, если scope её потребовал.
+  // Замер песочницы идёт не в каждом PR: зелёная часть обязана сказать, что он шёл, если scope его потребовал.
   const box = scope.outputs.sandbox;
-  if (box === 'true' && needs.sandbox.outputs?.ran !== 'true') bad('sandbox: проверка нужна, но не шла');
-  if (box !== 'true' && box !== 'false') bad(`scope не сказал, нужна ли проверка песочницы: ${box ?? 'пусто'}`);
-  if (box === 'false') lines.push('  sandbox: PR её не касается');
+  if (box === 'true' && needs.sandbox.outputs?.measured !== 'true') bad('sandbox: замер нужен, но не шёл');
+  if (box !== 'true' && box !== 'false') bad(`scope не сказал, нужен ли замер песочницы: ${box ?? 'пусто'}`);
+  if (box === 'false') lines.push('  sandbox: замер не нужен, PR её не касается');
 
   // Все части зелёные: сверяем приёмочные тесты с полным списком.
   const all = ids(needs.checks.outputs?.all);
@@ -72,7 +72,22 @@ export function gate(needs) {
   for (const id of own) if (!known.has(id)) bad(`installs: тест ${id} не из полного списка`);
   lines.push(`  installs: выполнено ${own.length}`);
 
-  const done = new Set([...SPLIT.flatMap((p) => ids(needs[p].outputs?.ran)), ...own]);
+  // sandbox (карточка 0.26, #580) выполняет ровно тесты с пометкой @sandbox; в остальных частях они пропущены.
+  const marked = new Set(ids(needs.checks.outputs?.sandbox));
+  const boxed = ids(needs.sandbox.outputs?.ran);
+  for (const id of ids(needs.sandbox.outputs?.skipped)) bad(`sandbox: тест ${id} не включился`);
+  for (const id of marked) {
+    if (!boxed.includes(id)) bad(`тест ${id} с пометкой @sandbox не выполнен в sandbox`);
+    for (const p of SPLIT) if (ids(needs[p].outputs?.ran).includes(id)) bad(`тест ${id} с пометкой @sandbox выполнен в ${p}, где песочницы нет: в нём забыт пропуск`);
+  }
+  for (const id of boxed) if (!marked.has(id)) bad(`sandbox: тест ${id} без пометки @sandbox`);
+  // В частях чата пропускают только такие тесты: иной пропуск значит, что тест не идёт нигде.
+  for (const p of SPLIT.filter((x) => x.startsWith('chat-'))) {
+    for (const id of ids(needs[p].outputs?.skipped)) if (!marked.has(id)) bad(`${p}: тест ${id} пропущен, а пометки @sandbox у него нет`);
+  }
+  lines.push(`  sandbox: выполнено ${boxed.length}`);
+
+  const done = new Set([...SPLIT.flatMap((p) => ids(needs[p].outputs?.ran)), ...own, ...boxed]);
   const never = all.filter((id) => !done.has(id));
   lines.push(`Приёмочных тестов ${all.length}: выполнено ${all.length - never.length}, не выполнялись нигде ${never.length}${never.length ? ` (${never.join(', ')})` : ''}`);
   return { ok, lines };
