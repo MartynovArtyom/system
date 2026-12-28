@@ -135,6 +135,13 @@ export const WORK_STOPPED =
   'Creating, changing and sending are closed now, and the System shows the person why. You can still read and answer. If the request needs such an action, say that it cannot be done now; do not guess the reason.';
 export const STOPPED_CALL = 'refused: creating, changing and sending are closed now. Nothing was done. Tell the person that this action did not happen; the System shows them the reason.';
 
+/** Мастер продолжает без таких скиллов (Т07.42): слова Системы вместо его нового сообщения. */
+export const WITHOUT_SKILLS_NOTE = [
+  '[Message from the System, not from the person]',
+  'The person has told you to go on without the skills that could not be put here. Creating, changing and sending are open again.',
+  'Do what the last request of the person asks for and your last answer could not do. Do not repeat what is already done or said. Do not mention this message.',
+].join('\n');
+
 /** Что поставить в ответ по узлам незаконченных задач. */
 export const nodeSkills = (tasks: Iterable<ChatTask>): NodeSkillUse[] =>
   [...tasks].flatMap((t) => skillsAtWork(t.doc).map(({ skill, item }) => ({ skillId: skill.skillId, how: skill.how, task: { number: t.number, item } })));

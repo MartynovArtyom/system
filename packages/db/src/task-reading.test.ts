@@ -41,8 +41,8 @@ describe('прочитанное из файла', () => {
 describe('«готово» при недочитанном материале', () => {
   const F = '00000000-0000-4000-8000-0000000000f1';
   const reading = (read?: FileRead, unreadable: string[] = []): TaskRead => ({ read: new Map(read ? [[F, read]] : []), unreadable: new Set(unreadable) });
-  const run = (tasks: Map<number, TaskDoc>, changes: unknown, r = reading(), answerId = 'a1') =>
-    new Map([...tasks, ...applyTaskChanges(tasks, tasks.size + 1, changes, { answerId, message: { id: 'm1', text: 'x' }, fileIds: new Set([F]), answerSeq: 1, reading: r })]);
+  const run = (tasks: Map<number, TaskDoc>, changes: unknown, r = reading(), answerId = 'a1', warnOnly = false) =>
+    new Map([...tasks, ...applyTaskChanges(tasks, tasks.size + 1, changes, { answerId, message: { id: 'm1', text: 'x' }, fileIds: new Set([F]), answerSeq: 1, reading: r, warnOnly })]);
   const to = (node: string, ...statuses: string[]) => statuses.map((status) => ({ op: 'status', node, status }));
   const open = (extra: object) => ({ op: 'open', materials: [{ file: F, scope: 'весь', ...extra }], aim: 'a', deliverable: 'b' });
   const code = (fn: () => unknown): string => {
@@ -60,6 +60,13 @@ describe('«готово» при недочитанном материале', 
     expect(code(() => run(t, to('T1', 'done')))).toBe(`not-read|file ${F}: read 0-50 of 100`);
     expect(run(t, to('T1', 'done'), reading(spans(100, [50, 100]))).get(1)?.status).toBe('done');
     expect(run(t, to('T1', 'done'), reading({ whole: true })).get(1)?.status).toBe('done');
+  });
+
+  it('спрашивает Мастер: недочитанное закрыть не мешает (Т07.61), остальные правила те же', () => {
+    const t = run(new Map(), [open({ whole: true }), { op: 'plan', node: 'new', items: [{ deliverable: 'x' }, { deliverable: 'y' }] }, ...to('new', 'awaiting-ok')]);
+    const work = run(t, to('T1', 'working'), reading(), 'a2');
+    expect(code(() => run(work, to('T1', 'done'), reading(), 'a2', true))).toContain('items-open|');
+    expect(run(work, [...to('T1.1', 'awaiting-ok', 'working', 'done'), ...to('T1.2', 'awaiting-ok', 'working', 'done')], reading(), 'a2', true).get(1)?.status).toBe('done');
   });
 
   it('последний пункт закрывает задачу — та же проверка; не последний — нет', () => {

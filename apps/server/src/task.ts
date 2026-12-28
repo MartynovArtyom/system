@@ -257,6 +257,8 @@ export interface TaskCall {
   readonly sight: TaskSight;
   /** Прочитанное из файлов (6.44). */
   readonly reading: TaskRead;
+  /** Спрашивает Мастер: недочитанное закрыть задачу не мешает (Т07.61). */
+  readonly warnOnly?: boolean;
   readonly escape: Escape;
   /** Что закрыто части читателей: вместо него модель видит строку (5.27). */
   readonly hide?: HidePlace;
@@ -303,7 +305,7 @@ async function lookUp(call: TaskCall, changes: unknown): Promise<TaskToolResult 
 export async function runTask(call: TaskCall, args: Readonly<Record<string, unknown>>): Promise<TaskToolResult> {
   const found = await lookUp(call, args['changes']);
   if (found !== null) return found;
-  const r = await call.tasks.change(call.actor, call.chatId, { answerId: call.answerId, messageId: call.messageId, ...(call.earlier ? { earlier: call.earlier } : {}), seen: call.sight.seen, reading: call.reading, changes: args['changes'] });
+  const r = await call.tasks.change(call.actor, call.chatId, { answerId: call.answerId, messageId: call.messageId, ...(call.earlier ? { earlier: call.earlier } : {}), seen: call.sight.seen, reading: call.reading, ...(call.warnOnly ? { warnOnly: true } : {}), changes: args['changes'] });
   if (r.ok) {
     call.sight.unopened = null;
     for (const t of r.value) look(call.sight, t);
@@ -341,6 +343,9 @@ export function taskForSkill(sight: TaskSight): ChatTask | null {
 
 /** Можно ли выполнить инструмент, который создаёт, меняет или отправляет (Т07.28). */
 export const actionAllowed = (sight: TaskSight): boolean => mayAct([...sight.tasks.values()].map((t) => t.doc));
+
+/** Человек поправил план посреди ответа, а модель правки ещё не видела: по старому плану она не действует. */
+export const unseenEdit = (sight: TaskSight): boolean => [...sight.tasks.values()].some((t) => sight.seen.get(t.number) !== t.version);
 
 /** Задачи, в которых этот ответ закрыл хотя бы один пункт. Спрашивать до записи «готово»: дальше отметки нет. */
 export const closedItemsIn = (sight: TaskSight, answerId: string): ReadonlySet<number> => new Set([...sight.tasks.values()].filter((t) => closedItem(t.doc, answerId)).map((t) => t.number));

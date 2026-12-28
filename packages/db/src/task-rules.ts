@@ -184,6 +184,8 @@ export interface TaskContext {
   readonly reading: TaskRead;
   /** Правит человек, а не модель (6.45). */
   readonly byPerson?: boolean;
+  /** Недочитанный материал не мешает закрыть задачу (Т07.61). */
+  readonly warnOnly?: boolean;
 }
 
 const TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> = {
@@ -630,7 +632,7 @@ export function applyTaskChanges(tasks: ReadonlyMap<number, TaskDoc>, nextNumber
         if (next === 'done' && node.items.some((i) => i.status !== 'done')) return refuse('items-open');
         // Задача закрывается этим изменением — сама или по последнему пункту: материалы должны быть прочитаны (Т07.28).
         const closesTask = isTask || (doc.status === 'working' && chain.slice(0, -1).every((up, i) => up.items.every((x) => x === chain[i + 1] || x.status === 'done')));
-        if (next === 'done' && closesTask) {
+        if (next === 'done' && closesTask && ctx.warnOnly !== true) {
           const left = unreadMaterials(doc, ctx.reading);
           if (left.length > 0) return refuse('not-read', left.map((m) => `file ${m.fileId}: ${describeRead(m.read)}`).join('; '));
         }

@@ -263,6 +263,10 @@ export interface MessageOutcome {
   readonly notAccepted?: readonly NotAccepted[];
   /** Включённые спросившим скиллы, без которых дан ответ (6.61, Т07.38). */
   readonly skillStop?: readonly SkillStop[];
+  /** Что Мастер видит вместо остановки (Т07.61): ответ принят, работа идёт дальше. */
+  readonly warnings?: readonly NotAccepted[];
+  /** Скиллы, без которых Мастер велел продолжить (Т07.42). */
+  readonly skillsSkipped?: readonly SkillStop[];
 }
 
 export interface NewMessage {
@@ -705,17 +709,17 @@ const isNotAccepted = (v: unknown): v is NotAccepted =>
 
 /** Итог ответа: только известные поля; пустой — null в значении, негодный — undefined. */
 function parseOutcome(v: unknown): MessageOutcome | null | undefined {
-  if (!isObject(v) || !onlyKeys(v, ['cut', 'limit', 'filesNotSent', 'filesUnread', 'redone', 'notAccepted', 'skillStop'])) return undefined;
-  const { cut, limit, filesNotSent, filesUnread, redone, notAccepted, skillStop } = v;
+  if (!isObject(v) || !onlyKeys(v, ['cut', 'limit', 'filesNotSent', 'filesUnread', 'redone', 'notAccepted', 'skillStop', 'warnings', 'skillsSkipped'])) return undefined;
+  const { cut, limit, filesNotSent, filesUnread, redone, notAccepted, skillStop, warnings, skillsSkipped } = v;
   if (cut !== undefined && !has(MESSAGE_CUTS, cut)) return undefined;
   if (limit !== undefined && !isLimit(limit)) return undefined;
   if (filesNotSent !== undefined && !(Array.isArray(filesNotSent) && filesNotSent.length >= 1 && filesNotSent.length <= NOT_SENT_MAX && filesNotSent.every((x) => typeof x === 'string' && isUuid(x)))) return undefined;
   if (filesUnread !== undefined && !(Array.isArray(filesUnread) && filesUnread.length >= 1 && filesUnread.length <= NOT_SENT_MAX && filesUnread.every(isFileUnread))) return undefined;
   if (redone !== undefined && !(Number.isSafeInteger(redone) && (redone as number) >= 1 && (redone as number) <= 10)) return undefined;
-  if (notAccepted !== undefined && !(Array.isArray(notAccepted) && notAccepted.length >= 1 && notAccepted.length <= 50 && notAccepted.every(isNotAccepted))) return undefined;
-  if (skillStop !== undefined && !(Array.isArray(skillStop) && skillStop.length >= 1 && skillStop.length <= skillStopsMax() && skillStop.every(isSkillStop))) return undefined;
-  if ([cut, limit, filesNotSent, filesUnread, redone, notAccepted, skillStop].every((x) => x === undefined)) return null;
-  return { ...(cut !== undefined ? { cut } : {}), ...(limit !== undefined ? { limit } : {}), ...(filesNotSent !== undefined ? { filesNotSent: filesNotSent as string[] } : {}), ...(filesUnread !== undefined ? { filesUnread: filesUnread as FileUnread[] } : {}), ...(redone !== undefined ? { redone: redone as number } : {}), ...(notAccepted !== undefined ? { notAccepted: notAccepted as NotAccepted[] } : {}), ...(skillStop !== undefined ? { skillStop: skillStop as SkillStop[] } : {}) };
+  if (![notAccepted, warnings].every((x) => x === undefined || (Array.isArray(x) && x.length >= 1 && x.length <= 50 && x.every(isNotAccepted)))) return undefined;
+  if (![skillStop, skillsSkipped].every((x) => x === undefined || (Array.isArray(x) && x.length >= 1 && x.length <= skillStopsMax() && x.every(isSkillStop)))) return undefined;
+  if ([cut, limit, filesNotSent, filesUnread, redone, notAccepted, skillStop, warnings, skillsSkipped].every((x) => x === undefined)) return null;
+  return { ...(cut !== undefined ? { cut } : {}), ...(limit !== undefined ? { limit } : {}), ...(filesNotSent !== undefined ? { filesNotSent: filesNotSent as string[] } : {}), ...(filesUnread !== undefined ? { filesUnread: filesUnread as FileUnread[] } : {}), ...(redone !== undefined ? { redone: redone as number } : {}), ...(notAccepted !== undefined ? { notAccepted: notAccepted as NotAccepted[] } : {}), ...(skillStop !== undefined ? { skillStop: skillStop as SkillStop[] } : {}), ...(warnings !== undefined ? { warnings: warnings as NotAccepted[] } : {}), ...(skillsSkipped !== undefined ? { skillsSkipped: skillsSkipped as SkillStop[] } : {}) };
 }
 
 /** Включённые человеком и названные у его сообщений: нового и всех ждавших, на которые этот же ответ (6.63). Функцией: при загрузке модулей по кругу PERSON_SKILL_LIMITS ещё может не быть. */

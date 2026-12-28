@@ -304,6 +304,15 @@ describe.skipIf(url === '')('узлы задач на настоящих Postgre
     expect(await tasks.markRead(alice, chatId, t.answerId, new Map([[1, 3]]), part(0, 100))).toEqual([]);
   });
 
+  it('warnOnly (7.5, Т07.61): недочитанная задача закрывается', async () => {
+    const chatId = await newChat(true);
+    const file = await upload(chatId, 'b.txt');
+    const t = await turn(chatId, 'прочитай весь');
+    const changes = [{ op: 'open', materials: [{ file, scope: 'весь', whole: true }], aim: 'a', deliverable: 'b' }, ...['awaiting-ok', 'working', 'done'].map((status) => ({ op: 'status', node: 'new', status }))];
+    expect(await tasks.change(alice, chatId, { ...t, seen: new Map(), reading, changes })).toMatchObject({ ok: false, code: 'not-read' });
+    expect(await tasks.change(alice, chatId, { ...t, seen: new Map(), reading, warnOnly: true, changes })).toMatchObject({ ok: true, value: [{ status: 'done' }] });
+  });
+
   it('правка человека (6.45, Т07.27, Т07.31): версия, журнал без текста, без отличий — ничего; журнал лежит — правки нет', async () => {
     const chatId = await newChat(true);
     const t = await turn(chatId, 'задача');

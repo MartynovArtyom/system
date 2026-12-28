@@ -739,6 +739,7 @@ export async function startServer(
   await spendDebts.recover();
   const chats = createChatRoutes({
     whoAmI: whoAmIFromSession(auth),
+    isMaster: (personId) => roles.isMaster(personId),
     store: chatStore,
     models: createModelGateway({ ...llmConnections, ...spendDebts }, createLlmService(llmConnections), { providerLimit }),
     memory,
