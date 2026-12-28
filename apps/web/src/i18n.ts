@@ -355,6 +355,7 @@ const dict = {
   'field.microsoft-client-id': { en: 'Microsoft client ID', uk: 'Microsoft client ID' },
   'field.microsoft-secret': { en: 'Microsoft client secret', uk: 'Секрет Microsoft' },
   'value.wrong-login-code': { en: 'wrong app code', uk: 'неправильний код із застосунку' },
+  'value.login-closed': { en: 'sign-in is closed after the restore', uk: 'вхід закрито після відновлення' },
   'value.too-many-attempts': { en: 'too many attempts', uk: 'забагато спроб' },
   'value.used': { en: 'used', uk: 'використано' },
   'value.revoked': { en: 'revoked', uk: 'скасовано' },

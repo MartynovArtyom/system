@@ -109,7 +109,7 @@ export interface LoginSettings {
 /** Client id и secret поставщика: непустые, без пробелов и управляющих знаков, разумной длины. */
 const CREDENTIAL = /^[\x21-\x7e]{1,512}$/;
 
-const providerSecretName = (p: LoginProvider): string => `${p}.client_secret`;
+export const providerSecretName = (p: LoginProvider): string => `${p}.client_secret`;
 
 /** Настроенные службы входа: client id из таблицы настроек, secret — за швом секретов. */
 export interface ProviderCredentials {
@@ -190,6 +190,14 @@ async function loadSecret(pool: pg.Pool): Promise<string> {
  * path — адрес Better Auth, на котором создаётся сессия (вход паролем, возврат от поставщика, шаг кода).
  */
 export type BeforeSessionCreate = (session: { readonly userId: string }, path: string | undefined) => Promise<void>;
+/** Перед записью привязки: вход через поставщика с подтверждённой почтой заводит её сам, раньше сеанса. Бросило — привязки нет. */
+export type BeforeAccountCreate = (account: { readonly userId: string }) => Promise<void>;
+
+/** Вход закрыт после подъёма базы из копии (карточка 7.11, Т01.24): человек входит только по ссылке. */
+export const LOGIN_CLOSED = 'LOGIN_CLOSED';
+class LoginClosedError extends Error {}
+const refused = (err: unknown): APIError =>
+  err instanceof LoginClosedError ? new APIError('FORBIDDEN', { message: 'login closed', code: LOGIN_CLOSED }) : new APIError('SERVICE_UNAVAILABLE', { message: 'journal-unavailable' });
 
 /** Куда Better Auth ведёт браузер после входа через поставщика и при отказе. */
 export const SOCIAL_CALLBACK = '/home';
@@ -217,6 +225,7 @@ export function betterAuthOptions(
   creds: ProviderCredentials = {},
   beforeSessionCreate?: BeforeSessionCreate,
   onBadLoginCode?: OnBadLoginCode,
+  beforeAccountCreate?: BeforeAccountCreate,
 ) {
   return {
     database: pool,
@@ -246,13 +255,28 @@ export function betterAuthOptions(
     ...(beforeSessionCreate
       ? {
           databaseHooks: {
+            ...(beforeAccountCreate
+              ? {
+                  account: {
+                    create: {
+                      before: async (account: { userId: string }) => {
+                        try {
+                          await beforeAccountCreate(account);
+                        } catch (err) {
+                          throw refused(err);
+                        }
+                      },
+                    },
+                  },
+                }
+              : {}),
             session: {
               create: {
                 before: async (session: { userId: string }, context: { path?: string } | null) => {
                   try {
                     await beforeSessionCreate(session, context?.path);
-                  } catch {
-                    throw new APIError('SERVICE_UNAVAILABLE', { message: 'journal-unavailable' });
+                  } catch (err) {
+                    throw refused(err);
                   }
                 },
               },
@@ -305,10 +329,26 @@ export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth>
   }
 
   /**
+   * Вход закрыт (7.11): одно место на все способы — пароль, Google, Microsoft, код из приложения. Спрашивают его и перед сеансом, и перед
+   * новой привязкой: заведённая при закрытом входе, она потом сошла бы за прежнюю.
+   */
+  const refuseClosed: BeforeAccountCreate = async ({ userId }) => {
+    if ((await pool.query('SELECT 1 FROM "login_closed" WHERE "personId" = $1', [userId])).rowCount === 0) return;
+    await journal.record({
+      action: 'auth.sign-in-failed',
+      person: { id: userId, label: await emailOf(userId) },
+      object: { type: 'session', id: userId },
+      change: { reason: { after: 'login-closed' } },
+    });
+    throw new LoginClosedError();
+  };
+
+  /**
    * Вход пишется в журнал до создания сессии (карточка 2.2). Когда включён шаг кода (1.8), сессия после
    * пароля или поставщика тут же гасится и создаётся снова после верного кода: записываем только её.
    */
   const recordSignIn: BeforeSessionCreate = async ({ userId }, path) => {
+    await refuseClosed({ userId });
     if ((path === '/sign-in/email' || path === '/callback/:id') && (await totpEnabled(pool))) return;
     // Агент уведомлений есть с первого входа (Т14.04). Не создался — вход идёт: его создаст первое обращение.
     try {
@@ -352,7 +392,7 @@ export async function createAuth(pool: pg.Pool, journal: Journal): Promise<Auth>
     });
   };
 
-  const build = async () => betterAuth(betterAuthOptions(pool, secret, await loadCredentials(), recordSignIn, recordBadCode));
+  const build = async () => betterAuth(betterAuthOptions(pool, secret, await loadCredentials(), recordSignIn, recordBadCode, refuseClosed));
   let auth = await build();
 
   async function masterUserId(): Promise<string | null> {
