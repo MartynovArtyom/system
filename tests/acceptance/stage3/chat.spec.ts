@@ -11237,7 +11237,7 @@ test('Т07.61, Т07.42, Т07.14: включённый скилл не помес
   await withAsker(page, browser, async ({ master, asker }) => {
     const theirs = await stoppedFor(asker, rand());
     expect(theirs.canSkip, 'сотруднику предлагают продолжить без скилла').toBe(false);
-    expect(await refusal(skip(asker, theirs.chatId, theirs.id)), 'сотрудник продолжил без скилла').toEqual({ status: 409, error: 'not-skippable' });
+    expect(await refusal(skip(asker, theirs.chatId, theirs.id)), 'сотрудник продолжил без скилла').toEqual({ status: 404, error: 'not-found' });
 
     const m = rand();
     const mine = await stoppedFor(master, m);
