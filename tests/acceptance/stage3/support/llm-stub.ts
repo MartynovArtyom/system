@@ -25,6 +25,9 @@
 //   с { afterMs } отказ приходит не сразу, а через столько миллисекунд (4.1: человек успевает уйти);
 //   вид 'no-finish' — поток с текстом, который обрывается без finish_reason и без [DONE];
 // - failModels(вид) — этот отказ на запрос списка моделей, ответы при этом идут (3.32);
+// - модель, в имени которой нет claude, gpt и gemini, инструментов не принимает (3.37, #646): запрос с ними получает 400
+//   словами TOOLS_REFUSED, как у Ollama, и в completions() не попадает — он виден в refusedForTools();
+//   addModel(id, { tools: true }) — такая же модель, но инструменты принимает; refuseAs(текст) — другие слова отказа;
 // - dropModel(id) — модели нет ни в списке, ни в ответе (404 model_not_found), пока не вернули restoreModels().
 
 import { randomUUID } from 'node:crypto';
@@ -42,6 +45,10 @@ export const ANSWER_PREFIX = 'Ответ заглушки: ';
 export const ERR_KEY_PREFIX = 'sk-stub-err-';
 /** Текст поставщика в каждом отказе заглушки: его не должно быть ни в ответах Системы, ни в сообщениях. */
 export const RAW_PROVIDER_TEXT = 'stub-raw-provider-text-9c41';
+/** Слова, которыми сервер отказывает из-за инструментов (Ollama). Вид ответа — #646, 8148385252. */
+export const TOOLS_REFUSED = 'does not support tools';
+/** Имя известного семейства: такая модель в заглушке инструменты принимает. */
+const takesTools = (model: string) => /claude|gpt|gemini/i.test(model);
 /** Текст, который заглушка успевает отдать в потоке вида 'no-finish' до обрыва. */
 export const NO_FINISH_TEXT = 'начало ответа до обрыва ';
 
@@ -56,6 +63,7 @@ export const STUB_FAILURES = {
   'model-gone': { status: 404, type: 'invalid_request_error', code: 'model_not_found' },
   'server-error': { status: 500, type: 'server_error', code: null },
   'forbidden-no-code': { status: 403, type: 'invalid_request_error', code: null },
+  'no-list': { status: 404, type: 'invalid_request_error', code: null },
   'no-finish': { status: 200, type: '', code: null },
 } as const;
 export type StubFailure = keyof typeof STUB_FAILURES;
@@ -105,7 +113,11 @@ export type LlmStub = {
   /** Добавить модель в список поставщика (3.12: имена вида claude-… и gpt-… для семейств); отвечает как FAST_MODEL,
    *  а со steps — как SLOW_MODEL: steps кусков раз в SLOW_STEP_MS (4.1: ответ, от которого успевают отойти);
    *  unlisted — отвечает, но в списке моделей её нет (3.31: имя, вписанное руками). */
-  addModel(id: string, options?: { steps?: number; unlisted?: boolean }): void;
+  addModel(id: string, options?: { steps?: number; unlisted?: boolean; tools?: boolean }): void;
+  /** Запросы, которые заглушка не приняла из-за инструментов. */
+  refusedForTools(): StubCall[];
+  /** Слова отказа из-за инструментов вместо TOOLS_REFUSED; null — вернуть. */
+  refuseAs(message: string | null): void;
   /** Отказ на каждый следующий запрос списка моделей; null — снять (3.32: поставщик списка не отдаёт). */
   failModels(kind: Exclude<StubFailure, 'no-finish'> | null): void;
   /** Поставщик отозвал ключи, которые раньше принимал; false — снова принимает. */
@@ -210,6 +222,9 @@ export async function startLlmStub(): Promise<LlmStub> {
   const dropped = new Set<string>();
   const extra = new Set<string>();
   const unlisted = new Set<string>();
+  const withTools = new Set<string>();
+  const refused = new Set<StubCall>();
+  let refusal: string | null = null;
   let keysRevoked = false;
   let noKeyOk = false;
   const stepsOf = new Map<string, number>([[SLOW_MODEL, SLOW_STEPS]]);
@@ -278,6 +293,11 @@ export async function startLlmStub(): Promise<LlmStub> {
       }
       if (!known(model)) {
         sendFailure(res, 'model-gone');
+        return;
+      }
+      if (call.tools && call.tools.length > 0 && !takesTools(model) && !withTools.has(model)) {
+        refused.add(call);
+        sendJson(res, 400, { error: { message: refusal ?? `${RAW_PROVIDER_TEXT}: ${model} ${TOOLS_REFUSED}`, type: 'invalid_request_error', param: null, code: null } });
         return;
       }
       const id = `chatcmpl-stub-${++seq}`;
@@ -382,7 +402,7 @@ export async function startLlmStub(): Promise<LlmStub> {
     baseUrl: `http://${hostForSystem()}:${port}/v1`,
     port,
     calls,
-    completions: () => calls.filter((c) => isCompletion(c) && !isSummary(c)),
+    completions: () => calls.filter((c) => isCompletion(c) && !isSummary(c) && !refused.has(c)),
     summaries: () => calls.filter((c) => isCompletion(c) && isSummary(c)),
     allCompletions: () => calls.filter(isCompletion),
     slowSummaries: (stepMs) => {
@@ -395,6 +415,10 @@ export async function startLlmStub(): Promise<LlmStub> {
     failModels: (kind) => {
       modelsFailing = kind;
     },
+    refusedForTools: () => calls.filter((c) => refused.has(c)),
+    refuseAs: (message) => {
+      refusal = message;
+    },
     dropModel: (id) => {
       dropped.add(id);
     },
@@ -404,6 +428,7 @@ export async function startLlmStub(): Promise<LlmStub> {
     addModel: (id, options) => {
       extra.add(id);
       if (options?.unlisted) unlisted.add(id);
+      if (options?.tools) withTools.add(id);
       if (options?.steps !== undefined) stepsOf.set(id, options.steps);
     },
     revokeKeys: (revoked) => {
