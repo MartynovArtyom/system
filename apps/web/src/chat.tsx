@@ -1253,11 +1253,14 @@ function ChatPane({
   useEffect(() => {
     const on = (e: Event): void => {
       e.preventDefault();
+      // Отказ уже сказал главное: архив виден сразу, даже если перечитать чат не выйдет.
+      const known = chatNow.current;
+      if (known) applyChat({ ...known, archived: true, canSend: false });
       rereadAll().catch(signedOut);
     };
     window.addEventListener(CHAT_ARCHIVED, on);
     return () => window.removeEventListener(CHAT_ARCHIVED, on);
-  }, [rereadAll]);
+  }, [rereadAll, applyChat]);
   // Сказанное над полем ввода относилось к отправке, а её больше нет.
   useEffect(() => {
     if (!archived) return;

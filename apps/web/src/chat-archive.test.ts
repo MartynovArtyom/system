@@ -76,6 +76,8 @@ class FakeChat {
   system = false;
   /** Чужой личный чат: сервер отвечает, что его нет. */
   hidden = false;
+  /** Чат и переписка больше не читаются. */
+  broken = false;
   /** Отказ на само архивирование. */
   refuse: number | null = null;
   puts: unknown[] = [];
@@ -171,6 +173,7 @@ class FakeChat {
       this.msgs.push({ id: `m-${n + 1}`, seq: n + 1, role: 'person', status: 'done', text }, { id: `m-${n + 2}`, seq: n + 2, role: 'agent', status: 'done', text: 'Готово.' });
       return json(202, { person: { id: `m-${n + 1}`, seq: n + 1 }, agent: { id: `m-${n + 2}`, seq: n + 2, status: 'streaming', provider: 'openai', model: 'm' } });
     }
+    if (this.broken) return json(500, { error: 'internal' });
     if (path.endsWith('/messages')) {
       const after = url.searchParams.get('after');
       const canSend = who === 'author' && !this.archived;
@@ -285,6 +288,22 @@ describe('архив чатов', () => {
       },
       { path: '/cabinet/comp/archive', width: 390 },
     );
+  });
+
+  it('отправку не приняли, чат уже в архиве, а перечитать его не вышло: архив всё равно виден, набранное цело', async () => {
+    const fake = new FakeChat();
+    await fake.run(async (page) => {
+      await page.getByTestId('chat-input').fill('Не уйдёт');
+      fake.archived = true;
+      fake.broken = true;
+      await page.getByTestId('chat-send').click();
+      await page.getByTestId('chat-unarchive').waitFor();
+      await gone(page, ['chat-input', 'chat-send', ...NO_ERRORS]);
+      expect(fake.posts).toEqual([]);
+      fake.broken = false;
+      await page.getByTestId('chat-unarchive').click();
+      await expect.poll(() => page.getByTestId('chat-input').inputValue()).toBe('Не уйдёт');
+    });
   });
 
   it('читающий: открытая страница сама становится архивной и обратно; ни меню, ни кнопки возврата у него нет', async () => {
